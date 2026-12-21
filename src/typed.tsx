@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { CARD_WRITING_STEP_MS, cardWritingFrames } from "./card-writing.mjs";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { CARD_WRITING_STEP_MS, commonWritingPrefix, nextCardWritingFrame } from "./card-writing.mjs";
 
 function reduceMotion(): boolean {
-  return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
 }
 
 /**
@@ -53,52 +53,78 @@ export function TypedText({ text, enabled }: { text: string; enabled: boolean })
   return <span className={enabled ? "typed" : undefined}>{enabled ? shown : text}</span>;
 }
 
-function AnimatedCardWriting({ text, delay }: { text: string; delay: number }) {
-  const [shown, setShown] = useState("");
+/** The delay belongs to the card's first reveal. Streaming updates only advance its target. */
+export function useCardTyping(text: string, enabled: boolean, delay: number) {
+  const [shown, setShown] = useState(enabled ? "" : text);
+  const visible = useRef(shown);
+  const target = useRef(text);
+  const deadline = useRef<number | null>(null);
+  const timer = useRef<number | undefined>(undefined);
 
-  useEffect(() => {
-    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    if (motion?.matches) {
-      setShown(text);
+  function paint(value: string) {
+    visible.current = value;
+    setShown(value);
+  }
+
+  function stop() {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+  }
+
+  useLayoutEffect(() => {
+    target.current = text;
+    if (!enabled || reduceMotion()) {
+      stop();
+      deadline.current = null;
+      paint(text);
       return;
     }
-    const frames = cardWritingFrames(text);
-    let index = 0;
-    let interval: number | undefined;
-    let timeout: number | undefined;
-    const stop = () => {
-      window.clearTimeout(timeout);
-      window.clearInterval(interval);
-      motion?.removeEventListener("change", onMotionChange);
+    if (deadline.current === null) {
+      deadline.current = performance.now() + delay;
+      paint("");
+    } else if (!text.startsWith(visible.current)) {
+      paint(commonWritingPrefix(visible.current, text));
+    }
+    // Don't cancel a pending frame as tokens arrive faster than its cadence.
+    if (timer.current !== undefined || visible.current === text) return;
+    const tick = () => {
+      timer.current = undefined;
+      paint(nextCardWritingFrame(visible.current, target.current));
+      if (visible.current !== target.current) timer.current = window.setTimeout(tick, CARD_WRITING_STEP_MS);
     };
+    timer.current = window.setTimeout(tick, Math.max(CARD_WRITING_STEP_MS, deadline.current - performance.now()));
+  }, [text, enabled, delay]);
+
+  useLayoutEffect(() => {
+    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     const onMotionChange = (preference: MediaQueryListEvent) => {
       if (!preference.matches) return;
       stop();
-      setShown(text);
+      paint(target.current);
     };
-    const start = () => {
-      interval = window.setInterval(() => {
-        setShown(frames[index++]);
-        if (index === frames.length) stop();
-      }, CARD_WRITING_STEP_MS);
-    };
-
     motion?.addEventListener("change", onMotionChange);
-    if (delay > 0) timeout = window.setTimeout(start, delay);
-    else start();
-    return stop;
-  }, [text, delay]);
+    return () => {
+      stop();
+      motion?.removeEventListener("change", onMotionChange);
+    };
+  }, []);
 
+  return enabled && !reduceMotion() ? shown : text;
+}
+
+/** Keep the complete content in the layout and expose only the written prefix visually. */
+export function CardWritingView({ full, visible, cursor = false }: { full: ReactNode; visible: ReactNode; cursor?: boolean }) {
   return (
     <span className="card-writing">
-      <span className="card-writing-reserve">{text}</span>
-      <span className="card-writing-overlay" aria-hidden="true">{shown}</span>
+      <span className="card-writing-reserve">{full}</span>
+      <span className="card-writing-overlay" aria-hidden="true">{visible}{cursor && <span className="card-writing-cursor">█</span>}</span>
     </span>
   );
 }
 
 /** The visual layer types over full text that reserves space and remains accessible. */
-export function CardWriting({ text, enabled, delay = 0 }: { text: string; enabled: boolean; delay?: number }) {
+export function CardWriting({ text, enabled, delay = 0, cursor = false }: { text: string; enabled: boolean; delay?: number; cursor?: boolean }) {
+  const shown = useCardTyping(text, enabled, delay);
   if (!enabled || !text || typeof window === "undefined" || reduceMotion()) return text;
-  return <AnimatedCardWriting key={text} text={text} delay={delay} />;
+  return <CardWritingView full={text} visible={shown} cursor={cursor && shown !== text} />;
 }

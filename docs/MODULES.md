@@ -61,11 +61,17 @@ The supported schema is [module.schema.json](module.schema.json). A minimal modu
 Rules enforced by the app:
 
 - Module and action ids are lowercase letters, digits, and interior hyphens, up to 64 bytes.
-- A manifest is at most 64 KiB and contains 1 to 16 actions.
+- A manifest is at most 64 KiB and contains up to 16 actions and up to 8 renderers, with at least one action or renderer.
 - Each prompt is at most 16 KiB.
 - File extensions are lowercase ASCII after normalization and omit the leading dot.
 - Unknown manifest fields are rejected so misspellings do not silently weaken an action.
 - A broken module is reported in the menu but does not hide other installed modules.
+
+### Project Workspace renderers
+
+Optional renderer entries declare an `id`, `name`, `format: "sandboxed-html"`, file `extensions`, and a self-contained HTML `document` of up to 48 KiB. The document can listen for the `consilium-workspace-render` message and read its `file` metadata and `bytes` ArrayBuffer. The app serves the document once from a dedicated workspace-protocol route with a restrictive document CSP, mounts it in a script-only, opaque-origin sandbox, and sends the open file once following a verified document handshake. A renderer runs only after native subframe navigation isolation has attached. The Windows WebView2 guard supports this boundary. macOS and Linux withhold module previews and file delivery until their equivalent native guard is available. Built-in Markdown, Mermaid, STL and glTF previews are independent of this optional renderer path.
+
+The Project Workspace Share action queues a bounded read-only copy of the open file and its project-local references for connected computers sharing the conversation. Rejected or incomplete transfers are discarded and may be shared again explicitly. The receiving copy never modifies the receiver's project folder.
 
 ### Built-in connector adapters
 

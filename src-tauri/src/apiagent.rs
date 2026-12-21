@@ -147,6 +147,15 @@ pub(crate) fn azure_speech_config() -> Option<(String, String)> {
     Some((region, entry.key))
 }
 
+/// Voice providers opt in through their own Settings panel, independent of chat API keys.
+pub(crate) fn voice_key(engine: &str) -> Option<String> {
+    load().remove(&format!(":voice-{engine}")).map(|entry| entry.key).filter(|key| !key.is_empty())
+}
+
+pub(crate) fn set_voice_key(engine: &str, key: &str) -> Result<(), String> {
+    set_key(&format!(":voice-{engine}"), key)
+}
+
 pub(crate) fn set_azure_speech_config(config: Option<(String, String)>) -> Result<(), String> {
     let _guard = LOCK.lock().unwrap();
     let mut all = load();
@@ -231,10 +240,27 @@ pub fn choose_model(provider: &Provider, ids: &[String]) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Local model readiness needs the actual server's list, even when a person configured a
+/// model name. Ollama accepts an unversioned tag as :latest; other servers use their exact IDs.
+fn listed_local_model(provider: &Provider, ids: &[String]) -> Option<String> {
+    let Some(wanted) = provider.prefer.first() else { return ids.first().cloned() };
+    let ollama = reqwest::Url::parse(provider.base_url).ok().and_then(|url| url.port_or_known_default()) == Some(11434);
+    ids.iter().find(|id| id.as_str() == *wanted || (ollama
+        && crate::local_scout::canonical(id) == crate::local_scout::canonical(wanted))).cloned()
+}
+
 /// Sign-in check: the key is present and the provider accepts it. Returns the model in use.
 pub async fn check(agent: &str, name: &str, provider: &Provider) -> Result<String, String> {
     let key = key(agent, provider).ok_or_else(|| format!("No {name} API key yet."))?;
     let ids = models(name, provider, &key).await?;
+    if provider.local && provider.family.is_empty() {
+        let model = listed_local_model(provider, &ids).ok_or_else(|| {
+            provider.prefer.first().map_or_else(|| format!("{name}: the server did not list a model"),
+                |wanted| format!("{name}: configured model {wanted} is not listed by the running server"))
+        })?;
+        if provider.prefer.is_empty() { remember_model(agent, &model); }
+        return Ok(model);
+    }
     if provider.family.is_empty() {
         if let Some(m) = provider.prefer.first() {
             return Ok(m.to_string()); // reachable, and the person named the model
@@ -246,6 +272,15 @@ pub async fn check(agent: &str, name: &str, provider: &Provider) -> Result<Strin
 }
 
 async fn model_for(agent: &str, name: &str, provider: &Provider, key: &str) -> Result<String, String> {
+    // A local provider may have changed its configured model or loaded a different default.
+    // Its current selection takes precedence over model hints cached with an older API key.
+    if provider.local && provider.family.is_empty() {
+        if let Some(model) = provider.prefer.first() { return Ok(model.to_string()); }
+        let ids = models(name, provider, key).await?;
+        let model = listed_local_model(provider, &ids).ok_or_else(|| format!("{name}: the server did not list a model"))?;
+        remember_model(agent, &model);
+        return Ok(model);
+    }
     if let Some(m) = load().get(agent).and_then(|e| e.model.clone()) {
         return Ok(m);
     }
@@ -346,29 +381,30 @@ pub(crate) async fn run_here(
 ) -> Result<(String, Option<TokenUsage>, String), String> {
     let key = key(agent, provider).ok_or_else(|| format!("No {name} API key. Add one in Add AI."))?;
     let model = model_for(agent, name, provider, &key).await?;
-    // A local model's window is small: fit the prompt to the size its server reports.
-    // Keep the reported value for a denser retry: some llama.cpp releases reject an oversized
-    // request with only "Context size has been exceeded", without repeating the numeric limit.
-    let reported_window = window;
-    let (system, prompt) = match window {
-        Some(ctx) => fit_to_window(system, prompt, ctx),
+    // Fit to the host's context and the same reply-token budget sent in its request body.
+    // An unknown local window is bounded too: Ollama may otherwise silently drop instructions.
+    let generation = provider.local.then(|| LocalGeneration::new(&model, window));
+    let (system, prompt) = match generation {
+        Some(generation) => fit_to_window_at(system, prompt, generation, CHARS_PER_TOKEN as f64),
         None => (system.to_string(), prompt.to_string()),
     };
     let (system, prompt) = (system.as_str(), prompt.as_str());
-    match ask_once(name, provider, &key, &model, system, prompt, cancel, timeout).await {
+    let reported_window = generation.map(|generation| generation.context);
+    match ask_once(name, provider, &key, &model, system, prompt, generation, cancel, timeout).await {
         Ok(r) => Ok((r.0, r.1, model)),
         // The server refused the prompt as oversized: fit to its named or probed window and ask
         // once more with a deliberately denser token estimate.
         Err(e) if provider.local && !cancel.is_cancelled() && context_retry_window(&e, reported_window).is_some() => {
-            let ctx = context_retry_window(&e, reported_window).unwrap_or(4096);
+            let ctx = context_retry_window(&e, reported_window).unwrap_or(OLLAMA_DEFAULT_WINDOW);
+            let generation = LocalGeneration::new(&model, Some(ctx));
             // The refusal also says how many tokens this prompt really was: measure the ratio,
             // so a prompt the estimate let through is cut by enough the second time.
             let chars = system.chars().count() + prompt.chars().count();
             let cpt = request_tokens(&e)
                 .map(|n| (chars as f64 / n as f64 * 0.9).min(CHARS_PER_TOKEN as f64))
                 .unwrap_or(CHARS_PER_TOKEN as f64 / 2.0);
-            let (system, prompt) = fit_to_window_at(system, prompt, ctx, cpt);
-            let r = ask_once(name, provider, &key, &model, &system, &prompt, cancel, timeout).await?;
+            let (system, prompt) = fit_to_window_at(system, prompt, generation, cpt);
+            let r = ask_once(name, provider, &key, &model, &system, &prompt, Some(generation), cancel, timeout).await?;
             Ok((r.0, r.1, model))
         }
         Err(e) if e != "stopped" && provider.local && !cancel.is_cancelled() => {
@@ -377,12 +413,16 @@ pub(crate) async fn run_here(
             if is_unreachable(&e) && !start_local_ollama(provider.base_url).await {
                 return Err(e);
             }
-            let system = if e.ends_with("empty reply") {
-                format!("{system}\n\nNOTE FROM CONSILIUM: your last answer to this came back empty (or only hidden reasoning). Reply in plain text now.")
+            let enhanced = if e.ends_with("empty reply") {
+                format!("NOTE FROM CONSILIUM: your last answer to this came back empty (or only hidden reasoning). Reply in plain text now.\n\n{system}")
             } else {
                 system.to_string()
             };
-            let r = ask_once(name, provider, &key, &model, &system, prompt, cancel, timeout).await?;
+            // Keep the retry note inside the same input budget, including when the original
+            // prompt filled the context window. Its position preserves it if trimming is needed.
+            let generation = LocalGeneration::new(&model, reported_window);
+            let (system, prompt) = fit_to_window_at(&enhanced, prompt, generation, CHARS_PER_TOKEN as f64);
+            let r = ask_once(name, provider, &key, &model, &system, &prompt, Some(generation), cancel, timeout).await?;
             Ok((r.0, r.1, model))
         }
         Err(e) => Err(e),
@@ -408,6 +448,34 @@ pub(crate) const CHARS_PER_TOKEN: usize = 3;
 /// longer prompt silently, from the front, an unknown window is treated as this one.
 pub(crate) const OLLAMA_DEFAULT_WINDOW: usize = 4096;
 
+/// Ordinary local turns keep a concise answer budget. Thinking-capable models can spend more of
+/// it on reasoning and retain their own sampling defaults (rather than forcing coding settings).
+#[derive(Clone, Copy)]
+struct LocalGeneration {
+    context: usize,
+    max_tokens: usize,
+    temperature: Option<f64>,
+}
+
+impl LocalGeneration {
+    fn new(model: &str, window: Option<usize>) -> Self {
+        let context = window.filter(|tokens| *tokens >= 512).unwrap_or(OLLAMA_DEFAULT_WINDOW);
+        let model = model.to_ascii_lowercase();
+        let explicitly_nonthinking = ["non-thinking", "nonthinking", "no-think", "nothink"]
+            .iter().any(|marker| model.contains(marker));
+        // Qwen3's base chat models can think by default; Qwen3-Coder and explicit instruct
+        // variants don't automatically get the larger budget unless named as thinking models.
+        let reasoning = !explicitly_nonthinking && (["deepseek-r1", "-r1", "qwq", "reason", "think", "gpt-oss"]
+            .iter().any(|marker| model.contains(marker))
+            || model.contains("qwen3") && !model.contains("coder") && !model.contains("instruct"));
+        Self {
+            context,
+            max_tokens: (context / 4).min(if reasoning { 2048 } else { 1024 }),
+            temperature: (!reasoning).then_some(0.2),
+        }
+    }
+}
+
 /// Whether two Ollama model names are the same model: a name without a tag means `:latest`.
 fn same_ollama_model(a: &str, b: &str) -> bool {
     let full = |name: &str| if name.contains(':') { name.to_lowercase() } else { format!("{}:latest", name.to_lowercase()) };
@@ -431,7 +499,7 @@ fn ollama_window(ps: &serde_json::Value, model: &str) -> Option<usize> {
 /// The context window (tokens) a local server has loaded its model with: llama.cpp's `/props`,
 /// or Ollama's `/api/ps`. Ollama does not refuse a prompt that is too long: it drops the start,
 /// which is the instructions, so its window has to be known before the prompt is sent.
-/// None when the server says neither, so the prompt goes as it is.
+/// None when the server says neither; inference then uses a conservative default window.
 pub async fn local_window(provider: &Provider) -> Option<usize> {
     if !provider.local {
         return None;
@@ -478,7 +546,7 @@ fn context_retry_window(error: &str, reported_window: Option<usize>) -> Option<u
     ]
     .iter()
     .any(|message| lower.contains(message))
-    .then(|| reported_window.unwrap_or(4096))
+    .then(|| reported_window.unwrap_or(OLLAMA_DEFAULT_WINDOW))
 }
 
 /// The token count a refusal says the prompt was: "request (21362 tokens) exceeds …".
@@ -496,13 +564,14 @@ fn first_chars(text: &str, n: usize) -> String {
 /// `system` and `prompt` cut to fit a `ctx`-token window, leaving room for the reply. The system
 /// prompt keeps its start (who the AI is, the rules) and takes at most half; the conversation
 /// keeps its opening lines and its newest part, where the question is.
+#[cfg(test)]
 pub fn fit_to_window(system: &str, prompt: &str, ctx: usize) -> (String, String) {
-    fit_to_window_at(system, prompt, ctx, CHARS_PER_TOKEN as f64)
+    fit_to_window_at(system, prompt, LocalGeneration::new("", Some(ctx)), CHARS_PER_TOKEN as f64)
 }
 
 /// `fit_to_window` with a given characters-per-token ratio.
-fn fit_to_window_at(system: &str, prompt: &str, ctx: usize, chars_per_token: f64) -> (String, String) {
-    let budget = (ctx.saturating_sub((ctx / 4).min(1024)) as f64 * chars_per_token.max(1.0)) as usize;
+fn fit_to_window_at(system: &str, prompt: &str, generation: LocalGeneration, chars_per_token: f64) -> (String, String) {
+    let budget = (generation.context.saturating_sub(generation.max_tokens) as f64 * chars_per_token.max(1.0)) as usize;
     let (s_len, p_len) = (system.chars().count(), prompt.chars().count());
     if s_len + p_len <= budget {
         return (system.to_string(), prompt.to_string());
@@ -565,17 +634,11 @@ async fn ask_once(
     model: &str,
     system: &str,
     prompt: &str,
+    generation: Option<LocalGeneration>,
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<(String, Option<TokenUsage>), String> {
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": prompt },
-        ],
-        "stream": false,
-    });
+    let body = completion_body(model, system, prompt, generation);
     let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key)
         .json(&body)
         .timeout(timeout)
@@ -595,9 +658,49 @@ async fn ask_once(
     parse_reply(&text).map_err(|e| format!("{name}: {e}"))
 }
 
+/// Keep cloud/custom-remote request defaults intact; only the local inference path supplies a
+/// generation budget. Both Ollama and llama.cpp implement these chat-completion fields.
+fn completion_body(model: &str, system: &str, prompt: &str, generation: Option<LocalGeneration>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": prompt },
+        ],
+        "stream": false,
+    });
+    if let Some(generation) = generation {
+        body["max_tokens"] = serde_json::json!(generation.max_tokens);
+        if let Some(temperature) = generation.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_status_distinguishes_configured_model_and_actual_server_listing() {
+        let named = Provider { base_url: "http://127.0.0.1:11434/v1", env_var: "", key_page: "", prefer: &["phi4-mini"], family: "", local: true };
+        let ids = vec!["phi4-mini:latest".into(), "qwen2.5-coder:7b".into()];
+        assert_eq!(listed_local_model(&named, &ids).as_deref(), Some("phi4-mini:latest"));
+        assert!(listed_local_model(&named, &ids[1..]).is_none());
+        let blank = Provider { prefer: &[], ..named };
+        assert_eq!(listed_local_model(&blank, &ids).as_deref(), Some("phi4-mini:latest"));
+        assert!(listed_local_model(&blank, &[]).is_none());
+        let generic = Provider { base_url: "http://127.0.0.1:8080/v1", prefer: &["fixture-model"], ..blank };
+        assert_eq!(listed_local_model(&generic, &["fixture-model".into()]).as_deref(), Some("fixture-model"));
+        assert!(listed_local_model(&generic, &["different-model".into()]).is_none());
+    }
+
+    #[tokio::test]
+    async fn named_local_dispatch_uses_current_configuration_without_probing_an_old_endpoint() {
+        let named = Provider { base_url: "http://127.0.0.1:1/v1", env_var: "", key_page: "", prefer: &["new-local-model"], family: "", local: true };
+        assert_eq!(model_for("local-config-fixture", "Fixture", &named, "").await.unwrap(), "new-local-model");
+    }
 
     #[test]
     fn hidden_reasoning_is_dropped_and_a_reply_of_only_reasoning_counts_as_empty() {
@@ -653,9 +756,102 @@ mod tests {
         assert_eq!(context_retry_window("Qwen: request failed (HTTP 500): model crashed", Some(4096)), None);
         assert_eq!(request_tokens(e), Some(21051));
         // The retry at a measured, denser ratio cuts harder than the estimate.
-        let (s2, p2) = fit_to_window_at(&system, &prompt, 8192, 1.5);
+        let (s2, p2) = fit_to_window_at(&system, &prompt, LocalGeneration::new("qwen2.5-coder", Some(8192)), 1.5);
         assert!(s2.chars().count() + p2.chars().count() < s.chars().count() + p.chars().count());
         assert!(p2.ends_with("END OF CONVERSATION. Write now."));
+    }
+
+    #[test]
+    fn local_generation_caps_actual_requests_and_preserves_reasoning_and_cloud_defaults() {
+        for model in ["qwen2.5-coder:7b", "llama3:latest", "phi4-mini", "qwen3-coder:30b", "qwen3:4b-instruct", "qwen3:4b-non-thinking"] {
+            let generation = LocalGeneration::new(model, Some(8192));
+            let body = completion_body(model, "rules", "request", Some(generation));
+            assert_eq!(body["model"], model);
+            assert_eq!(body["max_tokens"], 1024, "{model}");
+            assert_eq!(body["temperature"], 0.2, "{model}");
+        }
+        for model in ["DeepSeek-R1:8b", "QwQ", "qwen3:8b", "qwen3:4b-thinking", "phi4-reasoning", "gpt-oss:20b"] {
+            let body = completion_body(model, "rules", "request", Some(LocalGeneration::new(model, Some(8192))));
+            assert_eq!(body["max_tokens"], 2048, "{model}");
+            assert!(body.get("temperature").is_none(), "{model} keeps its own sampling settings");
+        }
+        let unknown = LocalGeneration::new("llama3", None);
+        let small = LocalGeneration::new("deepseek-r1", Some(512));
+        assert_eq!((unknown.context, unknown.max_tokens), (4096, 1024));
+        assert_eq!(LocalGeneration::new("llama3", Some(0)).max_tokens, 1024);
+        assert_eq!((small.context, small.max_tokens), (512, 128));
+        assert_eq!(completion_body("deepseek-chat", "rules", "request", None), serde_json::json!({
+            "model": "deepseek-chat",
+            "messages": [{ "role": "system", "content": "rules" }, { "role": "user", "content": "request" }],
+            "stream": false,
+        }), "cloud and remote API request fields remain unchanged");
+    }
+
+    #[test]
+    fn local_prompt_fit_reserves_the_reply_tokens_actually_sent() {
+        let system = format!("RULES{}", "s".repeat(40_000));
+        let prompt = format!("CONVERSATION{}LATEST REQUEST", "m".repeat(60_000));
+        for generation in [LocalGeneration::new("llama3", None), LocalGeneration::new("qwen3:8b", Some(8192)), LocalGeneration::new("deepseek-r1", Some(512))] {
+            for cpt in [3.0, 1.5, 1.0] {
+                let (system, prompt) = fit_to_window_at(&system, &prompt, generation, cpt);
+                let request = completion_body("model", &system, &prompt, Some(generation));
+                let input = system.chars().count() + prompt.chars().count();
+                let available = (generation.context - generation.max_tokens) as f64 * cpt;
+                assert!(input as f64 <= available, "{input} characters exceeds {available}");
+                assert_eq!(request["max_tokens"].as_u64(), Some(generation.max_tokens as u64));
+                assert!(system.starts_with("RULES"));
+                assert!(prompt.ends_with("LATEST REQUEST"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_context_retry_recalculates_generation_budget_in_http_requests() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in [
+                ("400 Bad Request", r#"{"error":{"message":"request (12000 tokens) exceeds the available context size (4096 tokens)"}}"#),
+                ("200 OK", r#"{"choices":[{"message":{"content":"<think>private</think>Visible answer"}}]}"#),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut raw = vec![0; length];
+                reader.read_exact(&mut raw).await.unwrap();
+                requests.push(serde_json::from_slice::<serde_json::Value>(&raw).unwrap());
+                let mut socket = reader.into_inner();
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            requests
+        });
+        let provider = Provider {
+            base_url: Box::leak(base_url.into_boxed_str()), env_var: "", key_page: "",
+            prefer: &["deepseek-r1:8b"], family: "", local: true,
+        };
+        let prompt = format!("CONVERSATION{}LATEST REQUEST", "m".repeat(40_000));
+        let (reply, _, model) = run_here("generation-budget-fixture", "Fixture", &provider, "RULES", &prompt,
+            &CancellationToken::new(), Duration::from_secs(5), Some(8192)).await.unwrap();
+        let requests = tokio::time::timeout(Duration::from_secs(5), fixture).await.unwrap().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["max_tokens"], 2048);
+        assert_eq!(requests[1]["max_tokens"], 1024);
+        assert!(requests.iter().all(|request| request.get("temperature").is_none()));
+        assert!(requests[1]["messages"][1]["content"].as_str().unwrap().ends_with("LATEST REQUEST"));
+        assert_eq!(reply, "Visible answer");
+        assert_eq!(model, "deepseek-r1:8b");
     }
 
     #[test]

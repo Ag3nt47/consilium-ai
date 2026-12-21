@@ -1,0 +1,38 @@
+.voice-pack-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px;
+  margin: 8px 0;
+}
+.voice-pack-card > .row {
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.voice-pack-card > .row:first-child { justify-content: space-between; }
+.voice-pack-card > p { margin: 5px 0 9px; }
+.voice-pack-state {
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: var(--panel-raised);
+  border-radius: 99px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+.voice-pack-state[data-state="Active"], .voice-pack-state[data-state="Installed"] {
+  color: var(--task-done);
+  border-color: color-mix(in srgb, var(--task-done) 48%, var(--border));
+}
+.voice-pack-state[data-state="Downloading"], .voice-pack-state[data-state="Update Available"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.voice-pack-card progress {
+  max-width: 100%;
+  accent-color: var(--accent);
+}
+.voice-pack-prompt {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.voice-pack-prompt > span:first-child { flex: 1 1 20em; }
+.settings-pane[aria-labelledby="settings-voice-packs"] textarea { width: 100%; }

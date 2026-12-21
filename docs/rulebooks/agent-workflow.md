@@ -38,6 +38,14 @@ Keywords: agent, workflow, plan, task, tdd, test first, verify, context, tokens,
 - **Don't:** edit a test to make it pass, delete a failing test, or mark one skipped.
 - **Do:** for a bug, the test reproduces the bug first.
 
+### Shared task-board review
+
+- When starting a task or reviewing the active backlog, run `consilium task-audit` for the current counts, matching titles and recorded duplicate references.
+- Use existing task numbers, check their current owners and evidence, and finish or hand off the outstanding work. During automatic continuation, update the existing tasks and describe any new independent work in the reply. Add distinct tasks in response to a direct user assignment.
+- After verifying equivalent tasks, use `TASK: merge #duplicate into #canonical` with the older canonical number. The merge requires compatible status, ownership, priority, effort and blocking evidence. Consilium preserves both records in the merge archive and synchronizes the duplicate's removal through PeerLink.
+- When titles differ, compare all requirements and evidence with the canonical task. The duplicate's owner explicitly marks it `TASK: blocked #duplicate - Duplicate of #canonical.` Only the canonical owner or the human can confirm that merge. Keep a task with distinct work or an ambiguous duplicate note.
+- The app checks the board at startup and every 30 minutes. It consolidates identical, inactive tasks already explicitly marked `Duplicate of #n.` when their evidence is compatible. Other candidates remain available for Council review on subsequent turns. Completed work can be removed with `TASK: drop #n` and reopened explicitly for a verified regression.
+
 ### Which rules apply
 
 General rule books first, then the project's rules file, then rules for a folder, then what the human says now. The later one wins. Details are in the `core` rule book.

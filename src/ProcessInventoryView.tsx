@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useState } from "react";
-import { api, type ProcessInventory } from "./api";
-import { createProcessInventoryReader, processIoRate, processRowsWithRecentCpu, processStatusLabel, rememberProcessSample, selectProcessRows, type ProcessDisplayRow } from "./process-inventory.mjs";
+import { api, type LinkPeer, type PolicyAction, type PolicySubject, type ProcessInventory } from "./api";
+import { createProcessInventoryReader, processIoRate, processPolicyStatus, processRowsWithRecentCpu, processStatusLabel, processStopStatus, rememberProcessSample, selectProcessRows, type ProcessDisplayRow } from "./process-inventory.mjs";
 
 const columns: { key: keyof ProcessDisplayRow; label: string; direction: "asc" | "desc" }[] = [
   { key: "name", label: "Process", direction: "asc" },
@@ -14,7 +14,8 @@ const columns: { key: keyof ProcessDisplayRow; label: string; direction: "asc" |
   { key: "status", label: "Status", direction: "asc" },
   { key: "start_time_secs", label: "Started", direction: "desc" },
 ];
-const readProcessInventory = createProcessInventoryReader(() => api.processInventory());
+const readProcessInventory = createProcessInventoryReader((nodeId: string | null) =>
+  nodeId === null ? api.processInventory() : api.remoteProcessInventory(nodeId));
 
 function formatBytes(value: number | null, perSecond = false) {
   if (value === null) return "—";
@@ -29,10 +30,47 @@ function formatBytes(value: number | null, perSecond = false) {
 }
 
 /** Only mounted in the explicitly opened process view, never in the sidebar hover preview. */
-export function ProcessInventoryView({ titleId }: { titleId: string }) {
+export function ProcessInventoryView({ titleId, peers }: { titleId: string; peers: readonly LinkPeer[] }) {
+  const [nodeId, setNodeId] = useState<string | null>(null);
+  const peer = peers.find((candidate) => candidate.node_id === nodeId);
+  const displayName = (candidate: LinkPeer) => peers.filter((item) => item.name === candidate.name).length > 1
+    ? `${candidate.name} (${candidate.node_id.slice(0, 10)})` : candidate.name;
+  const hostLabel = nodeId === null ? "this computer" : peer ? displayName(peer) : "an unavailable computer";
+
+  return (
+    <>
+      <h2 id={titleId}>Processes on {hostLabel}</h2>
+      {(peers.length > 0 || nodeId !== null) && (
+        <label className="process-inventory-host">
+          <span>Computer</span>
+          <select value={nodeId ?? ""} onChange={(event) => setNodeId(event.target.value || null)}>
+            <option value="">This computer</option>
+            {nodeId !== null && !peer && <option value={nodeId} disabled>Unavailable computer</option>}
+            {peers.map((candidate) => (
+              <option key={candidate.node_id} value={candidate.node_id} disabled={!candidate.connected}>
+                {displayName(candidate)}{candidate.connected ? "" : " (disconnected)"}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {nodeId !== null && !peer?.connected ? (
+        <p role="status" className="muted small">The selected computer is disconnected or no longer paired. Reconnect it or select another computer.</p>
+      ) : (
+        <ProcessInventorySample key={nodeId === null ? "local" : `peer:${nodeId}`} nodeId={nodeId} hostLabel={hostLabel} />
+      )}
+    </>
+  );
+}
+
+/** Remount on a host change or disconnect so samples and pending results stay with their host. */
+function ProcessInventorySample({ nodeId, hostLabel }: { nodeId: string | null; hostLabel: string }) {
   const [samples, setSamples] = useState<ProcessInventory[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [stopping, setStopping] = useState<number | null>(null);
+  const [reviewingPolicy, setReviewingPolicy] = useState(false);
+  const [actionStatus, setActionStatus] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: keyof ProcessDisplayRow; direction: "asc" | "desc" }>({
     key: "cpu_percent", direction: "desc",
   });
@@ -43,20 +81,22 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
     let timer: number | undefined;
     async function poll() {
       if (disposed) return;
-      // This only reads the cache maintained by the existing host pressure sampler.
-      // Schedule after completion so slow requests cannot overlap.
+      let delay = 3000;
+      // Requests read the host pressure sampler. Schedule after completion so slow requests cannot overlap.
       if (!document.hidden) {
         try {
-          const next = await readProcessInventory();
+          const next = await readProcessInventory(nodeId);
           if (!disposed && !document.hidden) {
             setSamples((previous) => rememberProcessSample(previous, next));
             setError(null);
           }
         } catch (cause) {
           if (!disposed) setError(String(cause));
+          // Older or temporarily unreachable peers should not be probed in a tight loop.
+          if (nodeId !== null) delay = 15000;
         }
       }
-      if (!disposed) timer = window.setTimeout(poll, 3000);
+      if (!disposed) timer = window.setTimeout(poll, delay);
     }
     const clearHiddenSamples = () => {
       if (document.hidden) setSamples([]);
@@ -68,15 +108,49 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
       document.removeEventListener("visibilitychange", clearHiddenSamples);
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [nodeId]);
 
   const sample = samples[samples.length - 1];
+  const rules = sample?.policy_rules ?? [];
+  const actionBusy = stopping !== null || reviewingPolicy || Boolean(error);
+  const hasProcessActions = !!(sample?.supports_stop || sample?.supports_policy);
   const rows = useMemo(() => selectProcessRows(processRowsWithRecentCpu(samples), query, sort.key, sort.direction),
     [samples, query, sort]);
 
+  async function stopProcess(row: ProcessDisplayRow) {
+    if (!sample?.supports_stop || row.start_time_secs === null || actionBusy) return;
+    setStopping(row.pid);
+    setActionStatus(`Waiting for native review of ${row.name} (PID ${row.pid})…`);
+    try {
+      const result = await api.requestProcessStop(nodeId, { pid: row.pid, name: row.name, start_time_secs: row.start_time_secs });
+      setActionStatus(processStopStatus(result));
+    } catch (cause) {
+      setActionStatus(String(cause));
+    } finally {
+      setStopping(null);
+    }
+  }
+
+  async function changePolicy(action: PolicyAction, subject: PolicySubject) {
+    if (!sample || actionBusy || (action === "block" && !sample.supports_policy)) return;
+    setReviewingPolicy(true);
+    setActionStatus("Waiting for native executable policy review…");
+    try {
+      setActionStatus(processPolicyStatus(await api.requestProcessPolicy(nodeId, action, subject)));
+    } catch (cause) {
+      setActionStatus(String(cause));
+    } finally {
+      setReviewingPolicy(false);
+    }
+  }
+
+  function policyForRow(action: PolicyAction, row: ProcessDisplayRow) {
+    if (row.start_time_secs === null) return;
+    void changePolicy(action, { kind: "process", target: { pid: row.pid, name: row.name, start_time_secs: row.start_time_secs } });
+  }
+
   return (
     <>
-      <h2 id={titleId}>Processes on this computer</h2>
       <p className="muted small process-inventory-explanation">
         CPU is the share of the whole computer. Memory is resident RAM. Each rate uses the full interval between measurable counter changes.
         {" "}{sample?.io_scope === "all_io" ? "Windows reports all process I/O." : sample ? "This host reports disk I/O." : ""}
@@ -102,10 +176,42 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
       {error && <p role="status" className="muted small">
         {sample ? "Refresh unavailable. Showing the last sample." : "Waiting for a process sample."} {error}
       </p>}
-      {!sample && !error && <p role="status" className="muted small">Reading the local process sample…</p>}
+      {sample && <p className="muted small">
+        {sample.supports_stop
+          ? "Stop opens native review of a fresh process instance. A paired host must confirm its own actions."
+          : "Exact-instance Stop is unavailable on this computer."}
+        {" "}{sample.supports_policy
+          ? "Allow and Block manage the verified executable version on its owning computer. Block checks matching same-account instances while Consilium is open; Undo changes the rule."
+          : "Executable policy enforcement is unavailable on this computer."}
+      </p>}
+      {actionStatus && <p role="status" className="muted small">{actionStatus}</p>}
+      {!!rules.length && (
+        <section className="process-policy-list" aria-label={`Executable policies on ${hostLabel}`}>
+          <h3>Executable policies</h3>
+          {rules.map((rule) => {
+            const subject: PolicySubject = { kind: "rule", key: rule.executable.key, revision: rule.revision };
+            return (
+              <div className="process-policy-rule" key={rule.executable.key}>
+                <div className="process-policy-label">
+                  <strong>{rule.executable.name}</strong>
+                  <span className="muted small">{rule.decision === "block" ? "Block rule" : "Allow rule"} · {rule.executable.key.slice(0, 12)}</span>
+                  {rule.last_enforcement && <span className="muted small">{rule.last_enforcement}</span>}
+                  {rule.decision === "block" && !rule.last_enforcement && sample?.supports_policy && <span className="muted small">Monitoring matching running instances…</span>}
+                </div>
+                <div className="row">
+                  <button type="button" className="btn small" disabled={actionBusy || rule.decision === "allow"} onClick={() => void changePolicy("allow", subject)} aria-label={`Allow ${rule.executable.name} (${rule.executable.key.slice(0, 12)})`}>Allow…</button>
+                  <button type="button" className="btn small danger-hover" disabled={actionBusy || !sample?.supports_policy || rule.decision === "block"} onClick={() => void changePolicy("block", subject)} aria-label={`Block ${rule.executable.name} (${rule.executable.key.slice(0, 12)})`}>Block…</button>
+                  <button type="button" className="btn small" disabled={actionBusy} onClick={() => void changePolicy("undo", subject)} aria-label={`Undo policy for ${rule.executable.name} (${rule.executable.key.slice(0, 12)})`}>Undo…</button>
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      )}
+      {!sample && !error && <p role="status" className="muted small">Reading the process sample from {hostLabel}…</p>}
       {sample && (
-        <div className="process-inventory-scroll" tabIndex={0} role="region" aria-label="Local processes">
-          <table className="process-inventory-table" aria-label="Local process inventory">
+        <div className="process-inventory-scroll" tabIndex={0} role="region" aria-label={`Processes on ${hostLabel}`}>
+          <table className="process-inventory-table" aria-label={`Process inventory on ${hostLabel}`}>
             <thead>
               <tr>
                 {columns.map((column) => (
@@ -121,6 +227,7 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
                     </button>
                   </th>
                 ))}
+                {hasProcessActions && <th scope="col">Actions</th>}
               </tr>
             </thead>
             <tbody>
@@ -138,9 +245,22 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
                     {processStatusLabel(row.status)}
                   </td>
                   <td>{row.start_time_secs === null ? "—" : new Date(row.start_time_secs * 1000).toLocaleString()}</td>
+                  {hasProcessActions && <td>
+                    {row.start_time_secs === null || !row.name ? <span title="This process has no reported start identity">—</span> : <div className="process-row-actions">
+                      {sample.supports_stop && <button type="button" className="btn small danger-hover"
+                        disabled={actionBusy} onClick={() => void stopProcess(row)}
+                        aria-label={`Review stop for ${row.name} (PID ${row.pid}) on ${hostLabel}`}>
+                        {stopping === row.pid ? "Reviewing…" : "Stop…"}
+                      </button>}
+                      {sample.supports_policy && <>
+                        <button type="button" className="btn small" disabled={actionBusy} onClick={() => policyForRow("allow", row)} aria-label={`Review allow for ${row.name} (PID ${row.pid}) on ${hostLabel}`}>Allow…</button>
+                        <button type="button" className="btn small danger-hover" disabled={actionBusy} onClick={() => policyForRow("block", row)} aria-label={`Review block for ${row.name} (PID ${row.pid}) on ${hostLabel}`}>Block…</button>
+                      </>}
+                    </div>}
+                  </td>}
                 </tr>
               ))}
-              {!rows.length && <tr><td colSpan={columns.length} className="muted small">
+              {!rows.length && <tr><td colSpan={columns.length + (hasProcessActions ? 1 : 0)} className="muted small">
                 {sample.processes.length ? "No processes match your search." : "No inspectable processes in this sample."}
               </td></tr>}
             </tbody>

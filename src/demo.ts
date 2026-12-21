@@ -11,6 +11,7 @@ import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, Rul
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
+let demoRemoteProcessGeneration = 0;
 // `scene=build` swaps in a six-AI council building an app together (the README's animated demo).
 // scene=local is the same stepped scene as scene=build with a different cast and script.
 // scene=rules is scene=local with another script: the rule-book check, a check that keeps
@@ -218,7 +219,7 @@ const failed = (from: string, seconds: string, output: string, minutes: number) 
 // `local_focus::hand_over` and `rulebooks::carry_out`.
 function rulesScript(): ChatEvent[] {
   const red = "thread 'sync::tests::peers_agree' panicked at src/sync.rs:88:\nassertion `left == right` failed\n  left: 4\n right: 5\ntest result: FAILED. 3 passed; 1 failed";
-  const online = bev("consilium", "\u2605 Qwen Coder is online and passed the rule-book check (5 of 5). It was given the core rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses.", 0.05, "system");
+  const online = bev("consilium", "\u2605 Qwen Coder is online and passed the rule-book check (7 of 7). It was given its rules and told where the other 14 rule books are, then asked 7 questions about the rules; each answer is checked for the words a right answer uses.", 0.05, "system");
   const ask = bev("human", "@qwen The sync test fails on slow computers. Make `cargo test sync` pass.", 0.3, "message", ["qwen"]);
   const first = bev("qwen", "```bash\ncargo test sync\n```", 0.6);
   const firstRan = failed(first.id, "9.2", red, 0.8);
@@ -409,7 +410,7 @@ function demoRuleBook(name: string, text: string): RuleBook {
     built_in: shipped !== undefined,
     edited: shipped !== undefined && shipped.trimEnd() !== text.trimEnd(),
     on: !demoRuleBooksOff.has(name),
-    always: name === "core",
+    always: name === "core" || name === "local-reliability",
     checklist_chars: rules.reduce((sum, rule) => sum + rule.length + 1, 0),
     lines: text.trimEnd().split("\n").length,
     questions: section("check").filter((line) => line.trim().startsWith("- ") && line.includes("=>")).length,
@@ -437,6 +438,7 @@ export const demoApi = {
       name: "Release Readiness",
       version: "0.1.0",
       description: "Turn release notes and build evidence into a council-reviewed go/no-go checklist.",
+      renderers: [],
       actions: [{
         id: "review",
         name: "Review a release",
@@ -499,6 +501,7 @@ export const demoApi = {
   },
   remove: async () => undefined,
   removeMessage: async () => undefined,
+  prepareRemoveAll: async () => ({ peers: [] }),
   removeAll: async () => listedConversations().length,
   exportMarkdown: async () => "",
   saveMaterial: async () => undefined,
@@ -566,6 +569,21 @@ export const demoApi = {
       { pid: 404, parent_pid: null, name: "System process", start_time_secs: null, cpu_percent: null, cpu_interval_ms: null, memory_bytes: null, io_read_bytes: null, io_write_bytes: null, io_interval_ms: null, status: null },
     ],
   }),
+  remoteProcessInventory: async (nodeId: string): Promise<ProcessInventory> => {
+    if (nodeId !== "demo-node-win") throw new Error("Choose a connected paired computer.");
+    return {
+      generation: ++demoRemoteProcessGeneration,
+      sampled_at_ms: Date.now(),
+      interval_ms: 2000,
+      io_scope: "all_io",
+      processes: [
+        { pid: 101, parent_pid: 4, name: "Consilium.exe", start_time_secs: 1794564001, cpu_percent: 1.5, cpu_interval_ms: 2000, memory_bytes: 153092096, io_read_bytes: 8192, io_write_bytes: 4096, io_interval_ms: 2000, status: "Run" },
+        { pid: 202, parent_pid: 101, name: "ollama.exe", start_time_secs: 1794564101, cpu_percent: 12.8, cpu_interval_ms: 2000, memory_bytes: 1610612736, io_read_bytes: 2048, io_write_bytes: 8192, io_interval_ms: 2000, status: "Run" },
+      ],
+    };
+  },
+  requestProcessStop: async () => ({ state: "failed" as const, detail: "Process actions require the desktop app." }),
+  requestProcessPolicy: async () => ({ state: "failed" as const, detail: "Executable policies require the desktop app." }),
   wifiStatus: async () => ({
     connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
     ethernet: { connected: true, link_mbps: 1000 },
@@ -762,6 +780,8 @@ export const demoApi = {
   recheckChatAutoRun: async (_conversation: string) => undefined,
   switchedOff: async () => [] as string[],
   setAiOn: async () => [] as string[],
+  setLinkedAiOn: async () => undefined,
+  linkedAiSwitches: async () => [],
   setModel: async () => undefined,
   listModels: async () => [],
   unbench: async () => undefined,
@@ -828,7 +848,7 @@ export const demoApi = {
     demoRuleBookSettings = { ...demoRuleBookSettings, depth };
   },
   checkRuleBooks: async () =>
-    "\u2605 Qwen is online and passed the rule-book check (5 of 5). It was given the core rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses.",
+    "\u2605 Qwen is online and passed the rule-book check (7 of 7). It was given its rules and told where the other 14 rule books are, then asked 7 questions about the rules; each answer is checked for the words a right answer uses.",
   localModels: async () => demoLocalModels.map((model) => ({ ...model })),
   setLocalModelHost: async (id: string, host: string | null) => {
     demoLocalModels = demoLocalModels.map((model) => model.id === id ? { ...model, host } : model);
@@ -865,6 +885,7 @@ export const demoApi = {
     })),
   restartApp: async () => undefined,
   setAutoInstallUpdates: async () => undefined,
+  setAutoUpdateAgentClis: async () => undefined,
   stageReleaseUpdate: async () => undefined,
   stressTestLink: async () => [],
   pickModulePackage: async () => null,

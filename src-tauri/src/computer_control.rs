@@ -1,11 +1,37 @@
-//! One-shot, human-approved actions on a selected macOS window.
+//! One-shot, human-approved actions on a selected native window.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::store::Event;
 
 pub const LANG: &str = "computer-control";
-pub const AVAILABLE: bool = cfg!(target_os = "macos");
+pub const AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct ActiveRequest;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ActiveRequest {
+    fn acquire() -> Result<Arc<Self>, String> {
+        if ACTIVE.swap(true, Ordering::AcqRel) {
+            return Err("Finish the current window approval before opening another.".into());
+        }
+        Ok(Arc::new(Self))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -36,7 +62,10 @@ impl Action {
 }
 
 fn single_line(text: &str, limit: usize) -> bool {
-    !text.trim().is_empty() && text.chars().count() <= limit && !text.chars().any(char::is_control)
+    !text.trim().is_empty() && text.chars().count() <= limit && !text.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' |
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
 }
 
 fn parse(code: &str) -> Result<Action, String> {
@@ -150,7 +179,6 @@ pub async fn perform(
     requester: String,
 ) -> Result<String, String> {
     use std::ffi::{CStr, CString};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     unsafe extern "C" {
         fn consilium_control_window(
@@ -162,18 +190,7 @@ pub async fn perform(
         ) -> *mut std::ffi::c_char;
     }
 
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
-    struct ActiveRequest;
-    impl Drop for ActiveRequest {
-        fn drop(&mut self) {
-            ACTIVE.store(false, Ordering::Release);
-        }
-    }
-
-    if ACTIVE.swap(true, Ordering::AcqRel) {
-        return Err("Finish the current window approval before opening another.".into());
-    }
-    let guard = ActiveRequest;
+    let guard = ActiveRequest::acquire()?;
     let (send, receive) = tokio::sync::oneshot::channel();
     window
         .run_on_main_thread(move || {
@@ -216,13 +233,18 @@ pub async fn perform(
         .map_err(str::to_owned)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::perform;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub async fn perform(
     _window: tauri::WebviewWindow,
     _action: Action,
     _requester: String,
 ) -> Result<String, String> {
-    Err("Window control is available on macOS.".into())
+    Err("Window control is available on Windows and macOS.".into())
 }
 
 #[cfg(test)]
@@ -237,6 +259,7 @@ mod tests {
             r#"{"action":"click","x":1,"y":2,"reason":"Click"}"#,
             r#"{"action":"press","control":"","reason":"Open"}"#,
             r#"{"action":"type_text","control":"Search","text":"line\nline","reason":"Type"}"#,
+            r#"{"action":"type_text","control":"Search","text":"safe\u202ehidden","reason":"Type"}"#,
             r#"{"action":"observe","reason":"Inspect","window":5}"#,
         ] {
             assert!(parse(request).is_err(), "{request}");

@@ -63,6 +63,7 @@ export function ProjectVersions({ workspace }: { workspace: string | null }) {
 
   useEffect(() => {
     let live = true;
+    let checking = false;
     setList([]);
     setOpen(false);
     const check = async () => {
@@ -86,11 +87,15 @@ export function ProjectVersions({ workspace }: { workspace: string | null }) {
         }
         return;
       }
+      if (checking) return;
+      checking = true;
       try {
         const found = await invoke<ProjectVersion[]>("project_versions", { workspace });
         if (live) setList(found);
       } catch {
         if (live) setList([]);
+      } finally {
+        checking = false;
       }
     };
     check();
@@ -196,6 +201,7 @@ export function CiBadge({ workspace }: { workspace: string | null }) {
 
   useEffect(() => {
     let live = true;
+    let checking = false;
     const check = async () => {
       if (!workspace) return setList([]);
       if (!IN_APP) {
@@ -208,11 +214,15 @@ export function CiBadge({ workspace }: { workspace: string | null }) {
           ]);
         return;
       }
+      if (checking) return;
+      checking = true;
       try {
         const found = await invoke<CiStatus[]>("ci_status", { workspace });
         if (live) setList(found);
       } catch {
         if (live) setList([]);
+      } finally {
+        checking = false;
       }
     };
     check();

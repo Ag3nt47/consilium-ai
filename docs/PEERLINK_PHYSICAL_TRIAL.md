@@ -1,5 +1,11 @@
 # Windows–Mac PeerLink physical failover trial
 
+## Installed 0.3.84 preflight (2026-12-21 UTC)
+
+Both native apps reported the same connected build 1290 (`8a3fce6913df`). A read-only Windows **Test Connection** against the enrolled Mac authenticated all three configured endpoints without changing the live route. The Ethernet session measured 5 ms round trip and zero waiting outbound messages at the completed test. The alternate authenticated Ethernet endpoint measured 125 ms, the active-address probe measured 8 ms, and the native Bluetooth RFCOMM channel 1 probe completed in 1,273 ms. The current system had no active Windows Wi-Fi IP adapter, so the physical Ethernet-to-Wi-Fi outage leg was not exercised.
+
+A separate 31-sample, 61-second Windows observation during active Council work recorded a mean Consilium process CPU share of 5.31%, peak 18.34%, mean working set 149 MB, and a peak working set of 160.4 MB. The linked inbox grew by about 316 KiB, the replay ledger by about 28 KiB, and the outgoing queue file drained from 82 KiB to an empty serialized queue. These are whole-app observations while provider and command work was active. A controlled same-workload before/after comparison, actual physical cable/radio outage recovery, and simultaneous payload transfer trials remain required for the corresponding performance and failover tasks.
+
 Use the same Consilium build on both computers. Open a dedicated shared chat and keep model runners idle. Perform the outage steps with local access to both computers so you can restore an interface independently of PeerLink.
 
 1. Connect both computers by Ethernet and join a trusted Wi-Fi network on both. In Settings → Linked computers, verify that both peers report connected and have separate Ethernet and Wi-Fi addresses configured. Record the build on each computer.

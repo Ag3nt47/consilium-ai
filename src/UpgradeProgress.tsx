@@ -1,4 +1,5 @@
 import ledger from "../docs/UPGRADE_STATUS.md?raw";
+import selfMaintenancePlan from "../docs/SELF_MAINTENANCE_PLAN.md?raw";
 import { parseUpgradeProgress } from "./upgrade-progress.mjs";
 
 const documents = parseUpgradeProgress(ledger);
@@ -26,6 +27,17 @@ export default function UpgradeProgress() {
           ))}
         </tbody>
       </table>
+      <details className="small upgrade-plan">
+        <summary>Deferred to-do · Autonomous self-maintenance and local continuation</summary>
+        <div className="upgrade-plan-document">
+          {selfMaintenancePlan.trim().split(/\r?\n\r?\n/).map((block, index) => (
+            block.startsWith("# ") ? <h3 key={index}>{block.slice(2)}</h3>
+              : block.startsWith("## ") ? <h4 key={index}>{block.slice(3)}</h4>
+              : block.startsWith("- ") ? <ul key={index}>{block.split(/\r?\n/).map((line, i) => <li key={i}>{line.replace(/^- /, "")}</li>)}</ul>
+              : <p key={index}>{block}</p>
+          ))}
+        </div>
+      </details>
     </details>
   );
 }

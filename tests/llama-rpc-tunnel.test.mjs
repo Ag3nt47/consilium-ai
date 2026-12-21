@@ -566,7 +566,6 @@ test("a failed route cooldown expires and allows a later new stream to use the p
   t.mock.method(performance, "now", () => now);
   const reservation = await targetServer(t);
   const retryPort = reservation.port;
-  await reservation.close();
   const preferred = await targetServer(t, (socket) => socket.pipe(socket));
   const backup = await targetServer(t, (socket) => socket.pipe(socket));
   const backupWorker = await tunnel(t, workerOptions(backup.port));
@@ -574,6 +573,8 @@ test("a failed route cooldown expires and allows a later new stream to use the p
   const client = await tunnel(t, routedClientOptions([
     workerRoute(retryPort), workerRoute(backupWorker.address.port),
   ], { routeCooldownMs: 1000, onEvent: (event) => events.push(event) }));
+  // Reserve the retry endpoint until our other ephemeral listeners are allocated.
+  await reservation.close();
   assert.equal((await exchange(t, client.address.port, Buffer.from("first"))).toString(), "first");
   await tunnel(t, workerOptions(preferred.port, { listen: { host: loopback, port: retryPort } }));
   assert.equal((await exchange(t, client.address.port, Buffer.from("during cooldown"))).toString(), "during cooldown");
@@ -606,10 +607,11 @@ test("route lists are bounded, fully pinned, distinct and unambiguous before lis
 test("the existing single-target client retries immediately for a fresh caller after a failed dial", async (t) => {
   const reservation = await targetServer(t);
   const retryPort = reservation.port;
-  await reservation.close();
-  const client = await tunnel(t, clientOptions(retryPort));
-  await rejectedConnection(t, client.address.port);
   const target = await targetServer(t, (socket) => socket.pipe(socket));
+  const client = await tunnel(t, clientOptions(retryPort));
+  // Release only after both other listeners have obtained distinct ephemeral ports.
+  await reservation.close();
+  await rejectedConnection(t, client.address.port);
   await tunnel(t, workerOptions(target.port, { listen: { host: loopback, port: retryPort } }));
   assert.equal((await exchange(t, client.address.port, Buffer.from("fresh caller"))).toString(), "fresh caller");
   assert.equal(target.accepts, 1);

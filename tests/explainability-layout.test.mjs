@@ -33,9 +33,8 @@ test("the live explainability panel spans the chat and keeps activity rows on on
   assert.match(thinking, /width:\s*fit-content/);
   assert.match(thinking, /max-width:\s*100%/);
   assert.doesNotMatch(text, /overflow:\s*(?:auto|scroll)/);
-  assert.match(lines, /max-block-size:\s*58px/);
-  assert.match(lines, /overflow-y:\s*auto/);
-  assert.match(lines, /overflow-x:\s*hidden/);
+  assert.doesNotMatch(lines, /max-(?:block-size|height):/);
+  assert.doesNotMatch(lines, /overflow(?:-y|-x)?:\s*(?:auto|scroll)|scrollbar-width|overscroll-behavior/);
   assert.match(row, /white-space:\s*nowrap/);
   assert.match(clippedText, /text-overflow:\s*ellipsis/);
   assert.match(rule(".activity-task .typed"), /white-space:\s*inherit/);

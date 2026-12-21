@@ -283,6 +283,10 @@ pub enum Op {
     Drop {
         task: String,
     },
+    Merge {
+        task: String,
+        into: String,
+    },
     Priority {
         task: String,
         priority: Priority,
@@ -291,6 +295,21 @@ pub enum Op {
         task: String,
         effort: Effort,
     },
+}
+
+/// An explicitly numbered local assignment can update only its named tasks. A new title or
+/// merge into an unrelated task needs a new assignment. General backlog work has no number scope.
+pub(crate) fn retain_numbered_ops(ops: &mut Vec<Op>, scope: &HashSet<u32>) -> usize {
+    if scope.is_empty() { return 0; }
+    let before = ops.len();
+    let in_scope = |reference: &str| exact_task_number(reference).is_some_and(|number| scope.contains(&number));
+    ops.retain(|op| match op {
+        Op::Add { .. } => false,
+        Op::Merge { task, into } => in_scope(task) && in_scope(into),
+        Op::Take { task } | Op::Done { task } | Op::Block { task, .. } | Op::Hand { task, .. }
+        | Op::Reopen { task } | Op::Drop { task } | Op::Priority { task, .. } | Op::Effort { task, .. } => in_scope(task),
+    });
+    before - ops.len()
 }
 
 pub fn path(conversations: &Path, _conversation: &str) -> PathBuf {
@@ -1252,6 +1271,10 @@ fn repair_local_replica(stored: &mut StoredBoard) -> Result<bool, String> {
 }
 
 fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
+    load_stored_with(conversations, true)
+}
+
+fn load_stored_with(conversations: &Path, persist_repairs: bool) -> Result<StoredBoard, String> {
     let board_path = path(conversations, "");
     let mut stored = match std::fs::read_to_string(&board_path) {
         Ok(text) => match serde_json::from_str::<StoredBoard>(&text) {
@@ -1284,7 +1307,7 @@ fn load_stored(conversations: &Path) -> Result<StoredBoard, String> {
     trim_replica(&mut stored)?;
     changed |= record_count != stored.records.len();
     rebuild_board(&mut stored);
-    if changed {
+    if changed && persist_repairs {
         save_stored(conversations, &stored)?;
     }
     Ok(stored)
@@ -1371,12 +1394,24 @@ fn legacy_mirror_ids(conversations: &Path) -> HashSet<String> {
 /// originating chat, or none if nothing changed.
 pub fn apply(
     conversations: &Path,
-    _conversation: &str,
+    conversation: &str,
     who: &str,
     ops: &[Op],
 ) -> Result<Option<String>, String> {
+    apply_with_additions(conversations, conversation, who, ops, true).map(|(note, _)| note)
+}
+
+/// A continuation can change its existing work; creating a new independent task requires a
+/// direct human assignment. Decide under the board lock, including implicit title-based adds.
+pub(crate) fn apply_with_additions(
+    conversations: &Path,
+    _conversation: &str,
+    who: &str,
+    ops: &[Op],
+    allow_new: bool,
+) -> Result<(Option<String>, usize), String> {
     if ops.is_empty() {
-        return Ok(None);
+        return Ok((None, 0));
     }
     let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
@@ -1384,28 +1419,155 @@ pub fn apply(
     let board = &mut stored.board;
     let now = crate::store::now_ms();
     let mut said = Vec::new();
+    let mut merges = Vec::new();
+    let mut held = 0;
     for op in ops {
+        let new_task = match op {
+            Op::Add { .. } => true,
+            Op::Take { task } | Op::Done { task } | Op::Block { task, .. } =>
+                clean(task).is_some_and(|reference| board.find(&reference).is_none()),
+            _ => false,
+        };
+        if !allow_new && who != "human" && new_task { held += 1; continue; }
         if let Op::Drop { task } = op {
             if board.find(task).is_some_and(|index| board.can_update(index, who) && board.tasks[index].status != Status::Done) {
                 return Err("Complete this task before removing it from the shared board.".into());
             }
         }
+        if let Op::Merge { task, into } = op {
+            if let Some((source, target)) = board.merge_indexes(who, task, into) {
+                merges.push((board.tasks[source].clone(), board.tasks[target].clone()));
+            }
+        }
         if let Some(note) = board.apply(who, op, now) { said.push(note); }
     }
     if said.is_empty() {
-        return Ok(None);
+        return Ok((None, held));
     }
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
     record_local_changes(&mut stored, &before)?;
     let progress = stored.board.progress();
+    for (source, target) in merges { archive_merge(conversations, &source, &target, who, now)?; }
     save_stored(conversations, &stored)?;
-    Ok(Some(format!(
+    Ok((Some(format!(
         "Tasks: {} {}. {}",
         name(who),
         said.join("; "),
         progress
-    )))
+    )), held))
+}
+
+/// Preserve both records before removing a reviewed duplicate. The normal board transaction
+/// then creates a replica tombstone, so an offline computer cannot restore the duplicate.
+fn archive_merge(conversations: &Path, source: &Task, target: &Task, who: &str, now: u64) -> Result<(), String> {
+    use std::io::Write;
+    let path = conversations.join("network.tasks-merged.jsonl");
+    let record = serde_json::json!({"duplicate": source, "canonical": target, "reviewed_by": who,
+        "reviewed_at_ms": now, "phase": "before_board_commit"});
+    // A save may fail after the evidence has been archived. Retrying the same reviewed records
+    // does not duplicate the archive, and the phase distinguishes evidence from a commit receipt.
+    match std::fs::read_to_string(&path) {
+        Ok(text) if text.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).any(|old|
+            old.get("duplicate") == record.get("duplicate") && old.get("canonical") == record.get("canonical")
+                && old.get("reviewed_by") == record.get("reviewed_by")) => return Ok(()),
+        Ok(_) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut line = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    let mut file = std::fs::OpenOptions::new().create(true).append(true)
+        .open(path).map_err(|e| e.to_string())?;
+    file.write_all(&line).and_then(|_| file.sync_data()).map_err(|e| e.to_string())
+}
+
+/// Only an explicit, unambiguous duplicate marker is eligible for automatic consolidation.
+fn duplicate_reference(note: Option<&str>) -> Option<u32> {
+    let note = note?.trim().to_ascii_lowercase();
+    note.strip_prefix("duplicate of #")?.trim_end_matches('.').parse().ok()
+}
+
+fn exact_task_number(reference: &str) -> Option<u32> {
+    reference.trim().strip_prefix('#')?.parse().ok()
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct TaskAudit {
+    pub done: usize,
+    pub doing: usize,
+    pub blocked: usize,
+    pub todo: usize,
+    /// Equal titles are candidates, not proof: old titles can share a truncated prefix.
+    pub matching_titles: Vec<Vec<u32>>,
+    pub marked_duplicates: Vec<(u32, u32)>,
+    pub other_duplicate_notes: Vec<u32>,
+}
+
+impl TaskAudit {
+    fn from_board(board: &Board) -> Self {
+        let mut titles = BTreeMap::<String, Vec<u32>>::new();
+        let mut marked_duplicates = Vec::new();
+        let mut other_duplicate_notes = Vec::new();
+        for task in &board.tasks {
+            titles.entry(task.title.to_lowercase()).or_default().push(task.id);
+            if let Some(target) = duplicate_reference(task.note.as_deref()) {
+                marked_duplicates.push((task.id, target));
+            } else if task.note.as_deref().is_some_and(|note| note.trim().to_ascii_lowercase().starts_with("duplicate")) {
+                other_duplicate_notes.push(task.id);
+            }
+        }
+        Self {
+            done: board.count(Status::Done), doing: board.count(Status::Doing),
+            blocked: board.count(Status::Blocked), todo: board.count(Status::Todo),
+            matching_titles: titles.into_values().filter(|ids| ids.len() > 1).collect(),
+            marked_duplicates, other_duplicate_notes,
+        }
+    }
+
+    fn prompt_summary(&self, hidden: &HashSet<u32>, reserved: &HashSet<u32>, compact: bool) -> String {
+        let visible = |id: &u32| !hidden.contains(id) && !reserved.contains(id);
+        let limit = if compact { 3 } else { 8 };
+        let mut candidates = self.matching_titles.iter().filter(|ids| ids.iter().all(visible)).take(limit).map(|ids| {
+            ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(" / ")
+        }).collect::<Vec<_>>();
+        candidates.extend(self.marked_duplicates.iter().filter(|(source, target)| visible(source) && visible(target)).take(limit)
+            .map(|(source, target)| format!("#{source} -> #{target}")));
+        candidates.extend(self.other_duplicate_notes.iter().filter(|id| visible(id)).take(limit).map(|id| format!("#{id} (duplicate note)")));
+        if candidates.is_empty() { String::new() } else {
+            format!("\nTask audit candidates: {}. Check both tasks and their evidence. Merge verified duplicates with `TASK: merge #duplicate into #canonical`. For differing titles, the duplicate owner marks `Duplicate of #n.` and the canonical owner or human must confirm the merge. Keep distinct unfinished work.", candidates.join(", "))
+        }
+    }
+}
+
+/// The same read-only audit is available to AIs on demand and is run by the app periodically.
+pub fn audit(conversations: &Path) -> Result<TaskAudit, String> {
+    let _guard = lock_board(conversations)?;
+    Ok(TaskAudit::from_board(&load_stored_with(conversations, false)?.board))
+}
+
+/// Consolidate only identical, already marked redundant, inactive tasks. Revalidate all pairs
+/// under the normal board lock. Ambiguous duplicates remain in the audit for Council review.
+pub fn maintain_duplicates(conversations: &Path) -> Result<Option<String>, String> {
+    let _guard = lock_board(conversations)?;
+    let mut stored = load_stored(conversations)?;
+    let before = stored.board.clone();
+    let now = crate::store::now_ms();
+    let audit = TaskAudit::from_board(&before);
+    let mut notes = Vec::new();
+    let mut merges = Vec::new();
+    for (source, target) in audit.marked_duplicates {
+        let task = format!("#{source}");
+        let into = format!("#{target}");
+        let Some((i, j)) = stored.board.merge_indexes("consilium", &task, &into) else { continue };
+        merges.push((stored.board.tasks[i].clone(), stored.board.tasks[j].clone()));
+        if let Some(note) = stored.board.apply("consilium", &Op::Merge { task, into }, now) { notes.push(note); }
+    }
+    if notes.is_empty() { return Ok(None); }
+    record_local_changes(&mut stored, &before)?;
+    for (source, target) in merges { archive_merge(conversations, &source, &target, "consilium", now)?; }
+    save_stored(conversations, &stored)?;
+    Ok(Some(format!("Tasks: Consilium task review {}. {}", notes.join("; "), stored.board.progress())))
 }
 
 /// Task numbers a Consilium "Tasks:" note reports as newly added ("added #17 ...").
@@ -1538,17 +1700,6 @@ impl Board {
         None
     }
 
-    fn add(
-        &mut self,
-        title: &str,
-        owner: Option<String>,
-        status: Status,
-        who: &str,
-        now: u64,
-    ) -> Option<usize> {
-        self.add_clean(clean(title)?, owner, status, who, now)
-    }
-
     fn add_clean(
         &mut self, title: String, owner: Option<String>, status: Status, who: &str, now: u64,
     ) -> Option<usize> {
@@ -1578,7 +1729,8 @@ impl Board {
         who: &str,
         now: u64,
     ) -> Option<(usize, bool)> {
-        if let Some(i) = self.find(reference) {
+        let cleaned = clean(reference)?;
+        if let Some(i) = self.find(&cleaned) {
             return Some((i, false));
         }
         if reference
@@ -1589,7 +1741,7 @@ impl Board {
         {
             return None;
         }
-        self.add(reference, Some(who.to_string()), status, who, now)
+        self.add_clean(cleaned, Some(who.to_string()), status, who, now)
             .map(|i| (i, true))
     }
 
@@ -1597,17 +1749,56 @@ impl Board {
         who == "human" || self.tasks[index].owner.as_deref().is_none_or(|owner| owner == who)
     }
 
+    /// A merge may remove a redundant record only when the surviving record represents every
+    /// outstanding requirement and the source has no independent blocking evidence.
+    fn merge_indexes(&self, who: &str, task: &str, into: &str) -> Option<(usize, usize)> {
+        let source_id = exact_task_number(task)?;
+        let target_id = exact_task_number(into)?;
+        // Consistent ordering also prevents two connected computers merging A into B and B into A.
+        if source_id <= target_id { return None; }
+        let i = self.tasks.iter().position(|task| task.id == source_id)?;
+        let j = self.tasks.iter().position(|task| task.id == target_id)?;
+        let (source, target) = (&self.tasks[i], &self.tasks[j]);
+        let explicitly_marked = duplicate_reference(source.note.as_deref()) == Some(target_id);
+        let same_title = source.title.to_lowercase() == target.title.to_lowercase();
+        let stable_canonical = !target.note.as_deref().is_some_and(|note| note.trim().to_ascii_lowercase().starts_with("duplicate"));
+        if who == "consilium" {
+            if !same_title || source.status != Status::Blocked || !explicitly_marked || !stable_canonical { return None; }
+        } else if !same_title {
+            // A differently worded task needs an explicit duplicate marker from its owner and
+            // confirmation from the canonical task owner or the human. Never infer equivalence
+            // from title similarity or a note with multiple possible canonical tasks.
+            if source.status != Status::Blocked || !explicitly_marked || !stable_canonical
+                || (who != "human" && target.owner.as_deref() != Some(who)) {
+                return None;
+            }
+        } else if !self.can_update(i, who) { return None; }
+        if source.status == Status::Doing
+            || (source.owner.is_some() && source.owner != target.owner && !explicitly_marked)
+            || source.priority < target.priority || source.effort.weight() > target.effort.weight()
+            || (source.note.is_some() && source.note != target.note && !explicitly_marked)
+            || (source.status != target.status && source.status != Status::Todo && !(source.status == Status::Blocked && explicitly_marked)) {
+            return None;
+        }
+        Some((i, j))
+    }
+
     /// Applies one change; returns what happened, worded for the chat note.
     fn apply(&mut self, who: &str, op: &Op, now: u64) -> Option<String> {
         let (i, verb) = match op {
             Op::Add { title, owner, priority } => {
+                let title = clean(title)?;
+                let normalized = title.to_lowercase();
+                if who != "human" && self.tasks.iter().any(|task| task.title.to_lowercase() == normalized) {
+                    return None;
+                }
                 let owner = owner.clone().filter(|o| !o.is_empty());
                 let status = if owner.is_some() {
                     Status::Doing
                 } else {
                     Status::Todo
                 };
-                let i = self.add(title, owner, status, who, now)?;
+                let i = self.add_clean(title, owner, status, who, now)?;
                 self.tasks[i].priority = *priority;
                 (i, "added")
             }
@@ -1616,7 +1807,7 @@ impl Board {
                 let task = &self.tasks[i];
                 let already_doing =
                     !new && task.status == Status::Doing && task.owner.as_deref() == Some(who);
-                if !self.can_update(i, who) || already_doing {
+                if !self.can_update(i, who) || already_doing || (who != "human" && task.status == Status::Done) {
                     return None;
                 }
                 let t = &mut self.tasks[i];
@@ -1637,13 +1828,16 @@ impl Board {
                 (i, "finished")
             }
             Op::Block { task, note } => {
-                let (i, _) = self.find_or_add(task, Status::Blocked, who, now)?;
-                if !self.can_update(i, who) {
+                let (i, new) = self.find_or_add(task, Status::Blocked, who, now)?;
+                let note = note.as_deref().and_then(clean);
+                let task = &self.tasks[i];
+                if !self.can_update(i, who) || (who != "human" && task.status == Status::Done)
+                    || (!new && task.status == Status::Blocked && task.note == note && task.owner.is_some()) {
                     return None;
                 }
                 let t = &mut self.tasks[i];
                 t.status = Status::Blocked;
-                t.note = note.as_deref().and_then(clean);
+                t.note = note;
                 t.owner.get_or_insert_with(|| who.to_string());
                 (i, "is blocked on")
             }
@@ -1653,7 +1847,9 @@ impl Board {
                 if to.is_empty() {
                     return None;
                 }
-                if !self.can_update(i, who) {
+                let task = &self.tasks[i];
+                if !self.can_update(i, who) || (who != "human" && task.status == Status::Done)
+                    || (task.status == Status::Doing && task.owner.as_deref() == Some(to.as_str()) && task.note.is_none()) {
                     return None;
                 }
                 let t = &mut self.tasks[i];
@@ -1670,11 +1866,9 @@ impl Board {
                     return None;
                 }
                 let t = &mut self.tasks[i];
-                t.status = if t.owner.is_some() {
-                    Status::Doing
-                } else {
-                    Status::Todo
-                };
+                let status = if t.owner.is_some() { Status::Doing } else { Status::Todo };
+                if t.status == status && t.note.is_none() { return None; }
+                t.status = status;
                 t.note = None;
                 (i, "reopened")
             }
@@ -1694,6 +1888,12 @@ impl Board {
                 t.by = who.to_string();
                 t.updated = now;
                 return Some(format!("set #{} {} to {} effort", t.id, t.title, effort.label()));
+            }
+            Op::Merge { task, into } => {
+                let (i, j) = self.merge_indexes(who, task, into)?;
+                let note = format!("merged duplicate #{} {} into #{}", self.tasks[i].id, self.tasks[i].title, self.tasks[j].id);
+                self.tasks.remove(i);
+                return Some(note);
             }
             Op::Priority { task, priority } => {
                 let i = self.find(task)?;
@@ -1854,6 +2054,11 @@ pub fn task_lines(text: &str) -> Vec<Op> {
                 };
                 Op::Priority { task: task.trim().into(), priority }
             }
+            "merge" => {
+                let Some((task, into)) = arg.split_once(" into ") else { continue; };
+                if exact_task_number(task).is_none() || exact_task_number(into).is_none() { continue; }
+                Op::Merge { task: task.trim().into(), into: into.trim().into() }
+            }
             "reopen" | "undo" => Op::Reopen { task },
             "drop" | "remove" | "cancel" => Op::Drop { task },
             _ => continue,
@@ -1913,19 +2118,19 @@ fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<
     reserved: &HashSet<u32>) -> String {
     // A local model works one task at a time: it gets the few actions that needs, in a few words.
     let mut s = String::from(if compact {
-        "\n\nTASK BOARD (shared with the human and the other AIs). Change only a task that is yours or unassigned, \
-one action per line: `TASK: take #n`, `TASK: done #n` (after the work is checked), `TASK: blocked #n - <why>`, `TASK: add <title>`."
+        "\n\nTASK BOARD (shared). Use existing task numbers first. Change your or unassigned tasks: `TASK: take #n`, `TASK: done #n` after checks, `TASK: blocked #n - <why>`, `TASK: add <title>` for direct new work only. Completed tasks stay done."
     } else {
         "\n\nTASK BOARD (shared across chats and linked computers; human-editable). \
-For large work, split independent tasks by files and verification. Take high priority first; change only your or unassigned tasks. Claim once, hand off shared edits, and mark done only after commit and checks. Unfinished tasks remain; only done tasks may be removed. \
+Finish existing tasks by number first. Add distinct work from a direct request. Take high priority first; change your or unassigned tasks. Claim once; mark done after commit and checks. Reopen only verified regressions. Only done tasks may be dropped. \
 One action per line: `TASK: take <title or #n>`, `TASK: done <title or #n>`, `TASK: blocked <#n> - <why>`, \
-`TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: priority <#n> <high|normal|low>`, `TASK: effort <#n> <light|normal|heavy>`, `TASK: drop <#n>`. \
+`TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: reopen <#n>`, `TASK: priority <#n> <high|normal|low>`, `TASK: effort <#n> <light|normal|heavy>`, `TASK: drop <#n>`. \
 Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>` (max 60 chars)."
     });
     if board.tasks.is_empty() {
         s.push_str("\nThe board is empty.");
         return s;
     }
+    s.push_str(&TaskAudit::from_board(board).prompt_summary(hidden, reserved, compact));
     let mut open: Vec<&Task> = board
         .tasks
         .iter()
@@ -2656,6 +2861,109 @@ mod tests {
         assert!(board.apply("human", &changes[0], 7).is_some());
         assert!(board.apply("human", &changes[3], 8).is_some());
         assert!(board.tasks.is_empty());
+    }
+
+    #[test]
+    fn continuation_updates_existing_work_without_creating_new_tasks() {
+        let d = dir();
+        let add = task_lines("TASK: take Existing task");
+        apply(&d, "chat", "gpt", &add).unwrap();
+        let ops = task_lines("TASK: done #1\nTASK: add Optional future feature\nTASK: take Unrequested work");
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, false).unwrap();
+        assert_eq!(held, 2);
+        assert!(note.unwrap().contains("finished #1"));
+        assert_eq!(load(&d, "chat").tasks.len(), 1);
+        assert_eq!(load(&d, "chat").tasks[0].status, Status::Done);
+        assert!(apply_with_additions(&d, "chat", "gpt", &task_lines("TASK: add Newly assigned work"), true).unwrap().0.is_some());
+        assert_eq!(load(&d, "chat").tasks.len(), 2);
+    }
+
+    #[test]
+    fn agent_retries_do_not_duplicate_or_reopen_completed_work() {
+        let mut board = Board::default();
+        let add = Op::Add { title: "Review link".into(), owner: Some("gpt".into()), priority: Priority::Normal };
+        assert!(board.apply("gpt", &add, 1).is_some());
+        assert!(board.apply("gpt", &add, 2).is_none());
+        assert!(board.apply("claude", &Op::Add { title: "  REVIEW   LINK  ".into(), owner: None, priority: Priority::Normal }, 3).is_none());
+        assert!(board.apply("gpt", &Op::Done { task: "#1".into() }, 4).is_some());
+        let completed = board.clone();
+        for op in task_lines("TASK: add Review link\nTASK: take #1\nTASK: blocked #1 - retry\nTASK: hand #1 to @claude") {
+            assert!(board.apply("gpt", &op, 5).is_none());
+            assert_eq!(board, completed);
+        }
+        assert!(board.apply("gpt", &Op::Reopen { task: "#1".into() }, 6).is_some());
+        assert_eq!(board.tasks[0].status, Status::Doing);
+        assert!(board.apply("gpt", &Op::Reopen { task: "#1".into() }, 7).is_none());
+        assert!(board.apply("gpt", &Op::Hand { task: "#1".into(), to: "gpt".into() }, 7).is_none());
+        let blocked = Op::Block { task: "#1".into(), note: Some("Waiting for acceptance".into()) };
+        assert!(board.apply("gpt", &blocked, 7).is_some());
+        assert!(board.apply("gpt", &blocked, 8).is_none());
+        // A human may intentionally add separate work with an identical title.
+        assert!(board.apply("human", &add, 7).is_some());
+        assert_eq!(board.tasks.len(), 2);
+    }
+
+    #[test]
+    fn local_numbered_assignment_cannot_update_unrelated_or_new_tasks() {
+        let mut ops = task_lines("TASK: take #4703\nTASK: done #4753\nTASK: add Optional feature\nTASK: blocked Unrelated title - deferred\nTASK: merge #4703 into #1\nTASK: hand #4703 to @claude");
+        assert_eq!(retain_numbered_ops(&mut ops, &HashSet::new()), 0);
+        assert_eq!(retain_numbered_ops(&mut ops, &HashSet::from([4703])), 4);
+        assert_eq!(ops, task_lines("TASK: take #4703\nTASK: hand #4703 to @claude"));
+    }
+
+    #[test]
+    fn audit_of_legacy_board_does_not_persist_repairs() {
+        let d = dir();
+        let path = path(&d, "c1");
+        let legacy = serde_json::to_vec(&Board { tasks: vec![saved_task(8, "Read-only audit")], next: 8 }).unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        assert_eq!(audit(&d).unwrap().doing, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+    }
+
+    #[test]
+    fn housekeeping_merges_explicit_duplicates_but_preserves_conflicts_and_evidence() {
+        let d = dir();
+        let add = Op::Add { title: "Review link".into(), owner: Some("gpt".into()), priority: Priority::Normal };
+        for _ in 0..4 { apply(&d, "c1", "human", &[add.clone()]).unwrap(); }
+        apply(&d, "c1", "gpt", &task_lines("TASK: blocked #1 - Waiting on acceptance\nTASK: blocked #3 - Independent verification pending")).unwrap();
+        apply(&d, "c1", "human", &task_lines("TASK: hand #2 to @claude")).unwrap();
+        apply(&d, "c1", "claude", &task_lines("TASK: blocked #2 - Duplicate of #1.")).unwrap();
+        let audit = audit(&d).unwrap();
+        assert_eq!(audit.marked_duplicates, vec![(2, 1)]);
+        assert_eq!(audit.matching_titles, vec![vec![1, 2, 3, 4]]);
+        assert!(maintain_duplicates(&d).unwrap().unwrap().contains("merged duplicate #2"));
+        assert!(maintain_duplicates(&d).unwrap().is_none());
+        let board = load(&d, "c1");
+        assert_eq!(board.tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![1, 3, 4]);
+        assert_eq!(board.tasks[0].note.as_deref(), Some("Waiting on acceptance"));
+        assert_eq!(board.tasks[0].owner.as_deref(), Some("gpt"));
+        assert!(apply(&d, "c1", "gpt", &task_lines("TASK: merge #3 into #1\nTASK: merge #4 into #1")).unwrap().is_none());
+        let archive = std::fs::read_to_string(d.join("network.tasks-merged.jsonl")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(archive.trim()).unwrap();
+        assert_eq!(record["duplicate"]["id"], 2);
+        assert_eq!(record["canonical"]["id"], 1);
+    }
+
+    #[test]
+    fn differing_duplicate_titles_need_explicit_canonical_owner_review() {
+        let d = dir();
+        apply(&d, "c1", "claude", &task_lines("TASK: take Link the desktop apps")).unwrap();
+        apply(&d, "c1", "gpt", &task_lines("TASK: take Configure companion application connection\nTASK: take Validate independent reconnect path")).unwrap();
+        apply(&d, "c1", "claude", &task_lines("TASK: blocked #1 - External acceptance pending")).unwrap();
+        apply(&d, "c1", "gpt", &task_lines("TASK: blocked #2 - Duplicate of #1.\nTASK: blocked #3 - Independent acceptance test")).unwrap();
+        assert!(maintain_duplicates(&d).unwrap().is_none(), "different titles are never merged automatically");
+        assert!(apply(&d, "c1", "gpt", &task_lines("TASK: merge #2 into #1")).unwrap().is_none());
+        assert!(apply(&d, "c1", "claude", &task_lines("TASK: merge #3 into #1")).unwrap().is_none());
+        assert!(apply(&d, "c1", "claude", &task_lines("TASK: merge #2 into #1")).unwrap().unwrap().contains("merged duplicate #2"));
+        let board = load(&d, "c1");
+        assert_eq!(board.tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(board.tasks[0].note.as_deref(), Some("External acceptance pending"));
+        let archive = std::fs::read_to_string(d.join("network.tasks-merged.jsonl")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(archive.trim()).unwrap();
+        assert_eq!(record["duplicate"]["title"], "Configure companion application connection");
+        assert_eq!(record["canonical"]["title"], "Link the desktop apps");
+        assert_eq!(record["reviewed_by"], "claude");
     }
 
     #[test]

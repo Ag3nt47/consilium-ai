@@ -7,7 +7,7 @@
 //!   Consilium posts it to the conversation when a local model fails to start or to answer, so the
 //!   other council members see what is wrong and can help.
 //! - Council members act with a line of their own in a reply: `LOCAL_AI: check @id`,
-//!   `LOCAL_AI: start @id`, `LOCAL_AI: force @id` (start even when memory is short),
+//!   `LOCAL_AI: start @id` (force starts require the human's power dialog),
 //!   `LOCAL_AI: stop @id`, `LOCAL_AI: rules @id` (the rule-book check) and `LOCAL_AI: cleanup`.
 //! - `cleanup` frees what is safe to free: memory held by local models nobody is using, and
 //!   Consilium's own leftover temporary files. It never closes the person's apps and never deletes
@@ -182,7 +182,7 @@ impl Findings {
         }
         if let Some(need) = self.needs_mb().filter(|_| self.short_of_memory()) {
             out.push(format!(
-                "Memory is short: it needs about {} and {} is free. `LOCAL_AI: cleanup` frees memory held by idle local models; `LOCAL_AI: force @{id}` starts it anyway (the computer may slow down). The human can also close an app.",
+                "Memory is short: it needs about {} and {} is free. `LOCAL_AI: cleanup` can release idle automatically started models. Retry `LOCAL_AI: start @{id}` once memory is available, or the human can explicitly choose Start anyway in the model's power dialog.",
                 gb(need), gb(self.available_mb)
             ));
         }
@@ -194,8 +194,8 @@ impl Findings {
         }
         if let Some(Err(why)) = &self.test {
             let low = why.to_lowercase();
-            let hint = if ["memory", "oom", "alloc", "killed"].iter().any(|word| low.contains(word)) {
-                format!(" That reads like too little memory: `LOCAL_AI: cleanup`, then `LOCAL_AI: check @{id}` again.")
+            let hint = if ["out of memory", "not enough memory", "insufficient memory", "requires more system memory", "failed to allocate memory"].iter().any(|phrase| low.contains(phrase)) {
+                format!(" The response reported insufficient memory. Recheck available memory and retry `LOCAL_AI: check @{id}` once it is available.")
             } else if low.contains("timed out") || low.contains("timeout") {
                 " It may still be loading, or be too big for this computer: check again in a minute, and if it stays slow let the scout in Local AIs pick a model that fits.".to_string()
             } else {
@@ -581,20 +581,18 @@ pub async fn cleanup(data: &Path, busy: &[String], keep: &[String]) -> Cleaned {
     let in_use = |entry: &CustomAi| keep.contains(&entry.id) || answering(busy, &entry.id);
 
     // Local model servers that are on with nobody using them. Only those Consilium switched on by
-    // itself are its to switch off; `release_if_idle` checks and lets go in one step, so a model
+    // itself are its to switch off; `turn_off_if_auto_idle` checks ownership and busy state before changing power, so a model
     // that starts answering in another conversation meanwhile stays on.
     for entry in locals.iter().filter(|entry| !in_use(entry)) {
         if !(crate::localpower::controlled(&entry.id) && crate::localpower::is_on(&entry.id)) {
             continue;
         }
-        if !crate::auto_power::global().release_if_idle(&entry.id) {
-            if !crate::auto_power::global().is_busy(&entry.id) {
-                cleaned.left_on.push((entry.name.clone(), entry.id.clone()));
-            }
-            continue;
-        }
-        if switch_off(&entry.id).await.is_some() {
+        let id = entry.id.clone();
+        let switched = tokio::task::spawn_blocking(move || crate::localpower::turn_off_if_auto_idle(&id)).await.ok().flatten();
+        if switched.is_some() {
             cleaned.done.push(format!("Turned off {}, which Consilium had switched on and nobody was using. `LOCAL_AI: start @{}` turns it back on.", entry.name, entry.id));
+        } else if !crate::auto_power::global().is_busy(&entry.id) {
+            cleaned.left_on.push((entry.name.clone(), entry.id.clone()));
         }
     }
 
@@ -687,14 +685,12 @@ async fn rule_book_check(entry: &CustomAi, data: &Path) -> String {
     }
 }
 
-/// Carries out `LOCAL_AI:` lines. `favourite` is the favourite local model: when a line switches
-/// it on, it is asked the rule-book check as it comes online.
+/// Carries out `LOCAL_AI:` lines. A running local model is asked the rule-book check when due.
 pub async fn act(
     directives: Vec<Directive>,
     by: &str,
     data: &Path,
     busy: &[String],
-    favourite: Option<&str>,
     stopped: &(dyn Fn() -> bool + Send + Sync),
 ) -> Vec<String> {
     let starting: Vec<String> = directives
@@ -742,14 +738,14 @@ pub async fn act(
                     }
                 }
             },
-            Directive::Start { id, force } => match local_entry(&id) {
+            Directive::Start { id, force: true } => format!("{by} requested a forced start for @{id}. This requires the human's explicit Start anyway confirmation in its local power dialog. No forced start was performed."),
+            Directive::Start { id, force: false } => match local_entry(&id) {
                 Err(why) => why,
                 Ok(entry) => {
-                    let result = crate::localpower::turn_on(&id, force).await;
+                    let result = crate::localpower::turn_on(&id, false).await;
                     let on = matches!(&result, Ok(report) if report.state == "on");
                     let mut note = format!(
-                        "{by} asked to {} {}. {}",
-                        if force { "force-start" } else { "start" },
+                        "{by} asked to start {}. {}",
                         entry.name,
                         crate::localpower::status_note(&entry.name, &result)
                     );
@@ -758,15 +754,18 @@ pub async fn act(
                         let found = examine(&entry, data, true).await;
                         note.push('\n');
                         note.push_str(&found.report(std::env::consts::OS));
-                        // The favourite shows it has read the rules as it comes online.
+                        // Every local model shows it has read the rules as it comes online.
                         let dir = crate::rulebooks::library_dir(data);
-                        if found.runs() && favourite == Some(id.as_str()) && crate::rulebooks::check_due(&dir, &id) {
-                            note.push('\n');
-                            note.push_str(&rule_book_check(&entry, data).await);
+                        if found.runs() && !answering(busy, &id) {
+                            let _asking = crate::auto_power::global().busy(&id);
+                            if let Some(checked) = crate::rulebooks::confirm_online(&id, &dir).await {
+                                note.push('\n');
+                                note.push_str(&checked);
+                            }
                         }
-                    } else if !force && matches!(&result, Ok(report) if report.short_by_mb.is_some()) {
+                    } else if matches!(&result, Ok(report) if report.short_by_mb.is_some()) {
                         note.push_str(&format!(
-                            "\n`LOCAL_AI: cleanup` frees memory held by idle local models; `LOCAL_AI: force @{id}` starts it anyway."
+                            "\nRetry `LOCAL_AI: start @{id}` once memory is available. Only the human can authorize Start anyway in its local power dialog."
                         ));
                     } else {
                         let found = examine(&entry, data, false).await;
@@ -789,8 +788,8 @@ pub fn for_council(locals: &[(String, String)]) -> String {
         "\n\nLOCAL AI CARE\nThe local models in this council ({}) run on this computer and can fail to start or to answer. When that happens \
          Consilium posts a \"Local AI check\" note saying what is wrong and how to fix it: help put it right, then verify. A line of its own in \
          your reply acts: `LOCAL_AI: check @id` tests that the model really answers and posts the result; `LOCAL_AI: start @id` switches it \
-         on; `LOCAL_AI: force @id` starts it even when memory is short; `LOCAL_AI: stop @id` switches it off; `LOCAL_AI: rules @id` asks it the rule-book check and posts \
-         how it answered (the favourite gets it by itself when it comes online); `LOCAL_AI: cleanup` frees memory \
+         on when memory permits; if it is short, wait until resources improve. Only the human can choose Start anyway in its power dialog. `LOCAL_AI: stop @id` switches it off; `LOCAL_AI: rules @id` asks it the rule-book check and posts \
+         how it answered (local models get it by themselves when they come online and the check is due); `LOCAL_AI: cleanup` frees memory \
          held by idle local models and removes Consilium's leftover temporary files (it never closes the human's apps or deletes their files or \
          models). Installing software, pulling a model or deleting one changes the human's computer: post the exact command as a command box \
          or install request and say why.",
@@ -882,8 +881,8 @@ mod tests {
         // Too little memory, and a test that failed for it.
         let tight = Findings { available_mb: 3 * 1024, test: Some(Err("HTTP 500: model requires more system memory".into())), ..ollama("qwen") };
         let report = tight.report("linux");
-        assert!(report.contains("1. Memory is short: it needs about 6.4 GB and 3.0 GB is free. `LOCAL_AI: cleanup` frees memory held by idle local models; `LOCAL_AI: force @qwen` starts it anyway"), "{report}");
-        assert!(report.contains("2. Its server answers, but the model did not answer a test question: HTTP 500: model requires more system memory. That reads like too little memory"));
+        assert!(report.contains("1. Memory is short: it needs about 6.4 GB and 3.0 GB is free. `LOCAL_AI: cleanup` can release idle automatically started models. Retry `LOCAL_AI: start @qwen` once memory is available"), "{report}");
+        assert!(report.contains("2. Its server answers, but the model did not answer a test question: HTTP 500: model requires more system memory. The response reported insufficient memory"));
         let slow = Findings { test: Some(Err("it timed out after 120 s".into())), ..ollama("qwen") };
         assert!(slow.report("linux").contains("let the scout in Local AIs pick a model that fits"));
     }
@@ -944,7 +943,7 @@ mod tests {
         // The server is up but the model fails: its own words are passed on.
         let broken = examine(&entry(server(MODELS, ("500 Internal Server Error", r#"{"error":"model requires more system memory"}"#)).await, "qwen2.5-coder:7b"), &data, true).await;
         assert_eq!(broken.test, Some(Err(r#"HTTP 500: {"error":"model requires more system memory"}"#.to_string())));
-        assert!(broken.report("linux").contains("That reads like too little memory"));
+        assert!(broken.report("linux").contains("The response reported insufficient memory"));
 
         // A model the server does not have is not asked anything.
         let missing = examine(&entry(server(MODELS, ("200 OK", READY)).await, "phi4"), &data, true).await;
@@ -1027,11 +1026,11 @@ mod tests {
         let data = std::env::temp_dir().join(format!("consilium-health-act-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&data).unwrap();
         let lines = || vec![Directive::Start { id: "health-test-none".into(), force: true }, Directive::Cleanup];
-        let notes = act(lines(), "GPT", &data, &[], None, &|| false).await;
+        let notes = act(lines(), "GPT", &data, &[], &|| false).await;
         assert_eq!(notes.len(), 2);
-        assert!(notes[0].starts_with("GPT asked for a clean-up.\nLocal AI clean-up") && notes[1].contains("@health-test-none is not a local model"), "{notes:?}");
-        assert!(act(lines(), "GPT", &data, &[], None, &|| true).await.is_empty());
-        let asked = act(vec![Directive::Rules("health-test-none".into())], "GPT", &data, &[], None, &|| false).await;
+        assert!(notes[0].starts_with("GPT asked for a clean-up.\nLocal AI clean-up") && notes[1].contains("No forced start was performed"), "{notes:?}");
+        assert!(act(lines(), "GPT", &data, &[], &|| true).await.is_empty());
+        let asked = act(vec![Directive::Rules("health-test-none".into())], "GPT", &data, &[], &|| false).await;
         assert!(asked[0].contains("@health-test-none is not a local model"), "{asked:?}");
         std::fs::remove_dir_all(data).unwrap();
         // Registry names are compared as Ollama writes them.
@@ -1048,6 +1047,6 @@ mod tests {
         assert!(due("other-health-test", "qwen", now), "and so is another conversation");
         assert!(due("conv-health-test", "qwen", now + REPORT_EVERY));
         let care = for_council(&[("qwen".into(), "Qwen Coder".into())]);
-        assert!(care.contains("Qwen Coder (@qwen)") && care.contains("`LOCAL_AI: force @id`") && care.contains("never closes the human's apps"));
+        assert!(care.contains("Qwen Coder (@qwen)") && care.contains("Only the human can choose Start anyway") && care.contains("never closes the human's apps"));
     }
 }

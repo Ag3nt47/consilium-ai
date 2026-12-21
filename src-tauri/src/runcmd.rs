@@ -102,6 +102,15 @@ pub fn shell_for(lang: &str) -> Option<Shell> {
     }
 }
 
+/// A closed shell fence can be offered as a command box; a cut-off or non-shell fence cannot.
+pub(crate) fn closed_shell_box(block: &Block) -> bool {
+    block.closed && shell_for(&block.lang).is_some()
+}
+
+pub(crate) fn closed_native_shell_box(block: &Block) -> bool {
+    block.closed && shell_for(&block.lang).is_some_and(|shell| plan(shell, &block.code, std::env::consts::OS).is_ok())
+}
+
 /// The reference line that ties the human's Ran/Denied message to one block.
 pub fn reference(event_id: &str, index: usize) -> String {
     format!("(command ref {event_id}#{index})")
@@ -110,7 +119,7 @@ pub fn reference(event_id: &str, index: usize) -> String {
 /// Whether a human message already ran or denied this block.
 pub fn handled(events: &[Event], event_id: &str, index: usize) -> bool {
     let r = reference(event_id, index);
-    handled_in(
+    crate::cloud_review::command_denied(events, event_id, index) || handled_in(
         events
             .iter()
             .map(|e| (e.sender.as_str(), e.kind.as_str(), e.text.as_str())),
@@ -353,11 +362,14 @@ pub struct Outcome {
 static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 #[derive(Debug)]
-pub struct RunGuard(String);
+pub struct RunGuard {
+    key: String,
+    _cli_lease: Option<std::fs::File>,
+}
 impl Drop for RunGuard {
     fn drop(&mut self) {
         if let Some(set) = RUNNING.lock().unwrap().as_mut() {
-            set.remove(&self.0);
+            set.remove(&self.key);
         }
     }
 }
@@ -373,10 +385,14 @@ pub fn running_keys() -> Vec<String> {
     RUNNING.lock().unwrap().as_ref().map(|set| set.iter().cloned().collect()).unwrap_or_default()
 }
 
-fn claim(key: &str) -> Option<RunGuard> {
+fn claim(key: &str) -> Result<RunGuard, String> {
+    let lease = crate::cli_updates::try_shared().map_err(|_| "AI CLI maintenance is running; retry this command when it finishes")?;
     let mut guard = RUNNING.lock().unwrap();
     let set = guard.get_or_insert_with(HashSet::new);
-    set.insert(key.to_string()).then(|| RunGuard(key.to_string()))
+    if !set.insert(key.to_string()) {
+        return Err("this command is already running".into());
+    }
+    Ok(RunGuard { key: key.to_string(), _cli_lease: lease })
 }
 
 /// Everything that can refuse a block before anything starts.
@@ -403,6 +419,10 @@ pub fn check(block: &Block) -> Result<(), String> {
 /// only runs once someone has looked at it. Each command is read on its own, so text that merely
 /// mentions one (`echo "rm -rf"`, `grep rm`) doesn't count.
 pub fn risky(code: &str) -> Option<&'static str> {
+    risky_with_local_git_review(code, false)
+}
+
+fn risky_with_local_git_review(code: &str, hold_local_git: bool) -> Option<&'static str> {
     let code = strip_prompts(code).to_ascii_lowercase();
     // Downloading a script and running it at once: nothing to look at before it runs.
     for line in code.lines() {
@@ -432,6 +452,12 @@ pub fn risky(code: &str) -> Option<&'static str> {
             "find" if has("-delete") || args.windows(2).any(|w| w[0] == "-exec" && matches!(w[1], "rm" | "rmdir")) => {
                 Some("it deletes the files it finds")
             }
+            "git" if hold_local_git && (args.first() == Some(&"push") || args.first().is_some_and(|arg| arg.starts_with('-')) && has("push")) => {
+                Some("it publishes Git commits or refs")
+            }
+            "git" if hold_local_git && ["checkout", "switch"].iter().any(|verb| {
+                args.first() == Some(verb) || args.first().is_some_and(|arg| arg.starts_with('-')) && has(verb)
+            }) => Some("it switches or creates a Git checkout, so its task and worktree need review"),
             "git" => match args.first().copied() {
                 Some("reset") if has("--hard") || has("--merge") || has("--keep") => Some("it throws away uncommitted work (git reset --hard)"),
                 Some("clean") if flag('f') || has("--force") => Some("it deletes untracked files (git clean)"),
@@ -530,7 +556,18 @@ fn holds_keys(path: &str) -> bool {
 /// administrator boundary or installs software onto the computer: those keep their own one-command
 /// approval, so "Always run" never widens what a Full-capacity AI could already do itself.
 pub fn auto_runnable(block: &Block) -> bool {
-    if check(block).is_err() || without_sudo(&block.code).is_some() || risky(&block.code).is_some() {
+    auto_runnable_with_local_git_review(block, false)
+}
+
+/// Local models leave publishing and checkout switches to human or cloud review even when
+/// their chat uses Auto-run. This prevents a model from creating or switching a branch for
+/// another member's work based on a quoted example or an unrelated task.
+pub(crate) fn local_auto_runnable(block: &Block) -> bool {
+    auto_runnable_with_local_git_review(block, true)
+}
+
+fn auto_runnable_with_local_git_review(block: &Block, hold_local_git: bool) -> bool {
+    if check(block).is_err() || without_sudo(&block.code).is_some() || risky_with_local_git_review(&block.code, hold_local_git).is_some() {
         return false;
     }
     let code = strip_prompts(&block.code);
@@ -616,6 +653,8 @@ async fn run_script(
     check(block)?;
     COMMANDS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _running = CommandRunning;
+    let fallback = tokio_util::sync::CancellationToken::new();
+    let _cli_lease = crate::cli_updates::wait_shared(stop.unwrap_or(&fallback)).await?;
     let shell = shell_for(&block.lang).ok_or("only shell commands can be run")?;
     let plan = plan(shell, &block.code, std::env::consts::OS)?;
     std::fs::create_dir_all(scratch).map_err(|e| format!("couldn't prepare the command: {e}"))?;
@@ -762,8 +801,16 @@ pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Bl
     let (event, block) = source_block(events, event_id, index)?;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}")).ok_or("this command is already running")?;
+    let guard = claim(&format!("{event_id}#{index}"))?;
     Ok((event.clone(), block, guard))
+}
+
+/// Denial holds the same cross-process claim as running, including commands that cannot run.
+pub(crate) fn take_for_review_denial(events: &[Event], event_id: &str, index: usize) -> Result<RunGuard, String> {
+    let (_, block) = source_block(events, event_id, index)?;
+    if !closed_shell_box(&block) { return Err("the pending shell box is not closed".into()); }
+    check_pending(events, event_id, index)?;
+    claim(&format!("{event_id}#{index}"))
 }
 
 fn edited_source<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
@@ -787,7 +834,7 @@ pub(crate) fn take_edited_command(
     block.code = edited_code;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}")).ok_or("this command is already running")?;
+    let guard = claim(&format!("{event_id}#{index}"))?;
     Ok((event.clone(), block, guard))
 }
 
@@ -874,7 +921,7 @@ mod tests {
         let key = "running-keys-test#3";
         let guard = claim(key).expect("first claim");
         assert!(running_keys().iter().any(|k| k == key));
-        assert!(claim(key).is_none(), "a running block can't be claimed twice");
+        assert!(claim(key).is_err(), "a running block can't be claimed twice");
         drop(guard);
         assert!(!running_keys().iter().any(|k| k == key));
     }
@@ -1164,6 +1211,20 @@ mod tests {
         // A box written for another system's shell can't run here, so it never runs on its own.
         let foreign = if cfg!(windows) { "bash" } else { "cmd" };
         assert!(!auto_runnable(&block(foreign, "git status")));
+    }
+
+    #[test]
+    fn local_auto_run_holds_publishing_risky_admin_and_install_commands() {
+        let native = if cfg!(windows) { "powershell" } else { "bash" };
+        let block = |code: &str| Block { lang: native.into(), code: code.into(), closed: true };
+        assert!(local_auto_runnable(&block("git status --short")));
+        assert!(auto_runnable(&block("git push origin work")), "cloud Always-run behavior is unchanged");
+        for code in ["git push origin work", "git -C repo push origin work", "git push --force", "git checkout -b 4703-verify", "git -C repo switch -c task", "git switch existing", "rm -rf build", "sudo ls /", "npm install --global tool"] {
+            assert!(!local_auto_runnable(&block(code)), "local command waits for review: {code}");
+        }
+        assert!(auto_runnable(&block("git checkout -b task")));
+        assert!(local_auto_runnable(&block("git branch --show-current")));
+        assert!(local_auto_runnable(&block("echo git push is for review")));
     }
 
     #[test]

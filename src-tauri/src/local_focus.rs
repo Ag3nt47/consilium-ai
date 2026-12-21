@@ -110,6 +110,8 @@ pub struct Focus {
     seen: HashSet<String>,
     /// The newest of them, for the brief.
     recent: Vec<String>,
+    /// Bounded evidence from this model's newest actual command receipt for the request.
+    latest_receipt: Option<String>,
     /// What this AI has already said about this request, for telling a message sent twice.
     said: HashSet<String>,
     /// The command of this AI that has failed most often for this request without passing since.
@@ -225,13 +227,19 @@ impl Drift {
     }
 }
 
-/// A message that gives this AI work: one the human wrote, or one from another AI that names it.
+/// A message that gives this AI work: a human broadcast or a request addressed to it.
 fn addressed_to(e: &Event, me: &str) -> bool {
     if e.kind != "message" || e.sender == me || e.sender == crate::council::CONSILIUM {
         return false;
     }
     if e.sender == "human" {
-        return crate::completion_audit::is_human_request(e) && !e.text.trim().is_empty();
+        let addressed = if e.to.is_empty() {
+            let mentions = prompt::mentioned_agents(&e.text);
+            mentions.is_empty() || mentions.iter().any(|id| id == me)
+        } else {
+            e.to.iter().any(|id| id == me)
+        };
+        return addressed && crate::completion_audit::is_human_request(e) && !e.text.trim().is_empty();
     }
     e.to.iter().any(|to| to == me) || prompt::mentioned_agents(&e.text).iter().any(|id| id == me)
 }
@@ -297,17 +305,26 @@ fn said(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Actual sends address the selected AI, while `consilium say` adds an unaddressed progress
+/// message. Once a model has a targeted assignment, an unaddressed note is context for that
+/// assignment. Older journals without recipient metadata still have their broadcast fallback.
+fn focus_index(events: &[Event], me: &str) -> Option<usize> {
+    events.iter().rposition(|event| addressed_to(event, me) && (event.sender != "human"
+        || event.to.iter().any(|id| id == me) || prompt::mentioned_agents(&event.text).iter().any(|id| id == me)))
+        .or_else(|| events.iter().rposition(|event| addressed_to(event, me)))
+}
+
 /// The request this AI is answering and what it has done about it, or None when nobody has
 /// asked it for anything.
 pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
-    let at = events.iter().rposition(|e| addressed_to(e, me))?;
+    let at = focus_index(events, me)?;
     let asked = &events[at];
     let task = asked.text.trim().to_string();
     // Only the request right before it: an older one was answered and is no longer the job.
     let earlier = (task.chars().count() <= FOLLOW_UP_CHARS)
-        .then(|| events[..at].iter().rev().find(|e| addressed_to(e, me)))
+        .then(|| focus_index(&events[..at], me))
         .flatten()
-        .map(|e| e.text.trim().to_string())
+        .map(|index| events[index].text.trim().to_string())
         .filter(|before| before.chars().count() > FOLLOW_UP_CHARS);
     let from = if asked.sender == "human" { "the human".to_string() } else { prompt::label(&asked.sender) };
     let round_note = format!("{} (", crate::autocontinue::PREFIX);
@@ -316,7 +333,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         .any(|e| e.sender == crate::council::CONSILIUM && e.via.is_none() && e.text.starts_with(&round_note));
     let mut focus = Focus {
         task, from, earlier, continuing, can_act,
-        acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), said: HashSet::new(), stuck: None,
+        acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), latest_receipt: None, said: HashSet::new(), stuck: None,
         failed_checks: Vec::new(), checked_clean: false,
         mode: Mode::Code, failed: false,
     };
@@ -326,6 +343,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     let mut failing: Vec<Stuck> = Vec::new();
     // Those of them that are Consilium's own checks.
     let mut checks: HashSet<String> = HashSet::new();
+    let mut own_references = HashSet::new();
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
         // What was handed over is no longer this model's to count.
@@ -357,7 +375,9 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         }
         for (index, block) in runcmd::fenced_blocks(&e.text).iter().enumerate() {
             let Some(step) = step_of(block) else { continue };
-            let Some(failed) = ran.get(runcmd::reference(&e.id, index).as_str()) else { continue };
+            let reference = runcmd::reference(&e.id, index);
+            let Some(failed) = ran.get(reference.as_str()) else { continue };
+            own_references.insert(reference);
             match step {
                 Step::Act => {
                     focus.acted = true;
@@ -391,6 +411,11 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             }
         }
     }
+    focus.latest_receipt = events[at + 1..].iter().rev().find_map(|event| {
+        let (header, output, reference) = prompt::command_output(event)?;
+        if !own_references.contains(reference) { return None; }
+        Some(format!("{} {}", clipped(header, 150), clipped(&crate::redact::scrub(output), 280)))
+    });
     focus.failed_checks = failing.iter().filter(|stuck| checks.contains(&stuck.command)).map(|stuck| (stuck.command.clone(), stuck.times)).collect();
     // The one that failed most; of equals, the latest.
     focus.stuck = failing.into_iter().filter(|stuck| stuck.times >= RETRY_WARN).rev().max_by_key(|stuck| stuck.times);
@@ -403,9 +428,27 @@ impl Focus {
         format!("{} {}", self.task, self.earlier.as_deref().unwrap_or_default()).to_lowercase()
     }
 
+    /// A local assignment naming an existing task should keep that board scope through automatic
+    /// continuation. General backlog assignments still use the whole eligible backlog.
+    pub fn explicit_task_numbers(&self) -> HashSet<u32> {
+        let mut numbers = HashSet::new();
+        let mut after_task = false;
+        for word in self.intent().split_whitespace() {
+            let word = word.trim_matches(|ch: char| ch != '#' && !ch.is_alphanumeric());
+            if after_task {
+                if let Some(number) = word.strip_prefix('#').and_then(|n| n.parse::<u32>().ok()) {
+                    numbers.insert(number);
+                    continue;
+                }
+            }
+            after_task = matches!(word, "task" | "tasks");
+        }
+        numbers
+    }
+
     /// Consilium started this round by itself, for the tasks still open on the board.
     pub fn continuing(&self) -> bool {
-        self.continuing
+        self.continuing && self.explicit_task_numbers().is_empty()
     }
 
     /// Whether `reply` reports work finished that Consilium has not checked yet: this AI has
@@ -458,6 +501,18 @@ impl Focus {
             "list files", "file tree", "directory tree", "look around", "look through", "what is in", "what's in",
             "scan the", "map the", "map of",
         ])
+    }
+
+    /// A recursive file lookup is redundant when the assigned request already names the path.
+    fn redundant_file_search(&self, command: &str) -> bool {
+        let command = command.to_ascii_lowercase();
+        let recursive_listing = (command.contains("get-childitem") || command.starts_with("gci ")) && command.contains("-rec");
+        recursive_listing && self.intent().split_whitespace().any(|word| {
+            let path = word.trim_matches(|ch: char| matches!(ch, '`' | '\'' | '"' | ',' | ';' | '(' | ')'));
+            let Some((_, filename)) = path.rsplit_once(['/', '\\']) else { return false; };
+            let filename = filename.trim_end_matches('.');
+            filename.contains('.') && command.contains(filename)
+        })
     }
 
     /// The request itself asks to be asked.
@@ -525,12 +580,14 @@ impl Focus {
         if let Some(earlier) = &self.earlier {
             s.push_str(&format!("\nIt follows up on this earlier request:\n\"\"\"\n{}\n\"\"\"", clipped(earlier, EARLIER_CHARS)));
         }
-        if self.continuing {
+        if self.continuing() {
             s.push_str(
                 "\nConsilium has since started this round by itself because tasks are still open on the task board. If that \
-request is finished, carry on with one task that is yours, or take one nobody owns, and do only that task.",
+request is finished, carry on with one task that is yours, or take one nobody owns by claiming it on the board first. If none is available, say you are waiting.",
             );
             s.push_str("\n- Do that and nothing else. Other tasks, notes and files matter only where it needs them.");
+        } else if self.continuing {
+            s.push_str("\n- This is a continuation of the numbered assignment above. Keep that exact task scope. Use its existing receipts; if it is finished, report the evidence and wait for a new assignment.");
         } else {
             s.push_str("\n- Do that request and nothing else. The task board, notes and other files matter only where it needs them.");
         }
@@ -547,6 +604,9 @@ request is finished, carry on with one task that is yours, or take one nobody ow
             ));
         } else if self.looks > 0 {
             s.push_str("\n- Use the command output above for your next step; don't run the same command again.");
+        }
+        if let Some(receipt) = &self.latest_receipt {
+            s.push_str(&format!("\n- Your latest actual command receipt for this request: {receipt}\nReport what the receipt confirms, and state any remaining check. Future intentions are not evidence."));
         }
         match &self.stuck {
             Some(stuck) if stuck.times >= RETRY_CAP => s.push_str(&format!(
@@ -579,9 +639,11 @@ be run until something has been seen to fail.",
         if self.can_act {
             s.push_str("\n- One step per message: one command box, or the finished answer.");
         }
-        s.push_str(
-            "\n- If it needs something you cannot do here, don't keep trying: write one line starting BEYOND: that says what it needs, and go on to the next task.",
-        );
+        if self.continuing() {
+            s.push_str("\n- If it needs something you cannot do here, don't keep trying: write one line starting BEYOND: that says what it needs, and go on to the next task.");
+        } else {
+            s.push_str("\n- If a capability is missing, name the assigned task and its blocker with BEYOND: once, then wait for the supervisor.");
+        }
         s.push_str("\n- When the request is done, say what you did in a few lines and stop. Don't offer more work.");
         s
     }
@@ -614,7 +676,7 @@ be run until something has been seen to fail.",
             return Some(Drift::Repeat(shown.to_string()));
         }
         if !self.wants_survey() {
-            if let Some((_, _, shown, _)) = looks.iter().find(|(_, survey, _, _)| *survey) {
+            if let Some((_, _, shown, _)) = looks.iter().find(|(_, survey, shown, _)| *survey || self.redundant_file_search(shown)) {
                 return Some(Drift::Survey(shown.to_string()));
             }
         }
@@ -792,10 +854,10 @@ be run until something has been seen to fail.",
                 continue;
             }
             changed |= matches!(step, Some(Step::Act));
-            let Some(Step::Look { keys, survey, .. }) = step else { continue };
+            let Some(Step::Look { keys, survey, shown }) = step else { continue };
             looked += 1;
             let repeat = !changed && self.repeats(keys);
-            let sweep = *survey && !self.wants_survey();
+            let sweep = (*survey || self.redundant_file_search(shown)) && !self.wants_survey();
             if repeat || sweep || (!acts && looked > self.look_limit()) {
                 held.push(index);
                 repeated |= repeat;
@@ -845,6 +907,156 @@ be run until something has been seen to fail.",
             "{out}\n\n[Consilium focus] {count} not run: {why}. Send any message to let this AI keep looking, or tell it which file to work on."
         ))
     }
+}
+
+/// A local model sometimes emits an entire batch of shell command boxes without waiting for a receipt.
+/// A multi-box reply is invalid: remove every closed shell block, including its contents, so no
+/// command from that batch is stored or offered for execution. Preserve all other text verbatim.
+pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(String, usize)> {
+    if !local { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let count = blocks.iter().filter(|block| runcmd::closed_shell_box(block)).count();
+    if count <= 1 {
+        return None;
+    }
+    Some((remove_held_fences(reply, &blocks, runcmd::closed_shell_box), count))
+}
+
+/// A small model may wrap a Consilium directive in a shell fence, for example
+/// `LOCAL_AI: check @qwen` or `TASK: done #123`. Consilium directives are not shell commands.
+/// Hold directive-only boxes; a legitimate script containing quoted directive text or a heredoc
+/// keeps its existing behavior.
+pub(crate) fn hold_local_protocol_boxes(local: bool, reply: &str) -> Option<(String, usize)> {
+    if !local { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let count = blocks.iter().filter(|block| protocol_box(block)).count();
+    (count > 0).then(|| (remove_held_fences(reply, &blocks, protocol_box), count))
+}
+
+fn protocol_box(block: &runcmd::Block) -> bool {
+    const PREFIXES: &[&str] = &["TASK:", "LOCAL_AI:", "REQUEST:", "ADD_AI:", "BEYOND:", "SPECIALIST:", "REMEMBER:", "RULEBOOK:", "WAIT:"];
+    if !runcmd::closed_shell_box(block) || block.code.trim().is_empty() { return false; }
+    block.code.lines().filter(|line| !line.trim().is_empty()).all(|line| {
+        PREFIXES.iter().any(|prefix| store::strip_prefix_ignore_ascii_case(line.trim_start(), prefix).is_some())
+    })
+}
+
+fn remove_held_fences(reply: &str, blocks: &[runcmd::Block], hold: impl Fn(&runcmd::Block) -> bool) -> String {
+    let mut remaining = blocks.iter();
+    let mut out = String::new();
+    let mut open: Option<bool> = None;
+    for line in reply.split_inclusive('\n') {
+        if let Some(held) = open {
+            if !held {
+                out.push_str(line);
+            }
+            if runcmd::fenced_block_end(line) {
+                open = None;
+            }
+        } else {
+            if runcmd::fenced_block_start(line).is_some() {
+                let held = remaining.next().is_some_and(&hold);
+                open = Some(held);
+                if held {
+                    continue;
+                }
+            }
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// An exact authenticated denial belongs to the proposed code, even if a local model copies it
+/// into a new reply. A fresh request from the human can reconsider it. Passive progress notes,
+/// model comments, and other agents' boxes do not grant that permission.
+pub(crate) fn hold_local_denied_commands(local: bool, reply: &str, events: &[Event], me: &str) -> Option<(String, usize)> {
+    if !local { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    if !blocks.iter().any(runcmd::closed_shell_box) { return None; }
+    let direct_request = |event: &Event| event.sender == "human" && addressed_to(event, me);
+    let start = events.iter().rposition(|event| direct_request(event) && (
+        event.to.iter().any(|id| id == me) || prompt::mentioned_agents(&event.text).iter().any(|id| id == me)
+    )).or_else(|| events.iter().rposition(direct_request)).map_or(0, |index| index + 1);
+    let recent = &events[start..];
+    let mut denied = HashSet::new();
+    for event in recent {
+        if event.sender == "human" && event.kind == "message" && event.text.starts_with(crate::autocontinue::DENIED) {
+            if let Some(reference) = event.text.rfind("(command ref ").and_then(|index| event.text.get(index..)) {
+                if let Some(end) = reference.find(')') {
+                    denied.insert(reference[..=end].to_string());
+                }
+            }
+        } else if let Some(receipt) = crate::cloud_review::receipt(event) {
+            if receipt.completed && receipt.action == crate::cloud_review::Action::Deny && receipt.item.kind == crate::cloud_review::Kind::Command {
+                denied.insert(runcmd::reference(&receipt.item.event_id, receipt.item.index));
+            }
+        }
+    }
+    if denied.is_empty() { return None; }
+    let mut denied_boxes = Vec::new();
+    for event in recent.iter().filter(|event| event.sender == me && event.kind == "message" && event.via.is_none()) {
+        denied_boxes.extend(runcmd::fenced_blocks(&event.text).into_iter().enumerate()
+            .filter(|(index, block)| runcmd::closed_shell_box(block) && denied.contains(&runcmd::reference(&event.id, *index)))
+            .map(|(_, block)| block));
+    }
+    let hold = |block: &runcmd::Block| runcmd::closed_shell_box(block) && denied_boxes.iter().any(|old| {
+        runcmd::shell_for(&old.lang) == runcmd::shell_for(&block.lang) && old.code.trim() == block.code.trim()
+    });
+    let count = blocks.iter().filter(|block| hold(block)).count();
+    (count > 0).then(|| (remove_held_fences(reply, &blocks, hold), count))
+}
+
+/// Bare approval words do not describe an action. Keep real questions and explicit human-only
+/// requests unmodified.
+fn bare_request(line: &str) -> bool {
+    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(bare_request_text)
+}
+
+pub(crate) fn bare_request_text(request: &str) -> bool {
+    let bare = request.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_ascii_lowercase();
+    matches!(bare.as_str(), "" | "approve" | "approved" | "deny" | "yes" | "no" | "ok" | "okay" | "proceed" | "continue")
+}
+
+/// Hold a local model's bare requests before they can create an approval card. A bare directive
+/// inside a runnable shell fence invalidates the whole box. Other fenced examples keep their
+/// content with an example label, so legacy text-based request collectors cannot act on it.
+pub(crate) fn hold_bare_local_requests(local: bool, reply: &str) -> Option<(String, usize)> {
+    if !local || !reply.lines().any(bare_request) { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let mut remaining = blocks.iter();
+    let mut out = String::new();
+    let mut open: Option<bool> = None;
+    let mut held = 0;
+    for line in reply.split_inclusive('\n') {
+        if let Some(hold_shell) = open {
+            if bare_request(line) {
+                held += 1;
+                if !hold_shell {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    out.push_str(indent);
+                    out.push_str("Example: ");
+                    out.push_str(line.trim_start());
+                }
+            } else if !hold_shell {
+                out.push_str(line);
+            }
+            if runcmd::fenced_block_end(line) {
+                open = None;
+            }
+        } else if runcmd::fenced_block_start(line).is_some() {
+            let hold_shell = remaining.next().is_some_and(|block| runcmd::closed_shell_box(block) && block.code.lines().any(bare_request));
+            open = Some(hold_shell);
+            if !hold_shell {
+                out.push_str(line);
+            }
+        } else if bare_request(line) {
+            held += 1;
+        } else {
+            out.push_str(line);
+        }
+    }
+    (held > 0).then_some((out, held))
 }
 
 /// The `BEYOND:` line of a reply: the task number it names, if any, and the reason.
@@ -1436,17 +1648,15 @@ pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context, focus: Option<&F
         .collect();
     let others = if others.is_empty() { "the human (@human)".to_string() } else { format!("the human (@human), {}", others.join(", ")) };
     let mut s = format!(
-        "You are {name}, a local AI model in Consilium, a conversation between a human and AI assistants. Also here: {others}. \
-Each message starts with its author's tag, such as [Human].
+        "You are {name}, a local AI model in Consilium. Also here: {others}. Messages have author tags, such as [Human].
 
 Rules for every reply:
 - Write only your own next message, in plain text, with no [Name] tag.
-- Do the newest request addressed to you, and only that. The FOCUS note at the end of the conversation states it.
-- Answer or act. Don't describe what you could do, recap the conversation or restate the request. Keep text to a line \
-or two around a command box: no plans, and no summary of what you are about to do.
+- Follow only the newest request to you in FOCUS. If unassigned, wait unless FOCUS permits claiming an unowned board task.
+- Answer or act. Keep text short around a command box; no plans, recaps or restated requests.
 - Decide small details yourself. Only when you cannot continue without the human, ask on one line starting REQUEST: \
 (they answer with Approve or Deny, so make it a yes-or-no question; start it with [HUMAN_ONLY] when only they know the answer). \
-One request at most; withdraw one you no longer need with WITHDRAW: and its text.
+One request at most; withdraw one you no longer need with WITHDRAW: and its text. Do not repeat a pending request or pretend to approve a command.
 - Use @name to address another participant. Lines tagged [Consilium] are notes from the app: use them, don't answer them.
 - If policy, network or access rules refuse an action, report the reason and stop. Don't retry it or pass it to someone else.
 - If the request needs something you cannot do here (the internet, a tool that isn't installed, a decision only the human \
@@ -1456,25 +1666,24 @@ needs. Consilium passes it to a cloud AI, and you go on with the next task.
         name = prompt::label(me),
     );
     let (shell, read) = if os == "windows" {
-        ("powershell", "Get-Content path\\to\\file | Select-Object -Skip 40 -First 30")
+        ("powershell", "Get-Content and Select-Object -Skip and -First")
     } else {
-        ("bash", "sed -n '41,70p' path/to/file")
+        ("bash", "sed -n with the actual file and line range")
     };
     match ctx.workspace {
         Some(workspace) => {
-            let runs = if auto_run { "by itself, because Auto-run is on in this chat," } else { "when the human clicks Run" };
+            let runs = if auto_run { "by itself when eligible, because Auto-run is on," } else { "when the human clicks Run" };
             s.push_str(&format!(
                 "\n\nWORKING ON THE PROJECT\nYou have no tools of your own. To read, change, build or test anything in {workspace}, \
 post one command alone in a ```{shell} box. It runs there {runs} and its output comes back to you as the next message. \
 A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
-- Go straight to what the request names. Find it with one search, then read only the lines you need (for example {read}). \
-Never list or read the whole project.\n\
-- Never run a read-only command twice: its output is already in the conversation.\n\
+- Read the exact file path when it is supplied (use {read}). Search narrowly only when the file cannot be found. Never survey the whole project.\n\
+- Wait for each command receipt. Never repeat a denied box or copy examples; reuse completed output. Rerun tests only after a change or new request.\n\
 - Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
 Fix what fails before saying it is done.\n\
-- Commit on a branch of your own, named like ai/{me}/fix-login, with a clear message. Leave pushing and merging to the human \
+- Verify the actual repository, current branch and worktree owner before switching or creating a branch. Commit only on your own branch for the real task; never switch another AI's dirty worktree. Leave pushing and merging to the human \
 or an AI with tools.\n\
-- A command that needs administrator rights or installs software waits for the human's approval."
+- Risky, Git-publishing, branch-switching, install and administrator commands wait for review."
             ));
             if auto_run {
                 s.push_str(
@@ -1498,7 +1707,7 @@ rather than guessing."
         s.push_str(prompt::PROJECT_WORKSPACE_GUIDANCE);
     }
     if crate::computer_control::AVAILABLE && about(&["app", "window", "click", "press", "button", "menu", "type ", "control"]) {
-        s.push_str(prompt::COMPUTER_CONTROL_GUIDANCE);
+        s.push_str(&prompt::computer_control_guidance());
     }
     if prompt::may_prepare_offline_update(true, ctx) && about(&["update", "upgrade", "offline"]) {
         s.push_str(prompt::OFFLINE_UPDATE_GUIDANCE);
@@ -1550,6 +1759,133 @@ mod tests {
         format!("```bash\n{command}\n```")
     }
 
+    #[test]
+    fn local_command_batch_holds_all_102_closed_shell_boxes() {
+        let spam = (0..102).map(|index| format!("```bash\ngit push origin branch-{index}\n```"))
+            .collect::<Vec<_>>().join("\n");
+        let (kept, count) = hold_local_command_batch(true, &spam).unwrap();
+        assert_eq!(count, 102);
+        assert!(hold_local_command_batch(false, &spam).is_none(), "cloud replies retain existing behavior");
+        assert!(kept.trim().is_empty());
+        assert!(runcmd::fenced_blocks(&kept).is_empty());
+    }
+
+    #[test]
+    fn local_command_batch_preserves_prose_non_shell_fences_and_cut_off_fences() {
+        let reply = "Before.\r\n```rust\r\nfn main() {}\r\n```\r\n```shell\r\nls\r\n```\r\nMiddle.\n```text\nexample\n```\n```zsh\nwhoami\n```\n```bash\nincomplete";
+        let (kept, count) = hold_local_command_batch(true, reply).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(kept, "Before.\r\n```rust\r\nfn main() {}\r\n```\r\nMiddle.\n```text\nexample\n```\n```bash\nincomplete");
+        assert!(!runcmd::fenced_blocks(&kept).iter().any(|block| block.closed && runcmd::shell_for(&block.lang).is_some()));
+    }
+
+    #[test]
+    fn local_single_command_or_no_command_is_unchanged() {
+        assert_eq!(hold_local_command_batch(true, "Plain text only."), None);
+        assert_eq!(hold_local_command_batch(true, "```text\nexample\n```"), None);
+        assert_eq!(hold_local_command_batch(true, "```bash\nls\n```\n```bash\nincomplete"), None);
+    }
+
+    #[test]
+    fn local_protocol_directives_disguised_as_shell_are_held() {
+        for directive in ["LOCAL_AI: check @qwen", "TASK: done #4703", "REQUEST: May I install this?", "ADD_AI: Gemini"] {
+            let reply = format!("Before.\n```bash\n{directive}\n```\nAfter.");
+            let (kept, count) = hold_local_protocol_boxes(true, &reply).unwrap();
+            assert_eq!(kept, "Before.\nAfter.");
+            assert_eq!(count, 1);
+            assert!(runcmd::fenced_blocks(&kept).is_empty());
+            assert!(store::requests_in(&kept).is_empty());
+            assert!(hold_local_protocol_boxes(false, &reply).is_none());
+        }
+        let mixed_directives = "```powershell\n  task: done #4703\r\n\nLOCAL_AI: check @qwen\n```";
+        let (kept, count) = hold_local_protocol_boxes(true, mixed_directives).unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn local_protocol_guard_keeps_actual_scripts_and_prose_directives() {
+        assert!(hold_local_protocol_boxes(true, "TASK: done #4703\n```bash\nprintf '%s\\n' 'TASK: done #4703'\n```").is_none());
+        assert!(hold_local_protocol_boxes(true, "```bash\ncat <<'EOF'\nTASK: done #4703\nEOF\n```").is_none());
+        assert!(hold_local_protocol_boxes(true, "```text\nLOCAL_AI: check @qwen\n```").is_none());
+        assert!(hold_local_protocol_boxes(true, "```bash\nLOCAL_AI: check @qwen").is_none());
+    }
+
+    #[test]
+    fn a_local_copy_of_an_exact_denied_command_does_not_create_another_box() {
+        let mut request = ev("human1", "human", "Review the exact file for #4703.");
+        request.to.push("qwen".into());
+        let proposed = boxed("git checkout -b 4703-verify");
+        let source = ev("proposal", "qwen", &proposed);
+        let denial = format!("Denied command from Qwen's message.\n{}", runcmd::reference(&source.id, 0));
+        let passive = ev("progress", "human", "The build is progressing.");
+        let mut events = vec![request, source, ev("denied", "human", &denial), passive];
+        let reply = format!("Retrying.\n{proposed}\nWaiting.");
+        assert_eq!(hold_local_denied_commands(true, &reply, &events, "qwen"), Some(("Retrying.\nWaiting.".into(), 1)));
+        assert!(hold_local_denied_commands(false, &reply, &events, "qwen").is_none());
+        assert!(hold_local_denied_commands(true, &reply, &events, "phi").is_none());
+        assert!(hold_local_denied_commands(true, &boxed("git status"), &events, "qwen").is_none());
+        let mut new_request = ev("human2", "human", "Please create that exact task branch now.");
+        new_request.to.push("qwen".into());
+        events.push(new_request);
+        assert!(hold_local_denied_commands(true, &reply, &events, "qwen").is_none());
+    }
+
+    #[test]
+    fn a_completed_cloud_denial_holds_a_local_retry_but_an_ai_claim_does_not() {
+        let proposed = boxed("git checkout -b 4703-verify");
+        let source = ev("proposal", "qwen", &proposed);
+        let receipt = crate::cloud_review::Receipt {
+            invitation: "review".into(),
+            item: crate::cloud_review::Item {
+                event_id: source.id.clone(), index: 0, kind: crate::cloud_review::Kind::Command,
+                digest: crate::cloud_review::source_digest(&source), sender: "qwen".into(),
+            },
+            reviewer: "gpt".into(), action: crate::cloud_review::Action::Deny, completed: true,
+        };
+        let note = format!("Cloud review outcome: {}", serde_json::to_string(&receipt).unwrap());
+        let mut outcome = ev("outcome", crate::council::CONSILIUM, &note);
+        outcome.kind = "system".into();
+        let mut events = vec![source, outcome];
+        assert_eq!(hold_local_denied_commands(true, &proposed, &events, "qwen"), Some((String::new(), 1)));
+        events[1].sender = "gpt".into();
+        assert!(hold_local_denied_commands(true, &proposed, &events, "qwen").is_none());
+    }
+
+    #[test]
+    fn bare_local_requests_are_neutralized_without_changing_real_questions() {
+        let reply = "REQUEST: Approve!\nREQUEST:\nrequest: yes?\nREQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.";
+        let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(kept, "REQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nExample: REQUEST: Approve\n```\nDone.");
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test?", "[HUMAN_ONLY] Install the driver?"]);
+        assert!(hold_bare_local_requests(false, reply).is_none());
+        assert!(hold_bare_local_requests(true, "REQUEST: Approve the installation?").is_none());
+    }
+
+    #[test]
+    fn a_bare_request_in_a_runnable_shell_fence_holds_the_entire_fence() {
+        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test?";
+        let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(kept, "Before.\nREQUEST: May I run the test?");
+        assert!(runcmd::fenced_blocks(&kept).is_empty());
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test?"]);
+        assert!(hold_bare_local_requests(false, reply).is_none());
+    }
+
+    #[test]
+    fn a_local_model_ignores_human_requests_addressed_only_to_another_agent() {
+        let mut own = ev("h1", "human", "Repair the assigned file");
+        own.to = vec!["qwen".into()];
+        let mut other = ev("h2", "human", "Review the release on another computer");
+        other.to = vec!["gpt".into()];
+        assert!(focus(&[other.clone()], "qwen", true).is_none());
+        assert_eq!(focus(&[own, other], "qwen", true).unwrap().task, "Repair the assigned file");
+        let broadcast = ev("h3", "human", "Review this shared task");
+        assert_eq!(focus(&[broadcast], "qwen", true).unwrap().task, "Review this shared task");
+    }
+
     /// The human's request, then each command as its own message from `qwen` with its run report.
     fn worked(task: &str, commands: &[&str]) -> Vec<Event> {
         let mut events = vec![ev("h1", "human", task)];
@@ -1582,6 +1918,40 @@ mod tests {
     }
 
     const TASK: &str = "Fix the off-by-one error in src/pager.rs so the last page is shown";
+
+    #[test]
+    fn targeted_task_survives_passive_notes_and_keeps_its_receipt() {
+        let mut assigned = ev("h1", "human", "Verify existing task #4703 using src-tauri/src/cli_updates.rs. Read only and report the result.");
+        assigned.to = vec!["qwen".into()];
+        let passive = ev("h2", "human", "Operator progress: voice upgrade migration is assigned elsewhere. Keep the Council informed.");
+        let command = ev("q1", "qwen", "```powershell\nGet-Content src-tauri/src/cli_updates.rs\n```");
+        let receipt = ev("r1", "human", "Ran command from Qwen's message (exit 0, succeeded, 1.0 s):\n```text\nfn safe_to_interrupt()\n```\n(command ref q1#0)");
+        let focus = focus(&[assigned, command, receipt, passive], "qwen", true).unwrap();
+        assert_eq!(focus.explicit_task_numbers(), HashSet::from([4703]));
+        assert!(focus.brief().contains("safe_to_interrupt"));
+        assert!(focus.brief().contains("task #4703"));
+        assert!(!focus.brief().contains("voice upgrade migration"));
+        let recursive = "```powershell\nGet-ChildItem -Path . -Recurse -Include cli_updates.rs | Select-Object -First 1\n```";
+        assert!(matches!(focus.review(recursive), Some(Drift::Survey(_))));
+    }
+
+    #[test]
+    fn automatic_round_does_not_expand_a_numbered_local_assignment() {
+        let mut assigned = ev("h1", "human", "Verify existing task #4703 using src-tauri/src/cli_updates.rs. Read only.");
+        assigned.to = vec!["qwen".into()];
+        let mut auto = ev("auto", crate::council::CONSILIUM, "Auto-continue (tasks still open)");
+        auto.kind = "system".into();
+        let scoped = focus(&[assigned, auto.clone()], "qwen", true).unwrap();
+        assert_eq!(scoped.explicit_task_numbers(), HashSet::from([4703]));
+        assert!(!scoped.continuing());
+        assert!(scoped.brief().contains("Keep that exact task scope"));
+        assert!(!scoped.brief().contains("carry on with one task"));
+        let broad = ev("h2", "human", "Continue the remaining work on the shared task board.");
+        let backlog = focus(&[broad, auto], "qwen", true).unwrap();
+        assert!(backlog.explicit_task_numbers().is_empty());
+        assert!(backlog.continuing());
+        assert!(backlog.brief().contains("carry on with one task"));
+    }
 
     #[test]
     fn the_request_is_the_newest_message_that_gives_this_ai_work() {
@@ -1955,7 +2325,9 @@ Shall I proceed with these changes?",
         let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
         let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
         assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
-        assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n '41,70p'"));
+        assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n with the actual file and line range"));
+        assert!(!s.contains("fix-login") && !s.contains("path/to/file"));
+        assert!(s.contains("never switch another AI's dirty worktree"));
         assert!(s.contains("Build with npm run build.") && s.contains("The human prefers small commits"));
         assert!(s.contains("BEYOND:") && f.brief().contains("BEYOND:"));
         for absent in ["Generative materials", "WAIT: ci", "ADD_AI", "Offline Consilium updates", "WORKSPACE: open", "REMEMBER:", "Window control"] {

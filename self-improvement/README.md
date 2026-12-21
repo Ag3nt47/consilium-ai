@@ -15,6 +15,8 @@ How Consilium's AIs (and people) find, log and fix problems in Consilium itself,
 
 Nothing in this folder modifies code, merges, or publishes by itself; those steps always go through a pull request and CI.
 
+The next autonomous idle-maintenance and cloud-to-local continuation work is recorded in the global Settings upgrade ledger and the bundled [deferred self-maintenance plan](../docs/SELF_MAINTENANCE_PLAN.md). The current self-check continues to run as documented above.
+
 ## When to run it
 
 - In CI on a weekly schedule (`.github/workflows/self-check.yml`), which uploads the report; new findings fail the job so they show up on the Actions tab.

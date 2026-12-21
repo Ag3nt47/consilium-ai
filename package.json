@@ -1,7 +1,7 @@
 {
   "name": "consilium",
   "private": true,
-  "version": "0.3.83",
+  "version": "0.3.86",
   "description": "A council of minds: a desktop app where several AIs and a human work in one conversation.",
   "license": "MIT",
   "type": "module",
@@ -30,6 +30,7 @@
     "chat:check": "node scripts/check-human-chat.mjs",
     "chat:watch": "node scripts/check-human-chat.mjs --watch",
     "local:compensate": "node scripts/local-ai-compensate.mjs",
+    "task:audit": "node scripts/task-board-audit.mjs",
     "test": "node --test \"tests/*.test.mjs\""
   },
   "dependencies": {
@@ -37,14 +38,17 @@
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@types/qrcode": "^1.5.6",
+    "mermaid": "12.4.1",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "three": "0.187.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "@types/three": "0.187.0",
     "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^7.0.2",
     "typescript-ast": "npm:typescript@5.9.3",

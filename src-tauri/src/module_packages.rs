@@ -91,6 +91,7 @@ pub struct ModulePackageInspection {
     pub description: String,
     pub connector_adapter: Option<String>,
     pub actions: Vec<String>,
+    pub renderers: Vec<String>,
     pub publisher_id: String,
     pub key_id: String,
     pub key_fingerprint: Option<String>,
@@ -883,6 +884,11 @@ fn inspect_and_prepare(
             .actions
             .into_iter()
             .map(|action| action.name)
+            .collect(),
+        renderers: module
+            .renderers
+            .into_iter()
+            .map(|renderer| renderer.name)
             .collect(),
         publisher_id: pkg.publisher_id,
         key_id: pkg.key_id,

@@ -1,8 +1,9 @@
 //! Authenticated, replay-safe frames shared by every future Mac/Windows peer transport.
 //!
 //! The transport (LAN, Tailscale, Bluetooth or an explicitly configured relay) is deliberately
-//! separate. Every path must authenticate and record the same frame before dispatch, so switching
-//! paths cannot duplicate a chat event or weaken its trust boundary.
+//! separate. Every path authenticates frames before dispatch and records durable event identity,
+//! so switching paths cannot duplicate a chat event or weaken its trust boundary. Live voice
+//! audio is session-scoped and ephemeral, with request identities recorded for replay safety.
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,8 @@ pub const DEFAULT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_MAX_FUTURE_SKEW_MS: u64 = 30 * 1000;
 pub const DEFAULT_LEDGER_ENTRIES: usize = 50_000;
 
-/// Only persisted, inspectable product state crosses devices. Provider-private reasoning is not a
-/// packet kind and must never be represented as activity or chat text.
+/// Product state and explicitly requested live voice frames cross devices. Provider-private
+/// reasoning is not a packet kind and must never be represented as activity or chat text.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PacketKind {
@@ -29,6 +30,8 @@ pub enum PacketKind {
     ReadReceipt,
     Activity,
     ProjectState,
+    /// Live-only voice synthesis and audio transfer; never retained as a chat event.
+    Voice,
     Heartbeat,
     Acknowledgement,
 }

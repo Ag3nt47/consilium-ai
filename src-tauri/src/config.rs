@@ -74,6 +74,9 @@ pub struct Council {
     /// resuming after (see `autoinstall`). On by default, including for existing installs.
     #[serde(default = "yes")]
     pub auto_install_updates: bool,
+    /// Automatically maintain the selected publisher-managed CLI installations when idle.
+    #[serde(default = "yes")]
+    pub auto_update_agent_clis: bool,
     /// Local models get short instructions, the current request restated last, and a check that
     /// sends a drifting reply back once (see `local_focus`). On by default, including for
     /// existing installs.
@@ -134,6 +137,7 @@ impl Default for Council {
             isolate_agents: false,
             auto_run_commands: false,
             auto_install_updates: true,
+            auto_update_agent_clis: true,
             local_focus: true,
             local_checks: true,
             project_memory: true,
@@ -174,6 +178,15 @@ impl Config {
 
     pub fn get(&self) -> Council {
         self.current().clone()
+    }
+
+    /// Read-only, strict lookup for project preview authorization. A missing or malformed
+    /// settings file must not authorize the previously cached default project.
+    pub(crate) fn saved_default_workspace(&self) -> Result<Option<String>, String> {
+        let file = std::fs::File::open(&self.path).map_err(|error| error.to_string())?;
+        let saved: Council = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|error| error.to_string())?;
+        Ok(saved.default_workspace)
     }
 
     pub fn access(&self, agent: &str) -> Access {
@@ -366,6 +379,15 @@ impl Config {
         Ok(next)
     }
 
+    pub fn set_auto_update_agent_clis(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.auto_update_agent_clis = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
     pub fn set_local_focus(&self, on: bool) -> Result<Council, String> {
         let mut c = self.current();
         let mut next = c.clone();
@@ -523,6 +545,9 @@ mod tests {
         assert!(Config::load(p.clone()).get().auto_install_updates, "settings saved before the option existed");
         Config::load(p.clone()).set_auto_install_updates(false).unwrap();
         assert!(!Config::load(p.clone()).get().auto_install_updates, "turning it off sticks");
+        assert!(Config::load(p.clone()).get().auto_update_agent_clis, "CLI updates are independent");
+        Config::load(p.clone()).set_auto_update_agent_clis(false).unwrap();
+        assert!(!Config::load(p.clone()).get().auto_update_agent_clis);
         let _ = std::fs::remove_file(p);
     }
 

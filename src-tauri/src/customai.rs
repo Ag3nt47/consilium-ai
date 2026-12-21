@@ -143,6 +143,12 @@ pub fn slug(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase()
 }
 
+/// Custom AI IDs use the same grammar locally and in authenticated peer messages.
+pub(crate) fn valid_mention_id(id: &str) -> bool {
+    id.len() >= 2 && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && !RESERVED.contains(&id)
+}
+
 fn host_of(url: &str) -> Option<String> {
     reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string))
 }
@@ -185,7 +191,7 @@ fn validate(c: &CustomAi) -> Result<(), String> {
     if n.is_empty() || n.chars().count() > 24 || n.chars().any(|ch| ch.is_control() || "@[]<>`".contains(ch)) {
         return Err("Give it a name of up to 24 characters, without @, brackets or backticks.".into());
     }
-    if c.id.len() < 2 || c.id != slug(&c.id) || RESERVED.contains(&c.id.as_str()) {
+    if !valid_mention_id(&c.id) {
         return Err("The name needs at least two letters or digits, and can't be a word like \"human\" or \"all\".".into());
     }
     if c.model.len() > 120 || c.model.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
@@ -252,6 +258,11 @@ pub fn local_model_capabilities() -> Vec<ModelCapability> {
         .take(MAX_AIS)
         .map(|entry| ModelCapability { agent: entry.id, model: entry.model, runner: runner(&entry.base_url) })
         .collect()
+}
+
+/// Local power cards include providers whose optional model name is blank.
+pub(crate) fn local_power_entries() -> Vec<CustomAi> {
+    load().into_iter().filter(|entry| entry.local && validate(entry).is_ok()).take(MAX_AIS).collect()
 }
 
 pub fn local_models() -> Vec<LocalModel> {

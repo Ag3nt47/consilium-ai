@@ -136,6 +136,12 @@ fn capture_windows_with_image(
     }
 }
 
+/// Exact OS process generation for a local status publication. A reused PID is not proof
+/// that the publishing app still exists.
+pub(crate) fn process_generation(pid: u32) -> Option<String> {
+    capture(pid).ok().flatten().map(|identity| identity.generation)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpectedStartup {

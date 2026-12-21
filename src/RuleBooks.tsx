@@ -40,15 +40,15 @@ const AUDIENCES: { id: RuleBookAudience; label: string }[] = [
 
 const DEPTHS: { id: RuleBookDepth; label: string }[] = [
   { id: "auto", label: "Decide from each model's size" },
-  { id: "core", label: "Core rules only" },
-  { id: "matched", label: "Core rules and the rule books a request is about" },
+  { id: "core", label: "Core and local reliability rules" },
+  { id: "matched", label: "Core, local reliability and matched rule books" },
 ];
 
 /** A change the person asked for while the open rule book has unsaved edits. */
 type Pending = { kind: "open"; name: string } | { kind: "new" } | { kind: "close" };
 
 export function RuleBooks({ conversation, onClose }: {
-  /** The open conversation, where the favourite's check is also posted. */
+  /** The open conversation, where the manual check is also posted. */
   conversation: string | null;
   onClose: () => void;
 }) {
@@ -245,8 +245,7 @@ export function RuleBooks({ conversation, onClose }: {
       >
         <h2 id={title}>Rule books</h2>
         <p className="muted small">
-          The standards your AIs work to, as files you can read and change. The checklist of <strong>core</strong> goes to every local AI with
-          every request. A larger local model also gets the checklist of the rule book its request is about, and any AI can open a whole
+          The standards your AIs work to, as files you can read and change. The enabled <strong>core</strong> and <strong>local-reliability</strong> checklists go to every local AI with every request. A larger local model also gets the checklist of the rule book its request is about, and any AI can open a whole
           rule book when it needs the detail. Cloud AIs may add and change rule books for the local AIs; every change they make is reported
           in the conversation.
         </p>
@@ -373,9 +372,8 @@ export function RuleBooks({ conversation, onClose }: {
           <div className="row">
             <span>
               <span className="agent-favorite-star" aria-hidden="true">{"\u2605"}</span>{" "}
-              {favourite
-                ? <>When <strong>{favourite[1]}</strong>, your favourite local AI, comes online it is asked the check questions in <strong>core</strong>, and Consilium posts how it answered.</>
-                : <>Choose a favourite in Local AIs and it is asked the check questions in <strong>core</strong> each time it comes online.</>}
+              Every local AI is asked the enabled core and reliability check questions when it comes online and the check is due.
+              {favourite && <> Ask <strong>{favourite[1]}</strong>, your favourite, manually below.</>}
             </span>
             {favourite && (
               <button type="button" className="btn ghost small-btn" disabled={checking || off} onClick={() => void check()}>

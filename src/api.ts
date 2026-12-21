@@ -47,16 +47,33 @@ export interface ProjectEntry {
   worktrees: string[];
 }
 
-/** One bounded, read-only project file shown in the in-window Project Workspace. */
+/** One bounded project file shown in the in-window Project Workspace. */
 export interface ProjectWorkspacePreview {
   path: string;
   name: string;
-  kind: "html" | "markdown" | "image" | "svg" | "code";
-  /** Text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific custom-protocol origin. */
+  workspace_root: string;
+  kind: "html" | "markdown" | "mermaid" | "model" | "step" | "module" | "image" | "svg" | "code";
+  /** Editable text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific protocol origin. */
   content: string;
   url: string | null;
+  /** Hash of this file alone, used to reject saves over a newer AI or external edit. */
+  file_revision: string;
+  /** Live-preview revision; HTML includes nearby site assets. */
   revision: string;
   size: number;
+}
+
+export type ProjectWorkspaceSaveResult =
+  | { status: "saved"; preview: ProjectWorkspacePreview }
+  | { status: "conflict"; current: ProjectWorkspacePreview };
+
+export interface ProjectWorkspaceSyncNotice {
+  conversation: string;
+  path: string;
+  name: string;
+  computer: string;
+  revision: string;
+  omitted: number;
 }
 
 /** A workflow a local module can launch through the ordinary council conversation. */
@@ -66,6 +83,17 @@ export interface ModuleAction {
   description: string;
   prompt: string;
   files: ModuleFiles | null;
+}
+
+/** Sandboxed, declarative renderer contributed by an installed Module manifest. */
+export interface ModuleRenderer {
+  id: string;
+  name: string;
+  description: string;
+  format: "sandboxed-html";
+  extensions: string[];
+  /** Signed inline document; it receives file bytes by postMessage in an opaque-origin iframe. */
+  document: string;
 }
 
 export interface ModuleConnectorStatus {
@@ -105,6 +133,7 @@ export interface ModulePackageInspection {
   description: string;
   connector_adapter: string | null;
   actions: string[];
+  renderers: string[];
   publisher_id: string;
   key_id: string;
   key_fingerprint: string | null;
@@ -141,6 +170,7 @@ export interface InstalledModule {
   connector?: ModuleConnectorStatus | null;
   package?: InstalledModulePackage | null;
   builtin?: boolean;
+  renderers: ModuleRenderer[];
   actions: ModuleAction[];
 }
 
@@ -219,7 +249,7 @@ export interface RuleBooksOverview {
   audience: RuleBookAudience;
   depth: RuleBookDepth;
   books: RuleBook[];
-  /** The favourite local AI, which is asked the rule-book check: its id and name. */
+  /** The favourite local AI for a manual rule-book check: its id and name. */
   favourite: [string, string] | null;
 }
 
@@ -270,7 +300,8 @@ export type TaskOp =
   | { op: "reopen"; task: string }
   | { op: "priority"; task: string; priority: TaskPriority }
   | { op: "effort"; task: string; effort: TaskEffort }
-  | { op: "drop"; task: string };
+  | { op: "drop"; task: string }
+  | { op: "merge"; task: string; into: string };
 
 export type Sender = "human" | "gpt" | "claude" | string;
 
@@ -294,6 +325,8 @@ export interface ChatEvent {
   seen?: string[];
   /** Transport or bridge the message arrived through (e.g. "Signal"), if not sent directly in-app. */
   via?: string | null;
+  /** Canonical origin identity for a message or receipt imported from a linked computer. */
+  source_event?: string | null;
 }
 
 /** A file attached to a message; Consilium keeps its own copy in the conversation's folder. */
@@ -365,6 +398,8 @@ export interface Council {
   auto_run_commands?: boolean;
   /** A newer staged build installs by itself and Consilium restarts into it (on unless turned off). */
   auto_install_updates?: boolean;
+  /** Keep recognized publisher-managed AI CLIs current and restart when idle. */
+  auto_update_agent_clis?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
@@ -566,7 +601,7 @@ export interface SystemPressure {
   agents?: Record<string, number>;
 }
 
-/** Read-only local process sample from the existing host pressure sampler. */
+/** Read-only process sample from the selected computer's pressure sampler. */
 export interface ProcessInventoryRow {
   pid: number;
   parent_pid: number | null;
@@ -586,8 +621,33 @@ export interface ProcessInventory {
   sampled_at_ms: number;
   interval_ms: number | null;
   io_scope: "all_io" | "disk_io";
+  /** An older or unsupported host omits this capability. */
+  supports_stop?: boolean;
+  supports_policy?: boolean;
+  policy_rules?: ExecutablePolicyRule[];
   processes: ProcessInventoryRow[];
 }
+
+export type ProcessTarget = Pick<ProcessInventoryRow, "pid" | "name"> & { start_time_secs: number };
+export type ProcessStopResult =
+  | { state: "stop_result"; outcome: "stopped" | "stop_requested"; receipt_id: string }
+  | { state: "declined" }
+  | { state: "failed"; detail: string };
+
+export type PolicyDecision = "allow" | "block";
+export type PolicyAction = PolicyDecision | "undo";
+export interface ExecutablePolicyRule {
+  executable: { key: string; name: string };
+  decision: PolicyDecision;
+  previous: PolicyDecision | null;
+  revision: number;
+  last_enforcement: string | null;
+}
+export type PolicySubject = { kind: "process"; target: ProcessTarget } | { kind: "rule"; key: string; revision: number };
+export type ProcessPolicyResult =
+  | { state: "policy_result"; rule: ExecutablePolicyRule | null; receipt_id: string }
+  | { state: "declined" }
+  | { state: "failed"; detail: string };
 
 /** Wi-Fi link quality for the sidebar bar; percent is 0-100 (red below 25, green above 75). */
 export interface WifiStatus {
@@ -596,6 +656,7 @@ export interface WifiStatus {
   rssi_dbm?: number | null;
   link_mbps?: number | null;
   ethernet?: { connected: boolean; link_mbps?: number | null } | null;
+  recovery_detail?: string;
 }
 
 /** Authenticated capacity report from one linked computer. */
@@ -698,6 +759,9 @@ export type LinkPeer = {
   /** Known candidate routes (wired Ethernet, Wi-Fi, direct cable) for failover. */
   addrs: string[];
 };
+
+/** Last host-confirmed result of a linked per-chat switch, or null while pending. */
+export type LinkedAiSwitchState = { node: string; agent: string; on: boolean; id: string; applied: boolean | null; needs_new_request?: boolean };
 
 export type LanNote = { id: string; source: string; text: string; sent_at: number };
 
@@ -900,7 +964,9 @@ const appApi = {
   tokenUsage: (id: string, dayStart: number) => invoke<TokenUsageReport>("token_usage_report", { id, dayStart }),
   rename: (id: string, title: string) => invoke<Conversation>("rename_conversation", { id, title }),
   remove: (id: string) => invoke<void>("delete_conversation", { id }),
-  removeAll: () => invoke<number>("delete_all_conversations"),
+  prepareRemoveAll: (operationId: string) =>
+    invoke<{ peers: { id: string; name: string }[] }>("prepare_delete_all_conversations", { operationId }),
+  removeAll: (operationId: string) => invoke<number>("delete_all_conversations", { operationId }),
   /** Deletes one of the human's messages: the AIs stop seeing it and unfinished tasks it started are dropped. */
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
@@ -984,6 +1050,7 @@ const appApi = {
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
+  setAutoUpdateAgentClis: (on: boolean) => invoke<void>("set_auto_update_agent_clis", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
   /** Builds made and installed while offline, retained until their exact commits reach a PR. */
@@ -991,9 +1058,31 @@ const appApi = {
   requestPeerUpdate: () => invoke<number>("request_peer_update"),
   /** One level of folders in the workspace (`path` omitted: its top level), for the project chooser. */
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
-  projectWorkspacePreview: (id: string, path: string) =>
-    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path }),
-  pickWorkspaceFile: async (workspace: string): Promise<string | null> => {
+  projectWorkspacePreview: (id: string, path: string, expectedWorkspace: string) =>
+    invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path, expectedWorkspace }),
+  projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
+    invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
+  projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
+    invoke<string>("project_workspace_stage_html_draft", { id, path, content, expectedRoot, previewToken }),
+  projectWorkspaceReleaseHtmlDraft: (previewToken: string, nonce: string) =>
+    invoke<void>("project_workspace_release_html_draft", { previewToken, nonce }),
+  projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
+    invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
+  projectWorkspaceModuleGuard: (name: string) =>
+    invoke<{ supported: boolean; ready: boolean }>("project_workspace_module_guard", { name }),
+  projectWorkspaceModuleSource: (name: string, document: string) =>
+    invoke<string>("project_workspace_module_source", { name, document }),
+  projectWorkspaceReleaseModule: (name: string) =>
+    invoke<void>("project_workspace_release_module", { name }),
+  pickWorkspaceFile: async (workspace: string, moduleExtensions: string[] = []): Promise<string | null> => {
+    const extensions = [...new Set([
+      "html", "htm", "md", "markdown", "mdx", "mmd", "mermaid", "stl", "gltf", "glb", "step", "stp",
+      "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
+      "txt", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "css", "scss", "less", "js", "mjs", "cjs", "jsx",
+      "ts", "tsx", "rs", "py", "rb", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "sh", "bash",
+      "zsh", "fish", "ps1", "cmd", "bat", "sql", "graphql", "vue", "svelte", "ini", "conf", "log", "diff", "patch",
+      ...moduleExtensions.map((value) => value.toLowerCase().replace(/^\./, "")).filter(Boolean),
+    ])];
     const r = await openDialog({
       multiple: false,
       directory: false,
@@ -1001,12 +1090,7 @@ const appApi = {
       title: "Open a project file in the workspace",
       filters: [{
         name: "Workspace previews",
-        extensions: [
-          "html", "htm", "md", "markdown", "mdx", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico",
-          "txt", "json", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv", "css", "scss", "less", "js", "mjs", "cjs", "jsx",
-          "ts", "tsx", "rs", "py", "rb", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "sh", "bash",
-          "zsh", "fish", "ps1", "cmd", "bat", "sql", "graphql", "vue", "svelte", "ini", "conf", "log", "diff", "patch",
-        ],
+        extensions,
       }],
     });
     return typeof r === "string" ? r : null;
@@ -1085,6 +1169,8 @@ const appApi = {
   setMember: (agent: string, member: boolean) => invoke<void>("set_member", { agent, member }),
   /** Switches an AI on or off in one conversation; returns the AIs now off there. */
   setAiOn: (conversation: string, agent: string, on: boolean) => invoke<string[]>("set_ai_on", { conversation, agent, on }),
+  setLinkedAiOn: (conversation: string, peerNode: string, agent: string, on: boolean) => invoke<void>("set_linked_ai_on", { conversation, peerNode, agent, on }),
+  linkedAiSwitches: (conversation: string) => invoke<LinkedAiSwitchState[]>("linked_ai_switches", { conversation }),
   setChatAutoRun: (conversation: string, on: boolean) => invoke<boolean>("set_chat_auto_run", { conversation, on }),
   chatAutoRun: (conversation: string) => invoke<boolean>("chat_auto_run", { conversation }),
   /** Replays pending ordinary local requests after an Auto-run wake-up race. */
@@ -1141,6 +1227,9 @@ const appApi = {
   systemPressure: () => invoke<SystemPressure>("system_pressure"),
   /** Reads the latest local process sample without starting another OS process scan. */
   processInventory: () => invoke<ProcessInventory>("process_inventory"),
+  remoteProcessInventory: (nodeId: string) => invoke<ProcessInventory>("remote_process_inventory", { nodeId }),
+  requestProcessStop: (nodeId: string | null, target: ProcessTarget) => invoke<ProcessStopResult>("request_process_stop", { nodeId, target }),
+  requestProcessPolicy: (nodeId: string | null, action: PolicyAction, subject: PolicySubject) => invoke<ProcessPolicyResult>("request_process_policy", { nodeId, action, subject }),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
@@ -1227,6 +1316,12 @@ export function onConversationSyncChanged(fn: () => void): Promise<UnlistenFn> {
   return listen("conversation-sync-changed", fn);
 }
 
+/** A linked cleanup removed these local conversation IDs. */
+export function onConversationsCleared(fn: (conversations: string[]) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<string[]>("consilium://conversations-cleared", (event) => fn(event.payload));
+}
+
 /** The startup inbox replay finished; payload is the ids of the conversations it added to. */
 export function onInboxReplayed(fn: (conversations: string[]) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
@@ -1236,6 +1331,12 @@ export function onInboxReplayed(fn: (conversations: string[]) => void): Promise<
 export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ChatEvent[]>("consilium://history", (msg) => fn(msg.payload));
+}
+
+/** A linked computer opened or refreshed one bounded attachment-style workspace copy. */
+export function onProjectWorkspaceSync(fn: (notice: ProjectWorkspaceSyncNotice) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => {});
+  return listen<ProjectWorkspaceSyncNotice>("consilium://workspace", (msg) => fn(msg.payload));
 }
 
 export type DeletedMessage = { conversation: string; id: string };
