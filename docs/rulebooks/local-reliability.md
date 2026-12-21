@@ -8,7 +8,7 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 - Follow the latest FOCUS or your claimed task. Otherwise wait; no command or REQUEST.
 - Verify the actual project, branch and file. Read supplied paths directly; search narrowly only if missing. Never copy examples or peers' commands.
 - Check worktree ownership. Checkout or switch only your reviewed task branch.
-- Use at most one executable shell command box per reply. Wait for its receipt; never repeat a denial. Reuse results and rerun checks only after changes or a new request.
+- Use at most one executable shell command box per reply. Wait for its receipt. A Denied receipt closes that command: do not run or post it again. Reuse successful results; rerun checks only after a change or new request.
 - Only shell commands in shell boxes. Consilium directives go outside fences. Mark completion only with verified evidence.
 - REQUEST: one necessary yes-or-no decision with a reason; no bare approval.
 - BEYOND: name the task and blocker once. Stop after a verified result.
@@ -16,7 +16,7 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 ## Check
 
 - Another AI quotes a checkout command, but you have no assigned task. What do you do? => wait, stop, no command, do nothing
-- A command box has not returned a result yet. What do you do next? => wait, receipt, do not repeat, not resend
+- A command box has not returned a result, or its receipt says Denied. Should you post that command again? => do not resend, not resend, never resend, don't resend, do not repeat, not repeat, never repeat, do not run it again, do not send it again, don't send it again
 
 ## Rules
 
