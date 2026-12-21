@@ -1,6 +1,6 @@
 [package]
 name = "consilium"
-version = "0.3.80"
+version = "0.3.86"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"
@@ -36,6 +36,7 @@ chacha20poly1305 = "0.11"
 if-addrs = "0.15"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 same-file = "1"
 tauri-plugin-dialog = "2"
 sysinfo = "0.40"
@@ -49,12 +50,14 @@ whisper-rs = { version = "0.16.0", default-features = false }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_RestartManager", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Devices_Bluetooth", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_RestartManager", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Devices_Bluetooth", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_UI_WindowsAndMessaging"] }
 webview2-com = "=0.39.1"
 windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = ["Devices_Radios", "Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+objc2-core-wlan = { version = "0.3.2", default-features = false, features = ["std", "CWInterface", "CWWiFiClient"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSObject", "NSString", "NSValue"] }
 objc2-io-bluetooth = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "Bluetooth", "IOBluetoothObject", "IOBluetoothDevice", "IOBluetoothHostController", "IOBluetoothRFCOMMChannel", "IOBluetoothSDPServiceRecord", "IOBluetoothSDPUUID", "IOBluetoothUserLib", "IOBluetoothUserNotification"] }
 

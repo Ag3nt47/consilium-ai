@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -33,6 +33,7 @@ Usage:
   consilium stop [options]           stop the AIs in a conversation (here or in the app)
   consilium status                   the council: who is in it, signed in, access
   consilium check                    one tiny test message to every AI (uses a little allowance)
+  consilium task-audit               review the shared task ledger and duplicate candidates (JSON)
   consilium install-cli              install this `consilium` command for your terminal
   consilium watchdog-signal setup    set up the private Signal restart group (Windows)
   consilium watchdog-signal commands post the Watchdog command list to Signal
@@ -440,6 +441,14 @@ pub fn main(args: Vec<String>) -> i32 {
             print(&format!("consilium {}\n", env!("CARGO_PKG_VERSION")));
             return 0;
         }
+        "task-audit" => {
+            if args.len() != 1 { return fail("task-audit does not take arguments"); }
+            let Some(data) = crate::data_dir() else { return fail("couldn't find this computer's app data folder") };
+            return match crate::tasks::audit(&data.join("conversations")).and_then(|audit| serde_json::to_string_pretty(&audit).map_err(|e| e.to_string())) {
+                Ok(report) => { print(&format!("{report}\n")); 0 }
+                Err(error) => fail(&error),
+            };
+        }
         "install-cli" => {
             return match install() {
                 Ok(i) => {
@@ -543,6 +552,7 @@ fn conversation(engine: &Engine, o: &Opts) -> Result<ConversationMeta, String> {
 fn set_folder(engine: &Engine, id: &str, folder: &str) -> Result<ConversationMeta, String> {
     let f = folder.trim();
     let clear = f.is_empty() || f.eq_ignore_ascii_case("none");
+    let _lock = crate::project_workspace::lock_edits(&engine.data)?;
     engine.store.set_workspace(id, if clear { None } else { Some(f) })
 }
 
@@ -689,10 +699,13 @@ async fn status(engine: &Arc<Engine>, conversation: Option<&str>, p: Paint) -> R
         None => conversations.into_iter().next(),
     };
     let council = engine.config.get();
+    let gui_power = crate::local_power_status::read(&engine.data);
+    let switched_off = conversation.as_ref().map(|c| engine.switched_off(&c.id)).unwrap_or_default();
     let mut tasks = tokio::task::JoinSet::new();
     for a in agents::all().into_iter() {
         let (member, access) = (engine.config.is_member(a.id), engine.config.access(a.id));
-        tasks.spawn(agents::status(a, member, access));
+        let observed = gui_power.as_ref().and_then(|snapshot| snapshot.observed(a));
+        tasks.spawn(agents::status_for_cli(a, member, access, observed));
     }
     let mut infos = Vec::new();
     while let Some(Ok(i)) = tasks.join_next().await {
@@ -705,12 +718,24 @@ async fn status(engine: &Arc<Engine>, conversation: Option<&str>, p: Paint) -> R
     for i in &infos {
         let state = if i.available {
             p.c("32", "ready")
+        } else if i.local_model {
+            match i.local_power.as_deref() {
+                Some("off") => p.c("2", "off"),
+                Some("starting") => p.c("33", "starting"),
+                Some("unknown") => p.c("33", "power unknown"),
+                Some("on") => p.c("33", "on, model not ready"),
+                _ => p.c("33", "local model not ready"),
+            }
         } else if i.path.is_some() {
             p.c("33", "not signed in")
         } else {
             p.c("2", "not installed")
         };
-        let role = if i.member { format!("member, {:?} access", i.access).to_lowercase() } else { "not in the council".into() };
+        let mut role = if i.member { format!("member, {:?} access", i.access).to_lowercase() } else { "not in the council".into() };
+        if switched_off.contains(&i.id) { role.push_str(", stopped in this chat"); }
+        if let Some(model) = i.version.as_ref().filter(|_| i.local_model) {
+            role.push_str(&format!(", model {model}"));
+        }
         print(&format!("  {:<8} {state}  {}\n", i.name, p.c("2", &role)));
         if !i.available && !i.hint.is_empty() && i.member {
             print(&p.c("2", &format!("           {}\n", i.hint)));
@@ -718,7 +743,6 @@ async fn status(engine: &Arc<Engine>, conversation: Option<&str>, p: Paint) -> R
     }
     // Plan usage: the model in use and the AI's whole plan, with reset times.
     let snapshot = crate::usage::refresh(engine).await;
-    let switched_off = conversation.map(|c| engine.switched_off(&c.id)).unwrap_or_default();
     let now = now_ms();
     let members = crate::usage::status_members(&council.members, &switched_off, &snapshot, |id| {
         infos.iter().any(|info| info.id == id && info.available)
@@ -1125,7 +1149,7 @@ mod tests {
     }
 
     fn meta(id: &str, title: &str) -> ConversationMeta {
-        ConversationMeta { id: id.into(), title: title.into(), title_version: None, created: 0, updated: 0, workspace: None }
+        ConversationMeta { id: id.into(), title: title.into(), title_version: None, created: 0, mirrored_at: None, updated: 0, workspace: None }
     }
 
     #[test]

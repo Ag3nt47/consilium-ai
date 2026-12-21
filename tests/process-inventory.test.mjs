@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   createProcessInventoryReader, processIoRate, processRowsWithRecentCpu, processStatusLabel,
-  rememberProcessSample, selectProcessRows,
+  processPolicyStatus, processStopStatus, rememberProcessSample, selectProcessRows,
 } from "../src/process-inventory.mjs";
 
 function row(pid, fields = {}) {
@@ -40,6 +40,20 @@ test("search uses parent PID and OS status and only a zombie is labelled defunct
   assert.equal(processStatusLabel(null), "—");
 });
 
+test("process stop status distinguishes an observed exit, an accepted stop and cancellation", () => {
+  assert.equal(processStopStatus({ state: "stop_result", outcome: "stopped", receipt_id: "test-receipt" }), "Process exit confirmed. Receipt test-receipt.");
+  assert.match(processStopStatus({ state: "stop_result", outcome: "stop_requested", receipt_id: "test-receipt" }), /exit has not been confirmed.*Receipt test-receipt/);
+  assert.equal(processStopStatus({ state: "declined" }), "Process stop cancelled.");
+  assert.equal(processStopStatus({ state: "failed", detail: "Stale process" }), "Stale process");
+});
+
+test("executable policy status reports the stored rule, not an assumed process exit", () => {
+  const rule = { executable: { key: "abc", name: "Worker" }, decision: "block", previous: null, revision: 1, last_enforcement: null };
+  assert.match(processPolicyStatus({ state: "policy_result", rule, receipt_id: "test-receipt" }), /Block rule saved.*monitor matching running instances/);
+  assert.match(processPolicyStatus({ state: "policy_result", rule: { ...rule, decision: "allow" }, receipt_id: "test-receipt" }), /Allow rule saved.*permits matching instances/);
+  assert.match(processPolicyStatus({ state: "policy_result", rule: null, receipt_id: "test-receipt" }), /Previous policy removed/);
+});
+
 test("I/O values use the actual sample interval and do not turn missing measurements into zero", () => {
   assert.equal(processIoRate(3000, 2000), 1500);
   assert.equal(processIoRate(0, 2000), 0);
@@ -72,6 +86,14 @@ test("recent CPU averages weight three distinct observed intervals for an unchan
   const unconfirmed = sample(15, 2000, [row(1, { cpu_percent: 40, cpu_interval_ms: null })]);
   assert.equal(processRowsWithRecentCpu(rememberProcessSample(history, unconfirmed))[0].recent_cpu_percent, null);
   assert.deepEqual(rememberProcessSample(history, first), [first], "a sampler restart resets local history");
+  const restarted = { ...third, sampled_at_ms: third.sampled_at_ms + 5000 };
+  assert.deepEqual(rememberProcessSample(history, restarted), [restarted], "a fast peer restart can reuse the last generation at a new sample time");
+  const rule = { executable: { key: "abc", name: "Worker" }, decision: "block", previous: null, revision: 1, last_enforcement: "PID 1: process exit confirmed." };
+  const policyUpdate = { ...third, supports_policy: true, policy_rules: [rule] };
+  const updated = rememberProcessSample(history, policyUpdate);
+  assert.equal(updated.length, history.length, "policy changes never count as another CPU observation");
+  assert.equal(updated.at(-1).policy_rules[0], rule);
+  assert.equal(processRowsWithRecentCpu(updated)[0].recent_cpu_percent, processRowsWithRecentCpu(history)[0].recent_cpu_percent);
 });
 
 test("closing and reopening the process view cannot overlap cached reads, even when a read fails", async () => {
@@ -96,6 +118,29 @@ test("closing and reopening the process view cannot overlap cached reads, even w
   await third;
 });
 
+test("simultaneous inventory reads coalesce only for the exact selected host", async () => {
+  const calls = [];
+  const responses = new Map();
+  const read = createProcessInventoryReader((host) => {
+    calls.push(host);
+    return new Promise((resolve) => responses.set(host, resolve));
+  });
+  const local = read(null);
+  const remote = read("remote-node");
+  assert.equal(read(null), local);
+  assert.equal(read("remote-node"), remote);
+  assert.notEqual(local, remote);
+  assert.deepEqual(calls, [null, "remote-node"]);
+  responses.get("remote-node")(sample(1, 2000, [row(12, { name: "Remote process" })]));
+  responses.get(null)(sample(1, 2000, [row(12, { name: "Local process" })]));
+  assert.equal((await local).processes[0].name, "Local process");
+  assert.equal((await remote).processes[0].name, "Remote process");
+  const next = read("remote-node");
+  assert.notEqual(next, remote);
+  responses.get("remote-node")(sample(2, 2000, []));
+  await next;
+});
+
 test("process inventory is mounted only from the explicit System Status dialog", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const component = app.slice(app.indexOf("function SystemStatusBox"), app.indexOf("// The prompt box keeps its own text"));
@@ -105,6 +150,9 @@ test("process inventory is mounted only from the explicit System Status dialog",
   assert.match(dialog, /showProcesses \? <ProcessInventoryView/);
   assert.match(dialog, /onClick=\{\(\) => setShowProcesses\(true\)\}>Processes/);
   const view = readFileSync(new URL("../src/ProcessInventoryView.tsx", import.meta.url), "utf8");
-  assert.match(view, /if \(!document.hidden\)[\s\S]*await readProcessInventory\(\)/);
+  assert.match(view, /if \(!document.hidden\)[\s\S]*await readProcessInventory\(nodeId\)/);
   assert.match(view, /disposed = true;[\s\S]*clearTimeout\(timer\)/);
+  assert.match(view, /nodeId !== null && !peer\?\.connected/);
+  assert.match(view, /<ProcessInventorySample key=\{nodeId === null \? "local" : `peer:\$\{nodeId\}`} nodeId=\{nodeId\}/);
+  assert.match(view, /api\.remoteProcessInventory\(nodeId\)/);
 });

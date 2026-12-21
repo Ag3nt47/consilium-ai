@@ -22,6 +22,7 @@ test("the live explainability panel spans the chat and keeps activity rows on on
   const thinking = rule(".thinking");
   const workers = rule(".thinking-slot.has-workers > .thinking");
   const text = rule(".thinking-text");
+  const lines = rule(".activity-lines");
   const row = rule(".activity-line");
   const clippedText = rule(".activity-agent, .activity-task");
 
@@ -32,6 +33,8 @@ test("the live explainability panel spans the chat and keeps activity rows on on
   assert.match(thinking, /width:\s*fit-content/);
   assert.match(thinking, /max-width:\s*100%/);
   assert.doesNotMatch(text, /overflow:\s*(?:auto|scroll)/);
+  assert.doesNotMatch(lines, /max-(?:block-size|height):/);
+  assert.doesNotMatch(lines, /overflow(?:-y|-x)?:\s*(?:auto|scroll)|scrollbar-width|overscroll-behavior/);
   assert.match(row, /white-space:\s*nowrap/);
   assert.match(clippedText, /text-overflow:\s*ellipsis/);
   assert.match(rule(".activity-task .typed"), /white-space:\s*inherit/);

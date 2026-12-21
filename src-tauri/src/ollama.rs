@@ -53,8 +53,17 @@ pub fn normalize_url(raw: Option<&str>) -> Result<String, String> {
 
 /// Probes an Ollama daemon for installed models via its `/api/tags` endpoint.
 pub async fn list_models(base_url: Option<&str>) -> Result<Vec<OllamaTagModel>, String> {
+    query_models(base_url, "tags").await
+}
+
+/// Models whose weights are presently resident in this Ollama server.
+pub(crate) async fn loaded_models(base_url: Option<&str>) -> Result<Vec<OllamaTagModel>, String> {
+    query_models(base_url, "ps").await
+}
+
+async fn query_models(base_url: Option<&str>, route: &str) -> Result<Vec<OllamaTagModel>, String> {
     let url = normalize_url(base_url)?;
-    let endpoint = format!("{url}/api/tags");
+    let endpoint = format!("{url}/api/{route}");
 
     let client = reqwest::Client::builder()
         .user_agent("Consilium")
@@ -78,6 +87,27 @@ pub async fn list_models(base_url: Option<&str>) -> Result<Vec<OllamaTagModel>, 
         .map_err(|e| format!("invalid response from Ollama at {url}: {e}"))?;
 
     Ok(parsed.models)
+}
+
+/// The variable that sets the window Ollama loads models with.
+pub const WINDOW_VARIABLE: &str = "OLLAMA_CONTEXT_LENGTH";
+/// The window asked for when Consilium starts Ollama itself on a computer with room for it.
+const SERVE_WINDOW: usize = 8192;
+
+/// The window to start Ollama with, given whether the human already set one, this computer's
+/// memory and its graphics memory (MB). Ollama's default of 4,096 tokens holds little more than
+/// Consilium's instructions, so on a computer with 16 GB or more it is doubled, which costs a
+/// 7B model about half a gigabyte. Never when the human set their own, and never on a computer
+/// whose graphics memory makes Ollama choose 32,000 or more by itself.
+fn serve_window_for(already_set: bool, total_memory_mb: u64, gpu_memory_mb: u64, gpu_shared: bool) -> Option<usize> {
+    let ollama_picks_more = gpu_memory_mb >= 22 * 1024 || (gpu_shared && total_memory_mb >= 30 * 1024);
+    (!already_set && total_memory_mb >= 15 * 1024 && !ollama_picks_more).then_some(SERVE_WINDOW)
+}
+
+/// `serve_window_for` this computer.
+pub fn serve_window() -> Option<usize> {
+    let machine = crate::local_scout::Machine::sample();
+    serve_window_for(std::env::var_os(WINDOW_VARIABLE).is_some(), machine.total_memory_mb, machine.gpu_memory_mb, machine.gpu_shared)
 }
 
 /// How long Ollama keeps a warmed model loaded after the last ping. Renewed every `WARM_EVERY`,
@@ -119,6 +149,22 @@ pub fn keep_warm(config: std::sync::Arc<crate::config::Config>) {
             tokio::time::sleep(WARM_EVERY).await;
         }
     });
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn ollama_is_started_with_a_larger_window_only_where_that_is_safe() {
+        assert_eq!(serve_window_for(false, 16 * 1024, 0, false), Some(8192));
+        assert_eq!(serve_window_for(false, 32 * 1024, 12 * 1024, false), Some(8192));
+        assert_eq!(serve_window_for(false, 16 * 1024, 0, true), Some(8192), "a 16 GB Mac");
+        assert_eq!(serve_window_for(false, 8 * 1024, 0, false), None, "too little memory to spend on it");
+        assert_eq!(serve_window_for(true, 64 * 1024, 0, false), None, "the human's own setting stands");
+        assert_eq!(serve_window_for(false, 64 * 1024, 24 * 1024, false), None, "Ollama already picks 32,000 for this card");
+        assert_eq!(serve_window_for(false, 36 * 1024, 0, true), None, "and for this Mac");
+    }
 }
 
 #[cfg(test)]

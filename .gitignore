@@ -27,6 +27,14 @@ auth.json
 transcripts/
 conversations/
 
+# Optional voice and fine-tuning artifacts are installed outside the repository.
+*.safetensors
+*.gguf
+*.onnx
+*.whl
+__pycache__/
+*.pyc
+
 # OS and editor clutter
 .DS_Store
 Thumbs.db

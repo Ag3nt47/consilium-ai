@@ -439,6 +439,9 @@ struct Frame {
     /// Owning computer's last journal activity time. Older builds omit it and do not auto-focus.
     #[serde(default)]
     updated: u64,
+    /// The owner's creation time when sending the probe that can first create a mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_created: Option<u64>,
     /// Canonical ids (`ev:<node>/<id>`) of the human messages the sender has deleted. Carried by
     /// the owner's probe and the mirror's request, which hold no messages, so a deletion missed
     /// while a computer was offline or the link was off is applied on the next reconnect.
@@ -449,9 +452,10 @@ struct Frame {
 impl Frame {
     fn new(kind: &str, meta: crate::store::ConversationMeta, request: String, target: u64) -> Self {
         let updated = meta.updated;
+        let conversation_created = (kind == "chat_sync_probe").then_some(meta.created);
         Self { kind: kind.into(), conversation: meta.id, request, title: meta.title,
             title_version: meta.title_version, after: 0, through: 0, target, complete: false, events: vec![],
-            attachment_version: ATTACHMENT_VERSION, updated, retracted: vec![] }
+            attachment_version: ATTACHMENT_VERSION, updated, conversation_created, retracted: vec![] }
     }
 
     fn value(&self) -> Result<Value, String> {
@@ -994,7 +998,8 @@ fn repair_replayed_files(
     Ok(last)
 }
 
-fn local_mirror(sync: &Sync, node: &str, frame: &Frame) -> Result<Option<String>, String> {
+fn local_mirror(sync: &Sync, packet: &PeerPacket, frame: &Frame) -> Result<Option<String>, String> {
+    let node = &packet.node_id;
     let key = format!("{node}/{}", frame.conversation);
     let existing = sync.mirrors.lock().unwrap().map.get(&key).cloned();
     if let Some(local) = existing {
@@ -1002,16 +1007,21 @@ fn local_mirror(sync: &Sync, node: &str, frame: &Frame) -> Result<Option<String>
         return Ok(sync.store.meta(&local).is_ok().then_some(local));
     }
     if frame.kind != "chat_sync_probe" { return Ok(None); }
-    let local = sync.store.create(&frame.title)?.id;
+    let Some(meta) = sync.create_peer_mirror(
+        packet, &frame.conversation, &frame.title, frame.conversation_created,
+    )? else {
+        return Ok(None);
+    };
+    let local = meta.id;
     {
         let mut mirrors = sync.mirrors.lock().unwrap();
         mirrors.map.insert(key.clone(), local.clone());
         if let Err(error) = sync.save(&mirrors) {
             mirrors.map.remove(&key);
+            sync.forget_mirror(&local);
             return Err(error);
         }
     }
-    sync.remember_mirror(node, &frame.conversation, &local);
     Ok(Some(local))
 }
 
@@ -1156,7 +1166,7 @@ fn receive_with_history(
         }
         "chat_sync_probe" | "chat_sync_page" => {
             let _receiving = sync.reconciliation.receiving.lock().unwrap();
-            let Some(local) = local_mirror(sync, node, &frame)? else { return Ok(None) };
+            let Some(local) = local_mirror(sync, packet, &frame)? else { return Ok(None) };
             if frame.kind == "chat_sync_probe" {
                 expect_reconnect_focus(sync, node, session, &local, &frame.conversation, frame.updated);
             }
@@ -1229,7 +1239,7 @@ fn receive_with_history(
                     || frame.events.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
                     || frame.events.iter().any(|item| item.seq <= frame.after || item.seq > frame.through
                         || item.ts > crate::store::now_ms().saturating_add(24 * 60 * 60 * 1000)
-                        || !known_sender(&item.sender) || item.id.len() > 128
+                        || !peer_sender(&item.sender) || item.id.len() > 128
                         || item.source_event.as_ref().is_some_and(|source| !source.starts_with("ev:") || source.len() > 300))
                 { return Err("out-of-order chat reconciliation page".into()); }
                 for item in &frame.events { validate_page_files(item)?; }
@@ -1569,6 +1579,44 @@ mod tests {
             payload_sha256: String::new(), mac: String::new() }
     }
 
+    #[test]
+    fn cleanup_cutoff_blocks_unmapped_chats_in_live_history_and_reconciliation() {
+        let (root, owner, mirror, id) = setup();
+        let meta = owner.store.meta(&id).unwrap();
+        let cutoff = meta.created;
+        let message = owner.store.append(&id, "human", "message", vec![], "Old chat").unwrap();
+        crate::conversation_cleanup::install_test_cutoff(&mirror.store, "owner-node", cutoff).unwrap();
+
+        let mut live = packet("owner-node", owner.outgoing(&message).unwrap());
+        live.seq = cutoff + 1;
+        live.timestamp_ms = cutoff + 2;
+        assert!(mirror.file(&live, "Mac").unwrap().is_none());
+
+        let mut history = owner.history(&id, None, "old-history").unwrap();
+        assert_eq!(history["conversation_created"].as_u64(), Some(cutoff));
+        history.as_object_mut().unwrap().remove("conversation_created");
+        let mut legacy = packet("owner-node", history.clone());
+        legacy.seq = cutoff;
+        legacy.timestamp_ms = cutoff + 2;
+        assert!(mirror.file(&legacy, "Mac").unwrap().is_none());
+
+        let probe = Frame::new("chat_sync_probe", meta, "old-probe".into(), message.seq);
+        let mut old_probe = packet("owner-node", probe.value().unwrap());
+        old_probe.seq = cutoff + 1;
+        old_probe.timestamp_ms = cutoff + 2;
+        receive(&mirror, &old_probe, "Mac", 1, |_| panic!("the old probe must be ignored")).unwrap();
+        assert!(mirror.store.list().is_empty());
+
+        let newer = owner.store.create_mirror("New chat", cutoff + 1).unwrap();
+        let probe = Frame::new("chat_sync_probe", newer, "new-probe".into(), 0);
+        receive(&mirror, &packet("owner-node", probe.value().unwrap()), "Mac", 1, |_| Ok(())).unwrap();
+        mirror.file(&packet("another-node", history), "PC").unwrap();
+        let chats = mirror.store.list();
+        assert_eq!(chats.len(), 2);
+        assert_eq!(chats.iter().find(|chat| chat.title == "New chat").unwrap().created, cutoff + 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn repair(owner: &Sync, mirror: &Sync, conversation: &str) -> Vec<Value> {
         repair_with(owner, mirror, conversation, |_| true).unwrap()
     }
@@ -1607,6 +1655,41 @@ mod tests {
             }, &mut history)?;
         }
         Ok(sent)
+    }
+
+    #[test]
+    fn peer_custom_sender_does_not_block_a_later_denial_or_duplicate_history() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Shared work").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let original = mirror.store.append(&local, "mirrorlocalqwen", "message", vec![], "```bash\ngit checkout stale\n```").unwrap();
+        assert!(!known_sender("ownerlocalqwen"));
+        let remote = owner.store.append(&conversation, "ownerlocalqwen", "message", vec![], "```bash\necho remote\n```\nADD_AI: remote").unwrap();
+        let denial = owner.store.append(&conversation, "human", "message", vec![], &format!(
+            "Denied command from Qwen's message: don't run it.\n{}", crate::runcmd::reference(&original.id, 0),
+        )).unwrap();
+        let frames = repair(&owner, &mirror, &conversation);
+        assert!(frames.iter().any(|frame| frame["kind"] == "chat_sync_ack"
+            && frame["complete"] == true && frame["through"] == denial.seq));
+        let events = mirror.store.load(&local).unwrap();
+        let remote_source = format!("ev:owner-node/{}", remote.id);
+        let imported = events.iter().find(|event| event.source_event.as_deref() == Some(remote_source.as_str())).unwrap();
+        assert_eq!(imported.sender, "ownerlocalqwen");
+        assert_eq!(imported.via.as_deref(), Some("Mac"));
+        assert!(imported.add_ai.is_empty());
+        assert!(crate::agents::by_id(&imported.sender).is_none());
+        assert!(crate::runcmd::take(&events, &imported.id, 0).err().unwrap().contains("for Mac"));
+        assert!(crate::runcmd::handled(&events, &original.id, 0), "a linked human denial still refers to the mirror's original command UUID");
+        let page = frames.iter().find(|frame| frame["kind"] == "chat_sync_page").unwrap().clone();
+        let mut published = Vec::new();
+        receive_with_history(&mirror, &packet("owner-node", page), "Mac", 1, |_| Ok(()), |events| published.extend(events)).unwrap();
+        repair(&owner, &mirror, &conversation);
+        assert!(published.is_empty());
+        let after = mirror.store.load(&local).unwrap();
+        assert_eq!(after.iter().map(|event| &event.id).collect::<Vec<_>>(), events.iter().map(|event| &event.id).collect::<Vec<_>>());
+        assert!(crate::runcmd::handled(&after, &original.id, 0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -4,7 +4,11 @@
   "title": "Consilium module manifest",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "id", "name", "version", "description", "actions"],
+  "required": ["schema_version", "id", "name", "version", "description"],
+  "anyOf": [
+    { "required": ["actions"], "properties": { "actions": { "minItems": 1 } } },
+    { "required": ["renderers"], "properties": { "renderers": { "minItems": 1 } } }
+  ],
   "properties": {
     "schema_version": { "const": 1 },
     "id": { "$ref": "#/$defs/id" },
@@ -14,9 +18,13 @@
     "connector": { "$ref": "#/$defs/connector" },
     "actions": {
       "type": "array",
-      "minItems": 1,
       "maxItems": 16,
       "items": { "$ref": "#/$defs/action" }
+    },
+    "renderers": {
+      "type": "array",
+      "maxItems": 8,
+      "items": { "$ref": "#/$defs/renderer" }
     }
   },
   "$defs": {
@@ -42,6 +50,22 @@
         "description": { "type": "string", "maxLength": 300 },
         "prompt": { "type": "string", "minLength": 1, "maxLength": 16384 },
         "files": { "$ref": "#/$defs/files" }
+      }
+    },
+    "renderer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "format", "extensions", "document"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "format": { "const": "sandboxed-html" },
+        "extensions": {
+          "type": "array", "minItems": 1, "maxItems": 16,
+          "items": { "type": "string", "pattern": "^\\.?[A-Za-z0-9]{1,16}$" }
+        },
+        "document": { "type": "string", "minLength": 1, "maxLength": 49152 }
       }
     },
     "files": {

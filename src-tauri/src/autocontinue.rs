@@ -85,12 +85,33 @@ fn unanswered_owned(since_human: &[Event]) -> Vec<(String, String)> {
     unanswered_owned_after(since_human, 0)
 }
 
-const APPROVAL_REFS: &str = "Auto-approval request refs: ";
+pub(crate) const APPROVAL_REFS: &str = "Auto-approval request refs: ";
+pub(crate) const PEER_APPROVAL_REFS: &str = "Peer auto-approval request refs: ";
+
+/// Only locally filed, explicit auto-approval decisions can be relayed as peer receipts.
+pub(crate) fn approval_refs(event: &Event) -> Option<Vec<(String, usize)>> {
+    if event.kind != "system" || !is_auto_note(event) || event.source_event.is_some()
+        || !event.text.starts_with(&format!("{PREFIX}: {AUTO_APPROVED}:")) {
+        return None;
+    }
+    let raw = event.text.lines().find_map(|line| line.strip_prefix(APPROVAL_REFS))?;
+    serde_json::from_str(raw).ok()
+}
 
 struct PendingRequest<'a> {
     event: &'a Event,
     index: usize,
     text: &'a str,
+}
+
+impl PendingRequest<'_> {
+    fn auto_approvable(&self) -> bool {
+        auto_approvable_request(crate::agents::is_local_id(&self.event.sender), self.text)
+    }
+}
+
+fn auto_approvable_request(local: bool, request: &str) -> bool {
+    !local && !crate::prompt::requires_human_approval(request)
 }
 
 fn unanswered_owned_after(since_human: &[Event], fresh_after: u64) -> Vec<(String, String)> {
@@ -113,9 +134,54 @@ fn pending_owned_after(
     fresh_after: u64,
     include_legacy_text: bool,
 ) -> Vec<PendingRequest<'_>> {
+    pending_requests_after(since_human, fresh_after, include_legacy_text, false)
+}
+
+fn source_node(event: &Event) -> Option<&str> {
+    event.source_event.as_deref().and_then(crate::peer_sync::source_parts).map(|(node, _)| node)
+}
+
+fn peer_resolved_request(request: &PendingRequest<'_>, references: &std::collections::HashSet<(String, usize)>, reviews: &[crate::peer_sync::CloudReviewProof]) -> bool {
+    request.event.via.is_some() && !crate::prompt::requires_human_approval(request.text)
+        && (request.event.source_event.as_ref().is_some_and(|source| references.contains(&(source.clone(), request.index)))
+            || reviews.iter().any(|review| review.matches_request(request.event, request.index, request.text)))
+}
+
+fn pending_requests_after(
+    since_human: &[Event], fresh_after: u64, include_legacy_text: bool, include_peer: bool,
+) -> Vec<PendingRequest<'_>> {
     let mut asked: Vec<PendingRequest<'_>> = Vec::new();
+    let mut peer_approved = std::collections::HashSet::new();
+    let mut peer_reviews = Vec::new();
     for e in since_human {
         if e.sender == CONSILIUM {
+            if include_peer && e.kind == "system" && e.via.is_some() {
+                if let Some(node) = source_node(e) {
+                    if let Some(raw) = e.text.lines().find_map(|line| line.strip_prefix(PEER_APPROVAL_REFS)) {
+                        if let Ok(references) = serde_json::from_str::<Vec<(String, usize)>>(raw) {
+                            peer_approved.extend(references.into_iter().filter(|(source, _)| {
+                                crate::peer_sync::source_parts(source).is_some_and(|(origin, _)| origin == node)
+                            }));
+                            asked.retain(|request| !peer_resolved_request(request, &peer_approved, &peer_reviews));
+                        }
+                    }
+                }
+                if let Some(proof) = crate::peer_sync::peer_cloud_review_proof(e) {
+                    peer_reviews.push(proof);
+                    asked.retain(|request| !peer_resolved_request(request, &peer_approved, &peer_reviews));
+                }
+                continue;
+            }
+            if let Some(receipt) = crate::cloud_review::receipt(e) {
+                if receipt.completed && receipt.item.kind == crate::cloud_review::Kind::Request
+                    && matches!(receipt.action, crate::cloud_review::Action::Approve | crate::cloud_review::Action::Deny) {
+                    asked.retain(|request| request.event.id != receipt.item.event_id || request.index != receipt.item.index
+                        || request.event.via.is_some() || request.event.sender != receipt.item.sender || !crate::agents::is_local_id(&request.event.sender)
+                        || crate::cloud_review::source_digest(request.event) != receipt.item.digest
+                        || crate::prompt::requires_human_approval(request.text));
+                }
+                continue;
+            }
             if !is_auto_note(e) {
                 continue;
             }
@@ -124,7 +190,7 @@ fn pending_owned_after(
                     continue;
                 };
                 asked.retain(|request| {
-                    crate::prompt::requires_human_approval(request.text)
+                    request.event.via.is_some() || crate::prompt::requires_human_approval(request.text)
                         || (!e.to.is_empty() && !e.to.contains(&request.event.sender))
                         || !references.iter().any(|(id, index)| {
                             id == &request.event.id && *index == request.index
@@ -140,7 +206,7 @@ fn pending_owned_after(
                     continue;
                 }
                 if let Some(index) = asked.iter().position(|request| {
-                    request.text.trim() == text.trim()
+                    request.event.via.is_none() && request.text.trim() == text.trim()
                         && (e.to.is_empty() || e.to.contains(&request.event.sender))
                 }) {
                     asked.remove(index);
@@ -152,7 +218,7 @@ fn pending_owned_after(
                     asked.remove(i);
                 }
             }
-        } else if e.sender != "human" && e.via.is_none() {
+        } else if e.sender != "human" && (e.via.is_none() || include_peer && source_node(e).is_some()) {
             if include_legacy_text && !matches!(e.kind.as_str(), "message" | "error") {
                 continue;
             }
@@ -161,6 +227,7 @@ fn pending_owned_after(
                 if let Some(withdrawal) = crate::prompt::strip_prefix_ci(line, "WITHDRAW:") {
                     asked.retain(|request| {
                         request.event.sender != e.sender
+                            || source_node(request.event) != source_node(e)
                             || !crate::prompt::withdraws(withdrawal, request.text)
                     });
                     continue;
@@ -178,15 +245,95 @@ fn pending_owned_after(
                     None if include_legacy_text && e.requests.is_empty() => text,
                     None => continue,
                 };
-                asked.push(PendingRequest { event: e, index, text });
+                let request = PendingRequest { event: e, index, text };
+                if !peer_resolved_request(&request, &peer_approved, &peer_reviews) { asked.push(request); }
             }
             asked.extend(e.requests.iter().enumerate().skip(request_index).map(|(index, text)| {
                 PendingRequest { event: e, index, text }
-            }));
+            }).filter(|request| !peer_resolved_request(request, &peer_approved, &peer_reviews)));
         }
     }
     asked.retain(|request| request.event.ts >= fresh_after);
     asked
+}
+
+/// The conversation owner may offer ordinary, still-pending peer requests back to their
+/// originating computer. Only exact authenticated peer sources are eligible, never a local
+/// request or a request already answered by a human or by an imported proof.
+pub(crate) struct RemoteApprovalRequest {
+    pub source: String,
+    pub sender: String,
+    pub index: usize,
+    pub ts: u64,
+}
+
+impl RemoteApprovalRequest {
+    pub(crate) fn fresh_and_ready(&self, now: u64) -> bool {
+        let age = now.saturating_sub(self.ts);
+        (AUTO_RUN_DELAY_SECS * 1000..crate::prompt::STALE_REQUEST_MS).contains(&age)
+    }
+}
+
+/// Historical human decisions only name the request text. For delegated automatic actions,
+/// hold any still-pending same-worded occurrence rather than guessing which one was denied.
+fn latest_human_decisions(events: &[Event]) -> std::collections::HashMap<&str, u64> {
+    events.iter().filter(|event| event.sender == "human" && event.kind == "message")
+        .filter_map(|event| decided_request(&event.text).map(|request| (request, event.seq))).collect()
+}
+
+pub(crate) fn remote_approval_candidates(events: &[Event], now: u64) -> Vec<RemoteApprovalRequest> {
+    let cutoff = now.saturating_sub(crate::prompt::STALE_REQUEST_MS);
+    let decisions = latest_human_decisions(events);
+    pending_requests_after(events, cutoff, true, true).into_iter().filter_map(|request| {
+        let event = request.event;
+        if event.via.is_none() || source_node(event).is_none()
+            || crate::prompt::requires_human_approval(request.text)
+            || decisions.get(request.text.trim()).is_some_and(|seq| *seq > event.seq) { return None; }
+        Some(RemoteApprovalRequest { source: event.source_event.clone()?, sender: event.sender.clone(), index: request.index, ts: event.ts })
+    }).collect()
+}
+
+#[cfg(test)]
+fn remote_approval_refs(events: &[Event], now: u64) -> Vec<(String, usize)> {
+    remote_approval_candidates(events, now).into_iter().filter(|request| request.fresh_and_ready(now))
+        .map(|request| (request.source, request.index)).collect()
+}
+
+/// Accept a conversation owner's explicit, exact ordinary approval only for this computer's
+/// still-pending, active cloud requesters. The local turn lease is taken by the engine.
+pub(crate) fn delegated_approval(events: &[Event], references: &[(String, usize)], candidates: &[String]) -> Option<(String, Vec<String>)> {
+    let mut approved = Vec::new();
+    let mut refs = Vec::new();
+    let mut targets = Vec::new();
+    let now = crate::store::now_ms();
+    let decisions = latest_human_decisions(events);
+    for request in pending_owned_after(events, now.saturating_sub(crate::prompt::STALE_REQUEST_MS), false) {
+        let event = request.event;
+        if event.source_event.is_some() || crate::agents::is_local_id(&event.sender)
+            || !candidates.contains(&event.sender) || !request.auto_approvable()
+            || decisions.get(request.text.trim()).is_some_and(|seq| *seq > event.seq)
+            || events.iter().any(|later| later.seq > event.seq && later.sender == event.sender
+                && later.via.is_none() && later.kind == "system" && later.text.starts_with("Stopped "))
+            || !references.iter().any(|(id, index)| id == &event.id && *index == request.index)
+        { continue; }
+        refs.push((event.id.clone(), request.index));
+        approved.push(request.text.to_owned());
+        if !targets.contains(&event.sender) { targets.push(event.sender.clone()); }
+    }
+    if approved.is_empty() { None } else {
+        let note = format!("{}\nThe conversation owner authorized these exact requests.", approval_note(&approved, &refs));
+        Some((note, targets))
+    }
+}
+
+fn approval_note(approved: &[String], references: &[(String, usize)]) -> String {
+    let approved = approved.iter().map(|r| format!("{APPROVED}{}", r.trim())).collect::<Vec<_>>().join("\n");
+    let references = serde_json::to_string(references).expect("approval references are serializable");
+    format!("{PREFIX}: {AUTO_APPROVED}:\n{approved}\n{APPROVAL_REFS}{references}\nGo ahead with what you asked.")
+}
+
+pub(crate) fn pending_review_requests(events: &[Event], fresh_after: u64) -> Vec<(&Event, usize, &str)> {
+    pending_owned_after(events, fresh_after, false).into_iter().map(|r| (r.event, r.index, r.text)).collect()
 }
 
 fn unanswered(events: &[Event]) -> Vec<String> {
@@ -244,12 +391,28 @@ pub fn wake(
     auto_run: bool,
     is_waiting: impl Fn(&str) -> bool,
 ) -> Wake {
+    wake_at(events, local, candidates, auto_run, 0, is_waiting)
+}
+
+/// Auto-approval catch-up and wake selection must use the same whole-journal freshness cutoff.
+pub(crate) fn wake_with_fresh_requests(
+    events: &[Event], local: &Board, candidates: &[String], auto_run: bool,
+    is_waiting: impl Fn(&str) -> bool,
+) -> Wake {
+    wake_at(events, local, candidates, auto_run, request_cutoff(), is_waiting)
+}
+
+fn wake_at(
+    events: &[Event], local: &Board, candidates: &[String], auto_run: bool,
+    fresh_after: u64, is_waiting: impl Fn(&str) -> bool,
+) -> Wake {
     let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since = &events[since_human_start(events)..];
     let asking: Vec<(String, String)> = if auto_run {
-        unanswered_owned(since)
+        pending_owned_after(events, fresh_after, false)
             .into_iter()
-            .filter(|(_, r)| !crate::prompt::requires_human_approval(r))
+            .filter(PendingRequest::auto_approvable)
+            .map(|request| (request.event.sender.clone(), request.text.to_owned()))
             .collect()
     } else {
         vec![]
@@ -297,7 +460,7 @@ fn asleep(since_human: &[Event], id: &str) -> bool {
     is_waiting_line(&since_human[i])
         && !since_human[i + 1..].iter().any(|e| {
             e.sender == "human"
-                || (e.sender == CONSILIUM && !is_auto_note(e))
+                || (e.sender == CONSILIUM && e.via.is_none() && !is_auto_note(e))
                 || (e.kind == "message" && e.sender != id && (e.to.iter().any(|t| t == id) || crate::prompt::mentioned_agents(&e.text).iter().any(|t| t == id)))
         })
 }
@@ -356,6 +519,14 @@ fn request_denied(events_after: &[Event], e: &Event) -> bool {
 /// run here and have neither run nor been denied (a running one counts too): `(event id, index)`.
 /// Skips boxes whose message asked a REQUEST that the human later Denied.
 pub fn waiting_boxes(events: &[Event], from: usize, now: u64, max_age: u64) -> Vec<(String, usize)> {
+    waiting_boxes_where(events, from, now, max_age, |_, _, _| true)
+}
+
+/// Catch-up shares the normal pending-box parser but can limit which boxes may run automatically.
+pub(crate) fn waiting_boxes_where(
+    events: &[Event], from: usize, now: u64, max_age: u64,
+    mut eligible: impl FnMut(&Event, &[crate::runcmd::Block], &crate::runcmd::Block) -> bool,
+) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     for (idx, e) in events.iter().enumerate().skip(from) {
         if e.kind != "message" || e.sender == "human" || e.sender == CONSILIUM || e.via.is_some() {
@@ -367,8 +538,9 @@ pub fn waiting_boxes(events: &[Event], from: usize, now: u64, max_age: u64) -> V
         if request_denied(&events[idx + 1..], e) {
             continue;
         }
-        for (i, b) in crate::runcmd::fenced_blocks(&e.text).iter().enumerate() {
-            if b.closed && crate::runcmd::check(b).is_ok() && !crate::runcmd::handled(events, &e.id, i) {
+        let blocks = crate::runcmd::fenced_blocks(&e.text);
+        for (i, b) in blocks.iter().enumerate() {
+            if b.closed && eligible(e, &blocks, b) && crate::runcmd::check(b).is_ok() && !crate::runcmd::handled(events, &e.id, i) {
                 out.push((e.id.clone(), i));
             }
         }
@@ -394,14 +566,11 @@ pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pendin
 }
 
 pub(crate) fn decide_with_fresh_requests(events: &[Event], board: &Board, boxes_pending: bool) -> Decision {
-    // Match STALE_AFTER_MS in the request tray.
-    const REQUEST_MAX_AGE_MS: u128 = 24 * 60 * 60 * 1000;
-    let fresh_after = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .saturating_sub(REQUEST_MAX_AGE_MS) as u64;
-    decide_with_request_cutoff(events, board, true, boxes_pending, fresh_after)
+    decide_with_request_cutoff(events, board, true, boxes_pending, request_cutoff())
+}
+
+pub(crate) fn request_cutoff() -> u64 {
+    crate::store::now_ms().saturating_sub(crate::prompt::STALE_REQUEST_MS)
 }
 
 fn decide_with_request_cutoff(
@@ -412,25 +581,19 @@ fn decide_with_request_cutoff(
     fresh_after: u64,
 ) -> Decision {
     let mut approval_references = Vec::new();
+    let mut auto_approvable = Vec::new();
     let mut open: Vec<_> = board.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since_human = &events[since_human_start(events)..];
     let waiting = if auto_run {
         let pending = pending_owned_after(events, fresh_after, false);
-        approval_references.extend(
-            pending
-                .iter()
-                .filter(|request| !crate::prompt::requires_human_approval(request.text))
-                .map(|request| (request.event.id.clone(), request.index)),
-        );
-        pending
-            .into_iter()
-            .map(|request| request.text.to_owned())
-            .collect()
+        for request in pending.iter().filter(|request| request.auto_approvable()) {
+            approval_references.push((request.event.id.clone(), request.index));
+            auto_approvable.push(request.text.to_owned());
+        }
+        pending.into_iter().map(|request| request.text.to_owned()).collect()
     } else {
         unanswered(since_human)
     };
-    let (_manual, auto_approvable): (Vec<String>, Vec<String>) =
-        waiting.iter().cloned().partition(|r| crate::prompt::requires_human_approval(r));
     if open.is_empty() && (auto_approvable.is_empty() || !auto_run) {
         return Decision::Stop;
     }
@@ -438,12 +601,7 @@ fn decide_with_request_cutoff(
     // run; approvals don't count as rounds. Human-only, install, and elevation requests still
     // wait for the human.
     if !auto_approvable.is_empty() && auto_run {
-        let approved = auto_approvable.iter().map(|r| format!("{APPROVED}{}", r.trim())).collect::<Vec<_>>().join("\n");
-        let references = serde_json::to_string(&approval_references)
-            .expect("approval references are serializable");
-        return Decision::Continue(format!(
-            "{PREFIX}: {AUTO_APPROVED}:\n{approved}\n{APPROVAL_REFS}{references}\nGo ahead with what you asked."
-        ));
+        return Decision::Continue(approval_note(&auto_approvable, &approval_references));
     }
     // In an auto-run chat a box that is running, or about to, reports back by itself and starts
     // its AI's next turn; a round now would only have every AI say it's waiting.
@@ -762,6 +920,82 @@ mod tests {
     }
 
     #[test]
+    fn auto_approval_wakes_a_still_pending_asker_across_human_updates_and_ignores_stale_requests() {
+        let members = ids(&["gpt", "claude"]);
+        let events = vec![
+            ev(1, 10, "gpt", "message", "REQUEST: stale?", vec!["stale?".into()]),
+            ev(2, 20, "claude", "message", "REQUEST: continue this task?", vec!["continue this task?".into()]),
+            ev(3, 30, "human", "message", "unrelated status update", vec![]),
+        ];
+        let board = Board::default();
+        assert_eq!(wake_at(&events, &board, &members, true, 15, |_| false).woken, ids(&["claude"]));
+        let Decision::Continue(note) = decide_with_request_cutoff(&events, &board, true, false, 15) else {
+            panic!("a recent unanswered request still belongs to the active asker");
+        };
+        assert!(note.contains("Approved: continue this task?"));
+        assert!(!note.contains("stale?"));
+        let mut decided = events;
+        decided.push(ev(4, 40, "human", "message", "Denied: continue this task?", vec![]));
+        assert!(wake_at(&decided, &board, &members, true, 15, |_| false).woken.is_empty());
+    }
+
+    #[test]
+    fn owner_only_offers_fresh_unanswered_ordinary_peer_requests() {
+        let mut remote = ev(1, 10_000, "claude", "message", "REQUEST: Run tests?", vec![]);
+        remote.via = Some("Mac".into());
+        remote.source_event = Some("ev:mac/remote-id".into());
+        let mut other = ev(2, 10_000, "gpt", "message", "REQUEST: [HUMAN_ONLY] Install?", vec![]);
+        other.via = Some("Mac".into());
+        other.source_event = Some("ev:mac/manual-id".into());
+        let mut events = vec![remote.clone(), other];
+        assert!(remote_approval_refs(&events, 12_000).is_empty(), "the human has time to deny");
+        assert_eq!(remote_approval_refs(&events, 20_000), vec![("ev:mac/remote-id".into(), 0)]);
+        let note = format!("Auto-continue: peer approval\n{PEER_APPROVAL_REFS}[[\"ev:mac/remote-id\",0]]");
+        let mut proof = ev(3, 20_000, CONSILIUM, "system", &note, vec![]);
+        proof.via = Some("Mac".into());
+        proof.source_event = Some("ev:mac/note-id".into());
+        let mut in_reverse = vec![proof.clone()];
+        in_reverse.extend(events.clone());
+        assert!(remote_approval_refs(&in_reverse, 20_000).is_empty(), "out-of-order proof still resolves the exact request");
+        events.push(proof);
+        assert!(remote_approval_refs(&events, 20_000).is_empty());
+        let denial = ev(4, 20_000, "human", "message", "Denied: Run tests?", vec![]);
+        assert!(remote_approval_refs(&[remote.clone(), denial.clone()], 20_000).is_empty());
+        let mut duplicate = remote.clone();
+        duplicate.seq = 2;
+        duplicate.id = "duplicate".into();
+        duplicate.source_event = Some("ev:mac/duplicate".into());
+        assert!(remote_approval_refs(&[remote.clone(), duplicate.clone(), denial.clone()], 20_000).is_empty(),
+            "an ambiguous same-worded denial must not auto-approve another occurrence");
+        duplicate.seq = 5;
+        assert_eq!(remote_approval_refs(&[remote, denial, duplicate], 20_000), vec![("ev:mac/duplicate".into(), 0)],
+            "a genuinely new occurrence after the decision can be approved");
+    }
+
+    #[test]
+    fn delegated_approval_holds_ambiguous_local_decisions_and_accepts_a_new_exact_request() {
+        let now = crate::store::now_ms();
+        let first = ev(1, now, "claude", "message", "REQUEST: Run tests?", vec!["Run tests?".into()]);
+        let second = ev(2, now, "claude", "message", "REQUEST: Run tests?", vec!["Run tests?".into()]);
+        let denied = ev(3, now, "human", "message", "Denied: Run tests?", vec![]);
+        let mut events = vec![first, second, denied];
+        let candidates = ids(&["claude"]);
+        assert!(delegated_approval(&events, &[("e1".into(), 0), ("e2".into(), 0)], &candidates).is_none());
+        events.push(ev(4, now, "claude", "message", "REQUEST: Run tests?", vec!["Run tests?".into()]));
+        let (note, targets) = delegated_approval(&events, &[("e2".into(), 0), ("e4".into(), 0)], &candidates).unwrap();
+        assert_eq!(targets, candidates);
+        assert!(note.contains(&format!("{APPROVAL_REFS}[[\"e4\",0]]")));
+    }
+
+    #[test]
+    fn generic_auto_approval_leaves_local_requests_for_cloud_review() {
+        assert!(!auto_approvable_request(true, "Approve"));
+        assert!(!auto_approvable_request(true, "Run tests?"));
+        assert!(auto_approvable_request(false, "Run tests?"));
+        assert!(!auto_approvable_request(false, "[HUMAN_ONLY] Approve?"));
+    }
+
+    #[test]
     fn a_durable_wait_keeps_its_request_pending_while_other_approvals_proceed() {
         let members = ids(&["gpt", "claude"]);
         let events = vec![
@@ -805,8 +1039,8 @@ mod tests {
         let members = ids(&["gpt", "qwen"]);
         let mut events = vec![
             ev(1, 10, "human", "message", "go", vec![]),
-            ev(2, 20, "qwen", "message", "REQUEST: continue?", vec!["continue?".into()]),
-            ev(3, 30, "gpt", "message", "REQUEST: continue?", vec!["continue?".into()]),
+            ev(2, 20, "qwen", "message", "REQUEST: continue this task?", vec!["continue this task?".into()]),
+            ev(3, 30, "gpt", "message", "REQUEST: continue this task?", vec!["continue this task?".into()]),
         ];
         let first = local_events(&events, &ids(&["gpt"]));
         let Decision::Continue(note) = decide(&first, &Board::default(), true) else { panic!("flagship approval") };
@@ -815,7 +1049,7 @@ mod tests {
         events.push(receipt);
         assert_eq!(targets(&events, &Board::default(), &members, true), ids(&["qwen"]), "older identical text must not consume the unaddressed request");
         let pending = unanswered_owned(&events[1..]);
-        assert_eq!(pending, vec![("qwen".into(), "continue?".into())]);
+        assert_eq!(pending, vec![("qwen".into(), "continue this task?".into())]);
     }
 
     #[test]

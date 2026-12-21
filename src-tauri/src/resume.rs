@@ -48,7 +48,7 @@ impl Dispatch {
     }
 
     pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
-        self.recovered || self.comes_from_signal(events)
+        self.recovered || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
     }
 
     /// Follow exact earlier journal links, including the suggestion behind a command receipt.
@@ -100,6 +100,9 @@ pub struct Pending {
     /// An immutable boundary for journal repair. Earlier messages belong to previous turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dispatch_start: Option<u64>,
+    /// A standby-card activation before normal task ownership/dispatch is recomputed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_activation: Option<String>,
     /// Dispatches already admitted in this turn, including ones that have left the queue.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     recorded_dispatches: HashMap<String, HashSet<String>>,
@@ -113,6 +116,7 @@ impl Pending {
             extra: HashMap::new(), pulled_in: 0,
             dispatches: HashMap::new(),
             dispatch_start: None,
+            fallback_activation: None,
             recorded_dispatches: HashMap::new(),
         }
     }
@@ -263,6 +267,7 @@ pub struct Journal {
     #[cfg(test)]
     on_failed_handoff_save: Mutex<Option<Box<dyn FnMut() + Send>>>,
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     after_pending_read: Mutex<Option<Box<dyn FnMut(bool) + Send>>>,
 }
 

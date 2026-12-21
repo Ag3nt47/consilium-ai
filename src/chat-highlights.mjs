@@ -210,6 +210,7 @@ const TASK_VERBS = [
   { kind: "priority", badge: "PRIORITY", verbs: ["priority"] },
   { kind: "reopen", badge: "REOPENED", verbs: ["reopen", "undo"] },
   { kind: "drop", badge: "DROPPED", verbs: ["drop", "remove", "cancel"] },
+  { kind: "merge", badge: "MERGE", verbs: ["merge"] },
 ];
 
 /**
@@ -230,6 +231,7 @@ export function parseTaskLine(line) {
 
   const matched = TASK_VERBS.find((entry) => entry.verbs.includes(cleanVerb));
   if (!matched) return null;
+  if (matched.kind === "merge" && !/^#\d+\s* into \s*#\d+$/.test(cleanArg)) return null;
   return { kind: matched.kind, badge: matched.badge, verb, arg: cleanArg };
 }
 
@@ -266,6 +268,7 @@ const NOTE_CLAUSE_VERBS = [
   { prefix: "set ", kind: "priority", badge: "PRIORITY" },
   { prefix: "reopened ", kind: "reopen", badge: "REOPENED" },
   { prefix: "removed ", kind: "drop", badge: "DROPPED" },
+  { prefix: "merged duplicate ", kind: "merge", badge: "MERGED" },
 ];
 
 function matchNoteClauseVerb(text) {

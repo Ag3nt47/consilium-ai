@@ -18,6 +18,7 @@
 //!   them all at once and keeps the one that answers first, so the fastest working route wins and
 //!   a failed route falls back to the next on the following attempt.
 
+use crate::conversation_cleanup::CleanupTarget;
 use crate::peer_protocol::{PacketKind, PeerPacket, ReplayDisposition, ReplayLedger};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -74,6 +75,10 @@ const TRIAL_CHUNKS: usize = 4;
 const TRIAL_INTERVAL: Duration = Duration::from_millis(75);
 const BLUETOOTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AI_STATUS_FRAME_LIMIT: u64 = 16 * 1024;
+/// Radio recovery is deliberately slower than route redial. A disabled radio
+/// gets a bounded enable attempt while ordinary PeerLink authentication keeps
+/// retrying; flapping hardware never creates a hot loop.
+const RADIO_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// The authenticated protocol consumes bytes independently of the physical transport.
 pub trait LinkIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -549,6 +554,12 @@ pub struct Peer {
     pub addrs: Vec<String>,
 }
 
+fn has_disconnected_saved_peer(peers: &[Peer], states: &HashMap<String, PeerState>) -> bool {
+    peers
+        .iter()
+        .any(|peer| !states.get(&peer.node_id).is_some_and(|state| state.tx.is_some()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LinkConfig {
     pub enabled: bool,
@@ -719,6 +730,8 @@ struct PeerState {
     down_since_ms: u64,
     outbox: VecDeque<PeerPacket>,
     supports_lan_notes: bool,
+    supports_voice_frames: bool,
+    cleanup_clock: Option<CleanupClock>,
     /// From the peer's latest heartbeat: Signal is running there, and when it was last used.
     signal_on: bool,
     /// A separate clock: unrelated authenticated traffic cannot renew Signal readiness.
@@ -778,6 +791,15 @@ impl PeerState {
     /// until `SEND_WINDOW` await acks. Bounds how far a heartbeat can sit behind replayed
     /// frames when the peer reads slowly (#1666).
     fn fill_window(&mut self, me: &str, key: &[u8], tx: &mpsc::UnboundedSender<String>) {
+        // Repairing a pairing can replace its key without recreating the durable queue.
+        // Never give an old control new authority by re-signing it with the replacement key.
+        let before = self.outbox.len();
+        self.outbox.retain(|packet| !crate::peer_sync::is_pair_bound_control(packet)
+            || packet.validate(me, key, packet.timestamp_ms).is_ok());
+        if self.outbox.len() != before {
+            self.outbox_dirty = true;
+            self.in_flight.retain(|id| self.outbox.iter().any(|packet| packet.id == *id));
+        }
         for p in self.outbox.iter() {
             if self.in_flight.len() >= SEND_WINDOW { break; }
             if self.in_flight.contains(&p.id) { continue; }
@@ -839,10 +861,8 @@ impl PeerState {
             .map(Duration::from_millis)
             .filter(|age| *age <= crate::hivemind_status::PEER_FRESH)
             .and_then(|age| received.checked_sub(age))
-            .and_then(|sent| {
-                crate::hivemind_status::State::parse(payload.get("busy"))
-                    .map(|state| (state, sent))
-            });
+            .zip(crate::hivemind_status::State::parse(payload.get("busy")))
+            .map(|(sent, state)| (state, sent));
     }
 
     fn visible_work_activities(&self, now: Instant) -> Vec<crate::engine::AgentActivity> {
@@ -995,6 +1015,8 @@ struct Inner {
     port: u16,
     seq: AtomicU64,
     running: Mutex<Option<CancellationToken>>,
+    // Single-flight across startup, reconnect retries and overlapping service generations.
+    radio_recovery: tokio::sync::Mutex<Option<Instant>>,
     /// Counts link starts; changed under the `running` lock so readers see it with the token.
     run: AtomicU64,
     error: Mutex<Option<String>>,
@@ -1162,6 +1184,7 @@ impl Link {
             port,
             seq: AtomicU64::new(now_ms()),
             running: Mutex::new(None),
+            radio_recovery: tokio::sync::Mutex::new(None),
             run: AtomicU64::new(0),
             error: Mutex::new(None),
             wake_dial: Notify::new(),
@@ -1196,16 +1219,57 @@ impl Link {
 
     /// Starts listening and dialling paired computers. Idempotent.
     pub fn start(&self) {
+        let Some(token) = self.begin_start() else {
+            return;
+        };
+        self.start_services(token);
+    }
+
+    /// On application startup, restore opted-in radios before publishing
+    /// listeners and discovery. Authentication still decides whether a route
+    /// is connected; a powered interface alone is never treated as success.
+    pub async fn start_with_radio_recovery(&self) {
+        let Some(token) = self.begin_start() else {
+            return;
+        };
+        if !cfg!(test) {
+            let peers = self.0.cfg.lock().unwrap().peers.clone();
+            let needs_recovery = {
+                let states = self.0.peers.lock().unwrap();
+                has_disconnected_saved_peer(&peers, &states)
+            };
+            if needs_recovery {
+                let recovering = self.clone();
+                let permission = token.clone();
+                let mut recovery = tokio::spawn(async move { recovering.recover_radios(permission).await });
+                // OS permission/hardware operations may take longer than startup. Keep the
+                // single-flight worker running, but do not strand listeners and route redial.
+                tokio::select! {
+                    _ = token.cancelled() => {},
+                    _ = tokio::time::timeout(Duration::from_secs(10), &mut recovery) => {},
+                }
+            }
+        }
+        if !token.is_cancelled() {
+            self.start_services(token);
+        }
+    }
+
+    fn begin_start(&self) -> Option<CancellationToken> {
         let token = {
             let mut running = self.0.running.lock().unwrap();
             if running.is_some() {
-                return;
+                return None;
             }
             let token = CancellationToken::new();
             *running = Some(token.clone());
             self.0.run.fetch_add(1, Ordering::SeqCst);
             token
         };
+        Some(token)
+    }
+
+    fn start_services(&self, token: CancellationToken) {
         // Bind now, so a pairing code is only shown once the other computer can actually reach us.
         // Tests listen on loopback only: every rebuilt test binary that listened on all interfaces
         // made the macOS firewall (and Windows Defender) ask the user to allow incoming connections.
@@ -1652,6 +1716,7 @@ impl Link {
         self.save(&cfg)?;
         let mut states = self.0.peers.lock().unwrap();
         if let Some(mut s) = states.remove(node_id) {
+            if let Some(session) = s.session_cancel.take() { session.cancel(); }
             s.tx = None;
         }
         self.persist_outbox(&states)
@@ -2238,6 +2303,38 @@ impl Link {
         self.send_packet(Some(node_id), true, kind, payload)
     }
 
+    /// Voice frames use the same signed, sealed session as chat. Speech is transient: it is
+    /// never placed in the reliable outbox or replayed on a later connection.
+    pub(crate) fn voice_session(&self, node_id: &str) -> Option<u64> {
+        if !self.enabled() { return None; }
+        self.0.peers.lock().unwrap().get(node_id)
+            .filter(|state| state.tx.is_some() && state.supports_voice_frames)
+            .map(|state| state.generation)
+    }
+
+    pub(crate) fn send_voice_frame(
+        &self, node_id: &str, generation: u64, payload: Value,
+    ) -> Result<(), String> {
+        let (me, peer) = {
+            let cfg = self.0.cfg.lock().unwrap();
+            if !cfg.enabled { return Err("PeerLink is disabled.".into()); }
+            (cfg.node_id.clone(), cfg.peers.iter().find(|peer| peer.node_id == node_id)
+                .cloned().ok_or("The voice computer is no longer paired.")?)
+        };
+        let key = peer_key(&peer)?;
+        let packet = PeerPacket::signed(
+            &me, now_ms(), PacketKind::Voice, self.0.seq.fetch_add(1, Ordering::SeqCst),
+            payload, &key,
+        )?;
+        let line = seal(&me, &key, &packet)?;
+        let peers = self.0.peers.lock().unwrap();
+        let tx = peers.get(node_id)
+            .filter(|state| state.generation == generation && state.supports_voice_frames)
+            .and_then(|state| state.tx.as_ref())
+            .ok_or("The paired voice session ended.")?;
+        tx.send(line).map_err(|_| "The paired voice session ended.".into())
+    }
+
     pub(crate) fn send_lan_note(&self, node_id: &str, payload: Value) -> Result<String, String> {
         let supported = self.0.peers.lock().unwrap().get(node_id)
             .is_some_and(|state| state.tx.is_some() && state.supports_lan_notes);
@@ -2248,13 +2345,33 @@ impl Link {
     }
 
     fn send_packet(&self, recipient: Option<&str>, connected_only: bool, kind: PacketKind, payload: Value) -> Result<String, String> {
-        let (me, peers) = {
+        self.send_packet_inner(recipient, connected_only, kind, payload, None)?
+            .ok_or_else(|| "No paired computers are connected.".into())
+    }
+
+    fn send_packet_inner(
+        &self,
+        recipient: Option<&str>,
+        connected_only: bool,
+        kind: PacketKind,
+        payload: Value,
+        required_pair: Option<(&str, Option<u64>)>,
+    ) -> Result<Option<String>, String> {
+        if kind == PacketKind::Voice { return Err("Voice frames require a live voice session.".into()); }
+        let (me, peers, _pairing) = {
             let cfg = self.0.cfg.lock().unwrap();
             let peers = cfg.peers.iter()
                 .filter(|peer| recipient.is_none_or(|id| peer.node_id == id))
                 .cloned()
                 .collect::<Vec<_>>();
-            (cfg.node_id.clone(), peers)
+            if let Some((binding, _)) = required_pair {
+                if !cfg.enabled || peers.first().is_none_or(|peer| cleanup_binding(peer) != binding) {
+                    return Ok(None);
+                }
+            }
+            // Hold the pairing through bound control admission; unpair already takes these
+            // locks in the same order. Ordinary chat releases config before outbox I/O.
+            (cfg.node_id.clone(), peers, required_pair.map(|_| cfg))
         };
         if peers.is_empty() {
             return Err("no paired computers".into());
@@ -2271,7 +2388,16 @@ impl Link {
         if connected_only {
             prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| state.tx.is_some()));
         }
-        let first_id = prepared.first().ok_or("No paired computers are connected.")?.1.id.clone();
+        if let Some((_, Some(generation))) = required_pair {
+            prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| {
+                state.generation == generation && state.cleanup_clock.is_some() && !state.outbox.iter().any(|queued| {
+                    queued.kind == kind && queued.payload.get("kind") == payload.get("kind")
+                        && queued.payload.get("cleanup") == payload.get("cleanup")
+                })
+            }));
+        }
+        let Some((_, first, _)) = prepared.first() else { return Ok(None) };
+        let first_id = first.id.clone();
         if let Some((id, _)) = prepared.iter().find_map(|(id, _, _)| {
             let queued = states.get(id).map_or(0, |state| state.outbox.len());
             (queued >= OUTBOX_LIMIT).then_some((id, queued))
@@ -2299,7 +2425,7 @@ impl Link {
                 }
             }
         }
-        Ok(first_id)
+        Ok(Some(first_id))
     }
 
     /// An AI here (`our_ai`) was handed a message from `their_ai` on the computer shown as
@@ -2315,6 +2441,74 @@ impl Link {
     /// This computer's id among the linked computers.
     pub fn node_id(&self) -> String {
         self.0.cfg.lock().unwrap().node_id.clone()
+    }
+
+    pub(crate) fn cleanup_targets(&self) -> Vec<CleanupTarget> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let names: Vec<_> = cfg.peers.iter().map(|peer| (peer.node_id.clone(), peer.name.clone())).collect();
+        cfg.peers.iter().map(|peer| CleanupTarget {
+            id: peer.node_id.clone(),
+            name: nickname(&peer.node_id, &names),
+            binding: cleanup_binding(peer),
+        }).collect()
+    }
+
+    pub(crate) fn cleanup_target_is_paired(&self, target: &CleanupTarget) -> bool {
+        self.0.cfg.lock().unwrap().peers.iter()
+            .any(|peer| peer.node_id == target.id && cleanup_binding(peer) == target.binding)
+    }
+
+    /// Fingerprint of the current enrolled key; it changes when the same node pairs again.
+    pub(crate) fn pairing_binding(&self, node: &str) -> Option<String> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let peer = cfg.peers.iter().find(|peer| peer.node_id == node)?;
+        peer_key(peer).ok()?;
+        Some(cleanup_binding(peer))
+    }
+
+    /// Keep a short final native operation linearized against changing the pairing. The
+    /// operation must not call Link or wait for a remote response while holding this guard.
+    pub(crate) fn with_current_pairing<T>(&self, node: &str, binding: &str, operation: impl FnOnce() -> T) -> Option<T> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let peer = cfg.peers.iter().find(|peer| peer.node_id == node)?;
+        if !cfg.enabled || cleanup_binding(peer) != binding { return None; }
+        peer_key(peer).ok()?;
+        let result = operation();
+        drop(cfg);
+        Some(result)
+    }
+
+    /// Revalidate a control recovered from the durable inbox under the current pairing key.
+    pub(crate) fn packet_pairing_binding(&self, packet: &PeerPacket) -> Option<String> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let peer = cfg.peers.iter().find(|peer| peer.node_id == packet.node_id)?;
+        let key = peer_key(peer).ok()?;
+        // Restore a durable packet only under its original trust relationship. Its wire age
+        // was validated on arrival; a restart must not discard an already saved request.
+        packet.validate(&peer.node_id, &key, packet.timestamp_ms).ok()?;
+        Some(cleanup_binding(peer))
+    }
+
+    /// Admit a durable chat control under the same pairing that authorized the request.
+    /// Hold the link configuration through outbox admission so a re-pair cannot re-sign it.
+    pub(crate) fn send_bound_chat(&self, node: &str, binding: &str, payload: Value, connected_only: bool) -> Result<String, String> {
+        self.send_packet_inner(Some(node), connected_only, PacketKind::Chat, payload, Some((binding, None)))?
+            .ok_or_else(|| if connected_only { "The computer disconnected or its pairing changed. Issue a new request.".into() }
+                else { "The computer's pairing changed. Issue a new request.".into() })
+    }
+
+    pub(crate) fn cleanup_scope(&self, target: &str, confirmed: u64) -> Option<(u64, u64)> {
+        let states = self.0.peers.lock().unwrap();
+        let state = states.get(target).filter(|state| state.tx.is_some())?;
+        Some((state.generation, state.cleanup_clock?.cutoff(confirmed)))
+    }
+
+    pub(crate) fn send_cleanup_request(
+        &self, target: &CleanupTarget, generation: u64, cutoff: u64, mut payload: Value,
+    ) -> Result<(), String> {
+        payload["recipient_cutoff_ms"] = Value::from(cutoff);
+        self.send_packet_inner(Some(&target.id), true, PacketKind::Chat, payload, Some((&target.binding, Some(generation))))
+            .map(|_| ())
     }
 
     /// A reconnect must earn a new reconciliation receipt, even between UI polls.
@@ -2487,9 +2681,26 @@ impl Link {
 
     fn remember(&self, peer: Peer) -> Result<(), String> {
         let mut cfg = self.0.cfg.lock().unwrap();
+        let replaced = cfg.peers.iter().any(|saved| saved.node_id == peer.node_id && saved.key != peer.key);
+        let node = peer.node_id.clone();
         cfg.peers.retain(|p| p.node_id != peer.node_id);
         cfg.peers.push(peer);
-        self.save(&cfg)
+        self.save(&cfg)?;
+        if replaced {
+            // The saved queue remains available for historical chat, but no old-key session
+            // may publish or drain new controls after a pairing is repaired.
+            if let Some(state) = self.0.peers.lock().unwrap().get_mut(&node) {
+                if let Some(session) = state.session_cancel.take() { session.cancel(); }
+                state.tx = None;
+                state.generation = state.generation.wrapping_add(1);
+                state.in_flight.clear();
+                state.down_since_ms = now_ms();
+                state.reset_signal_report();
+                state.bluetooth_advertisement = None;
+            }
+            self.0.wake_dial.notify_waiters();
+        }
+        Ok(())
     }
 
     fn me(&self) -> (String, String) {
@@ -2761,6 +2972,7 @@ impl Link {
     async fn supervise(self, token: CancellationToken) {
         let mut backoff: HashMap<String, (Duration, u64)> = HashMap::new();
         let mut pending_dials: HashMap<String, oneshot::Receiver<()>> = HashMap::new();
+        let mut next_radio_recovery = Instant::now();
         loop {
             tokio::select! {
                 _ = token.cancelled() => return,
@@ -2771,6 +2983,16 @@ impl Link {
                 let cfg = self.0.cfg.lock().unwrap();
                 (cfg.node_id.clone(), cfg.peers.clone())
             };
+            let disconnected_saved_peer = {
+                let states = self.0.peers.lock().unwrap();
+                has_disconnected_saved_peer(&peers, &states)
+            };
+            if !cfg!(test) && disconnected_saved_peer && Instant::now() >= next_radio_recovery {
+                next_radio_recovery = Instant::now() + RADIO_RECOVERY_COOLDOWN;
+                let recovering = self.clone();
+                let recovery_token = token.clone();
+                tokio::spawn(async move { recovering.recover_radios(recovery_token).await });
+            }
             pending_dials.retain(|_, dial| {
                 matches!(dial.try_recv(), Err(oneshot::error::TryRecvError::Empty))
             });
@@ -2813,6 +3035,44 @@ impl Link {
             // A working session resets that computer's back-off.
             let states = self.0.peers.lock().unwrap();
             backoff.retain(|id, _| !states.get(id).is_some_and(|s| s.tx.is_some()));
+        }
+    }
+
+    async fn recover_radios(&self, authorized: CancellationToken) {
+        let Ok(mut last_attempt) = self.0.radio_recovery.try_lock() else { return; };
+        if authorized.is_cancelled() || !self.enabled() || !self.has_peers() {
+            return;
+        }
+        if last_attempt.is_some_and(|last| last.elapsed() < RADIO_RECOVERY_COOLDOWN) {
+            return;
+        }
+        let peers = self.0.cfg.lock().unwrap().peers.clone();
+        if !has_disconnected_saved_peer(&peers, &self.0.peers.lock().unwrap()) { return; }
+        *last_attempt = Some(Instant::now());
+        let attempt = authorized.child_token();
+        let _cancel_on_exit = attempt.clone().drop_guard();
+        let wifi_token = attempt.clone();
+        let wifi = tokio::task::spawn_blocking(move || crate::wifi::recover_radio_power(wifi_token));
+        let bluetooth = async {
+            if crate::bluetooth::is_enabled() {
+                crate::bluetooth::recover_radio_power(attempt.clone()).await
+            } else {
+                Ok(false)
+            }
+        };
+        let (wifi, bluetooth) = tokio::join!(wifi, bluetooth);
+        *last_attempt = Some(Instant::now());
+        if authorized.is_cancelled() {
+            return;
+        }
+        let wifi = wifi.unwrap_or_else(|error| Err(format!("Automatic Wi-Fi recovery worker failed: {error}")));
+        for error in [wifi.as_ref().err(), bluetooth.as_ref().err()].into_iter().flatten() {
+            eprintln!("peer link radio recovery: {error}");
+        }
+        if wifi.unwrap_or(false) || bluetooth.unwrap_or(false) {
+            // Radio state alone is not success. Wake the ordinary route dialler;
+            // only its authenticated handshake is allowed to publish connected.
+            self.0.wake_dial.notify_waiters();
         }
     }
 
@@ -2959,6 +3219,12 @@ impl Link {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let token = token.child_token();
         let generation = {
+            // Authentication and session publication are separate. A repair may have replaced
+            // the key while the old handshake was still completing.
+            let cfg = self.0.cfg.lock().unwrap();
+            if !cfg.peers.iter().any(|saved| saved.node_id == peer.node_id && saved.key == peer.key) {
+                return;
+            }
             let mut states = self.0.peers.lock().unwrap();
             if token.is_cancelled() {
                 return;
@@ -2983,6 +3249,8 @@ impl Link {
             s.down_since_ms = 0;
             s.packets_in = 0;
             s.supports_lan_notes = false;
+            s.supports_voice_frames = false;
+            s.cleanup_clock = None;
             s.work_activities.clear();
             s.work_reported = None; s.busy_report = None;
             s.reset_signal_report();
@@ -3080,6 +3348,8 @@ impl Link {
                             "git": GIT_SUMMARY.lock().unwrap().clone(),
                             "build": crate::build_id::Build::this(),
                             "lan_notes": true,
+                            "voice_frames": true,
+                            "conversation_cleanup_v1": true,
                             "council": ai.council,
                             "read": ai.read,
                             "addrs": local_addrs(self.0.port),
@@ -3110,6 +3380,7 @@ impl Link {
     fn receive(&self, me: &str, key: &[u8], from: &str, generation: u64, packet: PeerPacket, tx: &mpsc::UnboundedSender<String>) {
         match packet.kind {
             PacketKind::Heartbeat => {
+                let observed_ms = now_ms();
                 let work_activities = mapped_work_activities(packet.payload.get("work_activities"), |owner, conversation| {
                     crate::peer_sync::progress_conversation(from, owner, conversation)
                 });
@@ -3131,6 +3402,9 @@ impl Link {
                         s.git = packet.payload.get("git").and_then(Value::as_str).map(clean_status).filter(|g| !g.is_empty());
                         s.build = packet.payload.get("build").and_then(crate::build_id::Build::from_peer);
                         s.supports_lan_notes = packet.payload.get("lan_notes").and_then(Value::as_bool) == Some(true);
+                        s.supports_voice_frames = packet.payload.get("voice_frames").and_then(Value::as_bool) == Some(true);
+                        s.cleanup_clock = (packet.payload.get("conversation_cleanup_v1").and_then(Value::as_bool) == Some(true))
+                            .then_some(CleanupClock { peer_sent: packet.timestamp_ms, here_received: observed_ms });
                         s.record_ai_report(&packet.payload);
                     }
                     if packet.payload.get("addrs").is_some() {
@@ -3141,8 +3415,27 @@ impl Link {
                     }
                 }
             }
+            PacketKind::Voice => {
+                if self.voice_session(from) != Some(generation) { return; }
+                // A request has side effects, so retain only its exact replay identity. Audio and
+                // text themselves never reach either durable payload queue. Replies and acks are
+                // admitted by the voice request's peer, session, id and chunk index.
+                if packet.payload.get("type").and_then(Value::as_str) == Some("request")
+                    && (!matches!(self.0.ledger.begin(&packet), Ok(ReplayDisposition::New | ReplayDisposition::Resume))
+                        || !matches!(self.0.ledger.commit(&packet), Ok(true)))
+                {
+                    return;
+                }
+                crate::peer_voice::take_packet(&packet, generation);
+            }
             PacketKind::Acknowledgement => {
                 if let Some(id) = packet.payload.get("ack").and_then(Value::as_str) {
+                    // A late old-key acknowledgement must not drain the replacement pairing's
+                    // outbox with the previous session key, even if a generation was reused.
+                    let cfg = self.0.cfg.lock().unwrap();
+                    if !cfg.peers.iter().any(|peer| peer.node_id == from && peer_key(peer).is_ok_and(|saved| ct_eq(&saved, key))) {
+                        return;
+                    }
                     let mut states = self.0.peers.lock().unwrap();
                     if let Some(s) = states.get_mut(from) {
                         let before = s.outbox.len();
@@ -3190,8 +3483,9 @@ impl Link {
 
 /// Test-only pause between `ledger.commit` and dispatch, so a test can hold the commit winner there.
 #[cfg(test)]
-static RECEIVE_PAUSE: std::sync::Mutex<Option<(usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
-    std::sync::Mutex::new(None);
+type ReceivePause = (usize, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+#[cfg(test)]
+static RECEIVE_PAUSE: std::sync::Mutex<Option<ReceivePause>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 fn receive_pause(owner: usize, packet: &PeerPacket) {
@@ -3530,6 +3824,34 @@ fn link_key(shared: &[u8], a: &str, b: &str) -> Vec<u8> {
     hmac(shared, format!("consilium-link-key-v1|{lo}|{hi}").as_bytes())
 }
 
+#[derive(Clone, Copy)]
+struct CleanupClock {
+    peer_sent: u64,
+    here_received: u64,
+}
+
+impl CleanupClock {
+    fn cutoff(self, confirmed_here: u64) -> u64 {
+        // The remote clock sample was sent at or before our receive time. Subtracting elapsed
+        // time from that receive point gives a conservative cutoff even with different clocks.
+        if confirmed_here >= self.here_received {
+            self.peer_sent.saturating_add(confirmed_here - self.here_received)
+        } else {
+            self.peer_sent.saturating_sub(self.here_received - confirmed_here)
+        }
+    }
+}
+
+fn cleanup_binding(peer: &Peer) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"consilium cleanup pairing\0");
+    hash.update(peer.node_id.as_bytes());
+    hash.update([0]);
+    hash.update(peer.key.as_bytes());
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn peer_key(peer: &Peer) -> Result<Vec<u8>, String> {
     decode_hex(&peer.key).filter(|k| k.len() == 32).ok_or_else(|| format!("{} has a damaged key; pair it again", peer.name))
 }
@@ -3835,6 +4157,38 @@ mod ai_probe_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_recovery_requires_a_saved_peer_without_an_authenticated_session() {
+        let peer = Peer {
+            node_id: "saved-peer".into(),
+            name: "PC".into(),
+            key: "42".repeat(32),
+            addrs: vec!["192.168.1.2:8470".into()],
+        };
+        let mut states = HashMap::new();
+        assert!(!has_disconnected_saved_peer(&[], &states));
+        assert!(has_disconnected_saved_peer(std::slice::from_ref(&peer), &states));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        states.insert(peer.node_id.clone(), PeerState { tx: Some(tx), ..PeerState::default() });
+        assert!(!has_disconnected_saved_peer(&[peer], &states));
+    }
+
+    #[tokio::test]
+    async fn radio_recovery_is_single_flight_and_cancelled_admission_keeps_state_unchanged() {
+        let dir = std::env::temp_dir().join(format!("link-radio-{}", uuid::Uuid::new_v4()));
+        let (link, _) = node(&dir, "radio");
+        let hold = link.0.radio_recovery.lock().await;
+        let token = CancellationToken::new();
+        // This attempt must return without touching an OS radio while another holds the lease.
+        link.recover_radios(token.clone()).await;
+        assert!(hold.is_none());
+        drop(hold);
+        token.cancel();
+        link.recover_radios(token).await;
+        assert!(link.0.radio_recovery.lock().await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn random_test_key() -> Vec<u8> {
         uuid::Uuid::new_v4()
@@ -4651,6 +5005,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cleanup_clock_keeps_conversations_created_after_confirmation_on_a_skewed_peer() {
+        let confirmed = 100_000;
+        let late_heartbeat = CleanupClock { peer_sent: 95_000, here_received: 110_050 };
+        assert_eq!(late_heartbeat.cutoff(confirmed), 84_950);
+        assert!(late_heartbeat.cutoff(confirmed) < 86_000, "chat created one second after confirmation");
+
+        let early_heartbeat = CleanupClock { peer_sent: 114_000, here_received: 99_050 };
+        assert_eq!(early_heartbeat.cutoff(confirmed), 114_950);
+        assert!(early_heartbeat.cutoff(confirmed) < 116_000, "chat created one second after confirmation");
+    }
+
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {
         let got = Arc::new(Mutex::new(Vec::new()));
         let sink = got.clone();
@@ -5376,6 +5742,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn voice_frames_are_scoped_to_current_supported_session_and_not_persisted() {
+        let dir = std::env::temp_dir().join(format!("link-voice-{}", uuid::Uuid::new_v4()));
+        let (host, received) = node(&dir, "voice-host");
+        let requester = "node-voice-requester";
+        let key = random_test_key();
+        host.remember(Peer {
+            node_id: requester.into(), name: "Requester".into(), key: hex(&key), addrs: vec![],
+        }).unwrap();
+        host.0.cfg.lock().unwrap().enabled = true;
+        let payload = json!({"type":"cancel","request_id":uuid::Uuid::new_v4().to_string()});
+        assert!(host.send_voice_frame(requester, 3, payload.clone()).is_err());
+        assert!(host.send_to(requester, PacketKind::Voice, payload.clone()).is_err());
+        let (tx, mut output) = mpsc::unbounded_channel();
+        {
+            let mut peers = host.0.peers.lock().unwrap();
+            let peer = peers.entry(requester.to_string()).or_default();
+            peer.generation = 3;
+            peer.tx = Some(tx);
+        }
+        assert!(host.send_voice_frame(requester, 3, payload.clone()).is_err(), "older peer");
+        host.0.peers.lock().unwrap().get_mut(requester).unwrap().supports_voice_frames = true;
+        assert!(host.send_voice_frame(requester, 2, payload.clone()).is_err(), "stale session");
+        host.send_voice_frame(requester, 3, payload.clone()).unwrap();
+        let line = output.try_recv().unwrap();
+        let Wire::Sealed { from, n, c } = serde_json::from_str(&line).unwrap() else { panic!("sealed voice") };
+        let sent = open(&from, &key, &n, &c).unwrap();
+        assert_eq!(sent.kind, PacketKind::Voice);
+        assert_eq!(sent.payload, payload);
+        assert_eq!(host.0.peers.lock().unwrap()[requester].outbox.len(), 0);
+        let (ack, mut acknowledgement) = mpsc::unbounded_channel();
+        let inbound = PeerPacket::signed(requester, now_ms(), PacketKind::Voice, 1, payload, &key).unwrap();
+        host.receive(&from, &key, requester, 3, inbound, &ack);
+        assert!(host.inbox().is_empty());
+        assert!(received.lock().unwrap().is_empty(), "audio/control do not enter chat delivery");
+        assert!(acknowledgement.try_recv().is_err(), "no reliable acknowledgement");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn stalled_pairing_releases_the_code_and_queue_survives_restart() {
         let dir = std::env::temp_dir().join(format!("link-test-{}", uuid::Uuid::new_v4()));
@@ -5663,8 +6068,7 @@ mod rejection_tests {
 
     #[test]
     fn rejections_are_counted_and_logged_once_per_reason_per_session() {
-        let mut s = PeerState::default();
-        s.generation = 7;
+        let mut s = PeerState { generation: 7, ..Default::default() };
         assert!(s.record_rejection(7, "peer packet timestamp is too far in the future", 60_000));
         assert!(!s.record_rejection(7, "peer packet timestamp is too far in the future", 60_001));
         assert!(s.record_rejection(7, "peer packet authentication failed", 0));
@@ -5677,8 +6081,7 @@ mod rejection_tests {
 
     #[test]
     fn a_stale_session_cannot_record_rejections() {
-        let mut s = PeerState::default();
-        s.generation = 2;
+        let mut s = PeerState { generation: 2, ..Default::default() };
         assert!(!s.record_rejection(1, "peer packet is outside the freshness window", -400_000));
         assert_eq!(s.rejected, 0);
         assert_eq!(s.clock_gap_ms, None);
@@ -5718,6 +6121,56 @@ mod window_tests {
         let next = s.outbox.iter().find(|p| p.seq == 65).unwrap();
         assert!(s.in_flight.contains(&next.id));
         assert_eq!(s.in_flight.len(), SEND_WINDOW);
+    }
+
+    #[test]
+    fn replacing_a_pairing_drops_only_old_bound_controls_from_the_saved_outbox() {
+        let dir = std::env::temp_dir().join(format!("link-control-repair-{}", uuid::Uuid::new_v4()));
+        let link_dir = dir.join("node-host");
+        let link = Link::open(&link_dir, 0, Arc::new(|_| Ok(()))).unwrap();
+        let remote = "node-peer";
+        let old_key = window_test_key();
+        let new_key = window_test_key();
+        let make_peer = |key: &[u8]| Peer { node_id: remote.into(), name: "Peer".into(), key: hex(key), addrs: vec![] };
+        link.remember(make_peer(&old_key)).unwrap();
+        link.0.cfg.lock().unwrap().enabled = true;
+        let original = link.pairing_binding(remote).unwrap();
+        let bound = ["linked_ai_switch_v1", "linked_ai_switch_outcome_v1", "process_action_request_v1",
+            "process_action_response_v1", "conversation_cleanup_v1", "conversation_cleanup_receipt_v1"];
+        for kind in bound {
+            link.send_bound_chat(remote, &original, json!({"kind": kind}), false).unwrap();
+        }
+        link.send_to(remote, PacketKind::Chat, json!({"kind": "message", "text": "retain historical chat"})).unwrap();
+        // Repair directly, preserving the saved queue as Link::remember does in production.
+        link.remember(make_peer(&new_key)).unwrap();
+        let replacement = link.pairing_binding(remote).unwrap();
+        assert_ne!(replacement, original);
+        assert!(link.with_current_pairing::<()>(remote, &original, || panic!("stale pair admitted action")).is_none());
+        assert_eq!(link.with_current_pairing(remote, &replacement, || 7), Some(7));
+        assert!(link.send_bound_chat(remote, &original, json!({"kind": "linked_ai_switch_v1"}), false).is_err());
+        link.send_bound_chat(remote, &replacement, json!({"kind": "linked_ai_switch_v1", "fresh": true}), false).unwrap();
+        drop(link);
+        let link = Link::open(&link_dir, 0, Arc::new(|_| Ok(()))).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let local = link.node_id();
+        {
+            let mut peers = link.0.peers.lock().unwrap();
+            let state = peers.get_mut(remote).unwrap();
+            assert_eq!(state.outbox.len(), 8, "all old/new durable frames survived restart before admission");
+            state.fill_window(&local, &new_key, &tx);
+            assert_eq!(state.outbox.len(), 2);
+            assert_eq!(state.outbox[0].payload["kind"], "message");
+            assert_eq!(state.outbox[1].payload["fresh"], true);
+            assert!(state.outbox_dirty);
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        link.flush_outbox(remote);
+        let saved: HashMap<String, Vec<PeerPacket>> = serde_json::from_slice(&std::fs::read(link_dir.join("outbox.json")).unwrap()).unwrap();
+        assert_eq!(saved[remote].len(), 2, "pruned frames are removed durably");
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
