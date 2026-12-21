@@ -36,6 +36,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -235,6 +236,8 @@ pub struct Sync {
     /// Host resources reported by authenticated peer node ID.
     resources: Mutex<HashMap<String, PeerResourceReport>>,
     reconciliation: reconcile::Reconciliation,
+    /// Retry the journal-backed approval proofs after failed outbox admission.
+    approval_replay_needed: AtomicBool,
     /// Last task-board fingerprint successfully queued for each connected peer.
     board_sent: Mutex<HashMap<String, String>>,
     /// Transport generation that earned each receipt; reconnects must receive a full cycle.
@@ -285,6 +288,9 @@ static SYNC: OnceLock<Sync> = OnceLock::new();
 
 /// Packet kind for "the human deleted this message". Older builds ignore it.
 const RETRACT_KIND: &str = "retract";
+/// Only explicit, locally journaled ordinary automatic approvals use this control frame.
+const AUTO_APPROVAL_KIND: &str = "auto_approval_v1";
+const MAX_APPROVAL_REFS: usize = 1024;
 
 /// Runs after a linked computer's deletion is applied here (stops the turn, drops its tasks).
 type RetractedHandler = Box<dyn Fn(&str, &Event) + Send + std::marker::Sync>;
@@ -494,6 +500,7 @@ impl Sync {
             addressed: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
             reconciliation: reconcile::Reconciliation::default(),
+            approval_replay_needed: AtomicBool::new(false),
             board_sent: Mutex::new(HashMap::new()),
             board_sessions: Mutex::new(HashMap::new()),
             board_transfers: Mutex::new(HashMap::new()),
@@ -1962,6 +1969,117 @@ impl Sync {
         }
     }
 
+    /// Convert a locally committed approval to canonical request identities. Neither an AI's
+    /// message nor a peer's imported note can mint a proof for this computer.
+    fn approval_packet(&self, event: &Event, events: &[Event]) -> Option<Value> {
+        let references = crate::autocontinue::approval_refs(event)?;
+        let me = self.me.lock().unwrap().clone();
+        let (owner, conversation) = match self.origin(&event.conversation) {
+            Some(origin) => origin,
+            None if self.is_mirror(&event.conversation) => return None,
+            None => (me.clone(), event.conversation.clone()),
+        };
+        if me.is_empty() || references.is_empty() || references.len() > MAX_APPROVAL_REFS {
+            return None;
+        }
+        let mut canonical = Vec::with_capacity(references.len());
+        for (id, index) in references {
+            let request = events.iter().find(|candidate| {
+                candidate.id == id && candidate.seq < event.seq && candidate.via.is_none()
+                    && candidate.source_event.is_none() && candidate.sender != "human"
+                    && candidate.sender != crate::council::CONSILIUM
+                    && matches!(candidate.kind.as_str(), "message" | "error")
+                    && (event.to.is_empty() || event.to.contains(&candidate.sender))
+            })?;
+            let text = request.requests.get(index)?;
+            if crate::prompt::requires_human_approval(text) { return None; }
+            canonical.push((canonical_source_of(request, &me)?, index));
+        }
+        let title = self.store.meta(&event.conversation).ok()?.title;
+        Some(serde_json::json!({
+            "conversation": conversation, "owner": owner, "title": title, "id": event.id,
+            "sender": crate::council::CONSILIUM, "kind": AUTO_APPROVAL_KIND,
+            "text": serde_json::to_string(&canonical).ok()?,
+        }))
+    }
+
+    /// Proofs may precede the original request during reconciliation. Preserve the canonical
+    /// identities in a durable, non-dispatching note; the UI resolves them only when it also
+    /// has the corresponding authenticated ordinary request. Never accept another node's refs.
+    fn take_auto_approval(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
+        let Some(owner) = shared.owner.as_deref() else { return Ok(None) };
+        let source = format!("ev:{}/{}", packet.node_id, shared.id);
+        if shared.sender != crate::council::CONSILIUM || source_parts(&source).is_none()
+            || !crate::store::valid_id(&shared.conversation) || !shared.attachments.is_empty()
+            || shared.text.len() > 128 * 1024 || shared.title.chars().count() > 200
+        { return Ok(None); }
+        let Ok(references) = serde_json::from_str::<Vec<(String, usize)>>(&shared.text) else { return Ok(None) };
+        if references.is_empty() || references.len() > MAX_APPROVAL_REFS
+            || references.iter().any(|(source, _)| source_parts(source).is_none_or(|(node, _)| node != packet.node_id))
+        { return Ok(None); }
+        let me = self.me.lock().unwrap().clone();
+        let local = if owner == me {
+            if self.is_mirror(&shared.conversation) || self.store.meta(&shared.conversation).is_err() { return Ok(None); }
+            shared.conversation
+        } else if owner == packet.node_id {
+            let mut mirrors = self.mirrors.lock().unwrap();
+            let key = format!("{owner}/{}", shared.conversation);
+            match mirrors.map.get(&key) {
+                Some(id) if self.store.meta(id).is_ok() => id.clone(),
+                Some(_) => return Ok(None), // Never resurrect a deleted mirror.
+                None => {
+                    let title = if shared.title.trim().is_empty() { "Conversation" } else { &shared.title };
+                    let meta = self.store.create(title)?;
+                    mirrors.map.insert(key.clone(), meta.id.clone());
+                    if let Err(error) = self.save(&mirrors) {
+                        mirrors.map.remove(&key);
+                        return Err(error);
+                    }
+                    self.remember_mirror(owner, &shared.conversation, &meta.id);
+                    meta.id
+                }
+            }
+        } else {
+            // Two peers may both mirror the same owner. Accept only an already known mapping.
+            let mirrors = self.mirrors.lock().unwrap();
+            let Some(id) = mirrors.map.get(&format!("{owner}/{}", shared.conversation)) else { return Ok(None) };
+            if self.store.meta(id).is_err() { return Ok(None); }
+            id.clone()
+        };
+        let text = format!("Auto-continue: the peer auto-approved {} ordinary request(s) on its own computer.\n{}{}",
+            references.len(), crate::autocontinue::PEER_APPROVAL_REFS,
+            serde_json::to_string(&references).map_err(|error| error.to_string())?);
+        let result = self.store.import_once_at_with_trigger(
+            &local, crate::council::CONSILIUM, "system", vec![], &text, Some(computer.to_string()),
+            &source, None, None, None, None, || Ok(vec![]),
+        )?;
+        if let crate::store::ImportResult::Inserted(event) = result {
+            // A receipt is evidence of a decision already made on the source computer. It
+            // never wakes AIs, triggers a command, or spends an automatic round here.
+            Ok(Some(event))
+        } else { Ok(None) }
+    }
+
+    /// A reconnect/startup replays recent durable decisions even if the previous process ended
+    /// before queue admission. Read only recently updated conversations once per peer session;
+    /// receiving the same proof twice is harmless because its source identity is immutable.
+    fn queue_approval_replay(&self, now: u64, mut queue: impl FnMut(Value) -> Result<(), String>) -> Result<(), String> {
+        let cutoff = now.saturating_sub(crate::prompt::STALE_REQUEST_MS);
+        for meta in self.store.list().into_iter().filter(|meta| meta.updated >= cutoff) {
+            let events = match self.store.load(&meta.id) {
+                Ok(events) => events,
+                // A deleted conversation can vanish between list and load. Its old proofs
+                // must not stop the remaining still-live conversations from reconnecting.
+                Err(_) if self.store.meta(&meta.id).is_err() => continue,
+                Err(error) => return Err(error),
+            };
+            for event in events.iter().filter(|event| event.ts >= cutoff) {
+                if let Some(payload) = self.approval_packet(event, &events) { queue(payload)?; }
+            }
+        }
+        Ok(())
+    }
+
     /// The payload to send for `e`, or None if it shouldn't leave this computer.
     fn outgoing_prepared(
         &self,
@@ -2224,6 +2342,9 @@ impl Sync {
             return if transport_failed { Ok(None) } else { result };
         }
         let shared: Shared = serde_json::from_value(packet.payload.clone()).map_err(|e| e.to_string())?;
+        if shared.kind == AUTO_APPROVAL_KIND {
+            return self.take_auto_approval(packet, shared, computer);
+        }
         if shared.kind == "attachment_chunk" {
             self.take_attachment_chunk(packet, &shared)?;
             return Ok(None);
@@ -2711,6 +2832,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     let spawner = engine.clone();
     spawner.spawn_task(Box::pin(async move {
         let mut resource_peers = Vec::new();
+        let mut approval_sessions = HashMap::new();
         let mut advertised_models = Vec::new();
         let mut models_advertised_at = std::time::Instant::now();
         loop {
@@ -2743,6 +2865,24 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         .map(|peer| peer.node_id)
                         .collect();
                     connected.sort();
+                    if s.approval_replay_needed.swap(false, Ordering::AcqRel) { approval_sessions.clear(); }
+                    approval_sessions.retain(|node, _| connected.contains(node));
+                    let mut reconnected = false;
+                    for node in &connected {
+                        let Some(session) = link.session_generation(node) else { continue };
+                        if approval_sessions.get(node) == Some(&session) { continue; }
+                        if s.queue_approval_replay(now, |payload| link.send_to(node, PacketKind::Chat, payload).map(|_| ())).is_ok() {
+                            approval_sessions.insert(node.clone(), session);
+                            reconnected = true;
+                        }
+                    }
+                    if reconnected {
+                        // Connectivity has recovered: give persisted Auto-run chats a chance
+                        // to resume eligible local work, under their saved settings/turn lease.
+                        for meta in engine.store.list() {
+                            engine.schedule_auto_run_recheck(&meta.id);
+                        }
+                    }
                     let _ = s.poll_board_sync(link);
                     let models = crate::customai::local_model_capabilities();
                     if model_capabilities_need_advertisement(
@@ -2764,6 +2904,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     }
                 } else {
                     resource_peers.clear();
+                    approval_sessions.clear();
                     s.refresh_board_sessions(&[]);
                 }
             }
@@ -2945,6 +3086,13 @@ pub fn progress_conversation(sender: &str, owner: &str, conversation: &str) -> O
 pub fn share(e: &Event) {
     let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) else { return };
     if !link.enabled() || !link.has_peers() {
+        return;
+    }
+    if crate::autocontinue::approval_refs(e).is_some() {
+        let queued = s.store.load(&e.conversation).ok()
+            .and_then(|events| s.approval_packet(e, &events))
+            .is_some_and(|payload| link.send(PacketKind::Chat, payload).is_ok());
+        if !queued { s.approval_replay_needed.store(true, Ordering::Release); }
         return;
     }
     if let Some(history) = s.history_for(e) {
@@ -4658,6 +4806,55 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         crate::prompt::set_here(&previous_here);
+    }
+
+    #[test]
+    fn auto_approval_proof_survives_reconnect_before_its_request_and_cannot_resolve_another_node() {
+        let root = std::env::temp_dir().join(format!("peer-auto-approval-{}", uuid::Uuid::new_v4()));
+        let a_dir = root.join("a");
+        let b_dir = root.join("b");
+        let owner = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let mirror = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *owner.me.lock().unwrap() = "node-a".into();
+        *mirror.me.lock().unwrap() = "node-b".into();
+        let conv = owner.store.create("Approval reconnect").unwrap();
+        let ask = owner.store.append(&conv.id, "human", "message", vec![], "Work on the task").unwrap();
+        let mirrored = mirror.file(&packet("node-a", "start", owner.outgoing(&ask).unwrap()), "Windows").unwrap().unwrap().conversation;
+        let request = mirror.store.append(&mirrored, "claude", "message", vec![], "REQUEST: Run the tests?").unwrap();
+        let events = mirror.store.load(&mirrored).unwrap();
+        let crate::autocontinue::Decision::Continue(note) = crate::autocontinue::decide(&events, &crate::tasks::Board::default(), true) else {
+            panic!("local ordinary request must have an approval");
+        };
+        let receipt = mirror.store.append(&mirrored, crate::council::CONSILIUM, "system", vec!["claude".into()], &note).unwrap();
+        let expected = mirror.approval_packet(&receipt, &mirror.store.load(&mirrored).unwrap()).unwrap();
+        // Simulate loss before queueing and a process restart. The durable journal is enough
+        // to regenerate the identical proof, even with no successful send in memory.
+        let restarted = Sync::new(mirror.store.clone(), &b_dir);
+        *restarted.me.lock().unwrap() = "node-b".into();
+        let mut replayed = vec![];
+        restarted.queue_approval_replay(crate::store::now_ms(), |payload| { replayed.push(payload); Ok(()) }).unwrap();
+        assert_eq!(replayed, vec![expected.clone()]);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = wakes.clone();
+        let _ = owner.wake.set(Box::new(move |_, _, _| { counted.fetch_add(1, Ordering::SeqCst); }));
+        let filed = owner.file(&packet("node-b", "proof-first", expected.clone()), "Mac").unwrap().unwrap();
+        assert_eq!(filed.kind, "system");
+        assert_eq!(filed.sender, crate::council::CONSILIUM);
+        assert_eq!(filed.via.as_deref(), Some("Mac"));
+        assert_eq!(filed.source_event.as_deref(), Some(format!("ev:node-b/{}", receipt.id).as_str()));
+        assert!(filed.text.contains(&format!("{}[[\"ev:node-b/{}\",0]]", crate::autocontinue::PEER_APPROVAL_REFS, request.id)));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "a peer approval is a receipt, not a new turn");
+        assert!(owner.file(&packet("node-b", "another-envelope", expected.clone()), "Mac").unwrap().is_none());
+        let mut forged = expected;
+        forged["id"] = Value::String("forged-note".into());
+        forged["text"] = Value::String(serde_json::to_string(&vec![(format!("ev:node-a/{}", ask.id), 0)]).unwrap());
+        assert!(owner.file(&packet("node-b", "spoof", forged), "Mac").unwrap().is_none());
+        assert_eq!(owner.store.load(&conv.id).unwrap().len(), 2, "forged and duplicate proofs cannot write notes");
+        let relayed = owner.file(&packet("node-b", "request-later", mirror.outgoing(&request).unwrap()), "Mac").unwrap().unwrap();
+        assert_eq!(relayed.source_event.as_deref(), Some(format!("ev:node-b/{}", request.id).as_str()));
+        assert_eq!(relayed.text, request.text);
+        assert!(relayed.seq > filed.seq, "the receipt remains valid with the request ordered later");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

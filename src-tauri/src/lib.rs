@@ -571,7 +571,15 @@ fn forget_approval(state: State<AppState>, grant: String) -> Result<config::Coun
 
 #[tauri::command]
 fn set_auto_continue(state: State<AppState>, on: bool) -> Result<(), String> {
-    state.engine.config.set_auto_continue(on).map(|_| ())
+    state.engine.config.set_auto_continue(on)?;
+    if on {
+        // Returning to Auto-continue must also resume saved Auto-run chats that were waiting
+        // while it was disabled, even when their window is not currently selected.
+        for meta in state.engine.store.list() {
+            state.engine.schedule_auto_run_recheck(&meta.id);
+        }
+    }
+    Ok(())
 }
 
 /// Switches an AI on or off in one conversation (the Start/Stop button in its council box).

@@ -83,12 +83,35 @@ fn unanswered_owned(since_human: &[Event]) -> Vec<(String, String)> {
     unanswered_owned_after(since_human, 0)
 }
 
-const APPROVAL_REFS: &str = "Auto-approval request refs: ";
+pub(crate) const APPROVAL_REFS: &str = "Auto-approval request refs: ";
+pub(crate) const PEER_APPROVAL_REFS: &str = "Peer auto-approval request refs: ";
+
+/// Only locally filed, explicit auto-approval decisions can be relayed as peer receipts.
+pub(crate) fn approval_refs(event: &Event) -> Option<Vec<(String, usize)>> {
+    if event.kind != "system" || !is_auto_note(event) || event.source_event.is_some()
+        || !event.text.starts_with(&format!("{PREFIX}: {AUTO_APPROVED}:")) {
+        return None;
+    }
+    let raw = event.text.lines().find_map(|line| line.strip_prefix(APPROVAL_REFS))?;
+    serde_json::from_str(raw).ok()
+}
 
 struct PendingRequest<'a> {
     event: &'a Event,
     index: usize,
     text: &'a str,
+}
+
+impl PendingRequest<'_> {
+    fn auto_approvable(&self) -> bool {
+        auto_approvable_request(crate::agents::is_local_id(&self.event.sender), &self.event.text, self.text)
+    }
+}
+
+fn auto_approvable_request(local: bool, reply: &str, request: &str) -> bool {
+    !crate::prompt::requires_human_approval(request)
+        && (!local || !crate::local_focus::bare_request_text(request)
+            && !crate::invalid_local_batch(&crate::runcmd::fenced_blocks(reply)))
 }
 
 fn unanswered_owned_after(since_human: &[Event], fresh_after: u64) -> Vec<(String, String)> {
@@ -242,12 +265,28 @@ pub fn wake(
     auto_run: bool,
     is_waiting: impl Fn(&str) -> bool,
 ) -> Wake {
+    wake_at(events, local, candidates, auto_run, 0, is_waiting)
+}
+
+/// Auto-approval catch-up and wake selection must use the same whole-journal freshness cutoff.
+pub(crate) fn wake_with_fresh_requests(
+    events: &[Event], local: &Board, candidates: &[String], auto_run: bool,
+    is_waiting: impl Fn(&str) -> bool,
+) -> Wake {
+    wake_at(events, local, candidates, auto_run, request_cutoff(), is_waiting)
+}
+
+fn wake_at(
+    events: &[Event], local: &Board, candidates: &[String], auto_run: bool,
+    fresh_after: u64, is_waiting: impl Fn(&str) -> bool,
+) -> Wake {
     let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since = &events[since_human_start(events)..];
     let asking: Vec<(String, String)> = if auto_run {
-        unanswered_owned(since)
+        pending_owned_after(events, fresh_after, false)
             .into_iter()
-            .filter(|(_, r)| !crate::prompt::requires_human_approval(r))
+            .filter(PendingRequest::auto_approvable)
+            .map(|request| (request.event.sender.clone(), request.text.to_owned()))
             .collect()
     } else {
         vec![]
@@ -295,7 +334,7 @@ fn asleep(since_human: &[Event], id: &str) -> bool {
     is_waiting_line(&since_human[i])
         && !since_human[i + 1..].iter().any(|e| {
             e.sender == "human"
-                || (e.sender == CONSILIUM && !is_auto_note(e))
+                || (e.sender == CONSILIUM && e.via.is_none() && !is_auto_note(e))
                 || (e.kind == "message" && e.sender != id && (e.to.iter().any(|t| t == id) || crate::prompt::mentioned_agents(&e.text).iter().any(|t| t == id)))
         })
 }
@@ -401,14 +440,11 @@ pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pendin
 }
 
 pub(crate) fn decide_with_fresh_requests(events: &[Event], board: &Board, boxes_pending: bool) -> Decision {
-    // Match STALE_AFTER_MS in the request tray.
-    const REQUEST_MAX_AGE_MS: u128 = 24 * 60 * 60 * 1000;
-    let fresh_after = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .saturating_sub(REQUEST_MAX_AGE_MS) as u64;
-    decide_with_request_cutoff(events, board, true, boxes_pending, fresh_after)
+    decide_with_request_cutoff(events, board, true, boxes_pending, request_cutoff())
+}
+
+pub(crate) fn request_cutoff() -> u64 {
+    crate::store::now_ms().saturating_sub(crate::prompt::STALE_REQUEST_MS)
 }
 
 fn decide_with_request_cutoff(
@@ -419,25 +455,19 @@ fn decide_with_request_cutoff(
     fresh_after: u64,
 ) -> Decision {
     let mut approval_references = Vec::new();
+    let mut auto_approvable = Vec::new();
     let mut open: Vec<_> = board.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since_human = &events[since_human_start(events)..];
     let waiting = if auto_run {
         let pending = pending_owned_after(events, fresh_after, false);
-        approval_references.extend(
-            pending
-                .iter()
-                .filter(|request| !crate::prompt::requires_human_approval(request.text))
-                .map(|request| (request.event.id.clone(), request.index)),
-        );
-        pending
-            .into_iter()
-            .map(|request| request.text.to_owned())
-            .collect()
+        for request in pending.iter().filter(|request| request.auto_approvable()) {
+            approval_references.push((request.event.id.clone(), request.index));
+            auto_approvable.push(request.text.to_owned());
+        }
+        pending.into_iter().map(|request| request.text.to_owned()).collect()
     } else {
         unanswered(since_human)
     };
-    let (_manual, auto_approvable): (Vec<String>, Vec<String>) =
-        waiting.iter().cloned().partition(|r| crate::prompt::requires_human_approval(r));
     if open.is_empty() && (auto_approvable.is_empty() || !auto_run) {
         return Decision::Stop;
     }
@@ -708,6 +738,36 @@ mod tests {
     }
 
     #[test]
+    fn auto_approval_wakes_a_still_pending_asker_across_human_updates_and_ignores_stale_requests() {
+        let members = ids(&["gpt", "claude"]);
+        let events = vec![
+            ev(1, 10, "gpt", "message", "REQUEST: stale?", vec!["stale?".into()]),
+            ev(2, 20, "claude", "message", "REQUEST: continue this task?", vec!["continue this task?".into()]),
+            ev(3, 30, "human", "message", "unrelated status update", vec![]),
+        ];
+        let board = Board::default();
+        assert_eq!(wake_at(&events, &board, &members, true, 15, |_| false).woken, ids(&["claude"]));
+        let Decision::Continue(note) = decide_with_request_cutoff(&events, &board, true, false, 15) else {
+            panic!("a recent unanswered request still belongs to the active asker");
+        };
+        assert!(note.contains("Approved: continue this task?"));
+        assert!(!note.contains("stale?"));
+        let mut decided = events;
+        decided.push(ev(4, 40, "human", "message", "Denied: continue this task?", vec![]));
+        assert!(wake_at(&decided, &board, &members, true, 15, |_| false).woken.is_empty());
+    }
+
+    #[test]
+    fn auto_approval_does_not_revive_an_old_local_bare_request_or_invalid_shell_batch() {
+        assert!(!auto_approvable_request(true, "REQUEST: Approve", "Approve"));
+        let batch = "REQUEST: Run my commands?\n```bash\ngit push\n```\n```bash\ngit push\n```";
+        assert!(!auto_approvable_request(true, batch, "Run my commands?"));
+        assert!(auto_approvable_request(false, batch, "Run my commands?"));
+        assert!(auto_approvable_request(true, "REQUEST: Run tests?", "Run tests?"));
+        assert!(!auto_approvable_request(true, "REQUEST: [HUMAN_ONLY] Approve?", "[HUMAN_ONLY] Approve?"));
+    }
+
+    #[test]
     fn a_durable_wait_keeps_its_request_pending_while_other_approvals_proceed() {
         let members = ids(&["gpt", "claude"]);
         let events = vec![
@@ -751,8 +811,8 @@ mod tests {
         let members = ids(&["gpt", "qwen"]);
         let mut events = vec![
             ev(1, 10, "human", "message", "go", vec![]),
-            ev(2, 20, "qwen", "message", "REQUEST: continue?", vec!["continue?".into()]),
-            ev(3, 30, "gpt", "message", "REQUEST: continue?", vec!["continue?".into()]),
+            ev(2, 20, "qwen", "message", "REQUEST: continue this task?", vec!["continue this task?".into()]),
+            ev(3, 30, "gpt", "message", "REQUEST: continue this task?", vec!["continue this task?".into()]),
         ];
         let first = local_events(&events, &ids(&["gpt"]));
         let Decision::Continue(note) = decide(&first, &Board::default(), true) else { panic!("flagship approval") };
@@ -761,7 +821,7 @@ mod tests {
         events.push(receipt);
         assert_eq!(targets(&events, &Board::default(), &members, true), ids(&["qwen"]), "older identical text must not consume the unaddressed request");
         let pending = unanswered_owned(&events[1..]);
-        assert_eq!(pending, vec![("qwen".into(), "continue?".into())]);
+        assert_eq!(pending, vec![("qwen".into(), "continue this task?".into())]);
     }
 
     #[test]

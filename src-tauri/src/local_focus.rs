@@ -891,10 +891,12 @@ pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(Stri
 /// Bare approval words do not describe an action. Keep real questions and explicit human-only
 /// requests unmodified.
 fn bare_request(line: &str) -> bool {
-    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(|request| {
-        let bare = request.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_ascii_lowercase();
-        matches!(bare.as_str(), "" | "approve" | "approved" | "deny" | "yes" | "no" | "ok" | "okay" | "proceed" | "continue")
-    })
+    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(bare_request_text)
+}
+
+pub(crate) fn bare_request_text(request: &str) -> bool {
+    let bare = request.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_ascii_lowercase();
+    matches!(bare.as_str(), "" | "approve" | "approved" | "deny" | "yes" | "no" | "ok" | "okay" | "proceed" | "continue")
 }
 
 /// Hold a local model's bare requests before they can create an approval card. A bare directive

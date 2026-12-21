@@ -1261,7 +1261,6 @@ impl Engine {
 
     fn can_recheck_auto_run(&self, conv: &str) -> bool {
         store::valid_id(conv)
-            && !crate::peer_sync::is_mirror(conv)
             && crate::auto_run::is_on(self.store.dir(), conv)
             && self.config.get().auto_continue
             && self.store.meta(conv).is_ok()
@@ -1449,7 +1448,7 @@ impl Engine {
         if self.completion_audit(conv, &members) {
             return;
         }
-        let eligible = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
+        let eligible = crate::autocontinue::wake_with_fresh_requests(&events, &local, &members, auto_run, |agent| {
             self.store.is_waiting(conv, agent)
         });
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
@@ -1463,7 +1462,7 @@ impl Engine {
             }
         };
         let dispatch = crate::autocontinue::local_board(&dispatch, &members, &prompt::here_slug());
-        let wake = crate::autocontinue::wake(&events, &dispatch, &members, auto_run, |agent| {
+        let wake = crate::autocontinue::wake_with_fresh_requests(&events, &dispatch, &members, auto_run, |agent| {
             self.store.is_waiting(conv, agent)
         });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
@@ -1507,7 +1506,7 @@ impl Engine {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
                     let note = format!("{note}\n{}", wake.tally());
-                    if auto_run && !crate::peer_sync::is_mirror(conv) {
+                    if auto_run {
                         let through = events.last().map_or(0, |event| event.seq);
                         match self.note_for_idle_auto_continue(conv, &note, targets, through) {
                             Ok(true) => {}
@@ -2248,7 +2247,7 @@ don't repeat changes that are already made.",
     }
 
     /// Switches an AI on or off in this conversation only. Returns the AIs now off there.
-    pub fn set_ai_on(&self, conversation: &str, agent: &str, on: bool) -> Result<Vec<String>, String> {
+    pub fn set_ai_on(self: &Arc<Self>, conversation: &str, agent: &str, on: bool) -> Result<Vec<String>, String> {
         if !crate::store::valid_id(conversation) {
             return Err("unknown conversation".into());
         }
@@ -2265,6 +2264,7 @@ don't repeat changes that are already made.",
             }
         }
         crate::peer_sync::share_switched(conversation, agent, on);
+        if on { self.schedule_auto_run_recheck(conversation); }
         Ok(now_off)
     }
 
@@ -2446,7 +2446,7 @@ impl RealHost {
             }).cloned().collect::<Vec<_>>();
             let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
             let local_events = crate::autocontinue::local_events(events, &candidates);
-            let eligible = crate::autocontinue::wake(&local_events, &local, &candidates,
+            let eligible = crate::autocontinue::wake_with_fresh_requests(&local_events, &local, &candidates,
                 crate::auto_run::is_on(self.store.dir(), &self.conversation),
                 |id| self.store.is_waiting(&self.conversation, id));
             let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
@@ -5894,13 +5894,14 @@ mod tests {
         // append() extracts REQUEST lines just as a real Council answer does.
         request.requests = app.store.load(&conv).unwrap().last().unwrap().requests.clone();
         assert!(!request.requests.is_empty());
+        app.store.append(&conv, "human", "message", vec![], "Unrelated status update").unwrap();
         app.auto_continue(&conv);
         until_idle(&[&app, &term], &conv).await;
-        assert_eq!(said(&app, &conv).len(), 2);
-        assert!(said(&app, &conv).iter().all(|line| line.starts_with("claude:")));
+        assert_eq!(said(&app, &conv).len(), 3);
+        assert_eq!(said(&app, &conv).iter().filter(|line| line.starts_with("claude:")).count(), 2);
         app.auto_continue(&conv);
         assert!(!app.busy(&conv));
-        assert_eq!(said(&app, &conv).len(), 2, "the same approval is never redispatched");
+        assert_eq!(said(&app, &conv).len(), 3, "the same approval is never redispatched");
         assert!(crate::auto_run::is_on(app.store.dir(), &conv));
         let _ = std::fs::remove_dir_all(dir);
     }
