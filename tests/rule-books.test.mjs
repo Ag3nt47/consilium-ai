@@ -87,6 +87,7 @@ test("every local AI is asked the rule-book check wherever it comes online", () 
   // Switched on by a council member, and on request for any local model.
   assert.match(health, /found\.runs\(\) && !answering\(busy, &id\)[\s\S]{0,240}crate::rulebooks::confirm_online\(&id, &dir\)\.await/);
   assert.match(health, /\("rules" \| "rulebooks" \| "rule-books", Some\(id\)\) => Directive::Rules\(id\)/);
+  assert.match(read("src-tauri/src/rulebooks.rs"), /pub async fn confirm_online\([\s\S]{0,350}localpower::is_powered_off\(id\)/);
   // The model is counted as at work while it is asked, so nothing switches it off mid-answer.
   for (const source of [lib, engine, health]) assert.match(source, /let _asking = (crate::)?auto_power::global\(\)\.busy\(/);
 });

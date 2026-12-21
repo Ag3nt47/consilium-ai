@@ -2625,16 +2625,19 @@ impl council::Host for RealHost {
         // Keep the enabled rule books immediately after the identity, ahead of optional project
         // context, tool guidance, memory and skill indexes. Cloud ordering stays as before.
         let rule_books = crate::rulebooks::library_dir(&self.data);
-        if local {
-            let rules = crate::rulebooks::for_local(
+        let related_rules = if local {
+            let (required, related) = crate::rulebooks::local_sections(
                 &rule_books,
                 std::env::consts::OS,
                 focus.as_ref().map(|focus| focus.topic()).as_deref(),
                 handover_model.as_deref().unwrap_or(agent.name),
             );
             let after_identity = system.find("\n\n").unwrap_or(system.len());
-            system.insert_str(after_identity, &rules);
-        }
+            system.insert_str(after_identity, &required);
+            related
+        } else {
+            String::new()
+        };
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
         let mut live = prompt::linked_computers_note(&ctx);
@@ -2667,6 +2670,7 @@ impl council::Host for RealHost {
         }
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
         if agents::is_local(agent) {
+            system.push_str(&related_rules);
             system.push_str(&crate::skills::for_local(
                 &self.skill_library,
                 &crate::skills::index(&self.skill_library),
@@ -3770,6 +3774,7 @@ mod tests {
         let (fitted, _) = crate::apiagent::fit_to_window(system, &oversized_history, 4096);
         assert!(fitted.contains("Always for local AIs, from the `local-reliability` rule book:"));
         assert!(fitted.contains("Use at most one executable shell command box per reply."));
+        assert!(fitted.contains("post one command alone in a ```bash box"), "the command instructions survive a 4096-token window");
         let (board, focus) = (prompt.find("TASK BOARD").unwrap(), prompt.find("FOCUS (from Consilium, for this reply)").unwrap());
         assert!(board < focus, "the request comes after the board and the live status");
         assert!(prompt[focus..].contains(TASK));

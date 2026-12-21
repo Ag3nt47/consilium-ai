@@ -566,12 +566,12 @@ fn read_command(dir: &Path, os: &str) -> String {
     }
 }
 
-/// The local model's always-on core and reliability checklists, followed by any request-matched
-/// checklists appropriate for its size. Empty when rule books are off.
-pub fn for_local(dir: &Path, os: &str, request: Option<&str>, model: &str) -> String {
+/// The local model's always-on checklists and its separately placed request-matched guidance.
+/// The first section gets prompt priority even when a small context forces truncation.
+pub(crate) fn local_sections(dir: &Path, os: &str, request: Option<&str>, model: &str) -> (String, String) {
     let state = load_state(dir);
     if state.audience == Audience::Off {
-        return String::new();
+        return (String::new(), String::new());
     }
     let all: Vec<(Book, String)> = books(dir, &state).into_iter().filter(|(book, _)| book.on).collect();
     let core = all.iter().find(|(book, _)| book.name == CORE).map(|(_, text)| fitted(&checklist(text), CORE_CHARS)).unwrap_or_default();
@@ -615,29 +615,37 @@ pub fn for_local(dir: &Path, os: &str, request: Option<&str>, model: &str) -> St
             s.push_str(&format!("Always for local AIs, from the `{}` rule book:\n{rules}", book.name));
         }
     }
+    let mut related = String::new();
     for (book, text) in &chosen {
         let rules = fitted(&checklist(text), MINI_CHARS);
         if rules.is_empty() {
             continue;
         }
-        if s.is_empty() {
-            s.push_str("\n\nRULES (the human's rule books; they hold for everything you write)\n");
+        if related.is_empty() {
+            related.push_str(if s.is_empty() { "\n\nRULES (the human's rule books; they hold for everything you write)\n" } else { "\n\n" });
         }
-        s.push_str(&format!("For this request, from the `{}` rule book:\n{rules}", book.name));
+        related.push_str(&format!("For this request, from the `{}` rule book:\n{rules}", book.name));
     }
-    // A model that gets the core rules only is not sent to read more: that is the point of its size.
+    // A model getting only always-on rules is not sent to read more.
     if count > 0 && !others.is_empty() {
         let names: Vec<&str> = others.iter().map(|(book, _)| book.name.as_str()).collect();
-        if s.is_empty() {
-            s.push_str("\n\nRULES\n");
+        if related.is_empty() {
+            related.push_str(if s.is_empty() { "\n\nRULES\n" } else { "\n\n" });
         }
-        s.push_str(&format!(
+        related.push_str(&format!(
             "Each rule book is a file with the reasons and examples. Read one before work in its area:\n{}\nRule books: {}.\n",
             read_command(dir, os),
             names.join(", ")
         ));
     }
-    s
+    (s, related)
+}
+
+#[cfg(test)]
+fn for_local(dir: &Path, os: &str, request: Option<&str>, model: &str) -> String {
+    let (mut required, related) = local_sections(dir, os, request, model);
+    required.push_str(&related);
+    required
 }
 
 /// The part of a cloud AI's instructions about the rule books: where they are, how to add and
@@ -979,7 +987,7 @@ pub async fn confirm(entry: &CustomAi, dir: &Path) -> Result<Checked, String> {
 /// not be asked (its check-up says why a model does not answer).
 pub async fn confirm_online(id: &str, dir: &Path) -> Option<String> {
     let entry = crate::customai::entry(id).filter(|entry| entry.local)?;
-    if load_state(dir).audience == Audience::Off || !check_due(dir, id) {
+    if crate::localpower::is_powered_off(id) || load_state(dir).audience == Audience::Off || !check_due(dir, id) {
         return None;
     }
     confirm(&entry, dir).await.ok().map(|checked| checked.note())
