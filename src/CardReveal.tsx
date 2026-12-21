@@ -6,6 +6,7 @@ type FreshArrival = { expires: number; presented: Set<string> };
 const FRESH_MS = 1800;
 const RECENT_DELIVERY_MS = 30_000;
 const REVEAL_ACTIVE_MS = 1250;
+const MAX_FOLLOW_WAIT_MS = 1800;
 
 /** Tracks real arrivals independently of which transcript rows are mounted. */
 export function createCardArrivals() {
@@ -48,27 +49,46 @@ export function createCardArrivals() {
 
 export type CardArrivals = ReturnType<typeof createCardArrivals>;
 
-export function RevealOnArrival({ arrivals, eventId, surface, enabled, activeDuration = REVEAL_ACTIVE_MS, children }: {
+export function RevealOnArrival({ arrivals, eventId, surface, enabled, activeDuration = REVEAL_ACTIVE_MS, readyToReveal, children }: {
   arrivals: CardArrivals;
   eventId: string;
   surface: string;
   enabled: boolean;
   activeDuration?: number;
-  children: (active: boolean) => ReactNode;
+  readyToReveal?: () => boolean;
+  children: (active: boolean, waiting: boolean) => ReactNode;
 }) {
-  const [started, setStarted] = useState<{ arrivals: CardArrivals; eventId: string; surface: string } | null>(null);
+  const [started, setStarted] = useState<{ arrivals: CardArrivals; eventId: string; surface: string; waiting: boolean } | null>(null);
   useLayoutEffect(() => {
-    if (arrivals.claim(eventId, surface) && enabled) setStarted({ arrivals, eventId, surface });
+    if (arrivals.claim(eventId, surface) && enabled) setStarted({ arrivals, eventId, surface, waiting: Boolean(readyToReveal) });
     if (!enabled) setStarted(null);
-  }, [arrivals, eventId, surface, enabled]);
+  }, [arrivals, eventId, surface, enabled, readyToReveal]);
   useEffect(() => {
     if (!started) return;
+    if (started.waiting) {
+      // Reserve the finished geometry while the transcript follows it. Two settled frames
+      // keep an early scroll-anchoring adjustment from starting the entrance in mid-glide.
+      let frame = 0;
+      let settled = 0;
+      const begin = performance.now();
+      const check = (now: number) => {
+        settled = !readyToReveal || readyToReveal() ? settled + 1 : 0;
+        if (settled >= 2 || now - begin >= MAX_FOLLOW_WAIT_MS) {
+          setStarted(current => current === started ? { ...current, waiting: false } : current);
+        } else {
+          frame = requestAnimationFrame(check);
+        }
+      };
+      frame = requestAnimationFrame(check);
+      return () => cancelAnimationFrame(frame);
+    }
     const timer = window.setTimeout(() => {
       setStarted((current) => current === started ? null : current);
     }, activeDuration);
     return () => window.clearTimeout(timer);
-  }, [started, activeDuration]);
-  return children(enabled && started?.arrivals === arrivals && started.eventId === eventId && started.surface === surface);
+  }, [started, activeDuration, readyToReveal]);
+  const arriving = enabled && started?.arrivals === arrivals && started.eventId === eventId && started.surface === surface;
+  return children(arriving && !started.waiting, arriving && started.waiting);
 }
 
 export function nestedRevealStyle(index: number): CSSProperties {
@@ -81,6 +101,7 @@ export function CardReveal({ children }: { children: ReactNode }) {
       <span className="reveal-decoration" aria-hidden="true">
         <span className="reveal-aperture"><span className="reveal-surface" /></span>
         <span className="reveal-anchor" />
+        <span className="reveal-anchor reveal-anchor-opposite" />
       </span>
       <div className="reveal-content">{children}</div>
     </>

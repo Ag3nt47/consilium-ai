@@ -1,12 +1,12 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
 import { CardWriting, CardWritingView, TypedText, useCardTyping } from "./typed";
-import { NETRUNNER_CONTENT_START_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
+import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { hiddenFromTray } from "./tray-filter.mjs";
-import { SMOOTH_CHAT_FOLLOW_MS, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
+import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
@@ -2709,6 +2709,10 @@ export default function App() {
   const messagesRef = useRef<HTMLElement>(null);
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const readyForArrival = useCallback(() => {
+    const messages = messagesRef.current;
+    return !followRef.current || !messages || chatAtEnd(messages);
+  }, []);
   const lastScrollTopRef = useRef(0);
   const smoothFollowUntilRef = useRef(0);
   const seenCountRef = useRef(0);
@@ -3350,7 +3354,7 @@ export default function App() {
     const el = messagesRef.current;
     if (!el) return;
     const top = el.scrollTop;
-    const nearBottom = el.scrollHeight - top - el.clientHeight <= 4;
+    const nearBottom = chatAtEnd(el);
     // The jump button shows whenever the view is off the bottom, not only when far up.
     setAwayFromLatest(!nearBottom);
     // Only an upward scroll unpins: smooth auto-scrolls and growing content never move scrollTop up.
@@ -3371,7 +3375,7 @@ export default function App() {
     let frame = 0;
     const syncScroll = () => {
       if (!followRef.current) return;
-      const glide = smoothChatMotion && performance.now() < smoothFollowUntilRef.current;
+      const glide = smoothChatMotion && (performance.now() < smoothFollowUntilRef.current || Boolean(el.querySelector('[data-reveal-waiting="true"]')));
       scrollChatToEnd(el, chatScrollBehavior(glide));
       if (!glide) lastScrollTopRef.current = el.scrollTop;
     };
@@ -5601,10 +5605,11 @@ export default function App() {
             </div>
           )}
           {visibleEvents.map((e) => e.kind === "seen" ? null : (
-            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} activeDuration={netrunnerReveal ? 1800 : undefined}>
-              {(active) => e.kind === "message" ? (
+            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
+              {(active, waiting) => e.kind === "message" ? (
                 <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
                   data-reveal="message" data-reveal-active={active ? "true" : undefined}
+                  data-reveal-waiting={waiting ? "true" : undefined}
                   data-reveal-speaker={e.sender === "human" ? "human" : e.sender === "consilium" ? "system" : "ai"}>
                   <CardReveal>
                     <div className="msg-head">
@@ -5688,6 +5693,7 @@ export default function App() {
               ) : (
                 <div key={e.id} className={`note note-${e.kind}`}
                   data-reveal="message" data-reveal-active={active ? "true" : undefined}
+                  data-reveal-waiting={waiting ? "true" : undefined}
                   data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
