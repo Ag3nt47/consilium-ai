@@ -887,6 +887,15 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
     info
 }
 
+/// A terminal observes the GUI's card without adopting its server or changing the terminal's
+/// own power registry. A stale or missing GUI observation never probes a powered-off model.
+pub(crate) async fn status_for_cli(agent: &Agent, member: bool, access: Access, gui_power: Option<&'static str>) -> AgentInfo {
+    if let Some(provider) = provider_of(agent).filter(|provider| provider.local && crate::localpower::controlled(agent.id)) {
+        return api_status(agent, provider, member, access, Some(gui_power.unwrap_or("unknown"))).await;
+    }
+    status(agent, member, access).await
+}
+
 /// Plan usage for one AI, or None when its CLI is missing or doesn't report it. Kept out of
 /// `status` because these probes start a full CLI session (several seconds each), and sign-in
 /// state shouldn't wait on them.
@@ -931,7 +940,11 @@ async fn api_status(
     if info.local_power.as_deref().is_some_and(|p| p != "on") {
         // Switched off: no network check, so an off model costs nothing and nothing starts it.
         info.path = Some(provider.base_url.into());
-        info.hint = "Local Model Offline. Press Turn On to start it.".into();
+        info.hint = if power == Some("unknown") {
+            "Local power status is unknown. Open the GUI to confirm this card's state.".into()
+        } else {
+            "Local Model Offline. Press Turn On to start it.".into()
+        };
         return info;
     }
     if !crate::apiagent::has_key(agent.id, provider) {
@@ -3946,6 +3959,9 @@ mod plan_tests {
                 assert!(info.local_model && !info.available);
                 assert_eq!(info.hint, "Local Model Offline. Press Turn On to start it.");
             }
+            let unknown = api_status(local, provider, true, access, Some("unknown")).await;
+            assert_eq!(unknown.local_power.as_deref(), Some("unknown"));
+            assert!(!unknown.available && unknown.hint.contains("unknown"));
         }
         assert_eq!(prompt_access(local.kind, Access::Unrestricted), Access::Chat);
     }
