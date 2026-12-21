@@ -1691,7 +1691,7 @@ impl Engine {
         if !local_auto_run && permits.is_empty() { return false; }
         let allowed = |item: &crate::cloud_review::Item| exact.is_none_or(|wanted| wanted == item)
             && (local_auto_run || permits.contains(item));
-        if let Some(decision) = crate::cloud_review::next_decision_where(events, store::now_ms(), &allowed) {
+        if let Some(decision) = crate::cloud_review::next_decision_where(events, store::now_ms(), allowed) {
             if let Err(why) = self.apply_cloud_review(conv, events, decision) {
                 eprintln!("cloud review: {why}");
                 self.schedule_auto_run_recheck(conv);
@@ -1714,7 +1714,7 @@ impl Engine {
         let Some((invite, proposal)) = crate::cloud_review::next_invitation_where(events, store::now_ms(), reviewer.map(String::as_str).unwrap_or(""), workspace,
             local_auto_run && !crate::peer_sync::is_mirror(conv),
             reviewer_can_execute,
-            agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started, &allowed)
+            agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started, allowed)
         else {
             if local_auto_run && crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
             return false;
