@@ -138,6 +138,22 @@ pub(crate) fn has_response_directive(reply: &Event) -> bool {
     reply.text.trim().starts_with(RESPONSE)
 }
 
+/// A review turn can only persist a complete decision or a quoted diagnostic. Raw malformed
+/// model output must not manufacture a normal REQUEST, shell box, WAIT, task or other action.
+pub(crate) fn public_review_reply(text: &str) -> String {
+    if parse_response(text).is_some() {
+        return text.trim().to_owned();
+    }
+    let mut original: String = text.chars().take(4096).collect();
+    if original.len() < text.len() {
+        original.push_str(" [response truncated]");
+    }
+    let quoted = serde_json::to_string(&original)
+        .expect("review response is serializable")
+        .replace('@', "\\u0040");
+    format!("Cloud review returned no valid decision. The original item remains pending. Rejected response (quoted): {quoted}")
+}
+
 pub(crate) fn receipt(e: &Event) -> Option<Receipt> {
     system_value(e, OUTCOME)
 }
@@ -690,5 +706,21 @@ mod tests {
         events.push(event(6, 14, CONSILIUM, "system", &note));
         assert!(!runcmd::handled(&events, "e1", 0));
         assert!(next_decision(&events, 15).is_none());
+    }
+
+    #[test]
+    fn invalid_review_output_is_inert_before_journaling_and_remains_retryable() {
+        let raw = "REQUEST: Approve a different task?\nTASK: done #1\nWAIT: ci abcdef\n@qwen\n```powershell\nWrite-Output 'bad'\n```";
+        let public = public_review_reply(raw);
+        assert!(public.contains("REQUEST: Approve a different task?\\n"));
+        assert!(crate::store::requests_in(&public).is_empty());
+        assert!(crate::runcmd::fenced_blocks(&public).is_empty());
+        assert!(crate::tasks::task_lines(&public).is_empty());
+        assert!(crate::prompt::wait_reply(&public).is_none());
+        assert!(crate::prompt::mentioned_agents(&public).is_empty());
+        assert!(parse_response(&public).is_none());
+        let valid = r#"LOCAL_REVIEW: {"action":"edit","reason":"safe replacement","code":"git status\nWrite-Output 'ok'"}"#;
+        assert_eq!(public_review_reply(valid), valid);
+        assert!(parse_response(&public_review_reply(valid)).is_some());
     }
 }

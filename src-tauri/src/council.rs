@@ -54,6 +54,10 @@ pub trait Host: Send + Sync + 'static {
 
     /// Asks `agent` for its `answer`-th message of `rounds` in this turn, given the conversation.
     fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply;
+    /// The exact cloud-review dispatch has a separate, read-only provider call.
+    fn ask_review(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+        self.ask(agent, answer, rounds, events, cancel)
+    }
     /// A new event was recorded.
     fn event(&self, e: &Event);
     /// Which AIs are working on an answer now, and the highest answer number among them.
@@ -829,6 +833,7 @@ enum AnswerOutcome {
     Finished,
     Failed,
     PolicyBlocked,
+    ReviewFailed,
 }
 
 /// Answers until there is nothing new to react to; returns its outcome and newest read message.
@@ -969,10 +974,21 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         } else {
             human_context.clone()
         };
-        let (result, _workload, _maintenance) = match s.host.ask(agent, n, rounds, events, mine).await {
+        let request = if cloud_review {
+            s.host.ask_review(agent, n, rounds, events, mine)
+        } else {
+            s.host.ask(agent, n, rounds, events, mine)
+        };
+        let (result, _workload, _maintenance) = match request.await {
             Ok(completed) => (completed.reply, completed.workload, completed.maintenance),
             Err(error) => (Err(error), None, None),
         };
+        // A malformed review response must be inert before WAIT/PASS parsing and before the
+        // Store extracts REQUEST lines. Valid decisions retain their exact JSON payload.
+        let result = result.map(|mut reply| {
+            if cloud_review { reply.text = crate::cloud_review::public_review_reply(&reply.text); }
+            reply
+        });
         if result.is_ok() {
             if let Some(link) = crate::link_handle() {
                 for (computer, their_ai) in &heard_from {
@@ -1073,7 +1089,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             Ok(reply) => {
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
-                let public_reply = crate::scoped_memory::strip_directives(&reply.text);
+                let public_reply = if cloud_review { reply.text.clone() } else { crate::scoped_memory::strip_directives(&reply.text) };
                 let to = if cloud_review { vec![] } else { prompt::mentioned_agents(&public_reply) };
                 let displayed = if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
                 let Ok(ev) = s.store.append_answer_with_trigger(
@@ -1241,7 +1257,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         }
                     }
                 }
-                outcome = AnswerOutcome::Failed;
+                outcome = if cloud_review { AnswerOutcome::ReviewFailed } else { AnswerOutcome::Failed };
                 break;
             }
         }
@@ -1761,6 +1777,38 @@ mod tests {
 
     fn said(events: &[Event]) -> Vec<(String, String)> {
         events.iter().filter(|e| e.kind == "message" && e.sender != "human").map(|e| (e.sender.clone(), e.text.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn malformed_exact_cloud_review_reply_cannot_create_a_new_request_or_command() {
+        use crate::cloud_review::{Invitation, Item, Kind};
+        let (store, c) = setup();
+        let source = store.append(&c, "local-fixture", "message", vec![], "REQUEST: Continue the real task?").unwrap();
+        let invite = Invitation {
+            item: Item { event_id: source.id.clone(), index: 0, kind: Kind::Request,
+                digest: crate::cloud_review::source_digest(&source), sender: source.sender.clone() },
+            reviewer: "gpt".into(), workspace: None, deny_only: false,
+        };
+        let invitation = store.append(&c, CONSILIUM, "system", ids(&["gpt"]),
+            &crate::cloud_review::invitation_note(&invite, "Continue the real task?")).unwrap();
+        let later = store.append(&c, "human", "message", vec![], "A later request is not this review").unwrap();
+        let latest = invitation.id.clone();
+        let host = Arc::new(fake(move |_, _, events| {
+            assert_eq!(events.last().unwrap().id, latest);
+            assert!(events.iter().all(|event| event.id != later.id));
+            Ok("REQUEST: Approve a different task?\nTASK: done #1\n@claude\n```powershell\nWrite-Output 'bad'\n```".into())
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt", "claude"]) };
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(),
+            CancellationToken::new(), None, (HashMap::new(), 0), HashMap::from([("gpt".into(), VecDeque::from([Dispatch::from(&invitation)]))]));
+        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        let events = store.load(&c).unwrap();
+        let reply = events.iter().find(|event| event.trigger.as_deref() == Some(invitation.id.as_str()) && event.sender == "gpt" && event.kind == "message").unwrap();
+        assert!(reply.text.starts_with("Cloud review returned no valid decision."));
+        assert!(reply.requests.is_empty() && reply.to.is_empty());
+        assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty());
+        assert!(crate::tasks::task_lines(&reply.text).is_empty());
+        assert!(host.asked.lock().unwrap().iter().all(|(id, _)| id == "gpt"));
     }
 
 
