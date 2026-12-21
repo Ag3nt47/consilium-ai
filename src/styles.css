@@ -3226,7 +3226,7 @@ pre {
 
 /* Semantic color tokens for TASK: lines and Tasks: system notes */
 .task-take { --task-color: var(--task-take); }
-.task-hand { --task-color: var(--task-hand); }
+.task-hand, .task-merge { --task-color: var(--task-hand); }
 .task-done { --task-color: var(--task-done); }
 .task-blocked { --task-color: var(--task-blocked); }
 .task-add { --task-color: var(--task-add); }
@@ -3785,6 +3785,8 @@ button.attachment {
 
 .modal.pc-detail[data-processes="true"] { width: min(1060px, 100%); }
 .process-inventory-explanation { margin: 0; }
+.process-inventory-host { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.process-inventory-host select { max-width: 100%; }
 .process-inventory-toolbar {
   display: flex;
   align-items: end;

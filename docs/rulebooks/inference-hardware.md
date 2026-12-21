@@ -19,11 +19,11 @@ Keywords: ollama, llama.cpp, lm studio, vllm, mlx, local model, model size, rout
 
 | Model size | Good at | Rule text it gets in Consilium |
 |---|---|---|
-| Under 6B (Phi-4-mini 3.8B, Llama 3.2 3B) | Triage, formatting, lint fixes, one-function edits, commit messages | Core checklist |
-| 6B to 19B, general (Llama 3 8B) | Summaries, boilerplate, documentation | Core checklist |
-| 6B to 19B, trained for code (Qwen coder 7B and 14B) | Feature edits in one or two files, tests, small refactors | Core + the one rule book the request is about |
-| 20B and up (Qwen coder 32B, Llama 3 70B) | Refactors, tests, structured UI, review | Core + up to two rule books |
-| Reasoning models (DeepSeek-R1, QwQ) | Root-cause analysis, planning an algorithm, reviewing a diff | Core + `verify`, then the rule book the request is about |
+| Under 6B (Phi-4-mini 3.8B, Llama 3.2 3B) | Triage, formatting, lint fixes, one-function edits, commit messages | Core + local-reliability checklists |
+| 6B to 19B, general (Llama 3 8B) | Summaries, boilerplate, documentation | Core + local-reliability checklists |
+| 6B to 19B, trained for code (Qwen coder 7B and 14B) | Feature edits in one or two files, tests, small refactors | Core + local-reliability + one matched rule book |
+| 20B and up (Qwen coder 32B, Llama 3 70B) | Refactors, tests, structured UI, review | Core + local-reliability + up to two matched rule books |
+| Reasoning models (DeepSeek-R1, QwQ) | Root-cause analysis, planning an algorithm, reviewing a diff | Core + local-reliability + `verify` and the matched rule book |
 | Cloud AI | Design across many files, new problems, anything past the retry cap | The pointer to these rule books |
 
 - **Do:** hand over with `BEYOND:` instead of struggling. The `verify` rule book sets the cap at three failures of the same check.

@@ -40,7 +40,6 @@ pub(super) type ListenerReady = Box<dyn FnOnce() + Send + 'static>;
 
 #[cfg(any(windows, target_os = "macos", test))]
 pub(super) struct ActiveEpoch {
-    #[cfg(any(target_os = "macos", test))]
     pub(super) id: u64,
     pub(super) token: CancellationToken,
 }
@@ -79,7 +78,6 @@ impl Controller {
         let state = self.lock();
         // The opt-in check and child acquisition share the transition lock.
         state.enabled.then(|| ActiveEpoch {
-            #[cfg(any(target_os = "macos", test))]
             id: state.id,
             token: state.token.child_token(),
         })

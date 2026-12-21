@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "consilium"
-version = "0.3.84"
+version = "0.3.85"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -647,6 +647,7 @@ dependencies = [
  "uuid",
  "webview2-com",
  "whisper-rs",
+ "windows",
  "windows-core",
  "windows-sys 0.61.2",
 ]

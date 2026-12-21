@@ -53,8 +53,17 @@ pub fn normalize_url(raw: Option<&str>) -> Result<String, String> {
 
 /// Probes an Ollama daemon for installed models via its `/api/tags` endpoint.
 pub async fn list_models(base_url: Option<&str>) -> Result<Vec<OllamaTagModel>, String> {
+    query_models(base_url, "tags").await
+}
+
+/// Models whose weights are presently resident in this Ollama server.
+pub(crate) async fn loaded_models(base_url: Option<&str>) -> Result<Vec<OllamaTagModel>, String> {
+    query_models(base_url, "ps").await
+}
+
+async fn query_models(base_url: Option<&str>, route: &str) -> Result<Vec<OllamaTagModel>, String> {
     let url = normalize_url(base_url)?;
-    let endpoint = format!("{url}/api/tags");
+    let endpoint = format!("{url}/api/{route}");
 
     let client = reqwest::Client::builder()
         .user_agent("Consilium")

@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
-import { api, type ProcessInventory } from "./api";
+import { api, type LinkPeer, type ProcessInventory } from "./api";
 import { createProcessInventoryReader, processIoRate, processRowsWithRecentCpu, processStatusLabel, rememberProcessSample, selectProcessRows, type ProcessDisplayRow } from "./process-inventory.mjs";
 
 const columns: { key: keyof ProcessDisplayRow; label: string; direction: "asc" | "desc" }[] = [
@@ -14,7 +14,8 @@ const columns: { key: keyof ProcessDisplayRow; label: string; direction: "asc" |
   { key: "status", label: "Status", direction: "asc" },
   { key: "start_time_secs", label: "Started", direction: "desc" },
 ];
-const readProcessInventory = createProcessInventoryReader(() => api.processInventory());
+const readProcessInventory = createProcessInventoryReader((nodeId: string | null) =>
+  nodeId === null ? api.processInventory() : api.remoteProcessInventory(nodeId));
 
 function formatBytes(value: number | null, perSecond = false) {
   if (value === null) return "—";
@@ -29,7 +30,41 @@ function formatBytes(value: number | null, perSecond = false) {
 }
 
 /** Only mounted in the explicitly opened process view, never in the sidebar hover preview. */
-export function ProcessInventoryView({ titleId }: { titleId: string }) {
+export function ProcessInventoryView({ titleId, peers }: { titleId: string; peers: readonly LinkPeer[] }) {
+  const [nodeId, setNodeId] = useState<string | null>(null);
+  const peer = peers.find((candidate) => candidate.node_id === nodeId);
+  const displayName = (candidate: LinkPeer) => peers.filter((item) => item.name === candidate.name).length > 1
+    ? `${candidate.name} (${candidate.node_id.slice(0, 10)})` : candidate.name;
+  const hostLabel = nodeId === null ? "this computer" : peer ? displayName(peer) : "an unavailable computer";
+
+  return (
+    <>
+      <h2 id={titleId}>Processes on {hostLabel}</h2>
+      {(peers.length > 0 || nodeId !== null) && (
+        <label className="process-inventory-host">
+          <span>Computer</span>
+          <select value={nodeId ?? ""} onChange={(event) => setNodeId(event.target.value || null)}>
+            <option value="">This computer</option>
+            {nodeId !== null && !peer && <option value={nodeId} disabled>Unavailable computer</option>}
+            {peers.map((candidate) => (
+              <option key={candidate.node_id} value={candidate.node_id} disabled={!candidate.connected}>
+                {displayName(candidate)}{candidate.connected ? "" : " (disconnected)"}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {nodeId !== null && !peer?.connected ? (
+        <p role="status" className="muted small">The selected computer is disconnected or no longer paired. Reconnect it or select another computer.</p>
+      ) : (
+        <ProcessInventorySample key={nodeId === null ? "local" : `peer:${nodeId}`} nodeId={nodeId} hostLabel={hostLabel} />
+      )}
+    </>
+  );
+}
+
+/** Remount on a host change or disconnect so samples and pending results stay with their host. */
+function ProcessInventorySample({ nodeId, hostLabel }: { nodeId: string | null; hostLabel: string }) {
   const [samples, setSamples] = useState<ProcessInventory[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -43,20 +78,22 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
     let timer: number | undefined;
     async function poll() {
       if (disposed) return;
-      // This only reads the cache maintained by the existing host pressure sampler.
-      // Schedule after completion so slow requests cannot overlap.
+      let delay = 3000;
+      // Requests read the host pressure sampler. Schedule after completion so slow requests cannot overlap.
       if (!document.hidden) {
         try {
-          const next = await readProcessInventory();
+          const next = await readProcessInventory(nodeId);
           if (!disposed && !document.hidden) {
             setSamples((previous) => rememberProcessSample(previous, next));
             setError(null);
           }
         } catch (cause) {
           if (!disposed) setError(String(cause));
+          // Older or temporarily unreachable peers should not be probed in a tight loop.
+          if (nodeId !== null) delay = 15000;
         }
       }
-      if (!disposed) timer = window.setTimeout(poll, 3000);
+      if (!disposed) timer = window.setTimeout(poll, delay);
     }
     const clearHiddenSamples = () => {
       if (document.hidden) setSamples([]);
@@ -68,7 +105,7 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
       document.removeEventListener("visibilitychange", clearHiddenSamples);
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [nodeId]);
 
   const sample = samples[samples.length - 1];
   const rows = useMemo(() => selectProcessRows(processRowsWithRecentCpu(samples), query, sort.key, sort.direction),
@@ -76,7 +113,6 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
 
   return (
     <>
-      <h2 id={titleId}>Processes on this computer</h2>
       <p className="muted small process-inventory-explanation">
         CPU is the share of the whole computer. Memory is resident RAM. Each rate uses the full interval between measurable counter changes.
         {" "}{sample?.io_scope === "all_io" ? "Windows reports all process I/O." : sample ? "This host reports disk I/O." : ""}
@@ -102,10 +138,10 @@ export function ProcessInventoryView({ titleId }: { titleId: string }) {
       {error && <p role="status" className="muted small">
         {sample ? "Refresh unavailable. Showing the last sample." : "Waiting for a process sample."} {error}
       </p>}
-      {!sample && !error && <p role="status" className="muted small">Reading the local process sample…</p>}
+      {!sample && !error && <p role="status" className="muted small">Reading the process sample from {hostLabel}…</p>}
       {sample && (
-        <div className="process-inventory-scroll" tabIndex={0} role="region" aria-label="Local processes">
-          <table className="process-inventory-table" aria-label="Local process inventory">
+        <div className="process-inventory-scroll" tabIndex={0} role="region" aria-label={`Processes on ${hostLabel}`}>
+          <table className="process-inventory-table" aria-label={`Process inventory on ${hostLabel}`}>
             <thead>
               <tr>
                 {columns.map((column) => (

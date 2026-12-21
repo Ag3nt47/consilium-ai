@@ -1651,7 +1651,7 @@ function AgentDot({
   onUpdate: (a: AgentInfo) => void;
   onRetry: (a: AgentInfo) => void;
   /** Refresh after a local model is turned on or off. */
-  onPowerChanged?: () => void;
+  onPowerChanged?: () => void | Promise<void>;
   /** The open conversation, for local-model status notes. */
   conversation?: string | null;
   onError?: (message: string) => void;
@@ -1947,12 +1947,12 @@ function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
   const color = wifiColor(pct);
   return (
     <div className="wifi-strength" role="meter" aria-label="Wi-Fi strength" aria-valuemin={0} aria-valuemax={100}
-      aria-valuenow={pct} aria-valuetext={wifi.connected ? `${pct}%, ${wifiLabel(pct)}` : "Off"} title={wifiDetail(wifi)}>
+      aria-valuenow={pct} aria-valuetext={wifi.connected ? `${pct}%, ${wifiLabel(pct)}` : "No link"} title={wifiDetail(wifi)}>
       <div className="pc-pressure-header">
         <span className="pc-pressure-title">Wi-Fi</span>
         {wifi.connected
           ? <span className="pc-pressure-val" style={{ color }}>{pct}%</span>
-          : <span className="pc-pressure-val muted">Off</span>}
+          : <span className="pc-pressure-val muted">No link</span>}
       </div>
       <div className="pc-pressure-track">
         {wifi.connected && (
@@ -1966,7 +1966,7 @@ function WifiStrengthBar({ wifi }: { wifi: WifiStatus | null }) {
 /** Wi-Fi section of the System Status dialog: connection, link quality, signal and link rate. */
 function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   if (!wifi) return <p className="muted small">Wi-Fi status isn't available on this computer.</p>;
-  if (!wifi.connected) return <p className="muted small">Wi-Fi is off or not connected.</p>;
+  if (!wifi.connected) return <p className="muted small">{wifi.recovery_detail || "Wi-Fi is off or not connected."}</p>;
   const pct = Math.min(100, Math.max(0, Math.round(wifi.percent)));
   const color = wifiColor(pct);
   return (
@@ -2005,7 +2005,7 @@ function EthernetDetail({ ethernet }: { ethernet: WifiStatus["ethernet"] }) {
 const HOVER_OPEN_DELAY_MS = 150;
 
 /** Hover reveals the live readout without taking focus. Click or keyboard activation opens its dialog. */
-function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string> }) {
+function SystemStatusBox({ pressure, wifi, names, linkStatus }: { pressure: SystemPressure | null; wifi: WifiStatus | null; names: Record<string, string>; linkStatus: LinkStatus | null }) {
   const [open, setOpen] = useState(false);
   const [showProcesses, setShowProcesses] = useState(false);
   const [preview, setPreview] = useState<CSSProperties | null>(null);
@@ -2239,7 +2239,7 @@ function SystemStatusBox({ pressure, wifi, names }: { pressure: SystemPressure |
           <div id={detailId} className="modal pc-detail" role="dialog" aria-modal="true" aria-labelledby={`${detailId}-title`}
             data-processes={showProcesses ? "true" : undefined}
             onClick={(e) => e.stopPropagation()}>
-            {showProcesses ? <ProcessInventoryView titleId={`${detailId}-title`} /> : <>{details}</>}
+            {showProcesses ? <ProcessInventoryView titleId={`${detailId}-title`} peers={linkStatus?.enabled ? linkStatus.peers : []} /> : <>{details}</>}
             <div className="confirm-actions">
               {showProcesses
                 ? <button className="btn ghost" onClick={() => {
@@ -2985,6 +2985,15 @@ export default function App() {
     agentRefreshRef.current = request;
     return request;
   }, []);
+
+  const refreshAgentsAfterPower = useCallback(async () => {
+    // The "turning on" note can start a status read that captures the model while it is
+    // starting. Once the on/off request settles, let that read finish and obtain a new
+    // snapshot. Coalescing with the old read can leave the card stuck at "Starting…".
+    const inFlight = agentRefreshRef.current;
+    if (inFlight) await inFlight;
+    await refreshAgents();
+  }, [refreshAgents]);
 
   const agentReadyScheduler = useRef<ReturnType<typeof createAgentReadyScheduler> | null>(null);
   useEffect(() => {
@@ -5153,7 +5162,7 @@ export default function App() {
                   onSetup={setupAgent}
                   onUpdate={(agent) => setupAgent(agent, "update")}
                   onRetry={retryAgent}
-                  onPowerChanged={refreshAgents}
+                  onPowerChanged={refreshAgentsAfterPower}
                   conversation={current}
                   onError={(e) => setError(e)}
                   check={checks[a.id]}
@@ -5402,7 +5411,7 @@ export default function App() {
           </button>
         </div>
         <div className="sidebar-foot">
-        <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
+        <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} linkStatus={linkStatus} />
         {prefs.backdrop.enabled && (
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
@@ -6903,7 +6912,7 @@ export default function App() {
                       {a.version ? ` · ${a.version}` : ""}
                     </span>
                     {a.local_power && (
-                      <LocalPowerButton agent={a} compact conversation={current} onChanged={refreshAgents} onError={(e) => setError(e)} />
+                      <LocalPowerButton agent={a} compact conversation={current} onChanged={refreshAgentsAfterPower} onError={(e) => setError(e)} />
                     )}
                     {a.custom && (
                       <button

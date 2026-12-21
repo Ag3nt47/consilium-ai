@@ -177,7 +177,7 @@ What the local-AI work adds, and how far each part has got. "Built" means it is 
 | A project's memory files loaded into each AI's prompt, with `MEMORY:` lines to add to them | Built |
 | Scoped memory across models | Memory Inspector searches global, current-project and private agent entries using SQLite/BM25, with Markdown snapshots, provenance, corrections and promotion. |
 | Dynamic specialist pool | Agent Roster provides reusable personas, isolated Git worktrees, bounded delegation, cancellation, hibernation and explicit reuse. |
-| Voice & Audio Packs | Optional Kokoro and Piper packs, cloud voice adapters, short debounced spoken briefings, priority, interruption and stereo personas. Packs install outside the repository. |
+| Voice & Audio Packs | Optional Kokoro and Piper packs, cloud voice adapters, short debounced spoken briefings, priority, interruption and stereo personas. Packs install outside the repository. Paired computers can opt into sharing installed local voices through PeerLink, with an explicit per-persona host selection and a local fallback. |
 | Plan and debug modes for local AIs | Built. Orchestrator mode is not: use the task board |
 | Database drops and reads of key files held for your click | Built |
 | `docs-search`, `page-check`, `hooks-setup` and `sandbox-run` tools | Built. `page-check` needs Chrome, Edge, Chromium or Brave and takes no picture. `sandbox-run` was tested only up to "no container available"; it has not run a command in a container |
