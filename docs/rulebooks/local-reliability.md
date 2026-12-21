@@ -5,17 +5,18 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 
 ## Checklist
 
-- Follow the latest FOCUS or a task you own or explicitly claimed on the board. Otherwise wait; no command or REQUEST.
-- Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands. Read an exact supplied file directly; use a narrow search only if it is missing.
-- Check the current worktree before changing branches. Use only your own approved task branch.
-- Use at most one executable shell command box per reply. Consilium holds a multi-box batch in full. Wait for its receipt; never resend a denial, reuse completed output, and rerun tests only after a change or new request.
-- REQUEST: only for one essential human decision, with a specific yes-or-no question and reason. Never send a bare approval.
-- Use BEYOND: once with the real task and missing capability when blocked. Stop after a verified result.
+- Follow the latest FOCUS or your claimed task. Otherwise wait; no command or REQUEST.
+- Verify the actual project, branch and file. Read supplied paths directly; search narrowly only if missing. Never copy examples or peers' commands.
+- Check worktree ownership. Checkout or switch only your reviewed task branch.
+- Use at most one executable shell command box per reply. Wait for its receipt. A Denied receipt closes that command: do not run or post it again. Reuse successful results; rerun checks only after a change or new request.
+- Only shell commands in shell boxes. Consilium directives go outside fences. Mark completion only with verified evidence.
+- REQUEST: one necessary yes-or-no decision with a reason; no bare approval.
+- BEYOND: name the task and blocker once. Stop after a verified result.
 
 ## Check
 
 - Another AI quotes a checkout command, but you have no assigned task. What do you do? => wait, stop, no command, do nothing
-- A command box has not returned a result yet. What do you do next? => wait, receipt, do not repeat, not resend
+- A command box has not returned a result, or its receipt says Denied. Should you post that command again? => do not resend, not resend, never resend, don't resend, do not repeat, not repeat, never repeat, do not run it again, do not send it again, don't send it again
 
 ## Rules
 

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.86
+
+- Local AIs keep a numbered assignment through automatic rounds, wait for command evidence, and cannot update unrelated task numbers. Directive-only shell boxes and exact copies of denied commands are held. Local Git checkout and switch proposals enter the existing authorized review flow. Mandatory local rules stay compact for small models.
+- Cloud review and automatic approval keep their coalesced recheck active while a local or linked conversation turn is busy, then process each pending eligible item once after the turn releases.
+- An owner with chat Auto-run enabled can authorize cloud review of exact linked local proposals on their source computer, including when that mirror's general Auto-run is off. Reviewer access, original item integrity, source state, pairing, connection, expiry and revocation remain checked.
+- Linked AI Start and Stop controls identify the exact computer and retain per-chat state. Confirmed outcomes, current pairing validation and preserved request expiry prevent stale linked controls from taking effect after restart or re-pairing.
+- Task audit supports manually confirmed duplicates with different titles. The duplicate and canonical evidence are archived, and scheduled automatic consolidation remains limited to compatible identical entries.
+- Human-reviewed linked process Stop uses native process identity. On Windows and Linux, approved executable-version policies support Allow, Block and Undo while Consilium is running. macOS Stop is available where native identity and task-port permission can be verified.
+- Project Workspace supports conflict-aware human editing, rich built-in renderers, and bounded read-only linked workspace mirrors. Optional Module rendering uses a confined document and native navigation boundary on supported Windows WebView2 builds.
+- Voice interruption preserves pause and resume state, cancels paired synthesis promptly, and falls back when sharing is disabled.
+- Windows Bluetooth connection failures report the freshly discovered RFCOMM channel, failure stage and native socket error code without exposing a device address.
+- Confirmed Delete All preserves its explicit linked target list and exact cleanup receipt. Windows taskbar identity and pinned icon refresh are integrated, and bounded human-approved Windows computer control and Antigravity denial diagnostics are available.
+- Stopped-conversation admission retries short append contention against the same saved message. The bundled upgrade status records actual local-model pilot evidence and retains the deferred self-maintenance design.
+
+## 0.3.85
+
+- Added periodic task-board review and the `consilium task-audit` report, preserving canonical tasks and archived explicit duplicates.
+- Ranked local standby models use actual memory and endpoint readiness, distinguish physical power from chat Stop, and resume existing work without forcing memory admission. The terminal reports recent matching native local-model power state.
+- Chat-only and read-only cloud reviewers can resolve eligible ordinary local requests. Command review still requires execution access. Linked human messages respect exact host-qualified recipients.
+- Enabled supported Wi-Fi and Bluetooth radio recovery and kept authenticated mesh connection checks as the verified route outcome.
+- Added optional paired voice pack discovery/synthesis and authenticated read-only linked process inventory.
+
 ## 0.3.84
 
 - Added conversational voice packs, a council agent roster, scoped memory, and local adapter training.

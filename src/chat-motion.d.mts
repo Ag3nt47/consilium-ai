@@ -1,5 +1,7 @@
 export const SMOOTH_CHAT_FOLLOW_MS: number;
 
+export function chatGlideStep(top: number, end: number, frameMs: number): number;
+
 export function chatMotionEnabled(
   effects: boolean,
   adaptiveMode: string,

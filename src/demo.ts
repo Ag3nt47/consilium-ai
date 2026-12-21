@@ -438,6 +438,7 @@ export const demoApi = {
       name: "Release Readiness",
       version: "0.1.0",
       description: "Turn release notes and build evidence into a council-reviewed go/no-go checklist.",
+      renderers: [],
       actions: [{
         id: "review",
         name: "Review a release",
@@ -500,6 +501,7 @@ export const demoApi = {
   },
   remove: async () => undefined,
   removeMessage: async () => undefined,
+  prepareRemoveAll: async () => ({ peers: [] }),
   removeAll: async () => listedConversations().length,
   exportMarkdown: async () => "",
   saveMaterial: async () => undefined,
@@ -580,6 +582,8 @@ export const demoApi = {
       ],
     };
   },
+  requestProcessStop: async () => ({ state: "failed" as const, detail: "Process actions require the desktop app." }),
+  requestProcessPolicy: async () => ({ state: "failed" as const, detail: "Executable policies require the desktop app." }),
   wifiStatus: async () => ({
     connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
     ethernet: { connected: true, link_mbps: 1000 },
@@ -776,6 +780,8 @@ export const demoApi = {
   recheckChatAutoRun: async (_conversation: string) => undefined,
   switchedOff: async () => [] as string[],
   setAiOn: async () => [] as string[],
+  setLinkedAiOn: async () => undefined,
+  linkedAiSwitches: async () => [],
   setModel: async () => undefined,
   listModels: async () => [],
   unbench: async () => undefined,

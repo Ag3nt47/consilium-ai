@@ -35,6 +35,36 @@ export function getPeerProgressEntries(conversation, peers) {
   });
 }
 
+/** Keep remote model identity attached to its authenticated originating node. */
+export function observedLinkedAgents(events) {
+  const observed = new Map();
+  for (const event of events) {
+    const match = event.source_event?.match(/^ev:([a-zA-Z0-9._-]{1,64})\/[a-zA-Z0-9._-]{1,128}$/);
+    if (event.via && match && (event.kind === "message" || event.kind === "error")
+      && event.sender !== "human" && event.sender !== "consilium") {
+      observed.set(`${match[1]}/${event.sender}`, { node: match[1], agent: event.sender });
+    }
+  }
+  return [...observed.values()];
+}
+
+/** A stopped remote worker remains controllable via its saved switch even after its activity ends. */
+export function getLinkedCouncilEntries(conversation, peers, observed, states) {
+  if (!conversation) return [];
+  const byNode = new Map(peers.map((peer) => [peer.node_id, peer]));
+  const entries = new Map();
+  const add = (node, agent) => {
+    const peer = byNode.get(node);
+    if (peer && agent !== "human" && agent !== "consilium") {
+      entries.set(`${node}/${agent}`, { node, agent, computer: peer.name });
+    }
+  };
+  for (const model of observed) add(model.node, model.agent);
+  for (const activity of getPeerProgressEntries(conversation, peers)) add(activity.node, activity.id);
+  for (const state of states) add(state.node, state.agent);
+  return [...entries.values()];
+}
+
 /** A delayed window-restore response must not replace a newer live progress event. */
 export function mergeActivitySnapshot(conversation, previous, snapshot) {
   const next = Object.fromEntries(Object.entries(previous).filter(([, activity]) => activity.conversation === conversation));

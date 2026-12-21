@@ -14,7 +14,7 @@ The shared task-board audit is a separate, bounded maintenance feature. It check
 
 - Prepare the maintenance task for either cloud or local execution from the beginning. Keep a durable checkpoint with the task identity, repository and worktree, base and current commits, requirements, completed steps, changed files, tests and failures, blockers, and the next action.
 - When cloud usage limits are reached, hand the same task and checkpoint to an eligible ranked local model. Reuse the local AI rulebooks, focus, memory budget, permission controls, native command handling and work checks. Continue existing work instead of restarting the task or losing the evidence. Honor explicit Stop and power preferences, including stopped Qwen instances.
-- Address the existing local fallback readiness gap: distinguish an explicitly switched-off participant from a physically unloaded standby model. A ranked local model should be eligible to start when cloud capacity is unavailable, subject to memory, cooldown and user stop state. Test cloud exhaustion both before an idle maintenance round and during a running task, including restart and cloud recovery.
+- The 0.3.85 ranked local fallback source distinguishes an explicitly stopped participant from a physically unloaded standby model. Admission respects actual memory, cooldown and user stop state, and releases an automatically owned idle fallback when cloud capacity recovers. Verify end-to-end cloud exhaustion before an idle maintenance round and during a running task, including restart and cloud recovery, when the deferred self-maintenance scheduler is implemented.
 
 ## Verified implementation and delivery
 

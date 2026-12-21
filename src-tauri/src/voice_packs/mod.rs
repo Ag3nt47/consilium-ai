@@ -6,11 +6,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -138,10 +138,46 @@ struct Settings {
 static SETTINGS: Mutex<()> = Mutex::new(());
 static CACHE_ACCESS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 static INSTALLS: OnceLock<Mutex<HashMap<String, CancellationToken>>> = OnceLock::new();
-static SPEAKING: OnceLock<Mutex<HashMap<String, CancellationToken>>> = OnceLock::new();
+static SPEAKING: OnceLock<Mutex<SpeechRequests>> = OnceLock::new();
+
+#[derive(Default)]
+struct SpeechRequests {
+    active: HashMap<String, CancellationToken>,
+    // The synchronous Stop command can arrive before the async synthesis future is polled.
+    // Retain only recent request IDs, never speech. These do not occupy synthesis slots.
+    cancelled: VecDeque<(String, Instant)>,
+}
+
+impl SpeechRequests {
+    fn register(&mut self, id: &str, token: CancellationToken) -> Result<(), String> {
+        self.cancelled.retain(|(_, at)| at.elapsed() < Duration::from_secs(60));
+        if self.cancelled.iter().any(|(key, _)| key == id) {
+            return Err("Speech cancelled.".into());
+        }
+        if self.active.len() >= 4 || self.active.contains_key(id) {
+            return Err("Speech engine is busy.".into());
+        }
+        self.active.insert(id.to_owned(), token);
+        Ok(())
+    }
+
+    fn cancel(&mut self, id: String) -> Option<CancellationToken> {
+        if let Some(token) = self.active.get(&id) {
+            return Some(token.clone());
+        }
+        if !id.is_empty() && id.len() <= 100 && !self.cancelled.iter().any(|(key, _)| key == &id) {
+            if self.cancelled.len() >= 32 {
+                self.cancelled.pop_front();
+            }
+            self.cancelled.push_back((id, Instant::now()));
+        }
+        None
+    }
+}
 
 pub(crate) fn work_in_progress() -> bool {
-    [INSTALLS.get(), SPEAKING.get()].into_iter().flatten().any(|jobs| !jobs.lock().unwrap().is_empty())
+    INSTALLS.get().is_some_and(|jobs| !jobs.lock().unwrap().is_empty())
+        || SPEAKING.get().is_some_and(|jobs| !jobs.lock().unwrap().active.is_empty())
 }
 
 fn settings_path() -> Result<PathBuf, String> {
@@ -841,13 +877,8 @@ async fn synthesize(
     let local_only = hosted.is_some();
     let token = hosted.unwrap_or_default();
     let requests = SPEAKING.get_or_init(Default::default);
-    {
-        let mut active = requests.lock().map_err(|_| "Speech engine unavailable.")?;
-        if active.len() >= 4 || active.contains_key(&request_id) {
-            return Err("Speech engine is busy.".into());
-        }
-        active.insert(request_id.clone(), token.clone());
-    }
+    requests.lock().map_err(|_| "Speech engine unavailable.")?
+        .register(&request_id, token.clone())?;
     let result = if !local_only && crate::peer_voice::selection(&voice_id).is_some() {
         if stream.is_some() {
             Err("Paired speech uses complete-file playback.".into())
@@ -867,6 +898,7 @@ async fn synthesize(
     requests
         .lock()
         .map_err(|_| "Speech engine unavailable.")?
+        .active
         .remove(&request_id);
     result
 }
@@ -896,10 +928,9 @@ async fn synthesize_local(
 
 #[tauri::command]
 pub fn voice_cancel(request_id: String) -> bool {
-    if let Some(token) = SPEAKING
-        .get()
-        .and_then(|runs| runs.lock().ok()?.get(&request_id).cloned())
-    {
+    let requests = SPEAKING.get_or_init(Default::default);
+    let token = requests.lock().ok().and_then(|mut runs| runs.cancel(request_id));
+    if let Some(token) = token {
         LocalEngine::cancel(&token);
         true
     } else {
@@ -1016,6 +1047,26 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::Arc;
+
+    #[test]
+    fn stop_before_synthesis_registration_blocks_only_that_request() {
+        let mut requests = SpeechRequests::default();
+        assert!(requests.cancel("late".into()).is_none());
+        assert_eq!(requests.register("late", CancellationToken::new()).unwrap_err(), "Speech cancelled.");
+        assert!(requests.active.is_empty());
+        let live = CancellationToken::new();
+        requests.register("live", live.clone()).unwrap();
+        assert!(requests.register("live", CancellationToken::new()).is_err());
+        requests.cancel("live".into()).unwrap().cancel();
+        assert!(live.is_cancelled());
+        for n in 0..40 {
+            assert!(requests.cancel(format!("old-{n}")).is_none());
+        }
+        assert_eq!(requests.cancelled.len(), 32);
+        assert!(requests.register("old-39", CancellationToken::new()).is_err());
+        requests.cancelled.back_mut().unwrap().1 -= Duration::from_secs(61);
+        requests.register("old-39", CancellationToken::new()).unwrap();
+    }
 
     #[test]
     fn manifest_has_unique_packs_and_pinned_model_artifacts() {
