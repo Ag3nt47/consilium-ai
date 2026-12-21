@@ -302,7 +302,7 @@ fn parse(packet: &PeerPacket) -> Option<CleanupRequest> {
 /// Persist inbound work before advancing the serial inbox. The worker handles stopping turns,
 /// and startup replay offers packets again if journaling was interrupted.
 pub(crate) fn receive(store: &Store, link: &Link, packet: &PeerPacket) -> Result<(), String> {
-    let Some(binding) = link.cleanup_packet_binding(packet) else {
+    let Some(binding) = link.packet_pairing_binding(packet) else {
         return Ok(());
     };
     let Some(request) = parse(packet) else {
@@ -417,7 +417,7 @@ async fn apply_incoming(engine: &Arc<Engine>, link: &Link, path: &Path) -> Resul
         };
         packet
     };
-    let Some((binding, request)) = link.cleanup_packet_binding(&packet).zip(parse(&packet)) else {
+    let Some((binding, request)) = link.packet_pairing_binding(&packet).zip(parse(&packet)) else {
         return remove(path);
     };
     let store = store.clone();
@@ -450,7 +450,7 @@ async fn apply_incoming(engine: &Arc<Engine>, link: &Link, path: &Path) -> Resul
     let original_packet = packet.clone();
     let (_, ids) = apply(engine, operation, move || {
         current_link
-            .cleanup_packet_binding(&original_packet)
+            .packet_pairing_binding(&original_packet)
             .is_some()
     })
     .await?;
@@ -458,7 +458,7 @@ async fn apply_incoming(engine: &Arc<Engine>, link: &Link, path: &Path) -> Resul
         engine.ui.conversations_cleared(&ids);
     }
     let _journal = JOURNAL.lock().unwrap();
-    if link.cleanup_packet_binding(&packet).is_some() {
+    if link.packet_pairing_binding(&packet).is_some() {
         link.send_to(
             &packet.node_id,
             PacketKind::Chat,

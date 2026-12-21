@@ -761,7 +761,7 @@ export type LinkPeer = {
 };
 
 /** Last host-confirmed result of a linked per-chat switch, or null while pending. */
-export type LinkedAiSwitchState = { node: string; agent: string; on: boolean; id: string; applied: boolean | null };
+export type LinkedAiSwitchState = { node: string; agent: string; on: boolean; id: string; applied: boolean | null; needs_new_request?: boolean };
 
 export type LanNote = { id: string; source: string; text: string; sent_at: number };
 

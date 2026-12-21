@@ -163,7 +163,7 @@ struct LinkedSwitchOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LinkedSwitchState {
+struct LinkedSwitchState {
     node: String,
     agent: String,
     on: bool,
@@ -172,6 +172,19 @@ pub struct LinkedSwitchState {
     applied: Option<bool>,
     #[serde(default)]
     attempts: u8,
+    /// Missing on older saved requests. Never automatically renew their authority.
+    #[serde(default)]
+    pairing: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct LinkedSwitchView {
+    node: String,
+    agent: String,
+    on: bool,
+    id: String,
+    applied: Option<bool>,
+    needs_new_request: bool,
 }
 
 impl LinkedSwitchState {
@@ -1827,7 +1840,7 @@ impl Sync {
     }
 
     fn begin_linked_switch(
-        &self, conversation: &str, node: &str, agent: &str, on: bool,
+        &self, conversation: &str, node: &str, agent: &str, on: bool, pairing: &str,
         mut enqueue: impl FnMut(&str, Value) -> Result<(), String>,
     ) -> Result<(), String> {
         let _send = self.switch_send.lock().unwrap();
@@ -1836,14 +1849,15 @@ impl Sync {
         let mut mirrors = self.mirrors.lock().unwrap();
         let original = mirrors.linked_switches.get(conversation).cloned();
         let states = mirrors.linked_switches.entry(conversation.into()).or_default();
-        let previous = states.iter().find(|state| state.node == node && state.agent == agent).cloned();
+        let previous = states.iter().find(|state| state.node == node && state.agent == agent
+            && state.pairing.as_deref() == Some(pairing)).cloned();
         if on && previous.as_ref().is_some_and(|state| state.applied.is_none() && !state.on) {
             return Err("Wait for the linked computer to confirm Stop, or retry it first.".into());
         }
         let mut state = match previous {
             Some(state) if state.applied.is_none() && state.on == on => state,
             _ => LinkedSwitchState { node: node.into(), agent: agent.into(), on,
-                id: uuid::Uuid::new_v4().to_string(), applied: None, attempts: 0 },
+                id: uuid::Uuid::new_v4().to_string(), applied: None, attempts: 0, pairing: Some(pairing.into()) },
         };
         state.attempts = 1;
         let payload = Self::linked_switch_packet(&owner, &remote, &state.id, LINKED_SWITCH_KIND, &state.request())?;
@@ -1861,11 +1875,12 @@ impl Sync {
 
     /// Retry the exact pending request at most three times automatically, without repeating
     /// work on the destination. A person can explicitly retry a pending request after that.
-    fn retry_linked_switches(&self, node: &str, mut enqueue: impl FnMut(Value) -> Result<(), String>) -> Result<(), String> {
+    fn retry_linked_switches(&self, node: &str, pairing: &str, mut enqueue: impl FnMut(Value) -> Result<(), String>) -> Result<(), String> {
         // Serialize outbox admission with user switches; never queue a superseded Start after Stop.
         let _send = self.switch_send.lock().unwrap();
         let pending: Vec<_> = self.mirrors.lock().unwrap().linked_switches.iter().flat_map(|(local, states)| {
-            states.iter().filter(|state| state.node == node && state.applied.is_none() && state.attempts < 3)
+            states.iter().filter(|state| state.node == node && state.applied.is_none() && state.attempts < 3
+                && state.pairing.as_deref() == Some(pairing))
                 .map(|state| (local.clone(), state.clone()))
         }).collect();
         // Filter deleted chats and obsolete sharing relationships before applying the retry
@@ -1877,7 +1892,8 @@ impl Sync {
         for (local, pending, owner, conversation) in eligible.take(4) {
             let mut mirrors = self.mirrors.lock().unwrap();
             let Some(state) = mirrors.linked_switches.get_mut(&local).and_then(|states| {
-                states.iter_mut().find(|state| state.id == pending.id && state.applied.is_none() && state.attempts < 3)
+                states.iter_mut().find(|state| state.id == pending.id && state.applied.is_none() && state.attempts < 3
+                    && state.pairing.as_deref() == Some(pairing))
             }) else { continue };
             let payload = Self::linked_switch_packet(&owner, &conversation, &state.id, LINKED_SWITCH_KIND, &state.request())?;
             state.attempts += 1;
@@ -1932,13 +1948,13 @@ impl Sync {
         Ok(event)
     }
 
-    fn take_linked_switch_outcome(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
+    fn take_linked_switch_outcome(&self, packet: &PeerPacket, shared: Shared, computer: &str, pairing: &str) -> Result<Option<Event>, String> {
         let Some((local, _)) = self.approval_proof_scope(packet, &shared) else { return Ok(None) };
         let Ok(outcome) = serde_json::from_str::<LinkedSwitchOutcome>(&shared.text) else { return Ok(None) };
         if outcome.request.node != packet.node_id || shared.text.len() > 4096 { return Ok(None); }
         let mut mirrors = self.mirrors.lock().unwrap();
         let Some(state) = mirrors.linked_switches.get_mut(&local).and_then(|states| states.iter_mut().find(|state| {
-            state.id == shared.id && state.request() == outcome.request
+            state.id == shared.id && state.request() == outcome.request && state.pairing.as_deref() == Some(pairing)
         })) else { return Ok(None) };
         if state.applied.is_some() { return Ok(None); }
         state.applied = Some(outcome.applied);
@@ -3278,14 +3294,6 @@ impl Sync {
             if self.take_control_once(packet)? { crate::process_actions::take_response(packet, &shared.text); }
             return Ok(None);
         }
-        if shared.kind == LINKED_SWITCH_KIND {
-            return self.take_linked_switch(packet, shared, computer, |node, payload| {
-                crate::link_handle().ok_or("Link is unavailable")?.send_to(node, PacketKind::Chat, payload).map(|_| ())
-            });
-        }
-        if shared.kind == LINKED_SWITCH_OUTCOME_KIND {
-            return self.take_linked_switch_outcome(packet, shared, computer);
-        }
         if shared.kind == "switched" {
             return self.take_switched(packet, shared, computer);
         }
@@ -3849,7 +3857,9 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     connected.sort();
                     for node in &connected {
                         if link.peer_queue_idle(node) {
-                            let _ = s.retry_linked_switches(node, |payload| link.send_to(node, PacketKind::Chat, payload).map(|_| ()));
+                            if let Some(pairing) = link.pairing_binding(node) {
+                                let _ = s.retry_linked_switches(node, &pairing, |payload| link.send_bound_chat(node, &pairing, payload, false).map(|_| ()));
+                            }
                         }
                     }
                     if s.approval_replay_needed.swap(false, Ordering::AcqRel) { approval_sessions.clear(); }
@@ -4258,16 +4268,24 @@ fn switch_peer_observed(s: &Sync, conversation: &str, peer: &crate::link::PeerVi
             || s.linked_switch_states(conversation).iter().any(|state| state.node == peer.node_id && state.agent == agent))
 }
 
-pub fn linked_ai_switches(conversation: &str) -> Vec<LinkedSwitchState> {
-    SYNC.get().map_or_else(Vec::new, |s| s.linked_switch_states(conversation))
+pub fn linked_ai_switches(conversation: &str) -> Vec<LinkedSwitchView> {
+    let Some(sync) = SYNC.get() else { return vec![] };
+    sync.linked_switch_states(conversation).into_iter().map(|state| {
+        let current = crate::link_handle().and_then(|link| link.pairing_binding(&state.node));
+        let needs_new_request = state.pairing.is_none() || state.pairing != current;
+        LinkedSwitchView { node: state.node, agent: state.agent, on: state.on, id: state.id,
+            applied: state.applied, needs_new_request }
+    }).collect()
 }
 
 /// A confirmed per-host switch supersedes the chat-wide default for that host. Avoid handing
 /// a new task to a peer while a Stop is outstanding; execution still belongs to the peer.
 pub(crate) fn linked_ai_enabled(conversation: &str, node: &str, agent: &str) -> Option<bool> {
     let sync = SYNC.get()?;
+    let pairing = crate::link_handle()?.pairing_binding(node)?;
     let mirrors = sync.mirrors.lock().unwrap();
-    let state = mirrors.linked_switches.get(conversation)?.iter().find(|state| state.node == node && state.agent == agent)?;
+    let state = mirrors.linked_switches.get(conversation)?.iter().find(|state| state.node == node && state.agent == agent
+        && state.pairing.as_deref() == Some(pairing.as_str()))?;
     match state.applied {
         Some(true) => Some(state.on),
         None if !state.on => Some(false),
@@ -4281,7 +4299,8 @@ pub fn set_linked_ai_on(conversation: &str, node: &str, agent: &str, on: bool) -
     if !link.status().peers.iter().any(|peer| peer.node_id == node && switch_peer_observed(s, conversation, peer, agent)) {
         return Err("No authenticated linked AI with that identity has worked in this conversation.".into());
     }
-    s.begin_linked_switch(conversation, node, agent, on, |node, payload| link.send_to(node, PacketKind::Chat, payload).map(|_| ()))
+    let pairing = link.pairing_binding(node).ok_or("Pair the computer again before changing its chat switch.")?;
+    s.begin_linked_switch(conversation, node, agent, on, &pairing, |node, payload| link.send_bound_chat(node, &pairing, payload, false).map(|_| ()))
 }
 
 /// Backward-compatible entry for callers that provide an agent id missing from the local
@@ -4385,12 +4404,38 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
     Ok(link.status().peers.len())
 }
 
+/// These controls must retain the key that authorized them through durable redelivery.
+pub(crate) fn is_pair_bound_control(packet: &PeerPacket) -> bool {
+    packet.kind == PacketKind::Chat && (crate::conversation_cleanup::is_control(packet)
+        || matches!(packet.payload.get("kind").and_then(Value::as_str), Some(
+            LINKED_SWITCH_KIND | LINKED_SWITCH_OUTCOME_KIND
+            | crate::process_actions::REQUEST_KIND | crate::process_actions::RESPONSE_KIND)))
+}
+
 fn file_received(sync: &Sync, link: &crate::link::Link, packet: &PeerPacket) -> Result<Option<Event>, String> {
     if crate::conversation_cleanup::is_control(packet) {
         crate::conversation_cleanup::receive(&sync.store, link, packet)?;
         return Ok(None);
     }
-    sync.file(packet, &link.peer_name(&packet.node_id))
+    let computer = link.peer_name(&packet.node_id);
+    if is_pair_bound_control(packet) {
+        // A durable frame from a removed or replaced key is terminal, not an inbox failure.
+        let Some(pairing) = link.packet_pairing_binding(packet) else { return Ok(None) };
+        match packet.payload.get("kind").and_then(Value::as_str) {
+            Some(LINKED_SWITCH_KIND) => {
+                let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+                return sync.take_linked_switch(packet, shared, &computer, |node, payload| {
+                    link.send_bound_chat(node, &pairing, payload, false).map(|_| ())
+                });
+            }
+            Some(LINKED_SWITCH_OUTCOME_KIND) => {
+                let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+                return sync.take_linked_switch_outcome(packet, shared, &computer, &pairing);
+            }
+            _ => {}
+        }
+    }
+    sync.file(packet, &computer)
 }
 
 /// Files a packet that just arrived from a paired computer.
@@ -5288,7 +5333,7 @@ mod tests {
         assert!(!owner.observed_switch_sender(&conv.id, "node-mirror", "other-ai"));
 
         let mut sent = Vec::new();
-        owner.begin_linked_switch(&conv.id, "node-mirror", "peeronlyqwen", false, |node, payload| {
+        owner.begin_linked_switch(&conv.id, "node-mirror", "peeronlyqwen", false, "fixture-pair", |node, payload| {
             assert_eq!(node, "node-mirror"); sent.push(payload); Ok(())
         }).unwrap();
         assert_eq!(owner.linked_switch_states(&conv.id)[0].applied, None);
@@ -5306,12 +5351,14 @@ mod tests {
         assert!(crate::switched::is_chat_off(mirror.store.dir(), &mirror_conv, "peeronlyqwen"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let receipt = receipts.pop().unwrap();
-        assert!(owner.file(&packet("node-impostor", "spoof", receipt.clone()), "Impostor").unwrap().is_none());
+        assert!(owner.take_linked_switch_outcome(&packet("node-impostor", "spoof", receipt.clone()),
+            serde_json::from_value(receipt.clone()).unwrap(), "Impostor", "fixture-pair").unwrap().is_none());
         assert_eq!(owner.linked_switch_states(&conv.id)[0].applied, None);
-        assert!(owner.file(&packet("node-mirror", "ack", receipt), "Mirror").unwrap().is_some());
+        assert!(owner.take_linked_switch_outcome(&packet("node-mirror", "ack", receipt.clone()),
+            serde_json::from_value(receipt).unwrap(), "Mirror", "fixture-pair").unwrap().is_some());
         assert_eq!(owner.linked_switch_states(&conv.id)[0].applied, Some(true));
 
-        owner.begin_linked_switch(&conv.id, "node-mirror", "peeronlyqwen", true, |_, payload| { sent.push(payload); Ok(()) }).unwrap();
+        owner.begin_linked_switch(&conv.id, "node-mirror", "peeronlyqwen", true, "fixture-pair", |_, payload| { sent.push(payload); Ok(()) }).unwrap();
         let start = sent.pop().unwrap();
         let frame = packet("node-owner", "start", start.clone());
         mirror.take_linked_switch(&frame, serde_json::from_value(start).unwrap(), "Owner", |_, _| Ok(())).unwrap();
@@ -5320,7 +5367,8 @@ mod tests {
         assert!(mirror.take_linked_switch(&replay, serde_json::from_value(stop.clone()).unwrap(), "Owner", |_, _| Ok(())).unwrap().is_none());
         assert!(!crate::switched::is_chat_off(mirror.store.dir(), &mirror_conv, "peeronlyqwen"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(mirror.file(&packet("node-impostor", "bad-owner", stop), "Impostor").unwrap().is_none());
+        assert!(mirror.take_linked_switch(&packet("node-impostor", "bad-owner", stop.clone()),
+            serde_json::from_value(stop).unwrap(), "Impostor", |_, _| Ok(())).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5332,7 +5380,7 @@ mod tests {
         for _ in 0..6 {
             let conversation = sync.store.create("Shared chat").unwrap().id;
             sync.mirrors.lock().unwrap().backfilled.insert(conversation.clone());
-            sync.begin_linked_switch(&conversation, "node-mirror", "peeronlyqwen", false, |_, _| Ok(())).unwrap();
+            sync.begin_linked_switch(&conversation, "node-mirror", "peeronlyqwen", false, "fixture-pair", |_, _| Ok(())).unwrap();
         }
         // A restart retains the actual outstanding controls and conversation tombstones.
         let sync = Sync::new(sync.store.clone(), &root);
@@ -5344,12 +5392,12 @@ mod tests {
         assert_eq!(sync.store.delete_many(removed).unwrap(), 4);
         for conversation in removed {
             assert!(sync.linked_switch_states(conversation).is_empty());
-            assert!(sync.begin_linked_switch(conversation, "node-mirror", "peeronlyqwen", false, |_, _| {
+            assert!(sync.begin_linked_switch(conversation, "node-mirror", "peeronlyqwen", false, "fixture-pair", |_, _| {
                 panic!("a deleted chat queued a linked Stop");
             }).is_err());
         }
         let mut queued = Vec::new();
-        sync.retry_linked_switches("node-mirror", |payload| {
+        sync.retry_linked_switches("node-mirror", "fixture-pair", |payload| {
             queued.push(payload["conversation"].as_str().unwrap().to_owned());
             Ok(())
         }).unwrap();
@@ -5357,6 +5405,78 @@ mod tests {
         let mut expected = surviving.to_vec();
         expected.sort();
         assert_eq!(queued, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repaired_pairings_require_new_control_authority_but_keep_historical_chat() {
+        let root = std::env::temp_dir().join(format!("linked-switch-repair-{}", uuid::Uuid::new_v4()));
+        let link_dir = root.join("link");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let local = "node-owner";
+        let remote = "node-mirror";
+        let old_key = [3u8; 32];
+        let new_key = [4u8; 32];
+        let config = |key: &[u8]| serde_json::json!({"enabled": true, "node_id": local, "name": "Owner",
+            "peers": [{"node_id": remote, "name": "Mirror", "key": crate::watchdog::hex_encode(key), "addrs": []}]});
+        let open = |key: &[u8]| {
+            std::fs::write(link_dir.join("link.json"), serde_json::to_vec(&config(key)).unwrap()).unwrap();
+            crate::link::Link::open(&link_dir, 0, Arc::new(|_| Ok(()))).unwrap()
+        };
+        let old_link = open(&old_key);
+        let original = old_link.pairing_binding(remote).unwrap();
+        let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        *sync.me.lock().unwrap() = local.into();
+        let conv = sync.store.create("Shared conversation").unwrap().id;
+        sync.mirrors.lock().unwrap().backfilled.insert(conv.clone());
+        assert!(sync.switch_member.set(Box::new(|agent| agent == "peeronlyqwen")).is_ok());
+        sync.begin_linked_switch(&conv, remote, "peeronlyqwen", false, &original, |_, _| Ok(())).unwrap();
+        let old_request = sync.linked_switch_states(&conv)[0].id.clone();
+        let switch_id = uuid::Uuid::new_v4().to_string();
+        let request = LinkedSwitchRequest { node: local.into(), agent: "peeronlyqwen".into(), on: false };
+        let payload = Sync::linked_switch_packet(local, &conv, &switch_id, LINKED_SWITCH_KIND, &request).unwrap();
+        let signed = |payload: Value, key: &[u8]| PeerPacket::signed(remote, crate::store::now_ms(), PacketKind::Chat, 1, payload, key).unwrap();
+        let old = signed(payload.clone(), &old_key);
+        assert_eq!(old_link.packet_pairing_binding(&old).as_deref(), Some(original.as_str()));
+        drop(old_link);
+        // Replace the key in the isolated fixture, as Repair does without changing its node ID.
+        let link = open(&new_key);
+        let replacement = link.pairing_binding(remote).unwrap();
+        assert_ne!(original, replacement);
+        assert!(file_received(&sync, &link, &old).unwrap().is_none());
+        assert!(!crate::switched::is_chat_off(sync.store.dir(), &conv, "peeronlyqwen"));
+        for kind in [crate::process_actions::REQUEST_KIND, crate::process_actions::RESPONSE_KIND] {
+            // Invalid body prevents native work even on the verified path. The durable filing
+            // marker proves that only the newly authenticated process controls were dispatched.
+            let body = serde_json::json!({"conversation": "", "title": "", "id": "", "sender": "system",
+                "kind": kind, "text": "invalid body"});
+            let stale = signed(body.clone(), &old_key);
+            assert!(file_received(&sync, &link, &stale).unwrap().is_none());
+            assert!(!sync.mirrors.lock().unwrap().filed.contains(&stale.id));
+            let current = signed(body, &new_key);
+            assert!(file_received(&sync, &link, &current).unwrap().is_none());
+            assert!(sync.mirrors.lock().unwrap().filed.contains(&current.id));
+        }
+        assert!(file_received(&sync, &link, &signed(payload, &new_key)).unwrap().is_some());
+        assert!(crate::switched::is_chat_off(sync.store.dir(), &conv, "peeronlyqwen"));
+        let historic = serde_json::json!({"conversation": uuid::Uuid::new_v4(), "title": "Historical chat",
+            "id": uuid::Uuid::new_v4(), "sender": "human", "kind": "message", "text": "Keep this saved history"});
+        assert!(file_received(&sync, &link, &signed(historic, &old_key)).unwrap().is_some());
+        sync.retry_linked_switches(remote, &replacement, |_| panic!("old binding retried")).unwrap();
+        // An older pending record lacking a binding also needs a new explicit human request.
+        sync.mirrors.lock().unwrap().linked_switches.get_mut(&conv).unwrap()[0].pairing = None;
+        sync.retry_linked_switches(remote, &replacement, |_| panic!("legacy request retried")).unwrap();
+        sync.begin_linked_switch(&conv, remote, "peeronlyqwen", false, &replacement, |_, _| Ok(())).unwrap();
+        let current_request = sync.linked_switch_states(&conv)[0].clone();
+        assert_ne!(current_request.id, old_request);
+        assert_eq!(current_request.pairing.as_deref(), Some(replacement.as_str()));
+        let outcome = LinkedSwitchOutcome { request: current_request.request(), applied: true };
+        let receipt = Sync::linked_switch_packet(local, &conv, &current_request.id, LINKED_SWITCH_OUTCOME_KIND, &outcome).unwrap();
+        assert!(file_received(&sync, &link, &signed(receipt.clone(), &old_key)).unwrap().is_none());
+        assert_eq!(sync.linked_switch_states(&conv)[0].applied, None);
+        assert!(file_received(&sync, &link, &signed(receipt, &new_key)).unwrap().is_some());
+        assert_eq!(sync.linked_switch_states(&conv)[0].applied, Some(true));
+        drop(link);
         let _ = std::fs::remove_dir_all(&root);
     }
 

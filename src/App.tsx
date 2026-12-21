@@ -5479,7 +5479,7 @@ export default function App() {
             <div className="section-label">Linked council</div>
             {linkedCouncil.map(({ node, agent, computer }) => {
               const state = linkedSwitches.find((item) => item.node === node && item.agent === agent);
-              const pending = state?.applied === null;
+              const pending = state?.applied === null && !state.needs_new_request;
               const active = switchingLinked === `${node}/${agent}`;
               return <div key={`${node}/${agent}`} className="linked-council-row">
                 <div>{senderName(agent, agents)} <small className="muted">({computer})</small></div>
@@ -5489,7 +5489,7 @@ export default function App() {
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, state.on)}>Retry</button>
                     {state.on && <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)}>Stop</button>}
                   </> : <>
-                    <small className="muted">{state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
+                    <small className="muted">{state?.needs_new_request ? "Pairing changed. Choose a new switch." : state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)} aria-label={`Stop ${agent} on ${computer} in this chat`}>Stop</button>
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, true)} aria-label={`Start ${agent} on ${computer} in this chat`}>Start</button>
                   </>}

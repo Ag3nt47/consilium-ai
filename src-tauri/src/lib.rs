@@ -614,7 +614,7 @@ fn set_linked_ai_on(conversation: String, peer_node: String, agent: String, on: 
 }
 
 #[tauri::command]
-fn linked_ai_switches(conversation: String) -> Vec<peer_sync::LinkedSwitchState> {
+fn linked_ai_switches(conversation: String) -> Vec<peer_sync::LinkedSwitchView> {
     peer_sync::linked_ai_switches(&conversation)
 }
 
