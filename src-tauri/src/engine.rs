@@ -3390,6 +3390,14 @@ checking what it would remove (list the folder first), so everything else still 
                     answer.text = text;
                     held.push(format!("Consilium held {count} incomplete REQUEST directive(s) from {}. Ask only one specific, necessary yes-or-no question.", agent.name));
                 }
+                if let Some((text, count)) = crate::local_focus::hold_local_protocol_boxes(local, &answer.text) {
+                    answer.text = text;
+                    held.push(format!("Consilium held {count} non-command shell box(es) from {}. Use shell syntax for commands and report task results in prose after verifying evidence.", agent.name));
+                }
+                if let Some((text, count)) = crate::local_focus::hold_local_denied_commands(local, &answer.text, &events, agent.id) {
+                    answer.text = text;
+                    held.push(format!("Consilium held {count} repeated denied command box(es) from {}. Use the denial evidence, continue only the assigned work, or report the remaining blocker.", agent.name));
+                }
                 if !held.is_empty() {
                     if answer.text.trim().is_empty() { answer.text = "[Consilium held invalid commands or requests.]".into(); }
                     if let Ok(event) = workload_host.store.append(&workload_host.conversation, council::CONSILIUM, "system", vec![], &held.join("\n")) {
@@ -3543,10 +3551,21 @@ checking what it would remove (list the folder first), so everything else still 
     }
 
     fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event) -> Option<String> {
-        let ops = crate::tasks::task_lines(reply);
+        let mut ops = crate::tasks::task_lines(reply);
         let mut notes = Vec::new();
         if !ops.is_empty() {
             let events = self.store.load(&self.conversation).unwrap_or_default();
+            if agents::is_local(agent) {
+                if let Some(focus) = crate::local_focus::focus(&events, agent.id, false) {
+                    let held = crate::tasks::retain_numbered_ops(&mut ops, &focus.explicit_task_numbers());
+                    if held > 0 {
+                        let note = format!("Consilium held {held} task update(s) from {} outside the numbered assignment. Existing unrelated work remains on the board.", agent.name);
+                        if !events.iter().rev().take(12).any(|event| event.sender == council::CONSILIUM && event.text.contains(&note)) {
+                            notes.push(note);
+                        }
+                    }
+                }
+            }
             let direct = event.trigger.as_ref().and_then(|trigger| events.iter().find(|e| &e.id == trigger || e.source_event.as_ref() == Some(trigger)));
             let allow_new = direct.is_some_and(|request| crate::completion_audit::is_human_request(request)
                 && !request.text.to_ascii_lowercase().contains("no new task")

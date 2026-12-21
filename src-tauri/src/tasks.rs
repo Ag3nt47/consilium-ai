@@ -297,6 +297,21 @@ pub enum Op {
     },
 }
 
+/// An explicitly numbered local assignment can update only its named tasks. A new title or
+/// merge into an unrelated task needs a new assignment. General backlog work has no number scope.
+pub(crate) fn retain_numbered_ops(ops: &mut Vec<Op>, scope: &HashSet<u32>) -> usize {
+    if scope.is_empty() { return 0; }
+    let before = ops.len();
+    let in_scope = |reference: &str| exact_task_number(reference).is_some_and(|number| scope.contains(&number));
+    ops.retain(|op| match op {
+        Op::Add { .. } => false,
+        Op::Merge { task, into } => in_scope(task) && in_scope(into),
+        Op::Take { task } | Op::Done { task } | Op::Block { task, .. } | Op::Hand { task, .. }
+        | Op::Reopen { task } | Op::Drop { task } | Op::Priority { task, .. } | Op::Effort { task, .. } => in_scope(task),
+    });
+    before - ops.len()
+}
+
 pub fn path(conversations: &Path, _conversation: &str) -> PathBuf {
     conversations.join(NETWORK_BOARD_FILE)
 }
@@ -2886,6 +2901,14 @@ mod tests {
         // A human may intentionally add separate work with an identical title.
         assert!(board.apply("human", &add, 7).is_some());
         assert_eq!(board.tasks.len(), 2);
+    }
+
+    #[test]
+    fn local_numbered_assignment_cannot_update_unrelated_or_new_tasks() {
+        let mut ops = task_lines("TASK: take #4703\nTASK: done #4753\nTASK: add Optional feature\nTASK: blocked Unrelated title - deferred\nTASK: merge #4703 into #1\nTASK: hand #4703 to @claude");
+        assert_eq!(retain_numbered_ops(&mut ops, &HashSet::new()), 0);
+        assert_eq!(retain_numbered_ops(&mut ops, &HashSet::from([4703])), 4);
+        assert_eq!(ops, task_lines("TASK: take #4703\nTASK: hand #4703 to @claude"));
     }
 
     #[test]
