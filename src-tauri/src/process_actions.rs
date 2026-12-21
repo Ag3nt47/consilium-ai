@@ -3,7 +3,7 @@
 //! exact instance is eligible for a subsequent native stop. Chat, command auto-run and agents
 //! have no action entry point here.
 
-use crate::peer_protocol::{PacketKind, PeerPacket};
+use crate::peer_protocol::PeerPacket;
 use crate::process_control_native::{self, ProcessIdentity, ProcessTarget, StopOutcome};
 use crate::process_policy::{self, Decision, PolicyAction, PolicyReview, Proposal, PublicRule};
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,7 @@ struct Response {
 
 struct Waiting {
     node_id: String,
+    binding: String,
     sender: oneshot::Sender<ActionResult>,
 }
 
@@ -184,6 +185,65 @@ fn peer_name(node: &str) -> Option<String> {
     ))
 }
 
+/// The local fingerprint of one enrolled peer's key. A new key invalidates every
+/// outstanding source confirmation, destination review and pending result for this pairing.
+#[derive(Clone)]
+struct PairedComputer {
+    node_id: String,
+    name: String,
+    binding: String,
+}
+
+impl PairedComputer {
+    fn connected(node: &str) -> Option<Self> {
+        let link = crate::link_handle().filter(|link| link.enabled())?;
+        Self::new(node, link.pairing_binding(node)?)
+    }
+
+    fn authenticated(packet: &PeerPacket) -> Option<Self> {
+        let link = crate::link_handle().filter(|link| link.enabled())?;
+        Self::new(&packet.node_id, link.packet_pairing_binding(packet)?)
+    }
+
+    fn new(node: &str, binding: String) -> Option<Self> {
+        let peer = Self {
+            node_id: node.into(),
+            name: peer_name(node)?,
+            binding,
+        };
+        peer.current().then_some(peer)
+    }
+
+    fn still_paired(&self) -> bool {
+        crate::link_handle().is_some_and(|link| {
+            link.enabled()
+                && link.pairing_binding(&self.node_id).as_deref() == Some(self.binding.as_str())
+        })
+    }
+
+    fn current(&self) -> bool {
+        self.still_paired()
+            && crate::link_handle()
+                .is_some_and(|link| link.session_generation(&self.node_id).is_some())
+    }
+}
+
+#[derive(Clone)]
+struct RemoteReview {
+    peer: PairedComputer,
+    requested_at_ms: u64,
+    deadline: Instant,
+}
+
+impl RemoteReview {
+    fn current(&self) -> bool {
+        current_review(self.requested_at_ms, self.deadline) && self.peer.current()
+    }
+}
+
+const REVIEW_EXPIRED: &str =
+    "The process-action review expired, or the requesting computer disconnected or changed its pairing.";
+
 fn envelope(kind: &str, text: String) -> serde_json::Value {
     serde_json::json!({
         "conversation": "", "title": "", "id": uuid::Uuid::new_v4().to_string(),
@@ -191,23 +251,30 @@ fn envelope(kind: &str, text: String) -> serde_json::Value {
     })
 }
 
-fn send_response(node: &str, request_id: String, result: ActionResult) {
+fn send_response(peer: &PairedComputer, request_id: String, result: ActionResult) {
     let Some(link) = crate::link_handle() else {
         return;
     };
     let Ok(text) = serde_json::to_string(&Response { request_id, result }) else {
         return;
     };
-    let _ = link.send_connected_to(node, PacketKind::Chat, envelope(RESPONSE_KIND, text));
+    let _ = link.send_bound_chat(
+        &peer.node_id,
+        &peer.binding,
+        envelope(RESPONSE_KIND, text),
+        true,
+    );
 }
 
 async fn fetch(
-    node: &str,
+    peer: &PairedComputer,
     operation: Operation,
     timeout: Duration,
 ) -> Result<ActionResult, String> {
-    if peer_name(node).is_none() {
-        return Err("Choose a connected paired computer.".into());
+    if !peer.current() {
+        return Err(
+            "The computer disconnected or changed its pairing. Refresh the inventory.".into(),
+        );
     }
     let link = crate::link_handle().ok_or("The computer link is unavailable.")?;
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -221,17 +288,25 @@ async fn fetch(
     waiting().lock().unwrap().insert(
         request_id.clone(),
         Waiting {
-            node_id: node.into(),
+            node_id: peer.node_id.clone(),
+            binding: peer.binding.clone(),
             sender,
         },
     );
-    if let Err(error) = link.send_connected_to(node, PacketKind::Chat, envelope(REQUEST_KIND, text))
-    {
+    if let Err(error) = link.send_bound_chat(
+        &peer.node_id,
+        &peer.binding,
+        envelope(REQUEST_KIND, text),
+        true,
+    ) {
         waiting().lock().unwrap().remove(&request_id);
         return Err(format!("Could not contact the paired computer: {error}"));
     }
     let reply = tokio::time::timeout(timeout, receiver).await;
     waiting().lock().unwrap().remove(&request_id);
+    if !peer.still_paired() {
+        return Err("The computer changed its pairing or the link was disabled. Refresh the inventory for the actual outcome.".into());
+    }
     match reply {
         Ok(Ok(result)) => Ok(result),
         _ => Err(format!("No confirmed process-action result arrived for {request_id}. Refresh the inventory before retrying.")),
@@ -239,6 +314,16 @@ async fn fetch(
 }
 
 pub(crate) fn take_response(packet: &PeerPacket, text: &str) {
+    let Some(link) = crate::link_handle().filter(|link| link.enabled()) else {
+        return;
+    };
+    let Some(binding) = link.packet_pairing_binding(packet) else {
+        return;
+    };
+    take_bound_response(&packet.node_id, &binding, text);
+}
+
+fn take_bound_response(node: &str, binding: &str, text: &str) {
     let Ok(response) = serde_json::from_str::<Response>(text) else {
         return;
     };
@@ -249,7 +334,7 @@ pub(crate) fn take_response(packet: &PeerPacket, text: &str) {
         let mut pending = waiting().lock().unwrap();
         if !pending
             .get(&response.request_id)
-            .is_some_and(|entry| entry.node_id == packet.node_id)
+            .is_some_and(|entry| entry.node_id == node && entry.binding == binding)
         {
             return;
         }
@@ -548,12 +633,44 @@ fn execute_policy(
     result
 }
 
-async fn approved_policy(request_id: String, origin: String, proposal: Proposal) -> ActionResult {
+/// Revalidate the human review on the blocking worker as well. Hold the enrollment
+/// binding through the native operation/registry write so a concurrent re-pair cannot
+/// authorize an old review. The action does not call PeerLink while the lock is held.
+fn run_confirmed(
+    review: Option<RemoteReview>,
+    action: impl FnOnce() -> ActionResult,
+) -> ActionResult {
+    let Some(review) = review else {
+        return action();
+    };
+    if !review.current() {
+        return failed(REVIEW_EXPIRED);
+    }
+    let Some(link) = crate::link_handle() else {
+        return failed(REVIEW_EXPIRED);
+    };
+    link.with_current_pairing(&review.peer.node_id, &review.peer.binding, || {
+        if !current_review(review.requested_at_ms, review.deadline) {
+            return failed(REVIEW_EXPIRED);
+        }
+        action()
+    })
+    .unwrap_or_else(|| failed(REVIEW_EXPIRED))
+}
+
+async fn approved_policy(
+    request_id: String,
+    origin: String,
+    proposal: Proposal,
+    review: Option<RemoteReview>,
+) -> ActionResult {
     let Some(data) = crate::data_dir() else {
         return failed("Process-action receipt storage is unavailable.");
     };
     match tokio::task::spawn_blocking(move || {
-        execute_policy(&data, &request_id, &origin, &proposal)
+        run_confirmed(review, || {
+            execute_policy(&data, &request_id, &origin, &proposal)
+        })
     })
     .await
     {
@@ -566,11 +683,15 @@ async fn approved_stop(
     request_id: String,
     origin: String,
     identity: ProcessIdentity,
+    review: Option<RemoteReview>,
 ) -> ActionResult {
     let Some(data) = crate::data_dir() else {
         return failed("Process-action receipt storage is unavailable.");
     };
-    match tokio::task::spawn_blocking(move || execute(&data, &request_id, &origin, &identity)).await
+    match tokio::task::spawn_blocking(move || {
+        run_confirmed(review, || execute(&data, &request_id, &origin, &identity))
+    })
+    .await
     {
         Ok(result) => result,
         Err(error) => failed(&error.to_string()),
@@ -590,17 +711,20 @@ pub(crate) async fn request_stop(
     if !valid_target(&target) {
         return Err("Refresh the process inventory and choose a known process instance.".into());
     }
-    let (destination, prepared) = if let Some(node) = &node {
-        let name = peer_name(node).ok_or("Choose a connected paired computer.")?;
+    let peer = node
+        .as_deref()
+        .map(|node| PairedComputer::connected(node).ok_or("Choose a connected paired computer."))
+        .transpose()?;
+    let (destination, prepared) = if let Some(peer) = &peer {
         let result = fetch(
-            node,
+            peer,
             Operation::Prepare {
                 target: target.clone(),
             },
             INSPECT_TIMEOUT,
         )
         .await?;
-        (name, result)
+        (peer.name.clone(), result)
     } else {
         ("this computer".into(), prepare(target.clone()).await)
     };
@@ -614,11 +738,11 @@ pub(crate) async fn request_stop(
             return Err("The paired computer did not return a process identity for review.".into())
         }
     };
-    if !confirm(&window, &identity, &destination, None, node.is_some()).await? {
+    if !confirm(&window, &identity, &destination, None, peer.is_some()).await? {
         return Ok(ActionResult::Declined);
     }
-    if let Some(node) = node {
-        match fetch(&node, Operation::Stop { identity }, STOP_TIMEOUT).await? {
+    if let Some(peer) = peer {
+        match fetch(&peer, Operation::Stop { identity }, STOP_TIMEOUT).await? {
             result @ (ActionResult::StopResult { .. }
             | ActionResult::Declined
             | ActionResult::Failed { .. }) => Ok(result),
@@ -627,7 +751,13 @@ pub(crate) async fn request_stop(
             ),
         }
     } else {
-        Ok(approved_stop(uuid::Uuid::new_v4().to_string(), "local".into(), identity).await)
+        Ok(approved_stop(
+            uuid::Uuid::new_v4().to_string(),
+            "local".into(),
+            identity,
+            None,
+        )
+        .await)
     }
 }
 
@@ -640,17 +770,20 @@ pub(crate) async fn request_policy(
     if window.label() != "main" {
         return Err("Review executable policies in the main Consilium window.".into());
     }
-    let (destination, prepared) = if let Some(node) = &node {
-        let name = peer_name(node).ok_or("Choose a connected paired computer.")?;
+    let peer = node
+        .as_deref()
+        .map(|node| PairedComputer::connected(node).ok_or("Choose a connected paired computer."))
+        .transpose()?;
+    let (destination, prepared) = if let Some(peer) = &peer {
         let result = fetch(
-            node,
+            peer,
             Operation::ReviewPolicy {
                 subject: subject.clone(),
             },
             INSPECT_TIMEOUT,
         )
         .await?;
-        (name, result)
+        (peer.name.clone(), result)
     } else {
         (
             "this computer".into(),
@@ -673,12 +806,12 @@ pub(crate) async fn request_policy(
         return Err("There is no executable rule to undo.".into());
     }
     let proposal = Proposal::for_review(action, review);
-    if !confirm_policy(&window, &proposal, &destination, None, node.is_some()).await? {
+    if !confirm_policy(&window, &proposal, &destination, None, peer.is_some()).await? {
         return Ok(ActionResult::Declined);
     }
-    if let Some(node) = node {
+    if let Some(peer) = peer {
         let result = fetch(
-            &node,
+            &peer,
             Operation::ApplyPolicy {
                 proposal: proposal.clone(),
             },
@@ -693,7 +826,13 @@ pub(crate) async fn request_policy(
             _ => Err("The paired computer did not return a policy result. Refresh the executable policy.".into()),
         }
     } else {
-        Ok(approved_policy(uuid::Uuid::new_v4().to_string(), "local".into(), proposal).await)
+        Ok(approved_policy(
+            uuid::Uuid::new_v4().to_string(),
+            "local".into(),
+            proposal,
+            None,
+        )
+        .await)
     }
 }
 
@@ -705,8 +844,7 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
     if !valid_request_id(&request.request_id) {
         return;
     }
-    let node = packet.node_id.clone();
-    let Some(requester) = peer_name(&node) else {
+    let Some(peer) = PairedComputer::authenticated(packet) else {
         return;
     };
     let max_age = match &request.operation {
@@ -718,7 +856,7 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
     let now = crate::store::now_ms();
     if !fresh_request_times(request.requested_at_ms, packet.timestamp_ms, now, max_age) {
         send_response(
-            &node,
+            &peer,
             request.request_id,
             failed("The process-action request expired."),
         );
@@ -726,7 +864,7 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
     }
     let Ok(permit) = REMOTE_WORK.try_acquire() else {
         send_response(
-            &node,
+            &peer,
             request.request_id,
             failed("This computer is already handling process reviews."),
         );
@@ -736,45 +874,31 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
     // The monotonic deadline also prevents a local wall-clock adjustment extending a review.
     let deadline =
         Instant::now() + Duration::from_millis(review_remaining_ms(request.requested_at_ms, now));
+    let review = RemoteReview {
+        peer,
+        requested_at_ms: request.requested_at_ms,
+        deadline,
+    };
     tauri::async_runtime::spawn(async move {
         let _permit = permit;
         let result = match request.operation {
             Operation::Prepare { target } => prepare(target).await,
             Operation::Stop { identity } => {
-                review_remote_stop(
-                    &node,
-                    &requester,
-                    &request.request_id,
-                    identity,
-                    request.requested_at_ms,
-                    deadline,
-                )
-                .await
+                review_remote_stop(&review, &request.request_id, identity).await
             }
             Operation::ReviewPolicy { subject } => prepare_policy(subject).await,
             Operation::ApplyPolicy { proposal } => {
-                review_remote_policy(
-                    &node,
-                    &requester,
-                    &request.request_id,
-                    proposal,
-                    request.requested_at_ms,
-                    deadline,
-                )
-                .await
+                review_remote_policy(&review, &request.request_id, proposal).await
             }
         };
-        send_response(&node, request.request_id, result);
+        send_response(&review.peer, request.request_id, result);
     });
 }
 
 async fn review_remote_policy(
-    node: &str,
-    requester: &str,
+    review: &RemoteReview,
     request_id: &str,
     proposal: Proposal,
-    requested_at_ms: u64,
-    deadline: Instant,
 ) -> ActionResult {
     let Some(data) = crate::data_dir() else {
         return failed("Process-action receipt storage is unavailable.");
@@ -791,28 +915,37 @@ async fn review_remote_policy(
     let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) else {
         return failed("The owning computer has no native review window.");
     };
-    if !current_review(requested_at_ms, deadline) || peer_name(node).is_none() {
-        return failed("The policy-action review expired or the requesting computer disconnected.");
+    if !review.current() {
+        return failed(REVIEW_EXPIRED);
     }
-    match confirm_policy(&window, &proposal, "this computer", Some(requester), false).await {
-        Ok(true) if current_review(requested_at_ms, deadline) && peer_name(node).is_some() => {
-            approved_policy(request_id.into(), node.into(), proposal).await
+    match confirm_policy(
+        &window,
+        &proposal,
+        "this computer",
+        Some(&review.peer.name),
+        false,
+    )
+    .await
+    {
+        Ok(true) if review.current() => {
+            approved_policy(
+                request_id.into(),
+                review.peer.node_id.clone(),
+                proposal,
+                Some(review.clone()),
+            )
+            .await
         }
-        Ok(true) => {
-            failed("The policy-action review expired or the requesting computer disconnected.")
-        }
+        Ok(true) => failed(REVIEW_EXPIRED),
         Ok(false) => ActionResult::Declined,
         Err(error) => failed(&error),
     }
 }
 
 async fn review_remote_stop(
-    node: &str,
-    requester: &str,
+    review: &RemoteReview,
     request_id: &str,
     identity: ProcessIdentity,
-    requested_at_ms: u64,
-    deadline: Instant,
 ) -> ActionResult {
     if !process_control_native::stop_supported() || !valid_identity(&identity) {
         return failed("Exact-instance process stop is unavailable on this computer.");
@@ -837,18 +970,28 @@ async fn review_remote_stop(
     let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) else {
         return failed("The owning computer has no native review window.");
     };
-    if !current_review(requested_at_ms, deadline) || peer_name(node).is_none() {
-        return failed(
-            "The process-action review expired or the requesting computer disconnected.",
-        );
+    if !review.current() {
+        return failed(REVIEW_EXPIRED);
     }
-    match confirm(&window, &identity, "this computer", Some(requester), false).await {
-        Ok(true) if current_review(requested_at_ms, deadline) && peer_name(node).is_some() => {
-            approved_stop(request_id.into(), node.into(), identity).await
+    match confirm(
+        &window,
+        &identity,
+        "this computer",
+        Some(&review.peer.name),
+        false,
+    )
+    .await
+    {
+        Ok(true) if review.current() => {
+            approved_stop(
+                request_id.into(),
+                review.peer.node_id.clone(),
+                identity,
+                Some(review.clone()),
+            )
+            .await
         }
-        Ok(true) => {
-            failed("The process-action review expired or the requesting computer disconnected.")
-        }
+        Ok(true) => failed(REVIEW_EXPIRED),
         Ok(false) => ActionResult::Declined,
         Err(error) => failed(&error),
     }
@@ -857,6 +1000,7 @@ async fn review_remote_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer_protocol::PacketKind;
 
     #[test]
     fn reconnect_resigning_cannot_refresh_an_old_process_action() {
@@ -946,13 +1090,14 @@ mod tests {
     }
 
     #[test]
-    fn remote_stop_results_are_bound_to_the_exact_authenticated_node() {
+    fn remote_stop_results_are_bound_to_the_exact_authenticated_node_and_pairing() {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (sender, mut receiver) = oneshot::channel();
         waiting().lock().unwrap().insert(
             request_id.clone(),
             Waiting {
                 node_id: "expected-host".into(),
+                binding: "original-pairing".into(),
                 sender,
             },
         );
@@ -964,21 +1109,14 @@ mod tests {
             },
         })
         .unwrap();
-        let packet = |node| {
-            PeerPacket::signed(
-                node,
-                1_000,
-                PacketKind::Chat,
-                1,
-                envelope(RESPONSE_KIND, text.clone()),
-                &[7; 32],
-            )
-            .unwrap()
-        };
-        take_response(&packet("other-host"), &text);
+        // This reducer receives the current pairing fingerprint only after packet authentication.
+        take_bound_response("other-host", "original-pairing", &text);
         assert!(receiver.try_recv().is_err());
         assert!(waiting().lock().unwrap().contains_key(&request_id));
-        take_response(&packet("expected-host"), &text);
+        take_bound_response("expected-host", "new-pairing", &text);
+        assert!(receiver.try_recv().is_err());
+        assert!(waiting().lock().unwrap().contains_key(&request_id));
+        take_bound_response("expected-host", "original-pairing", &text);
         assert!(
             matches!(receiver.try_recv(), Ok(ActionResult::StopResult { outcome: StopOutcome::Stopped, receipt_id }) if receipt_id == request_id)
         );
