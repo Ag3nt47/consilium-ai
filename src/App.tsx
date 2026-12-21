@@ -2777,9 +2777,12 @@ export default function App() {
     };
   }, [adaptiveMode]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = prefs.theme;
     document.documentElement.dataset.effects = prefs.effects ? "on" : "off";
+  }, [prefs.theme, prefs.effects]);
+
+  useEffect(() => {
     savePrefs(prefs);
   }, [prefs]);
 
