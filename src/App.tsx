@@ -8,7 +8,7 @@ import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
-import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
+import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatGlideStep, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
@@ -2743,14 +2743,37 @@ export default function App() {
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const followTarget = useRef<{ end: number; smooth: boolean; requestedAt: number } | null>(null);
+  const followFrame = useRef(0);
+  const stopFollow = useCallback(() => {
+    if (followFrame.current) cancelAnimationFrame(followFrame.current);
+    followFrame.current = 0;
+  }, []);
   const followToEnd = useCallback((messages: HTMLElement, smooth: boolean, force = false) => {
     const end = Math.max(0, messages.scrollHeight - messages.clientHeight);
-    // The arrival effect, resize observer and mutation observer can run in the same frame.
-    // Reissuing the same native smooth scroll restarts it, making the old cards stutter.
-    if (!force && smooth && followTarget.current?.smooth && followTarget.current.end === end) return;
+    // The arrival effect and layout observers share one glide, which follows the live bottom.
+    // Native smooth scrolling can jump directly to its end after a stalled browser frame.
+    if (smooth && followFrame.current) return;
+    if (!force && smooth && followTarget.current?.smooth && followTarget.current.end === end && chatAtEnd(messages)) return;
+    stopFollow();
     followTarget.current = { end, smooth, requestedAt: performance.now() };
-    scrollChatToEnd(messages, chatScrollBehavior(smooth));
-  }, []);
+    if (!smooth || Math.abs(end - messages.scrollTop) <= 4) {
+      scrollChatToEnd(messages, chatScrollBehavior(false));
+      return;
+    }
+    let previousFrame: number | null = null;
+    const advance = (now: number) => {
+      followFrame.current = 0;
+      if (!followRef.current || messagesRef.current !== messages) return;
+      const target = Math.max(0, messages.scrollHeight - messages.clientHeight);
+      const frameMs = previousFrame === null ? 16 : now - previousFrame;
+      previousFrame = now;
+      const top = chatGlideStep(messages.scrollTop, target, frameMs);
+      messages.scrollTo({ top, behavior: "auto" });
+      if (followTarget.current) followTarget.current.end = target;
+      if (top !== target) followFrame.current = requestAnimationFrame(advance);
+    };
+    followFrame.current = requestAnimationFrame(advance);
+  }, [stopFollow]);
   const arrivalScrollSample = useRef<{ top: number; height: number; viewport: number; changedAt: number } | null>(null);
   const readyForArrival = useCallback(() => {
     const messages = messagesRef.current;
@@ -2769,9 +2792,9 @@ export default function App() {
     }
     // Keep the final viewport steady before starting the line, even if a worker's status
     // panel or an attachment changes height beside the transcript during the scroll.
-    if (chatAtEnd(messages)) return now - sample.changedAt >= 80;
-    if (now - sample.changedAt >= 180 && (!followTarget.current || now - followTarget.current.requestedAt >= 500)) {
-      // A stopped native smooth scroll may have ended at an old target. Resume toward the
+    if (chatAtEnd(messages) && !followFrame.current) return now - sample.changedAt >= 80;
+    if (!followFrame.current && now - sample.changedAt >= 180 && (!followTarget.current || now - followTarget.current.requestedAt >= 500)) {
+      // A completed glide may have ended at an old target. Resume toward the
       // actual bottom instead of exposing the new card before it has reached its location.
       followToEnd(messages, true, true);
       sample.changedAt = now;
@@ -2801,6 +2824,13 @@ export default function App() {
     return () => motion?.removeEventListener("change", update);
   }, []);
   const smoothChatMotion = chatMotionEnabled(prefs.effects, adaptiveMode, reducedMotion);
+  useLayoutEffect(() => {
+    if (!smoothChatMotion && followRef.current && messagesRef.current) {
+      followToEnd(messagesRef.current, false);
+    }
+    // A conversation change or disabled motion must cancel its pending animation frame.
+    return stopFollow;
+  }, [current, smoothChatMotion, followToEnd, stopFollow]);
   const cardReveal = smoothChatMotion;
   const netrunnerReveal = prefs.theme === "netrunner";
   const cardWriting = cardReveal && (prefs.theme === "netrunner" || prefs.theme === "retro84");
@@ -3421,20 +3451,29 @@ export default function App() {
     const el = messagesRef.current;
     if (!el) return;
     const mark = () => { userScrollIntentRef.current = Date.now(); };
-    const onWheel = (e: WheelEvent) => {
-      if (e.deltaY >= 0) return;
+    const unpin = () => {
       mark();
-      // An upward wheel/trackpad gesture expresses the reader's intent immediately. WebKit
-      // can defer the corresponding scroll event until after its momentum or our own glide.
       if (el.scrollHeight - el.clientHeight > 4) {
         followRef.current = false;
         followTarget.current = null;
         smoothFollowUntilRef.current = 0;
+        stopFollow();
       }
+    };
+    // Upward wheel/trackpad and touch gestures express the reader's intent before WebKit
+    // emits the corresponding scroll event, so they must interrupt the pending glide now.
+    const onWheel = (e: WheelEvent) => { if (e.deltaY < 0) unpin(); };
+    let touchY: number | null = null;
+    const onTouchStart = (e: TouchEvent) => { touchY = e.touches.length === 1 ? e.touches[0].clientY : null; };
+    const onTouchMove = (e: TouchEvent) => {
+      mark();
+      const y = e.touches.length === 1 ? e.touches[0].clientY : null;
+      if (y !== null && touchY !== null && y > touchY + 2) unpin();
+      touchY = y;
     };
     // Scrollbar drags hit the list itself; clicks on message controls (Collapse, Reply) hit children.
     const onPointer = (e: PointerEvent) => { if (e.target === el) mark(); };
-    const onKey = (e: KeyboardEvent) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) mark(); };
+    const onKey = (e: KeyboardEvent) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) unpin(); };
     const onClick = (e: MouseEvent) => {
       if (!followRef.current || !smoothChatMotion || !(e.target instanceof Element)) return;
       if (e.target.closest("summary, [data-chat-expands]")) {
@@ -3442,18 +3481,20 @@ export default function App() {
       }
     };
     el.addEventListener("wheel", onWheel, { passive: true });
-    el.addEventListener("touchmove", mark, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
     el.addEventListener("pointerdown", onPointer);
     el.addEventListener("keydown", onKey);
     el.addEventListener("click", onClick);
     return () => {
       el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("touchmove", mark);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("pointerdown", onPointer);
       el.removeEventListener("keydown", onKey);
       el.removeEventListener("click", onClick);
     };
-  }, [current, smoothChatMotion]);
+  }, [current, smoothChatMotion, stopFollow]);
 
   function onMessagesScroll() {
     const el = messagesRef.current;
@@ -3467,6 +3508,7 @@ export default function App() {
     if (top < lastScrollTopRef.current - 2 && readerIntent) {
       followRef.current = false;
       followTarget.current = null;
+      stopFollow();
     } else if (nearBottom && (!readerIntent || top > lastScrollTopRef.current + 2)) {
       followRef.current = true;
       setUnseen(0);
@@ -3482,7 +3524,7 @@ export default function App() {
     let frame = 0;
     const syncScroll = () => {
       if (!followRef.current) return;
-      const glide = smoothChatMotion && (performance.now() < smoothFollowUntilRef.current || Boolean(el.querySelector('[data-reveal-waiting="true"]')));
+      const glide = smoothChatMotion && (Boolean(followFrame.current) || performance.now() < smoothFollowUntilRef.current || Boolean(el.querySelector('[data-reveal-waiting="true"]')));
       followToEnd(el, glide);
       if (!glide) lastScrollTopRef.current = el.scrollTop;
     };
