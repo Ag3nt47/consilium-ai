@@ -1557,6 +1557,17 @@ impl Link {
         (snap, answers)
     }
 
+    /// Capture ID, generation and queue depth together without building a UI status report.
+    pub(crate) fn connected_sessions(&self) -> Vec<(String, u64, usize)> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let states = self.0.peers.lock().unwrap();
+        cfg.peers.iter().filter_map(|p| {
+            let state = states.get(&p.node_id)?;
+            state.tx.as_ref()?;
+            Some((p.node_id.clone(), state.generation, state.outbox.len()))
+        }).collect()
+    }
+
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
         let cfg = self.0.cfg.lock().unwrap();
         let states = self.0.peers.lock().unwrap();
@@ -2442,17 +2453,6 @@ impl Link {
         self.0.cfg.lock().unwrap().node_id.clone()
     }
 
-    /// Capture ID, generation and queue depth together without building a UI status report.
-    pub(crate) fn connected_sessions(&self) -> Vec<(String, u64, usize)> {
-        let cfg = self.0.cfg.lock().unwrap();
-        let states = self.0.peers.lock().unwrap();
-        cfg.peers.iter().filter_map(|p| {
-            let state = states.get(&p.node_id)?;
-            state.tx.as_ref()?;
-            Some((p.node_id.clone(), state.generation, state.outbox.len()))
-        }).collect()
-    }
-
     /// A reconnect must earn a new reconciliation receipt, even between UI polls.
     pub(crate) fn session_generation(&self, node_id: &str) -> Option<u64> {
         self.0.peers.lock().unwrap().get(node_id)
@@ -3292,9 +3292,9 @@ impl Link {
             s.in_flight.clear();
             s.window_moved_ms = now_ms();
             s.fill_window(&me, &key, &tx);
+            drop(pending);
             s.generation
         };
-        drop(pending);
         let current = |link: &Link| {
             link.0.peers.lock().unwrap().get(&peer.node_id).is_some_and(|s| s.generation == generation && s.tx.is_some())
         };
