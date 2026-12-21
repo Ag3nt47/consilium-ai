@@ -218,7 +218,7 @@ const failed = (from: string, seconds: string, output: string, minutes: number) 
 // `local_focus::hand_over` and `rulebooks::carry_out`.
 function rulesScript(): ChatEvent[] {
   const red = "thread 'sync::tests::peers_agree' panicked at src/sync.rs:88:\nassertion `left == right` failed\n  left: 4\n right: 5\ntest result: FAILED. 3 passed; 1 failed";
-  const online = bev("consilium", "\u2605 Qwen Coder is online and passed the rule-book check (5 of 5). It was given the core rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses.", 0.05, "system");
+  const online = bev("consilium", "\u2605 Qwen Coder is online and passed the rule-book check (7 of 7). It was given its rules and told where the other 14 rule books are, then asked 7 questions about the rules; each answer is checked for the words a right answer uses.", 0.05, "system");
   const ask = bev("human", "@qwen The sync test fails on slow computers. Make `cargo test sync` pass.", 0.3, "message", ["qwen"]);
   const first = bev("qwen", "```bash\ncargo test sync\n```", 0.6);
   const firstRan = failed(first.id, "9.2", red, 0.8);
@@ -409,7 +409,7 @@ function demoRuleBook(name: string, text: string): RuleBook {
     built_in: shipped !== undefined,
     edited: shipped !== undefined && shipped.trimEnd() !== text.trimEnd(),
     on: !demoRuleBooksOff.has(name),
-    always: name === "core",
+    always: name === "core" || name === "local-reliability",
     checklist_chars: rules.reduce((sum, rule) => sum + rule.length + 1, 0),
     lines: text.trimEnd().split("\n").length,
     questions: section("check").filter((line) => line.trim().startsWith("- ") && line.includes("=>")).length,
@@ -828,7 +828,7 @@ export const demoApi = {
     demoRuleBookSettings = { ...demoRuleBookSettings, depth };
   },
   checkRuleBooks: async () =>
-    "\u2605 Qwen is online and passed the rule-book check (5 of 5). It was given the core rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses.",
+    "\u2605 Qwen is online and passed the rule-book check (7 of 7). It was given its rules and told where the other 14 rule books are, then asked 7 questions about the rules; each answer is checked for the words a right answer uses.",
   localModels: async () => demoLocalModels.map((model) => ({ ...model })),
   setLocalModelHost: async (id: string, host: string | null) => {
     demoLocalModels = demoLocalModels.map((model) => model.id === id ? { ...model, host } : model);
@@ -865,6 +865,7 @@ export const demoApi = {
     })),
   restartApp: async () => undefined,
   setAutoInstallUpdates: async () => undefined,
+  setAutoUpdateAgentClis: async () => undefined,
   stageReleaseUpdate: async () => undefined,
   stressTestLink: async () => [],
   pickModulePackage: async () => null,

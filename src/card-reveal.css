@@ -71,10 +71,17 @@
   opacity: 0;
 }
 
+.reveal-anchor-opposite { display: none; }
+
 .reveal-content {
   position: relative;
   z-index: 1;
   min-width: 0;
+}
+
+/* A following transcript first scrolls the reserved card into place, then reveals its paint. */
+[data-reveal-waiting="true"] > :is(.reveal-decoration, .reveal-content) {
+  visibility: hidden;
 }
 
 [data-reveal-active="true"] > .reveal-decoration > .reveal-anchor {
@@ -136,9 +143,20 @@
   user-select: none;
 }
 
+.card-writing-cursor {
+  position: absolute;
+  color: var(--accent);
+  text-shadow: 0 0 6px currentColor;
+  animation: card-writing-blink 380ms steps(1, end) infinite;
+}
+
+@keyframes card-writing-blink {
+  50% { opacity: 0; }
+}
+
 /* Match the terminal's line boxes before, during, and after writing. */
-[data-reveal="command"] pre > code { display: block; }
-[data-reveal="command"] pre > code > .card-writing {
+:is([data-reveal="command"], .command-box) pre > code { display: block; }
+:is([data-reveal="command"], .command-box) pre > code > .card-writing {
   display: block;
   width: max-content;
   max-width: none;

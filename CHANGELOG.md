@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.84
+
+- Added conversational voice packs, a council agent roster, scoped memory, and local adapter training.
+- Netrunner is applied from the first screen on a new installation. Chat arrivals glide into place before their line, expansion, and typing phases. Consilium notifications use two inward-moving lines, and accepted PowerShell commands visually transfer to the human side until an actual runner result arrives. Settings fits its panes without clipping, and motion respects reduced-motion preferences.
+- Explainability shows the latest activity for each running AI and removes completed activity without scrolling.
+- Recognized AI CLI installations can be checked, updated, and restarted automatically with coordination for active work. Settings include an opt-out.
+- Improved local AI reliability through focused rulebooks, smaller generation budgets, explicit recipient routing, and review of risky commands. Invalid multi-command batches and invented executable examples are held before dispatch.
+- Linked computers preserve custom AI messages and synchronize exact approval and review receipts. Pending requests survive reconnects, and eligible approvals resume automatically. Resolved remote command cards retain a compact disclosure of their original content and receipt.
+- Auto-run chats can delegate held ordinary local AI requests and command boxes to an authorized cloud council member for approval, editing, denial, or continued review. Decisions are tied to the original item; incomplete reviews and commands without a recorded outcome remain pending.
+- The council access selector reflects the saved access level for API-backed AIs.
+- Background Git status checks avoid unnecessary index writes, and scoped memory uses SQLite-compatible timestamps.
+- The Settings upgrade ledger includes the deferred autonomous self-maintenance and cloud-to-local continuation plan as readable bundled documentation.
+
 ## 0.3.83
 
 - Fit a local AI's prompt to the window Ollama really loaded it with. Ollama's default is 4,096

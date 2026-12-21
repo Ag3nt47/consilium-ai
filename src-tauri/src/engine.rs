@@ -84,6 +84,7 @@ pub trait Ui: Send + Sync + 'static {
     fn event(&self, e: &Event);
     fn turn(&self, t: TurnState);
     fn activity(&self, activity: &AgentActivity);
+    fn specialist_voice(&self, _result: &crate::agent_roster::SpecialistVoiceResult) {}
     /// The one network-wide task board changed, regardless of which conversation caused it.
     fn task_board_changed(&self) {}
 }
@@ -127,7 +128,7 @@ fn turn_answers(events: &[Event], start: u64, seq: u64) -> bool {
 
 /// One machine-wide local-AI slot. OS file locks are shared by the desktop app and terminal
 /// client and are released automatically after a crash, unlike an in-memory semaphore.
-struct AgentSlot {
+pub(crate) struct AgentSlot {
     _file: File,
 }
 
@@ -147,7 +148,7 @@ fn try_agent_slot(dir: &std::path::Path, limit: usize) -> Result<Option<AgentSlo
     Ok(None)
 }
 
-async fn wait_for_agent_slot(
+pub(crate) async fn wait_for_agent_slot(
     dir: PathBuf,
     limit: usize,
     cancel: &CancellationToken,
@@ -261,6 +262,14 @@ impl Drop for InFlightGuard<'_> {
 }
 
 impl Engine {
+    pub(crate) fn specialist_runtime(&self) -> crate::agent_roster::Runtime {
+        crate::agent_roster::Runtime {
+            data: self.data.clone(), store: self.store.clone(), config: self.config.clone(),
+            bench: self.bench.clone(), memory: self.memory.clone(), ui: self.ui.clone(),
+            slot_dir: self.agent_slot_dir.clone(), slot_limit: self.agent_slot_limit,
+        }
+    }
+
     /// An engine on the data folder `data` (the same for the app and the terminal command).
     pub fn open(data: &std::path::Path, ui: Arc<dyn Ui>, spawn: Box<Spawn>) -> std::io::Result<Self> {
         let opened_at = store::now_ms();
@@ -1252,7 +1261,6 @@ impl Engine {
 
     fn can_recheck_auto_run(&self, conv: &str) -> bool {
         store::valid_id(conv)
-            && !crate::peer_sync::is_mirror(conv)
             && crate::auto_run::is_on(self.store.dir(), conv)
             && self.config.get().auto_continue
             && self.store.meta(conv).is_ok()
@@ -1435,12 +1443,17 @@ impl Engine {
         let events = self.store.load(conv).unwrap_or_default();
         let board = crate::tasks::load(self.store.dir(), conv);
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
+        // Review uses the actual journal, including held items from stopped local models, before
+        // the usual owner/tier filter removes them. Only the invited cloud member can decide.
+        if auto_run && self.review_local_items(conv, &events, &members) {
+            return;
+        }
         let events = crate::autocontinue::local_events(&events, &members);
         let local = crate::autocontinue::local_board(&board, &members, &prompt::here_slug());
         if self.completion_audit(conv, &members) {
             return;
         }
-        let eligible = crate::autocontinue::wake(&events, &local, &members, auto_run, |agent| {
+        let eligible = crate::autocontinue::wake_with_fresh_requests(&events, &local, &members, auto_run, |agent| {
             self.store.is_waiting(conv, agent)
         });
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
@@ -1454,7 +1467,7 @@ impl Engine {
             }
         };
         let dispatch = crate::autocontinue::local_board(&dispatch, &members, &prompt::here_slug());
-        let wake = crate::autocontinue::wake(&events, &dispatch, &members, auto_run, |agent| {
+        let wake = crate::autocontinue::wake_with_fresh_requests(&events, &dispatch, &members, auto_run, |agent| {
             self.store.is_waiting(conv, agent)
         });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
@@ -1498,7 +1511,7 @@ impl Engine {
             crate::autocontinue::Decision::Continue(note) => {
                 if !targets.is_empty() {
                     let note = format!("{note}\n{}", wake.tally());
-                    if auto_run && !crate::peer_sync::is_mirror(conv) {
+                    if auto_run {
                         let through = events.last().map_or(0, |event| event.seq);
                         match self.note_for_idle_auto_continue(conv, &note, targets, through) {
                             Ok(true) => {}
@@ -1516,6 +1529,167 @@ impl Engine {
             crate::autocontinue::Decision::Recheck => self.recheck_auto_continue(conv),
             crate::autocontinue::Decision::Stop => {}
         }
+    }
+
+    fn cloud_reviewer_permitted(&self, conv: &str, reviewer: &str) -> bool {
+        self.config.is_member(reviewer) && agents::by_id(reviewer).is_some() && !agents::is_local_id(reviewer)
+            && self.config.access(reviewer) == Access::Unrestricted
+            && !crate::switched::is_off(self.store.dir(), conv, reviewer)
+    }
+
+    fn local_review_source_off(&self, conv: &str, agent: &str) -> bool {
+        !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), conv, agent)
+            || crate::localpower::is_powered_off(agent)
+    }
+
+    fn review_local_items(self: &Arc<Self>, conv: &str, events: &[Event], members: &[String]) -> bool {
+        if !self.can_recheck_auto_run(conv) { return false; }
+        if let Some(decision) = crate::cloud_review::next_decision(events, store::now_ms()) {
+            if let Err(why) = self.apply_cloud_review(conv, events, decision) {
+                eprintln!("cloud review: {why}");
+                self.schedule_auto_run_recheck(conv);
+            }
+            return true;
+        }
+        let started = self.data.join("run-started");
+        let was_started = |event: &str, index| crate::runcmd::was_started(&started, conv, event, index);
+        let reviewer = members.iter().find(|id| self.cloud_reviewer_permitted(conv, id));
+        let workspace = self.store.meta(conv).ok().and_then(|m| m.workspace).or_else(|| self.config.get().default_workspace)
+            .map(PathBuf::from).filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let Some((invite, proposal)) = crate::cloud_review::next_invitation(events, store::now_ms(), reviewer.map(String::as_str).unwrap_or(""), workspace,
+            !crate::peer_sync::is_mirror(conv),
+            agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started)
+        else {
+            if crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
+            return false;
+        };
+        let Some(reviewer) = reviewer else {
+            // First review has not happened yet. Let a temporarily unavailable cloud council
+            // recover without dropping a still-pending local item or repeatedly waking it.
+            self.schedule_auto_run_recheck_after(conv, 30, 30);
+            return false;
+        };
+        let note = crate::cloud_review::invitation_note(&invite, &proposal);
+        let through = events.last().map_or(0, |e| e.seq);
+        if !self.note_for_idle_auto_continue(conv, &note, vec![reviewer.clone()], through).unwrap_or(false) {
+            self.schedule_auto_run_recheck(conv);
+        }
+        true
+    }
+
+    /// Commit a review under the same conversation lease used for auto-approval. A denial never
+    /// dispatches a model, and an approval of an ordinary request wakes only its still-on author.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_cloud_review(self: &Arc<Self>, conv: &str, through: u64, note: &str, reviewer: Option<&str>, target: Option<&str>, item: Option<&crate::cloud_review::Item>) -> Result<bool, String> {
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(conv) { return Ok(false); }
+        let Some(lock) = self.store.try_turn_lock(conv) else { return Ok(false); };
+        if self.store.last_seq(conv) != through || !self.can_recheck_auto_run(conv)
+            || reviewer.is_some_and(|id| !self.cloud_reviewer_permitted(conv, id))
+            || target.is_some_and(|id| self.local_review_source_off(conv, id)) { return Ok(false); }
+        if let Some(item) = item {
+            let current = self.store.load(conv)?;
+            if item.source(&current).is_none() || match item.kind {
+                crate::cloud_review::Kind::Request => !crate::cloud_review::request_pending(&current, item),
+                crate::cloud_review::Kind::Command => crate::runcmd::handled(&current, &item.event_id, item.index)
+                    || crate::runcmd::was_started(&self.data.join("run-started"), conv, &item.event_id, item.index),
+            } { return Ok(false); }
+        }
+        let targets: Vec<String> = target.into_iter().map(str::to_owned).collect();
+        let event = self.store.append(conv, council::CONSILIUM, "system", targets.clone(), note)?;
+        self.ui.event(&event);
+        if !targets.is_empty() {
+            self.begin(&mut running, Pending::for_event(conv, targets, 1, &event), Arc::new(lock), event.seq)?;
+        }
+        Ok(true)
+    }
+
+    fn apply_cloud_review(self: &Arc<Self>, conv: &str, events: &[Event], decision: crate::cloud_review::Decision) -> Result<(), String> {
+        use crate::cloud_review::{Action, Kind, outcome_note};
+        let through = events.last().map_or(0, |e| e.seq);
+        let item = &decision.invite.item;
+        let reviewer = decision.invite.reviewer.as_str();
+        let hold = |why: &str| -> Result<(), String> {
+            let note = outcome_note(&decision, Action::Hold, false, why);
+            let _ = self.commit_cloud_review(conv, through, &note, None, None, None)?;
+            self.schedule_auto_run_recheck(conv);
+            Ok(())
+        };
+        if !self.cloud_reviewer_permitted(conv, reviewer) { return hold("The reviewer's Full capacity permission or membership changed."); }
+        let Some(source) = item.source(events) else { return hold("The original local suggestion changed or was removed."); };
+        let action = decision.response.action;
+        if action == Action::Hold { return hold(&decision.response.reason); }
+        let stopped = self.local_review_source_off(conv, &source.sender);
+        if (decision.invite.deny_only || stopped) && action != Action::Deny {
+            return hold("The originating local AI is stopped or its command batch is held for review.");
+        }
+        if item.kind == Kind::Request {
+            if !crate::cloud_review::request_pending(events, item) || !matches!(action, Action::Approve | Action::Deny) {
+                return hold("The exact ordinary request is no longer pending or the decision is not an approval or denial.");
+            }
+            let mut note = outcome_note(&decision, action, true, &decision.response.reason);
+            if action == Action::Approve {
+                let text = source.requests.get(item.index).ok_or("The original request changed.")?;
+                note.push_str(&format!("\nApproved: {text}"));
+            }
+            let target = (action == Action::Approve).then_some(source.sender.as_str());
+            if !self.commit_cloud_review(conv, through, &note, Some(reviewer), target, Some(item))? || target.is_none() {
+                self.schedule_auto_run_recheck(conv);
+            }
+            return Ok(());
+        }
+        let dir = self.data.join("run-started");
+        if crate::runcmd::was_started(&dir, conv, &item.event_id, item.index) || crate::runcmd::handled(events, &item.event_id, item.index) {
+            return hold("The exact command already started or was resolved.");
+        }
+        if action == Action::Deny {
+            let _guard = match crate::runcmd::take_for_review_denial(events, &item.event_id, item.index) {
+                Ok(guard) => guard,
+                Err(why) => return hold(&why),
+            };
+            if crate::runcmd::was_started(&dir, conv, &item.event_id, item.index) { return hold("The command started during review."); }
+            let note = outcome_note(&decision, Action::Deny, true, &decision.response.reason);
+            let _ = self.commit_cloud_review(conv, through, &note, Some(reviewer), None, Some(item))?;
+            self.schedule_auto_run_recheck(conv);
+            return Ok(());
+        }
+        if crate::cloud_review::invalid_batch(source) { return hold("A malformed local command batch cannot be run by cloud review."); }
+        let edited = action == Action::Edit;
+        let claim = if edited {
+            crate::runcmd::take_edited_command(events, &item.event_id, item.index, decision.response.code.clone().unwrap_or_default())
+        } else { crate::runcmd::take(events, &item.event_id, item.index) };
+        let claim = match claim { Ok(claim) => claim, Err(why) => return hold(&why) };
+        if !crate::runcmd::auto_runnable(&claim.1) { return hold("The reviewed script needs native human review or crosses a protected boundary."); }
+        let cwd = crate::command_workspace(self, conv)?.canonicalize().map_err(|why| why.to_string())?;
+        if decision.invite.workspace.is_none() || decision.invite.workspace.as_deref() != cwd.to_str() {
+            return hold("A project folder is required and must remain the same throughout cloud command review.");
+        }
+        let note = outcome_note(&decision, action, false, &decision.response.reason);
+        if !self.commit_cloud_review(conv, through, &note, Some(reviewer), None, Some(item))? {
+            self.schedule_auto_run_recheck(conv);
+            return Ok(());
+        }
+        let engine = self.clone();
+        let conv = conv.to_owned();
+        let reviewer = reviewer.to_owned();
+        let index = item.index;
+        (self.spawn)(Box::pin(async move {
+            let eligible = engine.can_recheck_auto_run(&conv) && engine.cloud_reviewer_permitted(&conv, &reviewer)
+                && !engine.local_review_source_off(&conv, &claim.0.sender)
+                && crate::command_workspace(&engine, &conv).ok().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&cwd)
+                && engine.store.load(&conv).is_ok_and(|events| crate::runcmd::recheck_edited_command(&events, &claim.0, index).is_ok())
+                && !crate::runcmd::was_started(&engine.data.join("run-started"), &conv, &claim.0.id, index);
+            if eligible {
+                if let Err(why) = crate::run_claimed_block(&engine, &conv, index, claim, &cwd, edited).await {
+                    let _ = engine.note(&conv, &format!("Cloud-reviewed command did not finish: {why}"));
+                }
+            } else {
+                let _ = engine.note(&conv, "Cloud-reviewed command remains pending because its approval, source, folder or local model changed before it could start.");
+            }
+            engine.schedule_auto_run_recheck(&conv);
+        }));
+        Ok(())
     }
 
     /// The human's messages sent from the other process after event `after`, and the newest event.
@@ -2217,13 +2391,33 @@ don't repeat changes that are already made.",
     /// before appending one, so another process cannot accept the same request or strand it
     /// behind a turn that starts between the idle probe and the note.
     fn note_for_idle_auto_continue(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64) -> Result<bool, String> {
+        self.admit_idle_approval(conversation, text, targets, through, false)
+    }
+
+    /// The authenticated owner authorized only exact ordinary requests in this mirror. It does
+    /// not enable Auto-run here, and cannot wake a stopped, unavailable, or local model.
+    pub(crate) fn approve_peer_requests(self: &Arc<Self>, conversation: &str, references: &[(String, usize)]) {
+        let Some(_guard) = self.continuing.enter(conversation) else { return };
+        if self.busy(conversation) { return; }
+        let Ok(events) = self.store.load(conversation) else { return };
+        let mut members = self.automatic_members(conversation, &self.config.get().members);
+        members.retain(|id| !self.store.is_waiting(conversation, id) && !agents::is_local_id(id));
+        let Some((note, targets)) = crate::autocontinue::delegated_approval(&events, references, &members) else { return };
+        let through = events.last().map_or(0, |event| event.seq);
+        if let Err(error) = self.admit_idle_approval(conversation, &note, targets, through, true) {
+            eprintln!("linked auto-approval: {error}");
+        }
+    }
+
+    fn admit_idle_approval(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64, peer_owner: bool) -> Result<bool, String> {
         let mut running = self.running.lock().unwrap();
         if running.contains_key(conversation) {
             return Ok(false);
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(false) };
         if self.store.last_seq(conversation) != through
-            || !self.can_recheck_auto_run(conversation)
+            || (!peer_owner && !self.can_recheck_auto_run(conversation))
+            || targets.iter().any(|id| crate::switched::is_off(self.store.dir(), conversation, id))
         {
             return Ok(false);
         }
@@ -2239,7 +2433,7 @@ don't repeat changes that are already made.",
     }
 
     /// Switches an AI on or off in this conversation only. Returns the AIs now off there.
-    pub fn set_ai_on(&self, conversation: &str, agent: &str, on: bool) -> Result<Vec<String>, String> {
+    pub fn set_ai_on(self: &Arc<Self>, conversation: &str, agent: &str, on: bool) -> Result<Vec<String>, String> {
         if !crate::store::valid_id(conversation) {
             return Err("unknown conversation".into());
         }
@@ -2256,6 +2450,7 @@ don't repeat changes that are already made.",
             }
         }
         crate::peer_sync::share_switched(conversation, agent, on);
+        if on { self.schedule_auto_run_recheck(conversation); }
         Ok(now_off)
     }
 
@@ -2395,6 +2590,8 @@ struct RealHost {
     rounds: u32,
     agent_slot_dir: PathBuf,
     agent_slot_limit: usize,
+    cloud_review_turn: bool,
+    review_dispatch: bool,
 }
 
 impl RealHost {
@@ -2413,6 +2610,9 @@ impl RealHost {
             rounds: pending.rounds,
             agent_slot_dir: engine.agent_slot_dir.clone(),
             agent_slot_limit: engine.agent_slot_limit,
+            cloud_review_turn: pending.dispatch_start.is_some_and(|seq| engine.store.load(&pending.conversation)
+                .is_ok_and(|events| crate::cloud_review::invitation_starts_turn(&events, seq))),
+            review_dispatch: false,
         }
     }
 
@@ -2437,7 +2637,7 @@ impl RealHost {
             }).cloned().collect::<Vec<_>>();
             let local = crate::autocontinue::local_board(&board, &candidates, &prompt::here_slug());
             let local_events = crate::autocontinue::local_events(events, &candidates);
-            let eligible = crate::autocontinue::wake(&local_events, &local, &candidates,
+            let eligible = crate::autocontinue::wake_with_fresh_requests(&local_events, &local, &candidates,
                 crate::auto_run::is_on(self.store.dir(), &self.conversation),
                 |id| self.store.is_waiting(&self.conversation, id));
             let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
@@ -2546,10 +2746,17 @@ fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Opt
 }
 
 impl council::Host for RealHost {
+    fn ask_review(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        let mut host = self.clone();
+        host.review_dispatch = true;
+        host.ask(agent, answer, rounds, events, cancel)
+    }
+
     fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, mut events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
         // Imported offline messages retain their original time but necessarily have later local
         // sequence numbers. Give every AI the same chronological transcript the window shows.
         store::order_chronologically(&mut events);
+        let reviewing = self.review_dispatch;
         let conv = self.conversation.as_str();
         // One settings read per answer keeps UI/terminal changes fresh without reparsing
         // council.json separately for access, model, members, grants and isolation.
@@ -2563,7 +2770,9 @@ impl council::Host for RealHost {
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
         let access = agents::effective_access(
             agent.id,
-            if workspace.is_some() { configured_access } else { Access::Chat },
+            if workspace.is_none() { Access::Chat } else if reviewing {
+                if configured_access == Access::Unrestricted { Access::Read } else { Access::Chat }
+            } else { configured_access },
             workspace.is_some(),
         );
         // The model chosen in this AI's council box (#29), read fresh like the folder.
@@ -2612,9 +2821,37 @@ impl council::Host for RealHost {
         } else {
             prompt::system(agent.id, answer, rounds, &ctx)
         };
+        // Small local contexts retain the start of the system prompt if it must be shortened.
+        // Keep the enabled rule books immediately after the identity, ahead of optional project
+        // context, tool guidance, memory and skill indexes. Cloud ordering stays as before.
+        let rule_books = crate::rulebooks::library_dir(&self.data);
+        let related_rules = if local {
+            let (required, related) = crate::rulebooks::local_sections(
+                &rule_books,
+                std::env::consts::OS,
+                focus.as_ref().map(|focus| focus.topic()).as_deref(),
+                handover_model.as_deref().unwrap_or(agent.name),
+            );
+            let after_identity = system.find("\n\n").unwrap_or(system.len());
+            system.insert_str(after_identity, &required);
+            related
+        } else {
+            String::new()
+        };
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
         let mut live = prompt::linked_computers_note(&ctx);
+        let specialist_generation = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message")
+            .map(|event| event.id.clone());
+        if workspace.is_some() && specialist_generation.is_some() && !reviewing {
+            live.push_str(crate::agent_roster::DELEGATION_PROMPT);
+        }
+        let memory_query = events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
+            .map_or("", |e| e.text.as_str());
+        live.push_str(&crate::scoped_memory::for_prompt(&self.data,
+            workspace.as_deref().filter(|_| settings.project_memory), agent.id, memory_query,
+            if local { 900 } else { 2_800 }));
+        live.push_str(&crate::voice_packs::agent_context(agent.id));
         // Local models and other chat-API AIs have no tools: they code through command boxes.
         // The focused local instructions already say how, in fewer words.
         if agents::is_api(agents::effective_kind(agent)) && !focused {
@@ -2622,9 +2859,6 @@ impl council::Host for RealHost {
                 system.push_str(&prompt::command_box_coding(w, std::env::consts::OS, crate::auto_run::is_on(self.store.dir(), conv)));
             }
         }
-        // The rule books: a local AI gets as much of them as its size can use; a cloud AI is told
-        // where they are and how to keep them for the local AIs.
-        let rule_books = crate::rulebooks::library_dir(&self.data);
         // The project's memory files: an extract sized to the AI, and how to add to them.
         if let Some(project) = workspace.as_deref().filter(|_| settings.project_memory).map(std::path::Path::new) {
             if agents::is_local(agent) {
@@ -2636,13 +2870,7 @@ impl council::Host for RealHost {
         }
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
         if agents::is_local(agent) {
-            let model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
-            system.push_str(&crate::rulebooks::for_local(
-                &rule_books,
-                std::env::consts::OS,
-                focus.as_ref().map(|focus| focus.topic()).as_deref(),
-                model.as_deref().unwrap_or(agent.name),
-            ));
+            system.push_str(&related_rules);
             system.push_str(&crate::skills::for_local(
                 &self.skill_library,
                 &crate::skills::index(&self.skill_library),
@@ -2688,6 +2916,10 @@ impl council::Host for RealHost {
         // The Tools page's Install button: one pinned catalog install for the AI it was sent to.
         if let Some(command) = prompt::catalog_install_grant(&events, agent.id) {
             elevated_commands.push(format!("{}{command}", prompt::INSTALL_GRANT_PREFIX));
+        }
+        if reviewing { elevated_commands.clear(); }
+        if reviewing {
+            system.push_str("\n\nLOCAL AI REVIEW: This is a read-only reviewer turn for one explicit Consilium invitation. Review the quoted proposal against the real task. Do not execute it, request elevation, install software, delegate a specialist, change files, write other directives, or address another AI. Reply only with the invitation's LOCAL_REVIEW JSON decision. The engine, not your reply text, validates and applies an eligible decision.");
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
         let saved_grants = settings.saved_grants.clone();
@@ -2802,6 +3034,9 @@ checking what it would remove (list the folder first), so everything else still 
                 // A gate error fails forward rather than disabling the council.
                 Some(Err(_)) | None => None,
             };
+            // Do not admit an answer during CLI maintenance. Carry this lease into council's
+            // durable reply commit, including API answers and local post-processing.
+            let maintenance = crate::cli_updates::wait_shared(&cancel).await?;
             // Git can briefly touch many files in a large repository, so keep it off the async
             // executor and bound the wait. A slow/non-git folder must never delay the AI turn.
             // Share one status read between the prompt and the linked-computer summary.
@@ -3001,15 +3236,49 @@ checking what it would remove (list the folder first), so everything else still 
                 reply
             });
             drop(permit);
+            // A delegated specialist acquires its own PC-capacity slot. Release the parent's
+            // slot first so a machine with capacity for one provider cannot deadlock itself.
+            let mut reply = reply;
+            if let Ok(ref mut answer) = reply {
+                if !reviewing && answer.text.contains("SPECIALIST:") {
+                    let specialist_runtime = crate::agent_roster::Runtime {
+                        data: workload_host.data.clone(), store: workload_host.store.clone(), config: workload_host.config.clone(),
+                        bench: workload_host.bench.clone(), memory: workload_host.memory.clone(), ui: workload_host.ui.clone(),
+                        slot_dir: workload_host.agent_slot_dir.clone(), slot_limit: workload_host.agent_slot_limit,
+                    };
+                    answer.text = crate::agent_roster::delegate(specialist_runtime, &workload_host.conversation,
+                        specialist_generation.as_deref(), agent.id, &answer.text, &cancel).await;
+                }
+            }
+            // All local models must wait for one command's receipt before proposing another.
+            // This applies even when focus is disabled or a request was not inferred.
+            if let Ok(ref mut answer) = reply {
+                let mut held = Vec::new();
+                if let Some((text, count)) = crate::local_focus::hold_local_command_batch(local, &answer.text) {
+                    answer.text = text;
+                    held.push(format!("Consilium held all {count} shell command boxes from {}. Retry the assigned task with exactly one verified command box, then wait for its receipt.", agent.name));
+                }
+                if let Some((text, count)) = crate::local_focus::hold_bare_local_requests(local, &answer.text) {
+                    answer.text = text;
+                    held.push(format!("Consilium held {count} incomplete REQUEST directive(s) from {}. Ask only one specific, necessary yes-or-no question.", agent.name));
+                }
+                if !held.is_empty() {
+                    if answer.text.trim().is_empty() { answer.text = "[Consilium held invalid commands or requests.]".into(); }
+                    if let Ok(event) = workload_host.store.append(&workload_host.conversation, council::CONSILIUM, "system", vec![], &held.join("\n")) {
+                        workload_host.ui.event(&event);
+                    }
+                }
+            }
             if let Some(path) = summary_path {
                 refresh_git_summary(path).await;
             }
             if let Some(model) = reply.as_ref().ok().and_then(|r| r.model.as_deref()) {
                 record_model(&data, agent.id, model);
             }
-            reply.map(|reply| council::CompletedReply {
+            Ok(council::CompletedReply {
                 reply,
                 workload: Some(workload),
+                maintenance,
             })
         })
     }
@@ -3077,9 +3346,8 @@ checking what it would remove (list the folder first), so everything else still 
             return None;
         }
         let (by, data) = (agent.name.to_string(), self.data.clone());
-        let favourite = self.config.get().local_ai_favorite;
         Some(Box::pin(async move {
-            crate::local_health::act(directives, &by, &data, &busy, favourite.as_deref(), &move || stop.is_cancelled()).await
+            crate::local_health::act(directives, &by, &data, &busy, &move || stop.is_cancelled()).await
         }))
     }
 
@@ -3098,17 +3366,39 @@ checking what it would remove (list the folder first), so everything else still 
         }
     }
 
-    fn project_memory(&self, agent: &'static Agent, reply: &str) -> Option<String> {
-        if !self.config.get().project_memory {
-            return None;
+    fn review_reply(&self, reply: &Event) {
+        if !crate::auto_run::is_on(self.store.dir(), &self.conversation) || reply.trigger.is_none()
+            || !crate::cloud_review::has_response_directive(reply) { return; }
+        if let Ok(events) = self.store.load(&self.conversation) {
+            if let Some(note) = crate::cloud_review::accepted_note(&events, reply, |reviewer| {
+                self.config.is_member(reviewer) && !agents::is_local_id(reviewer)
+                    && self.config.access(reviewer) == Access::Unrestricted
+                    && !crate::switched::is_off(self.store.dir(), &self.conversation, reviewer)
+            }) {
+                if let Ok(event) = self.store.append(&self.conversation, council::CONSILIUM, "system", vec![], &note) {
+                    self.ui.event(&event);
+                }
+            }
         }
-        let workspace = self.workspace()?;
-        crate::memory_bank::after_reply(std::path::Path::new(&workspace), reply, agent.name, &today())
+    }
+
+    fn cloud_review_only(&self) -> bool { self.cloud_review_turn }
+
+    fn project_memory(&self, agent: &'static Agent, reply: &str) -> Option<String> {
+        let workspace = self.workspace().filter(|_| self.config.get().project_memory);
+        let mut notes = crate::scoped_memory::after_reply(&self.data, workspace.as_deref(), agent.id, reply);
+        if let Some(workspace) = workspace {
+            let public_reply = crate::scoped_memory::strip_directives(reply);
+            if let Some(note) = crate::memory_bank::after_reply(Path::new(&workspace), &public_reply, agent.name, &today()) {
+                notes.push(note);
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join("\n"))
     }
 
     fn rulebook_check(&self, agent: &'static Agent)
         -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>> {
-        if self.config.get().local_ai_favorite.as_deref() != Some(agent.id) {
+        if !agents::is_local(agent) {
             return None;
         }
         let (id, dir) = (agent.id.to_string(), crate::rulebooks::library_dir(&self.data));
@@ -3508,6 +3798,9 @@ mod tests {
                         "choices": [{ "message": { "role": "assistant", "content": text } }],
                         "usage": { "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110 },
                     }).to_string())
+                } else if head.starts_with("GET /props ") {
+                    // Workflow tests exercise the full prompt and its follow-up corrections.
+                    ("200 OK", r#"{"default_generation_settings":{"n_ctx":32768}}"#.to_string())
                 } else {
                     ("404 Not Found", "{}".to_string())
                 };
@@ -3525,9 +3818,14 @@ mod tests {
     /// One answer from a local model reached through the real prompt and HTTP path.
     async fn ask_local_model(engine: &Engine, conv: &str, name: &str, replies: Vec<&'static str>)
         -> (AgentReply, Vec<(String, String)>) {
+        ask_named_local_model(engine, conv, name, "qwen-test", replies).await
+    }
+
+    async fn ask_named_local_model(engine: &Engine, conv: &str, name: &str, model: &str, replies: Vec<&'static str>)
+        -> (AgentReply, Vec<(String, String)>) {
         let (base_url, sent) = scripted_local_model(replies).await;
         let agent = crate::customai::test_agent(crate::customai::CustomAi {
-            id: name.to_lowercase(), name: name.into(), base_url, model: "qwen-test".into(),
+            id: name.to_lowercase(), name: name.into(), base_url, model: model.into(),
             local: true, host: None, launcher: None,
         });
         let host = RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1));
@@ -3537,7 +3835,7 @@ mod tests {
             .await.expect("the local model answers").unwrap();
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
-        (done.reply, prompts)
+        (done.reply.expect("the local model produces a reply"), prompts)
     }
 
     /// A command box of `who` that ran and succeeded, as the conversation records it.
@@ -3549,6 +3847,34 @@ mod tests {
         tick();
         let report = format!("Ran command from {name}'s message (exit 0, succeeded, 0.1 s):\n```text\n(no output)\n```\n{}", crate::runcmd::reference(&said.id, index));
         engine.store.append(conv, "human", "message", vec![who.to_string()], &report).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_final_reply_holds_an_invalid_batch_even_without_local_focus() {
+        let dir = std::env::temp_dir().join(format!("consilium-qwen-batch-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        engine.config.set_local_focus(false).unwrap();
+        let conv = engine.store.create("Qwen command batch").unwrap().id;
+        let spam = "```bash\ngit push origin invalid\n```\n```bash\ngit checkout invalid\n```";
+        let (reply, prompts) = ask_local_model(&engine, &conv, "QwenBatch", vec![spam]).await;
+        assert_eq!(prompts.len(), 1);
+        assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty());
+        let events = engine.store.load(&conv).unwrap();
+        let notes: Vec<_> = events.iter().filter(|e| e.sender == council::CONSILIUM && e.text.contains("held all 2 shell command boxes")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text.contains("exactly one verified command box"));
+        let one = "```bash\ngit status --short\n```";
+        let (reply, _) = ask_local_model(&engine, &conv, "QwenBatch", vec![one]).await;
+        assert_eq!(reply.text, one);
+        let (reply, _) = ask_named_local_model(&engine, &conv, "LlamaBatch", "llama-test", vec![spam]).await;
+        assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty(), "Llama receives the same guard");
+        let ask = "REQUEST: Approve\nREQUEST: May I run the test?";
+        let (reply, _) = ask_named_local_model(&engine, &conv, "LlamaBatch", "llama-test", vec![ask]).await;
+        assert_eq!(crate::store::requests_in(&reply.text), vec!["May I run the test?"]);
+        let notes = engine.store.load(&conv).unwrap();
+        assert_eq!(notes.iter().filter(|e| e.sender == council::CONSILIUM && e.text.contains("held 1 incomplete REQUEST")).count(), 1);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3663,6 +3989,15 @@ mod tests {
         // The core rules are in its instructions, ahead of the runbooks and the toolbox.
         let (rules, library) = (system.find("RULES (the human's rule books").unwrap(), system.find("SKILL LIBRARY").unwrap());
         assert!(rules < library && system[rules..library].contains("- Never invent an API, flag, file path or command."), "{system}");
+        let reliability = system.find("Always for local AIs, from the `local-reliability` rule book:").unwrap();
+        let project = system.find("WORKING ON THE PROJECT").unwrap();
+        assert!(rules < reliability && reliability < project, "mandatory rules precede project context");
+        let oversized_history = "Old conversation. ".repeat(4000);
+        let (fitted, _) = crate::apiagent::fit_to_window(system, &oversized_history, 4096);
+        assert!(fitted.contains("Always for local AIs, from the `local-reliability` rule book:"));
+        assert!(fitted.contains("Use at most one executable shell command box per reply."));
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        assert!(fitted.contains(&format!("post one command alone in a ```{shell} box")), "the command instructions survive a 4096-token window");
         let (board, focus) = (prompt.find("TASK BOARD").unwrap(), prompt.find("FOCUS (from Consilium, for this reply)").unwrap());
         assert!(board < focus, "the request comes after the board and the live status");
         assert!(prompt[focus..].contains(TASK));
@@ -5781,14 +6116,37 @@ mod tests {
         // append() extracts REQUEST lines just as a real Council answer does.
         request.requests = app.store.load(&conv).unwrap().last().unwrap().requests.clone();
         assert!(!request.requests.is_empty());
+        app.store.append(&conv, "human", "message", vec![], "Unrelated status update").unwrap();
         app.auto_continue(&conv);
         until_idle(&[&app, &term], &conv).await;
-        assert_eq!(said(&app, &conv).len(), 2);
-        assert!(said(&app, &conv).iter().all(|line| line.starts_with("claude:")));
+        assert_eq!(said(&app, &conv).len(), 3);
+        assert_eq!(said(&app, &conv).iter().filter(|line| line.starts_with("claude:")).count(), 2);
         app.auto_continue(&conv);
         assert!(!app.busy(&conv));
-        assert_eq!(said(&app, &conv).len(), 2, "the same approval is never redispatched");
+        assert_eq!(said(&app, &conv).len(), 3, "the same approval is never redispatched");
         assert!(crate::auto_run::is_on(app.store.dir(), &conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delegated_peer_approval_resumes_only_its_active_ordinary_asker_once() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("owner-authorized linked approval").unwrap().id;
+        let ordinary = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Run tests?").unwrap();
+        let manual = app.store.append(&conv, "claude", "message", vec![], "REQUEST: [HUMAN_ONLY] Publish?").unwrap();
+        let stopped = app.store.append(&conv, "gpt", "message", vec![], "REQUEST: Run the build?").unwrap();
+        crate::switched::set(app.store.dir(), &conv, "gpt", false).unwrap();
+        let refs = vec![(ordinary.id.clone(), 0), (manual.id, 0), (stopped.id, 0)];
+        assert!(!crate::auto_run::is_on(app.store.dir(), &conv));
+        app.approve_peer_requests(&conv, &refs);
+        until_idle(&[&app, &term], &conv).await;
+        app.approve_peer_requests(&conv, &refs);
+        assert!(!app.busy(&conv));
+        assert!(!crate::auto_run::is_on(app.store.dir(), &conv), "owner approval does not alter the mirror setting");
+        let events = app.store.load(&conv).unwrap();
+        let notes: Vec<_> = events.iter().filter_map(crate::autocontinue::approval_refs).collect();
+        assert_eq!(notes, vec![vec![(ordinary.id, 0)]], "only active ordinary request was approved and only once");
+        assert_eq!(events.iter().filter(|event| event.kind == "message" && event.sender == "claude" && event.seq > stopped.seq).count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

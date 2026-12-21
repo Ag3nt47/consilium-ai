@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   SMOOTH_CHAT_FOLLOW_MS,
+  chatAtEnd,
   chatMotionEnabled,
   chatScrollBehavior,
   scrollChatToEnd,
@@ -28,12 +29,19 @@ test("scrolling to the end uses the current height and requested behavior", () =
   assert.deepEqual(calls, [{ top: 840, behavior: "smooth" }]);
 });
 
+test("entry waits until the following transcript reaches its bottom threshold", () => {
+  assert.equal(chatAtEnd({ scrollHeight: 900, scrollTop: 600, clientHeight: 300 }), true);
+  assert.equal(chatAtEnd({ scrollHeight: 900, scrollTop: 596, clientHeight: 300 }), true);
+  assert.equal(chatAtEnd({ scrollHeight: 900, scrollTop: 595, clientHeight: 300 }), false);
+});
+
 test("message and card motion is one-shot and accessibility safe", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const material = readFileSync(new URL("../src/MaterialCard.tsx", import.meta.url), "utf8");
   const reveal = readFileSync(new URL("../src/card-reveal.css", import.meta.url), "utf8");
   const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  assert.match(app, /if \(shown > 0 \|\| mine\)[\s\S]*?scrollIntoView/);
+  assert.match(app, /if \(shown > 0 \|\| mine\)[\s\S]*?followToEnd\(messagesRef\.current/);
+  assert.match(app, /if \(!force && smooth && followTarget\.current\?\.smooth && followTarget\.current\.end === end\) return;/);
   assert.match(reveal, /card-content-lock[\s\S]*?translateY\(6px\)/);
   assert.match(styles, /\.request-tray-expansion\s*\{[\s\S]*?grid-template-rows: 0fr/);
   assert.match(styles, /\.chat-card-expansion\[data-open="true"\]/);

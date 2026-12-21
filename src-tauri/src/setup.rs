@@ -20,7 +20,7 @@ fn sh_quote(p: &Path) -> String {
 }
 
 /// Finds npm (needed to install the Codex and Gemini CLIs) where agents::find looks for tools.
-fn npm() -> Option<std::path::PathBuf> {
+pub(crate) fn npm() -> Option<std::path::PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     let mut dirs_: Vec<std::path::PathBuf> = crate::searchpath::dirs();
     dirs_.extend([".local/node/bin", ".volta/bin", ".npm-global/bin"].iter().map(|d| home.join(d)));
@@ -34,7 +34,7 @@ fn npm() -> Option<std::path::PathBuf> {
 
 /// Find the package manager beside the selected Node CLI. This keeps a Gemini update in the
 /// same global prefix instead of accidentally updating another npm found earlier on PATH.
-fn npm_next_to(exe: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn npm_next_to(exe: &Path) -> Option<std::path::PathBuf> {
     let dir = exe.parent()?;
     let names: &[&str] = if exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")) {
         &["npm.cmd", "npm"]
@@ -60,8 +60,20 @@ fn npm_install(package: &str) -> Result<String, String> {
     Ok(with_own_path(&npm, &format!("install -g {package}")))
 }
 
-fn update_step(kind: Kind, exe: &Path) -> Result<Step, String> {
-    let (title, command) = match crate::agent_updates::update_method(kind, exe)? {
+pub(crate) struct UpdatePlan {
+    pub title: &'static str,
+    pub executable: std::path::PathBuf,
+    pub args: &'static [&'static str],
+}
+
+/// One publisher command for both visible Setup updates and background maintenance.
+pub(crate) fn update_plan(kind: Kind, exe: &Path, npm: Option<std::path::PathBuf>) -> Result<UpdatePlan, String> {
+    if kind == Kind::Codex && crate::agent_updates::node_package(exe, "@openai/codex") {
+        if let Some(npm) = npm {
+            return Ok(UpdatePlan { title: "Update Codex", executable: npm, args: &["install", "-g", "@openai/codex@latest"] });
+        }
+    }
+    let (title, executable, args): (_, _, &'static [&'static str]) = match crate::agent_updates::update_method(kind, exe)? {
         crate::agent_updates::UpdateMethod::SelfUpdate => (
             match kind {
                 Kind::Codex => "Update Codex",
@@ -71,19 +83,22 @@ fn update_step(kind: Kind, exe: &Path) -> Result<Step, String> {
                     return Err("this CLI does not have a publisher-supported self-updater".into())
                 }
             },
-            with_own_path(exe, "update"),
+            exe.to_path_buf(),
+            &["update"],
         ),
-        crate::agent_updates::UpdateMethod::GeminiNpm => {
-            let npm = npm_next_to(exe).ok_or(
-                "No npm was found beside the selected Gemini CLI. Use the package manager that installed it.",
-            )?;
-            (
-                "Update the Gemini CLI",
-                with_own_path(&npm, "install -g @google/gemini-cli@latest"),
-            )
-        }
+        crate::agent_updates::UpdateMethod::GeminiNpm => (
+            "Update the Gemini CLI",
+            npm.ok_or("No npm was found beside the selected Gemini CLI. Use the package manager that installed it.")?,
+            &["install", "-g", "@google/gemini-cli@latest"],
+        ),
     };
-    Ok(Step { title, command })
+    Ok(UpdatePlan { title, executable, args })
+}
+
+fn update_step(kind: Kind, exe: &Path) -> Result<Step, String> {
+    let npm = (kind == Kind::GeminiCli).then(|| npm_next_to(exe)).flatten();
+    let plan = update_plan(kind, exe, npm)?;
+    Ok(Step { title: plan.title, command: with_own_path(&plan.executable, &plan.args.join(" ")) })
 }
 
 pub fn step(agent_id: &str, action: &str) -> Result<Step, String> {

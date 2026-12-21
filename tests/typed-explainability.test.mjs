@@ -14,3 +14,9 @@ test("every theme types the status in each Explainability row at Netrunner's pac
   assert.match(typed, /\}, 35\);/, "the Netrunner frame rate is unchanged");
   assert.match(typed, /prefers-reduced-motion: reduce/, "reduced motion still turns typing off");
 });
+
+test("the live row exposes the full current status to assistive technology rather than the animated prefix", () => {
+  assert.match(app, /role="region" aria-label="AI activity"/);
+  assert.match(app, /role="status"\s*>\s*<span className="visually-hidden">\{activity\.name\} · \{description\}/);
+  assert.match(app, /className="activity-task" aria-hidden="true">\s*<TypedText/);
+});

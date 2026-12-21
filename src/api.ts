@@ -219,7 +219,7 @@ export interface RuleBooksOverview {
   audience: RuleBookAudience;
   depth: RuleBookDepth;
   books: RuleBook[];
-  /** The favourite local AI, which is asked the rule-book check: its id and name. */
+  /** The favourite local AI for a manual rule-book check: its id and name. */
   favourite: [string, string] | null;
 }
 
@@ -294,6 +294,8 @@ export interface ChatEvent {
   seen?: string[];
   /** Transport or bridge the message arrived through (e.g. "Signal"), if not sent directly in-app. */
   via?: string | null;
+  /** Canonical origin identity for a message or receipt imported from a linked computer. */
+  source_event?: string | null;
 }
 
 /** A file attached to a message; Consilium keeps its own copy in the conversation's folder. */
@@ -365,6 +367,8 @@ export interface Council {
   auto_run_commands?: boolean;
   /** A newer staged build installs by itself and Consilium restarts into it (on unless turned off). */
   auto_install_updates?: boolean;
+  /** Keep recognized publisher-managed AI CLIs current and restart when idle. */
+  auto_update_agent_clis?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
@@ -984,6 +988,7 @@ const appApi = {
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
+  setAutoUpdateAgentClis: (on: boolean) => invoke<void>("set_auto_update_agent_clis", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
   /** Builds made and installed while offline, retained until their exact commits reach a PR. */

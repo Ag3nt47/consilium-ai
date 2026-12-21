@@ -728,6 +728,22 @@ impl Store {
         self.with_attachment_repairs(id, read_events(&self.log_path(id)))
     }
 
+    /// Check the immutable journal (including deleted messages), without loading attachments.
+    /// A peer recovery must not infer absence from an unreadable matching record.
+    pub(crate) fn has_peer_source(&self, id: &str, source: &str) -> Result<bool, String> {
+        Self::check(id)?;
+        let data = match fs::read_to_string(self.log_path(id)) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("Could not read the conversation log: {error}")),
+        };
+        for line in complete_event_lines(&data).filter(|line| line.contains(source)) {
+            let event: Event = serde_json::from_str(line).map_err(|error| format!("Could not read a peer source event: {error}"))?;
+            if event.source_event.as_deref() == Some(source) { return Ok(true); }
+        }
+        Ok(false)
+    }
+
     /// A stopped cursor can only be retired after a successful read of the recovery inputs.
     /// The ordinary transcript tolerates damaged logs and sidecars for display, but recovery
     /// must distinguish unreadable state from an empty or deleted conversation.

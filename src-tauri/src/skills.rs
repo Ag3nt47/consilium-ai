@@ -170,11 +170,10 @@ fn seed_built_ins(dir: &Path) {
 
 /// The part of a local AI's prompt that lists the toolbox with the command for this computer.
 fn toolbox(dir: &Path, os: &str) -> String {
-    let shell = if os == "windows" { "powershell" } else { "bash" };
+    let invocation = if os == "windows" { "In a powershell box use & and the quoted full path ending in .ps1." } else { "In a bash box use bash and the quoted full path ending in .sh." };
     let mut s = format!(
-        "TOOLBOX\nReady-made tools that come with Consilium. Run one in a command box in place of several commands of your \
-         own, with its name for NAME:\n```{shell}\n{}\n```\n",
-        tool_command(dir, os, "NAME")
+        "TOOLBOX\nReady-made tools are in {}. Select the actual tool name from this list only when the current task needs it. {invocation}\n",
+        tools_dir(dir, os)
     );
     for tool in TOOLS {
         s.push_str(&format!("- {}: {}\n", tool.name, tool.does));
@@ -275,9 +274,7 @@ fn runbooks_for_local(dir: &Path, skills: &[Skill], os: &str, request: Option<&s
     };
     let mut s = format!(
         "\n\nSKILL LIBRARY\nRunbooks for you are in {d}: exact commands to copy for finding code, changing files, testing, \
-         Git, calculating and looking things up. Before a task one of them covers, pull it with a command box and follow it, \
-         rather than working it out from scratch:\n```{shell}\n{read} \"{}\"\n```\n",
-        dir.join("NAME.md").display()
+         Git, calculating and looking things up. Before a task one of them covers, use {read} in a {shell} box with the full path of the actual .md file listed below, then follow it.\n"
     );
     if skills.is_empty() {
         s.push_str("The library is empty for now.\n");
@@ -396,9 +393,11 @@ mod tests {
         assert_eq!(skills[0].summary, "Work on a branch and commit");
 
         let win = for_local(&d, &skills, "windows", None);
-        assert!(win.contains("```powershell") && win.contains("Get-Content -Raw") && win.contains("- rust-tests: Run cargo test"));
+        assert!(win.contains("powershell box") && win.contains("Get-Content -Raw") && win.contains("- rust-tests: Run cargo test"));
+        assert!(!win.contains("NAME.md") && !win.contains("NAME.ps1"));
         let mac = for_local(&d, &[], "macos", Some("fix the tests"));
-        assert!(mac.contains("```bash") && mac.contains("cat \"") && mac.contains("empty for now"));
+        assert!(mac.contains("bash box") && mac.contains("cat") && mac.contains("empty for now"));
+        assert!(!mac.contains("NAME.md") && !mac.contains("NAME.sh"));
 
         let flag = for_flagship(&d, &["Qwen Coder".into(), "Llama".into()]);
         assert!(flag.contains("Qwen Coder, Llama") && flag.contains("consilium-known-issues.md"));
@@ -517,12 +516,12 @@ mod tests {
         let unix = Path::new("/srv/consilium/skills");
         assert_eq!(tool_command(unix, "linux", "repo-status"), "bash \"/srv/consilium/skills/tools/repo-status.sh\"");
         let prompt = for_local(unix, &[], "macos", None);
-        assert!(prompt.contains("TOOLBOX\n") && prompt.contains("```bash\nbash \"/srv/consilium/skills/tools/NAME.sh\"\n```"), "{prompt}");
+        assert!(prompt.contains("TOOLBOX\n") && prompt.contains("/srv/consilium/skills/tools") && prompt.contains("In a bash box use bash") && !prompt.contains("NAME.sh"), "{prompt}");
         for tool in TOOLS {
             assert!(prompt.contains(&format!("\n- {}: {}\n", tool.name, tool.does)));
         }
         let windows = for_local(Path::new("C:/Users/me/skills"), &[], "windows", None);
-        assert!(windows.contains("```powershell\n& \"C:\\Users\\me\\skills\\tools\\NAME.ps1\"\n```"), "{windows}");
+        assert!(windows.contains("C:\\Users\\me\\skills\\tools") && windows.contains("In a powershell box use &") && !windows.contains("NAME.ps1"), "{windows}");
         assert!(toolbox(unix, "linux").chars().count() < 900, "the toolbox costs a small prompt little");
 
         // A shipped runbook names a tool by a placeholder; what is written to disk is the command.

@@ -225,13 +225,19 @@ impl Drift {
     }
 }
 
-/// A message that gives this AI work: one the human wrote, or one from another AI that names it.
+/// A message that gives this AI work: a human broadcast or a request addressed to it.
 fn addressed_to(e: &Event, me: &str) -> bool {
     if e.kind != "message" || e.sender == me || e.sender == crate::council::CONSILIUM {
         return false;
     }
     if e.sender == "human" {
-        return crate::completion_audit::is_human_request(e) && !e.text.trim().is_empty();
+        let addressed = if e.to.is_empty() {
+            let mentions = prompt::mentioned_agents(&e.text);
+            mentions.is_empty() || mentions.iter().any(|id| id == me)
+        } else {
+            e.to.iter().any(|id| id == me)
+        };
+        return addressed && crate::completion_audit::is_human_request(e) && !e.text.trim().is_empty();
     }
     e.to.iter().any(|to| to == me) || prompt::mentioned_agents(&e.text).iter().any(|id| id == me)
 }
@@ -528,7 +534,7 @@ impl Focus {
         if self.continuing {
             s.push_str(
                 "\nConsilium has since started this round by itself because tasks are still open on the task board. If that \
-request is finished, carry on with one task that is yours, or take one nobody owns, and do only that task.",
+request is finished, carry on with one task that is yours, or take one nobody owns by claiming it on the board first. If none is available, say you are waiting.",
             );
             s.push_str("\n- Do that and nothing else. Other tasks, notes and files matter only where it needs them.");
         } else {
@@ -845,6 +851,93 @@ be run until something has been seen to fail.",
             "{out}\n\n[Consilium focus] {count} not run: {why}. Send any message to let this AI keep looking, or tell it which file to work on."
         ))
     }
+}
+
+/// A local model sometimes emits an entire batch of shell command boxes without waiting for a receipt.
+/// A multi-box reply is invalid: remove every closed shell block, including its contents, so no
+/// command from that batch is stored or offered for execution. Preserve all other text verbatim.
+pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(String, usize)> {
+    if !local { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let count = blocks.iter().filter(|block| runcmd::closed_shell_box(block)).count();
+    if count <= 1 {
+        return None;
+    }
+    let mut remaining = blocks.iter();
+    let mut out = String::new();
+    let mut open: Option<bool> = None;
+    for line in reply.split_inclusive('\n') {
+        if let Some(held) = open {
+            if !held {
+                out.push_str(line);
+            }
+            if runcmd::fenced_block_end(line) {
+                open = None;
+            }
+        } else {
+            if runcmd::fenced_block_start(line).is_some() {
+                let held = remaining.next().is_some_and(runcmd::closed_shell_box);
+                open = Some(held);
+                if held {
+                    continue;
+                }
+            }
+            out.push_str(line);
+        }
+    }
+    Some((out, count))
+}
+
+/// Bare approval words do not describe an action. Keep real questions and explicit human-only
+/// requests unmodified.
+fn bare_request(line: &str) -> bool {
+    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(bare_request_text)
+}
+
+pub(crate) fn bare_request_text(request: &str) -> bool {
+    let bare = request.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_ascii_lowercase();
+    matches!(bare.as_str(), "" | "approve" | "approved" | "deny" | "yes" | "no" | "ok" | "okay" | "proceed" | "continue")
+}
+
+/// Hold a local model's bare requests before they can create an approval card. A bare directive
+/// inside a runnable shell fence invalidates the whole box. Other fenced examples keep their
+/// content with an example label, so legacy text-based request collectors cannot act on it.
+pub(crate) fn hold_bare_local_requests(local: bool, reply: &str) -> Option<(String, usize)> {
+    if !local || !reply.lines().any(bare_request) { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let mut remaining = blocks.iter();
+    let mut out = String::new();
+    let mut open: Option<bool> = None;
+    let mut held = 0;
+    for line in reply.split_inclusive('\n') {
+        if let Some(hold_shell) = open {
+            if bare_request(line) {
+                held += 1;
+                if !hold_shell {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    out.push_str(indent);
+                    out.push_str("Example: ");
+                    out.push_str(line.trim_start());
+                }
+            } else if !hold_shell {
+                out.push_str(line);
+            }
+            if runcmd::fenced_block_end(line) {
+                open = None;
+            }
+        } else if runcmd::fenced_block_start(line).is_some() {
+            let hold_shell = remaining.next().is_some_and(|block| runcmd::closed_shell_box(block) && block.code.lines().any(bare_request));
+            open = Some(hold_shell);
+            if !hold_shell {
+                out.push_str(line);
+            }
+        } else if bare_request(line) {
+            held += 1;
+        } else {
+            out.push_str(line);
+        }
+    }
+    (held > 0).then_some((out, held))
 }
 
 /// The `BEYOND:` line of a reply: the task number it names, if any, and the reason.
@@ -1436,17 +1529,15 @@ pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context, focus: Option<&F
         .collect();
     let others = if others.is_empty() { "the human (@human)".to_string() } else { format!("the human (@human), {}", others.join(", ")) };
     let mut s = format!(
-        "You are {name}, a local AI model in Consilium, a conversation between a human and AI assistants. Also here: {others}. \
-Each message starts with its author's tag, such as [Human].
+        "You are {name}, a local AI model in Consilium. Also here: {others}. Messages have author tags, such as [Human].
 
 Rules for every reply:
 - Write only your own next message, in plain text, with no [Name] tag.
-- Do the newest request addressed to you, and only that. The FOCUS note at the end of the conversation states it.
-- Answer or act. Don't describe what you could do, recap the conversation or restate the request. Keep text to a line \
-or two around a command box: no plans, and no summary of what you are about to do.
+- Follow only the newest request to you in FOCUS. If unassigned, wait unless FOCUS permits claiming an unowned board task.
+- Answer or act. Keep text short around a command box; no plans, recaps or restated requests.
 - Decide small details yourself. Only when you cannot continue without the human, ask on one line starting REQUEST: \
 (they answer with Approve or Deny, so make it a yes-or-no question; start it with [HUMAN_ONLY] when only they know the answer). \
-One request at most; withdraw one you no longer need with WITHDRAW: and its text.
+One request at most; withdraw one you no longer need with WITHDRAW: and its text. Do not repeat a pending request or pretend to approve a command.
 - Use @name to address another participant. Lines tagged [Consilium] are notes from the app: use them, don't answer them.
 - If policy, network or access rules refuse an action, report the reason and stop. Don't retry it or pass it to someone else.
 - If the request needs something you cannot do here (the internet, a tool that isn't installed, a decision only the human \
@@ -1456,25 +1547,24 @@ needs. Consilium passes it to a cloud AI, and you go on with the next task.
         name = prompt::label(me),
     );
     let (shell, read) = if os == "windows" {
-        ("powershell", "Get-Content path\\to\\file | Select-Object -Skip 40 -First 30")
+        ("powershell", "Get-Content and Select-Object -Skip and -First")
     } else {
-        ("bash", "sed -n '41,70p' path/to/file")
+        ("bash", "sed -n with the actual file and line range")
     };
     match ctx.workspace {
         Some(workspace) => {
-            let runs = if auto_run { "by itself, because Auto-run is on in this chat," } else { "when the human clicks Run" };
+            let runs = if auto_run { "by itself when eligible, because Auto-run is on," } else { "when the human clicks Run" };
             s.push_str(&format!(
                 "\n\nWORKING ON THE PROJECT\nYou have no tools of your own. To read, change, build or test anything in {workspace}, \
 post one command alone in a ```{shell} box. It runs there {runs} and its output comes back to you as the next message. \
 A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
-- Go straight to what the request names. Find it with one search, then read only the lines you need (for example {read}). \
-Never list or read the whole project.\n\
-- Never run a read-only command twice: its output is already in the conversation.\n\
+- Find what the request names with one search and read only needed lines (use {read}). Never survey the whole project.\n\
+- Wait for each command receipt. Never repeat a denied box or copy examples; reuse completed output. Rerun tests only after a change or new request.\n\
 - Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
 Fix what fails before saying it is done.\n\
-- Commit on a branch of your own, named like ai/{me}/fix-login, with a clear message. Leave pushing and merging to the human \
+- Verify the actual repository, current branch and worktree owner before switching or creating a branch. Commit only on your own branch for the real task; never switch another AI's dirty worktree. Leave pushing and merging to the human \
 or an AI with tools.\n\
-- A command that needs administrator rights or installs software waits for the human's approval."
+- Risky, Git-publishing, install and administrator commands wait for review."
             ));
             if auto_run {
                 s.push_str(
@@ -1548,6 +1638,67 @@ mod tests {
 
     fn boxed(command: &str) -> String {
         format!("```bash\n{command}\n```")
+    }
+
+    #[test]
+    fn local_command_batch_holds_all_102_closed_shell_boxes() {
+        let spam = (0..102).map(|index| format!("```bash\ngit push origin branch-{index}\n```"))
+            .collect::<Vec<_>>().join("\n");
+        let (kept, count) = hold_local_command_batch(true, &spam).unwrap();
+        assert_eq!(count, 102);
+        assert!(hold_local_command_batch(false, &spam).is_none(), "cloud replies retain existing behavior");
+        assert!(kept.trim().is_empty());
+        assert!(runcmd::fenced_blocks(&kept).is_empty());
+    }
+
+    #[test]
+    fn local_command_batch_preserves_prose_non_shell_fences_and_cut_off_fences() {
+        let reply = "Before.\r\n```rust\r\nfn main() {}\r\n```\r\n```shell\r\nls\r\n```\r\nMiddle.\n```text\nexample\n```\n```zsh\nwhoami\n```\n```bash\nincomplete";
+        let (kept, count) = hold_local_command_batch(true, reply).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(kept, "Before.\r\n```rust\r\nfn main() {}\r\n```\r\nMiddle.\n```text\nexample\n```\n```bash\nincomplete");
+        assert!(!runcmd::fenced_blocks(&kept).iter().any(|block| block.closed && runcmd::shell_for(&block.lang).is_some()));
+    }
+
+    #[test]
+    fn local_single_command_or_no_command_is_unchanged() {
+        assert_eq!(hold_local_command_batch(true, "Plain text only."), None);
+        assert_eq!(hold_local_command_batch(true, "```text\nexample\n```"), None);
+        assert_eq!(hold_local_command_batch(true, "```bash\nls\n```\n```bash\nincomplete"), None);
+    }
+
+    #[test]
+    fn bare_local_requests_are_neutralized_without_changing_real_questions() {
+        let reply = "REQUEST: Approve!\nREQUEST:\nrequest: yes?\nREQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.";
+        let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(kept, "REQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nExample: REQUEST: Approve\n```\nDone.");
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test?", "[HUMAN_ONLY] Install the driver?"]);
+        assert!(hold_bare_local_requests(false, reply).is_none());
+        assert!(hold_bare_local_requests(true, "REQUEST: Approve the installation?").is_none());
+    }
+
+    #[test]
+    fn a_bare_request_in_a_runnable_shell_fence_holds_the_entire_fence() {
+        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test?";
+        let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(kept, "Before.\nREQUEST: May I run the test?");
+        assert!(runcmd::fenced_blocks(&kept).is_empty());
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test?"]);
+        assert!(hold_bare_local_requests(false, reply).is_none());
+    }
+
+    #[test]
+    fn a_local_model_ignores_human_requests_addressed_only_to_another_agent() {
+        let mut own = ev("h1", "human", "Repair the assigned file");
+        own.to = vec!["qwen".into()];
+        let mut other = ev("h2", "human", "Review the release on another computer");
+        other.to = vec!["gpt".into()];
+        assert!(focus(&[other.clone()], "qwen", true).is_none());
+        assert_eq!(focus(&[own, other], "qwen", true).unwrap().task, "Repair the assigned file");
+        let broadcast = ev("h3", "human", "Review this shared task");
+        assert_eq!(focus(&[broadcast], "qwen", true).unwrap().task, "Review this shared task");
     }
 
     /// The human's request, then each command as its own message from `qwen` with its run report.
@@ -1955,7 +2106,9 @@ Shall I proceed with these changes?",
         let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
         let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
         assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
-        assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n '41,70p'"));
+        assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n with the actual file and line range"));
+        assert!(!s.contains("fix-login") && !s.contains("path/to/file"));
+        assert!(s.contains("never switch another AI's dirty worktree"));
         assert!(s.contains("Build with npm run build.") && s.contains("The human prefers small commits"));
         assert!(s.contains("BEYOND:") && f.brief().contains("BEYOND:"));
         for absent in ["Generative materials", "WAIT: ci", "ADD_AI", "Offline Consilium updates", "WORKSPACE: open", "REMEMBER:", "Window control"] {

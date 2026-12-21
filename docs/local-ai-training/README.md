@@ -1,14 +1,34 @@
-# Fine-tuning a local model from hand-overs
+# Fine-tuning a local model
 
-This is the offline side of Consilium's local AIs. It is separate from the running app on purpose:
-the app only *serves* models, and nothing here changes a model the app is using.
+In Settings → **Model packs & offline training**, Consilium can collect approved examples, install
+an optional LoRA trainer into its own Python environment, and build offline, versioned adapters.
+The existing hand-over log and command-line curation tools remain available for manual workflows.
 
-**Status:** the log, the curation script and the promotion gate are built and tested. The training
-step itself is not: `lora-config.example.json` is a dry-run starting point that has never been
-trained with, and the promotion gate has not been run against a real model. Treat every number in
-the config as something to check against your trainer's own documentation.
+## In-app workflow
 
-## The steps
+1. Enable the approved traces collector. Select a specific AI reply, or paste a task and an accepted
+   diff or preferred spoken summary. Review the fields and click **Approve this trace**. Consilium
+   stores the approved examples in `training/datasets/approved_traces.jsonl` in its local data folder.
+2. Install the optional LoRA runtime with Python already installed, or choose QLoRA for a compatible
+   CUDA-enabled PyTorch installation. The app keeps this runtime outside the repository.
+3. Choose a local Hugging Face base-model directory containing `config.json`, tokenizer files and
+   safetensors weights. Choose the matching, downloaded Ollama base-model tag. Train a new adapter.
+   The trainer reads local weights only and saves a separate version. At least 25 independent
+   prompts provide five training examples and twenty evaluation prompts. Longer examples that do
+   not fit the training context are skipped and the run requires at least five usable examples.
+4. Prepare the Ollama export. This merges the adapter into a separate safetensors checkpoint and
+   writes a Modelfile usable by Ollama's model-directory importer. The merged checkpoint needs disk
+   space for another copy of the model's weights. The versioned adapter is retained separately.
+5. Create and evaluate the new Ollama tag. Held-out prompts compare its answers with the original
+   recorded base tag. The same coarse word-overlap gate as the command-line workflow below applies.
+6. Activate a passing version for a matching local Ollama AI, or roll back to that AI's previously
+   selected model. A changed model tag must be evaluated again before activation.
+
+The optional training and merge integration is implemented. A real-model training and promotion
+run still needs validation on the target hardware and model family. The manual tools below can
+also be used to curate and evaluate a separate dataset.
+
+## Manual hand-over workflow
 
 1. **Collect.** In Consilium, Settings → turn on *Keep a log of hand-overs for fine-tuning*. It is
    off by default. From then on, each time a local AI hands a request to a cloud AI, Consilium
@@ -64,8 +84,5 @@ the config as something to check against your trainer's own documentation.
    in Consilium. To go back, choose the base tag again. Because the adapter was added beside the
    base and never written over it, going back is one setting.
 
-## What is not here
-
-- The training run itself. No adapter has been trained with this pipeline.
-- Automatic promotion. A person reads the report and chooses the tag.
-- Approval tracking. The log records the cloud AI's next reply, not whether you accepted it.
+The legacy hand-over log records replies for manual curation without recording human approval.
+Use the in-app collector for examples explicitly approved by the person training the model.

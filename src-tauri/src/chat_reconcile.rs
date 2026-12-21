@@ -1229,7 +1229,7 @@ fn receive_with_history(
                     || frame.events.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
                     || frame.events.iter().any(|item| item.seq <= frame.after || item.seq > frame.through
                         || item.ts > crate::store::now_ms().saturating_add(24 * 60 * 60 * 1000)
-                        || !known_sender(&item.sender) || item.id.len() > 128
+                        || !peer_sender(&item.sender) || item.id.len() > 128
                         || item.source_event.as_ref().is_some_and(|source| !source.starts_with("ev:") || source.len() > 300))
                 { return Err("out-of-order chat reconciliation page".into()); }
                 for item in &frame.events { validate_page_files(item)?; }
@@ -1607,6 +1607,41 @@ mod tests {
             }, &mut history)?;
         }
         Ok(sent)
+    }
+
+    #[test]
+    fn peer_custom_sender_does_not_block_a_later_denial_or_duplicate_history() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Shared work").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let original = mirror.store.append(&local, "mirrorlocalqwen", "message", vec![], "```bash\ngit checkout stale\n```").unwrap();
+        assert!(!known_sender("ownerlocalqwen"));
+        let remote = owner.store.append(&conversation, "ownerlocalqwen", "message", vec![], "```bash\necho remote\n```\nADD_AI: remote").unwrap();
+        let denial = owner.store.append(&conversation, "human", "message", vec![], &format!(
+            "Denied command from Qwen's message: don't run it.\n{}", crate::runcmd::reference(&original.id, 0),
+        )).unwrap();
+        let frames = repair(&owner, &mirror, &conversation);
+        assert!(frames.iter().any(|frame| frame["kind"] == "chat_sync_ack"
+            && frame["complete"] == true && frame["through"] == denial.seq));
+        let events = mirror.store.load(&local).unwrap();
+        let remote_source = format!("ev:owner-node/{}", remote.id);
+        let imported = events.iter().find(|event| event.source_event.as_deref() == Some(remote_source.as_str())).unwrap();
+        assert_eq!(imported.sender, "ownerlocalqwen");
+        assert_eq!(imported.via.as_deref(), Some("Mac"));
+        assert!(imported.add_ai.is_empty());
+        assert!(crate::agents::by_id(&imported.sender).is_none());
+        assert!(crate::runcmd::take(&events, &imported.id, 0).err().unwrap().contains("for Mac"));
+        assert!(crate::runcmd::handled(&events, &original.id, 0), "a linked human denial still refers to the mirror's original command UUID");
+        let page = frames.iter().find(|frame| frame["kind"] == "chat_sync_page").unwrap().clone();
+        let mut published = Vec::new();
+        receive_with_history(&mirror, &packet("owner-node", page), "Mac", 1, |_| Ok(()), |events| published.extend(events)).unwrap();
+        repair(&owner, &mirror, &conversation);
+        assert!(published.is_empty());
+        let after = mirror.store.load(&local).unwrap();
+        assert_eq!(after.iter().map(|event| &event.id).collect::<Vec<_>>(), events.iter().map(|event| &event.id).collect::<Vec<_>>());
+        assert!(crate::runcmd::handled(&after, &original.id, 0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

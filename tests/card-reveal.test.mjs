@@ -25,3 +25,17 @@ test("the same pipeline uses distinct theme timing and respects motion settings"
 test("the moving trace keeps its horizontal offset inside the keyframes", () => {
   assert.match(skins, /@keyframes card-reveal-trace-tip\s*\{\s*from \{ left: 0;[^}]*\}\s*to \{ left: calc\(100% - 4px\);/);
 });
+
+test("Netrunner message and nested card phases are sequential with a two-pixel sweep", () => {
+  assert.match(skins, /:is\(\[data-reveal="message"\], \[data-reveal="command"\], \[data-reveal="module"\]\) \{\s*--rv-anchor-duration: 420ms;\s*--rv-box-delay: var\(--rv-anchor-duration\);\s*--rv-box-duration: 380ms;\s*--rv-content-delay: calc\(var\(--rv-anchor-duration\) \+ var\(--rv-box-duration\)\);\s*--rv-anchor-height: 2px;/);
+  assert.match(skins, /animation: netrunner-box-open var\(--rv-box-duration\) cubic-bezier\(\.25, \.1, \.25, 1\)\s+calc\(var\(--rv-reveal-offset\) \+ var\(--rv-box-delay\)\) backwards/);
+  assert.match(skins, /@keyframes netrunner-box-open\s*\{\s*from \{ clip-path: inset\(0 0 100% 0\); \}\s*to \{ clip-path: inset\(0\); \}/);
+  assert.match(skins, /data-reveal-speaker="system"[^\n]*\.reveal-anchor\s*\{[\s\S]*?inline-size: 50%;[\s\S]*?transform-origin: left center;/);
+  assert.match(skins, /data-reveal-speaker="system"[^\n]*\.reveal-anchor-opposite\s*\{\s*display: block;[\s\S]*?transform-origin: right center;/);
+  assert.match(skins, /@keyframes netrunner-system-box-open\s*\{\s*from \{ clip-path: inset\(50% 0 50% 0\); \}/);
+  assert.match(skins, /animation: netrunner-content-ready var\(--rv-content-delay\) steps\(1, end\) var\(--rv-reveal-offset\) both/);
+  assert.match(skins, /@keyframes netrunner-content-ready\s*\{\s*from \{ opacity: 0; visibility: hidden; \}/);
+  const typing = readFileSync(new URL("../src/typed.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(typing, /key=\{text\}/);
+  assert.match(typing, /card-writing-cursor">█/);
+});

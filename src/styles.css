@@ -1826,6 +1826,36 @@ pre {
   color: color-mix(in srgb, var(--request) 45%, white);
 }
 
+.request-answer.waiting {
+  color: var(--muted);
+  font-weight: 600;
+  margin-left: 0;
+}
+
+.upgrade-plan {
+  margin-top: 12px;
+}
+
+.upgrade-plan-document {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.upgrade-plan-document h3,
+.upgrade-plan-document h4 {
+  margin: 14px 0 6px;
+  font-size: 1em;
+  color: var(--text);
+}
+
+.upgrade-plan-document ul {
+  padding-inline-start: 20px;
+}
+
+.upgrade-plan-document li {
+  margin-bottom: 6px;
+}
+
 .request-label {
   color: var(--request);
   font-weight: 800;
@@ -1914,11 +1944,6 @@ pre {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-block-size: 58px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
 }
 .activity-line { flex: none; display: flex; align-items: baseline; gap: 0.35em; min-width: 0; white-space: nowrap; }
 .activity-percent { flex: none; color: var(--accent); font-variant-numeric: tabular-nums; }
@@ -6292,11 +6317,14 @@ button.attachment {
   flex-shrink: 0;
 }
 .settings-grid {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
+  min-width: 0;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  grid-template-rows: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: minmax(210px, 1fr);
+  overflow-y: auto;
+  overflow-x: hidden;
   gap: 12px;
 }
 .settings-pane {
@@ -6329,15 +6357,12 @@ button.attachment {
 @media (max-width: 1050px) {
   .settings-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-rows: repeat(3, minmax(0, 1fr));
   }
 }
 @media (max-width: 700px) {
   .settings-grid {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: none;
     grid-auto-rows: max-content;
-    overflow-y: auto;
   }
   .settings-pane {
     min-height: 200px;
@@ -7299,6 +7324,71 @@ button.attachment {
 .command-disclosure-status {
   margin-inline-start: 0.65rem;
   opacity: 0.8;
+}
+
+.powershell-transfer {
+  --transfer-start: 18%;
+  position: relative;
+  align-self: stretch;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.powershell-transfer-line {
+  position: absolute;
+  pointer-events: none;
+  inset: 0 0 auto var(--transfer-start);
+  height: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+  transform-origin: left center;
+  opacity: 0;
+}
+.powershell-transfer-expansion {
+  width: min(380px, 94%);
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+.powershell-transfer-expansion[data-open="true"] { grid-template-rows: 1fr; opacity: 1; }
+.powershell-transfer-inner { min-height: 0; overflow: hidden; }
+.powershell-transfer-card {
+  margin-top: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.powershell-transfer-title { font-weight: 600; }
+.powershell-transfer-code {
+  margin: 8px 0 0;
+  max-height: 130px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12px/1.45 var(--mono);
+}
+.powershell-transfer-result {
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.powershell-transfer-result[data-outcome="success"] { color: #4ade80; }
+.powershell-transfer-result[data-outcome="failed"] { color: var(--danger); }
+@media (prefers-reduced-motion: no-preference) {
+  [data-effects="on"]:not([data-performance="eco"]) .powershell-transfer[data-transfer-active="true"] > .powershell-transfer-line {
+    animation: powershell-transfer-extend 440ms cubic-bezier(.22, .61, .36, 1) both,
+      card-anchor-settle 180ms ease-out 440ms forwards;
+  }
+  [data-effects="on"]:not([data-performance="eco"]) .powershell-transfer-expansion {
+    transition: grid-template-rows 360ms cubic-bezier(.25, .1, .25, 1), opacity 220ms ease-out;
+  }
+}
+@keyframes powershell-transfer-extend {
+  from { transform: scaleX(0); opacity: 1; }
+  to { transform: scaleX(1); opacity: 1; }
 }
 
 /* Modern WebViews animate a disclosure's intrinsic height; older ones retain native details behavior. */

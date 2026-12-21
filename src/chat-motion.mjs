@@ -15,6 +15,11 @@ export function chatScrollBehavior(enabled) {
   return enabled ? "smooth" : "auto";
 }
 
+/** The same bottom threshold is used by follow mode and the next card's entrance. */
+export function chatAtEnd(element) {
+  return element.scrollHeight - element.scrollTop - element.clientHeight <= 4;
+}
+
 /** Keep the latest row visible without coupling the DOM helper to React. */
 /**
  * @param {{ scrollHeight: number, scrollTo(options: ScrollToOptions): void }} element

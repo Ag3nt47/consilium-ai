@@ -1,6 +1,6 @@
 [package]
 name = "consilium"
-version = "0.3.83"
+version = "0.3.84"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"
@@ -36,6 +36,7 @@ chacha20poly1305 = "0.11"
 if-addrs = "0.15"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 same-file = "1"
 tauri-plugin-dialog = "2"
 sysinfo = "0.40"

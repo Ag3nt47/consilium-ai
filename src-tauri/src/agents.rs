@@ -338,7 +338,7 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-fn command(path: &Path) -> Command {
+pub(crate) fn command(path: &Path) -> Command {
     let mut cmd = Command::new(path);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -381,6 +381,7 @@ fn command(path: &Path) -> Command {
 
 /// Runs a short status command and returns its combined output, or None.
 async fn probe(path: &Path, args: &[&str]) -> Option<String> {
+    let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
     cmd.args(args);
     let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
@@ -391,6 +392,7 @@ async fn probe(path: &Path, args: &[&str]) -> Option<String> {
 
 /// Runs a short machine-readable command whose request is supplied on stdin.
 async fn probe_input(path: &Path, args: &[&str], input: &str) -> Option<String> {
+    let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
     cmd.args(args).stdin(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
@@ -567,6 +569,7 @@ fn codex_configured_model() -> Option<String> {
 
 /// Codex exposes plan limits through its documented newline-delimited app-server protocol.
 async fn codex_usage(path: &Path) -> Option<UsageStatus> {
+    let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
     cmd.args(["app-server"]).stdin(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
@@ -802,7 +805,8 @@ async fn signed_in_via(kind: Kind, path: &Path) -> Option<bool> {
 
 pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
     if let Some(provider) = provider_of(agent) {
-        return api_status(agent, provider, member).await;
+        let power = crate::localpower::state(agent.id);
+        return api_status(agent, provider, member, access, power).await;
     }
     let kind = effective_kind(agent);
     let (tool, install_hint, login_hint) = match kind {
@@ -852,6 +856,12 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         model: None,
         local_power: None,
     };
+    let Ok(_maintenance_lease) = crate::cli_updates::try_shared() else {
+        info.hint = "AI CLI maintenance is in progress. Status will refresh when it finishes.".into();
+        info.path = find(kind).map(|path| path.display().to_string());
+        info.available = info.path.is_some();
+        return info;
+    };
     let Some(path) = find(kind) else { return info };
     info.path = Some(path.display().to_string());
     // The version and sign-in checks are independent, so they run at the same time.
@@ -883,9 +893,13 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
 /// `last_model` is the model of this AI's latest reply, when known: Claude names its model this way
 /// when neither its settings nor a model-specific limit do.
 /// Status of an API-key agent. "path" carries the provider address once a key is set, so the
-/// frontend shows it as needing a key rather than an install. Its access is always "chat": an
-/// HTTP chat API has no tools. "version" carries the model chosen from the account's list.
-async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member: bool) -> AgentInfo {
+/// frontend shows it as needing a key rather than an install. The configured access is used
+/// for command-box policy; API models have no native tools (see `prompt_access`).
+/// "version" carries the model chosen from the account's list.
+async fn api_status(
+    agent: &Agent, provider: &crate::apiagent::Provider, member: bool,
+    access: Access, power: Option<&str>,
+) -> AgentInfo {
     let mut info = AgentInfo {
         id: agent.id.into(),
         name: agent.name.into(),
@@ -895,7 +909,7 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         custom: matches!(agent.kind, Kind::CustomApi),
         tool: format!("{} API", agent.company),
         member,
-        access: Access::Chat,
+        access,
         available: false,
         signed_in: Some(false),
         version: None,
@@ -912,9 +926,8 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         benched_until: None,
         reset_known: false,
         model: None,
-        local_power: None,
+        local_power: power.map(str::to_string),
     };
-    info.local_power = crate::localpower::state(agent.id).map(str::to_string);
     if info.local_power.as_deref().is_some_and(|p| p != "on") {
         // Switched off: no network check, so an off model costs nothing and nothing starts it.
         info.path = Some(provider.base_url.into());
@@ -1264,6 +1277,7 @@ pub async fn run_with_files_observed(
     model: Option<&str>,
     local_window: Option<usize>,
 ) -> Result<AgentReply, String> {
+    let _lease = crate::cli_updates::wait_shared(cancel).await?;
     if let Some(provider) = provider_of(agent) {
         // Attached files aren't sent: the API agents see only the conversation text.
         if let Some(sink) = &activity {
@@ -1347,6 +1361,7 @@ const ANTIGRAVITY_EMPTY_REPLY_PREFIX: &str = "Antigravity ended its turn without
 /// Starts an Antigravity process for `workspace` at `access` so the first Gemini answer after the
 /// app opens skips the startup too (see `take_spare`).
 pub async fn prewarm_antigravity(agent: &Agent, access: Access, workspace: &Path, model: Option<&str>) {
+    let Ok(_lease) = crate::cli_updates::try_shared() else { return };
     if effective_kind(agent) != Kind::Antigravity || access == Access::Chat || !workspace.is_dir() {
         return;
     }
@@ -1464,6 +1479,7 @@ struct Spare {
     key: String,
     child: tokio::process::Child,
     born: std::time::Instant,
+    _cli_lease: Option<std::fs::File>,
 }
 
 static SPARES: std::sync::Mutex<Vec<Spare>> = std::sync::Mutex::new(Vec::new());
@@ -1490,9 +1506,10 @@ fn take_spare(path: &Path, dir: &Path, args: &[std::ffi::OsString]) -> Option<to
 
 /// Starts the next Antigravity process for these arguments, to wait for the next prompt.
 fn prepare_spare(path: &Path, dir: &Path, args: &[std::ffi::OsString]) {
-    if cfg!(test) || std::env::var_os("CONSILIUM_NO_WARM_AGY").is_some() {
+    if cfg!(test) || std::env::var_os("CONSILIUM_NO_WARM_AGY").is_some() || crate::cli_updates::maintenance_requested() {
         return;
     }
+    let Ok(lease) = crate::cli_updates::try_shared() else { return };
     let key = spare_key(path, dir, args);
     let mut cmd = command(path);
     cmd.current_dir(dir).stdin(Stdio::piped()).args(args);
@@ -1502,7 +1519,7 @@ fn prepare_spare(path: &Path, dir: &Path, args: &[std::ffi::OsString]) {
     if spares.len() >= MAX_SPARES {
         spares.remove(0); // oldest; dropping it kills it
     }
-    spares.push(Spare { key, child, born: std::time::Instant::now() });
+    spares.push(Spare { key, child, born: std::time::Instant::now(), _cli_lease: lease });
 }
 
 /// Ends every waiting Antigravity process (quitting, or the person changed Gemini's settings).
@@ -3415,7 +3432,7 @@ fn tail(s: &str) -> String {
     }
 }
 
-async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
+pub(crate) async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = pid {
         // The child leads its own process group (process_group(0)), so this reaches its children too.
@@ -3899,6 +3916,38 @@ mod plan_tests {
         assert_eq!(prompt_access(Kind::DeepSeekApi, Access::Edit), Access::Chat);
         assert_eq!(prompt_access(Kind::Codex, Access::Unrestricted), Access::Unrestricted);
         assert_eq!(prompt_access(Kind::ClaudeCode, Access::Edit), Access::Edit);
+    }
+
+    #[tokio::test]
+    async fn api_status_retains_configured_access_without_asking_offline_models() {
+        let entry = |local| crate::customai::CustomAi {
+            id: format!("access-status-{}", uuid::Uuid::new_v4()),
+            name: "Access status fixture".into(),
+            base_url: if local { "http://127.0.0.1:1/v1" } else { "https://access-status-fixture.invalid/v1" }.into(),
+            model: "fixture".into(),
+            local,
+            host: None,
+            launcher: None,
+        };
+        let remote = crate::customai::test_agent(entry(false));
+        let local = crate::customai::test_agent(entry(true));
+        let provider = provider_of(local).unwrap();
+        for access in [Access::Chat, Access::Read, Access::Edit, Access::Own, Access::Unrestricted] {
+            // No key is configured for this unique provider, so status stops before a request.
+            let info = status(remote, true, access).await;
+            assert_eq!(info.access, access);
+            assert!(!info.available && info.local_power.is_none());
+            for power in ["off", "starting"] {
+                // Powered-off and starting local models must report their settings without
+                // attempting a network probe or starting inference.
+                let info = api_status(local, provider, true, access, Some(power)).await;
+                assert_eq!(info.access, access);
+                assert_eq!(info.local_power.as_deref(), Some(power));
+                assert!(info.local_model && !info.available);
+                assert_eq!(info.hint, "Local Model Offline. Press Turn On to start it.");
+            }
+        }
+        assert_eq!(prompt_access(local.kind, Access::Unrestricted), Access::Chat);
     }
 
     #[test]
