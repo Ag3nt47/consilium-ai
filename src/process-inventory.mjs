@@ -9,6 +9,14 @@ export function processStatusLabel(status) {
   return status.toLowerCase() === "zombie" ? "Defunct (Zombie)" : status;
 }
 
+export function processStopStatus(result) {
+  if (result.state === "declined") return "Process stop cancelled.";
+  if (result.state === "failed") return result.detail;
+  if (result.state === "stop_result" && result.outcome === "stopped") return `Process exit confirmed. Receipt ${result.receipt_id}.`;
+  if (result.state === "stop_result" && result.outcome === "stop_requested") return `Stop requested. Process exit has not been confirmed. Receipt ${result.receipt_id}.`;
+  return "No confirmed process-action result. Refresh the inventory.";
+}
+
 /** Share a pending read for the same host across a quick close/reopen or React's remount. */
 export function createProcessInventoryReader(read) {
   const pending = new Map();

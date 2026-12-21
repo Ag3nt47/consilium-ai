@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { api, type LinkPeer, type ProcessInventory } from "./api";
-import { createProcessInventoryReader, processIoRate, processRowsWithRecentCpu, processStatusLabel, rememberProcessSample, selectProcessRows, type ProcessDisplayRow } from "./process-inventory.mjs";
+import { createProcessInventoryReader, processIoRate, processRowsWithRecentCpu, processStatusLabel, processStopStatus, rememberProcessSample, selectProcessRows, type ProcessDisplayRow } from "./process-inventory.mjs";
 
 const columns: { key: keyof ProcessDisplayRow; label: string; direction: "asc" | "desc" }[] = [
   { key: "name", label: "Process", direction: "asc" },
@@ -68,6 +68,8 @@ function ProcessInventorySample({ nodeId, hostLabel }: { nodeId: string | null; 
   const [samples, setSamples] = useState<ProcessInventory[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [stopping, setStopping] = useState<number | null>(null);
+  const [actionStatus, setActionStatus] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: keyof ProcessDisplayRow; direction: "asc" | "desc" }>({
     key: "cpu_percent", direction: "desc",
   });
@@ -111,6 +113,20 @@ function ProcessInventorySample({ nodeId, hostLabel }: { nodeId: string | null; 
   const rows = useMemo(() => selectProcessRows(processRowsWithRecentCpu(samples), query, sort.key, sort.direction),
     [samples, query, sort]);
 
+  async function stopProcess(row: ProcessDisplayRow) {
+    if (!sample?.supports_stop || row.start_time_secs === null || stopping !== null || error) return;
+    setStopping(row.pid);
+    setActionStatus(`Waiting for native review of ${row.name} (PID ${row.pid})…`);
+    try {
+      const result = await api.requestProcessStop(nodeId, { pid: row.pid, name: row.name, start_time_secs: row.start_time_secs });
+      setActionStatus(processStopStatus(result));
+    } catch (cause) {
+      setActionStatus(String(cause));
+    } finally {
+      setStopping(null);
+    }
+  }
+
   return (
     <>
       <p className="muted small process-inventory-explanation">
@@ -138,6 +154,13 @@ function ProcessInventorySample({ nodeId, hostLabel }: { nodeId: string | null; 
       {error && <p role="status" className="muted small">
         {sample ? "Refresh unavailable. Showing the last sample." : "Waiting for a process sample."} {error}
       </p>}
+      {sample && <p className="muted small">
+        {sample.supports_stop
+          ? "Stop opens native review of a fresh process instance. A paired host must confirm its own actions."
+          : "Exact-instance Stop is unavailable on this computer."}
+        {" "}Allow, Block and Undo are unavailable in this version.
+      </p>}
+      {actionStatus && <p role="status" className="muted small">{actionStatus}</p>}
       {!sample && !error && <p role="status" className="muted small">Reading the process sample from {hostLabel}…</p>}
       {sample && (
         <div className="process-inventory-scroll" tabIndex={0} role="region" aria-label={`Processes on ${hostLabel}`}>
@@ -157,6 +180,7 @@ function ProcessInventorySample({ nodeId, hostLabel }: { nodeId: string | null; 
                     </button>
                   </th>
                 ))}
+                {sample.supports_stop && <th scope="col">Action</th>}
               </tr>
             </thead>
             <tbody>
@@ -174,9 +198,18 @@ function ProcessInventorySample({ nodeId, hostLabel }: { nodeId: string | null; 
                     {processStatusLabel(row.status)}
                   </td>
                   <td>{row.start_time_secs === null ? "—" : new Date(row.start_time_secs * 1000).toLocaleString()}</td>
+                  {sample.supports_stop && <td>
+                    {row.start_time_secs === null ? <span title="This process has no reported start identity">—</span> : (
+                      <button type="button" className="btn small danger-hover"
+                        disabled={stopping !== null || Boolean(error)} onClick={() => void stopProcess(row)}
+                        aria-label={`Review stop for ${row.name} (PID ${row.pid}) on ${hostLabel}`}>
+                        {stopping === row.pid ? "Reviewing…" : "Stop…"}
+                      </button>
+                    )}
+                  </td>}
                 </tr>
               ))}
-              {!rows.length && <tr><td colSpan={columns.length} className="muted small">
+              {!rows.length && <tr><td colSpan={columns.length + (sample.supports_stop ? 1 : 0)} className="muted small">
                 {sample.processes.length ? "No processes match your search." : "No inspectable processes in this sample."}
               </td></tr>}
             </tbody>

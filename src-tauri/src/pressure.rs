@@ -214,6 +214,9 @@ pub struct ProcessInventory {
     pub sampled_at_ms: u64,
     pub interval_ms: Option<u64>,
     pub io_scope: String,
+    /// True only when this host can review and stop an exact OS process instance.
+    #[serde(default)]
+    pub supports_stop: bool,
     pub processes: Vec<ProcessInventoryEntry>,
 }
 
@@ -302,6 +305,7 @@ fn inventory_from(sampler: &HostSampler) -> Result<ProcessInventory, String> {
         sampled_at_ms: observed.at_ms,
         interval_ms: observed.interval_ms,
         io_scope: if cfg!(windows) { "all_io" } else { "disk_io" }.into(),
+        supports_stop: crate::process_control_native::stop_supported(),
         processes,
     })
 }

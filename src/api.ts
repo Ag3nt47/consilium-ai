@@ -590,8 +590,16 @@ export interface ProcessInventory {
   sampled_at_ms: number;
   interval_ms: number | null;
   io_scope: "all_io" | "disk_io";
+  /** An older or unsupported host omits this capability. */
+  supports_stop?: boolean;
   processes: ProcessInventoryRow[];
 }
+
+export type ProcessTarget = Pick<ProcessInventoryRow, "pid" | "name"> & { start_time_secs: number };
+export type ProcessStopResult =
+  | { state: "stop_result"; outcome: "stopped" | "stop_requested"; receipt_id: string }
+  | { state: "declined" }
+  | { state: "failed"; detail: string };
 
 /** Wi-Fi link quality for the sidebar bar; percent is 0-100 (red below 25, green above 75). */
 export interface WifiStatus {
@@ -1147,6 +1155,7 @@ const appApi = {
   /** Reads the latest local process sample without starting another OS process scan. */
   processInventory: () => invoke<ProcessInventory>("process_inventory"),
   remoteProcessInventory: (nodeId: string) => invoke<ProcessInventory>("remote_process_inventory", { nodeId }),
+  requestProcessStop: (nodeId: string | null, target: ProcessTarget) => invoke<ProcessStopResult>("request_process_stop", { nodeId, target }),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),

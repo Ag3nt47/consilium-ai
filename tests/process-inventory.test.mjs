@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   createProcessInventoryReader, processIoRate, processRowsWithRecentCpu, processStatusLabel,
-  rememberProcessSample, selectProcessRows,
+  processStopStatus, rememberProcessSample, selectProcessRows,
 } from "../src/process-inventory.mjs";
 
 function row(pid, fields = {}) {
@@ -38,6 +38,13 @@ test("search uses parent PID and OS status and only a zombie is labelled defunct
   assert.equal(processStatusLabel("Zombie"), "Defunct (Zombie)");
   assert.equal(processStatusLabel("Dead"), "Dead");
   assert.equal(processStatusLabel(null), "—");
+});
+
+test("process stop status distinguishes an observed exit, an accepted stop and cancellation", () => {
+  assert.equal(processStopStatus({ state: "stop_result", outcome: "stopped", receipt_id: "test-receipt" }), "Process exit confirmed. Receipt test-receipt.");
+  assert.match(processStopStatus({ state: "stop_result", outcome: "stop_requested", receipt_id: "test-receipt" }), /exit has not been confirmed.*Receipt test-receipt/);
+  assert.equal(processStopStatus({ state: "declined" }), "Process stop cancelled.");
+  assert.equal(processStopStatus({ state: "failed", detail: "Stale process" }), "Stale process");
 });
 
 test("I/O values use the actual sample interval and do not turn missing measurements into zero", () => {

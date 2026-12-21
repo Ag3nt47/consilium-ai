@@ -60,6 +60,8 @@ pub mod resources;
 mod peer_sync;
 mod peer_model;
 mod peer_processes;
+mod process_actions;
+mod process_control_native;
 mod pressure;
 mod wifi;
 #[cfg(windows)]
@@ -68,9 +70,6 @@ mod profile_instance;
 #[path = "profile_instance_unix.rs"]
 mod profile_instance;
 mod process_audio;
-// Native primitives are called by the human-review action integration.
-#[allow(dead_code)]
-mod process_control_native;
 mod projects;
 mod project_tree;
 mod project_workspace;
@@ -2388,6 +2387,16 @@ async fn remote_process_inventory(
     peer_processes::fetch(&node_id).await
 }
 
+/// Opens native human review for an exact local or paired-host process instance.
+#[tauri::command]
+async fn request_process_stop(
+    window: tauri::WebviewWindow,
+    node_id: Option<String>,
+    target: process_control_native::ProcessTarget,
+) -> Result<process_actions::ActionResult, String> {
+    process_actions::request_stop(window, node_id, target).await
+}
+
 /// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
 #[tauri::command]
 async fn wifi_status() -> Result<wifi::WifiStatus, String> {
@@ -2802,6 +2811,7 @@ pub fn run() {
                 app.resources_table().add(profile_instance);
             }
             bluetooth::initialize(app.handle().clone());
+            process_actions::initialize(app.handle().clone());
             app.manage(QuickSummon(register_quick_summon(app.handle())));
             #[cfg(windows)]
             let data = data_dir().ok_or("the admitted profile is missing")?;
@@ -3138,6 +3148,7 @@ pub fn run() {
             system_pressure,
             process_inventory,
             remote_process_inventory,
+            request_process_stop,
             wifi_status,
             messaging_status,
             signal_relay_status,

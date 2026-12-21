@@ -324,6 +324,7 @@ mod tests {
             sampled_at_ms: 1_700_000_123_000,
             interval_ms: Some(2_000),
             io_scope: "disk_io".into(),
+            supports_stop: false,
             processes,
         }
     }

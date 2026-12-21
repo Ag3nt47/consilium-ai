@@ -2601,6 +2601,14 @@ impl Sync {
             if self.take_control_once(packet)? { crate::peer_processes::take_response(packet, &shared.text); }
             return Ok(None);
         }
+        if shared.kind == crate::process_actions::REQUEST_KIND {
+            if self.take_control_once(packet)? { crate::process_actions::take_request(packet, &shared.text); }
+            return Ok(None);
+        }
+        if shared.kind == crate::process_actions::RESPONSE_KIND {
+            if self.take_control_once(packet)? { crate::process_actions::take_response(packet, &shared.text); }
+            return Ok(None);
+        }
         if shared.kind == "switched" {
             return self.take_switched(packet, shared, computer);
         }
@@ -5652,7 +5660,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_process_inventory_control_packets_record_replay_once() {
+    fn remote_process_control_packets_record_replay_once() {
         let root = std::env::temp_dir().join(format!("peer-sync-proc-{}", uuid::Uuid::new_v4()));
         let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
         let request_id = uuid::Uuid::new_v4().to_string();
@@ -5691,6 +5699,29 @@ mod tests {
         );
         assert!(sync.file(&resp_packet, "MSI-AGENT47").unwrap().is_none());
         assert!(sync.mirrors.lock().unwrap().filed.contains("proc-resp-1"));
+
+        // Process actions use the same durable replay gate, never ordinary chat routing.
+        let action_packet = packet(
+            "node-windows",
+            "proc-action-1",
+            serde_json::json!({
+                "conversation": "",
+                "title": "",
+                "id": "proc-action-1",
+                "sender": "system",
+                "kind": crate::process_actions::REQUEST_KIND,
+                "to": [],
+                "text": serde_json::json!({
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "operation": { "action": "stop", "identity": {
+                        "pid": 42, "name": "Synthetic", "start_time_secs": 1, "token": "synthetic"
+                    } }
+                }).to_string(),
+            }),
+        );
+        assert!(sync.file(&action_packet, "MSI-AGENT47").unwrap().is_none());
+        assert!(sync.mirrors.lock().unwrap().filed.contains("proc-action-1"));
+        assert!(sync.file(&action_packet, "MSI-AGENT47").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
