@@ -211,7 +211,7 @@ fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) {
     });
 }
 
-/// The favourite local model has just come online: asks it the rule-book check beside the turn
+/// A local model has just come online: asks it the rule-book check beside the turn
 /// and posts how it answered.
 fn confirm_rule_books(s: &Arc<Shared>, online: &'static Agent) {
     let Some(check) = s.host.rulebook_check(online) else { return };

@@ -853,13 +853,13 @@ be run until something has been seen to fail.",
     }
 }
 
-/// Qwen sometimes emits an entire batch of shell command boxes without waiting for a receipt.
+/// A local model sometimes emits an entire batch of shell command boxes without waiting for a receipt.
 /// A multi-box reply is invalid: remove every closed shell block, including its contents, so no
 /// command from that batch is stored or offered for execution. Preserve all other text verbatim.
-pub(crate) fn hold_qwen_command_batch(reply: &str) -> Option<(String, usize)> {
+pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(String, usize)> {
+    if !local { return None; }
     let blocks = runcmd::fenced_blocks(reply);
-    let runnable = |block: &runcmd::Block| block.closed && runcmd::shell_for(&block.lang).is_some();
-    let count = blocks.iter().filter(|block| runnable(block)).count();
+    let count = blocks.iter().filter(|block| runcmd::closed_shell_box(block)).count();
     if count <= 1 {
         return None;
     }
@@ -876,7 +876,7 @@ pub(crate) fn hold_qwen_command_batch(reply: &str) -> Option<(String, usize)> {
             }
         } else {
             if runcmd::fenced_block_start(line).is_some() {
-                let held = remaining.next().is_some_and(runnable);
+                let held = remaining.next().is_some_and(runcmd::closed_shell_box);
                 open = Some(held);
                 if held {
                     continue;
@@ -886,6 +886,31 @@ pub(crate) fn hold_qwen_command_batch(reply: &str) -> Option<(String, usize)> {
         }
     }
     Some((out, count))
+}
+
+/// Bare approval words are not actionable requests. Hold them only when a local model puts them
+/// in a REQUEST directive outside a fenced example; real questions and explicit human-only
+/// requests keep their original text and behavior.
+pub(crate) fn hold_bare_local_requests(local: bool, reply: &str) -> Option<(String, usize)> {
+    if !local { return None; }
+    let mut out = String::new();
+    let mut fenced = false;
+    let mut held = 0;
+    for line in reply.split_inclusive('\n') {
+        if fenced {
+            fenced = !runcmd::fenced_block_end(line);
+        } else if runcmd::fenced_block_start(line).is_some() {
+            fenced = true;
+        } else if let Some(request) = store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:") {
+            let bare = request.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_ascii_lowercase();
+            if matches!(bare.as_str(), "" | "approve" | "approved" | "deny" | "yes" | "no" | "ok" | "okay" | "proceed" | "continue") {
+                held += 1;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    (held > 0).then_some((out, held))
 }
 
 /// The `BEYOND:` line of a reply: the task number it names, if any, and the reason.
@@ -1501,7 +1526,7 @@ needs. Consilium passes it to a cloud AI, and you go on with the next task.
     };
     match ctx.workspace {
         Some(workspace) => {
-            let runs = if auto_run { "by itself, because Auto-run is on in this chat," } else { "when the human clicks Run" };
+            let runs = if auto_run { "by itself when eligible, because Auto-run is on," } else { "when the human clicks Run" };
             s.push_str(&format!(
                 "\n\nWORKING ON THE PROJECT\nYou have no tools of your own. To read, change, build or test anything in {workspace}, \
 post one command alone in a ```{shell} box. It runs there {runs} and its output comes back to you as the next message. \
@@ -1512,7 +1537,7 @@ A box runs exactly as written, so never put a placeholder in one; use ```text fo
 Fix what fails before saying it is done.\n\
 - Verify the actual repository, current branch and worktree owner before switching or creating a branch. Commit only on your own branch for the real task; never switch another AI's dirty worktree. Leave pushing and merging to the human \
 or an AI with tools.\n\
-- A command that needs administrator rights or installs software waits for the human's approval."
+- Risky, Git-publishing, install and administrator commands wait for review."
             ));
             if auto_run {
                 s.push_str(
@@ -1589,29 +1614,41 @@ mod tests {
     }
 
     #[test]
-    fn qwen_command_batch_holds_all_102_closed_shell_boxes() {
+    fn local_command_batch_holds_all_102_closed_shell_boxes() {
         let spam = (0..102).map(|index| format!("```bash\ngit push origin branch-{index}\n```"))
             .collect::<Vec<_>>().join("\n");
-        let (kept, count) = hold_qwen_command_batch(&spam).unwrap();
+        let (kept, count) = hold_local_command_batch(true, &spam).unwrap();
         assert_eq!(count, 102);
+        assert!(hold_local_command_batch(false, &spam).is_none(), "cloud replies retain existing behavior");
         assert!(kept.trim().is_empty());
         assert!(runcmd::fenced_blocks(&kept).is_empty());
     }
 
     #[test]
-    fn qwen_command_batch_preserves_prose_non_shell_fences_and_cut_off_fences() {
+    fn local_command_batch_preserves_prose_non_shell_fences_and_cut_off_fences() {
         let reply = "Before.\r\n```rust\r\nfn main() {}\r\n```\r\n```shell\r\nls\r\n```\r\nMiddle.\n```text\nexample\n```\n```zsh\nwhoami\n```\n```bash\nincomplete";
-        let (kept, count) = hold_qwen_command_batch(reply).unwrap();
+        let (kept, count) = hold_local_command_batch(true, reply).unwrap();
         assert_eq!(count, 2);
         assert_eq!(kept, "Before.\r\n```rust\r\nfn main() {}\r\n```\r\nMiddle.\n```text\nexample\n```\n```bash\nincomplete");
         assert!(!runcmd::fenced_blocks(&kept).iter().any(|block| block.closed && runcmd::shell_for(&block.lang).is_some()));
     }
 
     #[test]
-    fn qwen_single_command_or_no_command_is_unchanged() {
-        assert_eq!(hold_qwen_command_batch("Plain text only."), None);
-        assert_eq!(hold_qwen_command_batch("```text\nexample\n```"), None);
-        assert_eq!(hold_qwen_command_batch("```bash\nls\n```\n```bash\nincomplete"), None);
+    fn local_single_command_or_no_command_is_unchanged() {
+        assert_eq!(hold_local_command_batch(true, "Plain text only."), None);
+        assert_eq!(hold_local_command_batch(true, "```text\nexample\n```"), None);
+        assert_eq!(hold_local_command_batch(true, "```bash\nls\n```\n```bash\nincomplete"), None);
+    }
+
+    #[test]
+    fn bare_local_requests_are_held_without_changing_real_questions_or_examples() {
+        let reply = "REQUEST: Approve!\nREQUEST:\nrequest: yes?\nREQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.";
+        let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(kept, "REQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.");
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test?", "[HUMAN_ONLY] Install the driver?"]);
+        assert!(hold_bare_local_requests(false, reply).is_none());
+        assert!(hold_bare_local_requests(true, "REQUEST: Approve the installation?").is_none());
     }
 
     #[test]

@@ -687,14 +687,12 @@ async fn rule_book_check(entry: &CustomAi, data: &Path) -> String {
     }
 }
 
-/// Carries out `LOCAL_AI:` lines. `favourite` is the favourite local model: when a line switches
-/// it on, it is asked the rule-book check as it comes online.
+/// Carries out `LOCAL_AI:` lines. A running local model is asked the rule-book check when due.
 pub async fn act(
     directives: Vec<Directive>,
     by: &str,
     data: &Path,
     busy: &[String],
-    favourite: Option<&str>,
     stopped: &(dyn Fn() -> bool + Send + Sync),
 ) -> Vec<String> {
     let starting: Vec<String> = directives
@@ -758,11 +756,14 @@ pub async fn act(
                         let found = examine(&entry, data, true).await;
                         note.push('\n');
                         note.push_str(&found.report(std::env::consts::OS));
-                        // The favourite shows it has read the rules as it comes online.
+                        // Every local model shows it has read the rules as it comes online.
                         let dir = crate::rulebooks::library_dir(data);
-                        if found.runs() && favourite == Some(id.as_str()) && crate::rulebooks::check_due(&dir, &id) {
-                            note.push('\n');
-                            note.push_str(&rule_book_check(&entry, data).await);
+                        if found.runs() && !answering(busy, &id) {
+                            let _asking = crate::auto_power::global().busy(&id);
+                            if let Some(checked) = crate::rulebooks::confirm_online(&id, &dir).await {
+                                note.push('\n');
+                                note.push_str(&checked);
+                            }
                         }
                     } else if !force && matches!(&result, Ok(report) if report.short_by_mb.is_some()) {
                         note.push_str(&format!(
@@ -790,7 +791,7 @@ pub fn for_council(locals: &[(String, String)]) -> String {
          Consilium posts a \"Local AI check\" note saying what is wrong and how to fix it: help put it right, then verify. A line of its own in \
          your reply acts: `LOCAL_AI: check @id` tests that the model really answers and posts the result; `LOCAL_AI: start @id` switches it \
          on; `LOCAL_AI: force @id` starts it even when memory is short; `LOCAL_AI: stop @id` switches it off; `LOCAL_AI: rules @id` asks it the rule-book check and posts \
-         how it answered (the favourite gets it by itself when it comes online); `LOCAL_AI: cleanup` frees memory \
+         how it answered (local models get it by themselves when they come online and the check is due); `LOCAL_AI: cleanup` frees memory \
          held by idle local models and removes Consilium's leftover temporary files (it never closes the human's apps or deletes their files or \
          models). Installing software, pulling a model or deleting one changes the human's computer: post the exact command as a command box \
          or install request and say why.",
@@ -1027,11 +1028,11 @@ mod tests {
         let data = std::env::temp_dir().join(format!("consilium-health-act-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&data).unwrap();
         let lines = || vec![Directive::Start { id: "health-test-none".into(), force: true }, Directive::Cleanup];
-        let notes = act(lines(), "GPT", &data, &[], None, &|| false).await;
+        let notes = act(lines(), "GPT", &data, &[], &|| false).await;
         assert_eq!(notes.len(), 2);
         assert!(notes[0].starts_with("GPT asked for a clean-up.\nLocal AI clean-up") && notes[1].contains("@health-test-none is not a local model"), "{notes:?}");
-        assert!(act(lines(), "GPT", &data, &[], None, &|| true).await.is_empty());
-        let asked = act(vec![Directive::Rules("health-test-none".into())], "GPT", &data, &[], None, &|| false).await;
+        assert!(act(lines(), "GPT", &data, &[], &|| true).await.is_empty());
+        let asked = act(vec![Directive::Rules("health-test-none".into())], "GPT", &data, &[], &|| false).await;
         assert!(asked[0].contains("@health-test-none is not a local model"), "{asked:?}");
         std::fs::remove_dir_all(data).unwrap();
         // Registry names are compared as Ollama writes them.

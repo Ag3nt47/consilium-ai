@@ -1,6 +1,6 @@
-//! Chats where the human turned on "Auto-run this chat" after its warning: every command box an
-//! AI of this council posts there runs without a click, risky, admin and install ones included (see
-//! `auto_run_commands` in lib.rs). Saved per conversation in `auto-run.json` in the data folder, so it
+//! Chats where the human turned on "Auto-run this chat" after its warning. Cloud command boxes
+//! run without a click, while local models' risky, administrator, install and publishing boxes
+//! wait for review (see `auto_run_commands` in lib.rs). Saved per conversation in `auto-run.json` in the data folder, so it
 //! never carries over to another chat and every new chat starts with it off.
 
 use std::collections::BTreeSet;

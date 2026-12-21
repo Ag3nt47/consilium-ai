@@ -219,7 +219,7 @@ export interface RuleBooksOverview {
   audience: RuleBookAudience;
   depth: RuleBookDepth;
   books: RuleBook[];
-  /** The favourite local AI, which is asked the rule-book check: its id and name. */
+  /** The favourite local AI for a manual rule-book check: its id and name. */
   favourite: [string, string] | null;
 }
 

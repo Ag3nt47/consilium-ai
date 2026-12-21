@@ -1,14 +1,14 @@
-# Qwen Coder reliability
+# Local AI reliability
 
-Keep Qwen's replies, approvals and command boxes tied to its actual assigned work.
-Keywords: qwen, qwen coder, local agent, command box, branch, approval, request, duplicate
+Keep local model replies, approvals and command boxes tied to their actual assigned work.
+Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, request, duplicate
 
 ## Checklist
 
 - Follow the latest FOCUS or a task you own or explicitly claimed on the board. Otherwise wait; no command or REQUEST.
 - Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands.
 - Check the current worktree before changing branches. Use only your own approved task branch.
-- Post exactly one shell command box per reply. Consilium holds a multi-box batch in full. Wait for its receipt; never resend a denial, reuse completed output, and rerun tests only after a change or new request.
+- Use at most one executable shell command box per reply. Consilium holds a multi-box batch in full. Wait for its receipt; never resend a denial, reuse completed output, and rerun tests only after a change or new request.
 - REQUEST: only for one essential human decision, with a specific yes-or-no question and reason. Never send a bare approval.
 - Use BEYOND: once with the real task and missing capability when blocked. Stop after a verified result.
 

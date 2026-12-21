@@ -354,6 +354,14 @@ fn request_denied(events_after: &[Event], e: &Event) -> bool {
 /// run here and have neither run nor been denied (a running one counts too): `(event id, index)`.
 /// Skips boxes whose message asked a REQUEST that the human later Denied.
 pub fn waiting_boxes(events: &[Event], from: usize, now: u64, max_age: u64) -> Vec<(String, usize)> {
+    waiting_boxes_where(events, from, now, max_age, |_, _, _| true)
+}
+
+/// Catch-up shares the normal pending-box parser but can limit which boxes may run automatically.
+pub(crate) fn waiting_boxes_where(
+    events: &[Event], from: usize, now: u64, max_age: u64,
+    mut eligible: impl FnMut(&Event, &[crate::runcmd::Block], &crate::runcmd::Block) -> bool,
+) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     for (idx, e) in events.iter().enumerate().skip(from) {
         if e.kind != "message" || e.sender == "human" || e.sender == CONSILIUM || e.via.is_some() {
@@ -365,8 +373,9 @@ pub fn waiting_boxes(events: &[Event], from: usize, now: u64, max_age: u64) -> V
         if request_denied(&events[idx + 1..], e) {
             continue;
         }
-        for (i, b) in crate::runcmd::fenced_blocks(&e.text).iter().enumerate() {
-            if b.closed && crate::runcmd::check(b).is_ok() && !crate::runcmd::handled(events, &e.id, i) {
+        let blocks = crate::runcmd::fenced_blocks(&e.text);
+        for (i, b) in blocks.iter().enumerate() {
+            if b.closed && eligible(e, &blocks, b) && crate::runcmd::check(b).is_ok() && !crate::runcmd::handled(events, &e.id, i) {
                 out.push((e.id.clone(), i));
             }
         }

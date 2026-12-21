@@ -102,6 +102,11 @@ pub fn shell_for(lang: &str) -> Option<Shell> {
     }
 }
 
+/// A closed shell fence can be offered as a command box; a cut-off or non-shell fence cannot.
+pub(crate) fn closed_shell_box(block: &Block) -> bool {
+    block.closed && shell_for(&block.lang).is_some()
+}
+
 /// The reference line that ties the human's Ran/Denied message to one block.
 pub fn reference(event_id: &str, index: usize) -> String {
     format!("(command ref {event_id}#{index})")
@@ -410,6 +415,10 @@ pub fn check(block: &Block) -> Result<(), String> {
 /// only runs once someone has looked at it. Each command is read on its own, so text that merely
 /// mentions one (`echo "rm -rf"`, `grep rm`) doesn't count.
 pub fn risky(code: &str) -> Option<&'static str> {
+    risky_with_publish_policy(code, false)
+}
+
+fn risky_with_publish_policy(code: &str, hold_publish: bool) -> Option<&'static str> {
     let code = strip_prompts(code).to_ascii_lowercase();
     // Downloading a script and running it at once: nothing to look at before it runs.
     for line in code.lines() {
@@ -438,6 +447,9 @@ pub fn risky(code: &str) -> Option<&'static str> {
             }
             "find" if has("-delete") || args.windows(2).any(|w| w[0] == "-exec" && matches!(w[1], "rm" | "rmdir")) => {
                 Some("it deletes the files it finds")
+            }
+            "git" if hold_publish && (args.first() == Some(&"push") || args.first().is_some_and(|arg| arg.starts_with('-')) && has("push")) => {
+                Some("it publishes Git commits or refs")
             }
             "git" => match args.first().copied() {
                 Some("reset") if has("--hard") || has("--merge") || has("--keep") => Some("it throws away uncommitted work (git reset --hard)"),
@@ -537,7 +549,16 @@ fn holds_keys(path: &str) -> bool {
 /// administrator boundary or installs software onto the computer: those keep their own one-command
 /// approval, so "Always run" never widens what a Full-capacity AI could already do itself.
 pub fn auto_runnable(block: &Block) -> bool {
-    if check(block).is_err() || without_sudo(&block.code).is_some() || risky(&block.code).is_some() {
+    auto_runnable_with_publish_policy(block, false)
+}
+
+/// Local models leave publishing to human or cloud review even when their chat uses Auto-run.
+pub(crate) fn local_auto_runnable(block: &Block) -> bool {
+    auto_runnable_with_publish_policy(block, true)
+}
+
+fn auto_runnable_with_publish_policy(block: &Block, hold_publish: bool) -> bool {
+    if check(block).is_err() || without_sudo(&block.code).is_some() || risky_with_publish_policy(&block.code, hold_publish).is_some() {
         return false;
     }
     let code = strip_prompts(&block.code);
@@ -1173,6 +1194,18 @@ mod tests {
         // A box written for another system's shell can't run here, so it never runs on its own.
         let foreign = if cfg!(windows) { "bash" } else { "cmd" };
         assert!(!auto_runnable(&block(foreign, "git status")));
+    }
+
+    #[test]
+    fn local_auto_run_holds_publishing_risky_admin_and_install_commands() {
+        let native = if cfg!(windows) { "powershell" } else { "bash" };
+        let block = |code: &str| Block { lang: native.into(), code: code.into(), closed: true };
+        assert!(local_auto_runnable(&block("git status --short")));
+        assert!(auto_runnable(&block("git push origin work")), "cloud Always-run behavior is unchanged");
+        for code in ["git push origin work", "git -C repo push origin work", "git push --force", "rm -rf build", "sudo ls /", "npm install --global tool"] {
+            assert!(!local_auto_runnable(&block(code)), "local command waits for review: {code}");
+        }
+        assert!(local_auto_runnable(&block("echo git push is for review")));
     }
 
     #[test]

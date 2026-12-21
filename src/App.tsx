@@ -5426,9 +5426,9 @@ export default function App() {
             <div className="autorun-dialog">
               <h3>Turn on Auto-run and auto-approve?</h3>
               <p>
-                Every command box an AI posts in this chat will run right away, without asking. That includes
-                commands that delete or overwrite files, rewrite git history, install or uninstall software,
-                stop programs or need admin rights (your computer still shows its own password prompt).
+                Cloud AI command boxes in this chat will run right away, including commands that delete files,
+                rewrite git history, install software or need admin rights. Active local AIs can automatically run
+                ordinary commands; risky commands, Git pushes, installs and administrator actions wait for review.
               </p>
               <p>
                 With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
@@ -5436,7 +5436,7 @@ export default function App() {
               </p>
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
-                reads, and it will run without you seeing it first. Only this chat is affected: every new chat
+                reads, and eligible commands can run without you seeing them first. Only this chat is affected: every new chat
                 starts with auto-run off. Turn it off any time with the red Auto-run button above the message box.
               </p>
               <div className="autorun-buttons">
@@ -5785,7 +5785,7 @@ export default function App() {
                 className="btn small autorun-off"
                 aria-pressed={false}
                 onClick={() => setAutoRunAsk({})}
-                title="Auto-run is off in this chat. Click to run every command box here without asking and have Consilium approve ordinary requests for you, after a warning."
+                title="Auto-run is off in this chat. Click to turn on automatic eligible commands and ordinary request approvals, after a warning. Local risky and Git-publishing commands still wait for review."
               >
                 Auto-run / auto-approve off · turn on
               </button>
@@ -6261,7 +6261,7 @@ export default function App() {
             </label>
             <p className="muted small">
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
-              Commands that need admin rights or install software, and ones Consilium refuses, still ask.
+              Risky, administrator and install commands still wait for review. Local AI Git pushes wait too.
             </p>
             <label className="toggle">
               <input

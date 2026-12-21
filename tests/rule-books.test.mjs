@@ -74,18 +74,18 @@ test("every Rule books action reaches the app, and the browser demo answers it",
   assert.match(lib, /rulebooks::save\(&rulebooks::library_dir\(&state\.engine\.data\), name\.trim\(\), &text, "you"\)/);
 });
 
-test("the favourite local AI is asked the rule-book check wherever it comes online", () => {
+test("every local AI is asked the rule-book check wherever it comes online", () => {
   const lib = read("src-tauri/src/lib.rs");
   const council = read("src-tauri/src/council.rs");
   const health = read("src-tauri/src/local_health.rs");
   const engine = read("src-tauri/src/engine.rs");
   // Switched on by the person.
-  assert.match(lib, /let favourite = state\.engine\.config\.get\(\)\.local_ai_favorite\.as_deref\(\) == Some\(id\.as_str\(\)\);[\s\S]{0,500}rulebooks::confirm_online\(&id, &dir\)\.await/);
+  assert.match(lib, /if matches!\(&result, Ok\(report\) if report\.state == "on"\) \{[\s\S]{0,500}rulebooks::confirm_online\(&id, &dir\)\.await/);
   // Switched on by Consilium when the cloud AIs cannot answer.
   assert.match(council, /s\.host\.auto_power\(\)\.claim\(a\.id\);\s+confirm_rule_books\(&s, a\);/);
-  assert.match(engine, /fn rulebook_check\([\s\S]{0,300}local_ai_favorite\.as_deref\(\) != Some\(agent\.id\)/);
+  assert.match(engine, /fn rulebook_check\([\s\S]{0,300}!agents::is_local\(agent\)/);
   // Switched on by a council member, and on request for any local model.
-  assert.match(health, /found\.runs\(\) && favourite == Some\(id\.as_str\(\)\) && crate::rulebooks::check_due\(&dir, &id\)/);
+  assert.match(health, /found\.runs\(\) && !answering\(busy, &id\)[\s\S]{0,240}crate::rulebooks::confirm_online\(&id, &dir\)\.await/);
   assert.match(health, /\("rules" \| "rulebooks" \| "rule-books", Some\(id\)\) => Directive::Rules\(id\)/);
   // The model is counted as at work while it is asked, so nothing switches it off mid-answer.
   for (const source of [lib, engine, health]) assert.match(source, /let _asking = (crate::)?auto_power::global\(\)\.busy\(/);

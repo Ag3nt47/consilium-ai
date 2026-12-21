@@ -20,8 +20,8 @@
 //! shipped (`state.json` keeps a digest of that). A rule book the person changed is theirs: it is
 //! kept, marked as edited, and `restore` brings the shipped text back.
 //!
-//! `confirm` is the check a favourite local AI gets when it comes online: it is given the core
-//! rules and asked the questions in the `## Check` part of the `core` rule book, and `Checked::note`
+//! `confirm` is the check each local AI gets when it comes online: it is given the core
+//! and local reliability rules and their `## Check` questions, and `Checked::note`
 //! is what Consilium posts about its answers.
 
 use crate::customai::CustomAi;
@@ -36,7 +36,8 @@ use std::time::{Duration, Instant};
 pub const CORE: &str = "core";
 /// The rule book a reasoning model gets beside the core one.
 const VERIFY: &str = "verify";
-const QWEN_RELIABILITY: &str = "qwen-reliability";
+const LOCAL_RELIABILITY: &str = "local-reliability";
+const LEGACY_QWEN_RELIABILITY: &str = "qwen-reliability";
 const STATE_FILE: &str = "state.json";
 /// The most of the core checklist that goes into a prompt (about 400 tokens).
 const CORE_CHARS: usize = 1_600;
@@ -71,9 +72,9 @@ const BUILT_IN: &[(&str, &str)] = &[
     book!("git-github-ci"),
     book!("guardrails"),
     book!("inference-hardware"),
+    book!("local-reliability"),
     book!("memory-bank"),
     book!("product-legal-docs"),
-    book!("qwen-reliability"),
     book!("security"),
     book!("tools-and-mcp"),
     book!("verify"),
@@ -95,10 +96,10 @@ pub enum Audience {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Depth {
-    /// Decided from the size of the model.
+    /// Decided from the size of the model after the always-on checklists.
     #[default]
     Auto,
-    /// The core checklist only.
+    /// The core and local reliability checklists only.
     Core,
     /// The core checklist and the rule books the request is about, whatever the model's size.
     Matched,
@@ -202,7 +203,12 @@ fn write(dir: &Path, name: &str, text: &str) -> Result<(), String> {
 fn seed(dir: &Path) {
     let _guard = lock();
     let mut state = load_state(dir);
-    let mut changed = false;
+    // A previous preview may have an explicit Qwen reliability opt-out. Preserve it on the
+    // first generic seed without deleting or overwriting any older custom rule-book file.
+    let mut changed = !file(dir, LOCAL_RELIABILITY).is_file()
+        && !state.shipped.contains_key(LOCAL_RELIABILITY)
+        && state.off.contains(LEGACY_QWEN_RELIABILITY)
+        && state.off.insert(LOCAL_RELIABILITY.into());
     for (name, text) in BUILT_IN {
         let want = digest(text);
         let have = std::fs::read_to_string(file(dir, name)).ok().map(|have| digest(&have));
@@ -278,7 +284,7 @@ fn title(text: &str, name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// A question of the check a favourite local AI gets, and the words a right answer uses.
+/// A question of the check each local AI gets, and the words a right answer uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Question {
     pub ask: String,
@@ -328,9 +334,9 @@ fn names_on_disk(dir: &Path) -> Vec<String> {
 
 fn describe(name: &str, text: &str, state: &State) -> Book {
     let rules = checklist(text);
-    let always = name == CORE;
+    let always = name == CORE || name == LOCAL_RELIABILITY;
     let checklist_chars: usize = rules.iter().map(|rule| rule.chars().count() + 1).sum();
-    let limit = if always { CORE_CHARS } else { MINI_CHARS };
+    let limit = if name == CORE { CORE_CHARS } else { MINI_CHARS };
     let keywords = crate::skills::keywords(text);
     let mut notes = Vec::new();
     if rules.is_empty() {
@@ -560,27 +566,18 @@ fn read_command(dir: &Path, os: &str) -> String {
     }
 }
 
-fn qwen_book<'a>(all: &'a [(Book, String)], model: &str) -> Option<&'a (Book, String)> {
-    if model.to_ascii_lowercase().contains("qwen") {
-        all.iter().find(|(book, _)| book.name == QWEN_RELIABILITY)
-    } else {
-        None
-    }
-}
-
-/// The part of a local AI's instructions that holds the rules: the core checklist, the Qwen checklist, the checklist
-/// of the rule books `request` is about when `model` is big enough for them, and how to read a
-/// whole rule book. Empty when rule books are off.
+/// The local model's always-on core and reliability checklists, followed by any request-matched
+/// checklists appropriate for its size. Empty when rule books are off.
 pub fn for_local(dir: &Path, os: &str, request: Option<&str>, model: &str) -> String {
     let state = load_state(dir);
     if state.audience == Audience::Off {
         return String::new();
     }
     let all: Vec<(Book, String)> = books(dir, &state).into_iter().filter(|(book, _)| book.on).collect();
-    let core = all.iter().find(|(book, _)| book.always).map(|(_, text)| fitted(&checklist(text), CORE_CHARS)).unwrap_or_default();
-    let qwen = qwen_book(&all, model);
+    let core = all.iter().find(|(book, _)| book.name == CORE).map(|(_, text)| fitted(&checklist(text), CORE_CHARS)).unwrap_or_default();
+    let reliability = all.iter().find(|(book, _)| book.name == LOCAL_RELIABILITY);
     let others: Vec<&(Book, String)> = all.iter()
-        .filter(|(book, _)| !book.always && book.name != QWEN_RELIABILITY).collect();
+        .filter(|(book, _)| !book.always && !(book.name == LEGACY_QWEN_RELIABILITY && state.shipped.contains_key(LEGACY_QWEN_RELIABILITY))).collect();
     let (count, verify_first) = minis(model, state.depth);
     let mut chosen: Vec<&(Book, String)> = Vec::new();
     if count > 0 {
@@ -609,13 +606,13 @@ pub fn for_local(dir: &Path, os: &str, request: Option<&str>, model: &str) -> St
         s.push_str("\n\nRULES (the human's rule books; they hold for everything you write)\n");
         s.push_str(&core);
     }
-    if let Some((book, text)) = qwen {
+    if let Some((book, text)) = reliability {
         let rules = fitted(&checklist(text), MINI_CHARS);
         if !rules.is_empty() {
             if s.is_empty() {
                 s.push_str("\n\nRULES (the human's rule books; they hold for everything you write)\n");
             }
-            s.push_str(&format!("Always for Qwen, from the `{}` rule book:\n{rules}", book.name));
+            s.push_str(&format!("Always for local AIs, from the `{}` rule book:\n{rules}", book.name));
         }
     }
     for (book, text) in &chosen {
@@ -656,7 +653,7 @@ pub fn for_cloud(dir: &Path, has_locals: bool) -> String {
     if state.audience == Audience::All {
         s.push_str("They hold for you too: follow `core.md`, and read the one for the area you are working in before you start. ");
     } else {
-        s.push_str("The local AIs get `core.md`'s checklist with every request, and the checklist of the rule book a request is about. ");
+        s.push_str("Local AIs get the enabled `core.md` and `local-reliability.md` checklists with every request, and additional matched rule books where appropriate. ");
     }
     s.push_str(
         "You may add and change rule books for the local AIs when you see them make the same mistake twice, or when the human \
@@ -831,7 +828,7 @@ impl Checked {
             );
         }
         let given = format!(
-            "It was given the core rules and told where the other {} rule books are, then asked {asked} questions about the rules; each answer is checked for the words a right answer uses.",
+            "It was given its rules and told where the other {} rule books are, then asked {asked} questions about the rules; each answer is checked for the words a right answer uses.",
             self.others
         );
         if self.passed() && right == asked {
@@ -848,7 +845,7 @@ impl Checked {
         }
         if !self.passed() {
             note.push_str(&format!(
-                "\nIt still gets the core rules with every request. Watch its first changes, or give it smaller tasks. Ask again with `LOCAL_AI: rules @{}`; the questions are in the `core` rule book (Settings, Rule books).",
+                "\nIt still gets the core rules with every request. Watch its first changes, or give it smaller tasks. Ask again with `LOCAL_AI: rules @{}`; the questions are in the rule books (Settings, Rule books).",
                 self.id
             ));
         }
@@ -934,14 +931,14 @@ pub fn grade(questions: &[Question], reply: &str) -> Vec<(Question, bool, String
 pub async fn confirm(entry: &CustomAi, dir: &Path) -> Result<Checked, String> {
     let state = load_state(dir);
     let all: Vec<(Book, String)> = books(dir, &state).into_iter().filter(|(book, _)| book.on).collect();
-    let core = all.iter().find(|(book, _)| book.always);
-    let others: Vec<String> = all.iter().filter(|(book, _)| !book.always).map(|(book, _)| book.name.clone()).collect();
+    let core = all.iter().find(|(book, _)| book.name == CORE);
+    let reliability = all.iter().find(|(book, _)| book.name == LOCAL_RELIABILITY).filter(|_| entry.local);
+    let others: Vec<String> = all.iter().filter(|(book, _)| !book.always || book.name == LOCAL_RELIABILITY && reliability.is_none()).map(|(book, _)| book.name.clone()).collect();
     let mut asked = core.map(|(_, text)| questions(text)).unwrap_or_default();
     let mut result = Checked { id: entry.id.clone(), name: entry.name.clone(), others: others.len(), answers: Vec::new() };
     let Some((_, core)) = core.filter(|_| !asked.is_empty()) else { return Ok(result) };
     let mut rules = fitted(&checklist(core), CORE_CHARS);
-    let model = if entry.model.is_empty() { &entry.name } else { &entry.model };
-    if let Some((_, text)) = qwen_book(&all, model) {
+    if let Some((_, text)) = reliability {
         rules.push_str(&fitted(&checklist(text), MINI_CHARS));
         asked.extend(questions(text));
     }
@@ -1065,6 +1062,25 @@ mod tests {
     }
 
     #[test]
+    fn local_reliability_preserves_a_legacy_opt_out_and_custom_file() {
+        let dir = tmp();
+        let legacy = "# My Qwen rules\n\nCustom.\nKeywords: qwen\n\n## Checklist\n\n- My custom rule.\n";
+        std::fs::write(file(&dir, LEGACY_QWEN_RELIABILITY), legacy).unwrap();
+        let mut state = State::default();
+        state.off.insert(LEGACY_QWEN_RELIABILITY.into());
+        save_state(&dir, &state).unwrap();
+        seed(&dir);
+        assert_eq!(std::fs::read_to_string(file(&dir, LEGACY_QWEN_RELIABILITY)).unwrap(), legacy);
+        assert!(load_state(&dir).off.contains(LOCAL_RELIABILITY));
+        assert!(!for_local(&dir, "linux", None, "phi4-mini:3.8b").contains("`local-reliability`"));
+        set_on(&dir, LOCAL_RELIABILITY, true).unwrap();
+        std::fs::remove_file(file(&dir, LOCAL_RELIABILITY)).unwrap();
+        seed(&dir);
+        assert!(for_local(&dir, "linux", None, "phi4-mini:3.8b").contains("Always for local AIs"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn rule_books_are_added_changed_switched_and_deleted_by_name() {
         let data = tmp();
         let dir = ensure(&data);
@@ -1119,14 +1135,15 @@ mod tests {
         let small = for_local(&dir, "linux", Some(request), "phi4-mini:3.8b");
         assert!(small.starts_with("\n\nRULES (the human's rule books; they hold for everything you write)\n- Read the lines you will change"), "{small}");
         assert!(!small.contains("For this request") && !small.contains("Rule books:"), "a small model gets the core rules and nothing to go and read");
-        assert!(small.chars().count() < 1_500, "{}", small.chars().count());
+        assert!(small.contains("Always for local AIs, from the `local-reliability` rule book:"));
+        assert!(small.chars().count() < 2_400, "{}", small.chars().count());
 
         let coder = for_local(&dir, "linux", Some(request), "qwen2.5-coder:7b");
         assert!(coder.contains("For this request, from the `security` rule book:\n- Queries take parameters"), "{coder}");
         assert_eq!(coder.matches("For this request, from").count(), 1);
         assert!(coder.contains("Use cat in a bash box with the full path of the listed .md file") && coder.contains("Rule books: agent-modes, agent-workflow,"), "{coder}");
         assert!(!coder.contains("NAME.md"), "{coder}");
-        assert!(coder.contains("Always for Qwen, from the `qwen-reliability` rule book:"));
+        assert!(coder.contains("Always for local AIs, from the `local-reliability` rule book:"));
         assert!(coder.chars().count() < 4_300, "{}", coder.chars().count());
 
         let big = for_local(&dir, "linux", Some("Add a React component for the login form with a test"), "qwen2.5-coder:32b");
@@ -1141,7 +1158,7 @@ mod tests {
         // Nothing to match: the core rules and where the rest are.
         let idle = for_local(&dir, "windows", None, "qwen2.5-coder:7b");
         assert!(!idle.contains("For this request") && idle.contains("Use Get-Content -Raw in a powershell box"), "{idle}");
-        assert!(idle.contains("Always for Qwen, from the `qwen-reliability` rule book:"));
+        assert!(idle.contains("Always for local AIs, from the `local-reliability` rule book:"));
         assert!(!idle.contains("NAME.md"));
 
         // A rule book that is switched off reaches nobody, and neither does anything when all are.
@@ -1149,15 +1166,20 @@ mod tests {
         let without = for_local(&dir, "linux", Some(request), "qwen2.5-coder:7b");
         assert!(!without.contains("`security` rule book") && !without.contains(", security,"), "{without}");
         set_on(&dir, CORE, false).unwrap();
-        assert!(!for_local(&dir, "linux", Some(request), "phi4-mini:3.8b").contains("RULES"));
+        let reliability_only = for_local(&dir, "linux", Some(request), "phi4-mini:3.8b");
+        assert!(reliability_only.contains("Always for local AIs, from the `local-reliability` rule book:"));
+        assert!(!reliability_only.contains("Read the lines you will change"));
         set_depth(&dir, Depth::Core).unwrap();
         set_on(&dir, CORE, true).unwrap();
-        let core_qwen = for_local(&dir, "linux", Some(request), "qwen2.5-coder:32b");
-        assert!(!core_qwen.contains("For this request"));
-        assert!(core_qwen.contains("Always for Qwen, from the `qwen-reliability` rule book:"));
-        assert!(!for_local(&dir, "linux", Some("Qwen branch request"), "phi4-mini:3.8b").contains("`qwen-reliability`"));
-        set_on(&dir, QWEN_RELIABILITY, false).unwrap();
-        assert!(!for_local(&dir, "linux", Some(request), "qwen2.5-coder:7b").contains("`qwen-reliability`"));
+        for model in ["qwen2.5-coder:32b", "llama3:8b", "phi4-mini:3.8b"] {
+            let core_only = for_local(&dir, "linux", Some(request), model);
+            assert!(!core_only.contains("For this request"));
+            assert!(core_only.contains("Always for local AIs, from the `local-reliability` rule book:"));
+        }
+        set_on(&dir, LOCAL_RELIABILITY, false).unwrap();
+        let opted_out = for_local(&dir, "linux", Some(request), "phi4-mini:3.8b");
+        assert!(!opted_out.contains("`local-reliability`"));
+        assert!(opted_out.chars().count() < 1_500, "{}", opted_out.chars().count());
         set_audience(&dir, Audience::Off).unwrap();
         assert_eq!(for_local(&dir, "linux", Some(request), "qwen2.5-coder:32b"), "");
         assert_eq!(for_cloud(&dir, true), "");
@@ -1260,7 +1282,7 @@ mod tests {
         assert!(all.passed());
         assert_eq!(
             all.note(),
-            "\u{2605} Qwen Coder is online and passed the rule-book check (5 of 5). It was given the core rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses."
+            "\u{2605} Qwen Coder is online and passed the rule-book check (5 of 5). It was given its rules and told where the other 14 rule books are, then asked 5 questions about the rules; each answer is checked for the words a right answer uses."
         );
         let mut one_miss = grade(&asked, good);
         one_miss[1] = (asked[1].clone(), false, "Try it.".into());
@@ -1272,7 +1294,7 @@ mod tests {
         let note = failed.note();
         assert!(note.starts_with("\u{2605} Qwen Coder is online but did not pass the rule-book check (0 of 5)."), "{note}");
         assert!(note.contains("- You have just changed a function. What do you do next? It said: (no answer)"));
-        assert!(note.ends_with("Ask again with `LOCAL_AI: rules @qwen`; the questions are in the `core` rule book (Settings, Rule books)."));
+        assert!(note.ends_with("Ask again with `LOCAL_AI: rules @qwen`; the questions are in the rule books (Settings, Rule books)."));
         assert!(checked(Vec::new()).note().contains("was not run: the `core` rule book has no questions under `## Check`"));
     }
 
@@ -1309,7 +1331,7 @@ mod tests {
     }
 
     fn entry(id: &str, base_url: String) -> CustomAi {
-        CustomAi { id: id.into(), name: "Qwen Coder".into(), base_url, model: "qwen2.5-coder:7b".into(), local: true, host: None, launcher: None }
+        CustomAi { id: id.into(), name: "Phi Mini".into(), base_url, model: "phi4-mini:3.8b".into(), local: true, host: None, launcher: None }
     }
 
     #[tokio::test]
@@ -1320,7 +1342,7 @@ mod tests {
         let id = format!("rules-test-{}", uuid::Uuid::new_v4());
         assert!(check_due(&dir, &id));
         let passed = confirm(&entry(&id, server("200 OK", GOOD).await), &dir).await.unwrap();
-        assert!(passed.passed() && passed.right() == 7 && passed.others == BUILT_IN.len() - 1, "{passed:?}");
+        assert!(passed.passed() && passed.right() == 7 && passed.others == BUILT_IN.len() - 2, "{passed:?}");
         assert!(passed.answers[5].0.ask.contains("no assigned task"));
         assert!(passed.answers[6].0.ask.contains("not returned a result"));
         assert!(!check_due(&dir, &id), "it passed on these rules a moment ago");
