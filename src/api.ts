@@ -270,7 +270,8 @@ export type TaskOp =
   | { op: "reopen"; task: string }
   | { op: "priority"; task: string; priority: TaskPriority }
   | { op: "effort"; task: string; effort: TaskEffort }
-  | { op: "drop"; task: string };
+  | { op: "drop"; task: string }
+  | { op: "merge"; task: string; into: string };
 
 export type Sender = "human" | "gpt" | "claude" | string;
 

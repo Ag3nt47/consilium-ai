@@ -1075,7 +1075,7 @@ fn successful_command_output(event: &Event) -> Option<(&str, &str, &str)> {
     receipt.0.contains("(exit 0, succeeded, ").then_some(receipt)
 }
 
-fn command_output(event: &Event) -> Option<(&str, &str, &str)> {
+pub(crate) fn command_output(event: &Event) -> Option<(&str, &str, &str)> {
     if event.kind != "message" || event.sender != "human" || !event.attachments.is_empty() {
         return None;
     }

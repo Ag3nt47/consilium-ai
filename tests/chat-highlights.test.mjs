@@ -192,6 +192,10 @@ test("parseTaskLine classifies task taking, handoff, completion, blockers, and o
     arg: "#5",
   });
 
+  assert.deepEqual(parseTaskLine("TASK: merge #5 into #1"), {
+    kind: "merge", badge: "MERGE", verb: "merge", arg: "#5 into #1",
+  });
+  assert.equal(parseTaskLine("TASK: merge #5"), null);
   assert.equal(parseTaskLine("TASK: assign #1 to @claude"), null);
   assert.equal(parseTaskLine("TASK: unknown #1"), null);
   assert.equal(parseTaskLine("TASK: take   "), null);

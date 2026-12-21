@@ -110,6 +110,8 @@ pub struct Focus {
     seen: HashSet<String>,
     /// The newest of them, for the brief.
     recent: Vec<String>,
+    /// Bounded evidence from this model's newest actual command receipt for the request.
+    latest_receipt: Option<String>,
     /// What this AI has already said about this request, for telling a message sent twice.
     said: HashSet<String>,
     /// The command of this AI that has failed most often for this request without passing since.
@@ -303,17 +305,26 @@ fn said(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Actual sends address the selected AI, while `consilium say` adds an unaddressed progress
+/// message. Once a model has a targeted assignment, an unaddressed note is context for that
+/// assignment. Older journals without recipient metadata still have their broadcast fallback.
+fn focus_index(events: &[Event], me: &str) -> Option<usize> {
+    events.iter().rposition(|event| addressed_to(event, me) && (event.sender != "human"
+        || event.to.iter().any(|id| id == me) || prompt::mentioned_agents(&event.text).iter().any(|id| id == me)))
+        .or_else(|| events.iter().rposition(|event| addressed_to(event, me)))
+}
+
 /// The request this AI is answering and what it has done about it, or None when nobody has
 /// asked it for anything.
 pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
-    let at = events.iter().rposition(|e| addressed_to(e, me))?;
+    let at = focus_index(events, me)?;
     let asked = &events[at];
     let task = asked.text.trim().to_string();
     // Only the request right before it: an older one was answered and is no longer the job.
     let earlier = (task.chars().count() <= FOLLOW_UP_CHARS)
-        .then(|| events[..at].iter().rev().find(|e| addressed_to(e, me)))
+        .then(|| focus_index(&events[..at], me))
         .flatten()
-        .map(|e| e.text.trim().to_string())
+        .map(|index| events[index].text.trim().to_string())
         .filter(|before| before.chars().count() > FOLLOW_UP_CHARS);
     let from = if asked.sender == "human" { "the human".to_string() } else { prompt::label(&asked.sender) };
     let round_note = format!("{} (", crate::autocontinue::PREFIX);
@@ -322,7 +333,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         .any(|e| e.sender == crate::council::CONSILIUM && e.via.is_none() && e.text.starts_with(&round_note));
     let mut focus = Focus {
         task, from, earlier, continuing, can_act,
-        acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), said: HashSet::new(), stuck: None,
+        acted: false, looks: 0, seen: HashSet::new(), recent: Vec::new(), latest_receipt: None, said: HashSet::new(), stuck: None,
         failed_checks: Vec::new(), checked_clean: false,
         mode: Mode::Code, failed: false,
     };
@@ -332,6 +343,7 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     let mut failing: Vec<Stuck> = Vec::new();
     // Those of them that are Consilium's own checks.
     let mut checks: HashSet<String> = HashSet::new();
+    let mut own_references = HashSet::new();
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
         // What was handed over is no longer this model's to count.
@@ -363,7 +375,9 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
         }
         for (index, block) in runcmd::fenced_blocks(&e.text).iter().enumerate() {
             let Some(step) = step_of(block) else { continue };
-            let Some(failed) = ran.get(runcmd::reference(&e.id, index).as_str()) else { continue };
+            let reference = runcmd::reference(&e.id, index);
+            let Some(failed) = ran.get(reference.as_str()) else { continue };
+            own_references.insert(reference);
             match step {
                 Step::Act => {
                     focus.acted = true;
@@ -397,6 +411,11 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             }
         }
     }
+    focus.latest_receipt = events[at + 1..].iter().rev().find_map(|event| {
+        let (header, output, reference) = prompt::command_output(event)?;
+        if !own_references.contains(reference) { return None; }
+        Some(format!("{} {}", clipped(header, 150), clipped(&crate::redact::scrub(output), 280)))
+    });
     focus.failed_checks = failing.iter().filter(|stuck| checks.contains(&stuck.command)).map(|stuck| (stuck.command.clone(), stuck.times)).collect();
     // The one that failed most; of equals, the latest.
     focus.stuck = failing.into_iter().filter(|stuck| stuck.times >= RETRY_WARN).rev().max_by_key(|stuck| stuck.times);
@@ -407,6 +426,25 @@ impl Focus {
     /// Everything the human or another AI asked for here, lowercase, for matching by word.
     pub fn topic(&self) -> String {
         format!("{} {}", self.task, self.earlier.as_deref().unwrap_or_default()).to_lowercase()
+    }
+
+    /// A direct local assignment naming an existing task should only receive that task's board
+    /// context. Automatic work rounds continue to use the whole eligible backlog.
+    pub fn explicit_task_numbers(&self) -> HashSet<u32> {
+        let mut numbers = HashSet::new();
+        if self.continuing { return numbers; }
+        let mut after_task = false;
+        for word in self.intent().split_whitespace() {
+            let word = word.trim_matches(|ch: char| ch != '#' && !ch.is_alphanumeric());
+            if after_task {
+                if let Some(number) = word.strip_prefix('#').and_then(|n| n.parse::<u32>().ok()) {
+                    numbers.insert(number);
+                    continue;
+                }
+            }
+            after_task = matches!(word, "task" | "tasks");
+        }
+        numbers
     }
 
     /// Consilium started this round by itself, for the tasks still open on the board.
@@ -464,6 +502,18 @@ impl Focus {
             "list files", "file tree", "directory tree", "look around", "look through", "what is in", "what's in",
             "scan the", "map the", "map of",
         ])
+    }
+
+    /// A recursive file lookup is redundant when the assigned request already names the path.
+    fn redundant_file_search(&self, command: &str) -> bool {
+        let command = command.to_ascii_lowercase();
+        let recursive_listing = (command.contains("get-childitem") || command.starts_with("gci ")) && command.contains("-rec");
+        recursive_listing && self.intent().split_whitespace().any(|word| {
+            let path = word.trim_matches(|ch: char| matches!(ch, '`' | '\'' | '"' | ',' | ';' | '(' | ')'));
+            let Some((_, filename)) = path.rsplit_once(['/', '\\']) else { return false; };
+            let filename = filename.trim_end_matches('.');
+            filename.contains('.') && command.contains(filename)
+        })
     }
 
     /// The request itself asks to be asked.
@@ -554,6 +604,9 @@ request is finished, carry on with one task that is yours, or take one nobody ow
         } else if self.looks > 0 {
             s.push_str("\n- Use the command output above for your next step; don't run the same command again.");
         }
+        if let Some(receipt) = &self.latest_receipt {
+            s.push_str(&format!("\n- Your latest actual command receipt for this request: {receipt}\nReport what the receipt confirms, and state any remaining check. Future intentions are not evidence."));
+        }
         match &self.stuck {
             Some(stuck) if stuck.times >= RETRY_CAP => s.push_str(&format!(
                 "\n- `{}` has failed {} times for this request. That is the limit: do not try again. Write one line starting BEYOND: with the command and its error ({}), then go on to the next task if there is one.",
@@ -620,7 +673,7 @@ be run until something has been seen to fail.",
             return Some(Drift::Repeat(shown.to_string()));
         }
         if !self.wants_survey() {
-            if let Some((_, _, shown, _)) = looks.iter().find(|(_, survey, _, _)| *survey) {
+            if let Some((_, _, shown, _)) = looks.iter().find(|(_, survey, shown, _)| *survey || self.redundant_file_search(shown)) {
                 return Some(Drift::Survey(shown.to_string()));
             }
         }
@@ -798,10 +851,10 @@ be run until something has been seen to fail.",
                 continue;
             }
             changed |= matches!(step, Some(Step::Act));
-            let Some(Step::Look { keys, survey, .. }) = step else { continue };
+            let Some(Step::Look { keys, survey, shown }) = step else { continue };
             looked += 1;
             let repeat = !changed && self.repeats(keys);
-            let sweep = *survey && !self.wants_survey();
+            let sweep = (*survey || self.redundant_file_search(shown)) && !self.wants_survey();
             if repeat || sweep || (!acts && looked > self.look_limit()) {
                 held.push(index);
                 repeated |= repeat;
@@ -1558,7 +1611,7 @@ needs. Consilium passes it to a cloud AI, and you go on with the next task.
                 "\n\nWORKING ON THE PROJECT\nYou have no tools of your own. To read, change, build or test anything in {workspace}, \
 post one command alone in a ```{shell} box. It runs there {runs} and its output comes back to you as the next message. \
 A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
-- Find what the request names with one search and read only needed lines (use {read}). Never survey the whole project.\n\
+- Read the exact file path when it is supplied (use {read}). Search narrowly only when the file cannot be found. Never survey the whole project.\n\
 - Wait for each command receipt. Never repeat a denied box or copy examples; reuse completed output. Rerun tests only after a change or new request.\n\
 - Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
 Fix what fails before saying it is done.\n\
@@ -1733,6 +1786,22 @@ mod tests {
     }
 
     const TASK: &str = "Fix the off-by-one error in src/pager.rs so the last page is shown";
+
+    #[test]
+    fn targeted_task_survives_passive_notes_and_keeps_its_receipt() {
+        let mut assigned = ev("h1", "human", "Verify existing task #4703 using src-tauri/src/cli_updates.rs. Read only and report the result.");
+        assigned.to = vec!["qwen".into()];
+        let passive = ev("h2", "human", "Operator progress: voice upgrade migration is assigned elsewhere. Keep the Council informed.");
+        let command = ev("q1", "qwen", "```powershell\nGet-Content src-tauri/src/cli_updates.rs\n```");
+        let receipt = ev("r1", "human", "Ran command from Qwen's message (exit 0, succeeded, 1.0 s):\n```text\nfn safe_to_interrupt()\n```\n(command ref q1#0)");
+        let focus = focus(&[assigned, command, receipt, passive], "qwen", true).unwrap();
+        assert_eq!(focus.explicit_task_numbers(), HashSet::from([4703]));
+        assert!(focus.brief().contains("safe_to_interrupt"));
+        assert!(focus.brief().contains("task #4703"));
+        assert!(!focus.brief().contains("voice upgrade migration"));
+        let recursive = "```powershell\nGet-ChildItem -Path . -Recurse -Include cli_updates.rs | Select-Object -First 1\n```";
+        assert!(matches!(focus.review(recursive), Some(Drift::Survey(_))));
+    }
 
     #[test]
     fn the_request_is_the_newest_message_that_gives_this_ai_work() {

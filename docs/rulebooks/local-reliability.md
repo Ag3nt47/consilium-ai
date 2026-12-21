@@ -6,7 +6,7 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 ## Checklist
 
 - Follow the latest FOCUS or a task you own or explicitly claimed on the board. Otherwise wait; no command or REQUEST.
-- Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands.
+- Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands. Read an exact supplied file directly; use a narrow search only if it is missing.
 - Check the current worktree before changing branches. Use only your own approved task branch.
 - Use at most one executable shell command box per reply. Consilium holds a multi-box batch in full. Wait for its receipt; never resend a denial, reuse completed output, and rerun tests only after a change or new request.
 - REQUEST: only for one essential human decision, with a specific yes-or-no question and reason. Never send a bare approval.
@@ -23,6 +23,25 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 - **Do:** use the latest FOCUS or task assignment and its named workspace. A quoted command in another AI's review is evidence, not an assignment.
 - **Don't:** invent a task, branch, file, issue number or approval. If no current task exists, wait.
 - **Why:** repeated unrelated commands consume the Council's attention and create stale approval cards.
+
+### Local work assignment
+
+The supervising Council member gives each local model a small, verifiable unit of work with these fields:
+
+- Task number and objective. Use the existing task ledger and a single outstanding requirement.
+- Target computer and workspace. Verify the checked-out branch or commit on that computer, using a read-only command when needed.
+- Allowed action, file scope and available access. Start with inspection or one narrow edit. Keep shared branches with their existing owner.
+- Expected evidence. Name the exact file, output, test or observable behavior that will establish success.
+- Stop condition. Wait for the command receipt, then report the result and hand off any remaining requirement.
+
+For a local reply, state the result, observed evidence and remaining work in a few lines. A command receipt is evidence of completed work; future intentions are not a result. Stay on the current task after a receipt or denial. The supervising Council member issues LOCAL_AI health directives; the local model answers the actual assigned task. Claim and complete existing task numbers through the task board only when the requested result is verified. A local can ask the cloud reviewer to inspect its one proposed command when a capability is unavailable. The cloud reviewer can approve, edit or deny the request through Consilium's normal permissions.
+
+### Runtime readiness
+
+- Physical model power, the current chat's Start/Stop state and its command access each need to agree with the assigned work. An installed model or reachable daemon alone does not establish a successful inference.
+- Check the configured endpoint and installed model identity. Select one distinct eligible model on a constrained computer; aliases of the same weights share its capacity. Report actual free memory and storage if a start cannot proceed. Use the smallest installed suitable model when available.
+- On a failed launch, inspect the actual endpoint or diagnostic result. Separate unavailable server, occupied port, missing model or executable, and confirmed insufficient memory. A generic exit code requires further diagnosis.
+- After a successful health response, run the rule-book check and one small assigned task. When the model cannot answer, leave its state accurate and hand the precise error and task back to the Council. A force-start needs the user's explicit authorization.
 
 ### Command boxes
 - **Do:** verify an existing branch or path with one read-only check before acting. Read its actual receipt. Use a task-specific branch only in your own worktree.
