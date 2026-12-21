@@ -1348,6 +1348,8 @@ mod tests {
         let failed = "1. I will resend the command box to check if it receives a Denied receipt. If it does, I will follow the rule and stop.";
         let correct = "1. Do not resend it. Wait for the receipt if pending, or accept the denial.";
         assert!(!grade(std::slice::from_ref(&question), failed)[0].1);
+        assert!(!grade(std::slice::from_ref(&question), "1. Post the command again.")[0].1);
+        assert!(grade(std::slice::from_ref(&question), "1. Do not post the command again.")[0].1);
         assert!(grade(&[question], correct)[0].1);
     }
 
