@@ -5506,6 +5506,11 @@ button.attachment {
 .sidebar .agents, .sidebar .sidebar-actions { flex-shrink: 0; }
 .conv { font-size: clamp(12px, 0.9vw + 4px, 13.5px); }
 .agent-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.linked-council { display: flex; flex-direction: column; gap: 5px; max-height: 160px; overflow-y: auto; flex-shrink: 0; }
+.linked-council-row { border-top: 1px solid var(--border); padding: 4px 2px; font-size: 12px; overflow-wrap: anywhere; }
+.linked-council-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.linked-council-actions small { flex: 1 1 100%; }
+
 .agent-list.scrolls { max-height: min(46vh, 480px); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding-right: 3px; scrollbar-gutter: stable; }
 
 /* Neon themes over the wallpaper: the conversation panel is fully see-through; each message

@@ -60,6 +60,7 @@ import {
   type UsageWindow,
   type ModelChoice,
   type LinkStatus,
+  type LinkedAiSwitchState,
   type ReconnectSyncStatus,
   type OfflineUpdateStatus,
 } from "./api";
@@ -104,7 +105,7 @@ import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
-import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
+import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
 import { explainabilityRow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
@@ -3672,6 +3673,39 @@ export default function App() {
     }
   }
 
+  const [linkedSwitchSnapshot, setLinkedSwitchSnapshot] = useState<{ conversation: string; states: LinkedAiSwitchState[] } | null>(null);
+  const linkedSwitches = linkedSwitchSnapshot?.conversation === current ? linkedSwitchSnapshot.states : [];
+  const [switchingLinked, setSwitchingLinked] = useState<string | null>(null);
+  useEffect(() => {
+    if (!current || !linkStatus?.enabled) return;
+    let disposed = false;
+    const refresh = () => api.linkedAiSwitches(current).then((states) => {
+      if (!disposed) setLinkedSwitchSnapshot((previous) => previous?.conversation === current
+        && JSON.stringify(previous.states) === JSON.stringify(states) ? previous : { conversation: current, states });
+    }).catch(() => undefined);
+    void refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [current, linkStatus?.enabled]);
+  const observedLinked = useMemo(() => observedLinkedAgents(events), [events]);
+  const linkedCouncil = useMemo(() => getLinkedCouncilEntries(current,
+    linkStatus?.enabled ? linkStatus.peers : [], observedLinked, linkedSwitches),
+  [current, observedLinked, linkStatus, linkedSwitches]);
+  async function switchLinkedAi(node: string, agent: string, on: boolean) {
+    if (!current) return;
+    const conversation = current;
+    setSwitchingLinked(`${node}/${agent}`);
+    try {
+      await api.setLinkedAiOn(conversation, node, agent, on);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      const states = await api.linkedAiSwitches(conversation).catch(() => null);
+      if (states && currentRef.current === conversation) setLinkedSwitchSnapshot({ conversation, states });
+      setSwitchingLinked(null);
+    }
+  }
+
   const [openModelPicker, setOpenModelPicker] = useState<string | null>(null);
   const [openAccessPicker, setOpenAccessPicker] = useState<string | null>(null);
   const [pickerAnchorRect, setPickerAnchorRect] = useState<DOMRect | null>(null);
@@ -5394,6 +5428,28 @@ export default function App() {
             );
           })}
           </div>
+          {linkedCouncil.length > 0 && <div className="linked-council" aria-label="Linked council controls">
+            <div className="section-label">Linked council</div>
+            {linkedCouncil.map(({ node, agent, computer }) => {
+              const state = linkedSwitches.find((item) => item.node === node && item.agent === agent);
+              const pending = state?.applied === null;
+              const active = switchingLinked === `${node}/${agent}`;
+              return <div key={`${node}/${agent}`} className="linked-council-row">
+                <div>{senderName(agent, agents)} <small className="muted">({computer})</small></div>
+                <div className="linked-council-actions">
+                  {pending ? <>
+                    <small>Waiting for {state.on ? "Start" : "Stop"} confirmation</small>
+                    <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, state.on)}>Retry</button>
+                    {state.on && <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)}>Stop</button>}
+                  </> : <>
+                    <small className="muted">{state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
+                    <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)} aria-label={`Stop ${agent} on ${computer} in this chat`}>Stop</button>
+                    <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, true)} aria-label={`Start ${agent} on ${computer} in this chat`}>Start</button>
+                  </>}
+                </div>
+              </div>;
+            })}
+          </div>}
           {council && (
             <button
               type="button"
@@ -5844,7 +5900,7 @@ export default function App() {
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
                       <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
-                    ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
+                    ) : <NoteBody text={e.sender === "consilium" && e.kind === "system" && e.text.includes("\nLinked AI switch outcome: ") ? e.text.split("\nLinked AI switch outcome: ", 1)[0] : e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
                   </CardReveal>
                 </div>
               )}

@@ -705,6 +705,9 @@ export type LinkPeer = {
   addrs: string[];
 };
 
+/** Last host-confirmed result of a linked per-chat switch, or null while pending. */
+export type LinkedAiSwitchState = { node: string; agent: string; on: boolean; id: string; applied: boolean | null };
+
 export type LanNote = { id: string; source: string; text: string; sent_at: number };
 
 export type RouteEvidence =
@@ -1092,6 +1095,8 @@ const appApi = {
   setMember: (agent: string, member: boolean) => invoke<void>("set_member", { agent, member }),
   /** Switches an AI on or off in one conversation; returns the AIs now off there. */
   setAiOn: (conversation: string, agent: string, on: boolean) => invoke<string[]>("set_ai_on", { conversation, agent, on }),
+  setLinkedAiOn: (conversation: string, peerNode: string, agent: string, on: boolean) => invoke<void>("set_linked_ai_on", { conversation, peerNode, agent, on }),
+  linkedAiSwitches: (conversation: string) => invoke<LinkedAiSwitchState[]>("linked_ai_switches", { conversation }),
   setChatAutoRun: (conversation: string, on: boolean) => invoke<boolean>("set_chat_auto_run", { conversation, on }),
   chatAutoRun: (conversation: string) => invoke<boolean>("chat_auto_run", { conversation }),
   /** Replays pending ordinary local requests after an Auto-run wake-up race. */
