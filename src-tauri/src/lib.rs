@@ -1533,6 +1533,7 @@ fn install_cli() -> Result<cli::Install, String> {
 #[tauri::command]
 fn setup_agent(agent: String, action: String) -> Result<String, String> {
     let step = setup::step(&agent, &action)?;
+    let _maintenance = cli_updates::manual_setup()?;
     setup::open_in_terminal(&step)?;
     Ok(step.title.to_string())
 }

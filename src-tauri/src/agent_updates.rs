@@ -498,6 +498,29 @@ pub async fn check(kind: Kind, path: &Path, installed_output: &str) -> Check {
     }
 }
 
+// `codex update` can also replace and restart its managed app-server daemon. Only use the
+// standalone updater when no such installation exists. npm's package update is separate.
+fn codex_daemon_at(home: &Path) -> bool {
+    !home.is_absolute()
+        || may_exist(&home.join("packages/app-server-daemon/current"))
+        || match std::fs::read_dir(home.join("packages/app-server-daemon/releases")) {
+            Ok(mut releases) => releases.next().is_some(),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+}
+
+fn codex_managed_daemon() -> bool {
+    let default = dirs::home_dir().map(|home| home.join(".codex"));
+    let selected = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from);
+    if default.is_none() && selected.is_none() {
+        return true;
+    }
+    [default, selected]
+        .into_iter()
+        .flatten()
+        .any(|home| codex_daemon_at(&home))
+}
+
 /// Automatic maintenance is limited to recognized installations. Manual Setup remains available
 /// for installations whose ownership cannot be verified.
 pub(crate) fn automatic_supported(kind: Kind, path: &Path) -> bool {
@@ -515,7 +538,8 @@ pub(crate) fn automatic_supported(kind: Kind, path: &Path) -> bool {
         Kind::Codex => {
             !bundled_codex(path)
                 && (node_package(path, "@openai/codex")
-                    || canonical.contains("/.codex/packages/standalone/releases/"))
+                    || canonical.contains("/.codex/packages/standalone/releases/")
+                        && !codex_managed_daemon())
         }
         Kind::ClaudeCode => {
             !disabled_by_env("DISABLE_AUTOUPDATER")
@@ -615,6 +639,20 @@ mod tests {
                 .unwrap_err()
                 .contains("bundled"));
         }
+    }
+
+    #[test]
+    fn standalone_codex_leaves_managed_daemon_installations_alone() {
+        let home =
+            std::env::temp_dir().join(format!("consilium-codex-daemon-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(!codex_daemon_at(&home));
+        let releases = home.join("packages/app-server-daemon/releases");
+        std::fs::create_dir_all(&releases).unwrap();
+        assert!(!codex_daemon_at(&home));
+        std::fs::create_dir(releases.join("1.0.0")).unwrap();
+        assert!(codex_daemon_at(&home));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

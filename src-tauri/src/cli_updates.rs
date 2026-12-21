@@ -21,6 +21,7 @@ const IDLE_RETRY: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SPARE_DRAIN_WINDOW: Duration = Duration::from_secs(2 * 60);
+const MANUAL_SETUP_WINDOW: Duration = Duration::from_secs(10 * 60);
 const KINDS: [Kind; 4] = [
     Kind::Codex,
     Kind::ClaudeCode,
@@ -93,12 +94,28 @@ fn safe_to_interrupt() -> bool {
         && !crate::voice_packs::work_in_progress()
 }
 
-pub(crate) fn maintenance_requested() -> bool {
-    maintenance_dir()
-        .and_then(|dir| fs::metadata(dir.join("drain-spares")).ok())
+fn recent_marker(dir: &Path, name: &str, window: Duration) -> bool {
+    fs::metadata(dir.join(name))
+        .ok()
         .and_then(|metadata| metadata.modified().ok())
         .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < SPARE_DRAIN_WINDOW)
+        .is_some_and(|age| age < window)
+}
+
+pub(crate) fn maintenance_requested() -> bool {
+    maintenance_dir().is_some_and(|dir| recent_marker(&dir, "drain-spares", SPARE_DRAIN_WINDOW))
+}
+
+/// The setup terminal is detached so the person can read and confirm its command. Give that
+/// workflow first use of the publisher's installer; a newly opened terminal must not race an
+/// unattended update already in progress.
+pub(crate) fn manual_setup() -> Result<Option<File>, String> {
+    let lease =
+        try_shared().map_err(|_| "AI CLI maintenance is running. Retry Setup when it finishes.")?;
+    if let Some(dir) = maintenance_dir() {
+        let _ = fs::write(dir.join("manual-setup"), b"");
+    }
+    Ok(lease)
 }
 
 fn request_spare_drain(dir: &Path) {
@@ -170,8 +187,10 @@ fn npm_owns(path: &Path, prefix: &Path, root: &Path, package: &str) -> bool {
         return false;
     };
     let package_dir = root.join(package);
-    if fs::symlink_metadata(&package_dir).map_or(true, |metadata| metadata.file_type().is_symlink())
-    {
+    let Ok(metadata) = fs::symlink_metadata(&package_dir) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
         return false;
     }
     let Some(installed) = canonical(&package_dir) else {
@@ -197,6 +216,9 @@ async fn verified_npm(dir: &Path, path: &Path, package: &str) -> Option<PathBuf>
 async fn plan(dir: &Path, kind: Kind, path: &Path) -> Option<setup::UpdatePlan> {
     let package = match kind {
         Kind::Codex if agent_updates::node_package(path, "@openai/codex") => Some("@openai/codex"),
+        Kind::ClaudeCode if agent_updates::node_package(path, "@anthropic-ai/claude-code") => {
+            Some("@anthropic-ai/claude-code")
+        }
         Kind::GeminiCli => Some("@google/gemini-cli"),
         _ => None,
     };
@@ -227,11 +249,19 @@ fn publisher_process_running(kind: Kind, path: &Path) -> bool {
         process_name.eq_ignore_ascii_case(name)
             || process_name.eq_ignore_ascii_case(&format!("{name}.exe"))
     };
-    if system
-        .processes()
-        .values()
-        .any(|process| matches_name(process, name))
-    {
+    if system.processes().values().any(|process| {
+        matches_name(process, name)
+            || kind == Kind::Codex
+                && [
+                    "codexcli",
+                    "codex-app-server",
+                    "codex-app-serve",
+                    "app-server-daemon",
+                    "app-server-daem",
+                ]
+                .iter()
+                .any(|alias| matches_name(process, alias))
+    }) {
         return true;
     }
     let package = match kind {
@@ -246,7 +276,14 @@ fn publisher_process_running(kind: Kind, path: &Path) -> bool {
     let node_pids: Vec<_> = system
         .processes()
         .values()
-        .filter(|process| matches_name(process, "node"))
+        .filter(|process| {
+            matches_name(process, "node")
+                || process
+                    .name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("npm")
+        })
         .map(|process| process.pid())
         .collect();
     if node_pids.is_empty() {
@@ -291,6 +328,64 @@ async fn install(dir: &Path, plan: &setup::UpdatePlan) -> bool {
     }
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct FailedAttempt {
+    install: String,
+    before: String,
+    latest: String,
+    at: u64,
+}
+
+fn failed_attempt_file(dir: &Path, kind: Kind, path: &Path) -> PathBuf {
+    let provider = match kind {
+        Kind::Codex => "codex",
+        Kind::ClaudeCode => "claude",
+        Kind::Antigravity => "agy",
+        Kind::GeminiCli => "gemini",
+        _ => "api",
+    };
+    dir.join(format!("failed-{provider}-{}.json", install_key(path)))
+}
+
+fn install_key(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let path = canonical(path).unwrap_or_else(|| path.to_path_buf());
+    format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()))
+}
+
+fn failure_recent(
+    dir: &Path,
+    kind: Kind,
+    path: &Path,
+    before: &str,
+    latest: &str,
+    now: u64,
+) -> bool {
+    let Ok(bytes) = fs::read(failed_attempt_file(dir, kind, path)) else {
+        return false;
+    };
+    let Ok(failed) = serde_json::from_slice::<FailedAttempt>(&bytes) else {
+        return false;
+    };
+    failed.install == install_key(path)
+        && failed.before == before
+        && failed.latest == latest
+        && now >= failed.at
+        && now - failed.at < CHECK_EVERY.as_millis() as u64
+}
+
+fn remember_failure(dir: &Path, kind: Kind, path: &Path, before: &str, latest: &str, now: u64) {
+    let failed = FailedAttempt {
+        install: install_key(path),
+        before: before.into(),
+        latest: latest.into(),
+        at: now,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&failed) {
+        let _ = crate::store::write_atomic(&failed_attempt_file(dir, kind, path), &bytes);
+    }
+}
+
 /// Detect outside the exclusive lease so ordinary requests aren't blocked by publisher HTTP checks.
 async fn candidate(dir: &Path, kind: Kind) -> Option<(PathBuf, String, String)> {
     let lease = try_shared().ok()??;
@@ -302,6 +397,9 @@ async fn candidate(dir: &Path, kind: Kind) -> Option<(PathBuf, String, String)> 
     drop(lease);
     let check = agent_updates::check(kind, &path, &before).await;
     let latest = check.latest_version?;
+    if failure_recent(dir, kind, &path, &before, &latest, crate::store::now_ms()) {
+        return None;
+    }
     agent_updates::newer_stable(&before, &latest).then_some((path, latest, check.source))
 }
 
@@ -324,12 +422,19 @@ async fn scan(
         let Some((path, latest, source)) = candidate(dir, kind).await else {
             continue;
         };
+        if recent_marker(dir, "manual-setup", MANUAL_SETUP_WINDOW) {
+            deferred = true;
+            break;
+        }
         request_spare_drain(dir);
         let Some(_lease) = exclusive() else {
             deferred = true;
             break;
         };
-        if !safe_to_interrupt() || !engine.config.get().auto_update_agent_clis {
+        if !safe_to_interrupt()
+            || !engine.config.get().auto_update_agent_clis
+            || recent_marker(dir, "manual-setup", MANUAL_SETUP_WINDOW)
+        {
             deferred = true;
             break;
         }
@@ -345,7 +450,9 @@ async fn scan(
         let Some(before) = version(dir, &path).await else {
             continue;
         };
-        if !agent_updates::newer_stable(&before, &latest) {
+        if !agent_updates::newer_stable(&before, &latest)
+            || failure_recent(dir, kind, &path, &before, &latest, crate::store::now_ms())
+        {
             continue;
         }
         // Re-read publisher settings under the lease. Claude can change its stable/latest
@@ -357,6 +464,7 @@ async fn scan(
         }
         let Some(plan) = plan(dir, kind, &path).await else {
             retry_after[index] = Instant::now() + CHECK_EVERY;
+            remember_failure(dir, kind, &path, &before, &latest, crate::store::now_ms());
             note(
                 engine,
                 &format!(
@@ -397,6 +505,9 @@ async fn scan(
                 latest
             ),
         );
+        // Persist an attempt before launching so a crash during a package replacement also
+        // receives backoff on the next launch.
+        remember_failure(dir, kind, &path, &before, &latest, crate::store::now_ms());
         let installed = install(dir, &plan).await;
         let after = version(dir, &path).await;
         retry_after[index] = Instant::now() + CHECK_EVERY;
@@ -407,6 +518,7 @@ async fn scan(
                 .is_some_and(|after| agent_updates::newer_stable(&before, after))
         {
             changed = true;
+            let _ = fs::remove_file(failed_attempt_file(dir, kind, &path));
             mark_updated(engine);
             note(
                 engine,
@@ -417,6 +529,14 @@ async fn scan(
                 ),
             );
         } else {
+            remember_failure(
+                dir,
+                kind,
+                &path,
+                after.as_deref().unwrap_or(&before),
+                &latest,
+                crate::store::now_ms(),
+            );
             note(engine, &format!("{} automatic update could not verify a newer installed version. Retrying on a future check.", label(kind)));
         }
     }
@@ -489,6 +609,51 @@ mod tests {
         assert!(matches!(lock_at(&dir, true), Err(TryLockError::WouldBlock)));
         drop(maintenance);
         assert!(lock_at(&dir, true).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_attempt_backoff_survives_a_new_worker_and_is_install_specific() {
+        let dir =
+            std::env::temp_dir().join(format!("consilium-cli-failure-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude");
+        let other = dir.join("other-claude");
+        fs::write(&path, b"fixture").unwrap();
+        fs::write(&other, b"fixture").unwrap();
+        remember_failure(&dir, Kind::ClaudeCode, &path, "1.0.0", "1.1.0", 1000);
+        assert!(failure_recent(
+            &dir,
+            Kind::ClaudeCode,
+            &path,
+            "1.0.0",
+            "1.1.0",
+            1001
+        ));
+        assert!(!failure_recent(
+            &dir,
+            Kind::ClaudeCode,
+            &other,
+            "1.0.0",
+            "1.1.0",
+            1001
+        ));
+        assert!(!failure_recent(
+            &dir,
+            Kind::ClaudeCode,
+            &path,
+            "1.0.0",
+            "1.2.0",
+            1001
+        ));
+        assert!(!failure_recent(
+            &dir,
+            Kind::ClaudeCode,
+            &path,
+            "1.0.0",
+            "1.1.0",
+            1000 + CHECK_EVERY.as_millis() as u64
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 
