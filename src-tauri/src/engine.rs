@@ -666,6 +666,7 @@ impl Engine {
         let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
             && dispatch.comes_from_signal(&self.store.load(id)?);
         let mut tried: Option<String> = None;
+        let mut admission_retries = 0;
         loop {
             let mut running = self.running.lock().unwrap();
             let lock = match running.get(id) {
@@ -725,9 +726,19 @@ impl Engine {
                 return Ok(event);
             }
             let begun = self.begin_from(
-                &mut running, Pending::for_event(id, targets, rounds, &event), lock, event.seq, None, require_saved,
+                &mut running, Pending::for_event(id, targets.clone(), rounds, &event), lock, event.seq, None, require_saved,
             );
             if let Err(error) = begun {
+                // A stopped-cursor snapshot deliberately uses try-locks while holding the turn
+                // table. The human message is already durable. Retry that same event after
+                // releasing the table rather than making the human send it a second time.
+                if admission_retries < 3 && matches!(error.as_str(),
+                    "The conversation is appending a message." | "A local send is being recorded.") {
+                    admission_retries += 1;
+                    drop(running);
+                    std::thread::sleep(Duration::from_millis(20 * admission_retries));
+                    continue;
+                }
                 self.mine.lock().unwrap().remove(&event.id);
                 if require_saved {
                     self.deferred_peer_receipts.lock().unwrap().insert(
@@ -4902,6 +4913,43 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_live_desktop_join_cannot_replace_the_recovered_stopped_requests() {
         verify_failed_desktop_admission_recovery(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_desktop_admission_retries_the_same_saved_message_after_append_contention() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct ContendedUi {
+            store: Arc<Store>,
+            locked: AtomicBool,
+        }
+        impl Ui for ContendedUi {
+            fn event(&self, event: &Event) {
+                if event.sender == "human" && event.text == "Desktop retry after contention" {
+                    let lock = self.store.try_append_lock(&event.conversation).unwrap();
+                    self.locked.store(true, Ordering::SeqCst);
+                    let _ = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(30));
+                        drop(lock);
+                    });
+                }
+            }
+            fn turn(&self, _turn: TurnState) {}
+            fn activity(&self, _activity: &AgentActivity) {}
+        }
+        let (dir, fixture, stopped, late_signal) = stopped_signal_cursor_fixture();
+        let conversation = stopped.conversation.clone();
+        fixture.store.retract(&conversation, &late_signal.id).unwrap();
+        let ui = Arc::new(ContendedUi { store: fixture.store.clone(), locked: AtomicBool::new(false) });
+        let host = Arc::new(Echo { delay: 1 });
+        let app = Arc::new(Engine::open(&dir, ui.clone(), Box::new(|task| { tokio::spawn(task); }))
+            .unwrap().with_host(Box::new(move |_, _| host.clone())));
+        let request = app.send(&conversation, "Desktop retry after contention", vec!["gpt".into()], 1).unwrap();
+        assert!(ui.locked.load(Ordering::SeqCst));
+        until_scoped_replies_settled(&app, &conversation, &[&request]).await;
+        let events = app.store.load(&conversation).unwrap();
+        assert_eq!(events.iter().filter(|event| event.sender == "human" && event.text == request.text).count(), 1);
+        assert_eq!(events.iter().filter(|event| event.kind == "message" && event.trigger.as_deref() == Some(request.id.as_str())).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn verify_failed_desktop_admission_recovery(join_third: bool) {
