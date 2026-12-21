@@ -2014,6 +2014,16 @@ impl Engine {
         (self.spawn)(Box::pin(async move {
             engine.stop_and_wait(&conv).await;
             after(true);
+            // The running entry goes before the stopped turn's task drops its last handle on the
+            // turn lock (and Windows can release the file lock a little later still). Wait for the
+            // lock, bounded, so the restart's single try_turn_lock doesn't silently miss it.
+            let deadline = std::time::Instant::now() + STOP_GRACE;
+            while engine.store.turn_locked(&conv)
+                && !engine.running.lock().unwrap().contains_key(&conv)
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             engine.restart_after_deletion(&conv, seq, rounds);
         }));
         true
