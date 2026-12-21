@@ -56,6 +56,7 @@ windows-core = "=0.62.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+objc2-core-wlan = { version = "0.3.2", default-features = false, features = ["std", "CWInterface", "CWWiFiClient"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSObject", "NSString", "NSValue"] }
 objc2-io-bluetooth = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "Bluetooth", "IOBluetoothObject", "IOBluetoothDevice", "IOBluetoothHostController", "IOBluetoothRFCOMMChannel", "IOBluetoothSDPServiceRecord", "IOBluetoothSDPUUID", "IOBluetoothUserLib", "IOBluetoothUserNotification"] }
 

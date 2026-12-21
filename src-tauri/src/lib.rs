@@ -2908,7 +2908,9 @@ pub fn run() {
                 Ok(l) => {
                     if l.enabled() {
                         let started = l.clone();
-                        tauri::async_runtime::spawn(async move { started.start() });
+                        tauri::async_runtime::spawn(async move {
+                            started.start_with_radio_recovery().await
+                        });
                     }
                     let _ = LINK.set(l);
                 }

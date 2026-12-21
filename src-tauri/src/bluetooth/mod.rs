@@ -86,10 +86,13 @@ pub(crate) async fn recover_radio_power() -> Result<bool, String> {
     {
         let epoch = control().active_epoch().ok_or("Native Bluetooth recovery is not enabled")?;
         let changed = macos::recover_radio_power(epoch.token.clone()).await?;
-        if changed && !control().retry_if_current(epoch.id) {
+        // A listener that failed while the radio was off still needs one
+        // controlled retry if the user or macOS turned the radio on first.
+        let retry_listener = changed || control().failed_listener_in_epoch(epoch.id);
+        if retry_listener && !control().retry_if_current(epoch.id) {
             return Err("Native Bluetooth was disabled while radio recovery was finishing".into());
         }
-        Ok(changed)
+        Ok(retry_listener)
     }
     #[cfg(not(target_os = "macos"))]
     {

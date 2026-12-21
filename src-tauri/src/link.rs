@@ -1204,16 +1204,49 @@ impl Link {
 
     /// Starts listening and dialling paired computers. Idempotent.
     pub fn start(&self) {
+        let Some(token) = self.begin_start() else {
+            return;
+        };
+        self.start_services(token);
+    }
+
+    /// On application startup, restore opted-in radios before publishing
+    /// listeners and discovery. Authentication still decides whether a route
+    /// is connected; a powered interface alone is never treated as success.
+    pub async fn start_with_radio_recovery(&self) {
+        let Some(token) = self.begin_start() else {
+            return;
+        };
+        if !cfg!(test) {
+            let peers = self.0.cfg.lock().unwrap().peers.clone();
+            let needs_recovery = {
+                let states = self.0.peers.lock().unwrap();
+                has_disconnected_saved_peer(&peers, &states)
+            };
+            if needs_recovery {
+                self.recover_radios(token.clone()).await;
+            }
+        }
+        if !token.is_cancelled() {
+            self.start_services(token);
+        }
+    }
+
+    fn begin_start(&self) -> Option<CancellationToken> {
         let token = {
             let mut running = self.0.running.lock().unwrap();
             if running.is_some() {
-                return;
+                return None;
             }
             let token = CancellationToken::new();
             *running = Some(token.clone());
             self.0.run.fetch_add(1, Ordering::SeqCst);
             token
         };
+        Some(token)
+    }
+
+    fn start_services(&self, token: CancellationToken) {
         // Bind now, so a pairing code is only shown once the other computer can actually reach us.
         // Tests listen on loopback only: every rebuilt test binary that listened on all interfaces
         // made the macOS firewall (and Windows Defender) ask the user to allow incoming connections.

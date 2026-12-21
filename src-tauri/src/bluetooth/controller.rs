@@ -98,6 +98,17 @@ impl Controller {
         true
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn failed_listener_in_epoch(&self, epoch: u64) -> bool {
+        let state = self.lock();
+        state.enabled
+            && state.id == epoch
+            && state
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.owner.epoch == epoch)
+    }
+
     pub(super) fn set_enabled(&self, enabled: bool, persist: impl FnOnce() -> Result<(), String>) -> Result<u64, String> {
         let mut state = self.lock();
         // Serialize the write with the transition: two commands cannot leave
@@ -573,7 +584,7 @@ mod tests {
     #[tokio::test]
     async fn listener_failure_waits_for_an_explicit_retry_of_the_same_enabled_value() {
         let controller = Arc::new(Controller::new());
-        set(&controller, true);
+        let failed_epoch = set(&controller, true);
         let caller = CancellationToken::new();
         let attempts = Arc::new(AtomicUsize::new(0));
         let (started, mut starts) = mpsc::unbounded_channel();
@@ -598,10 +609,12 @@ mod tests {
         }).await.unwrap();
         for _ in 0..16 { tokio::task::yield_now().await; }
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(controller.failed_listener_in_epoch(failed_epoch));
         set(&controller, true);
         let retry = receive(&mut starts).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(controller.snapshot(), (true, None));
+        assert!(!controller.failed_listener_in_epoch(failed_epoch));
         caller.cancel();
         listener.await.unwrap().unwrap();
         assert!(retry.is_cancelled());
