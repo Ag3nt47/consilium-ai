@@ -7,13 +7,16 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import vm from "node:vm";
 import * as picker from "../src/voice-pick.mjs";
+import * as briefing from "../src/speech-briefing.mjs";
 import { createMediaPlaybackHub } from "../src/media-playback-spectrum.mjs";
 
 const source = await readFile(new URL("../src/voice.ts", import.meta.url), "utf8");
 const azureSource = await readFile(new URL("../src/azure-speech.ts", import.meta.url), "utf8");
+const packSource = await readFile(new URL("../src/voice-packs.ts", import.meta.url), "utf8");
 const require = createRequire(import.meta.url);
 let compiled = null;
 let compiledAzure = null;
+let compiledPacks = null;
 try {
   const packagePath = require.resolve("typescript/package.json");
   const compilerPackage = JSON.parse(await readFile(packagePath, "utf8"));
@@ -24,9 +27,11 @@ try {
   try {
     const entry = join(scratch, "voice.ts");
     const azureEntry = join(scratch, "azure-speech.ts");
+    const packEntry = join(scratch, "voice-packs.ts");
     const output = join(scratch, "out");
     await writeFile(entry, source, "utf8");
     await writeFile(azureEntry, azureSource, "utf8");
+    await writeFile(packEntry, packSource, "utf8");
     // Compile the unchanged module; runtime imports are supplied by the sandbox.
     execFileSync(process.execPath, [
       compiler,
@@ -36,6 +41,7 @@ try {
       "--outDir", output,
       entry,
       azureEntry,
+      packEntry,
     ], {
       cwd: scratch,
       encoding: "utf8",
@@ -44,6 +50,7 @@ try {
     });
     compiled = await readFile(join(output, "voice.js"), "utf8");
     compiledAzure = await readFile(join(output, "azure-speech.js"), "utf8");
+    compiledPacks = await readFile(join(output, "voice-packs.js"), "utf8");
   } finally {
     if (dirname(scratch) !== temporaryRoot || !basename(scratch).startsWith(prefix)) {
       throw new Error("Unexpected temporary directory; refusing cleanup");
@@ -77,8 +84,8 @@ function playback({ voices, online = true, azure = false, choices = null, synthe
     getVoices: () => voices,
     speak: (utterance) => spoken.push(utterance),
     cancel() {},
-    pause() {},
-    resume() {},
+    pause() { this.paused = true; },
+    resume() { this.paused = false; },
     addEventListener() {},
     removeEventListener() {},
   };
@@ -196,7 +203,7 @@ function playback({ voices, online = true, azure = false, choices = null, synthe
   }, { filename: "voice.ts" });
   const api = module.exports;
   const speaker = new api.Speaker((state) => reports.push(state));
-  return { api, speaker, spoken, reports, requests, audio, revoked, meters, azureReady: azureModule.exports.azureSpeechRegion() };
+  return { api, speaker, spoken, reports, requests, audio, revoked, meters, window, azureReady: azureModule.exports.azureSpeechRegion() };
 }
 
 const remote = {
@@ -207,6 +214,158 @@ const remote = {
 const local = { name: "Daniel", lang: "en-GB", localService: true };
 
 const settleMedia = () => new Promise((resolve) => setImmediate(resolve));
+
+// Use the real director, speaker and native playback. Only IPC and the audio device are simulated.
+const peerVoice = "peer:test-host:piper/lessac";
+const localVoice = "piper/lessac";
+async function packPlayback({ decode = async () => ({ duration: 1 }) } = {}) {
+  const { api, window, spoken, reports } = playback({ voices: [local] });
+  const requests = [], cancelled = [], contexts = [], sources = [];
+  const status = {
+    personas: { gpt: { voice_id: peerVoice, stereo_pan: -0.5 } },
+    packs: [{ ready: true, pack: { category: "local_fast", engine: "piper", voices: [{ id: localVoice }] } }],
+    peer_voices: [{ id: peerVoice }], options: { phonetics: {} },
+  };
+  async function invoke(command, payload) {
+    if (command === "voice_pack_status") return status;
+    if (command === "voice_cancel") return cancelled.push(payload.requestId);
+    assert.ok(["voice_synthesize", "voice_synthesize_stream"].includes(command));
+    return new Promise((resolve, reject) => requests.push({ ...payload, command, resolve, reject }));
+  }
+  class Context {
+    currentTime = 0;
+    constructor() { contexts.push(this); }
+    async resume() { this.state = "running"; }
+    async suspend() { this.state = "suspended"; }
+    async close() { this.state = "closed"; }
+    createStereoPanner() { return { pan: {}, connect() {}, disconnect() {} }; }
+    decodeAudioData(bytes) { return decode(bytes); }
+    createBuffer(_, count, rate) { return { duration: count / rate, getChannelData: () => new Float32Array(count) }; }
+    createBufferSource() {
+      const source = {
+        start() { this.started = true; }, stop() { this.stopped = true; },
+        connect() {}, disconnect() { this.disconnected = true; },
+      };
+      sources.push(source);
+      return source;
+    }
+  }
+  const module = { exports: {} };
+  vm.runInNewContext(compiledPacks, {
+    module, exports: module.exports, window, crypto, atob, AudioContext: Context,
+    require(id) {
+      if (id === "./voice") return api;
+      if (id === "./api") return { IN_APP: true };
+      if (id === "./speech-briefing.mjs") return briefing;
+      if (id === "@tauri-apps/api/core") return { invoke, Channel: class {} };
+      if (id === "@tauri-apps/api/event" || id === "./media-playback-spectrum.mjs") return {};
+      throw new Error("Unexpected pack import " + id);
+    },
+  }, { filename: "voice-packs.ts" });
+  await module.exports.refreshVoicePacks();
+  const speaker = new module.exports.VoiceDirector((report) => reports.push(report));
+  return { speaker, requests, cancelled, contexts, sources, reports, spoken };
+}
+
+playbackTest("a late paired WAV end cannot start queued speech while the human interrupts", async () => {
+  const { speaker, requests, contexts, sources, reports } = await packPlayback();
+  speaker.say("gpt", "GPT", "First.");
+  await settleMedia();
+  assert.equal(requests[0].voiceId, peerVoice);
+  assert.equal(requests[0].command, "voice_synthesize");
+  requests[0].resolve(new ArrayBuffer(8));
+  await settleMedia();
+  assert.ok(sources[0].started);
+  const ended = sources[0].onended;
+  speaker.pause();
+  speaker.say("claude", "Claude", "Urgent.", 10);
+  assert.equal(contexts[0].state, "suspended");
+  ended();
+  await settleMedia();
+  assert.equal(requests.length, 1);
+  assert.equal(speaker.isPaused, true);
+  assert.equal(speaker.speakingText, "GPT: First.");
+  speaker.resume();
+  ended();
+  await settleMedia();
+  assert.equal(contexts[0].state, "closed");
+  assert.equal(requests.length, 2);
+  assert.equal(reports.at(-1).current.agent, "claude");
+  speaker.stop();
+});
+
+playbackTest("stop during Web Audio startup sends neither a request nor a spurious cancellation", async () => {
+  const { speaker, requests, cancelled, contexts } = await packPlayback();
+  speaker.preview("gpt", "GPT");
+  speaker.stop();
+  await settleMedia();
+  assert.equal(contexts[0].state, "closed");
+  assert.deepEqual(requests, []);
+  assert.deepEqual(cancelled, []);
+});
+
+playbackTest("interrupting a paired request cancels it and keeps the acknowledgement off PeerLink", async () => {
+  const { speaker, requests, cancelled, contexts, sources, spoken } = await packPlayback();
+  speaker.preview("gpt", "GPT");
+  await settleMedia();
+  speaker.stop();
+  speaker.sayThinking("gpt", "GPT");
+  requests[0].resolve(new ArrayBuffer(8));
+  await settleMedia();
+  assert.deepEqual(cancelled, [requests[0].requestId]);
+  assert.equal(contexts[0].state, "closed");
+  assert.equal(sources.length, 0);
+  assert.equal(requests.length, 1);
+  assert.equal(spoken.length, 1);
+  speaker.stop();
+});
+
+playbackTest("skipping during paired audio decoding discards the late buffer without cancelling a finished transfer", async () => {
+  let finishDecode;
+  const { speaker, requests, cancelled, sources, reports } = await packPlayback({
+    decode: () => new Promise((resolve) => { finishDecode = resolve; }),
+  });
+  speaker.preview("gpt", "GPT");
+  await settleMedia();
+  requests[0].resolve(new ArrayBuffer(8));
+  await settleMedia();
+  speaker.skip();
+  finishDecode({ duration: 1 });
+  await settleMedia();
+  assert.equal(reports.at(-1).current, null);
+  assert.equal(sources.length, 0);
+  assert.deepEqual(cancelled, []);
+});
+
+playbackTest("a peer failure falls back locally once and stop releases every scheduled PCM source", async () => {
+  const { speaker, requests, cancelled, sources, contexts, reports, spoken } = await packPlayback();
+  speaker.say("gpt", "GPT", "Reply.");
+  await settleMedia();
+  requests[0].reject(new Error("Sharing disabled"));
+  await settleMedia();
+  assert.equal(requests[1].command, "voice_synthesize_stream");
+  assert.equal(requests[1].voiceId, localVoice);
+  const pcm = requests[1].onAudio.onmessage;
+  const packet = { sample_rate: 24000, pcm_base64: "AAABAA==", done: false };
+  pcm(packet);
+  speaker.pause();
+  pcm(packet);
+  assert.equal(contexts[1].state, "suspended");
+  speaker.resume();
+  assert.equal(contexts[1].state, "running");
+  speaker.stop();
+  pcm(packet);
+  pcm({ done: true });
+  requests[1].resolve();
+  await settleMedia();
+  assert.deepEqual(cancelled, [requests[1].requestId]);
+  assert.equal(sources.length, 2);
+  assert.ok(sources.every((source) => source.stopped && source.disconnected && !source.onended));
+  assert.ok(contexts.every((context) => context.state === "closed"));
+  assert.equal(requests.length, 2);
+  assert.equal(spoken.length, 0);
+  assert.equal(reports.at(-1).current, null);
+});
 
 playbackTest("analysis failure never delays or recreates the original Blob playback", async () => {
   const { speaker, audio, requests, meters, revoked, spoken, azureReady } = playback({ voices: [local], azure: true, meterReady: false });
@@ -473,6 +632,32 @@ playbackTest("urgent announcements pre-empt normal playback and retain waiting r
   assert.equal(spoken[2].text, "GPT: Waiting update.");
   spoken[2].onend();
   assert.equal(reports.at(-1).current, null);
+});
+
+playbackTest("a paused system voice defers a failed reply once and discards it on skip or stop", () => {
+  for (const action of ["resume", "skip", "stop"]) {
+    const { speaker, spoken, window } = playback({ voices: [remote, local], choices: { gpt: remote.name } });
+    speaker.say("gpt", "GPT", "First.");
+    speaker.say("claude", "Claude", "Second.");
+    speaker.pause();
+    spoken[0].onerror({ error: "network" });
+    spoken[0].onend();
+    assert.equal(spoken.length, 1);
+    speaker[action]();
+    assert.equal(window.speechSynthesis.paused, false);
+    if (action === "resume") {
+      assert.equal(spoken[1].text, "GPT: First.");
+      assert.equal(spoken[1].voice, local);
+      spoken[1].onend();
+    }
+    if (action === "stop") {
+      speaker.resume();
+      assert.equal(spoken.length, 1);
+    } else {
+      assert.equal(spoken.at(-1).text, "Claude: Second.");
+    }
+    speaker.stop();
+  }
 });
 
 playbackTest("an urgent reply waits while the human has paused the speaking floor", () => {

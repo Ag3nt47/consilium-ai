@@ -90,6 +90,9 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - run: npm ci
       - run: npm run build
+      - name: Voice playback and interruption
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        run: node --test tests/voice-playback.test.mjs
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked
