@@ -37,6 +37,7 @@ mod local_focus;
 mod local_health;
 mod local_scout;
 mod localpower;
+mod local_power_status;
 mod liveui;
 mod ui_request;
 #[cfg(any(target_os = "macos", test))]
@@ -2892,7 +2893,11 @@ pub fn run() {
                 let engine = app.state::<AppState>().engine.clone();
                 std::thread::spawn(move || {
                     let mut writer = hivemind_status::Writer::default();
+                    let mut power_writer = local_power_status::Writer::default();
                     loop {
+                        if let Err(e) = power_writer.write(&engine.data) {
+                            eprintln!("local power status: {e}");
+                        }
                         let local = hivemind_status::gather(&engine.store);
                         hivemind_status::publish_local(local.state());
                         if let (Some(link), Some(dir)) = (link_handle(), data_dir()) {

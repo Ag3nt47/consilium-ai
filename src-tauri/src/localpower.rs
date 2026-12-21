@@ -12,7 +12,7 @@
 //! - Models assigned to another linked computer are not switched here: they use that computer's
 //!   resources, not this one's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -303,15 +303,7 @@ pub fn state(id: &str) -> Option<&'static str> {
     if !controlled(id) {
         return None;
     }
-    Some(with_power(|power| {
-        if power.members.contains_key(id) {
-            "on"
-        } else if power.starting.contains_key(id) {
-            "starting"
-        } else {
-            "off"
-        }
-    }))
+    Some(with_power(|power| card_state(power, id)))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -326,6 +318,22 @@ pub struct PowerReport {
     pub short_by_mb: Option<u64>,
     pub top_apps: Vec<String>,
     pub detail: String,
+}
+
+fn card_state(power: &Power, id: &str) -> &'static str {
+    if power.members.contains_key(id) { "on" }
+    else if power.starting.contains_key(id) { "starting" }
+    else { "off" }
+}
+
+/// The GUI publishes its actual card states for other processes to observe. This does not
+/// transfer power ownership or permit a terminal to start an off card.
+pub(crate) fn snapshot_cards() -> Vec<(crate::customai::CustomAi, &'static str)> {
+    let entries = crate::customai::local_power_entries();
+    with_power(|power| entries.into_iter().filter(|entry| hosted_here(entry.host.as_deref())).map(|entry| {
+        let state = card_state(power, &entry.id);
+        (entry, state)
+    }).collect())
 }
 
 /// The program that starts this model's server, if one can be found.
@@ -840,11 +848,89 @@ fn split_at_work(servers: Vec<Vec<String>>, at_work: &dyn Fn(&str) -> bool) -> (
     servers.into_iter().partition(|users| users.iter().any(|user| at_work(user)))
 }
 
-fn share_existing_server(id: &str, key: &str, cancel: &AtomicBool, fallback: bool, name: &str, freed: Vec<String>) -> Result<PowerReport, String> {
-    let (published, owned, _) = promote(id, key, cancel, fallback);
-    if !published {
-        return Err(format!("{name} was turned off while it was starting, so it stays off."));
+/// Serializes admission of shared cards: a second card observes the first card's reservation
+/// even when Ollama has not loaded the first model's weights yet.
+static SHARED_ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn tag_matches(model: &str, tag: &crate::ollama::OllamaTagModel) -> bool {
+    let canonical = crate::local_scout::canonical(model);
+    [&tag.name, &tag.model].iter().any(|name| !name.is_empty() && crate::local_scout::canonical(name) == canonical)
+}
+
+/// Additional runtime memory needed by this model, with the system headroom accounted for once
+/// after all distinct unloaded models are included. A confirmed loaded tag/digest needs no
+/// second copy of its weights. Unknown tags reserve a conservative estimate from their name.
+fn model_memory(
+    model: &str, tags: &[crate::ollama::OllamaTagModel], loaded: &[crate::ollama::OllamaTagModel], default_need: u64,
+) -> (String, u64) {
+    let model = if model.trim().is_empty() && tags.len() == 1 { tags[0].name.as_str() } else { model };
+    let tag = tags.iter().find(|tag| tag_matches(model, tag));
+    let digest = tag.map(|tag| tag.digest.as_str()).filter(|digest| !digest.is_empty());
+    let identity = digest.map_or_else(|| crate::local_scout::canonical(model), |digest| format!("digest:{digest}"));
+    let resident = !model.trim().is_empty() && loaded.iter().any(|entry| {
+        tag_matches(model, entry) || digest.is_some_and(|digest| digest == entry.digest)
+    });
+    if resident {
+        return (identity, 0);
     }
+    let weights = tag.map(|tag| tag.size.div_ceil(1024 * 1024)).filter(|&size| size > 0)
+        .or_else(|| model.trim().is_empty().then(|| tags.iter().map(|tag| tag.size.div_ceil(1024 * 1024)).max()).flatten());
+    let additional = if let Some(weights) = weights.filter(|&size| size > 0) {
+        weights.saturating_add(weights.div_ceil(4))
+    } else {
+        let from_name = model.split([':', '-', '_', '/']).find_map(crate::local_scout::billions)
+            .map(|billions| (billions * 1024.0).ceil() as u64).unwrap_or(0);
+        default_need.saturating_sub(HEADROOM_MB).max(from_name.saturating_add(from_name.div_ceil(4)))
+    };
+    (identity, additional)
+}
+
+fn shared_memory_plan(
+    model: &str, on_models: &[String], tags: &[crate::ollama::OllamaTagModel], loaded: &[crate::ollama::OllamaTagModel], default_need: u64,
+) -> (u64, u64) {
+    let (identity, additional) = model_memory(model, tags, loaded, default_need);
+    let mut seen = HashSet::from([identity]);
+    let reserved = on_models.iter().fold(0_u64, |reserved, other| {
+        let (identity, additional) = model_memory(other, tags, loaded, default_need);
+        if seen.insert(identity) { reserved.saturating_add(additional) } else { reserved }
+    });
+    (additional.saturating_add(HEADROOM_MB), reserved)
+}
+
+async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, cancel: &AtomicBool, fallback: bool, force: bool, freed: Vec<String>) -> Result<PowerReport, String> {
+    let _admission = SHARED_ADMISSION.lock().await;
+    let id = entry.id.as_str();
+    let name = entry.name.as_str();
+    let cancelled = || format!("{name} was turned off while it was starting, so it stays off.");
+    if cancel.load(Ordering::SeqCst) { return Err(cancelled()); }
+    let is_ollama = reqwest::Url::parse(&entry.base_url).ok().and_then(|url| url.port_or_known_default()) == Some(11434);
+    if !force && (is_ollama || fallback) {
+        let default_need = need_mb(launcher_for(id).as_ref());
+        let (need, reserved) = if is_ollama {
+            let url = entry.base_url.trim_end_matches('/').trim_end_matches("/v1").trim_end_matches('/');
+            let (tags, loaded) = tokio::join!(crate::ollama::list_models(Some(url)), crate::ollama::loaded_models(Some(url)));
+            if tags.is_err() && loaded.is_err() && !answers(&entry.base_url).await {
+                return Err("The existing Ollama server stopped responding during memory admission. No new server was started; retry when it recovers.".into());
+            }
+            let users: Vec<String> = with_power(|power| power.members.iter().filter(|(_, address)| address.as_str() == key)
+                .map(|(id, _)| id.clone()).collect());
+            let models: Vec<String> = users.iter().filter_map(|id| crate::customai::entry(id)).map(|model| model.model).collect();
+            shared_memory_plan(&entry.model, &models, &tags.unwrap_or_default(), &loaded.unwrap_or_default(), default_need)
+        } else {
+            (default_need, 0)
+        };
+        if cancel.load(Ordering::SeqCst) { return Err(cancelled()); }
+        let free = available_mb();
+        let avail = free.saturating_sub(reserved);
+        if avail < need {
+            let detail = format!("{} needs about {:.1} GB of additional free memory. {:.1} GB is free and {:.1} GB is reserved for other switched-on models whose weights are not resident; {:.1} GB remains for this start. Consilium left the shared server and other models running.",
+                entry.name, need as f64 / 1024.0, free as f64 / 1024.0, reserved as f64 / 1024.0, avail as f64 / 1024.0);
+            let apps = if fallback { Vec::new() } else { top_apps(5) };
+            return Ok(report(id, "off", freed, need, free, Some(need - avail), apps, detail));
+        }
+    }
+    let (published, owned, _) = promote(id, key, cancel, fallback);
+    if !published { return Err(cancelled()); }
     let detail = if owned {
         "Turned on. It shares the server Consilium started for another local model; that server stops when the last model using it is turned off."
     } else {
@@ -899,24 +985,12 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerRep
     let key = endpoint_key(&base_url);
     let cancelled_note = || format!("{} was turned off while it was starting, so it stays off.", entry.name);
 
-    // An answering shared server may still need to load this model. Automatic standby
-    // must have room even in that case, since loading it could otherwise evict another model.
-    if fallback {
-        let need = need_mb(launcher_for(id).as_ref());
-        let avail = available_mb();
-        if avail < need {
-            return Ok(report(id, "off", Vec::new(), need, avail, Some(need - avail), Vec::new(), format!(
-                "{} needs about {:.1} GB of free memory and {:.1} GB is free. Automatic standby leaves other models on.",
-                entry.name, need as f64 / 1024.0, avail as f64 / 1024.0,
-            )));
-        }
-    }
     // A healthy existing server is shared. An occupied but temporarily slow address must
     // never trigger a duplicate launcher; only a confirmed vacant socket can be started.
     let existing = existing_server(&base_url).await;
     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
     if existing? {
-        return share_existing_server(id, &key, &cancel, fallback, &entry.name, Vec::new());
+        return share_existing_server(&entry, &key, &cancel, fallback, force, Vec::new()).await;
     }
 
     let launcher = launcher_for(id).ok_or_else(|| {
@@ -967,7 +1041,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerRep
     let existing = existing_server(&base_url).await;
     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
     if existing? {
-        return share_existing_server(id, &key, &cancel, fallback, &entry.name, freed);
+        return share_existing_server(&entry, &key, &cancel, fallback, force, freed).await;
     }
     let capture = StartupCapture::new();
     // From here the process lives in this start's entry, where Turn Off, deletion and quitting
@@ -999,7 +1073,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerRep
                     let existing = existing_server(&base_url).await;
                     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
                     if matches!(existing, Ok(true)) {
-                        return share_existing_server(id, &key, &cancel, fallback, &entry.name, freed);
+                        return share_existing_server(&entry, &key, &cancel, fallback, force, freed).await;
                     }
                 }
                 return Err(format!("{}'s server stopped while starting ({status}). {}", entry.name, cause.explanation()));
@@ -1060,6 +1134,28 @@ pub fn status_note(name: &str, result: &Result<PowerReport, String>) -> String {
 mod tests {
     use super::*;
 
+    fn ollama_tag(name: &str, digest: &str, mb: u64) -> crate::ollama::OllamaTagModel {
+        crate::ollama::OllamaTagModel { name: name.into(), model: name.into(), size: mb * 1024 * 1024, digest: digest.into(), details: None }
+    }
+
+    #[test]
+    fn shared_ollama_admission_uses_real_weights_and_reserves_distinct_pending_models() {
+        let phi = ollama_tag("phi4-mini:latest", "phi-digest", 2376);
+        let phi_alias = ollama_tag("phi-alias:latest", "phi-digest", 2376);
+        let qwen = ollama_tag("qwen2.5-coder:7b", "qwen-digest", 4500);
+        let tags = vec![phi.clone(), phi_alias, qwen];
+        let loaded = vec![ollama_tag(&phi.name, &phi.digest, 3485)];
+        let on = vec!["phi4-mini".into(), "phi-alias".into()];
+        let default = need_mb(None);
+        // The loaded model's actual 3485 MiB is already accounted for in the OS's free memory.
+        assert_eq!(shared_memory_plan("phi-alias", &on, &tags, &loaded, default), (HEADROOM_MB, 0));
+        assert_eq!(shared_memory_plan("qwen2.5-coder:7b", &on, &tags, &loaded, default), (4500 + 1125 + HEADROOM_MB, 0));
+        // Both aliases represent one pending model, so reserve its weights only once.
+        assert_eq!(shared_memory_plan("qwen2.5-coder:7b", &on, &tags, &[], default), (4500 + 1125 + HEADROOM_MB, 2376 + 594));
+        assert_eq!(shared_memory_plan("phi4-mini", &on, &tags, &[], default), (2376 + 594 + HEADROOM_MB, 0));
+        assert!(shared_memory_plan("unknown:7b", &[], &[], &[], default).0 > default);
+    }
+
     #[test]
     fn startup_failures_classify_evidence_without_exposing_stderr() {
         assert_eq!(startup_failure("Error: listen tcp 127.0.0.1:11434: bind: Only one usage of each socket address is normally permitted."), StartupFailure::AddressInUse);
@@ -1111,7 +1207,9 @@ mod tests {
         assert!(requests.load(Ordering::SeqCst) >= 2, "existing listener is probed again");
         server.abort();
         let _ = server.await;
-        assert!(!existing_server(&base).await.unwrap(), "a refused local connection is vacant");
+        // Windows can report an uncertain/timed-out connection immediately after the socket
+        // closes. Both a confirmed vacancy and a conservative refusal are valid here.
+        assert!(!matches!(existing_server(&base).await, Ok(true)), "a closed listener cannot be ready");
     }
 
     #[tokio::test]

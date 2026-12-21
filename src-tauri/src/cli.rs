@@ -698,10 +698,13 @@ async fn status(engine: &Arc<Engine>, conversation: Option<&str>, p: Paint) -> R
         None => conversations.into_iter().next(),
     };
     let council = engine.config.get();
+    let gui_power = crate::local_power_status::read(&engine.data);
+    let switched_off = conversation.as_ref().map(|c| engine.switched_off(&c.id)).unwrap_or_default();
     let mut tasks = tokio::task::JoinSet::new();
     for a in agents::all().into_iter() {
         let (member, access) = (engine.config.is_member(a.id), engine.config.access(a.id));
-        tasks.spawn(agents::status(a, member, access));
+        let observed = gui_power.as_ref().and_then(|snapshot| snapshot.observed(a));
+        tasks.spawn(agents::status_for_cli(a, member, access, observed));
     }
     let mut infos = Vec::new();
     while let Some(Ok(i)) = tasks.join_next().await {
@@ -714,12 +717,24 @@ async fn status(engine: &Arc<Engine>, conversation: Option<&str>, p: Paint) -> R
     for i in &infos {
         let state = if i.available {
             p.c("32", "ready")
+        } else if i.local_model {
+            match i.local_power.as_deref() {
+                Some("off") => p.c("2", "off"),
+                Some("starting") => p.c("33", "starting"),
+                Some("unknown") => p.c("33", "power unknown"),
+                Some("on") => p.c("33", "on, model not ready"),
+                _ => p.c("33", "local model not ready"),
+            }
         } else if i.path.is_some() {
             p.c("33", "not signed in")
         } else {
             p.c("2", "not installed")
         };
-        let role = if i.member { format!("member, {:?} access", i.access).to_lowercase() } else { "not in the council".into() };
+        let mut role = if i.member { format!("member, {:?} access", i.access).to_lowercase() } else { "not in the council".into() };
+        if switched_off.contains(&i.id) { role.push_str(", stopped in this chat"); }
+        if let Some(model) = i.version.as_ref().filter(|_| i.local_model) {
+            role.push_str(&format!(", model {model}"));
+        }
         print(&format!("  {:<8} {state}  {}\n", i.name, p.c("2", &role)));
         if !i.available && !i.hint.is_empty() && i.member {
             print(&p.c("2", &format!("           {}\n", i.hint)));
@@ -727,7 +742,6 @@ async fn status(engine: &Arc<Engine>, conversation: Option<&str>, p: Paint) -> R
     }
     // Plan usage: the model in use and the AI's whole plan, with reset times.
     let snapshot = crate::usage::refresh(engine).await;
-    let switched_off = conversation.map(|c| engine.switched_off(&c.id)).unwrap_or_default();
     let now = now_ms();
     let members = crate::usage::status_members(&council.members, &switched_off, &snapshot, |id| {
         infos.iter().any(|info| info.id == id && info.available)

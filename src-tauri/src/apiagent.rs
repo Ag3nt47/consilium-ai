@@ -240,10 +240,27 @@ pub fn choose_model(provider: &Provider, ids: &[String]) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Local model readiness needs the actual server's list, even when a person configured a
+/// model name. Ollama accepts an unversioned tag as :latest; other servers use their exact IDs.
+fn listed_local_model(provider: &Provider, ids: &[String]) -> Option<String> {
+    let Some(wanted) = provider.prefer.first() else { return ids.first().cloned() };
+    let ollama = reqwest::Url::parse(provider.base_url).ok().and_then(|url| url.port_or_known_default()) == Some(11434);
+    ids.iter().find(|id| id.as_str() == *wanted || (ollama
+        && crate::local_scout::canonical(id) == crate::local_scout::canonical(wanted))).cloned()
+}
+
 /// Sign-in check: the key is present and the provider accepts it. Returns the model in use.
 pub async fn check(agent: &str, name: &str, provider: &Provider) -> Result<String, String> {
     let key = key(agent, provider).ok_or_else(|| format!("No {name} API key yet."))?;
     let ids = models(name, provider, &key).await?;
+    if provider.local && provider.family.is_empty() {
+        let model = listed_local_model(provider, &ids).ok_or_else(|| {
+            provider.prefer.first().map_or_else(|| format!("{name}: the server did not list a model"),
+                |wanted| format!("{name}: configured model {wanted} is not listed by the running server"))
+        })?;
+        if provider.prefer.is_empty() { remember_model(agent, &model); }
+        return Ok(model);
+    }
     if provider.family.is_empty() {
         if let Some(m) = provider.prefer.first() {
             return Ok(m.to_string()); // reachable, and the person named the model
@@ -655,6 +672,20 @@ fn completion_body(model: &str, system: &str, prompt: &str, generation: Option<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_status_distinguishes_configured_model_and_actual_server_listing() {
+        let named = Provider { base_url: "http://127.0.0.1:11434/v1", env_var: "", key_page: "", prefer: &["phi4-mini"], family: "", local: true };
+        let ids = vec!["phi4-mini:latest".into(), "qwen2.5-coder:7b".into()];
+        assert_eq!(listed_local_model(&named, &ids).as_deref(), Some("phi4-mini:latest"));
+        assert!(listed_local_model(&named, &ids[1..]).is_none());
+        let blank = Provider { prefer: &[], ..named };
+        assert_eq!(listed_local_model(&blank, &ids).as_deref(), Some("phi4-mini:latest"));
+        assert!(listed_local_model(&blank, &[]).is_none());
+        let generic = Provider { base_url: "http://127.0.0.1:8080/v1", prefer: &["fixture-model"], ..blank };
+        assert_eq!(listed_local_model(&generic, &["fixture-model".into()]).as_deref(), Some("fixture-model"));
+        assert!(listed_local_model(&generic, &["different-model".into()]).is_none());
+    }
 
     #[test]
     fn hidden_reasoning_is_dropped_and_a_reply_of_only_reasoning_counts_as_empty() {
