@@ -5646,7 +5646,7 @@ export default function App() {
               <p>
                 Cloud AI command boxes in this chat will run right away, including commands that delete files,
                 rewrite git history, install software or need admin rights. Active local AIs can automatically run
-                ordinary commands; risky commands, Git pushes, installs and administrator actions wait for review.
+                ordinary commands; risky commands, Git pushes and branch switches, installs and administrator actions wait for review.
               </p>
               <p>
                 With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
@@ -6012,7 +6012,7 @@ export default function App() {
                 className="btn small autorun-off"
                 aria-pressed={false}
                 onClick={() => setAutoRunAsk({})}
-                title="Auto-run is off in this chat. Click to turn on automatic eligible commands and ordinary request approvals, after a warning. Local risky and Git-publishing commands still wait for review."
+                title="Auto-run is off in this chat. Click to turn on automatic eligible commands and ordinary request approvals, after a warning. Local risky commands, Git publishing and branch switches still wait for review."
               >
                 Auto-run / auto-approve off · turn on
               </button>

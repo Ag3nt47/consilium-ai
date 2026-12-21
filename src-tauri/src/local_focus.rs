@@ -428,11 +428,10 @@ impl Focus {
         format!("{} {}", self.task, self.earlier.as_deref().unwrap_or_default()).to_lowercase()
     }
 
-    /// A direct local assignment naming an existing task should only receive that task's board
-    /// context. Automatic work rounds continue to use the whole eligible backlog.
+    /// A local assignment naming an existing task should keep that board scope through automatic
+    /// continuation. General backlog assignments still use the whole eligible backlog.
     pub fn explicit_task_numbers(&self) -> HashSet<u32> {
         let mut numbers = HashSet::new();
-        if self.continuing { return numbers; }
         let mut after_task = false;
         for word in self.intent().split_whitespace() {
             let word = word.trim_matches(|ch: char| ch != '#' && !ch.is_alphanumeric());
@@ -449,7 +448,7 @@ impl Focus {
 
     /// Consilium started this round by itself, for the tasks still open on the board.
     pub fn continuing(&self) -> bool {
-        self.continuing
+        self.continuing && self.explicit_task_numbers().is_empty()
     }
 
     /// Whether `reply` reports work finished that Consilium has not checked yet: this AI has
@@ -581,12 +580,14 @@ impl Focus {
         if let Some(earlier) = &self.earlier {
             s.push_str(&format!("\nIt follows up on this earlier request:\n\"\"\"\n{}\n\"\"\"", clipped(earlier, EARLIER_CHARS)));
         }
-        if self.continuing {
+        if self.continuing() {
             s.push_str(
                 "\nConsilium has since started this round by itself because tasks are still open on the task board. If that \
 request is finished, carry on with one task that is yours, or take one nobody owns by claiming it on the board first. If none is available, say you are waiting.",
             );
             s.push_str("\n- Do that and nothing else. Other tasks, notes and files matter only where it needs them.");
+        } else if self.continuing {
+            s.push_str("\n- This is a continuation of the numbered assignment above. Keep that exact task scope. Use its existing receipts; if it is finished, report the evidence and wait for a new assignment.");
         } else {
             s.push_str("\n- Do that request and nothing else. The task board, notes and other files matter only where it needs them.");
         }
@@ -638,9 +639,11 @@ be run until something has been seen to fail.",
         if self.can_act {
             s.push_str("\n- One step per message: one command box, or the finished answer.");
         }
-        s.push_str(
-            "\n- If it needs something you cannot do here, don't keep trying: write one line starting BEYOND: that says what it needs, and go on to the next task.",
-        );
+        if self.continuing() {
+            s.push_str("\n- If it needs something you cannot do here, don't keep trying: write one line starting BEYOND: that says what it needs, and go on to the next task.");
+        } else {
+            s.push_str("\n- If a capability is missing, name the assigned task and its blocker with BEYOND: once, then wait for the supervisor.");
+        }
         s.push_str("\n- When the request is done, say what you did in a few lines and stop. Don't offer more work.");
         s
     }
@@ -1930,6 +1933,24 @@ mod tests {
         assert!(!focus.brief().contains("voice upgrade migration"));
         let recursive = "```powershell\nGet-ChildItem -Path . -Recurse -Include cli_updates.rs | Select-Object -First 1\n```";
         assert!(matches!(focus.review(recursive), Some(Drift::Survey(_))));
+    }
+
+    #[test]
+    fn automatic_round_does_not_expand_a_numbered_local_assignment() {
+        let mut assigned = ev("h1", "human", "Verify existing task #4703 using src-tauri/src/cli_updates.rs. Read only.");
+        assigned.to = vec!["qwen".into()];
+        let mut auto = ev("auto", crate::council::CONSILIUM, "Auto-continue (tasks still open)");
+        auto.kind = "system".into();
+        let scoped = focus(&[assigned, auto.clone()], "qwen", true).unwrap();
+        assert_eq!(scoped.explicit_task_numbers(), HashSet::from([4703]));
+        assert!(!scoped.continuing());
+        assert!(scoped.brief().contains("Keep that exact task scope"));
+        assert!(!scoped.brief().contains("carry on with one task"));
+        let broad = ev("h2", "human", "Continue the remaining work on the shared task board.");
+        let backlog = focus(&[broad, auto], "qwen", true).unwrap();
+        assert!(backlog.explicit_task_numbers().is_empty());
+        assert!(backlog.continuing());
+        assert!(backlog.brief().contains("carry on with one task"));
     }
 
     #[test]
