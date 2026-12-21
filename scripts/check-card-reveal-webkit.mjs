@@ -489,16 +489,35 @@ async function checkAwayArrival(page) {
   await messages.hover();
   await page.mouse.wheel(0, -before - 200);
   await page.waitForFunction(() => document.querySelector(".messages").scrollTop < 5);
-  const pinned = await messages.evaluate(node => node.scrollTop);
+  // A trackpad gesture on WebKit may still have momentum when it first crosses the top
+  // threshold. Measure the settled reader position, not a transient frame of that gesture.
+  const settledTop = () => messages.evaluate(node => new Promise(done => {
+    let previous = node.scrollTop;
+    let quietSince = performance.now();
+    const sample = now => {
+      const top = node.scrollTop;
+      if (Math.abs(top - previous) > .5) quietSince = now;
+      previous = top;
+      if (now - quietSince >= 120) done(top);
+      else requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  }));
+  const pinned = await settledTop();
+  await page.getByRole("button", { name: "Jump to the newest message" }).waitFor({ state: "visible" });
   await page.evaluate(() => window.cardRevealFixture.emitAway());
   const arrival = page.locator("article.msg").filter({ hasText: awayText });
   await arrival.waitFor({ state: "attached" });
   await page.waitForFunction(text => {
     const card = window.cardRevealFixture.article(text);
+    return card?.dataset.revealActive || card?.dataset.revealWaiting;
+  }, awayText);
+  await page.waitForFunction(text => {
+    const card = window.cardRevealFixture.article(text);
     return card && !card.dataset.revealActive && !card.dataset.revealWaiting;
   }, awayText);
-  const after = await messages.evaluate(node => node.scrollTop);
-  assert.ok(Math.abs(after - pinned) <= 4, "an arrival does not move a manually unpinned transcript");
+  const after = await settledTop();
+  assert.ok(Math.abs(after - pinned) <= 4, `an arrival does not move a manually unpinned transcript (pinned ${pinned}, after ${after})`);
   return { pinned, after };
 }
 

@@ -3383,7 +3383,16 @@ export default function App() {
     const el = messagesRef.current;
     if (!el) return;
     const mark = () => { userScrollIntentRef.current = Date.now(); };
-    const onWheel = (e: WheelEvent) => { if (e.deltaY < 0) mark(); };
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY >= 0) return;
+      mark();
+      // An upward wheel/trackpad gesture expresses the reader's intent immediately. WebKit
+      // can defer the corresponding scroll event until after its momentum or our own glide.
+      if (el.scrollHeight - el.clientHeight > 4) {
+        followRef.current = false;
+        smoothFollowUntilRef.current = 0;
+      }
+    };
     // Scrollbar drags hit the list itself; clicks on message controls (Collapse, Reply) hit children.
     const onPointer = (e: PointerEvent) => { if (e.target === el) mark(); };
     const onKey = (e: KeyboardEvent) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) mark(); };
@@ -3412,12 +3421,13 @@ export default function App() {
     if (!el) return;
     const top = el.scrollTop;
     const nearBottom = chatAtEnd(el);
+    const readerIntent = Date.now() - userScrollIntentRef.current < 400;
     // The jump button shows whenever the view is off the bottom, not only when far up.
     setAwayFromLatest(!nearBottom);
     // Only an upward scroll unpins: smooth auto-scrolls and growing content never move scrollTop up.
-    if (top < lastScrollTopRef.current - 2 && Date.now() - userScrollIntentRef.current < 400) {
+    if (top < lastScrollTopRef.current - 2 && readerIntent) {
       followRef.current = false;
-    } else if (nearBottom) {
+    } else if (nearBottom && (!readerIntent || top > lastScrollTopRef.current + 2)) {
       followRef.current = true;
       setUnseen(0);
     }
