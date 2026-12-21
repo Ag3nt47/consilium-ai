@@ -481,7 +481,7 @@ mod tests {
         let manifest: Manifest = serde_json::from_slice(include_bytes!("../../examples/modules/angerona/module.json")).unwrap();
         let mut module = InstalledModule {
             id: manifest.id, name: manifest.name, version: manifest.version, description: manifest.description,
-            builtin: false, package: None, actions: manifest.actions,
+            builtin: false, package: None, actions: manifest.actions, renderers: vec![],
             connector: Some(crate::module_connectors::ConnectorStatus {
                 adapter: "angerona".into(), state: "installed".into(), installed: true, running: false,
                 version: Some("1.16.1".into()), executable: None,
