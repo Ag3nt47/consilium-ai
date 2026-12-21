@@ -104,14 +104,12 @@ struct PendingRequest<'a> {
 
 impl PendingRequest<'_> {
     fn auto_approvable(&self) -> bool {
-        auto_approvable_request(crate::agents::is_local_id(&self.event.sender), &self.event.text, self.text)
+        auto_approvable_request(crate::agents::is_local_id(&self.event.sender), self.text)
     }
 }
 
-fn auto_approvable_request(local: bool, reply: &str, request: &str) -> bool {
-    !crate::prompt::requires_human_approval(request)
-        && (!local || !crate::local_focus::bare_request_text(request)
-            && !crate::invalid_local_batch(&crate::runcmd::fenced_blocks(reply)))
+fn auto_approvable_request(local: bool, request: &str) -> bool {
+    !local && !crate::prompt::requires_human_approval(request)
 }
 
 fn unanswered_owned_after(since_human: &[Event], fresh_after: u64) -> Vec<(String, String)> {
@@ -177,6 +175,7 @@ fn pending_requests_after(
                     && matches!(receipt.action, crate::cloud_review::Action::Approve | crate::cloud_review::Action::Deny) {
                     asked.retain(|request| request.event.id != receipt.item.event_id || request.index != receipt.item.index
                         || request.event.via.is_some() || request.event.sender != receipt.item.sender || !crate::agents::is_local_id(&request.event.sender)
+                        || crate::cloud_review::source_digest(request.event) != receipt.item.digest
                         || crate::prompt::requires_human_approval(request.text));
                 }
                 continue;
@@ -410,7 +409,7 @@ fn wake_at(
     let asking: Vec<(String, String)> = if auto_run {
         pending_owned_after(events, fresh_after, false)
             .into_iter()
-            .filter(|request| request.auto_approvable() && !crate::agents::is_local_id(&request.event.sender))
+            .filter(PendingRequest::auto_approvable)
             .map(|request| (request.event.sender.clone(), request.text.to_owned()))
             .collect()
     } else {
@@ -585,7 +584,7 @@ fn decide_with_request_cutoff(
     let since_human = &events[since_human_start(events)..];
     let waiting = if auto_run {
         let pending = pending_owned_after(events, fresh_after, false);
-        for request in pending.iter().filter(|request| request.auto_approvable() && !crate::agents::is_local_id(&request.event.sender)) {
+        for request in pending.iter().filter(|request| request.auto_approvable()) {
             approval_references.push((request.event.id.clone(), request.index));
             auto_approvable.push(request.text.to_owned());
         }
@@ -926,13 +925,11 @@ mod tests {
     }
 
     #[test]
-    fn auto_approval_does_not_revive_an_old_local_bare_request_or_invalid_shell_batch() {
-        assert!(!auto_approvable_request(true, "REQUEST: Approve", "Approve"));
-        let batch = "REQUEST: Run my commands?\n```bash\ngit push\n```\n```bash\ngit push\n```";
-        assert!(!auto_approvable_request(true, batch, "Run my commands?"));
-        assert!(auto_approvable_request(false, batch, "Run my commands?"));
-        assert!(auto_approvable_request(true, "REQUEST: Run tests?", "Run tests?"));
-        assert!(!auto_approvable_request(true, "REQUEST: [HUMAN_ONLY] Approve?", "[HUMAN_ONLY] Approve?"));
+    fn generic_auto_approval_leaves_local_requests_for_cloud_review() {
+        assert!(!auto_approvable_request(true, "Approve"));
+        assert!(!auto_approvable_request(true, "Run tests?"));
+        assert!(auto_approvable_request(false, "Run tests?"));
+        assert!(!auto_approvable_request(false, "[HUMAN_ONLY] Approve?"));
     }
 
     #[test]

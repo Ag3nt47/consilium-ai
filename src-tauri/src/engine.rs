@@ -1553,17 +1553,21 @@ impl Engine {
         }
         let started = self.data.join("run-started");
         let was_started = |event: &str, index| crate::runcmd::was_started(&started, conv, event, index);
-        let Some(reviewer) = members.iter().find(|id| self.cloud_reviewer_permitted(conv, id)) else {
-            if crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
-            return false;
-        };
+        let reviewer = members.iter().find(|id| self.cloud_reviewer_permitted(conv, id));
         let workspace = self.store.meta(conv).ok().and_then(|m| m.workspace).or_else(|| self.config.get().default_workspace)
             .map(PathBuf::from).filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
             .map(|p| p.to_string_lossy().into_owned());
-        let Some((invite, proposal)) = crate::cloud_review::next_invitation(events, store::now_ms(), reviewer, workspace,
+        let Some((invite, proposal)) = crate::cloud_review::next_invitation(events, store::now_ms(), reviewer.map(String::as_str).unwrap_or(""), workspace,
+            !crate::peer_sync::is_mirror(conv),
             agents::is_local_id, |id| self.local_review_source_off(conv, id), was_started)
         else {
             if crate::cloud_review::waiting_retry(events, store::now_ms(), was_started) { self.recheck_auto_continue(conv); }
+            return false;
+        };
+        let Some(reviewer) = reviewer else {
+            // First review has not happened yet. Let a temporarily unavailable cloud council
+            // recover without dropping a still-pending local item or repeatedly waking it.
+            self.schedule_auto_run_recheck_after(conv, 30, 30);
             return false;
         };
         let note = crate::cloud_review::invitation_note(&invite, &proposal);
@@ -3357,7 +3361,7 @@ checking what it would remove (list the folder first), so everything else still 
 
     fn review_reply(&self, reply: &Event) {
         if !crate::auto_run::is_on(self.store.dir(), &self.conversation) || reply.trigger.is_none()
-            || crate::peer_sync::is_mirror(&self.conversation) || !crate::cloud_review::has_response_directive(reply) { return; }
+            || !crate::cloud_review::has_response_directive(reply) { return; }
         if let Ok(events) = self.store.load(&self.conversation) {
             if let Some(note) = crate::cloud_review::accepted_note(&events, reply, |reviewer| {
                 self.config.is_member(reviewer) && !agents::is_local_id(reviewer)
