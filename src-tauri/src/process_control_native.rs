@@ -31,6 +31,15 @@ pub struct ProcessIdentity {
     pub token: String,
 }
 
+/// A local, reversible rule can identify one version of an executable across process restarts.
+/// The key contains no raw path or account information and is meaningful only on its owning host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutableIdentity {
+    pub key: String,
+    pub name: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopOutcome {
@@ -165,7 +174,9 @@ pub fn inspect(target: &ProcessTarget) -> Result<ProcessIdentity, String> {
 
 /// Execute the already-reviewed operation. Reopen the process, verify the exact token
 /// against the retained handle, then stop through *that handle*, never by PID.
-pub fn stop(identity: &ProcessIdentity) -> Result<StopOutcome, String> {
+fn bind_reviewed(
+    identity: &ProcessIdentity,
+) -> Result<(ProcessTarget, platform::BoundProcess), String> {
     let target = ProcessTarget {
         pid: identity.pid,
         name: identity.name.clone(),
@@ -185,14 +196,165 @@ pub fn stop(identity: &ProcessIdentity) -> Result<StopOutcome, String> {
     if capture_bound(&target, &bound)? != *identity {
         return Err(STALE.into());
     }
+    Ok((target, bound))
+}
+
+pub fn stop(identity: &ProcessIdentity) -> Result<StopOutcome, String> {
+    let (target, bound) = bind_reviewed(identity)?;
     bound.stop(target.pid, &identity.token)
+}
+
+/// Persistent rules require additional file identity evidence beyond the process instance.
+/// macOS currently exposes exact task Stop, but not a proven backing executable file identity.
+pub fn policy_supported() -> bool {
+    cfg!(any(windows, target_os = "linux")) && stop_supported()
+}
+
+const POLICY_UNAVAILABLE: &str =
+    "A stable executable policy cannot be safely verified on this platform.";
+
+#[cfg(any(windows, target_os = "linux"))]
+pub fn executable_identity(identity: &ProcessIdentity) -> Result<ExecutableIdentity, String> {
+    if !policy_supported() {
+        return Err(POLICY_UNAVAILABLE.into());
+    }
+    let (target, bound) = bind_reviewed(identity)?;
+    let proof = bound.executable(&target)?;
+    if capture_bound(&target, &bound)? != *identity {
+        return Err(STALE.into());
+    }
+    proof.confirm()?;
+    Ok(proof.identity)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn executable_identity(_identity: &ProcessIdentity) -> Result<ExecutableIdentity, String> {
+    Err(POLICY_UNAVAILABLE.into())
+}
+
+/// The owning host invokes this only for a persisted, human-approved Block rule. Keep the
+/// executable pinned and recheck its file evidence and the exact process immediately before
+/// using the retained kernel process object. A replaced version cannot inherit the rule.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn stop_if_executable(
+    identity: &ProcessIdentity,
+    expected: &ExecutableIdentity,
+) -> Result<StopOutcome, String> {
+    if !policy_supported() {
+        return Err(POLICY_UNAVAILABLE.into());
+    }
+    let (target, bound) = bind_reviewed(identity)?;
+    let proof = bound.executable(&target)?;
+    if proof.identity.key != expected.key {
+        return Err(
+            "The executable does not match the approved version; no process was stopped.".into(),
+        );
+    }
+    if capture_bound(&target, &bound)? != *identity {
+        return Err(STALE.into());
+    }
+    proof.confirm()?;
+    let result = bound.stop(target.pid, &identity.token);
+    drop(proof);
+    result
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn stop_if_executable(
+    _identity: &ProcessIdentity,
+    _expected: &ExecutableIdentity,
+) -> Result<StopOutcome, String> {
+    Err(POLICY_UNAVAILABLE.into())
+}
+
+// A local policy must not continuously read an unbounded executable. Targets larger than this
+// cannot receive a version rule, although exact-instance Stop remains available.
+#[cfg(any(windows, target_os = "linux"))]
+const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[cfg(any(windows, target_os = "linux"))]
+fn executable_digest(file: &mut std::fs::File, size: u64) -> Result<String, String> {
+    use std::io::Read;
+    if size == 0 || size > MAX_EXECUTABLE_BYTES {
+        return Err("The executable size cannot be safely hashed for a version rule.".into());
+    }
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..n])
+            .map_err(|_| "The executable could not be read consistently.")?;
+        digest.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    Ok(crate::watchdog::hex_encode(&digest.finalize()))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn executable_key(
+    platform: &str,
+    path: &[u8],
+    file_id: &[u8],
+    digest: &str,
+) -> Result<String, String> {
+    let account = policy_account()?;
+    let mut key = Sha256::new();
+    key.update(b"consilium-executable-policy-v1");
+    for part in [
+        platform.as_bytes(),
+        account.as_bytes(),
+        path,
+        file_id,
+        digest.as_bytes(),
+    ] {
+        key.update((part.len() as u64).to_le_bytes());
+        key.update(part);
+    }
+    Ok(crate::watchdog::hex_encode(&key.finalize()))
+}
+
+#[cfg(target_os = "linux")]
+fn policy_account() -> Result<String, String> {
+    Ok(format!("uid:{}", unsafe { libc::geteuid() }))
+}
+
+#[cfg(windows)]
+fn policy_account() -> Result<String, String> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(std::process::id());
+    let mut system = System::new().map_err(|_| "Could not verify the local policy account.")?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .with_user(UpdateKind::Always)
+            .without_tasks(),
+    );
+    let account = system
+        .process(pid)
+        .and_then(|process| process.user_id())
+        .ok_or("Could not verify the local policy account.")?;
+    // Only the final rule digest leaves this function; the SID is never serialized.
+    Ok(format!("{account:?}"))
 }
 
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use std::path::{Path, PathBuf};
     use windows_sys::Win32::Foundation::{FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, FILE_BASIC_INFO, FILE_ID_INFO,
+        FILE_SHARE_READ,
+    };
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, IsProcessCritical, OpenProcess, QueryFullProcessImageNameW,
         TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -201,6 +363,149 @@ mod platform {
 
     pub(super) fn supported() -> bool {
         true
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FileVersion {
+        volume: u64,
+        id: [u8; 16],
+        created: i64,
+        written: i64,
+        changed: i64,
+        size: u64,
+    }
+
+    /// A file handle opened with read sharing only prevents writes or replacement while it
+    /// is fingerprinted and used for enforcement. ChangeTime covers normal metadata changes
+    /// such as a rename; if any creation/write/change time postdates process birth, we cannot
+    /// establish that this path version was the process's executable.
+    fn file_version(file: &File, birth: u64) -> Result<FileVersion, String> {
+        let mut identity = FILE_ID_INFO::default();
+        let mut basic = FILE_BASIC_INFO::default();
+        let handle = file.as_raw_handle();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&mut identity as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+            || unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            } == 0
+            || identity.VolumeSerialNumber == 0
+            || identity.FileId.Identifier.iter().all(|byte| *byte == 0)
+        {
+            return Err(
+                "Windows could not verify the executable file identity and change times.".into(),
+            );
+        }
+        if [basic.CreationTime, basic.LastWriteTime, basic.ChangeTime]
+            .iter()
+            .any(|&time| time <= 0 || time as u64 > birth)
+        {
+            return Err("The executable's file identity may have changed since this process started; no version rule can be applied.".into());
+        }
+        let metadata = file
+            .metadata()
+            .map_err(|_| "Could not verify the pinned executable.")?;
+        if !metadata.is_file() {
+            return Err("The executable is not a regular file.".into());
+        }
+        Ok(FileVersion {
+            volume: identity.VolumeSerialNumber,
+            id: identity.FileId.Identifier,
+            created: basic.CreationTime,
+            written: basic.LastWriteTime,
+            changed: basic.ChangeTime,
+            size: metadata.len(),
+        })
+    }
+
+    fn pinned_path(file: &File) -> Result<PathBuf, String> {
+        let mut path = vec![0_u16; 32_768];
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                0,
+            )
+        };
+        if len == 0 || len as usize >= path.len() {
+            return Err("Windows could not resolve the pinned executable path.".into());
+        }
+        path.truncate(len as usize);
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(&path)))
+    }
+
+    fn stable_local_volume(path: &Path, file: &File) -> Result<(), String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.len() < 7 || wide[..4] != [92, 92, 63, 92] || wide[5] != 58 || wide[6] != 92 {
+            return Err("This executable does not resolve to a local drive path.".into());
+        }
+        let root = [wide[4], 58, 92, 0];
+        // DRIVE_FIXED is the documented value 3. Network/removable volumes have different
+        // identity and time guarantees and are outside an app-running local file rule.
+        const DRIVE_FIXED: u32 = 3;
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+            return Err("Only a fixed local executable volume supports this policy.".into());
+        }
+        let mut filesystem = [0_u16; 64];
+        if unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                filesystem.as_mut_ptr(),
+                filesystem.len() as u32,
+            )
+        } == 0
+        {
+            return Err("Could not verify the executable filesystem.".into());
+        }
+        let end = filesystem
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(filesystem.len());
+        let filesystem = String::from_utf16_lossy(&filesystem[..end]);
+        if !filesystem.eq_ignore_ascii_case("NTFS") && !filesystem.eq_ignore_ascii_case("ReFS") {
+            return Err(
+                "A stable executable policy requires NTFS or ReFS file identity and change times."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) struct ExecutableProof {
+        pub(super) identity: ExecutableIdentity,
+        file: File,
+        path: PathBuf,
+        birth: u64,
+        version: FileVersion,
+    }
+
+    impl ExecutableProof {
+        pub(super) fn confirm(&self) -> Result<(), String> {
+            if pinned_path(&self.file)? != self.path
+                || file_version(&self.file, self.birth)? != self.version
+            {
+                return Err(
+                    "The pinned executable version changed; no process was stopped.".into(),
+                );
+            }
+            Ok(())
+        }
     }
 
     pub(super) struct BoundProcess(OwnedHandle);
@@ -257,7 +562,7 @@ mod platform {
             Ok(())
         }
 
-        pub(super) fn token(&self, pid: u32) -> Result<String, String> {
+        fn image(&self) -> Result<(u64, Vec<u16>), String> {
             self.ensure_safe()?;
             let mut creation = FILETIME::default();
             let mut exit = FILETIME::default();
@@ -292,9 +597,53 @@ mod platform {
                 ));
             }
             image.truncate(len as usize);
-            let image: Vec<u8> = image.iter().flat_map(|unit| unit.to_le_bytes()).collect();
             self.ensure_safe()?;
+            Ok((birth, image))
+        }
+
+        pub(super) fn token(&self, pid: u32) -> Result<String, String> {
+            let (birth, image) = self.image()?;
+            let image: Vec<u8> = image.iter().flat_map(|unit| unit.to_le_bytes()).collect();
             Ok(exact_token(pid, &format!("windows:{birth}"), &image))
+        }
+
+        pub(super) fn executable(&self, target: &ProcessTarget) -> Result<ExecutableProof, String> {
+            let (birth, image) = self.image()?;
+            let image_path = PathBuf::from(std::ffi::OsString::from_wide(&image));
+            let canonical = std::fs::canonicalize(&image_path)
+                .map_err(|_| "Could not resolve the executable's local file.")?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&canonical)
+                .map_err(|_| "Could not pin the executable file against writes or replacement.")?;
+            let path = pinned_path(&file)?;
+            if path != canonical {
+                return Err("The executable path changed during inspection.".into());
+            }
+            stable_local_volume(&path, &file)?;
+            let version = file_version(&file, birth)?;
+            let digest = executable_digest(&mut file, version.size)?;
+            let image_bytes: Vec<u8> = path
+                .as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let mut file_id = version.volume.to_le_bytes().to_vec();
+            file_id.extend_from_slice(&version.id);
+            let key = executable_key("windows", &image_bytes, &file_id, &digest)?;
+            let proof = ExecutableProof {
+                identity: ExecutableIdentity {
+                    key,
+                    name: target.name.clone(),
+                },
+                file,
+                path,
+                birth,
+                version,
+            };
+            proof.confirm()?;
+            Ok(proof)
         }
 
         pub(super) fn stop(&self, _pid: u32, _token: &str) -> Result<StopOutcome, String> {
@@ -317,8 +666,10 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
+    use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::path::{Path, PathBuf};
     use std::time::Instant;
 
     pub(super) fn supported() -> bool {
@@ -326,6 +677,57 @@ mod platform {
         // syscall policy fail closed without offering the numeric-PID kill alternative.
         static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *SUPPORTED.get_or_init(|| BoundProcess::open(std::process::id()).is_ok())
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FileVersion {
+        device: u64,
+        inode: u64,
+        size: u64,
+        modified: (i64, i64),
+        changed: (i64, i64),
+    }
+
+    fn version(metadata: std::fs::Metadata) -> Result<FileVersion, String> {
+        if !metadata.is_file() || metadata.ino() == 0 {
+            return Err("The selected executable does not have a regular file identity.".into());
+        }
+        Ok(FileVersion {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    fn path_version(path: &Path) -> Result<FileVersion, String> {
+        version(
+            std::fs::metadata(path)
+                .map_err(|_| "The executable no longer resolves to the verified file.")?,
+        )
+    }
+
+    pub(super) struct ExecutableProof {
+        pub(super) identity: ExecutableIdentity,
+        file: File,
+        path: PathBuf,
+        version: FileVersion,
+    }
+
+    impl ExecutableProof {
+        pub(super) fn confirm(&self) -> Result<(), String> {
+            if version(
+                self.file
+                    .metadata()
+                    .map_err(|_| "Could not verify the mapped executable.")?,
+            )? != self.version
+                || path_version(&self.path)? != self.version
+            {
+                return Err("The mapped executable or its current path version changed; no process was stopped.".into());
+            }
+            Ok(())
+        }
     }
 
     pub(super) struct BoundProcess(OwnedFd);
@@ -404,6 +806,50 @@ mod platform {
                 &format!("{boot}:{}", process.generation),
                 &image,
             ))
+        }
+
+        pub(super) fn executable(&self, target: &ProcessTarget) -> Result<ExecutableProof, String> {
+            if self.exited(Duration::ZERO)? {
+                return Err(STALE.into());
+            }
+            let process = crate::unix_handoff::capture(target.pid)?.ok_or(STALE)?;
+            // /proc/PID/exe opens the mapped file itself, even when its old pathname
+            // no longer denotes it. Require both references to identify the same file.
+            let mut file = File::open(format!("/proc/{}/exe", target.pid))
+                .map_err(|_| "Could not open the actual mapped executable.")?;
+            let version = version(
+                file.metadata()
+                    .map_err(|_| "Could not verify the mapped executable.")?,
+            )?;
+            if path_version(&process.exe)? != version {
+                return Err(
+                    "The executable was replaced or renamed; no persistent rule can be applied."
+                        .into(),
+                );
+            }
+            let digest = executable_digest(&mut file, version.size)?;
+            let mut file_id = version.device.to_le_bytes().to_vec();
+            file_id.extend_from_slice(&version.inode.to_le_bytes());
+            let key = executable_key(
+                "linux",
+                process.exe.as_os_str().as_bytes(),
+                &file_id,
+                &digest,
+            )?;
+            let proof = ExecutableProof {
+                identity: ExecutableIdentity {
+                    key,
+                    name: target.name.clone(),
+                },
+                file,
+                path: process.exe,
+                version,
+            };
+            proof.confirm()?;
+            if self.exited(Duration::ZERO)? {
+                return Err(STALE.into());
+            }
+            Ok(proof)
         }
 
         pub(super) fn stop(&self, _pid: u32, _token: &str) -> Result<StopOutcome, String> {
@@ -552,6 +998,150 @@ mod platform {
 mod tests {
     use super::*;
 
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    struct ChildGuard(std::process::Child);
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    impl ChildGuard {
+        fn wait_for_exit(&mut self) {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while self.0.try_wait().unwrap().is_none() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the test-owned child did not stop"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            // This exact child was created by our test; never kill an already reaped PID.
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn owned_tool(path: &std::path::Path) -> ChildGuard {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(path);
+        #[cfg(windows)]
+        command
+            .args(["/D", "/Q", "/C", "set /p consilium_fixture="])
+            .stdin(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        command.arg("40").stdin(Stdio::null());
+        ChildGuard(
+            command
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    /// A copied tiny executable is used so the fixture never hashes the full Consilium
+    /// test binary or operates on an unrelated process on the machine.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn policy_identity_survives_restart_and_rejects_replacement_at_same_path() {
+        if !policy_supported() {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!(
+            "consilium-policy-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        #[cfg(windows)]
+        let source = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        #[cfg(target_os = "linux")]
+        let source = std::path::PathBuf::from("/bin/sleep");
+        let image = folder.join(if cfg!(windows) {
+            "fixture.exe"
+        } else {
+            "fixture"
+        });
+        std::fs::copy(&source, &image).unwrap();
+
+        let mut first = owned_tool(&image);
+        let identity = inspect(&current_target(first.0.id()).unwrap()).unwrap();
+        let original = executable_identity(&identity).expect("verify the first executable version");
+        let mut wrong = original.clone();
+        wrong.key = "0".repeat(64);
+        assert!(stop_if_executable(&identity, &wrong).is_err());
+        assert!(
+            first.0.try_wait().unwrap().is_none(),
+            "a different file key cannot stop this child"
+        );
+        stop_if_executable(&identity, &original).unwrap();
+        first.wait_for_exit();
+
+        let mut second = owned_tool(&image);
+        let identity = inspect(&current_target(second.0.id()).unwrap()).unwrap();
+        assert_eq!(
+            executable_identity(&identity).unwrap(),
+            original,
+            "the same executable retains its policy key after a fresh process starts"
+        );
+        stop_if_executable(&identity, &original).unwrap();
+        second.wait_for_exit();
+
+        // Create the replacement while the original still exists to ensure a distinct
+        // file ID even if the filesystem would otherwise reuse deleted inode numbers.
+        let replacement = folder.join("replacement");
+        std::fs::copy(&source, &replacement).unwrap();
+        std::fs::remove_file(&image).unwrap();
+        std::fs::rename(&replacement, &image).unwrap();
+        let mut third = owned_tool(&image);
+        let identity = inspect(&current_target(third.0.id()).unwrap()).unwrap();
+        let updated =
+            executable_identity(&identity).expect("verify the new executable file identity");
+        assert_ne!(
+            updated.key, original.key,
+            "same pathname and bytes cannot inherit old policy after replacement"
+        );
+        assert!(stop_if_executable(&identity, &original).is_err());
+        assert!(
+            third.0.try_wait().unwrap().is_none(),
+            "the old rule cannot stop the replacement"
+        );
+        // If the OS allows renaming a currently mapped image, replace its old pathname
+        // while it is still alive. A prior rule must not attach to that ambiguous path.
+        let retired = folder.join("retired");
+        if std::fs::rename(&image, &retired).is_ok() {
+            eprintln!("The filesystem permitted renaming the running synthetic executable; checking the stale rule.");
+            std::fs::copy(&source, &image).unwrap();
+            assert!(stop_if_executable(&identity, &updated).is_err());
+            assert!(
+                third.0.try_wait().unwrap().is_none(),
+                "a stale path/version must not stop a running child"
+            );
+            let exact = inspect(&current_target(third.0.id()).unwrap()).unwrap();
+            stop(&exact).unwrap();
+            third.wait_for_exit();
+            std::fs::remove_file(&retired).unwrap();
+        } else {
+            // Some Windows filesystems deny renaming an active image altogether.
+            eprintln!("The filesystem refused renaming the running synthetic executable.");
+            stop_if_executable(&identity, &updated).unwrap();
+            third.wait_for_exit();
+        }
+        std::fs::remove_file(&image).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
     #[test]
     fn malformed_and_self_targets_are_never_admitted() {
         let target = |pid, start_time_secs| ProcessTarget {
@@ -582,19 +1172,7 @@ mod tests {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn only_exact_identity_of_a_synthetic_child_can_be_stopped() {
-        use std::process::{Child, Command, Stdio};
-        use std::time::Instant;
-
-        struct ChildGuard(Child);
-        impl Drop for ChildGuard {
-            fn drop(&mut self) {
-                // This is a child created by this test, never an arbitrary inventory PID.
-                if matches!(self.0.try_wait(), Ok(None)) {
-                    let _ = self.0.kill();
-                    let _ = self.0.wait();
-                }
-            }
-        }
+        use std::process::{Command, Stdio};
 
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -637,11 +1215,7 @@ mod tests {
             outcome,
             StopOutcome::Stopped | StopOutcome::StopRequested
         ));
-        let until = Instant::now() + Duration::from_secs(5);
-        while child.0.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < until, "the test-owned child did not stop");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        child.wait_for_exit();
         assert!(
             stop(&identity).is_err(),
             "an exited identity never authorizes another Stop"
