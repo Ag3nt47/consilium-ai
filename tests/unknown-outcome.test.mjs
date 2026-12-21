@@ -49,3 +49,22 @@ test("repeated notes preserve one unknown entry", () => {
   assert.equal(states.size, 1);
   assert.equal(states.get(key), "unknown");
 });
+
+test("a denied peer command retains its actual receipt when it arrives under a mirror ID", () => {
+  const command = { id: "mirror-id", sender: "qwen", kind: "message", text: "", via: "Mac", source_event: "ev:mac/original-id" };
+  const denial = { sender: "human", kind: "message", text: "Denied command from Qwen. (command ref original-id#0)" };
+  assert.equal(handledCommands([denial, command]).get("mirror-id#0"), "denied");
+  assert.equal(handledCommands([command, denial]).get("mirror-id#0"), "denied");
+  assert.equal(handledCommands([command, denial]).has("mirror-id#1"), false);
+});
+
+test("an ambiguous legacy peer command reference cannot dismiss a different peer's card", () => {
+  const one = { id: "mirror-a", sender: "qwen", kind: "message", text: "", via: "Mac", source_event: "ev:mac/original-id" };
+  const two = { ...one, id: "mirror-b", via: "Other", source_event: "ev:other/original-id" };
+  const ambiguous = { sender: "human", kind: "message", text: "Denied command. (command ref original-id#0)" };
+  assert.equal(handledCommands([one, two, ambiguous]).has("mirror-a#0"), false);
+  assert.equal(handledCommands([one, two, ambiguous]).has("mirror-b#0"), false);
+  const exact = { ...ambiguous, text: "Denied command. (command ref ev:mac/original-id#0)" };
+  assert.equal(handledCommands([one, two, exact]).get("mirror-a#0"), "denied");
+  assert.equal(handledCommands([one, two, exact]).has("mirror-b#0"), false);
+});
