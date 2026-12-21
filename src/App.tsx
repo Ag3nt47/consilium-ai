@@ -461,19 +461,26 @@ function localAutoApprovalSignature(
   unanswered: readonly string[],
   autoApproves: boolean,
   off: readonly string[] = [],
+  memberIds?: readonly string[],
 ): string {
   if (!autoApproves || !unanswered.length) return "";
   const pending = new Set(unanswered);
   const keys: string[] = [];
+  const freshAfter = Date.now() - STALE_AFTER_MS;
   for (const event of events) {
     // A linked computer approves its own AI requests. Rechecking those here would create two
     // competing approval receipts when Auto-run is enabled at both ends. The backend also skips
     // AIs switched off in this chat, so asking for them would only keep a recheck loop alive.
     if (event.sender === "human" || event.via || off.includes(event.sender)) continue;
+    if (event.ts < freshAfter || event.source_event) continue;
+    if (memberIds && !memberIds.includes(event.sender)) continue;
+    let requestIndex = 0;
     for (const [index, line] of event.text.split(/\r?\n/).entries()) {
       const request = requestText(line);
+      if (!request) continue;
+      const structured = event.requests?.[requestIndex++] === request;
       const key = requestKey(event.id, index);
-      if (request && pending.has(key) && !requiresHumanApproval(request)) keys.push(key);
+      if (structured && pending.has(key) && !requiresHumanApproval(request)) keys.push(key);
     }
   }
   return keys.join("\n");
@@ -483,13 +490,45 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const out = new Map<string, RequestResolution>();
   const waiting = new Map<string, string[]>();
   const waitingByRef = new Map<string, { key: string; request: string; sender: string }>();
+  const waitingBySource = new Map<string, { key: string; request: string; sender: string }>();
+  const peerApprovals = new Set<string>();
   // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
   const asker = new Map<string, string>();
+  const resolvePeerApproval = (sourceKey: string) => {
+    const entry = waitingBySource.get(sourceKey);
+    if (!entry || requiresHumanApproval(entry.request) || out.has(entry.key)) return;
+    const keys = waiting.get(entry.request);
+    const position = keys?.indexOf(entry.key) ?? -1;
+    if (!keys || position < 0) return;
+    keys.splice(position, 1);
+    if (!keys.length) waiting.delete(entry.request);
+    out.set(entry.key, "approved");
+  };
   for (const e of events) {
+    // Only the authenticated, typed peer receipt imported by native sync can resolve linked
+    // requests. Canonical source IDs survive mirror-local journal IDs and out-of-order replay.
+    if (e.sender === "consilium" && e.kind === "system" && e.via) {
+      const origin = /^ev:([^/]+)\/[^/]+$/.exec(e.source_event ?? "")?.[1];
+      const prefix = "Peer auto-approval request refs: ";
+      const line = e.text.split(/\r?\n/).find((value) => value.startsWith(prefix));
+      if (!origin || !line) continue;
+      let refs: unknown;
+      try { refs = JSON.parse(line.slice(prefix.length)); } catch { continue; }
+      if (!Array.isArray(refs)) continue;
+      for (const ref of refs) {
+        if (!Array.isArray(ref) || ref.length !== 2) continue;
+        const [source, index] = ref;
+        if (typeof source !== "string" || /^ev:([^/]+)\/[^/]+$/.exec(source)?.[1] !== origin || !Number.isSafeInteger(index) || index < 0) continue;
+        const key = requestKey(source, index);
+        peerApprovals.add(key);
+        resolvePeerApproval(key);
+      }
+      continue;
+    }
     // In an auto-run chat, Consilium approves waiting requests on the human's behalf, one
     // "Approved: <request>" line each in an auto-continue note (src-tauri/src/autocontinue.rs).
     // Explicit human-only, install, and elevation requests still require a real human approval.
-    if (e.sender === "consilium" && e.text.startsWith("Auto-continue")) {
+    if (e.sender === "consilium" && !e.via && e.text.startsWith("Auto-continue")) {
       const prefix = "Auto-approval request refs: ";
       const refsLine = e.text.split(/\r?\n/).find((line) => line.startsWith(prefix));
       if (refsLine !== undefined) {
@@ -520,8 +559,10 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
       for (const line of e.text.split(/\r?\n/)) {
         const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
         if (!request || requiresHumanApproval(request)) continue;
-        const key = waiting.get(request)?.shift();
-        if (!key) continue;
+        const keys = waiting.get(request);
+        const position = keys?.findIndex((key) => asker.get(key)?.endsWith("|")) ?? -1;
+        if (!keys || position < 0) continue;
+        const [key] = keys.splice(position, 1);
         out.set(key, "approved");
         if (!waiting.get(request)?.length) waiting.delete(request);
       }
@@ -549,10 +590,17 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
         const request = requestText(text);
         if (!request) continue;
         const key = requestKey(e.id, line);
-        waitingByRef.set(requestKey(e.id, requestIndex), { key, request, sender: e.sender });
+        const entry = { key, request, sender: e.sender };
+        // A local auto-approval ref can never settle a same-worded request from another device.
+        if (!e.via) waitingByRef.set(requestKey(e.id, requestIndex), entry);
+        const sourceKey = e.via && e.source_event ? requestKey(e.source_event, requestIndex) : null;
         requestIndex++;
         asker.set(key, me);
         waiting.set(request, [...(waiting.get(request) ?? []), key]);
+        if (sourceKey) {
+          waitingBySource.set(sourceKey, entry);
+          if (peerApprovals.has(sourceKey)) resolvePeerApproval(sourceKey);
+        }
       }
       continue;
     }
@@ -578,10 +626,14 @@ function pendingRequests(events: ChatEvent[], answered: Map<string, RequestResol
   const out: string[] = [];
   for (const e of events) {
     if ((e.seq <= afterSeq && e.ts < freshAfter) || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
+    let requestIndex = 0;
     for (const [line, text] of e.text.split(/\r?\n/).entries()) {
       const request = requestText(text);
       if (!request) continue;
-      if (e.seq <= afterSeq && !requiresHumanApproval(request)) continue;
+      const structured = e.requests?.[requestIndex++] === request;
+      // The historical migration floor must not discard a fresh structured request on a
+      // reconnect, first open, or a lost webview preference. Legacy examples remain historical.
+      if (e.seq <= afterSeq && !structured && !requiresHumanApproval(request)) continue;
       const key = requestKey(e.id, line);
       if (!answered.has(key)) out.push(key);
     }
@@ -597,7 +649,7 @@ type Decide = (key: string, request: string, requester: string, approved: boolea
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
 /** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
-function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, reveal = false, writing = false, netrunner = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; reveal?: boolean; writing?: boolean; netrunner?: boolean }) {
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, autoApprovalKeys, autoApproves = false, reveal = false, writing = false, netrunner = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; autoApprovalKeys?: ReadonlySet<string>; autoApproves?: boolean; reveal?: boolean; writing?: boolean; netrunner?: boolean }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
@@ -708,6 +760,8 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
                 <RequestActions
                   answer={answered?.get(key)}
                   pending={deciding?.has(key)}
+                  automatic={autoApprovalKeys?.has(key)}
+                  peer={autoApproves && !requiresHumanApproval(m[1]) ? event.via : undefined}
                   onDecide={(ok) => decide(key, m[1], event.sender, ok)}
                   onAlways={hasExactCommand(m[1]) ? () => decide(key, m[1], event.sender, true, true) : undefined}
                   onRespond={(response) => respond?.(key, m[1], event.sender, response) ?? Promise.resolve()}
@@ -991,7 +1045,7 @@ function hasExactCommand(request: string): boolean {
   return /(ELEVATED|INSTALL)_COMMAND_JSON:\s*"/.test(request);
 }
 
-function RequestActions({ answer, pending, onDecide, onAlways, onRespond }: { answer?: RequestResolution; pending?: boolean; onDecide: (approved: boolean) => void; onAlways?: () => void; onRespond: (response: string) => Promise<void> }) {
+function RequestActions({ answer, pending, automatic, peer, onDecide, onAlways, onRespond }: { answer?: RequestResolution; pending?: boolean; automatic?: boolean; peer?: string | null; onDecide: (approved: boolean) => void; onAlways?: () => void; onRespond: (response: string) => Promise<void> }) {
   const [response, setResponse] = useState("");
   if (answer !== undefined) {
     const label =
@@ -1009,8 +1063,9 @@ function RequestActions({ answer, pending, onDecide, onAlways, onRespond }: { an
   };
   return (
     <span className="request-actions">
+      {(automatic || peer) && <span className="request-answer waiting" aria-live="polite">{automatic ? "Auto-approval pending" : `Awaiting approval on ${peer}`}</span>}
       <button title="Say yes: posts “Approved: …” to the council so the AI that asked can go ahead" type="button" className="btn small-btn approve" disabled={pending} onClick={() => onDecide(true)} aria-label="Approve this request">
-        {pending ? "Sending…" : "Approve"}
+        {pending ? "Sending…" : automatic ? "Approve now" : "Approve"}
       </button>
       {onAlways && (
         <button title="Approve, and remember this exact command on this computer so no AI has to ask for it again. Remove it any time in Settings → Saved approvals." type="button" className="btn small-btn approve always" disabled={pending} onClick={onAlways} aria-label="Approve and always allow this exact command">
@@ -1113,7 +1168,7 @@ function TrayControl({ item, controls }: {
 }
 
 /** The waiting requests and commands, one at a time, pinned above the message box. */
-function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, arrivals, reveal, writing, netrunner }: {
+function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, autoApprovalKeys, autoApproves, arrivals, reveal, writing, netrunner }: {
   items: PendingItem[];
   index: number;
   agents: AgentInfo[];
@@ -1127,6 +1182,8 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   onShow: (item: PendingItem) => void;
   /** Auto-run is on (for every chat or this one): start minimized, since boxes run by themselves. */
   autoRun: boolean;
+  autoApprovalKeys: ReadonlySet<string>;
+  autoApproves: boolean;
   arrivals: CardArrivals;
   reveal: boolean;
   writing: boolean;
@@ -1165,6 +1222,8 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
                 key={item.key}
                 answer={answered.get(item.key)}
                 pending={deciding.has(item.key)}
+                automatic={autoApprovalKeys.has(item.key)}
+                peer={autoApproves && !requiresHumanApproval(item.text) ? item.event.via : undefined}
                 onDecide={(ok) => decide(item.key, item.text, item.event.sender, ok)}
                 onAlways={hasExactCommand(item.text) ? () => decide(item.key, item.text, item.event.sender, true, true) : undefined}
                 onRespond={(response) => respond(item.key, item.text, item.event.sender, response)}
@@ -4265,8 +4324,12 @@ export default function App() {
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
   const autoApprovalWakeKey = useMemo(
-    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere),
-    [autoApproves, events, unanswered, offHere],
+    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere, members.map((member) => member.id)),
+    [autoApproves, events, unanswered, offHere, members],
+  );
+  const autoApprovalKeys = useMemo(
+    () => new Set(autoApprovalWakeKey ? autoApprovalWakeKey.split("\n") : []),
+    [autoApprovalWakeKey],
   );
   // The last wake key sent per chat, so switching back to a chat doesn't ask again for the same requests.
   const autoApprovalWoken = useRef(new Map<string, { signature: string }>());
@@ -4301,11 +4364,9 @@ export default function App() {
       const found: [number, PendingItem][] = [];
       for (const [line, text] of e.text.split(/\r?\n/).entries()) {
         const key = requestKey(e.id, line);
-        // In an auto-run chat Consilium approves ordinary requests itself when the turn ends
-        // (autocontinue.rs), so they don't wait for the human. Explicit human-only, install,
-        // and administrator requests still need the human's own click, so they stay.
+        // Keep every eligible pending request visible until an actual receipt arrives. The
+        // minimized tray distinguishes automatic processing from manual and peer approvals.
         const request = requestText(text) ?? text;
-        if (autoApproves && !requiresHumanApproval(request)) continue;
         if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: request }]);
       }
       fencedBlocks(e.text).forEach((fence, index) => {
@@ -4317,7 +4378,7 @@ export default function App() {
       found.sort((a, b) => a[0] - b[0]).forEach(([, item]) => out.push(item));
     }
     return out;
-  }, [events, unanswered, unansweredCmds, unansweredControls, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
+  }, [events, unanswered, unansweredCmds, unansweredControls, requestFloor, backendRunning, runningCommands, trayExpiryTick]);
   const hasPendingTrayItems = pendingItems.length > 0;
   useEffect(() => {
     if (!hasPendingTrayItems) return;
@@ -5597,7 +5658,7 @@ export default function App() {
                     {e.attachments && e.attachments.length > 0 && (
                       current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                     )}
-                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
+                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
                     {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
                       <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
                     )}
@@ -5622,7 +5683,7 @@ export default function App() {
                   data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
-                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
+                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
                     ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
                   </CardReveal>
                 </div>
@@ -5701,6 +5762,8 @@ export default function App() {
               onFocus={focusTray}
               onShow={showInChat}
               autoRun={!!council?.auto_run_commands || chatAutoRun}
+              autoApprovalKeys={autoApprovalKeys}
+              autoApproves={autoApproves}
               arrivals={cardArrivals}
               reveal={cardReveal}
               writing={cardWriting}

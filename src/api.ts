@@ -294,6 +294,8 @@ export interface ChatEvent {
   seen?: string[];
   /** Transport or bridge the message arrived through (e.g. "Signal"), if not sent directly in-app. */
   via?: string | null;
+  /** Canonical origin identity for a message or receipt imported from a linked computer. */
+  source_event?: string | null;
 }
 
 /** A file attached to a message; Consilium keeps its own copy in the conversation's folder. */
