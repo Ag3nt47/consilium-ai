@@ -4,7 +4,7 @@ import { IN_APP } from "./api";
 import "./voice-packs.css";
 import {
   automaticPan, cancelVoicePack, connectVoiceProvider, declineVoicePack, installVoicePack,
-  refreshVoicePacks, setVoiceOptions, setVoicePersona, setVoiceStorage, subscribeVoicePacks,
+  refreshVoicePacks, setVoiceOptions, setVoicePersona, setVoiceSharing, setVoiceStorage, subscribeVoicePacks,
   uninstallVoicePack, verifyVoicePack, voicePackState,
   type VoicePackItem, type VoicePackMissing, type VoicePackState,
 } from "./voice-packs";
@@ -82,8 +82,8 @@ export function VoicePacksSettings({ agents, preview }: {
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   useEffect(() => {
-    if (!busyId) return;
-    const timer = window.setInterval(() => { void refreshVoicePacks().catch(() => undefined); }, 900);
+    if (!IN_APP) return;
+    const timer = window.setInterval(() => { void refreshVoicePacks().catch(() => undefined); }, busyId ? 900 : 15_000);
     return () => window.clearInterval(timer);
   }, [busyId]);
 
@@ -109,6 +109,7 @@ export function VoicePacksSettings({ agents, preview }: {
   if (!IN_APP) return <p className="muted small">Optional voice engines and their cache are managed by the desktop app.</p>;
   if (!status) return <p className="muted small">{error || "Reading voice pack status…"}</p>;
   const profiles = status.packs.filter((item) => item.pack.voices.length);
+  const peerVoices = status.peer_voices ?? [];
   return (
     <>
       <p className="muted small">Local ONNX voices run on the CPU. Installed local voices are available automatically. Cloud voices send AI-generated spoken text to the provider only when selected for a persona.</p>
@@ -152,6 +153,13 @@ export function VoicePacksSettings({ agents, preview }: {
           </div>
         );
       })}
+      <div className="section-label">Paired computer voices</div>
+      <label className="row">
+        <input type="checkbox" checked={!!status.share_local_voices} disabled={!!busyId}
+          onChange={(e) => void operate("voice-sharing", () => setVoiceSharing(e.target.checked), "Voice sharing saved.")} />
+        Share installed local voices over PeerLink
+      </label>
+      <p className="muted small">Paired computers can synthesize speech with the installed local engines when sharing is enabled. Select a paired voice below to send spoken text to that computer. Playback falls back to available local speech if the host disconnects.</p>
       <div className="section-label">Agent personas</div>
       {agents.map((agent) => {
         const persona = status.personas[agent.id];
@@ -161,6 +169,11 @@ export function VoicePacksSettings({ agents, preview }: {
             <select aria-label={agent.name + " engine voice"} value={persona?.voice_id ?? ""} disabled={!!busyId}
               onChange={(e) => void operate(agent.id, () => setVoicePersona(agent.id, e.target.value, persona?.stereo_pan ?? null), "Voice saved.")}>
               <option value="">Automatic local voice</option>
+              {persona?.voice_id.startsWith("peer:") && !peerVoices.some((voice) => voice.id === persona.voice_id) &&
+                <option value={persona.voice_id}>Paired voice · unavailable</option>}
+              {peerVoices.length > 0 && <optgroup label="Paired computer voices">
+                {peerVoices.map((voice) => <option key={voice.id} value={voice.id}>{voice.name} · {voice.computer}</option>)}
+              </optgroup>}
               {profiles.map((item) => (
                 <optgroup key={item.pack.id} label={item.pack.name}>
                   {item.pack.voices.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}{item.ready ? "" : " · optional"}</option>)}

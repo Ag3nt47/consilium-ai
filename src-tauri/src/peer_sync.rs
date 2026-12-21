@@ -275,6 +275,7 @@ pub struct PeerResourceReport {
     request_id: Option<String>,
     /// Credential-free local model routes learned from this authenticated peer packet.
     model_capabilities: Vec<crate::customai::ModelCapability>,
+    voice_capabilities: Vec<crate::voice_packs::VoiceProfile>,
 }
 
 /// Why an incoming message was turned away.
@@ -1544,11 +1545,18 @@ impl Sync {
                 .and_then(Value::as_array).into_iter().flatten()
                 .filter_map(|value| serde_json::from_value(value.clone()).ok())
                 .filter(valid_model_capability).take(16).collect();
+            let mut seen_voice_ids = HashSet::new();
+            let voice_capabilities = packet.payload.get("voice_capabilities")
+                .and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|value| serde_json::from_value(value.clone()).ok())
+                .filter(crate::peer_voice::valid_profile)
+                .filter(|voice| seen_voice_ids.insert(voice.id.clone())).take(64).collect();
             r.insert(packet.node_id.clone(), PeerResourceReport {
                 resources: res,
                 supports_request_id: correlation.is_some(),
                 request_id: correlation.and_then(Value::as_str).map(str::to_owned),
                 model_capabilities,
+                voice_capabilities,
             });
         }
         Ok(None)
@@ -1818,6 +1826,7 @@ impl Sync {
             "kind": "resources",
             "resource_request_id": request_id,
             "model_capabilities": crate::customai::local_model_capabilities(),
+            "voice_capabilities": crate::voice_packs::local_voice_capabilities(),
             "to": [],
             "text": serialized,
         });
@@ -1841,6 +1850,11 @@ impl Sync {
     fn peer_model_capabilities(&self) -> HashMap<String, Vec<crate::customai::ModelCapability>> {
         self.resources.lock().unwrap().iter()
             .map(|(node, report)| (node.clone(), report.model_capabilities.clone())).collect()
+    }
+
+    fn peer_voice_capabilities(&self) -> HashMap<String, Vec<crate::voice_packs::VoiceProfile>> {
+        self.resources.lock().unwrap().iter()
+            .map(|(node, report)| (node.clone(), report.voice_capabilities.clone())).collect()
     }
 
     /// Records that event `id` is being sent; false if it already was.
@@ -3025,6 +3039,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         let mut owner_approvals = HashMap::<String, OwnerApprovalSnapshot>::new();
         let mut approval_retries = HashMap::<(String, String), OwnerApprovalRetry>::new();
         let mut advertised_models = Vec::new();
+        let mut advertised_voices = Vec::new();
         let mut models_advertised_at = std::time::Instant::now();
         loop {
             if let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) {
@@ -3118,7 +3133,9 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     } else { owner_approvals.clear(); approval_retries.clear(); }
                     let _ = s.poll_board_sync(link);
                     let models = crate::customai::local_model_capabilities();
-                    if model_capabilities_need_advertisement(
+                    let voices = crate::voice_packs::local_voice_capabilities();
+                    if (!connected.is_empty() && voices != advertised_voices)
+                        || model_capabilities_need_advertisement(
                         &connected,
                         &resource_peers,
                         &models,
@@ -3132,6 +3149,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         if sent {
                             resource_peers = connected;
                             advertised_models = models;
+                            advertised_voices = voices;
                             models_advertised_at = std::time::Instant::now();
                         }
                     }
@@ -3538,6 +3556,10 @@ pub fn peer_resource_reports() -> HashMap<String, PeerResourceReport> {
 
 pub fn peer_model_capabilities() -> HashMap<String, Vec<crate::customai::ModelCapability>> {
     SYNC.get().map(|sync| sync.peer_model_capabilities()).unwrap_or_default()
+}
+
+pub(crate) fn peer_voice_capabilities() -> HashMap<String, Vec<crate::voice_packs::VoiceProfile>> {
+    SYNC.get().map(|sync| sync.peer_voice_capabilities()).unwrap_or_default()
 }
 
 fn model_capabilities_need_advertisement(
@@ -5601,6 +5623,10 @@ mod tests {
                     { "agent": "qwen", "model": "Qwen/Qwen2.5:3b", "runner": "ollama" },
                     { "agent": "unsafe agent", "model": "bad", "runner": "shell" }
                 ],
+                "voice_capabilities": [
+                    { "id": "piper/lessac", "name": "Lessac", "lang": "en-US" },
+                    { "id": "bad id", "name": "Unusable", "lang": "en" }
+                ],
                 "text": serde_json::to_string(&sample).unwrap(),
             }),
         );
@@ -5619,6 +5645,13 @@ mod tests {
         assert_eq!(capabilities["node-windows"], vec![crate::customai::ModelCapability {
             agent: "qwen".into(), model: "Qwen/Qwen2.5:3b".into(), runner: "ollama".into(),
         }]);
+        assert_eq!(b.peer_voice_capabilities()["node-windows"], vec![crate::voice_packs::VoiceProfile {
+            id: "piper/lessac".into(), name: "Lessac".into(), lang: "en-US".into(),
+        }]);
+        second.id = "resources-no-voices".into();
+        second.payload["voice_capabilities"] = serde_json::json!([]);
+        b.file(&second, "MSI-AGENT47").unwrap();
+        assert!(b.peer_voice_capabilities()["node-second"].is_empty());
         *b.me.lock().unwrap() = "owner-node".into();
         let conversation = b.store.create("Linked local capability filtering").unwrap();
         crate::auto_run::set(b.store.dir(), &conversation.id, true).unwrap();

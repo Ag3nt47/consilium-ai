@@ -59,6 +59,7 @@ pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
 mod peer_model;
+mod peer_voice;
 mod pressure;
 mod wifi;
 #[cfg(windows)]
@@ -3080,6 +3081,7 @@ pub fn run() {
             voice_packs::voice_cancel,
             voice_packs::voice_briefing,
             voice_packs::voice_pack_set_persona,
+            voice_packs::voice_pack_set_sharing,
             voice_packs::voice_pack_decline,
             voice_packs::voice_pack_set_options,
             list_conversations,
