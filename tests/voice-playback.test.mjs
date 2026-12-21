@@ -460,6 +460,33 @@ playbackTest("a queued answer starts once after its Thinking acknowledgement", (
   speaker.stop();
 });
 
+playbackTest("urgent announcements pre-empt normal playback and retain waiting replies", () => {
+  const { speaker, spoken, reports } = playback({ voices: [local] });
+  speaker.say("claude", "Claude", "Routine update.");
+  speaker.say("gpt", "GPT", "Waiting update.");
+  speaker.say("gemini", "Gemini", "Your approval is needed.", 10);
+  assert.equal(spoken.length, 2);
+  assert.equal(spoken[1].text, "Gemini: Your approval is needed.");
+  spoken[0].onend();
+  assert.equal(spoken.length, 2, "the interrupted utterance cannot advance another reply");
+  spoken[1].onend();
+  assert.equal(spoken[2].text, "GPT: Waiting update.");
+  spoken[2].onend();
+  assert.equal(reports.at(-1).current, null);
+});
+
+playbackTest("an urgent reply waits while the human has paused the speaking floor", () => {
+  const { speaker, spoken } = playback({ voices: [local] });
+  speaker.say("claude", "Claude", "A reply.");
+  speaker.pause();
+  speaker.say("gemini", "Gemini", "Urgent request.", 10);
+  assert.equal(spoken.length, 1);
+  speaker.resume();
+  spoken[0].onend();
+  assert.equal(spoken[1].text, "Gemini: Urgent request.");
+  speaker.stop();
+});
+
 if (compiled === null) {
   test("voice playback tests run after frontend dependencies are installed", {
     skip: "TypeScript is unavailable before npm ci",

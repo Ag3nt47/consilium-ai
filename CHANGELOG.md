@@ -1,6 +1,125 @@
 # Changelog
 
-## Unreleased
+## 0.3.83
+
+- Fit a local AI's prompt to the window Ollama really loaded it with. Ollama's default is 4,096
+  tokens and it silently drops the start of a longer prompt, which is the instructions; on a long
+  conversation a local model lost its rules. Consilium now reads the window from Ollama and cuts
+  the prompt itself, keeping the rules and the newest part of the conversation. When Consilium
+  starts Ollama itself on a computer with 16 GB or more it asks for 8,192 tokens, unless you set
+  `OLLAMA_CONTEXT_LENGTH` yourself or the graphics memory makes Ollama choose more.
+- A practice run. **Local AIs → Practice run** gives the favourite one small real task in a
+  conversation and folder of its own, with Auto-run on there and the other AIs switched off.
+  **Show the last result** says how it went, the model's window, and what to try.
+- On Windows, a command box whose program failed is now reported as failed. PowerShell ended
+  every script with exit 0, so a failing command read "exit 0, succeeded" and the three-failure
+  hand-over never tripped there.
+- The app's check run no longer holds a check against a local AI when it already failed before
+  the change: the check is run once in a clean copy of the last commit, and an identical failure
+  is named and not counted. Not when the request is to make a check pass. A Node project's copy
+  has no packages, so there an old failure still counts.
+- `page-check` joins the toolbox: it loads one of the project's own pages in an installed Chrome,
+  Edge, Chromium or Brave with no window and reports a blank page, script errors and files that
+  did not load. It opens a file in the project or an address on this computer only.
+- The hand-over log pairs a cloud AI's reply with its hand-over after a restart too.
+
+## 0.3.82
+
+- Check a local AI's work before it counts as done. In a chat with Auto-run on, when a local
+  model reports its work finished, Consilium runs the project's own checks: a scan for silenced
+  checks, then types, lint and tests as it finds them (Rust, JavaScript, Go, Python), or the
+  lines of `.consilium/checks.txt`. A failure goes back to the model once with only the failing
+  lines, `TASK: done` is held until the checks pass, and the third failure of the same check
+  hands the request to a cloud AI. Turn it off in Settings.
+- Plan and debug modes for local AIs. Choose the mode in Settings, or start a request with
+  `/plan`, `/debug` or `/code`. In plan mode a command that changes, builds or runs something is
+  sent back once and then shown as text. In debug mode a file change waits until something has
+  been seen to fail.
+- A project memory. AIs working in a project folder get an extract of its `memory/` files, sized
+  to the model, and `MEMORY: now …` and `MEMORY: decision …` lines are saved to
+  `activeContext.md` and `decisionLog.md` with the date, the author and keys masked.
+- Always run now also holds a command that drops or empties a database, and one that prints or
+  copies a file that usually holds keys, for your click.
+- The retry cap counts `npm test`, `npm run test` and `npm t` as one check, and ignores what only
+  trims the output (`2>&1`, `| tail`).
+- Three more tools in the toolbox, in bash and PowerShell: `docs-search` (where a name is defined
+  in the installed packages), `hooks-setup` (a pre-commit hook that stops a commit holding a key
+  or a silenced check) and `sandbox-run` (a command in a container with no network).
+- The model scout counts the graphics card: NVIDIA cards on every system, AMD cards on Linux and
+  the graphics chip of an Apple Silicon Mac.
+- An opt-in log of hand-overs, off by default, and two scripts for fine-tuning offline:
+  `scripts/curate-handovers.mjs` builds training pairs and a held-out set from the log, and
+  `scripts/shadow-eval.mjs` says whether a new model tag may replace the base. The training run
+  itself is not part of Consilium; see `docs/local-ai-training/README.md`.
+
+## 0.3.81
+
+- Keep local AIs on the request. A local model now gets short instructions built around the
+  newest request, with that request restated last in its prompt. A reply that only looks around
+  the project, repeats a command or hands the work back as questions is sent back to it once; a
+  command that still only looks around is shown but not run. A long plan with no command in it,
+  or the same message sent twice, is sent back the same way. Turn it off in Settings with
+  **Keep local AIs on the request**.
+- Let a local AI pass on a task it cannot do. One line starting `BEYOND:` with the reason hands
+  the task to a cloud AI of the council, which is told why, and the local AI goes on with the
+  next task. With no cloud AI in the council the task is marked blocked with that reason.
+- Ship a starter toolkit for local AIs in the skill library: runbooks with exact commands for
+  finding code, changing files, running tests, Git, fixing a failed build, calculating and
+  generating without the internet, starting a project, and a list of documentation, generator
+  and calculator sites with how to fetch one as text. The runbooks that match the request are
+  named first in a local AI's prompt.
+- Ship a toolbox for local AIs inside Consilium: `repo-status` (branch, uncommitted files, commits
+  not pushed or pulled), `ci-status` (GitHub's checks for a commit, with the end of a failed
+  log), `project-check` (this project's build and test commands), `tool-check` (which developer
+  programs are installed) and `edit-file` (replaces exact text in a file, only when it is found
+  exactly once). Each is one command in a command box, in bash and in PowerShell, and a local
+  AI's prompt gives the exact command for this computer.
+- Add runbooks for GitHub (newest main, branches, pushing, pull requests, reading the checks),
+  debugging, installing packages, and the toolbox itself.
+- Find the best local model for this computer. **Local AIs** in the Council sidebar now scans
+  every model Ollama has installed, including ones never added to the Council, and ranks them
+  against this computer's memory and processor cores. One click adds the best one to the Council
+  and makes it the favourite. The favourite local AI carries a small gold star on its Council
+  box.
+- Tell the Council what ails a local AI. When a local model fails to start or to answer,
+  Consilium checks it step by step (program installed, server answering, model present, memory,
+  disk) and posts a **Local AI check** note with the exact fix for each problem.
+- Let Council members look after local AIs with a line of their own: `LOCAL_AI: check @id` asks
+  the model a test question to prove it runs, `LOCAL_AI: start @id`, `LOCAL_AI: force @id` starts
+  it even when memory is short, `LOCAL_AI: stop @id`, and `LOCAL_AI: cleanup` frees memory held
+  by idle local models and removes Consilium's leftover temporary files. A clean-up never closes
+  your apps or deletes your files or models; it lists unused models with the command to remove
+  them for you to approve. A model that is answering, in any conversation, is never switched
+  off or unloaded, and a clean-up switches off only the models Consilium started by itself.
+- Starting a local model no longer makes room by stopping the server of another local model
+  that is answering.
+- Fix the lint failures on the current stable Rust toolchain, so checks keep passing after the
+  next toolchain update.
+- Ship rule books: fifteen files of standards for coding, Git and CI, security, user interface,
+  data and operations, working as an agent, verification, guardrails, memory files, agent modes,
+  tools, local-model routing, fine-tuning and documentation. The checklist of `core` goes to
+  every local AI with every request. A larger local model also gets the checklist of the rule
+  book its request is about, and a reasoning model gets `verify` first. Any AI can open a whole
+  rule book when it needs the detail.
+- Add **Settings → Rule books**: read, edit, switch off, add and delete rule books, restore a
+  shipped one, and choose who gets them and how much a local AI gets. An app update replaces a
+  shipped rule book only while you have not changed it.
+- Have the favourite local AI confirm the rule books when it comes online. Consilium asks it
+  the check questions in `core` with the checklist in front of it and posts a **Rule book
+  check** note with the score and each missed question. **Ask it now** in the Rule books menu
+  and `LOCAL_AI: rules @id` from a Council member run the same check.
+- Let cloud AIs keep the rule books for the local AIs. A cloud AI can write a rule book in the
+  project folder and add `RULEBOOK: save name from path`, or switch one with `RULEBOOK: off name`
+  and `RULEBOOK: on name`. Every change is reported in the conversation and marked with who
+  made it in the Rule books menu.
+- Tell cloud AIs with access to the project about the packaged toolbox and the runbook library,
+  with the exact command for this computer.
+- Stop a local AI retrying a check that keeps failing. After the same command fails twice it is
+  told this is the last try; after the third failure Consilium no longer runs it and hands the
+  task over with the command and its first error line.
+- Add `cheat-check` to the toolbox. It lists the places in a change that silence a check instead
+  of fixing the code: `@ts-ignore`, `# type: ignore`, lint switched off, skipped tests, empty
+  `catch`, `any`, `--no-verify`, and assertions removed.
 
 ## 0.3.80
 

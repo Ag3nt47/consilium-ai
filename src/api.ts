@@ -163,6 +163,66 @@ export interface OllamaModel {
   };
 }
 
+/** One installed Ollama model as ranked for this computer by the local model scout. */
+export interface ScoutCandidate {
+  model: string;
+  name: string;
+  /** The council AI that already uses this model, if any. */
+  agent: string | null;
+  in_council: boolean;
+  size_mb: number;
+  needs_mb: number;
+  parameters_b: number;
+  coder: boolean;
+  fit: "comfortable" | "tight" | "too_big" | "not_for_chat";
+  score: number;
+  why: string;
+}
+
+export interface ScoutReport {
+  machine: { total_memory_mb: number; available_memory_mb: number; cores: number; gpu_memory_mb?: number; gpu_shared?: boolean };
+  budget_mb: number;
+  candidates: ScoutCandidate[];
+  /** The tag of the recommended model, when any installed model can run here. */
+  best: string | null;
+  unused: number;
+  summary: string;
+}
+
+/** One rule book, as the Rule books menu lists it. */
+export interface RuleBook {
+  name: string;
+  title: string;
+  summary: string;
+  keywords: string[];
+  /** It ships with Consilium: it can be restored and cannot be deleted. */
+  built_in: boolean;
+  /** A shipped rule book whose text has been changed. */
+  edited: boolean;
+  on: boolean;
+  /** Its checklist is in every local AI's instructions. */
+  always: boolean;
+  checklist_chars: number;
+  lines: number;
+  questions: number;
+  /** Who last changed it: "you", or an AI's name. */
+  changed_by: string | null;
+  /** What stops it from working as written. */
+  notes: string[];
+}
+
+export type RuleBookAudience = "local" | "all" | "off";
+export type RuleBookDepth = "auto" | "core" | "matched";
+
+export interface RuleBooksOverview {
+  dir: string;
+  audience: RuleBookAudience;
+  depth: RuleBookDepth;
+  books: RuleBook[];
+  /** The favourite local AI, which is asked the rule-book check: its id and name. */
+  favourite: [string, string] | null;
+}
+
 export interface StrataModel {
   id: string;
 }
@@ -305,6 +365,16 @@ export interface Council {
   auto_run_commands?: boolean;
   /** A newer staged build installs by itself and Consilium restarts into it (on unless turned off). */
   auto_install_updates?: boolean;
+  /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
+  local_focus?: boolean;
+  /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
+  local_checks?: boolean;
+  /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
+  project_memory?: boolean;
+  /** How local AIs work on a request unless it starts with /plan, /debug or /code (code unless changed). */
+  local_mode?: "code" | "plan" | "debug";
+  /** Hand-overs from local AIs are logged for fine-tuning offline (off unless turned on). */
+  handover_log?: boolean;
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -494,6 +564,29 @@ export interface SystemPressure {
   recommended_parallel_agents: number;
   /** Per-AI share of the PC (0-100), keyed by agent id; only AIs with a running process appear. */
   agents?: Record<string, number>;
+}
+
+/** Read-only local process sample from the existing host pressure sampler. */
+export interface ProcessInventoryRow {
+  pid: number;
+  parent_pid: number | null;
+  name: string;
+  start_time_secs: number | null;
+  cpu_percent: number | null;
+  cpu_interval_ms: number | null;
+  memory_bytes: number | null;
+  io_read_bytes: number | null;
+  io_write_bytes: number | null;
+  io_interval_ms: number | null;
+  status: string | null;
+}
+
+export interface ProcessInventory {
+  generation: number;
+  sampled_at_ms: number;
+  interval_ms: number | null;
+  io_scope: "all_io" | "disk_io";
+  processes: ProcessInventoryRow[];
 }
 
 /** Wi-Fi link quality for the sidebar bar; percent is 0-100 (red below 25, green above 75). */
@@ -817,8 +910,8 @@ const appApi = {
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
   send: (
     id: string, text: string, targets: string[], rounds: number,
-    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean,
-  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback }),
+    interrupt = false, attachments: Attachment[] = [], useLocalFallback?: boolean, requestKey?: string,
+  ) => invoke<ChatEvent>("send_message", { id, text, targets, rounds, interrupt, attachments, useLocalFallback, requestKey }),
   /** Saves files (by path) for the next message; Consilium keeps its own copies. */
   attachFiles: (id: string, paths: string[]) => invoke<Attachment[]>("attach_files", { id, paths }),
   /** Saves pasted file contents (a screenshot, say) for the next message. */
@@ -885,6 +978,11 @@ const appApi = {
   setAutoContinue: (on: boolean) => invoke<void>("set_auto_continue", { on }),
   setIsolateAgents: (on: boolean) => invoke<void>("set_isolate_agents", { on }),
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
+  setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
+  setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
+  setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
+  setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
+  setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),
@@ -989,6 +1087,8 @@ const appApi = {
   setAiOn: (conversation: string, agent: string, on: boolean) => invoke<string[]>("set_ai_on", { conversation, agent, on }),
   setChatAutoRun: (conversation: string, on: boolean) => invoke<boolean>("set_chat_auto_run", { conversation, on }),
   chatAutoRun: (conversation: string) => invoke<boolean>("chat_auto_run", { conversation }),
+  /** Replays pending ordinary local requests after an Auto-run wake-up race. */
+  recheckChatAutoRun: (conversation: string) => invoke<void>("recheck_chat_auto_run", { conversation }),
   switchedOff: (conversation: string) => invoke<string[]>("switched_off", { conversation }),
   setAccess: (agent: string, access: Access) => invoke<void>("set_access", { agent, access }),
   setModel: (agent: string, model: string | null) => invoke<void>("set_model", { agent, model }),
@@ -1014,11 +1114,33 @@ const appApi = {
   probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),
+  /** Ranks every model Ollama has installed for this computer, including those not in the council. */
+  scoutLocalModels: (baseUrl?: string) => invoke<ScoutReport>("scout_local_models", { baseUrl }),
+  /** Makes an installed model the favourite local AI, adding it to the council if needed. Returns its id. */
+  adoptLocalModel: (model: string, baseUrl?: string) => invoke<string>("adopt_local_model", { model, baseUrl }),
+  /** Every rule book, who gets them, and the favourite local AI. */
+  listRuleBooks: () => invoke<RuleBooksOverview>("list_rule_books"),
+  /** A rule book's text, and the text it shipped with when it has been changed. */
+  readRuleBook: (name: string) => invoke<[string, string | null]>("read_rule_book", { name }),
+  saveRuleBook: (name: string, text: string) => invoke<RuleBook>("save_rule_book", { name, text }),
+  restoreRuleBook: (name: string) => invoke<RuleBook>("restore_rule_book", { name }),
+  deleteRuleBook: (name: string) => invoke<void>("delete_rule_book", { name }),
+  setRuleBookOn: (name: string, on: boolean) => invoke<void>("set_rule_book_on", { name, on }),
+  setRuleBooksAudience: (audience: RuleBookAudience) => invoke<void>("set_rule_books_audience", { audience }),
+  setRuleBooksDepth: (depth: RuleBookDepth) => invoke<void>("set_rule_books_depth", { depth }),
+  /** Asks the favourite local AI the rule-book check now; returns what Consilium says about its answers. */
+  checkRuleBooks: (conversation?: string | null) => invoke<string>("check_rule_books", { conversation }),
+  /** Makes a practice folder with a small task for the local AI `agent`; gives the folder and the request to send. */
+  practiceBegin: (conversation: string, agent: string) => invoke<{ folder: string; request: string }>("practice_begin", { conversation, agent }),
+  /** How the last practice run went, in plain words. */
+  practiceReport: () => invoke<string>("practice_report"),
   localModels: () => invoke<LocalModelConfig[]>("get_local_models"),
   setLocalModelHost: (id: string, host: string | null) =>
     invoke<void>("set_local_model_host", { id, host }),
   /** Samples host PC CPU and memory pressure (0-100%). */
   systemPressure: () => invoke<SystemPressure>("system_pressure"),
+  /** Reads the latest local process sample without starting another OS process scan. */
+  processInventory: () => invoke<ProcessInventory>("process_inventory"),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),

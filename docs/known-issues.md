@@ -42,6 +42,63 @@ library on every start, so it is replaced on update. Add new findings to
 - Models on a data drive: set `OLLAMA_MODELS` (this PC: `D:\Ollama\models`) before `ollama pull`.
 - A 7-8B model on a small GPU handles small, well-defined edits; give it focused tasks and point
   it at the runbooks in this library.
+- **A local model wanders: it reads the whole project, repeats a command, asks questions it
+  could answer itself, or writes a plan and does nothing.** A small model loses the request in a
+  long prompt. With **Settings → Keep local AIs on the request** (on by default) it gets short
+  instructions with the request restated last, and a reply that drifts is sent back to it once
+  with the reason. Code: `local_focus.rs` (`focus`, `Focus::review`, `Drift::correction`). For
+  work with nobody watching, also turn on Auto-run for the chat: without it every command box
+  waits for a Run click.
+- **"[Consilium focus] 1 command above was not run".** The second try still only looked around
+  (the same command again, a sweep of the whole project, or more than six read-only commands
+  with nothing changed), so the command is shown as text and not run. Send any message to let
+  the AI keep looking, or name the file it should work on. Code: `local_focus.rs` `hold`.
+- **A line starting `BEYOND:` in a local AI's reply.** It is saying the task needs something it
+  cannot do (the internet, a missing tool, more than it can work out). Consilium hands that task
+  to a cloud AI of the council with the reason, or marks it blocked when the council has none,
+  and the local AI takes the next task. Code: `local_focus.rs` `hand_over`.
+- **A "Local AI check" note after a local model failed.** Consilium checked it step by step
+  (Ollama installed, server answering, model present, memory, disk) and lists the fix for each
+  problem. Any council member can then write a line of its own: `LOCAL_AI: check @id` (asks the
+  model a test question to prove it runs), `LOCAL_AI: start @id`, `LOCAL_AI: force @id` (start
+  even when memory is short), `LOCAL_AI: stop @id`, `LOCAL_AI: cleanup` (frees memory held by
+  idle local models; never closes apps or deletes models). Code: `local_health.rs`.
+- **"… is answering right now, so it was left on" or "On and idle, but switched on by a person
+  or a council member, so left on".** A stop or clean-up never touches a model that is
+  answering in any conversation, and a clean-up switches off only the models Consilium started
+  by itself. To free the memory of one a person switched on, write `LOCAL_AI: stop @id` once it
+  has answered. Code: `local_health.rs` `answering`, `cleanup`.
+- **"[Consilium check] … failed after this change, so the work is not done yet."** With Auto-run
+  on, Consilium runs the project's checks when a local AI says it has finished, and holds
+  `TASK: done` until they pass. If the project's checks were failing before the change, every
+  task ends in a hand-over after three failures: put the checks that should count, one command a
+  line, in `.consilium/checks.txt` in the project, or turn off **Settings → Check a local AI's
+  work before it counts as done**. Code: `work_check.rs`.
+- **"… not run: this request is in plan mode" or "… in debug mode and nothing has been seen to
+  fail yet".** Local AIs are in that mode in Settings (**Local AIs work in**), or the request
+  started with `/plan` or `/debug`. Start a message with `/code` to let the AI make the change.
+  Code: `local_focus.rs` `Mode`.
+- **Always run held back a command that reads `.env` or drops a table.** Commands that print or
+  copy a file that usually holds keys, or that drop or empty a database, wait for your click, like
+  a delete does. Click Run if it is what you want. Code: `runcmd.rs` `risky`.
+- **A `memory/` folder appeared in my project.** An AI wrote a `MEMORY:` line, and Consilium
+  saved it there for the next conversation. The files are yours to edit or delete; turn it off
+  with **Settings → Keep a project memory**. Code: `memory_bank.rs`.
+- **Which local model should be the favourite?** Sidebar → **Local AIs** → **Scan installed
+  models** ranks every model Ollama has, including ones never added to the Council, for this
+  computer's memory, processor cores and graphics card. It reads NVIDIA cards on every system,
+  AMD cards on Linux and the graphics chip of an Apple Silicon Mac; with another card (Intel Arc,
+  AMD on Windows) a bigger model than its pick may also run well. The favourite has a gold star beside its
+  status dot and is started first when the cloud AIs run out. Code: `local_scout.rs`.
+- The `kit-*` runbooks in this library (finding code, changing files, running tests, Git, GitHub,
+  debugging, packages, fixing a failed build, calculating, starting a project, web resources,
+  the toolbox) ship with Consilium and are replaced on update; put your own runbooks under
+  other names. The same goes for the scripts in its `tools` folder.
+- **A local AI should check the project or GitHub with one command.** The `tools` folder of this
+  library holds `repo-status`, `ci-status`, `project-check`, `tool-check` and `edit-file`, each as
+  a `.sh` (Linux, macOS) and a `.ps1` (Windows). `kit-toolbox.md` has the exact commands.
+  `ci-status` needs the GitHub CLI signed in (`gh auth login`, by the human). Code: `skills.rs`
+  `TOOLS`, `tool_command`.
 
 ## Turns and auto-run
 - **The chat stops: no AI answers, the human's messages are not even saved, the turn stays open
@@ -61,6 +118,31 @@ library on every start, so it is replaced on update. Add new findings to
   Consilium's data files from scripts while the app runs; use `consilium say <msg> -c <id>`.
 - Windows: the data folder (`%APPDATA%\io.github.ag3nt47.consilium`) may be EFS-encrypted, where
   renames can fail with "not the same device"; that is why `replace_file` retries and falls back.
+
+## Local AIs and rule books
+- **A local AI ignores a rule you added.** Only the lines under `## Checklist` go into its
+  instructions, and only for the rule book its request matches (the `Keywords:` line). Put the
+  rule in the checklist as one line, add the words a request would use to `Keywords:`, or put it
+  in `core`, which goes with every request. A model under 6B gets `core` only unless
+  **Settings → Rule books → How much a local AI gets** says otherwise.
+- **The Rule book check says the favourite missed a question it answered sensibly.** Answers are
+  marked by the words after `=>` on the question's line in `core.md`. Add the word it used.
+- **A cloud AI's `RULEBOOK: save` is refused.** The file must be inside the conversation's project
+  folder and the name lower-case letters, digits and hyphens. The note in the conversation says which.
+- **A local AI's commands stop running and a `BEYOND:` line appears.** The same command failed
+  three times, so Consilium handed the task over. Code: `local_focus.rs` `RETRY_CAP`, `give_up`.
+- **A local AI forgets its instructions in a long conversation.** Ollama loads a model with a
+  4,096-token window by default and drops the start of a longer prompt. Since 0.3.83 Consilium
+  reads the window and cuts the prompt itself, so the rules stay, but a small window still holds
+  little. **Local AIs → Practice run → Show the last result** names the window. To double it, set
+  `OLLAMA_CONTEXT_LENGTH=8192` before Ollama starts, or raise Context length in the Ollama app's
+  settings. Code: `apiagent.rs` `local_window`, `ollama.rs` `serve_window`.
+- **A check is "not counted: already failing before this change".** It fails the same way on the
+  project's last commit, so it is not the local AI's doing. To have it count, ask for it ("make
+  the tests pass"). In a Node project an old failure still counts, because the clean copy has no
+  packages; list the checks that should count in `.consilium/checks.txt`.
+- **`page-check` says no browser was found.** It needs Chrome, Edge, Chromium or Brave. Set
+  `PAGE_CHECK_BROWSER` to the program's full path when it is installed somewhere unusual.
 
 ## Builds, releases, updates
 - **Computers don't auto-update.** The release workflow publishes only when the version in

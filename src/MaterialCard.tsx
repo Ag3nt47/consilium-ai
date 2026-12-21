@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, IN_APP } from "./api";
 import { CardReveal, nestedRevealStyle } from "./CardReveal";
+import { CardWriting } from "./typed";
+import { netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import {
   materialDownload,
   materialPreviewDocument,
@@ -24,6 +26,7 @@ function extension(filename: string): string {
 }
 
 const LIVE_FRAME_SANDBOX = "allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts";
+const MATERIAL_PREVIEW_COLLAPSE_MS = 320;
 
 function LiveMaterialFrame({ material, className, title }: { material: MaterialDocument; className: string; title: string }) {
   return (
@@ -38,8 +41,9 @@ function LiveMaterialFrame({ material, className, title }: { material: MaterialD
   );
 }
 
-function MaterialActions({ material, source, reveal, order }: { material: MaterialDocument; source: string; reveal: boolean; order: number }) {
+function MaterialActions({ material, source, reveal, order, writing }: { material: MaterialDocument; source: string; reveal: boolean; order: number; writing: boolean }) {
   const [preview, setPreview] = useState(false);
+  const [previewMounted, setPreviewMounted] = useState(false);
   const [inlineLive, setInlineLive] = useState(false);
   const [windowOpen, setWindowOpen] = useState(false);
   const [windowLive, setWindowLive] = useState(false);
@@ -58,6 +62,21 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
   }, [windowOpen]);
+
+  useEffect(() => {
+    if (preview || !previewMounted) return;
+    const timer = window.setTimeout(() => setPreviewMounted(false), MATERIAL_PREVIEW_COLLAPSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [preview, previewMounted]);
+
+  function togglePreview() {
+    if (preview) {
+      setPreview(false);
+    } else {
+      setPreviewMounted(true);
+      setPreview(true);
+    }
+  }
 
   async function copy() {
     try {
@@ -94,10 +113,10 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
       data-reveal-active={reveal ? "true" : undefined} style={nestedRevealStyle(order)}>
       <CardReveal>
         <div className="material-head">
-          <span className="material-title">{material.title}</span>
+          <span className="material-title"><CardWriting text={material.title} enabled={writing} delay={netrunnerNestedWritingDelay(order)} cursor /></span>
           <span className="material-format">{material.format}</span>
           <span className="material-actions">
-            <button type="button" className="btn small-btn" onClick={() => setPreview((shown) => !shown)}
+            <button type="button" className="btn small-btn" data-chat-expands onClick={togglePreview}
               data-chat-hint={preview ? "Hide the preview in this chat." : isLink ? "Preview the link here without loading the site." : "Show a preview of this material here in chat."}>
               {preview ? "Hide preview" : isLink ? "Offline preview" : "Preview"}
             </button>
@@ -106,10 +125,11 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
               Open window
             </button>
             {isLink && <>
-              <button type="button" className="btn small-btn"
+              <button type="button" className="btn small-btn" data-chat-expands
                 data-chat-hint={inlineLive ? "Unload the live website from this preview." : "Load the live website in this preview."}
                 onClick={() => {
                   setInlineLive((loaded) => !loaded);
+                  setPreviewMounted(true);
                   setPreview(true);
                 }}>
                 {inlineLive ? "Unload live" : "Load live"}
@@ -133,23 +153,27 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
           <span>{material.content}</span>
           <small>External content stays offline until you choose Load live. Some sites may refuse to appear in a frame.</small>
         </div>}
-        {preview && inlineLive && isLink ? (
-          <LiveMaterialFrame
-            className="material-preview material-live-frame"
-            material={material}
-            title={`Live website: ${material.title}`}
-          />
-        ) : preview && (
-          <iframe
-            className="material-preview"
-            title={`Preview: ${material.title}`}
-            sandbox=""
-            referrerPolicy="no-referrer"
-            loading="lazy"
-            srcDoc={previewDocument}
-            style={{ height: `${material.height}px` }}
-          />
-        )}
+        <div className="chat-card-expansion" data-open={preview ? "true" : "false"} aria-hidden={!preview}>
+          <div className="chat-card-expansion-inner" inert={!preview ? true : undefined}>
+            {previewMounted && inlineLive && isLink ? (
+              <LiveMaterialFrame
+                className="material-preview material-live-frame"
+                material={material}
+                title={`Live website: ${material.title}`}
+              />
+            ) : previewMounted && (
+              <iframe
+                className="material-preview"
+                title={`Preview: ${material.title}`}
+                sandbox=""
+                referrerPolicy="no-referrer"
+                loading="lazy"
+                srcDoc={previewDocument}
+                style={{ height: `${material.height}px` }}
+              />
+            )}
+          </div>
+        </div>
         {windowOpen && createPortal(
           <div className="material-window-backdrop" role="presentation" onMouseDown={(event) => {
             if (event.target === event.currentTarget) {
@@ -194,10 +218,10 @@ function MaterialActions({ material, source, reveal, order }: { material: Materi
 }
 
 /** A closed material/strata fence. Invalid payloads stay inert and show a bounded error card. */
-export function MaterialCard({ source, reveal = false, order = 0 }: { source: string; reveal?: boolean; order?: number }) {
+export function MaterialCard({ source, reveal = false, order = 0, writing = false }: { source: string; reveal?: boolean; order?: number; writing?: boolean }) {
   const parsed = useMemo(() => parseMaterial(source), [source]);
   const [copied, setCopied] = useState(false);
-  if (parsed.ok) return <MaterialActions material={parsed.material} source={source} reveal={reveal} order={order} />;
+  if (parsed.ok) return <MaterialActions material={parsed.material} source={source} reveal={reveal} order={order} writing={writing} />;
   const copy = () => {
     void navigator.clipboard.writeText(source).then(() => {
       setCopied(true);
@@ -214,7 +238,7 @@ export function MaterialCard({ source, reveal = false, order = 0 }: { source: st
             {copied ? "✓ Copied" : "Copy source"}
           </button>
         </div>
-        <div className="material-error" role="alert">{parsed.error}</div>
+        <div className="material-error" role="alert"><CardWriting text={parsed.error} enabled={writing} delay={netrunnerNestedWritingDelay(order)} cursor /></div>
       </CardReveal>
     </div>
   );

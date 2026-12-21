@@ -96,7 +96,7 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
-    fn add(&mut self, other: Self) {
+    pub(crate) fn add(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
@@ -291,6 +291,8 @@ pub fn add_ai_in(text: &str) -> Vec<String> {
 
 pub struct Store {
     dir: PathBuf,
+    #[cfg(test)]
+    before_append_lock: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 enum TurnProbe {
@@ -315,7 +317,11 @@ pub(crate) enum ImportResult {
 impl Store {
     pub fn new(dir: PathBuf) -> std::io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        Ok(Store { dir })
+        Ok(Store {
+            dir,
+            #[cfg(test)]
+            before_append_lock: std::sync::Mutex::new(None),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -387,6 +393,24 @@ impl Store {
     pub fn turn_locked(&self, id: &str) -> bool {
         // No lock file yet means no turn has ever run (and the probe doesn't create one).
         valid_id(id) && self.turn_lock_path(id).exists() && matches!(self.probe_turn_lock(id), TurnProbe::Held)
+    }
+
+    /// Like `turn_locked`, but a failed probe is `None` rather than "free", for callers that must
+    /// not mistake an unreadable lock for an idle conversation (see `hivemind_status`).
+    pub fn turn_lock_state(&self, id: &str) -> Option<bool> {
+        if !valid_id(id) {
+            return Some(false);
+        }
+        match self.turn_lock_path(id).try_exists() {
+            Ok(true) => {}
+            Ok(false) => return Some(false),
+            Err(_) => return None,
+        }
+        match self.probe_turn_lock(id) {
+            TurnProbe::Held => Some(true),
+            TurnProbe::Free(_) => Some(false),
+            TurnProbe::Unknown => None,
+        }
     }
 
     /// Asks whichever process is running this conversation's AIs to stop them (see `take_stop_request`).
@@ -613,6 +637,19 @@ impl Store {
         Ok(lock)
     }
 
+    /// Try to freeze the conversation log and its metadata for a stopped-cursor decision.
+    /// Never wait for an appender while the Engine holds its running and mine mutexes.
+    pub(crate) fn try_append_lock(&self, id: &str) -> Result<fs::File, String> {
+        Self::check(id)?;
+        let lock = OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.append_lock_path(id)).map_err(|error| error.to_string())?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => Err("The conversation is appending a message.".into()),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.to_string()),
+        }
+    }
+
     /// Sets or clears the project folder. Only existing folders are accepted.
     pub fn set_workspace(&self, id: &str, folder: Option<&str>) -> Result<ConversationMeta, String> {
         let _lock = self.lock_metadata(id)?;
@@ -688,7 +725,41 @@ impl Store {
     /// Identity lookup for peer recovery only; deleted records must never reach a transcript.
     pub(crate) fn load_including_retracted(&self, id: &str) -> Result<Vec<Event>, String> {
         Self::check(id)?;
-        let mut events = read_events(&self.log_path(id));
+        self.with_attachment_repairs(id, read_events(&self.log_path(id)))
+    }
+
+    /// A stopped cursor can only be retired after a successful read of the recovery inputs.
+    /// The ordinary transcript tolerates damaged logs and sidecars for display, but recovery
+    /// must distinguish unreadable state from an empty or deleted conversation.
+    /// A caller deciding to retire or replace the cursor holds the append lock across this read
+    /// and the journal decision.
+    pub(crate) fn load_for_stopped_recovery(&self, id: &str) -> Result<Option<Vec<Event>>, String> {
+        Self::check(id)?;
+        let path = self.log_path(id);
+        let data = match fs::read_to_string(&path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if fs::metadata(&self.dir).is_ok_and(|metadata| metadata.is_dir())
+                    && fs::symlink_metadata(&path)
+                        .is_err_and(|log_error| log_error.kind() == std::io::ErrorKind::NotFound)
+                    && fs::symlink_metadata(self.meta_path(id))
+                        .is_err_and(|meta_error| meta_error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Ok(None);
+                }
+                return Err(format!("Could not read the conversation log: {error}"));
+            }
+            Err(error) => return Err(format!("Could not read the conversation log: {error}")),
+        };
+        let mut events = complete_event_lines(&data)
+            .map(|line| serde_json::from_str(line).map_err(|error| format!("Could not read a complete conversation event: {error}")))
+            .collect::<Result<Vec<Event>, String>>()?;
+        let retracted = self.retracted_checked(id)?;
+        events.retain(|event| !retracted.contains(&event.id));
+        self.with_attachment_repairs(id, events).map(Some)
+    }
+
+    fn with_attachment_repairs(&self, id: &str, mut events: Vec<Event>) -> Result<Vec<Event>, String> {
         let repairs = self.attachment_repairs(id)?;
         for event in &mut events {
             if let Some(attachments) = repairs.get(&event.id) {
@@ -705,9 +776,15 @@ impl Store {
     /// Ids of the human messages deleted from this conversation. The log itself stays
     /// append-only; `load` leaves these out, so neither the window nor any AI's transcript has them.
     pub fn retracted(&self, id: &str) -> HashSet<String> {
-        fs::read(self.retracted_path(id)).ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        self.retracted_checked(id).unwrap_or_default()
+    }
+
+    fn retracted_checked(&self, id: &str) -> Result<HashSet<String>, String> {
+        match fs::read(self.retracted_path(id)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("Could not read deleted messages: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(error) => Err(format!("Could not read deleted messages: {error}")),
+        }
     }
 
     /// The human's deleted messages, as they were written, oldest first. Linked computers are
@@ -1106,8 +1183,18 @@ impl Store {
             .write(true)
             .open(self.append_lock_path(id))
             .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        {
+            let hook = self.before_append_lock.lock().unwrap().take();
+            if let Some(hook) = hook { hook(); }
+        }
         lock.lock().map_err(|e| e.to_string())?;
         self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_append_lock_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_append_lock.lock().unwrap() = Some(Box::new(hook));
     }
 
     // The caller already holds append_lock_path(id); never acquire it again here.
@@ -1193,15 +1280,18 @@ fn clean_title(text: &str) -> String {
 
 fn read_events(path: &Path) -> Vec<Event> {
     let Ok(data) = fs::read_to_string(path) else { return vec![] };
+    complete_event_lines(&data)
+        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+        .collect()
+}
+
+fn complete_event_lines(data: &str) -> impl Iterator<Item = &str> {
     // Only newline-terminated lines are complete; a trailing partial line is ignored.
     let complete = match data.rfind('\n') {
         Some(i) => &data[..=i],
         None => "",
     };
-    complete
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Event>(l).ok())
-        .collect()
+    complete.lines()
 }
 
 /// How much of the end of a log is read first to find its last entry. Entries are a few kilobytes
@@ -1261,6 +1351,38 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_recovery_requires_complete_readable_events_and_deletion_state() {
+        let (store, dir) = temp_store();
+        let c = store.create("Stopped recovery").unwrap().id;
+        let first = store.append(&c, "human", "message", vec![], "Deleted").unwrap();
+        let second = store.append(&c, "human", "message", vec![], "Keep").unwrap();
+        store.retract(&c, &first.id).unwrap();
+        let log = store.log_path(&c);
+        let original = fs::read(&log).unwrap();
+        let deleted = store.retracted_path(&c);
+        let tombstones = fs::read(&deleted).unwrap();
+
+        fs::write(&deleted, b"{unreadable").unwrap();
+        assert!(store.load_for_stopped_recovery(&c).is_err());
+        fs::write(&deleted, tombstones).unwrap();
+        let mut damaged = original.clone();
+        damaged.extend_from_slice(b"{unreadable}\n");
+        fs::write(&log, damaged).unwrap();
+        assert!(store.load_for_stopped_recovery(&c).is_err());
+
+        // A partial trailing write is ignored as in the ordinary transcript.
+        let mut partial = original;
+        partial.extend_from_slice(b"{incomplete");
+        fs::write(&log, partial).unwrap();
+        assert_eq!(store.load_for_stopped_recovery(&c).unwrap(), Some(vec![second]));
+        fs::remove_file(&log).unwrap();
+        assert!(store.load_for_stopped_recovery(&c).is_err());
+        fs::remove_file(store.meta_path(&c)).unwrap();
+        assert_eq!(store.load_for_stopped_recovery(&c).unwrap(), None);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn deletion_wins_over_stale_import_and_attachment_repair() {
@@ -1353,8 +1475,8 @@ mod tests {
                 }).unwrap()
         };
         let results = std::thread::scope(|scope| {
-            let first = scope.spawn(&import);
-            let second = scope.spawn(&import);
+            let first = scope.spawn(import);
+            let second = scope.spawn(import);
             [first.join().unwrap(), second.join().unwrap()]
         });
         assert_eq!(results.iter().filter(|result| matches!(result, ImportResult::Inserted(_))).count(), 1);
@@ -1726,7 +1848,7 @@ mod tests {
         // A directory at the log path makes remove_file fail consistently on every supported OS.
         fs::create_dir(&log).unwrap();
 
-        let error = store.delete_many(&[conversation.id.clone()]).unwrap_err();
+        let error = store.delete_many(std::slice::from_ref(&conversation.id)).unwrap_err();
         assert!(error.contains(&format!("{}.jsonl", conversation.id)), "{error}");
         assert!(
             store.meta_path(&conversation.id).exists(),

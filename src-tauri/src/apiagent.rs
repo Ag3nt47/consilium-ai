@@ -147,6 +147,15 @@ pub(crate) fn azure_speech_config() -> Option<(String, String)> {
     Some((region, entry.key))
 }
 
+/// Voice providers opt in through their own Settings panel, independent of chat API keys.
+pub(crate) fn voice_key(engine: &str) -> Option<String> {
+    load().remove(&format!(":voice-{engine}")).map(|entry| entry.key).filter(|key| !key.is_empty())
+}
+
+pub(crate) fn set_voice_key(engine: &str, key: &str) -> Result<(), String> {
+    set_key(&format!(":voice-{engine}"), key)
+}
+
 pub(crate) fn set_azure_speech_config(config: Option<(String, String)>) -> Result<(), String> {
     let _guard = LOCK.lock().unwrap();
     let mut all = load();
@@ -404,18 +413,52 @@ pub async fn routed_local_window(agent: &str, provider: &Provider) -> Option<usi
 /// non-English text run denser than prose), so the estimate errs toward fitting.
 pub(crate) const CHARS_PER_TOKEN: usize = 3;
 
-/// The context window (tokens) a local server has loaded its model with: llama.cpp's `/props`.
-/// None when the server doesn't say (Ollama), so the prompt goes as it is.
+/// The window Ollama loads a model with when nothing says otherwise. Since Ollama truncates a
+/// longer prompt silently, from the front, an unknown window is treated as this one.
+pub(crate) const OLLAMA_DEFAULT_WINDOW: usize = 4096;
+
+/// Whether two Ollama model names are the same model: a name without a tag means `:latest`.
+fn same_ollama_model(a: &str, b: &str) -> bool {
+    let full = |name: &str| if name.contains(':') { name.to_lowercase() } else { format!("{}:latest", name.to_lowercase()) };
+    full(a) == full(b)
+}
+
+/// The window `model` has on an Ollama server, from its answer to `/api/ps` (the models it has
+/// loaded). The loaded size when it says one; Ollama's default when the model is not loaded yet
+/// or an older Ollama does not say. None when the answer is not Ollama's.
+fn ollama_window(ps: &serde_json::Value, model: &str) -> Option<usize> {
+    let loaded = ps.get("models")?.as_array()?;
+    let reported = loaded
+        .iter()
+        .find(|entry| ["name", "model"].iter().any(|key| entry.get(key).and_then(|name| name.as_str()).is_some_and(|name| same_ollama_model(name, model))))
+        .and_then(|entry| entry.get("context_length")?.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n >= 512);
+    Some(reported.unwrap_or(OLLAMA_DEFAULT_WINDOW))
+}
+
+/// The context window (tokens) a local server has loaded its model with: llama.cpp's `/props`,
+/// or Ollama's `/api/ps`. Ollama does not refuse a prompt that is too long: it drops the start,
+/// which is the instructions, so its window has to be known before the prompt is sent.
+/// None when the server says neither, so the prompt goes as it is.
 pub async fn local_window(provider: &Provider) -> Option<usize> {
     if !provider.local {
         return None;
     }
     let base_url = provider.base_url;
     let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
-    let resp = client().ok()?.get(format!("{root}/props")).timeout(Duration::from_secs(3)).send().await.ok()?;
-    let v: serde_json::Value = resp.json().await.ok()?;
-    let n = v.pointer("/default_generation_settings/n_ctx").or_else(|| v.get("n_ctx"))?.as_u64()?;
-    usize::try_from(n).ok().filter(|n| *n >= 512)
+    let client = client().ok()?;
+    let ask = |path: &str| client.get(format!("{root}{path}")).timeout(Duration::from_secs(3)).send();
+    if let Ok(resp) = ask("/props").await {
+        if let Ok(v) = resp.json::<serde_json::Value>().await {
+            let n = v.pointer("/default_generation_settings/n_ctx").or_else(|| v.get("n_ctx")).and_then(|n| n.as_u64());
+            if let Some(n) = n.and_then(|n| usize::try_from(n).ok()).filter(|n| *n >= 512) {
+                return Some(n);
+            }
+        }
+    }
+    let ps: serde_json::Value = ask("/api/ps").await.ok()?.json().await.ok()?;
+    ollama_window(&ps, provider.prefer.first().copied().unwrap_or_default())
 }
 
 /// The window named in a refusal like llama.cpp's "exceeds the available context size (8192 tokens)".
@@ -503,6 +546,9 @@ async fn start_local_ollama(base_url: &str) -> bool {
     }
     let mut cmd = tokio::process::Command::new("ollama");
     cmd.arg("serve").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if let Some(window) = crate::ollama::serve_window() {
+        cmd.env(crate::ollama::WINDOW_VARIABLE, window.to_string());
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     if cmd.spawn().is_err() {
@@ -574,6 +620,26 @@ mod tests {
     }
 
     #[test]
+    fn an_ollama_models_window_is_the_loaded_one_or_ollamas_default() {
+        let ps = serde_json::json!({ "models": [
+            { "name": "qwen2.5-coder:7b", "model": "qwen2.5-coder:7b", "context_length": 8192 },
+            { "name": "llama3.2:latest", "model": "llama3.2:latest", "context_length": 32768 },
+            { "name": "phi4-mini:latest", "model": "phi4-mini:latest" },
+        ] });
+        assert_eq!(ollama_window(&ps, "qwen2.5-coder:7b"), Some(8192));
+        assert_eq!(ollama_window(&ps, "llama3.2"), Some(32768), "a name without a tag is :latest");
+        assert_eq!(ollama_window(&ps, "Llama3.2:Latest"), Some(32768));
+        // An older Ollama does not say, and a model that is not loaded yet has no entry: the
+        // default is what it will be loaded with, so the instructions are not cut off unseen.
+        assert_eq!(ollama_window(&ps, "phi4-mini"), Some(OLLAMA_DEFAULT_WINDOW));
+        assert_eq!(ollama_window(&ps, "deepseek-r1:8b"), Some(OLLAMA_DEFAULT_WINDOW));
+        assert_eq!(ollama_window(&serde_json::json!({ "models": [] }), "qwen2.5-coder:7b"), Some(OLLAMA_DEFAULT_WINDOW));
+        // Another server's answer says nothing about a window.
+        assert_eq!(ollama_window(&serde_json::json!({ "error": "not found" }), "qwen2.5-coder:7b"), None);
+        assert_eq!(ollama_window(&serde_json::json!({ "models": "none" }), "qwen2.5-coder:7b"), None);
+    }
+
+    #[test]
     fn local_prompt_is_fitted_to_the_window_keeping_rules_and_newest_messages() {
         let system = format!("RULES{}", "s".repeat(30_000));
         let prompt = format!("CONVERSATION SO FAR{}END OF CONVERSATION. Write now.", "m".repeat(60_000));
@@ -585,6 +651,7 @@ mod tests {
         assert!(p.contains("left out to fit your context window"));
         // A prompt that fits is left alone.
         assert_eq!(fit_to_window("a", "b", 8192), ("a".to_string(), "b".to_string()));
+
         let e = "Qwen: request failed (HTTP 400 Bad Request): request (21051 tokens) exceeds the available context size (8192 tokens), try increasing it";
         assert_eq!(context_from_error(e), Some(8192));
         assert_eq!(context_from_error("Qwen: HTTP 500"), None);
