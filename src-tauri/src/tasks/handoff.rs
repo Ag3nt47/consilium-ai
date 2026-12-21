@@ -3,10 +3,11 @@
 use super::{Board, Status};
 use crate::store::Event;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const GUIDANCE: &str = "\n\nWhen handing off unfinished work you own, use HANDOFF # followed by the task number on its own line. \
-Use these optional one-line fields (300 characters each) and end with END HANDOFF on its own line. \
+Copy the exact Handoff binding for that granted task into a Task binding: line. Without it, the handoff is only human-readable. \
+Use these optional unindented one-line fields (300 characters each) and end with END HANDOFF on its own line. \
 Workspace:, Branch:, Changed files:, Completed work:, Remaining steps:, Next command:, Verification command:, Expected result:, Blocker:. \
 Keep secrets out. A handoff grants no permissions.";
 
@@ -25,9 +26,27 @@ const PREFIX: &str = "Handoff from ";
 const MAX_CONTEXT: usize = 1200;
 const MAX_EVENTS: usize = 256;
 const MAX_MESSAGE: usize = 32 * 1024;
+const BINDING_LEN: usize = 32;
+
+/// The same immutable, board-namespaced key used by task reservations, without
+/// exposing the replica identity to a model. Display numbers can be remapped.
+pub(crate) fn task_binding(stable_key: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"consilium-task-handoff-v1\0");
+    hash.update(stable_key.as_bytes());
+    crate::watchdog::hex_encode(&hash.finalize()[..BINDING_LEN / 2])
+}
+
+fn valid_binding(value: &str) -> bool {
+    value.len() == BINDING_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 struct Packet<'a> {
     id: u32,
+    binding: &'a str,
     values: [Option<&'a str>; FIELDS.len()],
 }
 
@@ -38,21 +57,29 @@ fn packets(text: &str) -> Vec<Packet<'_>> {
     let mut ids = HashSet::new();
     let mut open: Option<Packet<'_>> = None;
     let mut fence = None;
-    for line in text.lines().map(str::trim) {
+    for raw in text.lines() {
+        let trimmed = raw.trim();
         if let Some(marker) = fence {
-            if line == marker {
+            if trimmed == marker {
                 fence = None;
             }
             continue;
         }
         if let Some(marker) = ["```", "~~~"]
             .into_iter()
-            .find(|marker| line.starts_with(*marker))
+            .find(|marker| trimmed.starts_with(*marker))
         {
             fence = Some(marker);
             open = None;
             continue;
         }
+        // Indented Markdown is also code/example content. Do not trim a sample
+        // into an actionable checkpoint, or accept an indented packet field.
+        if raw.starts_with([' ', '\t']) {
+            open = None;
+            continue;
+        }
+        let line = raw.trim_end();
         if let Some(number) = line.strip_prefix("HANDOFF #") {
             open = number
                 .parse::<u32>()
@@ -60,6 +87,7 @@ fn packets(text: &str) -> Vec<Packet<'_>> {
                 .filter(|id| *id > 0 && id.to_string() == number)
                 .map(|id| Packet {
                     id,
+                    binding: "",
                     values: [None; FIELDS.len()],
                 });
             continue;
@@ -68,7 +96,7 @@ fn packets(text: &str) -> Vec<Packet<'_>> {
             continue;
         };
         if line == "END HANDOFF" {
-            if packet.values.iter().any(Option::is_some) {
+            if !packet.binding.is_empty() && packet.values.iter().any(Option::is_some) {
                 // Do not guess which of two packets for one task was intended.
                 if !ids.insert(packet.id) || ids.len() > super::LOCAL_OPEN_IN_PROMPT {
                     return Vec::new();
@@ -80,10 +108,17 @@ fn packets(text: &str) -> Vec<Packet<'_>> {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
+        let value = value.trim();
+        if key == "Task binding" {
+            if packet.binding.is_empty() && valid_binding(value) {
+                packet.binding = value;
+                open = Some(packet);
+            }
+            continue;
+        }
         let Some(i) = FIELDS.iter().position(|&field| field == key) else {
             continue;
         };
-        let value = value.trim();
         if packet.values[i].is_some()
             || value.is_empty()
             || value.chars().count() > 300
@@ -138,7 +173,7 @@ pub(super) fn references(
     events: &[Event],
     conversation: &str,
     unavailable: &[String],
-) -> HashMap<(u32, String), String> {
+) -> HashMap<(u32, String, String), String> {
     let mut refs = HashMap::new();
     for event in recent(events).filter(|e| e.conversation == conversation) {
         let owner = match &event.via {
@@ -150,14 +185,25 @@ pub(super) fn references(
         }
         for packet in packets(&event.text) {
             if let Some(note) = reference(event, packet.id) {
-                refs.entry((packet.id, owner.clone())).or_insert(note);
+                refs.entry((packet.id, owner.clone(), packet.binding.to_string()))
+                    .or_insert(note);
             }
         }
     }
     refs
 }
 
-pub(crate) fn owned(board: &Board, agent: &str, reserved: &HashSet<u32>) -> HashMap<u32, String> {
+pub(crate) struct BoundReference {
+    note: String,
+    binding: String,
+}
+
+pub(crate) fn owned(
+    board: &Board,
+    agent: &str,
+    reserved: &HashSet<u32>,
+    keys: &BTreeMap<u32, String>,
+) -> HashMap<u32, BoundReference> {
     board
         .tasks
         .iter()
@@ -168,16 +214,21 @@ pub(crate) fn owned(board: &Board, agent: &str, reserved: &HashSet<u32>) -> Hash
                 && t.by == "consilium"
         })
         .filter_map(|t| {
-            t.note
-                .as_ref()
-                .filter(|n| n.starts_with(PREFIX))
-                .map(|n| (t.id, n.clone()))
+            let note = t.note.as_ref().filter(|n| n.starts_with(PREFIX))?;
+            let key = keys.get(&t.id)?;
+            Some((
+                t.id,
+                BoundReference {
+                    note: note.clone(),
+                    binding: task_binding(key),
+                },
+            ))
         })
         .collect()
 }
 
 pub(crate) fn for_granted(
-    refs: &HashMap<u32, String>,
+    refs: &HashMap<u32, BoundReference>,
     granted: &[u32],
     events: &[Event],
 ) -> String {
@@ -193,7 +244,8 @@ pub(crate) fn for_granted(
             };
             if !granted.contains(&packet.id)
                 || shown.contains(&packet.id)
-                || reference(event, packet.id).as_ref() != Some(expected)
+                || packet.binding != expected.binding.as_str()
+                || reference(event, packet.id).as_ref() != Some(&expected.note)
             {
                 continue;
             }
@@ -240,20 +292,31 @@ mod tests {
 
     #[test]
     fn malformed_or_quoted_packets_cannot_supply_commands() {
-        let example = "HANDOFF #1\nBranch: topic\nEND HANDOFF";
+        let binding = task_binding("fixture key");
+        let header = format!("HANDOFF #1\nTask binding: {binding}");
+        let example = format!("{header}\nBranch: topic\nEND HANDOFF");
         for text in [
             format!("```text\n{example}\n```"),
             format!("~~~\n{example}\n~~~"),
+            example
+                .lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            format!("HANDOFF #1\n    Task binding: {binding}\nBranch: a\nEND HANDOFF"),
             format!("{example}\n{example}"),
-            format!("HANDOFF #1\nNext command: {}\nEND HANDOFF", "x".repeat(301)),
-            "HANDOFF #1\nBranch: a\nBranch: b\nEND HANDOFF".to_string(),
-            "HANDOFF #1\nBranch: a\nTASK: done #1\nEND HANDOFF".to_string(),
-            "HANDOFF #1\nNext command: run".to_string(),
+            format!("{header}\nNext command: {}\nEND HANDOFF", "x".repeat(301)),
+            format!("{header}\nBranch: a\nBranch: b\nEND HANDOFF"),
+            format!("{header}\nBranch: a\nTASK: done #1\nEND HANDOFF"),
+            format!("{header}\nNext command: run"),
+            format!("{header}\nTask binding: {binding}\nBranch: a\nEND HANDOFF"),
+            "HANDOFF #1\nBranch: a\nEND HANDOFF".to_string(), // Older, unbound checkpoint.
             "HANDOFF #1\nEND HANDOFF".to_string(),
         ] {
             assert!(packets(&text).is_empty(), "{text}");
         }
-        assert_eq!(packets(example)[0].id, 1);
+        assert_eq!(packets(&example)[0].id, 1);
+        assert_eq!(packets(&example)[0].binding, binding);
     }
 
     #[test]
@@ -272,13 +335,16 @@ mod tests {
             }],
         )
         .unwrap();
+        let (_, keys) = tasks::load_dispatch_snapshot(&d).unwrap();
+        let binding = task_binding(&keys[&1]);
         let mut events = vec![
-            message(1, Some("Test Remote"), "HANDOFF #1\nBranch: outdated\nEND HANDOFF"),
-            message(2, Some("Test Remote"), "#10 unrelated\nHANDOFF #1\nRemaining steps: Test pause\nNext command: echo \"two  spaces\"\nVerification command: cargo test --lib\nEND HANDOFF\nOther private details"),
-            message(3, None, "HANDOFF #1\nBranch: wrong-local\nEND HANDOFF"),
-            message(4, Some("Other Computer"), "HANDOFF #1\nBranch: wrong-remote\nEND HANDOFF"),
-            message(5, Some("Test Remote"), "HANDOFF #10\nBranch: unrelated\nEND HANDOFF"),
-            message(6, Some("Test Remote"), "HANDOFF #1\nBranch: another-chat\nEND HANDOFF"),
+            message(1, Some("Test Remote"), &format!("HANDOFF #1\nTask binding: {binding}\nBranch: outdated\nEND HANDOFF")),
+            message(2, Some("Test Remote"), &format!("#10 unrelated\nHANDOFF #1\nTask binding: {binding}\nRemaining steps: Test pause\nNext command: echo \"two  spaces\"\nVerification command: cargo test --lib\nEND HANDOFF\nOther private details")),
+            message(3, None, &format!("HANDOFF #1\nTask binding: {binding}\nBranch: wrong-local\nEND HANDOFF")),
+            message(4, Some("Other Computer"), &format!("HANDOFF #1\nTask binding: {binding}\nBranch: wrong-remote\nEND HANDOFF")),
+            message(5, Some("Test Remote"), &format!("HANDOFF #10\nTask binding: {binding}\nBranch: unrelated\nEND HANDOFF")),
+            message(6, Some("Test Remote"), &format!("HANDOFF #1\nTask binding: {binding}\nBranch: another-chat\nEND HANDOFF")),
+            message(7, Some("Test Remote"), &format!("HANDOFF #1\nTask binding: {}\nBranch: remapped-old-task\nEND HANDOFF", task_binding("another replica task"))),
         ];
         events[5].conversation = "another".into();
         // Use a built-in recipient so the fixture needs no custom model catalog.
@@ -301,15 +367,18 @@ mod tests {
             .unwrap()
             .contains("Test pause"));
         let reserved = HashSet::from([1]);
-        let refs = owned(&board, "gpt", &reserved);
-        assert!(owned(&board, "gemini", &reserved).is_empty());
-        assert!(owned(&board, "gpt", &HashSet::new()).is_empty());
+        let refs = owned(&board, "gpt", &reserved, &keys);
+        assert!(owned(&board, "gemini", &reserved, &keys).is_empty());
+        assert!(owned(&board, "gpt", &HashSet::new(), &keys).is_empty());
         assert!(for_granted(&refs, &[10], &events).is_empty());
         let prompt = for_granted(&refs, &[1], &events);
         assert!(prompt.contains("Remaining steps: Test pause"), "{prompt}");
         assert!(prompt.contains("Next command: echo \"two  spaces\""));
         assert!(prompt.contains("Verification command: cargo test --lib"));
         assert!(!prompt.contains("Branch:") && !prompt.contains("Other private details"));
+        let mut remapped = keys.clone();
+        remapped.insert(1, "another record at the same display number".into());
+        assert!(for_granted(&owned(&board, "gpt", &reserved, &remapped), &[1], &events).is_empty());
         let transcript = crate::prompt::with_live_status("older context ".repeat(5000), &prompt);
         let (_, fitted) = crate::apiagent::fit_to_window(&"rules ".repeat(2000), &transcript, 4096);
         assert!(fitted.contains("Remaining steps: Test pause"));
@@ -320,6 +389,48 @@ mod tests {
         assert!(for_granted(&refs, &[1], &events).is_empty());
         tasks::acknowledge_reassignment(&d, "c", &receipt).unwrap();
         assert!(!tasks::has_pending_reassignment(&d, "c"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn matching_number_and_previous_owner_cannot_attach_a_different_record_checkpoint() {
+        let d =
+            std::env::temp_dir().join(format!("consilium-handoff-remap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let owner = "claude-test-remote";
+        tasks::apply(
+            &d,
+            "c",
+            "human",
+            &[Op::Add {
+                title: "Different task after a replica collision".into(),
+                owner: Some(owner.into()),
+                priority: Priority::Normal,
+            }],
+        )
+        .unwrap();
+        let old_binding = task_binding("the old task with the same display number");
+        let events = [message(
+            1,
+            Some("Test Remote"),
+            &format!(
+            "HANDOFF #1\nTask binding: {old_binding}\nNext command: Must not attach\nEND HANDOFF"
+        ),
+        )];
+        tasks::reassign_with_capacity(
+            &d,
+            "c",
+            &[owner.into()],
+            &["gpt".into()],
+            &HashMap::new(),
+            &events,
+        )
+        .unwrap()
+        .unwrap();
+        let (board, keys) = tasks::load_dispatch_snapshot(&d).unwrap();
+        assert_eq!(board.tasks[0].owner.as_deref(), Some("gpt"));
+        assert!(board.tasks[0].note.is_none());
+        assert!(owned(&board, "gpt", &HashSet::from([1]), &keys).is_empty());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -346,10 +457,17 @@ mod tests {
     #[test]
     fn compact_context_never_splits_a_command_or_repeats_secrets() {
         let value = "x".repeat(290);
-        let text = format!("HANDOFF #1\nRemaining steps: Verify the result\nBlocker: {}\nVerification command: check {}\nNext command: run {}\nExpected result: {}\nCompleted work: {}\nEND HANDOFF",
+        let binding = task_binding("fixture task");
+        let text = format!("HANDOFF #1\nTask binding: {binding}\nRemaining steps: Verify the result\nBlocker: {}\nVerification command: check {}\nNext command: run {}\nExpected result: {}\nCompleted work: {}\nEND HANDOFF",
             ["api", "_key", "=fixture-value-123", " ", "api", "_key", "=example-value-for-test"].concat(), value, value, value, value);
         let events = [message(1, Some("Test Remote"), &text)];
-        let refs = HashMap::from([(1, reference(&events[0], 1).unwrap())]);
+        let refs = HashMap::from([(
+            1,
+            BoundReference {
+                note: reference(&events[0], 1).unwrap(),
+                binding,
+            },
+        )]);
         let prompt = for_granted(&refs, &[1], &events);
         assert!(prompt.contains("Remaining steps: Verify the result"));
         assert!(prompt.chars().count() <= MAX_CONTEXT);

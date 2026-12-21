@@ -1862,7 +1862,7 @@ mod tests {
                 crate::local_focus::system(me, 1, 1, &ctx, None, "windows", true)
             };
             for field in [
-                "HANDOFF #", "Workspace:", "Branch:", "Changed files:",
+                "HANDOFF #", "Task binding:", "Workspace:", "Branch:", "Changed files:",
                 "Completed work:", "Remaining steps:", "Next command:",
                 "Verification command:", "Expected result:", "Blocker:",
                 "END HANDOFF",

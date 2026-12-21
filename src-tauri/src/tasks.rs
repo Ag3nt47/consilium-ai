@@ -49,6 +49,8 @@ fn lock_board(conversations: &Path) -> Result<BoardLock, String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReassignmentChange {
     task: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_key: Option<String>,
     from: String,
     to: String,
     status: Status,
@@ -359,6 +361,11 @@ pub fn acknowledge_reassignment(
 pub fn load_dispatch_snapshot(conversations: &Path) -> Result<(Board, BTreeMap<u32, String>), String> {
     let _guard = lock_board(conversations)?;
     let stored = load_stored(conversations)?;
+    let keys = dispatch_keys(&stored)?;
+    Ok((stored.board, keys))
+}
+
+fn dispatch_keys(stored: &StoredBoard) -> Result<BTreeMap<u32, String>, String> {
     let mut keys = BTreeMap::new();
     for record in stored.records.values() {
         if keys.insert(record.task.id, format!("{}:{}", stored.id, record.key)).is_some() {
@@ -368,7 +375,7 @@ pub fn load_dispatch_snapshot(conversations: &Path) -> Result<(Board, BTreeMap<u
     if stored.board.tasks.iter().any(|task| !keys.contains_key(&task.id)) {
         return Err("A task is missing its stable identity".into());
     }
-    Ok((stored.board, keys))
+    Ok(keys)
 }
 
 pub fn load(conversations: &Path, _conversation: &str) -> Board {
@@ -521,6 +528,17 @@ pub fn reassign_with_capacity(
     let _g = lock_board(conversations)?;
     if let Some(pending) = load_pending_reassignment(conversations, conversation)? {
         let mut stored = load_stored(conversations)?;
+        let keys = dispatch_keys(&stored)?;
+        // The receipt text contains the original display numbers. If replica
+        // reconciliation changed any of them, the entire old receipt is stale:
+        // let the next reassignment use the current board rather than
+        // publishing a partial or misleading ownership/handoff receipt.
+        if pending.changes.iter().any(|change| {
+            change.task_key.as_ref().is_some_and(|key| keys.get(&change.task) != Some(key))
+        }) {
+            std::fs::remove_file(reassignment_path(conversations, conversation)).map_err(|e| e.to_string())?;
+            return Ok(None);
+        }
         let before = stored.board.clone();
         let board = &mut stored.board;
         let mut changed = false;
@@ -559,6 +577,7 @@ pub fn reassign_with_capacity(
     }
 
     let mut stored = load_stored(conversations)?;
+    let keys = dispatch_keys(&stored)?;
     let before = stored.board.clone();
     let board = &mut stored.board;
     let mut work: Vec<usize> = board
@@ -588,15 +607,17 @@ pub fn reassign_with_capacity(
     for (offset, (task_index, target)) in assignments.into_iter().enumerate() {
         let target = target.as_str();
         let task = &mut board.tasks[task_index];
+        let task_key = keys.get(&task.id).ok_or("A task is missing its stable identity")?;
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
         if task.status != Status::Blocked {
             task.status = Status::Doing;
-            task.note = references.get(&(task.id, previous.clone())).cloned();
+            task.note = references.get(&(task.id, previous.clone(), handoff::task_binding(task_key))).cloned();
         }
         task.by = "consilium".into();
         task.updated = now.saturating_add(offset as u64);
         receipt_changes.push(ReassignmentChange {
             task: task.id,
+            task_key: Some(task_key.clone()),
             from: previous.clone(),
             to: target.to_string(),
             status: task.status,
@@ -2724,6 +2745,45 @@ mod tests {
         )
         .unwrap()
         .is_none(), "a repeated failover is idempotent");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pending_reassignment_replay_skips_a_stale_receipt_after_number_collision() {
+        let d = dir();
+        let task = |id| Task {
+            id,
+            title: format!("Task {id}"),
+            owner: Some("claude".into()),
+            status: Status::Doing,
+            priority: Priority::Normal,
+            effort: Effort::Normal,
+            note: None,
+            by: "claude".into(),
+            updated: 1,
+        };
+        replace(&d, "c", &Board { tasks: vec![task(1), task(2)], next: 3 }).unwrap();
+        let (_, keys) = load_dispatch_snapshot(&d).unwrap();
+        // A saved receipt still names the old display number. Reconciliation
+        // has moved its record to #2 and a different record now occupies #1.
+        let pending = PendingReassignment {
+            note: "Tasks: fixture reassignment".into(),
+            changes: vec![ReassignmentChange {
+                task: 1,
+                task_key: Some(keys[&2].clone()),
+                from: "claude".into(),
+                to: "gpt".into(),
+                status: Status::Doing,
+                note: None,
+                updated: 2,
+            }],
+        };
+        save_pending_reassignment(&d, "c", &pending).unwrap();
+        assert!(reassign_unavailable(&d, "c", &[], &[]).unwrap().is_none());
+        let board = load(&d, "c");
+        assert_eq!(board.tasks.iter().find(|task| task.id == 1).unwrap().owner.as_deref(), Some("claude"));
+        assert_eq!(board.tasks.iter().find(|task| task.id == 2).unwrap().owner.as_deref(), Some("claude"));
+        assert!(!has_pending_reassignment(&d, "c"));
         let _ = std::fs::remove_dir_all(d);
     }
 
