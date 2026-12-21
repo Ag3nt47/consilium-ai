@@ -16,6 +16,7 @@ use crate::council::{self, Council, JoinResult};
 use crate::memory::{self, Memory};
 use crate::prompt;
 use crate::resume::{Dispatch, Dispatches, Journal, Pending, TurnHandoff};
+use crate::signal_chat::signal_text::native_command_receipt_ref;
 use crate::store::{self, DeliveryContext, Event, Store, TurnLock};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -359,7 +360,7 @@ impl Engine {
             self.deferred_peer_receipts.lock().unwrap().remove(&event.id);
             return Ok(());
         };
-        if !Dispatch::from(saved).comes_from_signal(&events)
+        if passive_linked_receipt(saved, &events) || !Dispatch::from(saved).comes_from_signal(&events)
             || self.store.stopped_peer_receipts(conversation)?.contains(&saved.id)
             || events.iter().any(|answer| {
                 answer.seq > saved.seq && answer.kind == "message" && answer.sender != "human"
@@ -610,7 +611,30 @@ impl Engine {
             t => t.to_string(),
         };
         let text = text.as_str();
-        let targets = self.addressed(targets, text);
+        let receipt_ref = native_command_receipt_ref("human", "message", text, via);
+        if let Some((source, reference)) = source_event.filter(|source| crate::peer_sync::source_parts(source).is_some())
+            .zip(receipt_ref).filter(|_| via.is_some())
+        {
+            let events = self.store.load(id)?;
+            if !signal_receipt_relay(&events, source, context.trigger.as_deref(), reference) {
+                // A command ran on its originating computer. Keep its receipt and original
+                // recipients in this journal without starting the owner's same-named AIs.
+                let event = {
+                    let mut mine = self.mine.lock().unwrap();
+                    let event = self.store.append_human_with_context(id, targets, text, attachments, via, source_event, context)?;
+                    mine.insert(event.id.clone());
+                    event
+                };
+                self.ui.event(&event);
+                return Ok(event);
+            }
+        }
+        let targets = if receipt_ref.is_some() && context.trigger.is_some() {
+            // Command output can quote arbitrary handles. Only the runner's recipients resume.
+            targets.into_iter().filter(|agent| self.config.is_member(agent)).collect()
+        } else {
+            self.addressed(targets, text)
+        };
         if use_local_fallback && targets.is_empty() {
             let linked_recipient = if request_key.is_some() {
                 self.has_linked_request_recipient(id, text, request_key, enrolled_peers)
@@ -801,6 +825,12 @@ impl Engine {
     /// `join` and an AI's as `heard`. Otherwise this computer's council members answer it in a
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
+        // Mirrored and forwarded native receipts are transcript evidence. The native runner
+        // already resumes its source model; this must not turn into a fresh council-wide ask.
+        // The owner's separate, authenticated Signal relay uses submit(), not this callback.
+        if linked_native_receipt(event).is_some() {
+            return;
+        }
         // A retried board snapshot reuses its saved Consilium event. Its assigned work is already
         // visible to a running turn, and an answer after the event proves a completed dispatch.
         if event.sender == council::CONSILIUM
@@ -817,7 +847,19 @@ impl Engine {
             .filter(|m| !crate::switched::is_off(self.store.dir(), id, m))
             .collect();
         let human_targets = if event.sender == "human" {
-            let targets = if event.via.is_some() {
+            let local_receipt = event.trigger.as_deref().zip(native_command_receipt_ref(
+                &event.sender, &event.kind, &event.text, event.via.as_deref(),
+            ));
+            let targets = if let Some((trigger, reference)) = local_receipt {
+                if event.via.is_none() && trigger == reference {
+                    self.store.load(id).ok().and_then(|events| {
+                        events.into_iter().find(|proposal| proposal.id == trigger
+                            && proposal.via.is_none() && proposal.source_event.is_none()
+                            && matches!(proposal.kind.as_str(), "message" | "error")
+                            && proposal.sender != "human" && proposal.sender != council::CONSILIUM)
+                    }).map(|proposal| vec![proposal.sender]).unwrap_or_default()
+                } else { vec![] }
+            } else if event.via.is_some() {
                 prompt::linked_human_mentions(&event.text, &event.to, &prompt::here_slug()).unwrap_or_else(|| members.clone())
             } else {
                 self.addressed(if event.to.is_empty() { members.clone() } else { event.to.clone() }, &event.text)
@@ -1866,7 +1908,8 @@ impl Engine {
         let last = events.last().map_or(after, |e| e.seq.max(after));
         let messages = events
             .iter()
-            .filter(|e| e.seq > after && e.sender == "human" && e.kind == "message" && !mine.contains(&e.id))
+            .filter(|e| e.seq > after && e.sender == "human" && e.kind == "message" && !mine.contains(&e.id)
+                && !passive_linked_receipt(e, events))
             .cloned()
             .collect();
         (messages, last)
@@ -1875,7 +1918,9 @@ impl Engine {
     /// The cursor can advance over unrelated events. A queued Signal request keeps its own
     /// dispatch even when another request for the same AI is already waiting.
     fn pending_for_messages(&self, conv: &str, messages: &[Event], rounds: u32) -> Pending {
-        let events = if messages.len() > 1 { self.store.load(conv).unwrap_or_default() } else { vec![] };
+        let events = if messages.len() > 1 || messages.iter().any(|event| linked_native_receipt(event).is_some()) {
+            self.store.load(conv).unwrap_or_default()
+        } else { vec![] };
         let stopped = self.store.stopped_peer_receipts(conv);
         self.pending_for_messages_in(conv, messages, rounds, &events, stopped.as_ref().ok())
     }
@@ -1886,6 +1931,7 @@ impl Engine {
     ) -> Pending {
         let mut pending = Pending::new(conv, vec![], rounds);
         for event in messages {
+            if passive_linked_receipt(event, events) { continue; }
             let dispatch = Dispatch::from(event);
             if dispatch.is_peer_receipt() && !stopped.is_some_and(|receipts| !receipts.contains(&event.id)) {
                 continue;
@@ -2388,7 +2434,9 @@ don't repeat changes that are already made.",
         &self, pending: &mut Pending, previous: Option<&Pending>, through: Option<u64>,
         events: &[Event], stopped_receipts: &HashSet<String>, mine: &HashSet<String>,
     ) -> (u64, bool) {
-        pending.prune_stopped_peer_receipts(stopped_receipts);
+        let passive: HashSet<String> = events.iter().filter(|event| passive_linked_receipt(event, events))
+            .map(|event| event.id.clone()).collect();
+        pending.prune_receipt_dispatches(stopped_receipts, &passive);
         let events = if let Some(through) = through {
             // Later appends still belong to the live watcher, including ordinary desktop messages.
             &events[..events.partition_point(|event| event.seq <= through)]
@@ -2397,7 +2445,8 @@ don't repeat changes that are already made.",
         };
         let off = crate::switched::off(self.store.dir(), &pending.conversation);
         let recovered = pending.recover_dispatches(events, previous, |event, agent, already_dispatched| {
-            !stopped_receipts.contains(&event.id) && (already_dispatched || !mine.contains(&event.id))
+            !stopped_receipts.contains(&event.id) && !passive.contains(&event.id)
+                && (already_dispatched || !mine.contains(&event.id))
                 && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
         });
         (events.last().map_or(0, |event| event.seq), recovered)
@@ -2686,7 +2735,13 @@ don't repeat changes that are already made.",
                             Ok(_) => {}
                         }
                     }
-                    let targets = self.addressed(m.to.clone(), &m.text);
+                    let targets = if m.trigger.is_some() && native_command_receipt_ref(
+                        &m.sender, &m.kind, &m.text, m.via.as_deref(),
+                    ).is_some() {
+                        m.to.iter().filter(|agent| self.config.is_member(agent)).cloned().collect()
+                    } else {
+                        self.addressed(m.to.clone(), &m.text)
+                    };
                     let targets: Vec<String> = targets.into_iter().filter(|t| !crate::switched::is_off(self.store.dir(), conv, t)).collect();
                     if targets.is_empty() {
                         *c = m.seq;
@@ -6340,6 +6395,84 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn foreign_command_receipts_are_visible_without_dispatching_local_models() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("foreign command receipt").unwrap().id;
+        let command = uuid::Uuid::new_v4().to_string();
+        let canonical = format!("ev:windows/{command}");
+        // A same-named local GPT is installed, but this proposal belongs to Windows GPT.
+        let proposal = app.store.append_imported_with_trigger(
+            &conv, "gpt", "message", vec![], "```powershell\nGet-Date\n```",
+            Some("Windows".into()), Some(canonical.clone()), None, None,
+        ).unwrap();
+        let report = crate::runcmd::report("GPT", &command, 0, &crate::runcmd::Outcome {
+            code: Some(0), output: "checked @claude".into(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        // A direct canonical receipt, a forwarded/legacy receipt without a trigger, and a
+        // receipt from older mirror history without source metadata all remain transcript-only.
+        for (source, trigger, text) in [
+            (Some("ev:windows/direct".into()), Some(canonical.clone()), report.as_str()),
+            (Some("ev:windows/forwarded".into()), None, report.as_str()),
+            (None, None, report.as_str()),
+            (Some("ev:windows/capped".into()), Some(canonical.clone()), "Ran command from GPT's message (exit 0, succeeded, 1 s):\n```text\n… cut short here"),
+        ] {
+            let receipt = app.store.append_imported_with_trigger(
+                &conv, "human", "message", vec!["gpt".into()], text,
+                Some("Windows".into()), source, trigger, None,
+            ).unwrap();
+            app.from_linked(&conv, &receipt, &|| panic!("foreign receipt must not start a turn"));
+            let events = app.store.load(&conv).unwrap();
+            assert!(events.iter().any(|event| event.id == receipt.id));
+            assert!(app.pending_for_messages(&conv, std::slice::from_ref(&receipt), 1).targets.is_empty());
+            assert!(Engine::sent_elsewhere_with_mine(&events, proposal.seq, &HashSet::new()).0.is_empty());
+            // Older app versions might have saved the wrong dispatch before an update.
+            let mut stale = Pending::for_event(&conv, vec!["gpt".into(), "claude".into()], 1, &receipt);
+            app.recover_dispatches_in(&mut stale, None, None, &events, &HashSet::new(), &HashSet::new());
+            assert!(stale.targets.is_empty());
+        }
+        // The native owner relay preserves the exact source proposal, but ordinary desktop
+        // work was already resumed on the runner. The owner's same-named GPT must not answer.
+        let relayed = app.send_with_delivery_context(
+            &conv, &report, vec![], vec!["gpt".into()], 1, Some("Windows"), Some("ev:windows/owner-relay"),
+            DeliveryContext { trigger: Some(proposal.id.clone()), signal_group: None },
+        ).unwrap();
+        assert_eq!(relayed.to, vec!["gpt"]);
+        assert_eq!(relayed.trigger.as_deref(), Some(proposal.id.as_str()));
+        assert!(!app.busy(&conv) && !term.busy(&conv));
+        assert_eq!(app.store.load(&conv).unwrap().iter().filter(|e| e.sender != "human" && e.kind == "message").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_native_command_receipt_resumes_only_its_local_proposal_sender() {
+        let (app, term, dir) = pair(1);
+        for mirror in [true, false] {
+            let conv = app.store.create("local command receipt").unwrap().id;
+            let proposal = app.store.append(&conv, "gpt", "message", vec![], "```powershell\nGet-Date\n```").unwrap();
+            let report = crate::runcmd::report("GPT", &proposal.id, 0, &crate::runcmd::Outcome {
+                code: Some(0), output: "checked @claude".into(), elapsed: Duration::ZERO, timed_out: false,
+            }, false);
+            let receipt = if mirror {
+                // A mirror's native result is filed locally before the from_linked callback.
+                let receipt = app.store.append_human_with_context(
+                    &conv, vec!["gpt".into()], &report, vec![], None, None,
+                    DeliveryContext { trigger: Some(proposal.id.clone()), signal_group: None },
+                ).unwrap();
+                app.from_linked(&conv, &receipt, &|| true);
+                receipt
+            } else {
+                app.send_command_result(&conv, &report, vec!["gpt".into()], &proposal.id).unwrap()
+            };
+            until_idle(&[&app, &term], &conv).await;
+            let events = app.store.load(&conv).unwrap();
+            let replies: Vec<_> = events.iter().filter(|event| event.kind == "message" && event.sender != "human"
+                && event.trigger.as_deref() == Some(receipt.id.as_str())).map(|event| event.sender.as_str()).collect();
+            assert_eq!(replies, vec!["gpt"]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn passive_peer_status_only_wakes_an_actionable_owner() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("passive status with owned work").unwrap().id;
@@ -7201,6 +7334,38 @@ fn route(ticked: Vec<String>, mentioned: Vec<String>, is_member: impl Fn(&str) -
         return named;
     }
     ticked.into_iter().filter(|t| is_member(t)).collect()
+}
+
+/// Only a full native receipt from another computer qualifies. Old mirrors that lack an
+/// authenticated source can still show the receipt, but cannot use it to dispatch work.
+fn linked_native_receipt(event: &Event) -> Option<(Option<&str>, &str)> {
+    event.via.as_ref()?;
+    if event.sender != "human" || event.kind != "message" { return None; }
+    let source = event.source_event.as_deref().filter(|source| crate::peer_sync::source_parts(source).is_some());
+    // Live imports only attach a canonical human trigger after validating the native receipt.
+    // The copied output may subsequently be capped, dropping the visible reference line.
+    let reference = source.and_then(|_| event.trigger.as_deref().and_then(crate::peer_sync::source_parts).map(|(_, id)| id))
+        .or_else(|| native_command_receipt_ref(&event.sender, &event.kind, &event.text, event.via.as_deref()))?;
+    Some((source, reference))
+}
+
+/// Only the owning journal's exact, already-authenticated Signal relay may dispatch another
+/// host's receipt locally. The proposal must carry that host's canonical command identity.
+fn signal_receipt_relay(events: &[Event], source: &str, trigger: Option<&str>, reference: &str) -> bool {
+    let Some((origin, _)) = crate::peer_sync::source_parts(source) else { return false; };
+    let Some(trigger) = trigger else { return false; };
+    events.iter().find(|event| event.id == trigger).is_some_and(|proposal| {
+        proposal.via.is_some()
+            && proposal.sender != "human" && proposal.sender != council::CONSILIUM && proposal.kind == "message"
+            && proposal.source_event.as_deref().and_then(crate::peer_sync::source_parts) == Some((origin, reference))
+            && Dispatch::from(proposal).comes_from_signal(events)
+    })
+}
+
+fn passive_linked_receipt(event: &Event, events: &[Event]) -> bool {
+    linked_native_receipt(event).is_some_and(|(source, reference)| {
+        source.is_none_or(|source| !signal_receipt_relay(events, source, event.trigger.as_deref(), reference))
+    })
 }
 
 #[cfg(test)]
