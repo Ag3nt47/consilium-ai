@@ -3572,6 +3572,9 @@ mod tests {
                         "choices": [{ "message": { "role": "assistant", "content": text } }],
                         "usage": { "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110 },
                     }).to_string())
+                } else if head.starts_with("GET /props ") {
+                    // Workflow tests exercise the full prompt and its follow-up corrections.
+                    ("200 OK", r#"{"default_generation_settings":{"n_ctx":32768}}"#.to_string())
                 } else {
                     ("404 Not Found", "{}".to_string())
                 };
