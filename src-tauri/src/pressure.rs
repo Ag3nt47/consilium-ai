@@ -71,7 +71,10 @@ impl CounterTrack {
             if current == previous {
                 return;
             }
-            if let Some((amount, interval_ms)) = current.checked_sub(previous).zip(comparable_interval(at, now)) {
+            if let Some(amount) = current.checked_sub(previous) {
+                // Too soon to measure: keep the older baseline so the next sample covers
+                // the whole span, instead of starving behind samples that arrive too fast.
+                let Some(interval_ms) = comparable_interval(at, now) else { return };
                 self.latest = Some(CounterDelta { amount, interval_ms });
             }
         }
@@ -109,11 +112,12 @@ impl IoCounterTrack {
             // Each supported host reads the pair from one OS I/O observation. An
             // increase in either total establishes a change; its unchanged
             // companion has a comparable zero delta over the same interval.
-            if let (Some(read_bytes), Some(write_bytes), Some(interval_ms)) = (
+            if let (Some(read_bytes), Some(write_bytes)) = (
                 totals.read_bytes.checked_sub(previous.read_bytes),
                 totals.write_bytes.checked_sub(previous.write_bytes),
-                comparable_interval(at, now),
             ) {
+                // As for CPU: a too-short interval keeps the older baseline.
+                let Some(interval_ms) = comparable_interval(at, now) else { return };
                 self.latest = Some(IoDelta { amounts: IoTotals { read_bytes, write_bytes }, interval_ms });
             }
         }
@@ -503,7 +507,7 @@ mod tests {
         assert_eq!(observe(0, 8), None);
         assert_eq!(observe(20, 9), None);
         assert_eq!(observe(25, 9), None, "an instantaneous change is not a measurable rate");
-        assert_eq!(observe(50, 10), Some(CounterDelta { amount: 25, interval_ms: 1000 }));
+        assert_eq!(observe(50, 10), Some(CounterDelta { amount: 30, interval_ms: 1000 }), "the too-soon sample kept the baseline");
     }
 
     #[test]
@@ -525,6 +529,33 @@ mod tests {
         assert_eq!(observe(600, 400, 4), delta(0, 400, 1000));
         assert_eq!(observe(500, 500, 5), None, "a reset invalidates both deltas");
         assert_eq!(observe(600, 700, 6), delta(100, 200, 1000));
+    }
+
+    #[test]
+    fn samples_faster_than_the_minimum_interval_keep_the_baseline() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let half = MINIMUM_CPU_UPDATE_INTERVAL / 2 + Duration::from_millis(1);
+        let ms = (half * 2).as_millis() as u64;
+        let mut counter = CounterTrack::default();
+        counter.observe(100, now);
+        counter.observe(110, now + half);
+        assert_eq!(counter.latest, None, "too soon to measure");
+        counter.observe(120, now + half * 2);
+        assert_eq!(counter.latest, Some(CounterDelta { amount: 20, interval_ms: ms }));
+        counter.observe(5, now + half * 3);
+        assert_eq!(counter.latest, None, "a decrease still resets");
+        counter.observe(9, now + half * 4);
+        assert_eq!(counter.latest, None);
+        counter.observe(15, now + half * 5);
+        assert_eq!(counter.latest, Some(CounterDelta { amount: 10, interval_ms: ms }));
+
+        let mut io = IoCounterTrack::default();
+        io.observe(IoTotals { read_bytes: 100, write_bytes: 0 }, now);
+        io.observe(IoTotals { read_bytes: 150, write_bytes: 10 }, now + half);
+        assert_eq!(io.latest, None, "too soon to measure");
+        io.observe(IoTotals { read_bytes: 200, write_bytes: 10 }, now + half * 2);
+        assert_eq!(io.latest, Some(IoDelta { amounts: IoTotals { read_bytes: 100, write_bytes: 10 }, interval_ms: ms }));
     }
 
     #[test]
