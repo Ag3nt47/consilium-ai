@@ -1,5 +1,6 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
-import { CardWriting, TypedText } from "./typed";
+import { CardWriting, CardWritingView, TypedText, useCardTyping } from "./typed";
+import { NETRUNNER_CONTENT_START_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
@@ -64,9 +65,13 @@ import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { RuleBooks } from "./RuleBooks";
 import { ProcessInventoryView } from "./ProcessInventoryView";
-import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, Speaker, startsInterrupt, voiceOn } from "./voice";
+import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, startsInterrupt, voiceOn } from "./voice";
+import { onSpecialistVoice, refreshVoicePacks, VoiceDirector } from "./voice-packs";
+import { VoicePackPrompt, VoicePacksSettings } from "./VoicePacksSettings";
 import { azureSpeechRegion } from "./azure-speech";
 import { VoiceSettings } from "./voicesettings";
+import { TrainingPacks } from "./TrainingPacks";
+import { MemoryInspector } from "./MemoryInspector";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
@@ -119,6 +124,7 @@ const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
+const AgentRoster = lazy(() => import("./AgentRoster"));
 
 const THEMES = [
   { id: "glass", name: "GlassOS", note: "Translucent spatial panes, soft depth and liquid highlights" },
@@ -359,15 +365,21 @@ function formatTokens(n: number): string {
 }
 
 /** A line of text with `inline code` spans and @participant mentions rendered cleanly. */
-function Inline({ text, agents = [], writingDelay }: { text: string; agents?: readonly AgentInfo[]; writingDelay?: number }) {
+type InlineProgress = { visible: number; cursor: boolean };
+
+function Inline({ text, agents = [], writingDelay, progress }: { text: string; agents?: readonly AgentInfo[]; writingDelay?: number; progress?: InlineProgress }) {
   const tokens = tokenizeInline(text, agents);
   if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text") {
     return <CardWriting text={tokens[0].text} enabled delay={writingDelay} />;
   }
-  return (
-    <>
-      {tokens.map((tok, i) => {
-        if (tok.type === "code") return <code key={i}>{tok.text}</code>;
+  const render = (length: number) => {
+    let offset = 0;
+    return tokens.map((tok, i) => {
+        const codeMark = tok.type === "code" ? 1 : 0;
+        const shown = tok.text.slice(0, Math.max(0, length - offset - codeMark));
+        offset += tok.text.length + 2 * codeMark;
+        if (!shown) return null;
+        if (tok.type === "code") return <code key={i}>{shown}</code>;
         if (tok.type === "mention") {
           return (
             <span
@@ -376,14 +388,17 @@ function Inline({ text, agents = [], writingDelay }: { text: string; agents?: re
               style={{ "--mention-color": tok.color } as CSSProperties}
               title={tok.computer ? `${tok.id} on ${tok.computer}` : undefined}
             >
-              {tok.text}
+              {shown}
             </span>
           );
         }
-        return tok.text;
-      })}
-    </>
-  );
+        return shown;
+    });
+  };
+  if (progress && (progress.visible < text.length || progress.cursor)) {
+    return <CardWritingView full={render(text.length)} visible={render(progress.visible)} cursor={progress.cursor} />;
+  }
+  return render(text.length);
 }
 
 /** The human's answer to a request, as sent by the Approve and Deny buttons. */
@@ -587,7 +602,7 @@ type Decide = (key: string, request: string, requester: string, approved: boolea
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
 /** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
-function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, reveal = false, writing = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; reveal?: boolean; writing?: boolean }) {
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, reveal = false, writing = false, netrunner = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; reveal?: boolean; writing?: boolean; netrunner?: boolean }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
@@ -605,17 +620,29 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
   } : undefined;
   const fenceAt = new Map(fences.map((f, index) => [f.start, index]));
   const inside = new Set(fences.flatMap((f) => Array.from({ length: f.end - f.start }, (_, k) => f.start + 1 + k)));
+  // Ordinary lines share one writing head and one cursor. Fenced cards have their own entrance.
+  const prose = lines.map((line, index) => fenceAt.has(index) || inside.has(index) ? "" : line);
+  const proseText = prose.join("\n");
+  const written = useCardTyping(proseText, writing && netrunner, NETRUNNER_CONTENT_START_MS);
+  let proseOffset = 0;
+  const inlineProgress = (index: number, content: string): InlineProgress | undefined => {
+    if (!writing || !netrunner) return undefined;
+    const offset = Math.max(0, lines[index].indexOf(content));
+    const visible = Math.max(0, written.length - proseOffset - offset);
+    return { visible, cursor: Boolean(content) && written !== proseText && written.length >= proseOffset + offset && visible <= content.length };
+  };
   return (
     <div className="body">
       {lines.map((line, i) => {
+        if (i > 0) proseOffset += prose[i - 1].length + 1;
         const fi = fenceAt.get(i);
         if (fi !== undefined) {
           const fence = fences[fi];
-          if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} />;
+          if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
           const commandOutput = fence.closed && fence.lang === "text" ? output : undefined;
-          const box = <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing}
+          const box = <CommandBox key={i} event={event} fence={fence} index={fi} reveal={reveal} writing={writing} netrunner={netrunner}
             output={commandOutput}
             actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
           const commandKey = `${event.id}#${fi}`;
@@ -644,7 +671,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (add && add[1].trim()) {
           return (
             <div key={i} className="addai-line">
-              <span className="addai-label">ADD AI:</span> <Inline text={add[1]} agents={agents} />
+              <span className="addai-label">ADD AI:</span> <Inline text={add[1]} agents={agents} progress={inlineProgress(i, add[1])} />
             </div>
           );
         }
@@ -653,7 +680,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           return (
             <div key={i} className={`workspace-line workspace-${workspace[1].toLowerCase()}`}>
               <span className="workspace-line-badge">WORKSPACE</span>
-              <span><b>{workspace[1].toLowerCase()}</b> <Inline text={workspace[2]} agents={agents} /></span>
+              <span><b>{workspace[1].toLowerCase()}</b> <Inline text={workspace[2]} agents={agents} progress={inlineProgress(i, workspace[2])} /></span>
             </div>
           );
         }
@@ -663,7 +690,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             <div key={i} className={`task-line task-${task.kind}`}>
               <span className="task-line-badge">{task.badge}</span>
               <span className="task-line-text">
-                <span className="task-line-verb">{task.verb}</span> <Inline text={task.arg} agents={agents} />
+                <span className="task-line-verb">{task.verb}</span> <Inline text={task.arg} agents={agents} progress={inlineProgress(i, task.arg)} />
               </span>
             </div>
           );
@@ -672,7 +699,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (directive) {
           return (
             <div key={i} className={`directive-line directive-${directive.kind}`}>
-              <span className="directive-label">{directive.label}</span> <Inline text={directive.arg} agents={agents} />
+              <span className="directive-label">{directive.label}</span> <Inline text={directive.arg} agents={agents} progress={inlineProgress(i, directive.arg)} />
             </div>
           );
         }
@@ -681,7 +708,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           const key = requestKey(event.id, i);
           return (
             <div key={i} id={requestElementId(key)} className="request">
-              <span className="request-label">REQUEST:</span> <Inline text={m[1]} agents={agents} />
+              <span className="request-label">REQUEST:</span> <Inline text={m[1]} agents={agents} progress={inlineProgress(i, m[1])} />
               {decide && (
                 <RequestActions
                   answer={answered?.get(key)}
@@ -694,17 +721,18 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             </div>
           );
         }
-        return <div key={i} className={line.trim() ? "line" : "gap"}><Inline text={line} agents={agents} writingDelay={writing && line.trim() ? 160 + Math.min(i, 5) * 24 : undefined} /></div>;
+        return <div key={i} className={line.trim() ? "line" : "gap"}><Inline text={line} agents={agents} progress={inlineProgress(i, line)} writingDelay={writing && !netrunner && line.trim() ? 160 + Math.min(i, 5) * 24 : undefined} /></div>;
       })}
     </div>
   );
 }
 
 /** System note text with Tasks: board updates and @mentions color-coded. */
-function NoteBody({ text, agents, writing = false }: { text: string; agents: readonly AgentInfo[]; writing?: boolean }) {
+function NoteBody({ text, agents, writing = false, netrunner = false }: { text: string; agents: readonly AgentInfo[]; writing?: boolean; netrunner?: boolean }) {
+  const shown = useCardTyping(text, writing && netrunner, NETRUNNER_CONTENT_START_MS);
   const tasksNote = parseTasksNote(text, agents);
   if (!tasksNote) {
-    return <Inline text={text} agents={agents} writingDelay={writing ? 160 : undefined} />;
+    return <Inline text={text} agents={agents} progress={writing && netrunner ? { visible: shown.length, cursor: shown !== text } : undefined} writingDelay={writing && !netrunner ? 160 : undefined} />;
   }
   return (
     <span className="note-tasks">
@@ -871,7 +899,7 @@ type CommandBoxOutput = {
   elapsedSeconds?: string;
 };
 
-function CommandBox({ event, fence, index, actions, reveal, writing, output }: { event: ChatEvent; fence: Fence; index: number; actions?: CommandActions; reveal: boolean; writing: boolean; output?: CommandBoxOutput }) {
+function CommandBox({ event, fence, index, actions, reveal, writing, output, netrunner }: { event: ChatEvent; fence: Fence; index: number; actions?: CommandActions; reveal: boolean; writing: boolean; output?: CommandBoxOutput; netrunner: boolean }) {
   const [copied, setCopied] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
   const shell = shellName(fence.lang);
@@ -942,8 +970,8 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output }: {
           </button>
         </span>
       </div>
-      <pre ref={preRef}><code>{terminal && writing && fence.closed
-        ? <CardWriting text={fence.code} enabled delay={340 + Math.min(index, 5) * 24} />
+      <pre ref={preRef}><code>{writing && (netrunner || terminal && fence.closed)
+        ? <CardWriting text={fence.code} enabled cursor={netrunner} delay={netrunner ? (terminal ? netrunnerNestedWritingDelay(index) : NETRUNNER_CONTENT_START_MS) : 340 + Math.min(index, 5) * 24} />
         : fence.code}</code></pre>
       <ScrollEndButton target={preRef} />
     </>
@@ -1024,18 +1052,19 @@ type PendingItem =
   | { kind: "command"; key: string; event: ChatEvent; index: number; fence: Fence }
   | { kind: "control"; key: string; event: ChatEvent; index: number; fence: Fence };
 
-function TrayCommand({ item, commands, reveal, writing }: {
+function TrayCommand({ item, commands, reveal, writing, netrunner }: {
   item: Extract<PendingItem, { kind: "command" }>;
   commands: CommandActions;
   reveal: boolean;
   writing: boolean;
+  netrunner: boolean;
 }) {
   const powerShell = shellName(item.fence.lang) === "PowerShell";
   const running = commands.running.has(item.key);
   const content = (
     <>
       <pre><code>{powerShell && writing && reveal
-        ? <CardWriting text={item.fence.code} enabled delay={160} />
+        ? <CardWriting text={item.fence.code} enabled cursor={netrunner} delay={netrunner ? NETRUNNER_CONTENT_START_MS : 160} />
         : item.fence.code}</code></pre>
       <span className="request-actions">
         <button type="button" className="btn small-btn approve" disabled={running} onClick={() => commands.run(item.event.id, item.index)}
@@ -1089,7 +1118,7 @@ function TrayControl({ item, controls }: {
 }
 
 /** The waiting requests and commands, one at a time, pinned above the message box. */
-function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, arrivals, reveal, writing }: {
+function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, arrivals, reveal, writing, netrunner }: {
   items: PendingItem[];
   index: number;
   agents: AgentInfo[];
@@ -1106,6 +1135,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   arrivals: CardArrivals;
   reveal: boolean;
   writing: boolean;
+  netrunner: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(autoRun);
   // Follow auto-run when it is switched on or off; the ▴/▾ button still overrides it until then.
@@ -1148,7 +1178,7 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
           )}
           {item.kind === "command" && (
             <RevealOnArrival key={item.key} arrivals={arrivals} eventId={item.event.id} surface={`tray:${item.key}`} enabled={reveal}>
-              {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} />}
+              {(active) => <TrayCommand item={item} commands={commands} reveal={active} writing={writing} netrunner={netrunner} />}
             </RevealOnArrival>
           )}
           {item.kind === "control" && <TrayControl item={item} controls={controls} />}
@@ -2305,6 +2335,7 @@ export default function App() {
   const localAiPreferencesTrigger = useRef<HTMLButtonElement>(null);
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
+  const [showAgentRoster, setShowAgentRoster] = useState(false);
   const [showFeatureRequest, setShowFeatureRequest] = useState(false);
   const [featureName, setFeatureName] = useState("");
   const [featureDescription, setFeatureDescription] = useState("");
@@ -2329,14 +2360,16 @@ export default function App() {
   const [showPalette, setShowPalette] = useState(false);
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
+  const [speakingName, setSpeakingName] = useState<string | null>(null);
   const [speakQueue, setSpeakQueue] = useState<string[]>([]);
   const speaking = speakingAgent !== null;
   const [heard, setHeard] = useState("");
   const voiceRef = useRef(false);
   const agentsRef = useRef<AgentInfo[]>([]);
-  const speakerRef = useRef<Speaker | null>(null);
-  if (!speakerRef.current) speakerRef.current = new Speaker((playback) => {
+  const speakerRef = useRef<VoiceDirector | null>(null);
+  if (!speakerRef.current) speakerRef.current = new VoiceDirector((playback) => {
     setSpeakingAgent(playback.current?.agent ?? null);
+    setSpeakingName(playback.current?.name ?? null);
     setSpeakQueue(playback.queued.map((item) => item.agent));
   });
   const sendTextRef = useRef<(text: string) => void>(() => undefined);
@@ -2628,10 +2661,17 @@ export default function App() {
   usageVisible.current = showUsage;
 
   const adaptiveMode = pressure?.adaptive_mode ?? "balanced";
-  const reducedMotion = typeof window !== "undefined"
-    && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
+    && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
+  useEffect(() => {
+    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const update = (event: MediaQueryListEvent) => setReducedMotion(event.matches);
+    motion?.addEventListener("change", update);
+    return () => motion?.removeEventListener("change", update);
+  }, []);
   const smoothChatMotion = chatMotionEnabled(prefs.effects, adaptiveMode, reducedMotion);
-  const cardReveal = prefs.effects && adaptiveMode !== "eco";
+  const cardReveal = smoothChatMotion;
+  const netrunnerReveal = prefs.theme === "netrunner";
   const cardWriting = cardReveal && (prefs.theme === "netrunner" || prefs.theme === "retro84");
 
   useEffect(() => {
@@ -2899,6 +2939,7 @@ export default function App() {
     refreshAgents();
     refreshList().then(async (list) => {
       void azureSpeechRegion();
+      if (IN_APP) void refreshVoicePacks().catch(() => undefined);
       // After a screen update, reopen the conversation the human had open.
       const first = list.find((c) => c.id === RESUME?.conversation) ?? list[0] ?? (await api.create());
       if (!list.length) await refreshList();
@@ -2940,9 +2981,9 @@ export default function App() {
       if (e.conversation === currentRef.current) {
         if (e.kind !== "seen") cardArrivalsRef.current.arrive(e.id);
         setEvents((prev) => mergeConversationEvent(prev, e));
-        // In voice chat, AI replies are read aloud as they arrive.
-        if (voiceRef.current && e.kind === "message" && e.sender !== "human") {
-          speakerRef.current?.say(e.sender, senderName(e.sender, agentsRef.current), e.text);
+        // Full text stays in chat; an independent spoken briefing is relevance-gated and batched.
+        if (voiceRef.current) {
+          speakerRef.current?.sayEvent(e, senderName(e.sender, agentsRef.current));
         }
       }
       void refreshAfterEvent();
@@ -2952,6 +2993,11 @@ export default function App() {
       if (e.sender === "consilium") {
         refreshAgents();
         if (currentRef.current) api.switchedOff(currentRef.current).then(setOffHere).catch(() => setOffHere([]));
+      }
+    });
+    const unSpecialistVoice = onSpecialistVoice((result) => {
+      if (!disposed && result.conversation === currentRef.current && voiceRef.current) {
+        speakerRef.current?.saySpecialist(result);
       }
     });
     const unHistory = Promise.all([
@@ -3064,6 +3110,7 @@ export default function App() {
     return () => {
       disposed = true;
       un1.then((f) => f());
+      unSpecialistVoice.then((f) => f(), () => undefined);
       unHistory.then((f) => f());
       un2.then((f) => f());
       un3.then((f) => f());
@@ -4045,7 +4092,7 @@ export default function App() {
         setHeard("");
         if (voiceCommandRef.current(t)) return;
         // A real interruption: stop reading. The replies stay in the chat.
-        if (spoken) sp.stop();
+        sp.stop();
         sp.sayThinking(members[0]?.id ?? "gemini", members[0]?.name ?? "Gemini");
         sendTextRef.current(t);
       },
@@ -5200,6 +5247,9 @@ export default function App() {
               Local AIs
             </button>
           )}
+          <button type="button" className="link" aria-haspopup="dialog" onClick={() => setShowAgentRoster(true)}>
+            Agent Roster
+          </button>
         </div>
         <div className="sidebar-foot">
         <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} />
@@ -5541,7 +5591,7 @@ export default function App() {
             </div>
           )}
           {visibleEvents.map((e) => e.kind === "seen" ? null : (
-            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal}>
+            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} activeDuration={netrunnerReveal ? 1800 : undefined}>
               {(active) => e.kind === "message" ? (
                 <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
                   data-reveal="message" data-reveal-active={active ? "true" : undefined}
@@ -5606,7 +5656,7 @@ export default function App() {
                     {e.attachments && e.attachments.length > 0 && (
                       current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                     )}
-                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} />
+                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
                     {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
                       <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
                     )}
@@ -5631,8 +5681,8 @@ export default function App() {
                   data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
-                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} />
-                    ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} />}
+                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
+                    ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
                   </CardReveal>
                 </div>
               )}
@@ -5719,6 +5769,7 @@ export default function App() {
               arrivals={cardArrivals}
               reveal={cardReveal}
               writing={cardWriting}
+              netrunner={netrunnerReveal}
             />
           )}
           <div className="composer-controls collapsible-ask composer-feature-bar">
@@ -5837,6 +5888,7 @@ export default function App() {
               ))}
             </div>
           )}
+          <VoicePackPrompt onSettings={() => setShowSettings(true)} />
           {voice && (
             <div className={`voice-bar ${speaking ? "voice-speaking" : "voice-listening"}`}>
               {(!speaking || interrupting) && <VoiceVisualizer active={voice} eco={adaptiveMode === "eco"} />}
@@ -5846,7 +5898,7 @@ export default function App() {
                 </span>
               ) : speaking ? (
                 <>
-                  <span>Reading {speakingAgent ? `${senderName(speakingAgent, agents)}’s` : "the"} reply aloud…</span>
+                  <span>Reading {speakingName ? `${speakingName}’s` : "the"} reply aloud…</span>
                   <button title="Stop reading this reply aloud and move on to the next" className="btn small" onClick={() => speakerRef.current?.skip()}>
                     Skip
                   </button>
@@ -5955,6 +6007,11 @@ export default function App() {
       {showModules && (
         <Suspense fallback={null}>
           <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)} />
+        </Suspense>
+      )}
+      {showAgentRoster && (
+        <Suspense fallback={null}>
+          <AgentRoster conversation={current} workspace={projectWorkspaceRoot} agents={members} close={() => setShowAgentRoster(false)} />
         </Suspense>
       )}
 
@@ -6383,6 +6440,7 @@ export default function App() {
                 Save memory
               </button>
             </div>
+            <MemoryInspector conversation={current} agents={members.length ? members : agents} />
             <div className="section-label">Auto-continue</div>
             <label className="toggle">
               <input type="checkbox" checked={council?.auto_continue ?? true} onChange={(e) => toggleAutoContinue(e.target.checked)} />
@@ -6463,11 +6521,19 @@ export default function App() {
             </div>
             {cli?.note && <pre className="cli-note small">{cli.note}</pre>}
             </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-voice-packs">
+                <h3 id="settings-voice-packs">Voice &amp; audio packs</h3>
+                <VoicePacksSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
+              </section>
+              <section className="settings-pane" tabIndex={0} aria-labelledby="settings-model-packs">
+                <h3 id="settings-model-packs">Model packs &amp; offline training</h3>
+                <TrainingPacks events={events} conversation={current} onModelChanged={refreshAgents} />
+              </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-connections">
                 <h3 id="settings-connections">Connections</h3>
                 <div className="section-label">Messaging</div>
             <MessagingSettings />
-            <div className="section-label">Voices</div>
+            <div className="section-label">System and Azure voice fallback</div>
             <VoiceSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
             <div className="section-label">Multi-Computer Sync (Mac &amp; Windows)</div>
             <LinkSettings />

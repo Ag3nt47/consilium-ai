@@ -94,6 +94,27 @@ export interface VoicePlaybackState {
   queued: VoicePlaybackItem[];
 }
 
+export interface PackPlayback {
+  readonly started: boolean;
+  pause(): void;
+  resume(): void;
+  stop(): void;
+}
+
+type PackPlaybackFactory = (
+  agent: string, name: string, text: string, localOnly: boolean, complete: (retry: boolean) => void,
+) => PackPlayback | null;
+
+interface QueuedSpeech {
+  agent: string;
+  name: string;
+  text: string;
+  localOnly?: boolean;
+  rate?: number;
+  priority?: number;
+  skipPack?: boolean;
+}
+
 /**
  * Reads messages aloud one after another. `onPlayback` identifies the AI that is speaking and the
  * replies waiting behind it, so voice chat can show an honest per-AI status instead of one generic
@@ -105,14 +126,16 @@ export interface VoicePlaybackState {
  * synthesiser has gone quiet, and a generation counter ignores late or duplicate end events.
  */
 export class Speaker {
-  private queue: { agent: string; name: string; text: string; localOnly?: boolean; rate?: number }[] = [];
+  private queue: QueuedSpeech[] = [];
   private current: VoicePlaybackItem | null = null;
+  private currentPriority = 0;
   private utterance: SpeechSynthesisUtterance | null = null;
   private azure: { playback: AzurePlayback; text: string } | null = null;
+  private natural: { playback: PackPlayback; text: string } | null = null;
   private gen = 0;
   private watchdog: number | undefined;
   private paused = false;
-  constructor(private onPlayback: (state: VoicePlaybackState) => void) {}
+  constructor(private onPlayback: (state: VoicePlaybackState) => void, private readonly packPlayback?: PackPlaybackFactory) {}
 
   private report() {
     this.onPlayback({
@@ -121,25 +144,29 @@ export class Speaker {
     });
   }
 
-  say(agent: string, name: string, text: string) {
+  say(agent: string, name: string, text: string, priority = 0) {
     const t = speakable(text);
-    if (!synth || !t) return;
-    this.enqueue(agent, name, `${name}: ${t}`);
+    if ((!synth && !this.packPlayback) || !t) return;
+    this.enqueue(agent, name, `${name}: ${t}`, priority);
   }
 
   preview(agent: string, name: string) {
     this.enqueue(agent, name, `Hello, this is ${name}.`);
   }
 
-  private enqueue(agent: string, name: string, text: string) {
-    this.queue.push({ agent, name, text });
+  private enqueue(agent: string, name: string, text: string, priority = 0) {
+    const item = { agent, name, text, priority };
+    const index = this.queue.findIndex((queued) => (queued.priority ?? 0) < priority);
+    if (index === -1) this.queue.push(item);
+    else this.queue.splice(index, 0, item);
     if (!this.current) this.next();
+    else if (priority >= 8 && priority > this.currentPriority && !this.paused) this.skip();
     else this.report();
   }
 
   /** Quick spoken acknowledgement in voice chat while an AI prepares its answer. */
   sayThinking(agent = "gemini", name = "Gemini") {
-    if (!synth || this.current || this.queue.length > 0) return;
+    if ((!synth && !this.packPlayback) || this.current || this.queue.length > 0) return;
     const phrases = ["Thinking…", "One moment…", "On it…", "Checking that…"];
     const phrase = phrases[Math.floor(Math.random() * phrases.length)];
     // Acknowledgements use the same generation, retry, watchdog and queue path as replies. If the
@@ -158,22 +185,40 @@ export class Speaker {
     this.azure = null;
   }
 
+  private stopNatural() {
+    this.natural?.playback.stop();
+    this.natural = null;
+  }
+
   private next() {
     this.clearWatchdog();
     this.stopAzure();
+    this.stopNatural();
     const gen = ++this.gen;
     const item = this.queue.shift();
     this.utterance = null;
-    if (!synth || !item) {
+    if ((!synth && !this.packPlayback) || !item) {
       this.current = null;
       this.utterance = null;
       this.report();
       return;
     }
     this.current = { agent: item.agent, name: item.name };
+    this.currentPriority = item.priority ?? 0;
     this.paused = false;
     this.report();
     const localOnly = item.localOnly === true || localVoicesOnly();
+    if (!item.skipPack && this.packPlayback) {
+      const playback = this.packPlayback(item.agent, item.name, item.text, localOnly, (retry) => {
+        if (gen !== this.gen || this.natural?.playback !== playback) return;
+        if (retry) this.queue.unshift({ ...item, skipPack: true, localOnly: true });
+        this.next();
+      });
+      if (playback) {
+        this.natural = { playback, text: item.text };
+        return;
+      }
+    }
     // Keep the quick acknowledgement on the system-speech path.
     const cloudVoice = !localOnly && item.rate === undefined
       ? azureVoiceFor(item.agent, loadVoiceChoices()[item.agent])
@@ -191,6 +236,7 @@ export class Speaker {
       void playback.start(cloudVoice, item.text);
       return;
     }
+    if (!synth) { this.next(); return; }
     const v = voiceFor(item.agent, localOnly);
     if (localOnly && !v) {
       // No local voice is available. An unspecified default could use the network.
@@ -255,6 +301,7 @@ export class Speaker {
 
   /** The text being read aloud now, so the listener can tell the AI's own voice from the human's. */
   get speakingText(): string {
+    if (this.natural?.playback.started) return this.natural.text;
     if (this.azure?.playback.started) return this.azure.text;
     return this.utterance?.text ?? "";
   }
@@ -265,18 +312,20 @@ export class Speaker {
 
   /** Holds the reply mid-sentence while the human may be interrupting. */
   pause() {
-    if (!this.current || this.paused || !synth) return;
+    if (!this.current || this.paused) return;
     this.paused = true;
-    if (this.azure) this.azure.playback.pause();
-    else synth.pause();
+    if (this.natural) this.natural.playback.pause();
+    else if (this.azure) this.azure.playback.pause();
+    else synth?.pause();
   }
 
   /** Carries on reading where `pause` stopped. */
   resume() {
-    if (!this.paused || !synth) return;
+    if (!this.paused) return;
     this.paused = false;
-    if (this.azure) this.azure.playback.resume();
-    else synth.resume();
+    if (this.natural) this.natural.playback.resume();
+    else if (this.azure) this.azure.playback.resume();
+    else synth?.resume();
   }
 
   /** Stops the reply being read now and moves on to the next one. */
@@ -284,7 +333,7 @@ export class Speaker {
     if (!this.current) return;
     this.gen++; // the cancelled utterance's end event must not advance twice
     this.paused = false;
-    if (!this.azure) synth?.cancel();
+    if (!this.azure && !this.natural) synth?.cancel();
     this.next();
   }
 
@@ -294,7 +343,8 @@ export class Speaker {
     this.paused = false;
     this.gen++;
     this.queue = [];
-    if (this.azure) this.stopAzure();
+    if (this.natural) this.stopNatural();
+    else if (this.azure) this.stopAzure();
     else synth?.cancel();
     this.current = null;
     this.utterance = null;

@@ -3,6 +3,7 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod agent_roster;
 mod agent_updates;
 mod apiagent;
 mod attach;
@@ -42,6 +43,9 @@ mod materials;
 mod handover_log;
 mod memory;
 mod memory_bank;
+mod scoped_memory;
+mod training;
+mod voice_packs;
 mod modules;
 mod module_connectors;
 mod module_packages;
@@ -246,6 +250,9 @@ impl engine::Ui for Window {
     }
     fn task_board_changed(&self) {
         let _ = self.0.emit(TASK_BOARD_CHANGED, ());
+    }
+    fn specialist_voice(&self, result: &agent_roster::SpecialistVoiceResult) {
+        let _ = self.0.emit("specialist-voice-result", result);
     }
 }
 
@@ -640,6 +647,7 @@ async fn agent_branches(state: State<'_, AppState>, conversation: Option<String>
 #[tauri::command]
 async fn merge_agent_branch(state: State<'_, AppState>, conversation: Option<String>, repo: String, agent: String) -> Result<String, String> {
     let ws = workspace_for(&state, conversation)?;
+    let _specialist_lease = agent_roster::reserve_worktree(&state.engine.data, &agent)?;
     tokio::task::spawn_blocking(move || worktree::merge(&ws, &repo, &agent)).await.map_err(|e| e.to_string())?
 }
 
@@ -647,6 +655,7 @@ async fn merge_agent_branch(state: State<'_, AppState>, conversation: Option<Str
 #[tauri::command]
 async fn discard_agent_branch(state: State<'_, AppState>, conversation: Option<String>, repo: String, agent: String) -> Result<(), String> {
     let ws = workspace_for(&state, conversation)?;
+    let _specialist_lease = agent_roster::reserve_worktree(&state.engine.data, &agent)?;
     let data = state.engine.data.clone();
     tokio::task::spawn_blocking(move || worktree::discard(&data, &ws, &repo, &agent)).await.map_err(|e| e.to_string())?
 }
@@ -2940,6 +2949,45 @@ pub fn run() {
             set_local_ai_preferences,
             get_memory,
             set_memory,
+            scoped_memory::memory_search,
+            scoped_memory::memory_write,
+            scoped_memory::memory_pin,
+            scoped_memory::memory_forget,
+            scoped_memory::memory_promote,
+            scoped_memory::memory_audit,
+            training::training_status,
+            training::training_set_enabled,
+            training::training_approve,
+            training::training_remove_trace,
+            training::training_install,
+            training::training_cancel,
+            training::training_run,
+            training::training_export,
+            training::training_evaluate,
+            training::training_activate,
+            training::training_rollback,
+            agent_roster::roster_list,
+            agent_roster::roster_configure,
+            agent_roster::roster_spawn,
+            agent_roster::roster_wake,
+            agent_roster::roster_clone,
+            agent_roster::roster_edit,
+            agent_roster::roster_promote,
+            agent_roster::roster_terminate,
+            voice_packs::voice_pack_status,
+            voice_packs::voice_pack_set_storage,
+            voice_packs::voice_pack_install,
+            voice_packs::voice_pack_cancel,
+            voice_packs::voice_pack_verify,
+            voice_packs::voice_pack_uninstall,
+            voice_packs::voice_pack_set_key,
+            voice_packs::voice_synthesize,
+            voice_packs::voice_synthesize_stream,
+            voice_packs::voice_cancel,
+            voice_packs::voice_briefing,
+            voice_packs::voice_pack_set_persona,
+            voice_packs::voice_pack_decline,
+            voice_packs::voice_pack_set_options,
             list_conversations,
             new_conversation,
             load_conversation,

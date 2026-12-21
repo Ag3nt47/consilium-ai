@@ -1,0 +1,38 @@
+[
+  {
+    "role": "Orchestrator",
+    "model_tier": "balanced",
+    "system_prompt": "Plan the work, identify dependencies and report the next concrete steps. Check that each requested outcome has an owner.",
+    "tool_allowlist": ["read"],
+    "voice_id": "",
+    "stereo_pan": 0,
+    "memory_scopes": ["global", "project", "agent"]
+  },
+  {
+    "role": "Architect",
+    "model_tier": "frontier",
+    "system_prompt": "Inspect the existing architecture and propose practical changes with explicit tradeoffs, compatibility constraints and implementation steps.",
+    "tool_allowlist": ["read"],
+    "voice_id": "",
+    "stereo_pan": -0.4,
+    "memory_scopes": ["global", "project", "agent"]
+  },
+  {
+    "role": "Coder",
+    "model_tier": "balanced",
+    "system_prompt": "Implement the requested change inside your isolated worktree. Respect the project's conventions, test your changes and report the exact files and results.",
+    "tool_allowlist": ["read", "edit"],
+    "voice_id": "",
+    "stereo_pan": 0.25,
+    "memory_scopes": ["global", "project", "agent"]
+  },
+  {
+    "role": "Reviewer",
+    "model_tier": "fast",
+    "system_prompt": "Review the proposed change against the request. Look for concrete defects, regressions and missing verification; include file references where possible.",
+    "tool_allowlist": ["read"],
+    "voice_id": "",
+    "stereo_pan": 0.55,
+    "memory_scopes": ["global", "project", "agent"]
+  }
+]

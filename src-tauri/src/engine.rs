@@ -84,6 +84,7 @@ pub trait Ui: Send + Sync + 'static {
     fn event(&self, e: &Event);
     fn turn(&self, t: TurnState);
     fn activity(&self, activity: &AgentActivity);
+    fn specialist_voice(&self, _result: &crate::agent_roster::SpecialistVoiceResult) {}
     /// The one network-wide task board changed, regardless of which conversation caused it.
     fn task_board_changed(&self) {}
 }
@@ -127,7 +128,7 @@ fn turn_answers(events: &[Event], start: u64, seq: u64) -> bool {
 
 /// One machine-wide local-AI slot. OS file locks are shared by the desktop app and terminal
 /// client and are released automatically after a crash, unlike an in-memory semaphore.
-struct AgentSlot {
+pub(crate) struct AgentSlot {
     _file: File,
 }
 
@@ -147,7 +148,7 @@ fn try_agent_slot(dir: &std::path::Path, limit: usize) -> Result<Option<AgentSlo
     Ok(None)
 }
 
-async fn wait_for_agent_slot(
+pub(crate) async fn wait_for_agent_slot(
     dir: PathBuf,
     limit: usize,
     cancel: &CancellationToken,
@@ -261,6 +262,14 @@ impl Drop for InFlightGuard<'_> {
 }
 
 impl Engine {
+    pub(crate) fn specialist_runtime(&self) -> crate::agent_roster::Runtime {
+        crate::agent_roster::Runtime {
+            data: self.data.clone(), store: self.store.clone(), config: self.config.clone(),
+            bench: self.bench.clone(), memory: self.memory.clone(), ui: self.ui.clone(),
+            slot_dir: self.agent_slot_dir.clone(), slot_limit: self.agent_slot_limit,
+        }
+    }
+
     /// An engine on the data folder `data` (the same for the app and the terminal command).
     pub fn open(data: &std::path::Path, ui: Arc<dyn Ui>, spawn: Box<Spawn>) -> std::io::Result<Self> {
         let opened_at = store::now_ms();
@@ -2615,6 +2624,17 @@ impl council::Host for RealHost {
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
         let mut live = prompt::linked_computers_note(&ctx);
+        let specialist_generation = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message")
+            .map(|event| event.id.clone());
+        if workspace.is_some() && specialist_generation.is_some() {
+            live.push_str(crate::agent_roster::DELEGATION_PROMPT);
+        }
+        let memory_query = events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
+            .map_or("", |e| e.text.as_str());
+        live.push_str(&crate::scoped_memory::for_prompt(&self.data,
+            workspace.as_deref().filter(|_| settings.project_memory), agent.id, memory_query,
+            if local { 900 } else { 2_800 }));
+        live.push_str(&crate::voice_packs::agent_context(agent.id));
         // Local models and other chat-API AIs have no tools: they code through command boxes.
         // The focused local instructions already say how, in fewer words.
         if agents::is_api(agents::effective_kind(agent)) && !focused {
@@ -3001,6 +3021,20 @@ checking what it would remove (list the folder first), so everything else still 
                 reply
             });
             drop(permit);
+            // A delegated specialist acquires its own PC-capacity slot. Release the parent's
+            // slot first so a machine with capacity for one provider cannot deadlock itself.
+            let mut reply = reply;
+            if let Ok(ref mut answer) = reply {
+                if answer.text.contains("SPECIALIST:") {
+                    let specialist_runtime = crate::agent_roster::Runtime {
+                        data: workload_host.data.clone(), store: workload_host.store.clone(), config: workload_host.config.clone(),
+                        bench: workload_host.bench.clone(), memory: workload_host.memory.clone(), ui: workload_host.ui.clone(),
+                        slot_dir: workload_host.agent_slot_dir.clone(), slot_limit: workload_host.agent_slot_limit,
+                    };
+                    answer.text = crate::agent_roster::delegate(specialist_runtime, &workload_host.conversation,
+                        specialist_generation.as_deref(), agent.id, &answer.text, &cancel).await;
+                }
+            }
             if let Some(path) = summary_path {
                 refresh_git_summary(path).await;
             }
@@ -3099,11 +3133,15 @@ checking what it would remove (list the folder first), so everything else still 
     }
 
     fn project_memory(&self, agent: &'static Agent, reply: &str) -> Option<String> {
-        if !self.config.get().project_memory {
-            return None;
+        let workspace = self.workspace().filter(|_| self.config.get().project_memory);
+        let mut notes = crate::scoped_memory::after_reply(&self.data, workspace.as_deref(), agent.id, reply);
+        if let Some(workspace) = workspace {
+            let public_reply = crate::scoped_memory::strip_directives(reply);
+            if let Some(note) = crate::memory_bank::after_reply(Path::new(&workspace), &public_reply, agent.name, &today()) {
+                notes.push(note);
+            }
         }
-        let workspace = self.workspace()?;
-        crate::memory_bank::after_reply(std::path::Path::new(&workspace), reply, agent.name, &today())
+        (!notes.is_empty()).then(|| notes.join("\n"))
     }
 
     fn rulebook_check(&self, agent: &'static Agent)
