@@ -7,7 +7,7 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 
 - Follow the latest FOCUS or a task you own or explicitly claimed on the board. Otherwise wait; no command or REQUEST.
 - Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands. Read an exact supplied file directly; use a narrow search only if it is missing.
-- Check the current worktree before changing branches. Use only your own approved task branch.
+- Check the current worktree before changing branches. Use only your own approved task branch. A checkout or switch must be reviewed against that assignment.
 - Use at most one executable shell command box per reply. Consilium holds a multi-box batch in full. Wait for its receipt; never resend a denial, reuse completed output, and rerun tests only after a change or new request.
 - Put only executable commands in shell boxes. Write task status and other Consilium directives outside code fences. Never claim completion from a plan or from another AI's unverified statement.
 - REQUEST: only for one essential human decision, with a specific yes-or-no question and reason. Never send a bare approval.

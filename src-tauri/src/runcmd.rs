@@ -419,10 +419,10 @@ pub fn check(block: &Block) -> Result<(), String> {
 /// only runs once someone has looked at it. Each command is read on its own, so text that merely
 /// mentions one (`echo "rm -rf"`, `grep rm`) doesn't count.
 pub fn risky(code: &str) -> Option<&'static str> {
-    risky_with_publish_policy(code, false)
+    risky_with_local_git_review(code, false)
 }
 
-fn risky_with_publish_policy(code: &str, hold_publish: bool) -> Option<&'static str> {
+fn risky_with_local_git_review(code: &str, hold_local_git: bool) -> Option<&'static str> {
     let code = strip_prompts(code).to_ascii_lowercase();
     // Downloading a script and running it at once: nothing to look at before it runs.
     for line in code.lines() {
@@ -452,9 +452,12 @@ fn risky_with_publish_policy(code: &str, hold_publish: bool) -> Option<&'static 
             "find" if has("-delete") || args.windows(2).any(|w| w[0] == "-exec" && matches!(w[1], "rm" | "rmdir")) => {
                 Some("it deletes the files it finds")
             }
-            "git" if hold_publish && (args.first() == Some(&"push") || args.first().is_some_and(|arg| arg.starts_with('-')) && has("push")) => {
+            "git" if hold_local_git && (args.first() == Some(&"push") || args.first().is_some_and(|arg| arg.starts_with('-')) && has("push")) => {
                 Some("it publishes Git commits or refs")
             }
+            "git" if hold_local_git && ["checkout", "switch"].iter().any(|verb| {
+                args.first() == Some(verb) || args.first().is_some_and(|arg| arg.starts_with('-')) && has(verb)
+            }) => Some("it switches or creates a Git checkout, so its task and worktree need review"),
             "git" => match args.first().copied() {
                 Some("reset") if has("--hard") || has("--merge") || has("--keep") => Some("it throws away uncommitted work (git reset --hard)"),
                 Some("clean") if flag('f') || has("--force") => Some("it deletes untracked files (git clean)"),
@@ -553,16 +556,18 @@ fn holds_keys(path: &str) -> bool {
 /// administrator boundary or installs software onto the computer: those keep their own one-command
 /// approval, so "Always run" never widens what a Full-capacity AI could already do itself.
 pub fn auto_runnable(block: &Block) -> bool {
-    auto_runnable_with_publish_policy(block, false)
+    auto_runnable_with_local_git_review(block, false)
 }
 
-/// Local models leave publishing to human or cloud review even when their chat uses Auto-run.
+/// Local models leave publishing and checkout switches to human or cloud review even when
+/// their chat uses Auto-run. This prevents a model from creating or switching a branch for
+/// another member's work based on a quoted example or an unrelated task.
 pub(crate) fn local_auto_runnable(block: &Block) -> bool {
-    auto_runnable_with_publish_policy(block, true)
+    auto_runnable_with_local_git_review(block, true)
 }
 
-fn auto_runnable_with_publish_policy(block: &Block, hold_publish: bool) -> bool {
-    if check(block).is_err() || without_sudo(&block.code).is_some() || risky_with_publish_policy(&block.code, hold_publish).is_some() {
+fn auto_runnable_with_local_git_review(block: &Block, hold_local_git: bool) -> bool {
+    if check(block).is_err() || without_sudo(&block.code).is_some() || risky_with_local_git_review(&block.code, hold_local_git).is_some() {
         return false;
     }
     let code = strip_prompts(&block.code);
@@ -1214,9 +1219,11 @@ mod tests {
         let block = |code: &str| Block { lang: native.into(), code: code.into(), closed: true };
         assert!(local_auto_runnable(&block("git status --short")));
         assert!(auto_runnable(&block("git push origin work")), "cloud Always-run behavior is unchanged");
-        for code in ["git push origin work", "git -C repo push origin work", "git push --force", "rm -rf build", "sudo ls /", "npm install --global tool"] {
+        for code in ["git push origin work", "git -C repo push origin work", "git push --force", "git checkout -b 4703-verify", "git -C repo switch -c task", "git switch existing", "rm -rf build", "sudo ls /", "npm install --global tool"] {
             assert!(!local_auto_runnable(&block(code)), "local command waits for review: {code}");
         }
+        assert!(auto_runnable(&block("git checkout -b task")));
+        assert!(local_auto_runnable(&block("git branch --show-current")));
         assert!(local_auto_runnable(&block("echo git push is for review")));
     }
 

@@ -3392,6 +3392,10 @@ checking what it would remove (list the folder first), so everything else still 
                     answer.text = text;
                     held.push(format!("Consilium held {count} non-command shell box(es) from {}. Use shell syntax for commands and report task results in prose after verifying evidence.", agent.name));
                 }
+                if let Some((text, count)) = crate::local_focus::hold_local_denied_commands(local, &answer.text, &events, agent.id) {
+                    answer.text = text;
+                    held.push(format!("Consilium held {count} repeated denied command box(es) from {}. Use the denial evidence, continue only the assigned work, or report the remaining blocker.", agent.name));
+                }
                 if !held.is_empty() {
                     if answer.text.trim().is_empty() { answer.text = "[Consilium held invalid commands or requests.]".into(); }
                     if let Ok(event) = workload_host.store.append(&workload_host.conversation, council::CONSILIUM, "system", vec![], &held.join("\n")) {

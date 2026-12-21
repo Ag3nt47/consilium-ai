@@ -964,6 +964,46 @@ fn remove_held_fences(reply: &str, blocks: &[runcmd::Block], hold: impl Fn(&runc
     out
 }
 
+/// An exact authenticated denial belongs to the proposed code, even if a local model copies it
+/// into a new reply. A fresh request from the human can reconsider it. Passive progress notes,
+/// model comments, and other agents' boxes do not grant that permission.
+pub(crate) fn hold_local_denied_commands(local: bool, reply: &str, events: &[Event], me: &str) -> Option<(String, usize)> {
+    if !local { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    if !blocks.iter().any(runcmd::closed_shell_box) { return None; }
+    let direct_request = |event: &Event| event.sender == "human" && addressed_to(event, me);
+    let start = events.iter().rposition(|event| direct_request(event) && (
+        event.to.iter().any(|id| id == me) || prompt::mentioned_agents(&event.text).iter().any(|id| id == me)
+    )).or_else(|| events.iter().rposition(direct_request)).map_or(0, |index| index + 1);
+    let recent = &events[start..];
+    let mut denied = HashSet::new();
+    for event in recent {
+        if event.sender == "human" && event.kind == "message" && event.text.starts_with(crate::autocontinue::DENIED) {
+            if let Some(reference) = event.text.rfind("(command ref ").and_then(|index| event.text.get(index..)) {
+                if let Some(end) = reference.find(')') {
+                    denied.insert(reference[..=end].to_string());
+                }
+            }
+        } else if let Some(receipt) = crate::cloud_review::receipt(event) {
+            if receipt.completed && receipt.action == crate::cloud_review::Action::Deny && receipt.item.kind == crate::cloud_review::Kind::Command {
+                denied.insert(runcmd::reference(&receipt.item.event_id, receipt.item.index));
+            }
+        }
+    }
+    if denied.is_empty() { return None; }
+    let mut denied_boxes = Vec::new();
+    for event in recent.iter().filter(|event| event.sender == me && event.kind == "message" && event.via.is_none()) {
+        denied_boxes.extend(runcmd::fenced_blocks(&event.text).into_iter().enumerate()
+            .filter(|(index, block)| runcmd::closed_shell_box(block) && denied.contains(&runcmd::reference(&event.id, *index)))
+            .map(|(_, block)| block));
+    }
+    let hold = |block: &runcmd::Block| runcmd::closed_shell_box(block) && denied_boxes.iter().any(|old| {
+        runcmd::shell_for(&old.lang) == runcmd::shell_for(&block.lang) && old.code.trim() == block.code.trim()
+    });
+    let count = blocks.iter().filter(|block| hold(block)).count();
+    (count > 0).then(|| (remove_held_fences(reply, &blocks, hold), count))
+}
+
 /// Bare approval words do not describe an action. Keep real questions and explicit human-only
 /// requests unmodified.
 fn bare_request(line: &str) -> bool {
@@ -1640,7 +1680,7 @@ A box runs exactly as written, so never put a placeholder in one; use ```text fo
 Fix what fails before saying it is done.\n\
 - Verify the actual repository, current branch and worktree owner before switching or creating a branch. Commit only on your own branch for the real task; never switch another AI's dirty worktree. Leave pushing and merging to the human \
 or an AI with tools.\n\
-- Risky, Git-publishing, install and administrator commands wait for review."
+- Risky, Git-publishing, branch-switching, install and administrator commands wait for review."
             ));
             if auto_run {
                 s.push_str(
@@ -1766,6 +1806,47 @@ mod tests {
         assert!(hold_local_protocol_boxes(true, "```bash\ncat <<'EOF'\nTASK: done #4703\nEOF\n```").is_none());
         assert!(hold_local_protocol_boxes(true, "```text\nLOCAL_AI: check @qwen\n```").is_none());
         assert!(hold_local_protocol_boxes(true, "```bash\nLOCAL_AI: check @qwen").is_none());
+    }
+
+    #[test]
+    fn a_local_copy_of_an_exact_denied_command_does_not_create_another_box() {
+        let mut request = ev("human1", "human", "Review the exact file for #4703.");
+        request.to.push("qwen".into());
+        let proposed = boxed("git checkout -b 4703-verify");
+        let source = ev("proposal", "qwen", &proposed);
+        let denial = format!("Denied command from Qwen's message.\n{}", runcmd::reference(&source.id, 0));
+        let passive = ev("progress", "human", "The build is progressing.");
+        let mut events = vec![request, source, ev("denied", "human", &denial), passive];
+        let reply = format!("Retrying.\n{proposed}\nWaiting.");
+        assert_eq!(hold_local_denied_commands(true, &reply, &events, "qwen"), Some(("Retrying.\nWaiting.".into(), 1)));
+        assert!(hold_local_denied_commands(false, &reply, &events, "qwen").is_none());
+        assert!(hold_local_denied_commands(true, &reply, &events, "phi").is_none());
+        assert!(hold_local_denied_commands(true, &boxed("git status"), &events, "qwen").is_none());
+        let mut new_request = ev("human2", "human", "Please create that exact task branch now.");
+        new_request.to.push("qwen".into());
+        events.push(new_request);
+        assert!(hold_local_denied_commands(true, &reply, &events, "qwen").is_none());
+    }
+
+    #[test]
+    fn a_completed_cloud_denial_holds_a_local_retry_but_an_ai_claim_does_not() {
+        let proposed = boxed("git checkout -b 4703-verify");
+        let source = ev("proposal", "qwen", &proposed);
+        let receipt = crate::cloud_review::Receipt {
+            invitation: "review".into(),
+            item: crate::cloud_review::Item {
+                event_id: source.id.clone(), index: 0, kind: crate::cloud_review::Kind::Command,
+                digest: crate::cloud_review::source_digest(&source), sender: "qwen".into(),
+            },
+            reviewer: "gpt".into(), action: crate::cloud_review::Action::Deny, completed: true,
+        };
+        let note = format!("Cloud review outcome: {}", serde_json::to_string(&receipt).unwrap());
+        let mut outcome = ev("outcome", crate::council::CONSILIUM, &note);
+        outcome.kind = "system".into();
+        let mut events = vec![source, outcome];
+        assert_eq!(hold_local_denied_commands(true, &proposed, &events, "qwen"), Some((String::new(), 1)));
+        events[1].sender = "gpt".into();
+        assert!(hold_local_denied_commands(true, &proposed, &events, "qwen").is_none());
     }
 
     #[test]
