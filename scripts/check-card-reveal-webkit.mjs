@@ -117,6 +117,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   'fixture.emit = (observe = true) => {',
   '  if (!observe) { fixture.callback({ ...event, ts: Date.now() }); return; }',
   '  let lastParts = "";',
+  '  let sawArrival = false;',
   '  const list = document.querySelector(".messages");',
   '  const history = fixture.article(historyText);',
   '  fixture.followBefore = { top: list.scrollTop, height: list.scrollHeight, oldTop: history.getBoundingClientRect().top };',
@@ -148,7 +149,9 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '    const article = fixture.article(replyText);',
   '    if (article) {',
   '      record(article);',
-  '      if (fixture.frames.length > 1 && fixture.frames.at(-1).every(card => !card.active && !card.waiting)) {',
+  '      if (fixture.frames.at(-1).some(card => card.active || card.waiting)) sawArrival = true;',
+  '      const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;',
+  '      if (fixture.frames.length > 1 && (sawArrival || reduced) && fixture.frames.at(-1).every(card => !card.active && !card.waiting)) {',
   '        observer.disconnect();',
   '        fixture.finished = true;',
   '        return;',
@@ -655,6 +658,28 @@ async function runCase(origin, theme, reduced, width = 1240) {
       const old = window.cardRevealFixture.article(text);
       return old.dataset.revealActive === "true" || !!old.querySelector("[data-reveal-active=true], .card-writing");
     }, historyText), false, "loaded history remains static");
+
+    // The initial history load performs its own scroll and deferred layout. A new-arrival
+    // regression must start from a settled, following transcript rather than race startup.
+    await page.evaluate(() => new Promise((done, fail) => {
+      const list = document.querySelector(".messages");
+      const started = performance.now();
+      let previousTop = NaN;
+      let previousHeight = NaN;
+      let quietSince = started;
+      const sample = now => {
+        const top = list.scrollTop;
+        const height = list.scrollHeight;
+        const atEnd = height - top - list.clientHeight <= 4;
+        if (!atEnd || top !== previousTop || height !== previousHeight) quietSince = now;
+        previousTop = top;
+        previousHeight = height;
+        if (atEnd && now - quietSince >= 120) done();
+        else if (now - started >= 5000) fail(new Error("The initial transcript did not settle at its bottom"));
+        else requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    }));
 
     await page.evaluate(() => window.cardRevealFixture.emit());
     await page.waitForFunction(() => window.cardRevealFixture.finished, null, { timeout: 20000 });
