@@ -437,6 +437,7 @@ export const demoApi = {
       name: "Release Readiness",
       version: "0.1.0",
       description: "Turn release notes and build evidence into a council-reviewed go/no-go checklist.",
+      renderers: [],
       actions: [{
         id: "review",
         name: "Review a release",

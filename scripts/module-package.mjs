@@ -16,7 +16,9 @@ export const ALGORITHM = "ed25519-sha256";
 export const MAX_PACKAGE_BYTES = 128 * 1024;
 export const MAX_MANIFEST_BYTES = 64 * 1024;
 export const MAX_ACTIONS = 16;
+export const MAX_RENDERERS = 8;
 export const MAX_PROMPT_BYTES = 16 * 1024;
+export const MAX_RENDERER_DOCUMENT_BYTES = 48 * 1024;
 const KNOWN_CONNECTOR_ADAPTERS = new Set(["angerona", "angerona-mini-scanner", "jarvis", "optimus"]);
 const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const MAX_SEMVER_U64 = 18446744073709551615n;
@@ -215,7 +217,7 @@ export function validateManifest(manifestJson) {
   }
   denyUnknownFields(
     parsed,
-    ["schema_version", "id", "name", "version", "description", "connector", "actions"],
+    ["schema_version", "id", "name", "version", "description", "connector", "renderers", "actions"],
     "module.json",
   );
   if (parsed.schema_version !== 1) throw new Error("manifest schema_version must be 1.");
@@ -239,8 +241,16 @@ export function validateManifest(manifestJson) {
       throw new Error(`unsupported connector adapter \`${adapter}\`.`);
     }
   }
-  if (!Array.isArray(parsed.actions) || parsed.actions.length === 0 || parsed.actions.length > MAX_ACTIONS) {
-    throw new Error(`manifest actions must have 1 to ${MAX_ACTIONS} entries.`);
+  if (parsed.actions === undefined) parsed.actions = [];
+  if (parsed.renderers === undefined) parsed.renderers = [];
+  if (!Array.isArray(parsed.actions) || parsed.actions.length > MAX_ACTIONS) {
+    throw new Error(`manifest actions may have at most ${MAX_ACTIONS} entries.`);
+  }
+  if (!Array.isArray(parsed.renderers) || parsed.renderers.length > MAX_RENDERERS) {
+    throw new Error(`manifest renderers may have at most ${MAX_RENDERERS} entries.`);
+  }
+  if (parsed.actions.length === 0 && parsed.renderers.length === 0) {
+    throw new Error("manifest needs at least one action or sandboxed renderer.");
   }
   const actionIds = new Set();
   for (const action of parsed.actions) {
@@ -290,6 +300,41 @@ export function validateManifest(manifestJson) {
           validateExtension(ext);
         }
       }
+    }
+  }
+  const rendererIds = new Set();
+  const rendererExtensions = new Set();
+  for (const renderer of parsed.renderers) {
+    if (!isPlainObject(renderer)) throw new Error("manifest renderer must be a JSON object.");
+    denyUnknownFields(renderer, ["id", "name", "description", "format", "extensions", "document"], "renderer");
+    if (!isValidId(renderer.id) || rendererIds.has(renderer.id)) {
+      throw new Error(`renderer id \`${renderer.id}\` is invalid or duplicated.`);
+    }
+    rendererIds.add(renderer.id);
+    validateText(renderer.name, "renderer name", 80, false);
+    if (renderer.description !== undefined && rustTrim(renderer.description)) {
+      validateText(renderer.description, "renderer description", 300, true);
+    }
+    if (renderer.format !== "sandboxed-html") {
+      throw new Error(`renderer \`${renderer.id}\` uses unsupported format \`${renderer.format}\`; expected sandboxed-html.`);
+    }
+    if (!Array.isArray(renderer.extensions) || renderer.extensions.length === 0 || renderer.extensions.length > 16) {
+      throw new Error(`renderer \`${renderer.id}\` must list 1 to 16 file extensions.`);
+    }
+    const localExtensions = new Set();
+    for (const value of renderer.extensions) {
+      validateExtension(value);
+      const normalized = rustTrim(value).replace(/^\.+/, "").toLowerCase();
+      if (localExtensions.has(normalized)) continue;
+      localExtensions.add(normalized);
+      if (rendererExtensions.has(normalized)) {
+        throw new Error(`file extension \`${normalized}\` is claimed by more than one renderer in this module.`);
+      }
+      rendererExtensions.add(normalized);
+    }
+    if (typeof renderer.document !== "string" || !rustTrim(renderer.document)
+      || Buffer.byteLength(renderer.document, "utf8") > MAX_RENDERER_DOCUMENT_BYTES) {
+      throw new Error(`renderer \`${renderer.id}\` needs an inline document up to ${MAX_RENDERER_DOCUMENT_BYTES} bytes.`);
     }
   }
   return parsed;
