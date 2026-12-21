@@ -2986,6 +2986,12 @@ impl Sync {
         if self.store.meta(&conversation).is_err() { return Ok(None); }
         let item = crate::cloud_review::Item { event_id: event_id.into(), ..intent.item };
         let events = self.store.load(&conversation)?;
+        // A completed review, Hold or admitted command already settles the review attempt.
+        // Accepted replies and unanswered invitations lack an outcome and may still need a
+        // refreshed grant, so only exact native outcome receipts suppress this wake.
+        if events.iter().filter_map(crate::cloud_review::receipt).any(|receipt| receipt.item == item) {
+            return Ok(None);
+        }
         let Some(source) = events.iter().find(|event| event.id == item.event_id && event.sender == item.sender
             && event.via.is_none() && event.source_event.is_none() && now.saturating_sub(event.ts) < MAX_AGE
             && crate::cloud_review::source_digest(event) == item.digest) else { return Ok(None) };
@@ -6740,6 +6746,24 @@ mod tests {
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now + APPROVAL_INTENT_MAX_AGE_MS + 1).is_empty());
         assert!(!crate::auto_run::is_on(origin.store.dir(), &mirror));
         assert!(!origin.store.load(&mirror).unwrap().iter().any(|event| event.sender == crate::council::CONSILIUM));
+        let prior = origin.owner_review_permits(&mirror, "fixture-pair", now);
+        let command_permit = prior.iter().find(|permit| permit.item.kind == Kind::Command).unwrap();
+        // An actual durable Hold leaves the command card pending, but must not cause more
+        // review dispatches or permission writes on each subsequent owner retry.
+        let decision = crate::cloud_review::Decision { invitation_id: "fixture-review".into(),
+            invite: crate::cloud_review::Invitation { item: command_permit.item.clone(), reviewer: "claude".into(), workspace: None, deny_only: false },
+            response: crate::cloud_review::Response { action: crate::cloud_review::Action::Hold, code: None, reason: "Needs human review".into() } };
+        let note = crate::cloud_review::outcome_note(&decision, crate::cloud_review::Action::Hold, false, "Needs human review");
+        origin.store.append(&mirror, crate::council::CONSILIUM, "system", vec![], &note).unwrap();
+        let mut retry = proposed_command.clone();
+        let mut intent: OwnerReviewIntent = serde_json::from_str(retry["text"].as_str().unwrap()).unwrap();
+        intent.issued_ms += 1_000;
+        retry["text"] = Value::from(serde_json::to_string(&intent).unwrap());
+        assert!(accept(&packet("node-owner", "held-retry", retry.clone()), retry, true).unwrap().is_none());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(origin.owner_review_permits(&mirror, "fixture-pair", now).iter().find(|permit| permit.item.kind == Kind::Command).unwrap().expires_ms,
+            command_permit.expires_ms);
+        assert!(!crate::runcmd::handled(&origin.store.load(&mirror).unwrap(), &command.id, 0));
         crate::auto_run::set(owner.store.dir(), &conv, false).unwrap();
         assert!(owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).is_none());
         let revoke = owner.owner_review_revoke_packet(&conv, "node-source", now + 1).unwrap();
