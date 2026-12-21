@@ -805,7 +805,8 @@ async fn signed_in_via(kind: Kind, path: &Path) -> Option<bool> {
 
 pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
     if let Some(provider) = provider_of(agent) {
-        return api_status(agent, provider, member).await;
+        let power = crate::localpower::state(agent.id);
+        return api_status(agent, provider, member, access, power).await;
     }
     let kind = effective_kind(agent);
     let (tool, install_hint, login_hint) = match kind {
@@ -892,9 +893,13 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
 /// `last_model` is the model of this AI's latest reply, when known: Claude names its model this way
 /// when neither its settings nor a model-specific limit do.
 /// Status of an API-key agent. "path" carries the provider address once a key is set, so the
-/// frontend shows it as needing a key rather than an install. Its access is always "chat": an
-/// HTTP chat API has no tools. "version" carries the model chosen from the account's list.
-async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member: bool) -> AgentInfo {
+/// frontend shows it as needing a key rather than an install. The configured access is used
+/// for command-box policy; API models have no native tools (see `prompt_access`).
+/// "version" carries the model chosen from the account's list.
+async fn api_status(
+    agent: &Agent, provider: &crate::apiagent::Provider, member: bool,
+    access: Access, power: Option<&str>,
+) -> AgentInfo {
     let mut info = AgentInfo {
         id: agent.id.into(),
         name: agent.name.into(),
@@ -904,7 +909,7 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         custom: matches!(agent.kind, Kind::CustomApi),
         tool: format!("{} API", agent.company),
         member,
-        access: Access::Chat,
+        access,
         available: false,
         signed_in: Some(false),
         version: None,
@@ -921,9 +926,8 @@ async fn api_status(agent: &Agent, provider: &crate::apiagent::Provider, member:
         benched_until: None,
         reset_known: false,
         model: None,
-        local_power: None,
+        local_power: power.map(str::to_string),
     };
-    info.local_power = crate::localpower::state(agent.id).map(str::to_string);
     if info.local_power.as_deref().is_some_and(|p| p != "on") {
         // Switched off: no network check, so an off model costs nothing and nothing starts it.
         info.path = Some(provider.base_url.into());
@@ -3912,6 +3916,38 @@ mod plan_tests {
         assert_eq!(prompt_access(Kind::DeepSeekApi, Access::Edit), Access::Chat);
         assert_eq!(prompt_access(Kind::Codex, Access::Unrestricted), Access::Unrestricted);
         assert_eq!(prompt_access(Kind::ClaudeCode, Access::Edit), Access::Edit);
+    }
+
+    #[tokio::test]
+    async fn api_status_retains_configured_access_without_asking_offline_models() {
+        let entry = |local| crate::customai::CustomAi {
+            id: format!("access-status-{}", uuid::Uuid::new_v4()),
+            name: "Access status fixture".into(),
+            base_url: if local { "http://127.0.0.1:1/v1" } else { "https://access-status-fixture.invalid/v1" }.into(),
+            model: "fixture".into(),
+            local,
+            host: None,
+            launcher: None,
+        };
+        let remote = crate::customai::test_agent(entry(false));
+        let local = crate::customai::test_agent(entry(true));
+        let provider = provider_of(local).unwrap();
+        for access in [Access::Chat, Access::Read, Access::Edit, Access::Own, Access::Unrestricted] {
+            // No key is configured for this unique provider, so status stops before a request.
+            let info = status(remote, true, access).await;
+            assert_eq!(info.access, access);
+            assert!(!info.available && info.local_power.is_none());
+            for power in ["off", "starting"] {
+                // Powered-off and starting local models must report their settings without
+                // attempting a network probe or starting inference.
+                let info = api_status(local, provider, true, access, Some(power)).await;
+                assert_eq!(info.access, access);
+                assert_eq!(info.local_power.as_deref(), Some(power));
+                assert!(info.local_model && !info.available);
+                assert_eq!(info.hint, "Local Model Offline. Press Turn On to start it.");
+            }
+        }
+        assert_eq!(prompt_access(local.kind, Access::Unrestricted), Access::Chat);
     }
 
     #[test]
