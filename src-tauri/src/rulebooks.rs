@@ -554,9 +554,9 @@ fn read_command(dir: &Path, os: &str) -> String {
     let dir = dir.display().to_string();
     let dir = dir.trim_end_matches(['/', '\\']);
     if os == "windows" {
-        format!("```powershell\nGet-Content -Raw \"{}\\NAME.md\"\n```", dir.replace('/', "\\"))
+        format!("Use Get-Content -Raw in a powershell box with the full path of the listed .md file in \"{}\".", dir.replace('/', "\\"))
     } else {
-        format!("```bash\ncat \"{dir}/NAME.md\"\n```")
+        format!("Use cat in a bash box with the full path of the listed .md file in \"{dir}\".")
     }
 }
 
@@ -1124,7 +1124,8 @@ mod tests {
         let coder = for_local(&dir, "linux", Some(request), "qwen2.5-coder:7b");
         assert!(coder.contains("For this request, from the `security` rule book:\n- Queries take parameters"), "{coder}");
         assert_eq!(coder.matches("For this request, from").count(), 1);
-        assert!(coder.contains(&format!("```bash\ncat \"{}/NAME.md\"\n```\nRule books: agent-modes, agent-workflow,", dir.display())), "{coder}");
+        assert!(coder.contains("Use cat in a bash box with the full path of the listed .md file") && coder.contains("Rule books: agent-modes, agent-workflow,"), "{coder}");
+        assert!(!coder.contains("NAME.md"), "{coder}");
         assert!(coder.contains("Always for Qwen, from the `qwen-reliability` rule book:"));
         assert!(coder.chars().count() < 4_300, "{}", coder.chars().count());
 
@@ -1139,9 +1140,9 @@ mod tests {
 
         // Nothing to match: the core rules and where the rest are.
         let idle = for_local(&dir, "windows", None, "qwen2.5-coder:7b");
-        assert!(!idle.contains("For this request") && idle.contains("```powershell\nGet-Content -Raw \""), "{idle}");
+        assert!(!idle.contains("For this request") && idle.contains("Use Get-Content -Raw in a powershell box"), "{idle}");
         assert!(idle.contains("Always for Qwen, from the `qwen-reliability` rule book:"));
-        assert!(idle.contains("\\NAME.md\"\n```"));
+        assert!(!idle.contains("NAME.md"));
 
         // A rule book that is switched off reaches nobody, and neither does anything when all are.
         set_on(&dir, "security", false).unwrap();

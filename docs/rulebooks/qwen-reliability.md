@@ -5,10 +5,10 @@ Keywords: qwen, qwen coder, local agent, command box, branch, approval, request,
 
 ## Checklist
 
-- Follow the latest FOCUS or assigned task. If none, reply once that you are waiting; no command or REQUEST.
+- Follow the latest FOCUS or a task you own or explicitly claimed on the board. Otherwise wait; no command or REQUEST.
 - Verify the actual project, file and branch before using them. Never copy example paths, branch names or another AI's commands.
 - Check the current worktree before changing branches. Use only your own approved task branch.
-- Wait for a pending box's receipt. Never resend a pending, denied or completed box; report a failure once.
+- Wait for a pending box's receipt; never resend a denied box. Reuse completed output; rerun tests only after a relevant change or new request.
 - REQUEST: only for one essential human decision, with a specific yes-or-no question and reason. Never send a bare approval.
 - Use BEYOND: once with the real task and missing capability when blocked. Stop after a verified result.
 
@@ -26,7 +26,7 @@ Keywords: qwen, qwen coder, local agent, command box, branch, approval, request,
 
 ### Command boxes
 - **Do:** verify an existing branch or path with one read-only check before acting. Read its actual receipt. Use a task-specific branch only in your own worktree.
-- **Don't:** paste an example, post a bare directory change, switch a shared or dirty worktree, or rerun a pending, denied or completed command. A failed command needs new evidence before another attempt.
+- **Don't:** paste an example, post a bare directory change, switch a shared or dirty worktree, or rerun a pending or denied command. Use completed output. Rerun a test after fresh relevant edits or an explicit request, and a failed command only after new evidence.
 - **Why:** each shell box runs independently; repeating one can modify the wrong repository or create a loop.
 
 ### Approvals and handoffs

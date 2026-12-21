@@ -225,13 +225,19 @@ impl Drift {
     }
 }
 
-/// A message that gives this AI work: one the human wrote, or one from another AI that names it.
+/// A message that gives this AI work: a human broadcast or a request addressed to it.
 fn addressed_to(e: &Event, me: &str) -> bool {
     if e.kind != "message" || e.sender == me || e.sender == crate::council::CONSILIUM {
         return false;
     }
     if e.sender == "human" {
-        return crate::completion_audit::is_human_request(e) && !e.text.trim().is_empty();
+        let addressed = if e.to.is_empty() {
+            let mentions = prompt::mentioned_agents(&e.text);
+            mentions.is_empty() || mentions.iter().any(|id| id == me)
+        } else {
+            e.to.iter().any(|id| id == me)
+        };
+        return addressed && crate::completion_audit::is_human_request(e) && !e.text.trim().is_empty();
     }
     e.to.iter().any(|to| to == me) || prompt::mentioned_agents(&e.text).iter().any(|id| id == me)
 }
@@ -528,7 +534,7 @@ impl Focus {
         if self.continuing {
             s.push_str(
                 "\nConsilium has since started this round by itself because tasks are still open on the task board. If that \
-request is finished, carry on with one task that is yours, or take one nobody owns, and do only that task.",
+request is finished, carry on with one task that is yours, or take one nobody owns by claiming it on the board first. If none is available, say you are waiting.",
             );
             s.push_str("\n- Do that and nothing else. Other tasks, notes and files matter only where it needs them.");
         } else {
@@ -1441,7 +1447,7 @@ Each message starts with its author's tag, such as [Human].
 
 Rules for every reply:
 - Write only your own next message, in plain text, with no [Name] tag.
-- Do the newest request addressed to you, and only that. The FOCUS note at the end of the conversation states it. If no one assigned you work, say you are waiting and stop.
+- Do the newest request addressed to you, and only that. The FOCUS note at the end of the conversation states it. If no one assigned you work, wait unless the FOCUS note explicitly permits claiming an unowned board task.
 - Answer or act. Don't describe what you could do, recap the conversation or restate the request. Keep text to a line \
 or two around a command box: no plans, and no summary of what you are about to do.
 - Decide small details yourself. Only when you cannot continue without the human, ask on one line starting REQUEST: \
@@ -1469,7 +1475,7 @@ post one command alone in a ```{shell} box. It runs there {runs} and its output 
 A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
 - Go straight to what the request names. Find it with one search, then read only the lines you need (for example {read}). \
 Never list or read the whole project.\n\
-- Never repeat a pending, denied or completed command box: wait for its actual receipt. Never copy a quoted example from another message.\n\
+- Wait for a pending command receipt. Do not repeat a denied box or reuse completed output as a new command. Rerun tests only after a relevant change or a new request. Never copy a quoted example.\n\
 - Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
 Fix what fails before saying it is done.\n\
 - Verify the actual repository, current branch and worktree owner before switching or creating a branch. Commit only on your own branch for the real task; never switch another AI's dirty worktree. Leave pushing and merging to the human \
@@ -1548,6 +1554,18 @@ mod tests {
 
     fn boxed(command: &str) -> String {
         format!("```bash\n{command}\n```")
+    }
+
+    #[test]
+    fn a_local_model_ignores_human_requests_addressed_only_to_another_agent() {
+        let mut own = ev("h1", "human", "Repair the assigned file");
+        own.to = vec!["qwen".into()];
+        let mut other = ev("h2", "human", "Review the release on another computer");
+        other.to = vec!["gpt".into()];
+        assert!(focus(&[other.clone()], "qwen", true).is_none());
+        assert_eq!(focus(&[own, other], "qwen", true).unwrap().task, "Repair the assigned file");
+        let broadcast = ev("h3", "human", "Review this shared task");
+        assert_eq!(focus(&[broadcast], "qwen", true).unwrap().task, "Review this shared task");
     }
 
     /// The human's request, then each command as its own message from `qwen` with its run report.
