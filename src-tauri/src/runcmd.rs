@@ -107,6 +107,10 @@ pub(crate) fn closed_shell_box(block: &Block) -> bool {
     block.closed && shell_for(&block.lang).is_some()
 }
 
+pub(crate) fn closed_native_shell_box(block: &Block) -> bool {
+    block.closed && shell_for(&block.lang).is_some_and(|shell| plan(shell, &block.code, std::env::consts::OS).is_ok())
+}
+
 /// The reference line that ties the human's Ran/Denied message to one block.
 pub fn reference(event_id: &str, index: usize) -> String {
     format!("(command ref {event_id}#{index})")
@@ -115,7 +119,7 @@ pub fn reference(event_id: &str, index: usize) -> String {
 /// Whether a human message already ran or denied this block.
 pub fn handled(events: &[Event], event_id: &str, index: usize) -> bool {
     let r = reference(event_id, index);
-    handled_in(
+    crate::cloud_review::command_denied(events, event_id, index) || handled_in(
         events
             .iter()
             .map(|e| (e.sender.as_str(), e.kind.as_str(), e.text.as_str())),
@@ -794,6 +798,14 @@ pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Bl
     check_pending(events, event_id, index)?;
     let guard = claim(&format!("{event_id}#{index}"))?;
     Ok((event.clone(), block, guard))
+}
+
+/// Denial holds the same cross-process claim as running, including commands that cannot run.
+pub(crate) fn take_for_review_denial(events: &[Event], event_id: &str, index: usize) -> Result<RunGuard, String> {
+    let (_, block) = source_block(events, event_id, index)?;
+    if !closed_shell_box(&block) { return Err("the pending shell box is not closed".into()); }
+    check_pending(events, event_id, index)?;
+    claim(&format!("{event_id}#{index}"))
 }
 
 fn edited_source<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {

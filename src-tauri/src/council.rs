@@ -107,6 +107,8 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Told of every answer that was posted, after its lines were acted on.
     fn answered(&self, _agent: &'static Agent, _reply: &str) {}
+    /// Accept the authenticated reply to a specific cloud-review invitation only while its turn lives.
+    fn review_reply(&self, _reply: &Event) {}
     /// Records an answer's `MEMORY:` lines in the project's memory files; returns the note to show.
     fn project_memory(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
         None
@@ -950,6 +952,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         // Delivery provenance comes from dispatch, even if the bounded transcript omitted it.
         // The human context used for receipts and deletion remains limited to visible requests.
         let trigger = dispatch.as_ref().map(|cause| cause.id.clone());
+        let cloud_review = trigger.as_deref().is_some_and(|id| crate::cloud_review::invitation_for_dispatch(&events, id));
         let human_context: Vec<String> = dispatch.iter()
             .filter(|cause| visible.contains(&cause.id))
             .filter(|cause| events.iter().any(|event| {
@@ -1070,7 +1073,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
                 let public_reply = crate::scoped_memory::strip_directives(&reply.text);
-                let to = prompt::mentioned_agents(&public_reply);
+                let to = if cloud_review { vec![] } else { prompt::mentioned_agents(&public_reply) };
                 let displayed = if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
                 let Ok(ev) = s.store.append_answer_with_trigger(
                     &s.turn.conversation, &id, to.clone(), displayed, reply.usage, human_context, trigger,
@@ -1083,7 +1086,10 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 // A reply that finished after the turn was stopped (the human pressed Stop or
                 // deleted the message it answers) is kept as text, but its memory and TASK
                 // lines aren't acted on: a stop must win over work committed afterwards.
-                if !s.cancel.is_cancelled() {
+                if !s.cancel.is_cancelled() && cloud_review {
+                    s.host.review_reply(&ev);
+                }
+                if !s.cancel.is_cancelled() && !cloud_review {
                     if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }

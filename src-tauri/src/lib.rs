@@ -17,6 +17,7 @@ mod bluetooth;
 mod build_id;
 mod ci;
 pub mod auto_run;
+mod cloud_review;
 pub mod bridge;
 pub mod cli;
 pub mod escalation;
@@ -585,7 +586,9 @@ fn set_auto_continue(state: State<AppState>, on: bool) -> Result<(), String> {
 /// Switches an AI on or off in one conversation (the Start/Stop button in its council box).
 #[tauri::command]
 fn set_ai_on(state: State<AppState>, conversation: String, agent: String, on: bool) -> Result<Vec<String>, String> {
-    state.engine.set_ai_on(&conversation, &agent, on)
+    let off = state.engine.set_ai_on(&conversation, &agent, on)?;
+    if agents::is_local_id(&agent) { state.engine.schedule_auto_run_recheck(&conversation); }
+    Ok(off)
 }
 
 /// "Auto-run this chat" on or off for one conversation (after the warning). A note tells the AIs.
@@ -1986,6 +1989,11 @@ fn local_auto_run_allowed(engine: &Engine, event: &Event, blocks: &[runcmd::Bloc
 /// human (`runcmd::auto_runnable`).
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
     if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) {
+        return;
+    }
+    // A review turn is a decision about one pre-existing item, never a fresh command grant.
+    if e.trigger.is_some() && !agents::is_local_id(&e.sender)
+        && engine.store.load(&e.conversation).map_or(true, |events| cloud_review::is_review_reply(&events, e)) {
         return;
     }
     let local = agents::is_local_id(&e.sender);

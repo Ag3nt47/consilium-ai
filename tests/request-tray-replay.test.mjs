@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
+import { peerCloudReviewProof } from "../src/peer-review-proof.mjs";
 
 const path = new URL("../src/App.tsx", import.meta.url);
 const app = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
@@ -21,7 +22,7 @@ const STALE_AFTER_MS = 60_000;
 const now = 120_000;
 const { requestResponseTargets, localAutoApprovalSignature, answeredRequests, pendingRequests } = runInNewContext(
   `${outputText}\n({ requestResponseTargets, localAutoApprovalSignature, answeredRequests, pendingRequests });`,
-  { STALE_AFTER_MS, Date: { now: () => now } },
+  { STALE_AFTER_MS, Date: { now: () => now }, peerCloudReviewProof },
 );
 
 function reply(id, seq, text, ts = now) {
@@ -43,6 +44,18 @@ function receipt(seq, eventId, index) {
     ].join("\n"),
   };
 }
+
+test("cloud review resolves only its completed ordinary local request receipt", () => {
+  const source = { ...reply("local-a", 1, "REQUEST: continue?\nREQUEST: continue?\nREQUEST: [HUMAN_ONLY] Install a driver?"), sender: "qwen" };
+  const outcome = (index, action, completed = true) => ({ ...receipt(2 + index, source.id, index), to: [],
+    text: "Cloud review outcome: " + JSON.stringify({ item: { event_id: source.id, index, kind: "request", sender: "qwen" }, action, completed }) });
+  const events = [source, outcome(0, "deny", false), outcome(1, "deny"), outcome(2, "approve")];
+  const answered = answeredRequests(events);
+  assert.equal(answered.has("local-a:0"), false);
+  assert.equal(answered.get("local-a:1"), "denied");
+  assert.equal(answered.has("local-a:2"), false);
+  assert.equal(answeredRequests([source, { ...outcome(0, "approve"), sender: "gpt" }]).has("local-a:0"), false);
+});
 
 test("a linked request response keeps its remote provenance even when a local AI has the same id", () => {
   const remote = { ...reply("remote-request", 2, "REQUEST: Continue?"), via: "Other PC" };
@@ -190,4 +203,19 @@ test("linked receipts cannot approve another node's or human-only requests", () 
   const manual = peerReceipt(3, "mac", [["ev:mac/request", 1]]);
   const lookalike = { ...peerReceipt(4, "mac", [["ev:mac/request", 0]]), kind: "message" };
   assert.equal(answeredRequests([request, spoof, manual, lookalike]).size, 0);
+});
+
+test("a linked cloud decision resolves only the matching original request and exact quote", () => {
+  const source = { ...linkedReply("local-mirror", 3, "mac", "original", "REQUEST: first?\nREQUEST: second?\nREQUEST: [HUMAN_ONLY] install?"), sender: "qwen" };
+  const review = (seq, index, quote, action = "deny") => ({ ...peerReceipt(seq, "mac", []), text: "Peer cloud review outcome: " + JSON.stringify({
+    invitation: "review", item: { event_id: source.source_event, index, kind: "request", digest: "a".repeat(64), sender: "qwen" },
+    reviewer: "claude", action, completed: true, quote,
+  }) });
+  const early = review(1, 1, "second?");
+  const wrong = review(4, 0, "not first?");
+  const manual = review(5, 2, "[HUMAN_ONLY] install?", "approve");
+  const answered = answeredRequests([early, source, wrong, manual]);
+  assert.equal(answered.get("local-mirror:1"), "denied");
+  assert.deepEqual(Array.from(pendingRequests([source], answered, 0)), ["local-mirror:0", "local-mirror:2"]);
+  assert.equal(answeredRequests([source, review(6, 0, "first?", "approve")]).get("local-mirror:0"), "approved");
 });

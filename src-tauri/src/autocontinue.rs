@@ -166,6 +166,15 @@ fn pending_requests_after(
                 }
                 continue;
             }
+            if let Some(receipt) = crate::cloud_review::receipt(e) {
+                if receipt.completed && receipt.item.kind == crate::cloud_review::Kind::Request
+                    && matches!(receipt.action, crate::cloud_review::Action::Approve | crate::cloud_review::Action::Deny) {
+                    asked.retain(|request| request.event.id != receipt.item.event_id || request.index != receipt.item.index
+                        || request.event.via.is_some() || request.event.sender != receipt.item.sender || !crate::agents::is_local_id(&request.event.sender)
+                        || crate::prompt::requires_human_approval(request.text));
+                }
+                continue;
+            }
             if !is_auto_note(e) {
                 continue;
             }
@@ -316,6 +325,10 @@ fn approval_note(approved: &[String], references: &[(String, usize)]) -> String 
     format!("{PREFIX}: {AUTO_APPROVED}:\n{approved}\n{APPROVAL_REFS}{references}\nGo ahead with what you asked.")
 }
 
+pub(crate) fn pending_review_requests(events: &[Event], fresh_after: u64) -> Vec<(&Event, usize, &str)> {
+    pending_owned_after(events, fresh_after, false).into_iter().map(|r| (r.event, r.index, r.text)).collect()
+}
+
 fn unanswered(events: &[Event]) -> Vec<String> {
     unanswered_owned(events).into_iter().map(|(_, r)| r).collect()
 }
@@ -391,7 +404,7 @@ fn wake_at(
     let asking: Vec<(String, String)> = if auto_run {
         pending_owned_after(events, fresh_after, false)
             .into_iter()
-            .filter(PendingRequest::auto_approvable)
+            .filter(|request| request.auto_approvable() && !crate::agents::is_local_id(&request.event.sender))
             .map(|request| (request.event.sender.clone(), request.text.to_owned()))
             .collect()
     } else {
@@ -566,7 +579,7 @@ fn decide_with_request_cutoff(
     let since_human = &events[since_human_start(events)..];
     let waiting = if auto_run {
         let pending = pending_owned_after(events, fresh_after, false);
-        for request in pending.iter().filter(|request| request.auto_approvable()) {
+        for request in pending.iter().filter(|request| request.auto_approvable() && !crate::agents::is_local_id(&request.event.sender)) {
             approval_references.push((request.event.id.clone(), request.index));
             auto_approvable.push(request.text.to_owned());
         }

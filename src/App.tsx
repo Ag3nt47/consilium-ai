@@ -7,6 +7,7 @@ import { computerControlLabel, deniedComputerControl, handledComputerControls, i
 import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
 import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
@@ -493,22 +494,33 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const waitingByRef = new Map<string, { key: string; request: string; sender: string }>();
   const waitingBySource = new Map<string, { key: string; request: string; sender: string }>();
   const peerApprovals = new Set<string>();
+  const peerReviewOutcomes = new Map<string, PeerCloudReviewProof>();
   // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
   const asker = new Map<string, string>();
   const resolvePeerApproval = (sourceKey: string) => {
     const entry = waitingBySource.get(sourceKey);
     if (!entry || requiresHumanApproval(entry.request) || out.has(entry.key)) return;
+    const review = peerReviewOutcomes.get(sourceKey);
+    const reviewed = review?.quote === entry.request && review.item.sender === entry.sender;
+    if (!reviewed && !peerApprovals.has(sourceKey)) return;
     const keys = waiting.get(entry.request);
     const position = keys?.indexOf(entry.key) ?? -1;
     if (!keys || position < 0) return;
     keys.splice(position, 1);
     if (!keys.length) waiting.delete(entry.request);
-    out.set(entry.key, "approved");
+    out.set(entry.key, reviewed && review?.action === "deny" ? "denied" : "approved");
   };
   for (const e of events) {
     // Only the authenticated, typed peer receipt imported by native sync can resolve linked
     // requests. Canonical source IDs survive mirror-local journal IDs and out-of-order replay.
     if (e.sender === "consilium" && e.kind === "system" && e.via) {
+      const review = peerCloudReviewProof(e);
+      if (review?.item.kind === "request") {
+        const key = requestKey(review.item.event_id, review.item.index);
+        peerReviewOutcomes.set(key, review);
+        resolvePeerApproval(key);
+        continue;
+      }
       const origin = /^ev:([^/]+)\/[^/]+$/.exec(e.source_event ?? "")?.[1];
       const prefix = "Peer auto-approval request refs: ";
       const line = e.text.split(/\r?\n/).find((value) => value.startsWith(prefix));
@@ -524,6 +536,24 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
         peerApprovals.add(key);
         resolvePeerApproval(key);
       }
+      continue;
+    }
+    if (e.sender === "consilium" && e.kind === "system" && !e.via && e.text.startsWith("Cloud review outcome: ")) {
+      try {
+        const receipt = JSON.parse(e.text.split(/\r?\n/, 1)[0].slice("Cloud review outcome: ".length));
+        const item = receipt?.item;
+        if (receipt?.completed === true && item?.kind === "request" && typeof item.event_id === "string"
+            && Number.isSafeInteger(item.index) && item.index >= 0 && ["approve", "deny"].includes(receipt.action)) {
+          const entry = waitingByRef.get(requestKey(item.event_id, item.index));
+          const keys = entry && waiting.get(entry.request);
+          const position = entry && keys ? keys.indexOf(entry.key) : -1;
+          if (entry && keys && position >= 0 && entry.sender === item.sender && !requiresHumanApproval(entry.request)) {
+            keys.splice(position, 1);
+            if (!keys.length) waiting.delete(entry.request);
+            out.set(entry.key, receipt.action === "approve" ? "approved" : "denied");
+          }
+        }
+      } catch { /* A malformed system receipt leaves the card pending. */ }
       continue;
     }
     // In an auto-run chat, Consilium approves waiting requests on the human's behalf, one
@@ -600,7 +630,7 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
         waiting.set(request, [...(waiting.get(request) ?? []), key]);
         if (sourceKey) {
           waitingBySource.set(sourceKey, entry);
-          if (peerApprovals.has(sourceKey)) resolvePeerApproval(sourceKey);
+          if (peerApprovals.has(sourceKey) || peerReviewOutcomes.has(sourceKey)) resolvePeerApproval(sourceKey);
         }
       }
       continue;
@@ -4234,7 +4264,10 @@ export default function App() {
     () => (backendRunning.size ? new Set([...runningCommands, ...backendRunning]) : runningCommands),
     [runningCommands, backendRunning],
   );
-  const ranCommands = useMemo(() => handledCommands(events), [events]);
+  const ranCommands = useMemo(() => handledCommands(events, (event, index) => {
+    const fence = fencedBlocks(event.text)[index];
+    return fence?.closed && shellName(fence.lang) ? `${fence.lang}\n${fence.code}` : null;
+  }), [events]);
   const commandOutcomes = useMemo(() => commandRevealOutcomes(events), [events]);
   const commandCollapse = useMemo(() => {
     const prompts = new Map<string, CommandBoxOutput["outcome"]>();
