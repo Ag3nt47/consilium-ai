@@ -17,6 +17,7 @@ mod bluetooth;
 mod build_id;
 mod ci;
 pub mod auto_run;
+mod cloud_review;
 pub mod bridge;
 pub mod cli;
 pub mod escalation;
@@ -571,13 +572,23 @@ fn forget_approval(state: State<AppState>, grant: String) -> Result<config::Coun
 
 #[tauri::command]
 fn set_auto_continue(state: State<AppState>, on: bool) -> Result<(), String> {
-    state.engine.config.set_auto_continue(on).map(|_| ())
+    state.engine.config.set_auto_continue(on)?;
+    if on {
+        // Returning to Auto-continue must also resume saved Auto-run chats that were waiting
+        // while it was disabled, even when their window is not currently selected.
+        for meta in state.engine.store.list() {
+            state.engine.schedule_auto_run_recheck(&meta.id);
+        }
+    }
+    Ok(())
 }
 
 /// Switches an AI on or off in one conversation (the Start/Stop button in its council box).
 #[tauri::command]
 fn set_ai_on(state: State<AppState>, conversation: String, agent: String, on: bool) -> Result<Vec<String>, String> {
-    state.engine.set_ai_on(&conversation, &agent, on)
+    let off = state.engine.set_ai_on(&conversation, &agent, on)?;
+    if agents::is_local_id(&agent) { state.engine.schedule_auto_run_recheck(&conversation); }
+    Ok(off)
 }
 
 /// "Auto-run this chat" on or off for one conversation (after the warning). A note tells the AIs.
@@ -1980,6 +1991,11 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
     if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) {
         return;
     }
+    // A review turn is a decision about one pre-existing item, never a fresh command grant.
+    if e.trigger.is_some() && !agents::is_local_id(&e.sender)
+        && engine.store.load(&e.conversation).map_or(true, |events| cloud_review::is_review_reply(&events, e)) {
+        return;
+    }
     let local = agents::is_local_id(&e.sender);
     if local && (!engine.config.is_member(&e.sender) || crate::switched::is_off(engine.store.dir(), &e.conversation, &e.sender)) {
         return;
@@ -2097,9 +2113,8 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
 mod command_outcomes;
 
 fn load_reconciled_conversation(engine: &Engine, conversation: &str) -> Result<Vec<Event>, String> {
-    if crate::peer_sync::is_mirror(conversation) {
-        return engine.store.load(conversation);
-    }
+    // Cloud-reviewed source-local commands can run in a mirror. Reconciliation only examines
+    // this computer's own events and its durable start receipts, never relayed command boxes.
     command_outcomes::load_reconciled(
         &engine.store,
         &engine.data.join("run-started"),

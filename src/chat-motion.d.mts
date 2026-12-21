@@ -8,6 +8,8 @@ export function chatMotionEnabled(
 
 export function chatScrollBehavior(enabled: boolean): ScrollBehavior;
 
+export function chatAtEnd(element: Pick<HTMLElement, "scrollHeight" | "scrollTop" | "clientHeight">): boolean;
+
 export function scrollChatToEnd(
   element: Pick<HTMLElement, "scrollHeight" | "scrollTo">,
   behavior: ScrollBehavior,

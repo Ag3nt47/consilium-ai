@@ -81,7 +81,7 @@ not complete the phase.
 | Phase 23: Spatial computing | 🕓 | Optional AR/VR architecture graphs, git topology and debate visualization |
 | Phase 24: Agent generation and Agent Shed | 🕓 | Specialized agent synthesis, persistent local/hybrid registry, approval-gated update/deprecation/purge and dynamic council onboarding |
 | Phase 25: Browser and cross-app automation | 🕓 | Permission-gated browser agents, API/DOM inspection and end-to-end multimodal web testing |
-| Phase 26: Consilium self-improvement | 🕓 | Low-overhead profiling, bounded code/prompt experiments, isolated regression/security harnesses and rollback-safe closed-loop deployment; pre-commit and update foundations are built |
+| Phase 26: Consilium self-improvement | 🕓 | Deferred for a later update. Autonomous idle maintenance should work through the Settings upgrade ledger, implement and verify bounded improvements, and keep discovering evidence-backed performance, security, feature and UI work after the ledger is complete. Preserve the same task and checkpoint when cloud allowances run out so eligible local AIs can continue. Low-overhead profiling, isolated regression/security harnesses and rollback-safe deployment remain part of this work. See [the bundled self-maintenance plan](SELF_MAINTENANCE_PLAN.md). |
 | Phase 27: Deployment roadmap | 🕓 | Finish Stages 2–3 safety/skill work, then evaluate the Stage 4 multi-node mesh only with explicit security and hardware gates |
 
 ## Document 2: 2nd consilium update.docx

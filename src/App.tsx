@@ -1,12 +1,14 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
 import { CardWriting, CardWritingView, TypedText, useCardTyping } from "./typed";
-import { NETRUNNER_CONTENT_START_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
+import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
 import { CommandEditDialog } from "./CommandEditDialog";
+import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
-import { SMOOTH_CHAT_FOLLOW_MS, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
+import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
+import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
@@ -461,19 +463,26 @@ function localAutoApprovalSignature(
   unanswered: readonly string[],
   autoApproves: boolean,
   off: readonly string[] = [],
+  memberIds?: readonly string[],
 ): string {
   if (!autoApproves || !unanswered.length) return "";
   const pending = new Set(unanswered);
   const keys: string[] = [];
+  const freshAfter = Date.now() - STALE_AFTER_MS;
   for (const event of events) {
     // A linked computer approves its own AI requests. Rechecking those here would create two
     // competing approval receipts when Auto-run is enabled at both ends. The backend also skips
     // AIs switched off in this chat, so asking for them would only keep a recheck loop alive.
     if (event.sender === "human" || event.via || off.includes(event.sender)) continue;
+    if (event.ts < freshAfter || event.source_event) continue;
+    if (memberIds && !memberIds.includes(event.sender)) continue;
+    let requestIndex = 0;
     for (const [index, line] of event.text.split(/\r?\n/).entries()) {
       const request = requestText(line);
+      if (!request) continue;
+      const structured = event.requests?.[requestIndex++] === request;
       const key = requestKey(event.id, index);
-      if (request && pending.has(key) && !requiresHumanApproval(request)) keys.push(key);
+      if (structured && pending.has(key) && !requiresHumanApproval(request)) keys.push(key);
     }
   }
   return keys.join("\n");
@@ -483,13 +492,74 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const out = new Map<string, RequestResolution>();
   const waiting = new Map<string, string[]>();
   const waitingByRef = new Map<string, { key: string; request: string; sender: string }>();
+  const waitingBySource = new Map<string, { key: string; request: string; sender: string }>();
+  const peerApprovals = new Set<string>();
+  const peerReviewOutcomes = new Map<string, PeerCloudReviewProof>();
   // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
   const asker = new Map<string, string>();
+  const resolvePeerApproval = (sourceKey: string) => {
+    const entry = waitingBySource.get(sourceKey);
+    if (!entry || requiresHumanApproval(entry.request) || out.has(entry.key)) return;
+    const review = peerReviewOutcomes.get(sourceKey);
+    const reviewed = review?.quote === entry.request && review.item.sender === entry.sender;
+    if (!reviewed && !peerApprovals.has(sourceKey)) return;
+    const keys = waiting.get(entry.request);
+    const position = keys?.indexOf(entry.key) ?? -1;
+    if (!keys || position < 0) return;
+    keys.splice(position, 1);
+    if (!keys.length) waiting.delete(entry.request);
+    out.set(entry.key, reviewed && review?.action === "deny" ? "denied" : "approved");
+  };
   for (const e of events) {
+    // Only the authenticated, typed peer receipt imported by native sync can resolve linked
+    // requests. Canonical source IDs survive mirror-local journal IDs and out-of-order replay.
+    if (e.sender === "consilium" && e.kind === "system" && e.via) {
+      const review = peerCloudReviewProof(e);
+      if (review?.item.kind === "request") {
+        const key = requestKey(review.item.event_id, review.item.index);
+        peerReviewOutcomes.set(key, review);
+        resolvePeerApproval(key);
+        continue;
+      }
+      const origin = /^ev:([^/]+)\/[^/]+$/.exec(e.source_event ?? "")?.[1];
+      const prefix = "Peer auto-approval request refs: ";
+      const line = e.text.split(/\r?\n/).find((value) => value.startsWith(prefix));
+      if (!origin || !line) continue;
+      let refs: unknown;
+      try { refs = JSON.parse(line.slice(prefix.length)); } catch { continue; }
+      if (!Array.isArray(refs)) continue;
+      for (const ref of refs) {
+        if (!Array.isArray(ref) || ref.length !== 2) continue;
+        const [source, index] = ref;
+        if (typeof source !== "string" || /^ev:([^/]+)\/[^/]+$/.exec(source)?.[1] !== origin || !Number.isSafeInteger(index) || index < 0) continue;
+        const key = requestKey(source, index);
+        peerApprovals.add(key);
+        resolvePeerApproval(key);
+      }
+      continue;
+    }
+    if (e.sender === "consilium" && e.kind === "system" && !e.via && e.text.startsWith("Cloud review outcome: ")) {
+      try {
+        const receipt = JSON.parse(e.text.split(/\r?\n/, 1)[0].slice("Cloud review outcome: ".length));
+        const item = receipt?.item;
+        if (receipt?.completed === true && item?.kind === "request" && typeof item.event_id === "string"
+            && Number.isSafeInteger(item.index) && item.index >= 0 && ["approve", "deny"].includes(receipt.action)) {
+          const entry = waitingByRef.get(requestKey(item.event_id, item.index));
+          const keys = entry && waiting.get(entry.request);
+          const position = entry && keys ? keys.indexOf(entry.key) : -1;
+          if (entry && keys && position >= 0 && entry.sender === item.sender && !requiresHumanApproval(entry.request)) {
+            keys.splice(position, 1);
+            if (!keys.length) waiting.delete(entry.request);
+            out.set(entry.key, receipt.action === "approve" ? "approved" : "denied");
+          }
+        }
+      } catch { /* A malformed system receipt leaves the card pending. */ }
+      continue;
+    }
     // In an auto-run chat, Consilium approves waiting requests on the human's behalf, one
     // "Approved: <request>" line each in an auto-continue note (src-tauri/src/autocontinue.rs).
     // Explicit human-only, install, and elevation requests still require a real human approval.
-    if (e.sender === "consilium" && e.text.startsWith("Auto-continue")) {
+    if (e.sender === "consilium" && !e.via && e.text.startsWith("Auto-continue")) {
       const prefix = "Auto-approval request refs: ";
       const refsLine = e.text.split(/\r?\n/).find((line) => line.startsWith(prefix));
       if (refsLine !== undefined) {
@@ -520,8 +590,10 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
       for (const line of e.text.split(/\r?\n/)) {
         const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
         if (!request || requiresHumanApproval(request)) continue;
-        const key = waiting.get(request)?.shift();
-        if (!key) continue;
+        const keys = waiting.get(request);
+        const position = keys?.findIndex((key) => asker.get(key)?.endsWith("|")) ?? -1;
+        if (!keys || position < 0) continue;
+        const [key] = keys.splice(position, 1);
         out.set(key, "approved");
         if (!waiting.get(request)?.length) waiting.delete(request);
       }
@@ -549,10 +621,17 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
         const request = requestText(text);
         if (!request) continue;
         const key = requestKey(e.id, line);
-        waitingByRef.set(requestKey(e.id, requestIndex), { key, request, sender: e.sender });
+        const entry = { key, request, sender: e.sender };
+        // A local auto-approval ref can never settle a same-worded request from another device.
+        if (!e.via) waitingByRef.set(requestKey(e.id, requestIndex), entry);
+        const sourceKey = e.via && e.source_event ? requestKey(e.source_event, requestIndex) : null;
         requestIndex++;
         asker.set(key, me);
         waiting.set(request, [...(waiting.get(request) ?? []), key]);
+        if (sourceKey) {
+          waitingBySource.set(sourceKey, entry);
+          if (peerApprovals.has(sourceKey) || peerReviewOutcomes.has(sourceKey)) resolvePeerApproval(sourceKey);
+        }
       }
       continue;
     }
@@ -578,10 +657,14 @@ function pendingRequests(events: ChatEvent[], answered: Map<string, RequestResol
   const out: string[] = [];
   for (const e of events) {
     if ((e.seq <= afterSeq && e.ts < freshAfter) || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
+    let requestIndex = 0;
     for (const [line, text] of e.text.split(/\r?\n/).entries()) {
       const request = requestText(text);
       if (!request) continue;
-      if (e.seq <= afterSeq && !requiresHumanApproval(request)) continue;
+      const structured = e.requests?.[requestIndex++] === request;
+      // The historical migration floor must not discard a fresh structured request on a
+      // reconnect, first open, or a lost webview preference. Legacy examples remain historical.
+      if (e.seq <= afterSeq && !structured && !requiresHumanApproval(request)) continue;
       const key = requestKey(e.id, line);
       if (!answered.has(key)) out.push(key);
     }
@@ -597,7 +680,7 @@ type Decide = (key: string, request: string, requester: string, approved: boolea
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
 /** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
-function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, reveal = false, writing = false, netrunner = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; reveal?: boolean; writing?: boolean; netrunner?: boolean }) {
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, autoApprovalKeys, autoApproves = false, reveal = false, writing = false, netrunner = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; autoApprovalKeys?: ReadonlySet<string>; autoApproves?: boolean; reveal?: boolean; writing?: boolean; netrunner?: boolean }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
@@ -641,21 +724,28 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
             output={commandOutput}
             actions={event.sender === "human" || !fence.closed ? undefined : commands} />;
           const commandKey = `${event.id}#${fi}`;
-          const promptOutcome = event.sender !== "human" && fence.closed &&
-            shellName(fence.lang) === "PowerShell" && !commands?.running.has(commandKey)
-            ? commands?.collapse.prompts.get(commandKey)
-            : undefined;
+          if (event.via && shellName(fence.lang) && commands?.handled.get(commandKey) === "denied") {
+            return (
+              <details key={i} className="command-disclosure">
+                <summary>{shellName(fence.lang)} · for {event.via}<span className="command-disclosure-status">Denied</span></summary>
+                {box}
+              </details>
+            );
+          }
+          const powerShellPrompt = event.sender !== "human" && fence.closed && shellName(fence.lang) === "PowerShell";
+          const promptOutcome = powerShellPrompt ? commands?.collapse.prompts.get(commandKey) : undefined;
+          const promptRunning = powerShellPrompt && !event.via && !promptOutcome && commands?.running.has(commandKey);
           const outputOutcome = commandOutput?.label === "PowerShell" && commands?.collapse.outputs.has(event.id)
             ? commandOutput.outcome
             : undefined;
-          const outcome = outputOutcome ?? promptOutcome;
+          const outcome = outputOutcome ?? promptOutcome ?? (promptRunning ? "running" : undefined);
           if (!outcome) return box;
 
           const label = outputOutcome ? "PowerShell output" : "PowerShell command";
-          const status = outcome === "success" ? "Succeeded" : outcome === "failed" ? "Failed" : "Finished";
+          const status = outcome === "running" ? "Running…" : outcome === "success" ? "Succeeded" : outcome === "failed" ? "Failed" : "Finished";
           return (
             <details key={i} className="command-disclosure">
-              <summary>{label}<span className="command-disclosure-status">{status}</span></summary>
+              <summary id={powerShellPrompt ? powerShellSourceId(commandKey) : undefined}>{label}<span className="command-disclosure-status">{status}</span></summary>
               {box}
             </details>
           );
@@ -708,6 +798,9 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
                 <RequestActions
                   answer={answered?.get(key)}
                   pending={deciding?.has(key)}
+                  automatic={autoApprovalKeys?.has(key)}
+                  cloudReview={autoApproves && !event.via && event.ts >= Date.now() - STALE_AFTER_MS && !requiresHumanApproval(m[1]) && agents.some((agent) => agent.id === event.sender && agent.local_model)}
+                  peer={autoApproves && !requiresHumanApproval(m[1]) ? event.via : undefined}
                   onDecide={(ok) => decide(key, m[1], event.sender, ok)}
                   onAlways={hasExactCommand(m[1]) ? () => decide(key, m[1], event.sender, true, true) : undefined}
                   onRespond={(response) => respond?.(key, m[1], event.sender, response) ?? Promise.resolve()}
@@ -928,9 +1021,9 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
           </span>
         )}
         <span className="command-actions">
-          {shell && !elsewhere && actions && (state ? (
+          {shell && actions && (state ? (
             <span className={`request-answer ${state === "ran" ? "approved" : state === "denied" ? "denied" : "unknown"}`}>{state === "ran" ? "✓ Ran" : state === "denied" ? "✕ Denied" : "Outcome unknown"}</span>
-          ) : (
+          ) : !elsewhere ? (
             <>
               <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.run(event.id, index)}
                 data-chat-hint={commandRunHint(fence.code)}>
@@ -958,7 +1051,7 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
                 Deny
               </button>
             </>
-          ))}
+          ) : null)}
           <button type="button" className="btn small-btn copy" onClick={copy}
             data-chat-hint={output ? "Copy this command output." : shell ? "Copy the command to paste into your own terminal" : "Copy this code block."}>
             {copied ? "✓ Copied" : "Copy"}
@@ -991,7 +1084,7 @@ function hasExactCommand(request: string): boolean {
   return /(ELEVATED|INSTALL)_COMMAND_JSON:\s*"/.test(request);
 }
 
-function RequestActions({ answer, pending, onDecide, onAlways, onRespond }: { answer?: RequestResolution; pending?: boolean; onDecide: (approved: boolean) => void; onAlways?: () => void; onRespond: (response: string) => Promise<void> }) {
+function RequestActions({ answer, pending, automatic, cloudReview, peer, onDecide, onAlways, onRespond }: { answer?: RequestResolution; pending?: boolean; automatic?: boolean; cloudReview?: boolean; peer?: string | null; onDecide: (approved: boolean) => void; onAlways?: () => void; onRespond: (response: string) => Promise<void> }) {
   const [response, setResponse] = useState("");
   if (answer !== undefined) {
     const label =
@@ -1009,8 +1102,9 @@ function RequestActions({ answer, pending, onDecide, onAlways, onRespond }: { an
   };
   return (
     <span className="request-actions">
+      {(automatic || cloudReview || peer) && <span className="request-answer waiting" aria-live="polite">{cloudReview ? "Awaiting cloud review" : automatic ? "Auto-approval pending" : `Awaiting approval on ${peer}`}</span>}
       <button title="Say yes: posts “Approved: …” to the council so the AI that asked can go ahead" type="button" className="btn small-btn approve" disabled={pending} onClick={() => onDecide(true)} aria-label="Approve this request">
-        {pending ? "Sending…" : "Approve"}
+        {pending ? "Sending…" : automatic || cloudReview ? "Approve now" : "Approve"}
       </button>
       {onAlways && (
         <button title="Approve, and remember this exact command on this computer so no AI has to ask for it again. Remove it any time in Settings → Saved approvals." type="button" className="btn small-btn approve always" disabled={pending} onClick={onAlways} aria-label="Approve and always allow this exact command">
@@ -1113,7 +1207,7 @@ function TrayControl({ item, controls }: {
 }
 
 /** The waiting requests and commands, one at a time, pinned above the message box. */
-function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, arrivals, reveal, writing, netrunner }: {
+function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, autoApprovalKeys, autoApproves, arrivals, reveal, writing, netrunner }: {
   items: PendingItem[];
   index: number;
   agents: AgentInfo[];
@@ -1127,6 +1221,8 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   onShow: (item: PendingItem) => void;
   /** Auto-run is on (for every chat or this one): start minimized, since boxes run by themselves. */
   autoRun: boolean;
+  autoApprovalKeys: ReadonlySet<string>;
+  autoApproves: boolean;
   arrivals: CardArrivals;
   reveal: boolean;
   writing: boolean;
@@ -1165,6 +1261,9 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
                 key={item.key}
                 answer={answered.get(item.key)}
                 pending={deciding.has(item.key)}
+                automatic={autoApprovalKeys.has(item.key)}
+                cloudReview={autoApproves && !item.event.via && !requiresHumanApproval(item.text) && agents.some((agent) => agent.id === item.event.sender && agent.local_model)}
+                peer={autoApproves && !requiresHumanApproval(item.text) ? item.event.via : undefined}
                 onDecide={(ok) => decide(item.key, item.text, item.event.sender, ok)}
                 onAlways={hasExactCommand(item.text) ? () => decide(item.key, item.text, item.event.sender, true, true) : undefined}
                 onRespond={(response) => respond(item.key, item.text, item.event.sender, response)}
@@ -2636,12 +2735,47 @@ export default function App() {
     }
   };
   const [cli, setCli] = useState<CliInstall | null>(null);
-  const endRef = useRef<HTMLDivElement>(null);
   // Follow new messages only while the human is at the bottom of the chat. Scrolling up to read
   // (or jumping to a request) pins the view until they scroll back down or press "New messages".
   const messagesRef = useRef<HTMLElement>(null);
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const followTarget = useRef<{ end: number; smooth: boolean; requestedAt: number } | null>(null);
+  const followToEnd = useCallback((messages: HTMLElement, smooth: boolean, force = false) => {
+    const end = Math.max(0, messages.scrollHeight - messages.clientHeight);
+    // The arrival effect, resize observer and mutation observer can run in the same frame.
+    // Reissuing the same native smooth scroll restarts it, making the old cards stutter.
+    if (!force && smooth && followTarget.current?.smooth && followTarget.current.end === end) return;
+    followTarget.current = { end, smooth, requestedAt: performance.now() };
+    scrollChatToEnd(messages, chatScrollBehavior(smooth));
+  }, []);
+  const arrivalScrollSample = useRef<{ top: number; height: number; viewport: number; changedAt: number } | null>(null);
+  const readyForArrival = useCallback(() => {
+    const messages = messagesRef.current;
+    if (!followRef.current || !messages) {
+      arrivalScrollSample.current = null;
+      return true;
+    }
+    const now = performance.now();
+    const sample = arrivalScrollSample.current;
+    const top = messages.scrollTop;
+    const height = messages.scrollHeight;
+    const viewport = messages.clientHeight;
+    if (!sample || Math.abs(sample.top - top) > .5 || sample.height !== height || sample.viewport !== viewport) {
+      arrivalScrollSample.current = { top, height, viewport, changedAt: now };
+      return false;
+    }
+    // Keep the final viewport steady before starting the line, even if a worker's status
+    // panel or an attachment changes height beside the transcript during the scroll.
+    if (chatAtEnd(messages)) return now - sample.changedAt >= 80;
+    if (now - sample.changedAt >= 180 && (!followTarget.current || now - followTarget.current.requestedAt >= 500)) {
+      // A stopped native smooth scroll may have ended at an old target. Resume toward the
+      // actual bottom instead of exposing the new card before it has reached its location.
+      followToEnd(messages, true, true);
+      sample.changedAt = now;
+    }
+    return false;
+  }, [followToEnd]);
   const lastScrollTopRef = useRef(0);
   const smoothFollowUntilRef = useRef(0);
   const seenCountRef = useRef(0);
@@ -2706,9 +2840,12 @@ export default function App() {
     };
   }, [adaptiveMode]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = prefs.theme;
     document.documentElement.dataset.effects = prefs.effects ? "on" : "off";
+  }, [prefs.theme, prefs.effects]);
+
+  useEffect(() => {
     savePrefs(prefs);
   }, [prefs]);
 
@@ -3197,11 +3334,22 @@ export default function App() {
 
   useEffect(() => {
     followRef.current = true;
+    followTarget.current = null;
+    arrivalScrollSample.current = null;
     seenCountRef.current = 0;
     ownSendRef.current = false;
     setUnseen(0);
     setAwayFromLatest(false);
   }, [current]);
+
+  useLayoutEffect(() => {
+    // Establish the motion window before ResizeObserver can see the newly reserved row.
+    // Historical hydration has no fresh arrivals and must position itself without animation.
+    const fresh = events.slice(Math.min(seenCountRef.current, events.length));
+    if (smoothChatMotion && (followRef.current || ownSendRef.current) && fresh.some(event => cardArrivals.isFresh(event.id))) {
+      smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+    }
+  }, [events, smoothChatMotion, cardArrivals]);
 
   useEffect(() => {
     const fresh = events.slice(Math.min(seenCountRef.current, events.length));
@@ -3216,8 +3364,9 @@ export default function App() {
       // An update to an existing event may be streamed text. The resize observer follows that
       // growth; restarting native smooth scrolling on every chunk makes the chat feel springy.
       if (shown > 0 || mine) {
-        if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
-        endRef.current?.scrollIntoView({ behavior: chatScrollBehavior(smoothChatMotion) });
+        const animate = smoothChatMotion && (mine || fresh.some(event => cardArrivals.isFresh(event.id)) || Boolean(messagesRef.current?.querySelector('[data-reveal-waiting="true"]')));
+        smoothFollowUntilRef.current = animate ? performance.now() + SMOOTH_CHAT_FOLLOW_MS : 0;
+        if (messagesRef.current) followToEnd(messagesRef.current, animate, mine);
       }
     } else if (shown > 0) {
       setUnseen((n) => n + shown);
@@ -3225,7 +3374,7 @@ export default function App() {
     // While following the newest message, the oldest drawn ones are dropped so the chat stays the
     // same size however long the council runs. A reader who scrolled up keeps what they see.
     setWindowStart((start) => advanceStart(start, events.length, followRef.current));
-  }, [events, smoothChatMotion]);
+  }, [events, smoothChatMotion, cardArrivals, followToEnd]);
 
   // "Show earlier messages" draws more above the view. The view keeps its distance from the end
   // of the list, so the message being read stays where it was.
@@ -3255,7 +3404,17 @@ export default function App() {
     const el = messagesRef.current;
     if (!el) return;
     const mark = () => { userScrollIntentRef.current = Date.now(); };
-    const onWheel = (e: WheelEvent) => { if (e.deltaY < 0) mark(); };
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY >= 0) return;
+      mark();
+      // An upward wheel/trackpad gesture expresses the reader's intent immediately. WebKit
+      // can defer the corresponding scroll event until after its momentum or our own glide.
+      if (el.scrollHeight - el.clientHeight > 4) {
+        followRef.current = false;
+        followTarget.current = null;
+        smoothFollowUntilRef.current = 0;
+      }
+    };
     // Scrollbar drags hit the list itself; clicks on message controls (Collapse, Reply) hit children.
     const onPointer = (e: PointerEvent) => { if (e.target === el) mark(); };
     const onKey = (e: KeyboardEvent) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) mark(); };
@@ -3283,13 +3442,15 @@ export default function App() {
     const el = messagesRef.current;
     if (!el) return;
     const top = el.scrollTop;
-    const nearBottom = el.scrollHeight - top - el.clientHeight <= 4;
+    const nearBottom = chatAtEnd(el);
+    const readerIntent = Date.now() - userScrollIntentRef.current < 400;
     // The jump button shows whenever the view is off the bottom, not only when far up.
     setAwayFromLatest(!nearBottom);
     // Only an upward scroll unpins: smooth auto-scrolls and growing content never move scrollTop up.
-    if (top < lastScrollTopRef.current - 2 && Date.now() - userScrollIntentRef.current < 400) {
+    if (top < lastScrollTopRef.current - 2 && readerIntent) {
       followRef.current = false;
-    } else if (nearBottom) {
+      followTarget.current = null;
+    } else if (nearBottom && (!readerIntent || top > lastScrollTopRef.current + 2)) {
       followRef.current = true;
       setUnseen(0);
     }
@@ -3304,8 +3465,8 @@ export default function App() {
     let frame = 0;
     const syncScroll = () => {
       if (!followRef.current) return;
-      const glide = smoothChatMotion && performance.now() < smoothFollowUntilRef.current;
-      scrollChatToEnd(el, chatScrollBehavior(glide));
+      const glide = smoothChatMotion && (performance.now() < smoothFollowUntilRef.current || Boolean(el.querySelector('[data-reveal-waiting="true"]')));
+      followToEnd(el, glide);
       if (!glide) lastScrollTopRef.current = el.scrollTop;
     };
     const stick = () => {
@@ -3333,13 +3494,13 @@ export default function App() {
       mo.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [current, smoothChatMotion]);
+  }, [current, smoothChatMotion, followToEnd]);
 
   function scrollToLatest() {
     followRef.current = true;
     setUnseen(0);
     if (smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
-    endRef.current?.scrollIntoView({ behavior: chatScrollBehavior(smoothChatMotion) });
+    if (messagesRef.current) followToEnd(messagesRef.current, smoothChatMotion, true);
   }
 
   useEffect(() => {
@@ -4138,12 +4299,14 @@ export default function App() {
   };
   const [runningCommands, setRunningCommands] = useState<Set<string>>(() => new Set());
   // Boxes the backend is running right now, including ones auto-run started without a Run click
-  // (runcmd::running_keys). Polled only while auto-run is on, so the tray and its count leave them out.
+  // (runcmd::running_keys). Poll during auto-run or a manual invocation; the latter can then
+  // distinguish a submitted command from a confirmed running command.
   const [backendRunning, setBackendRunning] = useState<Set<string>>(() => new Set());
   const autoRunOn = !!council?.auto_run_commands || chatAutoRun;
+  const monitorCommands = autoRunOn || runningCommands.size > 0;
   useEffect(() => {
     setBackendRunning(new Set());
-    if (!current || !autoRunOn) return;
+    if (!current || !monitorCommands) return;
     let live = true;
     const poll = () => api.runningCommands()
       .then((keys) => {
@@ -4153,12 +4316,15 @@ export default function App() {
     poll();
     const timer = window.setInterval(poll, 2000);
     return () => { live = false; window.clearInterval(timer); };
-  }, [current, autoRunOn]);
+  }, [current, monitorCommands]);
   const busyCommands = useMemo(
     () => (backendRunning.size ? new Set([...runningCommands, ...backendRunning]) : runningCommands),
     [runningCommands, backendRunning],
   );
-  const ranCommands = useMemo(() => handledCommands(events), [events]);
+  const ranCommands = useMemo(() => handledCommands(events, (event, index) => {
+    const fence = fencedBlocks(event.text)[index];
+    return fence?.closed && shellName(fence.lang) ? `${fence.lang}\n${fence.code}` : null;
+  }), [events]);
   const commandOutcomes = useMemo(() => commandRevealOutcomes(events), [events]);
   const commandCollapse = useMemo(() => {
     const prompts = new Map<string, CommandBoxOutput["outcome"]>();
@@ -4178,6 +4344,47 @@ export default function App() {
     return { prompts, outputs };
   }, [events]);
   const eventsById = useMemo(() => new Map(events.map((event) => [event.id, event])), [events]);
+  const transferArrivals = useMemo(createCardArrivals, [current]);
+  const [transfersSeen, setTransfersSeen] = useState<{ conversation: string | null; keys: Set<string>; direct: Set<string> }>({ conversation: null, keys: new Set(), direct: new Set() });
+  const runningPowerShell = useMemo(() => {
+    const result = new Map<string, ChatEvent>();
+    for (const key of busyCommands) {
+      if (ranCommands.has(key)) continue;
+      const split = key.lastIndexOf("#");
+      if (split < 1) continue;
+      const event = eventsById.get(key.slice(0, split));
+      const index = Number(key.slice(split + 1));
+      if (!event || event.via || event.sender === "human" || event.sender === "consilium" || !Number.isSafeInteger(index)) continue;
+      const fence = fencedBlocks(event.text)[index];
+      if (fence?.closed && shellName(fence.lang) === "PowerShell" && runsOn(fence.lang, OS)) result.set(key, event);
+    }
+    return result;
+  }, [busyCommands, ranCommands, eventsById]);
+  useLayoutEffect(() => {
+    const previous = transfersSeen.conversation === current ? transfersSeen.keys : new Set<string>();
+    const fresh = [...runningPowerShell.keys()].filter(key => !previous.has(key));
+    if (!fresh.length && transfersSeen.conversation === current) return;
+    for (const key of fresh) transferArrivals.arrive(key);
+    if (fresh.length && followRef.current && smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+    const direct = transfersSeen.conversation === current ? transfersSeen.direct : new Set<string>();
+    setTransfersSeen({ conversation: current, keys: new Set([...previous, ...fresh]), direct: new Set([...direct, ...fresh.filter(key => runningCommands.has(key))]) });
+  }, [current, runningPowerShell, runningCommands, transferArrivals, transfersSeen, smoothChatMotion]);
+  const transfersByEvent = useMemo(() => {
+    const result = new Map<string, PowerShellTransferItem[]>();
+    if (transfersSeen.conversation !== current) return result;
+    for (const key of transfersSeen.keys) {
+      const split = key.lastIndexOf("#");
+      const event = eventsById.get(key.slice(0, split));
+      const outcome = commandCollapse.prompts.get(key);
+      if (!event || (!outcome && !runningPowerShell.has(key))) continue;
+      const fence = fencedBlocks(event.text)[Number(key.slice(split + 1))];
+      if (!fence) continue;
+      const items = result.get(event.id) ?? [];
+      items.push({ key, agent: senderName(event.sender, agents), command: fence.code, direct: transfersSeen.direct.has(key), confirmedRunning: backendRunning.has(key), outcome });
+      result.set(event.id, items);
+    }
+    return result;
+  }, [transfersSeen, current, eventsById, commandCollapse, runningPowerShell, backendRunning, agents]);
   const [commandEdit, setCommandEdit] = useState<CommandEditTarget | null>(null);
   const activeCommandEdit = commandEdit && commandEdit.conversation === current && eventsById.has(commandEdit.eventId) &&
     !ranCommands.has(`${commandEdit.eventId}#${commandEdit.index}`)
@@ -4265,8 +4472,12 @@ export default function App() {
   // Every request and shell command still waiting for the human, in chat order.
   const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
   const autoApprovalWakeKey = useMemo(
-    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere),
-    [autoApproves, events, unanswered, offHere],
+    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere, members.map((member) => member.id)),
+    [autoApproves, events, unanswered, offHere, members],
+  );
+  const autoApprovalKeys = useMemo(
+    () => new Set(autoApprovalWakeKey ? autoApprovalWakeKey.split("\n") : []),
+    [autoApprovalWakeKey],
   );
   // The last wake key sent per chat, so switching back to a chat doesn't ask again for the same requests.
   const autoApprovalWoken = useRef(new Map<string, { signature: string }>());
@@ -4301,11 +4512,9 @@ export default function App() {
       const found: [number, PendingItem][] = [];
       for (const [line, text] of e.text.split(/\r?\n/).entries()) {
         const key = requestKey(e.id, line);
-        // In an auto-run chat Consilium approves ordinary requests itself when the turn ends
-        // (autocontinue.rs), so they don't wait for the human. Explicit human-only, install,
-        // and administrator requests still need the human's own click, so they stay.
+        // Keep every eligible pending request visible until an actual receipt arrives. The
+        // minimized tray distinguishes automatic processing from manual and peer approvals.
         const request = requestText(text) ?? text;
-        if (autoApproves && !requiresHumanApproval(request)) continue;
         if (req.has(key)) found.push([line, { kind: "request", key, event: e, text: request }]);
       }
       fencedBlocks(e.text).forEach((fence, index) => {
@@ -4317,7 +4526,7 @@ export default function App() {
       found.sort((a, b) => a[0] - b[0]).forEach(([, item]) => out.push(item));
     }
     return out;
-  }, [events, unanswered, unansweredCmds, unansweredControls, requestFloor, autoApproves, backendRunning, runningCommands, trayExpiryTick]);
+  }, [events, unanswered, unansweredCmds, unansweredControls, requestFloor, backendRunning, runningCommands, trayExpiryTick]);
   const hasPendingTrayItems = pendingItems.length > 0;
   useEffect(() => {
     if (!hasPendingTrayItems) return;
@@ -5015,7 +5224,7 @@ export default function App() {
                     type="button"
                     className="council-control-action access-picker-btn"
                     onClick={(e) => toggleAccessPicker(a.id, e.currentTarget)}
-                    title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)`}
+                    title={`Access: ${ACCESS_LEVELS.find((l) => l.id === a.access)?.name ?? a.access} (click to choose access level)${a.transport === "api" ? ". API models use command boxes for project actions." : ""}`}
                     aria-label={`Access picker for ${a.name}`}
                   >
                     <span className="council-control-icon access" aria-hidden="true">{"\u25CF"}</span>
@@ -5532,10 +5741,12 @@ export default function App() {
             </div>
           )}
           {visibleEvents.map((e) => e.kind === "seen" ? null : (
-            <RevealOnArrival key={e.id} arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} activeDuration={netrunnerReveal ? 1800 : undefined}>
-              {(active) => e.kind === "message" ? (
+            <Fragment key={e.id}>
+            <RevealOnArrival arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
+              {(active, waiting) => e.kind === "message" ? (
                 <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
                   data-reveal="message" data-reveal-active={active ? "true" : undefined}
+                  data-reveal-waiting={waiting ? "true" : undefined}
                   data-reveal-speaker={e.sender === "human" ? "human" : e.sender === "consilium" ? "system" : "ai"}>
                   <CardReveal>
                     <div className="msg-head">
@@ -5597,7 +5808,7 @@ export default function App() {
                     {e.attachments && e.attachments.length > 0 && (
                       current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                     )}
-                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
+                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
                     {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
                       <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
                     )}
@@ -5619,17 +5830,22 @@ export default function App() {
               ) : (
                 <div key={e.id} className={`note note-${e.kind}`}
                   data-reveal="message" data-reveal-active={active ? "true" : undefined}
+                  data-reveal-waiting={waiting ? "true" : undefined}
                   data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
-                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
+                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
                     ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
                   </CardReveal>
                 </div>
               )}
             </RevealOnArrival>
+            {transfersByEvent.get(e.id)?.map(item => (
+              <PowerShellTransfer key={item.key} item={item} arrivals={transferArrivals} motion={cardReveal}
+                netrunner={netrunnerReveal} readyToReveal={readyForArrival} />
+            ))}
+            </Fragment>
           ))}
-          <div ref={endRef} />
           {awayFromLatest && (
             <div className="jump-latest-wrap">
               <button type="button" className="jump-latest" onClick={scrollToLatest} title="Jump to the newest message" aria-label="Jump to the newest message">
@@ -5701,6 +5917,8 @@ export default function App() {
               onFocus={focusTray}
               onShow={showInChat}
               autoRun={!!council?.auto_run_commands || chatAutoRun}
+              autoApprovalKeys={autoApprovalKeys}
+              autoApproves={autoApproves}
               arrivals={cardArrivals}
               reveal={cardReveal}
               writing={cardWriting}

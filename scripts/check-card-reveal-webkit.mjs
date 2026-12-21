@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const root = resolve(process.argv[2] ?? process.cwd());
+const { NETRUNNER_LINE_MS, NETRUNNER_BOX_MS, NETRUNNER_CONTENT_START_MS } = await import(pathToFileURL(join(root, "src/card-writing.mjs")).href);
 const report = process.env.CONSILIUM_CARD_REVEAL_REPORT;
 const modulePath = process.env.CONSILIUM_PLAYWRIGHT_MODULE;
 const results = [];
@@ -18,6 +19,7 @@ const replyText = "Fresh fixture reply reserves its complete layout before the v
 const humanText = "Fresh fixture human message appears from the accepted send before its matching live event arrives.";
 const systemText = "Fresh fixture Consilium note shows the complete local status while its visual text writes into place.";
 const commandResult = "PowerShell fixture output remains visible after completion.";
+const awayText = "Fresh arrival while the reader is reviewing an older message.";
 const activityDetail = "Long activity detail " + "UnbrokenFixtureTrace".repeat(12);
 const activityFixtures = [
   { id: "gpt", name: "ChatGPT", kind: "reading", label: "Inspecting the viewport", color: "#38bdf8", completed: 1 },
@@ -54,6 +56,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   "const replyText = " + JSON.stringify(replyText) + ";",
   "const historyText = " + JSON.stringify(historyText) + ";",
   "const systemText = " + JSON.stringify(systemText) + ";",
+  "const awayText = " + JSON.stringify(awayText) + ";",
   "const commandResult = " + JSON.stringify(commandResult) + ";",
   "const activityDetail = " + JSON.stringify(activityDetail) + ";",
   "const activityFixtures = " + JSON.stringify(activityFixtures) + ";",
@@ -62,14 +65,23 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '  const history = await load(...args);',
   '  return args[0] === event.conversation ? [...history, { ...event, id: "c6c61cbb-56e9-41f8-a79a-c4f2dc586240", seq: 99990, ts: Date.now() - 10000, text: historyText }] : history;',
   '};',
-  'const fixture = window.cardRevealFixture = { callback: null, frames: [], observed: [], finished: false, step: CARD_WRITING_STEP_MS, noteFrames: {} };',
+  'const fixture = window.cardRevealFixture = { callback: null, frames: [], observed: [], finished: false, step: CARD_WRITING_STEP_MS, noteFrames: {}, followFrames: [], nextSeq: event.seq };',
   'api.send = async (conversation, text, to) => {',
-  '  fixture.ack = { ...event, id: "eb7cfe20-9017-4dbd-ba09-a18a6ededd70", seq: 99992, conversation, text, to, sender: "human", ts: Date.now() };',
+  '  fixture.ack = { ...event, id: "eb7cfe20-9017-4dbd-ba09-a18a6ededd70", seq: ++fixture.nextSeq, conversation, text, to, sender: "human", ts: Date.now() };',
   '  return fixture.ack;',
   '};',
-  'fixture.emitSystem = () => fixture.callback({ ...event, id: "78b4af9f-4bdd-4b56-9923-88b2c3db6b66", seq: 99993, kind: "system", sender: "consilium", text: systemText, ts: Date.now() });',
-  'fixture.emitCommandResult = () => fixture.callback({ ...event, id: "d9b3c11a-bc83-4cd0-bc72-04d9fc45e959", seq: 100001, sender: "human", ts: Date.now(), text: ["Ran command from Claude\x27s message (edited by you) (exit 0, succeeded, 0.4 s):", "\x60\x60\x60text", commandResult, "\x60\x60\x60", "(command ref " + event.id + "#0)"].join("\\n") });',
-  'fixture.emitAfterCommand = () => fixture.callback({ ...event, id: "86d4f212-c454-44f4-b3c7-3e7cc9e9464f", seq: 100002, sender: "human", ts: Date.now(), text: "Review the next fixture task." });',
+  'fixture.emitSystem = () => fixture.callback({ ...event, id: "78b4af9f-4bdd-4b56-9923-88b2c3db6b66", seq: ++fixture.nextSeq, kind: "system", sender: "consilium", text: systemText, ts: Date.now() });',
+  'fixture.emitAway = () => fixture.callback({ ...event, id: "52a89fb9-68c1-4786-a292-363420323c2a", seq: ++fixture.nextSeq, text: awayText, ts: Date.now() });',
+  'fixture.commandReceipt = () => ({ ...event, id: "d9b3c11a-bc83-4cd0-bc72-04d9fc45e959", seq: ++fixture.nextSeq, sender: "human", ts: Date.now(), text: ["Ran command from Claude\x27s message (edited by you) (exit 0, succeeded, 0.4 s):", "\x60\x60\x60text", commandResult, "\x60\x60\x60", "(command ref " + event.id + "#0)"].join("\\n") });',
+  'fixture.emitCommandResult = () => fixture.callback(fixture.commandReceipt());',
+  'fixture.runningKeys = []; fixture.runCount = 0;',
+  'api.runningCommands = async () => [...fixture.runningKeys];',
+  'api.runCommand = async (conversation, eventId, index) => {',
+  '  if (conversation !== event.conversation || eventId !== event.id || index !== 0) throw Error("Unexpected command identity");',
+  '  fixture.runCount++; fixture.runningKeys = [eventId + "#" + index];',
+  '  return new Promise(resolve => { fixture.finishRun = () => { const receipt = fixture.commandReceipt(); fixture.runningKeys = []; fixture.callback(receipt); resolve(receipt); }; });',
+  '};',
+  'fixture.emitAfterCommand = () => fixture.callback({ ...event, id: "86d4f212-c454-44f4-b3c7-3e7cc9e9464f", seq: ++fixture.nextSeq, sender: "human", ts: Date.now(), text: "Review the next fixture task." });',
   'if (new URLSearchParams(location.search).has("bounds")) {',
   '  const stamp = Date.now();',
   '  api.running = async () => [event.conversation];',
@@ -105,12 +117,17 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   'fixture.emit = (observe = true) => {',
   '  if (!observe) { fixture.callback({ ...event, ts: Date.now() }); return; }',
   '  let lastParts = "";',
+  '  let sawArrival = false;',
+  '  const list = document.querySelector(".messages");',
+  '  const history = fixture.article(historyText);',
+  '  fixture.followBefore = { top: list.scrollTop, height: list.scrollHeight, oldTop: history.getBoundingClientRect().top };',
   '  function record(article) {',
+  '    fixture.followFrames.push({ top: list.scrollTop, gap: list.scrollHeight - list.clientHeight - list.scrollTop, oldTop: history.getBoundingClientRect().top, waiting: article.dataset.revealWaiting === "true", active: article.dataset.revealActive === "true", historyActive: history.dataset.revealActive === "true" });',
   '    fixture.frames.push([article, ...article.querySelectorAll("[data-reveal]")].map(node => {',
   '      const aperture = node.querySelector(":scope > .reveal-decoration > .reveal-aperture");',
   '      const anchor = node.querySelector(":scope > .reveal-decoration > .reveal-anchor");',
   '      const content = node.querySelector(":scope > .reveal-content");',
-  '      return { kind: node.dataset.reveal, active: node.dataset.revealActive === "true", width: node.offsetWidth, height: node.offsetHeight,',
+  '      return { kind: node.dataset.reveal, active: node.dataset.revealActive === "true", waiting: node.dataset.revealWaiting === "true", width: node.offsetWidth, height: node.offsetHeight,',
   '        anchor: getComputedStyle(anchor).animationName, anchorDelay: getComputedStyle(anchor).animationDelay, anchorDuration: getComputedStyle(anchor).animationDuration,',
   '        aperture: getComputedStyle(aperture).animationName, apertureDelay: getComputedStyle(aperture).animationDelay,',
   '        apertureDuration: getComputedStyle(aperture).animationDuration, contentAnimation: getComputedStyle(content).animationName,',
@@ -132,7 +149,9 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '    const article = fixture.article(replyText);',
   '    if (article) {',
   '      record(article);',
-  '      if (fixture.frames.length > 1 && fixture.frames.at(-1).every(card => !card.active)) {',
+  '      if (fixture.frames.at(-1).some(card => card.active || card.waiting)) sawArrival = true;',
+  '      const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;',
+  '      if (fixture.frames.length > 1 && (sawArrival || reduced) && fixture.frames.at(-1).every(card => !card.active && !card.waiting)) {',
   '        observer.disconnect();',
   '        fixture.finished = true;',
   '        return;',
@@ -153,9 +172,12 @@ const geometry = frame => frame.map(({ kind, width, height }) => ({ kind, width,
 
 // Inspect exact boundary frames without depending on the host's animation frame rate.
 // The live fixture below independently checks that the real React card writes and retires.
-async function checkStrictNetrunnerPhases(page) {
-  const cards = await page.evaluate(text => {
-    const probe = window.cardRevealFixture.article(text).cloneNode(true);
+async function checkStrictNetrunnerPhases(page, system = false) {
+  const cards = await page.evaluate(({ text, lineMs, boxMs, contentMs, system }) => {
+    const original = system
+      ? Array.from(document.querySelectorAll('[data-reveal-speaker="system"]')).find(node => node.textContent.includes(text))
+      : window.cardRevealFixture.article(text);
+    const probe = original.cloneNode(true);
     const wrapper = document.createElement("div");
     wrapper.className = "messages";
     wrapper.style.cssText = "position:fixed;inset:0;pointer-events:none;";
@@ -169,21 +191,39 @@ async function checkStrictNetrunnerPhases(page) {
         const target = animation.effect?.target;
         return target instanceof Element && wrapper.contains(target);
       });
-      const offsets = [0, 420, 444];
+      const offsets = [0, contentMs, contentMs + 24];
       return cards.map((card, index) => {
         const line = card.querySelector(":scope > .reveal-decoration > .reveal-anchor");
+        const opposite = card.querySelector(":scope > .reveal-decoration > .reveal-anchor-opposite");
         const box = card.querySelector(":scope > .reveal-decoration > .reveal-aperture");
         const content = card.querySelector(":scope > .reveal-content");
+        const clipInsets = () => {
+          const height = box.getBoundingClientRect().height;
+          const clip = /^inset\((.*)\)$/.exec(getComputedStyle(box).clipPath);
+          if (!clip) return { top: 0, bottom: 0, visibleHeight: height };
+          const values = clip[1].trim().split(/\s+/);
+          const px = value => parseFloat(value) * (value.endsWith("%") ? height / 100 : 1);
+          const top = px(values[0]);
+          const bottom = px(values[2] ?? values[0]);
+          return { top, bottom, visibleHeight: Math.max(0, height - top - bottom) };
+        };
         // Sampling one millisecond beyond the exact CSS boundary avoids WebKit's fractional
-        // animation-clock rounding at the last step while still checking 419 ms is hidden.
-        const samples = [0, 100, 199, 200, 310, 419, 421].map(time => {
+        // animation-clock rounding at the last step while still checking the preceding frame.
+        const samples = [0, lineMs / 2, lineMs - 1, lineMs, lineMs + boxMs / 2, contentMs - 1, contentMs + 1].map(time => {
           animations.forEach(animation => { animation.pause(); animation.currentTime = offsets[index] + time; });
+          const left = line.getBoundingClientRect();
+          const right = opposite.getBoundingClientRect();
+          const aperture = clipInsets();
           return {
             time,
-            lineWidth: line.getBoundingClientRect().width,
-            lineHeight: line.getBoundingClientRect().height,
-            boxHeight: box.getBoundingClientRect().height,
-            boxOpacity: Number(getComputedStyle(box).opacity),
+            lineWidth: left.width,
+            lineHeight: left.height,
+            oppositeWidth: right.width,
+            oppositeHeight: right.height,
+            lineGap: right.left - left.right,
+            boxHeight: aperture.visibleHeight,
+            clipTop: aperture.top,
+            clipBottom: aperture.bottom,
             opacity: Number(getComputedStyle(content).opacity),
             visibility: getComputedStyle(content).visibility,
           };
@@ -191,23 +231,28 @@ async function checkStrictNetrunnerPhases(page) {
         return { kind: card.dataset.reveal, samples };
       });
     } finally { wrapper.remove(); }
-  }, replyText);
+  }, { text: system ? systemText : replyText, lineMs: NETRUNNER_LINE_MS, boxMs: NETRUNNER_BOX_MS, contentMs: NETRUNNER_CONTENT_START_MS, system });
 
   for (const { kind, samples } of cards) {
     const [initial, sweep, swept, opening, mid, preText, complete] = samples;
     assert.ok(initial.lineWidth <= 1 && sweep.lineWidth > 1 && sweep.lineWidth < swept.lineWidth,
       kind + " sweeps horizontally from zero width");
     assert.ok(samples.every(frame => Math.abs(frame.lineHeight - 2) <= 0.5), kind + " keeps the luminous rail two pixels high");
-    assert.ok([initial, sweep, swept, opening].every(frame => frame.boxHeight <= 2.5 && frame.boxOpacity === 0),
-      kind + " keeps the box closed throughout the 200 ms sweep");
-    assert.ok(mid.boxHeight > opening.boxHeight && mid.boxHeight < complete.boxHeight && mid.boxOpacity > 0 && mid.boxOpacity < 1,
-      kind + " grows and fades in only during the 220 ms box phase");
+    assert.ok([initial, sweep, swept, opening].every(frame => frame.boxHeight <= 2.5),
+      kind + " keeps the actual painted surface clipped throughout the sweep");
+    assert.ok(mid.boxHeight > opening.boxHeight && mid.boxHeight < complete.boxHeight,
+      kind + " exposes the painted surface only during the box phase");
     assert.ok(samples.slice(0, -1).every(frame => frame.opacity === 0 && frame.visibility === "hidden"),
       kind + " keeps text invisible through the entire opening sequence");
     assert.equal(preText.opacity, 0);
-    assert.equal(complete.boxOpacity, 1);
     assert.equal(complete.opacity, 1);
-    assert.equal(complete.visibility, "visible", kind + " makes text visible after the 420 ms boundary");
+    assert.equal(complete.visibility, "visible", kind + " makes text visible after the complete opening sequence");
+    if (system) {
+      assert.ok(initial.oppositeWidth <= 1 && sweep.oppositeWidth > 1 && sweep.oppositeWidth < swept.oppositeWidth);
+      assert.ok(samples.every(frame => Math.abs(frame.oppositeHeight - 2) <= .5), "the opposing rail is two pixels high");
+      assert.ok(sweep.lineGap > 1 && Math.abs(swept.lineGap) <= 3, "both rails approach and meet in the center");
+      assert.ok(Math.abs(mid.clipTop - mid.clipBottom) <= 1, "system notification expands vertically from the meeting line");
+    }
   }
   return cards;
 }
@@ -294,6 +339,56 @@ async function checkCompletedPowerShellPrompt(page) {
     "PowerShell output collapses after the conversation moves on");
 }
 
+async function checkPowerShellTransfer(page, reduced) {
+  const prompt = page.locator("article.msg").filter({ hasText: replyText });
+  const source = prompt.locator("details.command-disclosure");
+  const key = event.id + "#0";
+  const transfer = page.locator(`[data-command-transfer="${key}"]`);
+  await prompt.getByRole("button", { name: "Run", exact: true }).click();
+  await source.waitFor({ state: "attached" });
+  await transfer.waitFor({ state: "attached" });
+  assert.equal(await source.getAttribute("open"), null, "an accepted prompt minimizes while its command is starting");
+  assert.match(await source.locator("summary").innerText(), /PowerShell command.*Running/);
+  assert.equal(await page.evaluate(() => window.cardRevealFixture.runCount), 1, "one click submits exactly one command");
+  if (!reduced) await page.waitForFunction(key => document.querySelector(`[data-command-transfer="${key}"]`)?.dataset.transferActive === "true", key);
+  const phase = await transfer.evaluate(node => {
+    const card = node.querySelector(".powershell-transfer-card");
+    const line = node.querySelector(".powershell-transfer-line");
+    const anchor = card.querySelector(".reveal-anchor");
+    const bounds = node.getBoundingClientRect();
+    const recipient = card.getBoundingClientRect();
+    return { rightAligned: Math.abs(recipient.right - bounds.right) <= 2,
+      lineName: getComputedStyle(line).animationName, lineDuration: getComputedStyle(line).animationDuration,
+      anchorDelay: getComputedStyle(anchor).animationDelay };
+  });
+  assert.equal(phase.rightAligned, true, "the recipient execution card is on the human side");
+  if (!reduced) {
+    assert.match(phase.lineName, /powershell-transfer-extend/);
+    assert.equal(ms(phase.anchorDelay), ms(phase.lineDuration), "the horizontal transfer finishes before the recipient card starts opening");
+  } else {
+    assert.equal(phase.lineName, "none", "reduced motion skips the transfer rail");
+  }
+  await transfer.getByText(/Running · waiting for output/).waitFor({ state: "visible" });
+  await page.waitForFunction(key => !document.querySelector(`[data-command-transfer="${key}"]`)?.dataset.transferActive, key);
+  assert.equal(await transfer.locator("pre code").textContent(), "Write-Output 'fixture first line'\n  Write-Output 'fixture second line'", "the submitted command uses its exact source, with no simulated output");
+  assert.equal(await page.locator("article.msg").filter({ hasText: commandResult }).count(), 0, "output appears only after a real receipt");
+  await page.evaluate(() => window.cardRevealFixture.finishRun());
+  await transfer.getByText("PowerShell · Succeeded", { exact: true }).waitFor({ state: "visible" });
+  await page.waitForFunction(key => document.querySelector(`[data-command-transfer="${key}"] .powershell-transfer-expansion`).getBoundingClientRect().height <= 2, key);
+  const resultCard = page.locator("article.msg").filter({ hasText: commandResult });
+  await resultCard.waitFor({ state: "attached" });
+  // The real terminal writer temporarily has both its layout reserve and visible prefix.
+  // Check the final code after that one-shot animation has retired, not either duplicate text.
+  await page.waitForFunction(text => {
+    const card = window.cardRevealFixture.article(text);
+    return card && !card.dataset.revealActive && !card.dataset.revealWaiting;
+  }, commandResult);
+  assert.equal(await resultCard.locator("pre code").textContent(), commandResult);
+  assert.match(await source.locator("summary").innerText(), /PowerShell command.*Succeeded/);
+  assert.equal(await page.evaluate(() => window.cardRevealFixture.runCount), 1, "the completed visual transfer never runs the command again");
+  return phase;
+}
+
 async function checkGlobalHoverHint(page, reduced) {
   const title = "Inspect the selected connection before using it.";
   await page.evaluate(text => {
@@ -358,6 +453,72 @@ async function checkNewHumanAndSystemNotes(page) {
   assert.equal(await page.evaluate(() => window.cardRevealFixture.noteFrames.human.filter(frame => frame.active).length),
     activeCount, "the later matching event does not restart the human reveal");
   await page.evaluate(() => window.cardRevealFixture.stopNotes());
+}
+
+async function checkSettingsLayout(page) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const grid = page.locator(".settings-modal .settings-grid");
+  await grid.waitFor({ state: "visible" });
+  const layout = await grid.evaluate(node => {
+    const panes = Array.from(node.querySelectorAll(":scope > .settings-pane"));
+    const boxes = panes.map(pane => pane.getBoundingClientRect());
+    const overlap = boxes.some((a, i) => boxes.slice(i + 1).some(b =>
+      Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
+      && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1));
+    const minimumHeight = Math.min(...boxes.map(box => box.height));
+    node.scrollTop = node.scrollHeight;
+    const bounds = node.getBoundingClientRect();
+    const last = panes.at(-1).getBoundingClientRect();
+    const footer = node.parentElement.querySelector(".settings-footer").getBoundingClientRect();
+    return { count: panes.length, overlap, minimumHeight, lastReachable: last.bottom <= bounds.bottom + 2 && last.top >= bounds.top - 2,
+      footerVisible: footer.bottom <= window.innerHeight && footer.top >= bounds.bottom - 1 };
+  });
+  assert.ok(layout.count >= 8, "all eight settings sections are in the grid");
+  assert.equal(layout.overlap, false, "settings sections cannot overlap");
+  assert.ok(layout.minimumHeight >= 180, "every section has enough room for its own scrollable controls");
+  assert.equal(layout.lastReachable, true, "the final section is reachable through the grid scrollbar");
+  assert.equal(layout.footerVisible, true, "Settings Done stays reachable outside the grid");
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  return layout;
+}
+
+async function checkAwayArrival(page) {
+  const messages = page.locator(".messages");
+  const before = await messages.evaluate(node => node.scrollTop);
+  assert.ok(before > 100, "the fixture has enough transcript history to scroll away");
+  await messages.hover();
+  await page.mouse.wheel(0, -before - 200);
+  await page.waitForFunction(() => document.querySelector(".messages").scrollTop < 5);
+  // A trackpad gesture on WebKit may still have momentum when it first crosses the top
+  // threshold. Measure the settled reader position, not a transient frame of that gesture.
+  const settledTop = () => messages.evaluate(node => new Promise(done => {
+    let previous = node.scrollTop;
+    let quietSince = performance.now();
+    const sample = now => {
+      const top = node.scrollTop;
+      if (Math.abs(top - previous) > .5) quietSince = now;
+      previous = top;
+      if (now - quietSince >= 120) done(top);
+      else requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  }));
+  const pinned = await settledTop();
+  await page.getByRole("button", { name: "Jump to the newest message" }).waitFor({ state: "visible" });
+  await page.evaluate(() => window.cardRevealFixture.emitAway());
+  const arrival = page.locator("article.msg").filter({ hasText: awayText });
+  await arrival.waitFor({ state: "attached" });
+  await page.waitForFunction(text => {
+    const card = window.cardRevealFixture.article(text);
+    return card?.dataset.revealActive || card?.dataset.revealWaiting;
+  }, awayText);
+  await page.waitForFunction(text => {
+    const card = window.cardRevealFixture.article(text);
+    return card && !card.dataset.revealActive && !card.dataset.revealWaiting;
+  }, awayText);
+  const after = await settledTop();
+  assert.ok(Math.abs(after - pinned) <= 4, `an arrival does not move a manually unpinned transcript (pinned ${pinned}, after ${after})`);
+  return { pinned, after };
 }
 
 async function checkExplainabilityBounds(page) {
@@ -502,6 +663,13 @@ async function runCase(origin, theme, reduced, width = 1240) {
     serviceWorkers: "block",
   });
   try {
+    if (theme === "netrunner") {
+      // Exercise Windows PowerShell UI on both hosted WebKit platforms as well as Chromium.
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, "platform", { get: () => "Win32" });
+        Object.defineProperty(navigator, "userAgent", { get: () => "Fixture Windows NT 10.0" });
+      });
+    }
     await context.route("**/*", route => {
       const url = route.request().url();
       return url.startsWith(origin + "/") || /^(data|blob|about):/.test(url) ? route.continue() : route.abort();
@@ -517,6 +685,28 @@ async function runCase(origin, theme, reduced, width = 1240) {
       const old = window.cardRevealFixture.article(text);
       return old.dataset.revealActive === "true" || !!old.querySelector("[data-reveal-active=true], .card-writing");
     }, historyText), false, "loaded history remains static");
+
+    // The initial history load performs its own scroll and deferred layout. A new-arrival
+    // regression must start from a settled, following transcript rather than race startup.
+    await page.evaluate(() => new Promise((done, fail) => {
+      const list = document.querySelector(".messages");
+      const started = performance.now();
+      let previousTop = NaN;
+      let previousHeight = NaN;
+      let quietSince = started;
+      const sample = now => {
+        const top = list.scrollTop;
+        const height = list.scrollHeight;
+        const atEnd = height - top - list.clientHeight <= 4;
+        if (!atEnd || Math.abs(top - previousTop) > .5 || height !== previousHeight) quietSince = now;
+        previousTop = top;
+        previousHeight = height;
+        if (atEnd && now - quietSince >= 120) done();
+        else if (now - started >= 5000) fail(new Error(`The initial transcript did not settle at its bottom (top ${top}, height ${height}, client ${list.clientHeight}, gap ${height - top - list.clientHeight}, waiting ${list.querySelectorAll('[data-reveal-waiting="true"]').length})`));
+        else requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    }));
 
     await page.evaluate(() => window.cardRevealFixture.emit());
     await page.waitForFunction(() => window.cardRevealFixture.finished, null, { timeout: 20000 });
@@ -539,20 +729,20 @@ async function runCase(origin, theme, reduced, width = 1240) {
       assert.ok(active, "new parent and nested surfaces get a reveal");
       const [parent, child] = active;
       assert.match(parent.anchor, /card-anchor-extend/);
-      const duration = { netrunner: 220, retro84: 220, glass: 260 }[theme];
+      const duration = { netrunner: NETRUNNER_BOX_MS, retro84: 220, glass: 260 }[theme];
       assert.ok(active.every(card => Math.abs(ms(card.apertureDuration) - duration) <= 1),
         "the parent and nested boxes use the theme's expansion duration");
       if (theme === "netrunner") {
         for (const card of active) {
           assert.equal(card.aperture, "netrunner-box-open");
-          assert.equal(ms(card.anchorDuration), 200);
-          assert.equal(ms(card.apertureDelay) - ms(card.anchorDelay), 200);
+          assert.equal(ms(card.anchorDuration), NETRUNNER_LINE_MS);
+          assert.equal(ms(card.apertureDelay) - ms(card.anchorDelay), NETRUNNER_LINE_MS);
           assert.equal(card.contentAnimation, "netrunner-content-ready");
           assert.equal(ms(card.contentDelay), ms(card.anchorDelay));
-          assert.equal(ms(card.contentDuration), 420);
+          assert.equal(ms(card.contentDuration), NETRUNNER_CONTENT_START_MS);
         }
-        assert.equal(ms(child.anchorDelay), 420, "nested command begins after the parent box opens");
-        assert.equal(ms(active[2].anchorDelay), 444, "the module starts after the parent box and its ordered offset");
+        assert.equal(ms(child.anchorDelay), NETRUNNER_CONTENT_START_MS, "nested command begins after the parent box opens");
+        assert.equal(ms(active[2].anchorDelay), NETRUNNER_CONTENT_START_MS + 24, "the module starts after the parent box and its ordered offset");
       } else {
         assert.ok(Math.abs(ms(child.anchorDelay) - ms(parent.apertureDelay) - 90) <= 2, "child starts 90 ms after the parent aperture");
       }
@@ -600,15 +790,35 @@ async function runCase(origin, theme, reduced, width = 1240) {
     }, replyText);
     assert.deepEqual(repeated, { count: 1, active: false }, "duplicate live receipt does not replay the reveal");
     const strictPhases = boundsCase ? await checkStrictNetrunnerPhases(page) : null;
+    const follow = await page.evaluate(() => ({ before: window.cardRevealFixture.followBefore, frames: window.cardRevealFixture.followFrames }));
+    if (!reduced) {
+      const firstActive = follow.frames.find(frame => frame.active);
+      assert.ok(follow.frames.some(frame => frame.waiting), "a fresh card reserves its geometry before playing the entrance");
+      assert.ok(firstActive && firstActive.gap <= 5, `the entrance begins only after the following transcript reaches its final position (first active gap: ${firstActive?.gap})`);
+      assert.ok(follow.frames.every(frame => !frame.historyActive), "following the new card never restarts an older card");
+      if (firstActive.top > follow.before.top + 20) {
+        assert.ok(follow.frames.some(frame => frame.waiting && frame.top > follow.before.top + 1 && frame.top < firstActive.top - 1),
+          "old messages glide upward while the new card waits");
+      }
+    }
+    const powerShellTransfer = theme === "netrunner" && (width === 1920 || reduced) ? await checkPowerShellTransfer(page, reduced) : null;
     const quickHints = theme === "glass" && !reduced;
     if (quickHints) await checkQuickHints(page);
     if (theme === "glass") await checkGlobalHoverHint(page, reduced);
     const freshHumanAndSystem = boundsCase && width === 1920;
     if (freshHumanAndSystem) await checkNewHumanAndSystemNotes(page);
+    const systemPhases = freshHumanAndSystem ? await checkStrictNetrunnerPhases(page, true) : null;
     const explainabilityBounds = boundsCase ? await checkExplainabilityBounds(page) : null;
     if (quickHints) await checkCompletedPowerShellPrompt(page);
+    const awayArrival = boundsCase && width === 1920 ? await checkAwayArrival(page) : null;
+    const settingsLayout = boundsCase ? [await checkSettingsLayout(page)] : null;
+    if (settingsLayout && width === 1920) {
+      await page.setViewportSize({ width: 960, height: 680 });
+      settingsLayout.push(await checkSettingsLayout(page));
+      await page.setViewportSize({ width, height: 900 });
+    }
     assert.deepEqual(errors, [], "no unhandled JavaScript errors");
-    return { name, geometry: geometry(initial), frames: frames.length, typing, strictPhases, quickHints, freshHumanAndSystem, explainabilityBounds };
+    return { name, geometry: geometry(initial), frames: frames.length, typing, strictPhases, systemPhases, quickHints, freshHumanAndSystem, explainabilityBounds, settingsLayout, awayArrival, powerShellTransfer };
   } finally {
     await context.close();
   }
