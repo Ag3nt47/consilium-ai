@@ -10,6 +10,7 @@
 - Human-reviewed linked process Stop uses native process identity. On Windows and Linux, approved executable-version policies support Allow, Block and Undo while Consilium is running. macOS Stop is available where native identity and task-port permission can be verified.
 - Project Workspace supports conflict-aware human editing, rich built-in renderers, and bounded read-only linked workspace mirrors. Optional Module rendering uses a confined document and native navigation boundary on supported Windows WebView2 builds.
 - Voice interruption preserves pause and resume state, cancels paired synthesis promptly, and falls back when sharing is disabled.
+- Windows Bluetooth connection failures report the freshly discovered RFCOMM channel, failure stage and native socket error code without exposing a device address.
 - Confirmed Delete All preserves its explicit linked target list and exact cleanup receipt. Windows taskbar identity and pinned icon refresh are integrated, and bounded human-approved Windows computer control and Antigravity denial diagnostics are available.
 - Stopped-conversation admission retries short append contention against the same saved message. The bundled upgrade status records actual local-model pilot evidence and retains the deferred self-maintenance design.
 
