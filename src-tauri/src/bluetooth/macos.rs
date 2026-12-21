@@ -118,7 +118,9 @@ async fn on_main_thread<T: Send + 'static>(
         let _ = send.send(work());
     })
     .map_err(|error| format!("Dispatch Bluetooth radio recovery: {error}"))?;
-    receive.await.map_err(|_| "Bluetooth radio recovery was interrupted".into())?
+    receive
+        .await
+        .map_err(|_| String::from("Bluetooth radio recovery was interrupted"))?
 }
 
 fn private_power_on() -> Result<(), String> {
