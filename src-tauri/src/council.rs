@@ -96,7 +96,7 @@ pub trait Host: Send + Sync + 'static {
     /// Saves an answer's REMEMBER: lines to council memory; returns the note to show, if any.
     fn remember(&self, agent: &'static Agent, reply: &str) -> Option<String>;
     /// Applies an answer's TASK: lines to the conversation's task board; returns the note to show.
-    fn tasks(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
+    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event) -> Option<String> {
         None
     }
     /// Carries out an answer's `LOCAL_AI:` lines (check, start, force, stop, clean up). `busy` are
@@ -1134,7 +1134,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }
-                    if let Some(note) = s.host.tasks(agent, &public_reply) {
+                    if let Some(note) = s.host.tasks(agent, &public_reply, &ev) {
                         if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
                             s.host.event(&e);
                         }
@@ -1924,7 +1924,7 @@ mod tests {
                 self.inner.event(event);
             }
 
-            fn tasks(&self, agent: &'static Agent, text: &str) -> Option<String> {
+            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event) -> Option<String> {
                 self.assert_reserved();
                 let note = crate::tasks::apply(
                     self.store.dir(), &self.conversation, agent.id,

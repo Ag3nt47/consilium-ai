@@ -1379,12 +1379,24 @@ fn legacy_mirror_ids(conversations: &Path) -> HashSet<String> {
 /// originating chat, or none if nothing changed.
 pub fn apply(
     conversations: &Path,
-    _conversation: &str,
+    conversation: &str,
     who: &str,
     ops: &[Op],
 ) -> Result<Option<String>, String> {
+    apply_with_additions(conversations, conversation, who, ops, true).map(|(note, _)| note)
+}
+
+/// A continuation can change its existing work; creating a new independent task requires a
+/// direct human assignment. Decide under the board lock, including implicit title-based adds.
+pub(crate) fn apply_with_additions(
+    conversations: &Path,
+    _conversation: &str,
+    who: &str,
+    ops: &[Op],
+    allow_new: bool,
+) -> Result<(Option<String>, usize), String> {
     if ops.is_empty() {
-        return Ok(None);
+        return Ok((None, 0));
     }
     let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
@@ -1393,7 +1405,15 @@ pub fn apply(
     let now = crate::store::now_ms();
     let mut said = Vec::new();
     let mut merges = Vec::new();
+    let mut held = 0;
     for op in ops {
+        let new_task = match op {
+            Op::Add { .. } => true,
+            Op::Take { task } | Op::Done { task } | Op::Block { task, .. } =>
+                clean(task).is_some_and(|reference| board.find(&reference).is_none()),
+            _ => false,
+        };
+        if !allow_new && who != "human" && new_task { held += 1; continue; }
         if let Op::Drop { task } = op {
             if board.find(task).is_some_and(|index| board.can_update(index, who) && board.tasks[index].status != Status::Done) {
                 return Err("Complete this task before removing it from the shared board.".into());
@@ -1407,7 +1427,7 @@ pub fn apply(
         if let Some(note) = board.apply(who, op, now) { said.push(note); }
     }
     if said.is_empty() {
-        return Ok(None);
+        return Ok((None, held));
     }
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
@@ -1415,12 +1435,12 @@ pub fn apply(
     let progress = stored.board.progress();
     for (source, target) in merges { archive_merge(conversations, &source, &target, who, now)?; }
     save_stored(conversations, &stored)?;
-    Ok(Some(format!(
+    Ok((Some(format!(
         "Tasks: {} {}. {}",
         name(who),
         said.join("; "),
         progress
-    )))
+    )), held))
 }
 
 /// Preserve both records before removing a reviewed duplicate. The normal board transaction
@@ -2073,10 +2093,10 @@ fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<
     reserved: &HashSet<u32>) -> String {
     // A local model works one task at a time: it gets the few actions that needs, in a few words.
     let mut s = String::from(if compact {
-        "\n\nTASK BOARD (shared). Use existing task numbers first. Change your or unassigned tasks: `TASK: take #n`, `TASK: done #n` after checks, `TASK: blocked #n - <why>`, `TASK: add <title>` for new required work only. Completed tasks stay done."
+        "\n\nTASK BOARD (shared). Use existing task numbers first. Change your or unassigned tasks: `TASK: take #n`, `TASK: done #n` after checks, `TASK: blocked #n - <why>`, `TASK: add <title>` for direct new work only. Completed tasks stay done."
     } else {
         "\n\nTASK BOARD (shared across chats and linked computers; human-editable). \
-Finish existing tasks by number first. Add only distinct required work. Take high priority first; change your or unassigned tasks. Claim once; mark done after commit and checks. Reopen only verified regressions. Only done tasks may be dropped. \
+Finish existing tasks by number first. Add distinct work from a direct request. Take high priority first; change your or unassigned tasks. Claim once; mark done after commit and checks. Reopen only verified regressions. Only done tasks may be dropped. \
 One action per line: `TASK: take <title or #n>`, `TASK: done <title or #n>`, `TASK: blocked <#n> - <why>`, \
 `TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: reopen <#n>`, `TASK: priority <#n> <high|normal|low>`, `TASK: effort <#n> <light|normal|heavy>`, `TASK: drop <#n>`. \
 Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>` (max 60 chars)."
@@ -2816,6 +2836,21 @@ mod tests {
         assert!(board.apply("human", &changes[0], 7).is_some());
         assert!(board.apply("human", &changes[3], 8).is_some());
         assert!(board.tasks.is_empty());
+    }
+
+    #[test]
+    fn continuation_updates_existing_work_without_creating_new_tasks() {
+        let d = dir();
+        let add = task_lines("TASK: take Existing task");
+        apply(&d, "chat", "gpt", &add).unwrap();
+        let ops = task_lines("TASK: done #1\nTASK: add Optional future feature\nTASK: take Unrequested work");
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, false).unwrap();
+        assert_eq!(held, 2);
+        assert!(note.unwrap().contains("finished #1"));
+        assert_eq!(load(&d, "chat").tasks.len(), 1);
+        assert_eq!(load(&d, "chat").tasks[0].status, Status::Done);
+        assert!(apply_with_additions(&d, "chat", "gpt", &task_lines("TASK: add Newly assigned work"), true).unwrap().0.is_some());
+        assert_eq!(load(&d, "chat").tasks.len(), 2);
     }
 
     #[test]

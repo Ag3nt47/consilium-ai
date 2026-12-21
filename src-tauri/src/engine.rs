@@ -3540,17 +3540,28 @@ checking what it would remove (list the folder first), so everything else still 
         Some(Box::pin(async move { crate::local_health::trouble(&conversation, &id, &data).await }))
     }
 
-    fn tasks(&self, agent: &'static Agent, reply: &str) -> Option<String> {
+    fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event) -> Option<String> {
         let ops = crate::tasks::task_lines(reply);
-        let mut notes: Vec<String> =
-            crate::tasks::apply(self.store.dir(), &self.conversation, agent.id, &ops)
-                .ok()
-                .flatten()
-                .into_iter()
-                .collect();
-        if !notes.is_empty() {
-            self.ui.task_board_changed();
-            crate::peer_sync::share_board(&self.conversation);
+        let mut notes = Vec::new();
+        if !ops.is_empty() {
+            let events = self.store.load(&self.conversation).unwrap_or_default();
+            let direct = event.trigger.as_ref().and_then(|trigger| events.iter().find(|e| &e.id == trigger || e.source_event.as_ref() == Some(trigger)));
+            let allow_new = direct.is_some_and(|request| crate::completion_audit::is_human_request(request)
+                && !request.text.to_ascii_lowercase().contains("no new task")
+                && !request.text.to_ascii_lowercase().contains("do not add new task"));
+            if let Ok((note, held)) = crate::tasks::apply_with_additions(self.store.dir(), &self.conversation, agent.id, &ops, allow_new) {
+                if let Some(note) = note {
+                    notes.push(note);
+                    self.ui.task_board_changed();
+                    crate::peer_sync::share_board(&self.conversation);
+                }
+                if held > 0 {
+                    let note = format!("{} suggested {held} new task(s) during existing work. The board kept its current tasks; new independent work can be assigned by the human.", agent.name);
+                    if !events.iter().rev().take(12).any(|e| e.sender == council::CONSILIUM && e.text.contains(&note)) {
+                        notes.push(note);
+                    }
+                }
+            }
         }
         if let Some(title) = crate::tasks::title_line(reply) {
             let before = self.store.meta(&self.conversation).map(|m| m.title).unwrap_or_default();
