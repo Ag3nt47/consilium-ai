@@ -136,11 +136,41 @@ pub(crate) fn recover_radio_power(
 /// API. The caller decides whether mesh recovery is warranted; this function
 /// never turns a radio off, never changes the joined network, and verifies the
 /// resulting power state before reporting success.
+const RADIO_VERIFY_ATTEMPTS: usize = 8;
+
+#[allow(dead_code)]
+fn recover_radio_with(
+    authorized: &tokio_util::sync::CancellationToken,
+    mut power_on: impl FnMut() -> Result<bool, String>,
+    mut enable: impl FnMut() -> Result<(), String>,
+    mut wait: impl FnMut(),
+) -> Result<bool, String> {
+    if authorized.is_cancelled() {
+        return Err("Automatic Wi-Fi recovery is no longer enabled".into());
+    }
+    if power_on()? {
+        return Ok(false);
+    }
+    if authorized.is_cancelled() {
+        return Err("Automatic Wi-Fi recovery was cancelled before changing the radio".into());
+    }
+    enable()?;
+    for _ in 0..RADIO_VERIFY_ATTEMPTS {
+        wait();
+        if authorized.is_cancelled() {
+            return Err("Automatic Wi-Fi recovery was cancelled while verifying the radio".into());
+        }
+        if power_on()? {
+            return Ok(true);
+        }
+    }
+    Err("Automatic Wi-Fi recovery did not verify that Wi-Fi turned on; use System Settings".into())
+}
+
 #[cfg(target_os = "macos")]
 fn recover_macos_radio_power(
     authorized: &tokio_util::sync::CancellationToken,
 ) -> Result<bool, String> {
-    const VERIFY_ATTEMPTS: usize = 8;
     const VERIFY_PAUSE: Duration = Duration::from_millis(250);
 
     if authorized.is_cancelled() {
@@ -151,28 +181,21 @@ fn recover_macos_radio_power(
     let client = unsafe { objc2_core_wlan::CWWiFiClient::sharedWiFiClient() };
     let interface = unsafe { client.interface() }
         .ok_or("Automatic Wi-Fi recovery could not identify the Mac Wi-Fi interface")?;
-    if unsafe { interface.powerOn() } {
-        return Ok(false);
-    }
-    if authorized.is_cancelled() {
-        return Err("Automatic Wi-Fi recovery was cancelled before changing the radio".into());
-    }
-    // SAFETY: `true` is enable-only. CoreWLAN owns the NSError out-parameter
-    // represented by the binding's Result and retains it on failure.
-    unsafe { interface.setPower_error(true) }.map_err(|error| {
-        format!("Automatic Wi-Fi recovery failed: {error:?}; turn on Wi-Fi in System Settings")
-    })?;
-    for _ in 0..VERIFY_ATTEMPTS {
-        std::thread::sleep(VERIFY_PAUSE);
-        if authorized.is_cancelled() {
-            return Err("Automatic Wi-Fi recovery was cancelled while verifying the radio".into());
-        }
+    recover_radio_with(
+        authorized,
         // SAFETY: Read-only CoreWLAN state query on the same interface object.
-        if unsafe { interface.powerOn() } {
-            return Ok(true);
-        }
-    }
-    Err("Automatic Wi-Fi recovery did not verify that Wi-Fi turned on; use System Settings".into())
+        || Ok(unsafe { interface.powerOn() }),
+        || {
+            // SAFETY: `true` is enable-only. CoreWLAN owns the NSError out-parameter
+            // represented by the binding's Result and retains it on failure.
+            unsafe { interface.setPower_error(true) }.map_err(|error| {
+                format!(
+                    "Automatic Wi-Fi recovery failed: {error:?}; turn on Wi-Fi in System Settings"
+                )
+            })
+        },
+        || std::thread::sleep(VERIFY_PAUSE),
+    )
 }
 
 /// Cache lookup plus single-flight probing; split out so tests can count probe calls.
@@ -373,6 +396,69 @@ fn parse_iw_rate(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_recovery_does_not_write_when_wifi_is_already_on() {
+        let authorized = tokio_util::sync::CancellationToken::new();
+        let enable_calls = std::cell::Cell::new(0);
+        let outcome = recover_radio_with(
+            &authorized,
+            || Ok(true),
+            || {
+                enable_calls.set(enable_calls.get() + 1);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert_eq!(outcome, Ok(false));
+        assert_eq!(enable_calls.get(), 0);
+    }
+
+    #[test]
+    fn radio_recovery_enables_and_verifies_a_mocked_wifi_state_change() {
+        let authorized = tokio_util::sync::CancellationToken::new();
+        let powered = std::cell::Cell::new(false);
+        let enable_calls = std::cell::Cell::new(0);
+        let read_calls = std::cell::Cell::new(0);
+        let outcome = recover_radio_with(
+            &authorized,
+            || {
+                read_calls.set(read_calls.get() + 1);
+                Ok(powered.get())
+            },
+            || {
+                enable_calls.set(enable_calls.get() + 1);
+                powered.set(true);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(enable_calls.get(), 1);
+        assert_eq!(read_calls.get(), 2);
+    }
+
+    #[test]
+    fn radio_recovery_bounds_mocked_state_verification() {
+        let authorized = tokio_util::sync::CancellationToken::new();
+        let read_calls = std::cell::Cell::new(0);
+        let wait_calls = std::cell::Cell::new(0);
+        let outcome = recover_radio_with(
+            &authorized,
+            || {
+                read_calls.set(read_calls.get() + 1);
+                Ok(false)
+            },
+            || Ok(()),
+            || wait_calls.set(wait_calls.get() + 1),
+        );
+
+        assert!(outcome.unwrap_err().contains("did not verify"));
+        assert_eq!(wait_calls.get(), RADIO_VERIFY_ATTEMPTS);
+        assert_eq!(read_calls.get(), RADIO_VERIFY_ATTEMPTS + 1);
+    }
 
     #[test]
     fn quality_follows_the_windows_mapping() {
