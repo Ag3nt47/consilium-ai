@@ -1275,13 +1275,13 @@ impl Engine {
             && self.store.meta(conv).is_ok()
     }
 
-    /// The window owns this wake even if the terminal currently owns the conversation turn.
+    /// The window owns this wake even if this process or the terminal currently owns the turn.
     pub(crate) fn schedule_auto_run_recheck(self: &Arc<Self>, conv: &str) {
         self.schedule_auto_run_recheck_after(conv, crate::autocontinue::AUTO_RUN_DELAY_SECS, crate::autocontinue::RECHECK_SECS);
     }
 
     fn schedule_auto_run_recheck_after(self: &Arc<Self>, conv: &str, delay: u64, retry: u64) {
-        if self.can_recheck_auto_run(conv) && !self.running_here(conv) {
+        if self.can_recheck_auto_run(conv) {
             self.schedule_auto_continue_after(conv, delay, retry, true);
         }
     }
@@ -1300,9 +1300,13 @@ impl Engine {
         (self.spawn)(Box::pin(async move {
             tokio::time::sleep(Duration::from_secs(delay)).await;
             loop {
-                // The other process can release its turn lock and exit before its own delayed
-                // task fires. Keep this process's one check alive until that lock is free.
-                if engine.can_recheck_auto_run(&conv) && !engine.running_here(&conv) && engine.store.turn_locked(&conv) {
+                // This or another process can release the turn lock before the delayed task that
+                // normally follows a turn fires. Keep this process's one check alive until the
+                // active turn is gone, including a local turn that was busy when the GUI saw the
+                // request. Otherwise that request can remain pending indefinitely.
+                if engine.can_recheck_auto_run(&conv)
+                    && (engine.running_here(&conv) || engine.store.turn_locked(&conv))
+                {
                     tokio::time::sleep(Duration::from_secs(retry)).await;
                     continue;
                 }
@@ -6372,6 +6376,84 @@ mod tests {
         assert_eq!(events.iter().filter(|event| event.kind == "message" && event.sender == "claude" && event.seq > manual.seq).count(), 1);
         assert_eq!(crate::prompt::open_requests(&events, store::now_ms(), crate::prompt::STALE_REQUEST_MS)
             .into_iter().map(|(_, text)| text).collect::<Vec<_>>(), vec![human_only.to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gui_auto_run_recheck_survives_its_own_busy_turn_and_approves_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-busy-approval-wake-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("council.json"),
+            r#"{"members":["gpt","claude"],"auto_continue":true}"#,
+        )
+        .unwrap();
+        let gate = GateEcho::new();
+        let app = manual_echo_engine(&dir, gate.clone());
+        let conv = app.store.create("busy auto-run wake").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+
+        app.send(&conv, "Keep this turn busy", vec!["gpt".into()], 1)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        let request = app
+            .store
+            .append(
+                &conv,
+                "claude",
+                "message",
+                vec![],
+                "REQUEST: continue this queued work?",
+            )
+            .unwrap();
+
+        // This is the GUI callback used for a request that becomes visible while its producing
+        // turn is still winding down. It must register one durable wake instead of dropping it.
+        app.schedule_auto_run_recheck_after(&conv, 0, 1);
+        app.schedule_auto_run_recheck_after(&conv, 0, 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(app.rechecking.lock().unwrap().contains_key(&conv));
+        assert_eq!(app.store.last_seq(&conv), request.seq, "no approval is posted during the active turn");
+
+        gate.release.notify_one();
+        let started = std::time::Instant::now();
+        loop {
+            let events = app.store.load(&conv).unwrap();
+            let approved = events.iter().any(|event| {
+                event.sender == council::CONSILIUM
+                    && event
+                        .text
+                        .lines()
+                        .any(|line| line == "Approved: continue this queued work?")
+            });
+            if approved && !app.busy(&conv) && !app.rechecking.lock().unwrap().contains_key(&conv) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "busy GUI wake did not finish after turn release");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        app.auto_continue(&conv);
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.sender == council::CONSILIUM
+                        && event
+                            .text
+                            .lines()
+                            .any(|line| line == "Approved: continue this queued work?")
+                })
+                .count(),
+            1,
+            "the busy request is admitted once",
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
