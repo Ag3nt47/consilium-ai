@@ -68,6 +68,9 @@ mod profile_instance;
 #[path = "profile_instance_unix.rs"]
 mod profile_instance;
 mod process_audio;
+// Native primitives are called by the human-review action integration.
+#[allow(dead_code)]
+mod process_control_native;
 mod projects;
 mod project_tree;
 mod project_workspace;
