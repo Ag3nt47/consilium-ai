@@ -4616,6 +4616,7 @@ mod tests {
 
     #[tokio::test]
     async fn ipv6_listener_rebinds_after_a_recently_closed_session() {
+        use tokio::io::AsyncReadExt;
         if std::net::TcpListener::bind("[::1]:0").is_err() {
             eprintln!("IPv6 loopback unavailable");
             return;
