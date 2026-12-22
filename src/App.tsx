@@ -19,6 +19,7 @@ import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-status";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { councilFocus, followCouncilFocus } from "./council-focus.mjs";
+import { taskOwnership } from "./task-ownership.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
@@ -342,8 +343,8 @@ function taskObjective(text: string): string {
  * Ownership is distinct from explainability: this says who took the input and why, while live
  * Reading/Editing/Running telemetry remains exclusively in the activity line at the bottom.
  */
-function TaskOwnership({ ids, objective, agents }: { ids: string[]; objective: string; agents: AgentInfo[] }) {
-  if (!ids.length) return null;
+function TaskOwnership({ ids, queued = [], objective, agents }: { ids: string[]; queued?: string[]; objective: string; agents: AgentInfo[] }) {
+  if (!ids.length && !queued.length) return null;
   return (
     <div className="active-tasks task-ownership" aria-label="AIs working on this message">
       {ids.map((id) => (
@@ -351,6 +352,14 @@ function TaskOwnership({ ids, objective, agents }: { ids: string[]; objective: s
           <span className="task-dot" style={{ backgroundColor: taskColor(id) }} />
           <b>{senderName(id, agents)}</b>
           <span>is working on</span>
+          <small>{objective}</small>
+        </div>
+      ))}
+      {queued.map((id) => (
+        <div key={`queued-${id}`} className="task-pill task-pill-queued" style={{ borderColor: taskColor(id) }} title={`${senderName(id, agents)} is still answering an earlier message and takes this one next: ${objective}`}>
+          <span className="task-dot" style={{ backgroundColor: taskColor(id) }} />
+          <b>{senderName(id, agents)}</b>
+          <span>takes this next</span>
           <small>{objective}</small>
         </div>
       ))}
@@ -3667,9 +3676,11 @@ export default function App() {
   ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
   const leadActivityColor = activityLines[0]?.group.color;
   const seenByMessage = useMemo(() => receiptsByMessage(events), [events]);
-  const latestHumanMessage = useMemo(
-    () => events.slice().reverse().find((event) => event.kind === "message" && event.sender === "human") ?? null,
-    [events],
+  // Each working AI's line sits under the message it was handed, not under the newest message.
+  const thinkingKey = thinkingIds.join(",");
+  const ownershipByMessage = useMemo(
+    () => taskOwnership(events, thinkingKey ? thinkingKey.split(",") : []),
+    [events, thinkingKey],
   );
   const readyIds = useMemo(() => new Set(agents.filter((a) => a.available).map((a) => a.id)), [agents]);
   const members = useMemo(() => agents.filter((a) => a.member), [agents]);
@@ -5991,8 +6002,8 @@ export default function App() {
                       current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
                     )}
                     <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
-                    {e.sender === "human" && e.id === latestHumanMessage?.id && busy && (
-                      <TaskOwnership ids={thinkingIds} objective={taskObjective(e.text)} agents={agents} />
+                    {e.sender === "human" && busy && ownershipByMessage.has(e.id) && (
+                      <TaskOwnership ids={ownershipByMessage.get(e.id)!.working} queued={ownershipByMessage.get(e.id)!.queued} objective={taskObjective(e.text)} agents={agents} />
                     )}
                     <ClaimedTask event={e} agents={agents} />
                     <SeenLine receipts={seenByMessage.get(e.id) ?? []} agents={agents} />

@@ -1845,6 +1845,12 @@ code {
   font-style: normal;
 }
 
+/* A message that waits behind the one its AI is still answering. */
+.task-ownership .task-pill-queued {
+  border-style: dashed;
+  opacity: 0.78;
+}
+
 .task-claim {
   align-items: center;
   gap: 5px;
