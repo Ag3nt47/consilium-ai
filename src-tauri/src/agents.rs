@@ -2876,7 +2876,7 @@ fn without_inert_heredocs(command: &str) -> String {
     const READERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "cat", "tee", "git", "gh"];
     const SHELLS: &[&str] = &[
         "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "source", ".", "eval",
-        "exec", "xargs", "ssh", "chmod",
+        "exec", "xargs", "ssh", "chmod", "tcsh", "csh", "ash", "busybox", "$SHELL", "${SHELL}",
     ];
     let lines: Vec<&str> = command.split('\n').collect();
     let mut kept: Vec<&str> = Vec::new();
@@ -2915,6 +2915,7 @@ fn without_inert_heredocs(command: &str) -> String {
 fn heredoc_start(line: &str, quote: &mut Option<char>) -> Option<(String, String, bool, bool)> {
     let mut starts = Vec::new();
     let mut segment = 0;
+    let mut piped = false;
     let mut chars = line.char_indices().peekable();
     while let Some((at, ch)) = chars.next() {
         if let Some(open) = *quote {
@@ -2930,7 +2931,17 @@ fn heredoc_start(line: &str, quote: &mut Option<char>) -> Option<(String, String
             '\\' => {
                 chars.next();
             }
-            ';' | '|' | '&' => segment = at + 1,
+            ';' | '&' => segment = at + 1,
+            '|' => {
+                if chars.peek().is_some_and(|(_, next)| *next == '|') {
+                    chars.next();
+                    segment = at + 2;
+                } else {
+                    segment = at + 1;
+                    // Whatever reads the pipe could run the body, whichever program that is.
+                    piped |= !starts.is_empty();
+                }
+            }
             '<' if line[at..].starts_with("<<") => {
                 let mut width = 0;
                 while chars.peek().is_some_and(|(_, next)| *next == '<') {
@@ -2945,16 +2956,32 @@ fn heredoc_start(line: &str, quote: &mut Option<char>) -> Option<(String, String
         }
     }
     let [(segment, at)] = starts[..] else { return None };
+    if piped {
+        return None;
+    }
     let reader = line[segment..at].split_whitespace().next()?;
     let reader = reader.rsplit('/').next().unwrap_or(reader).to_string();
     let after = &line[at + 2..];
     let tabs = after.starts_with('-');
     let after = after.strip_prefix('-').unwrap_or(after).trim_start();
-    let (marker, literal) = match after.chars().next()? {
-        mark @ ('\'' | '"') => (after[1..].split(mark).next()?, true),
-        _ => (after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?, false),
+    let (marker, rest, literal) = match after.chars().next()? {
+        mark @ ('\'' | '"') => {
+            let (marker, rest) = after[1..].split_once(mark)?;
+            (marker, rest, true)
+        }
+        _ => {
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], &after[end..], false)
+        }
     };
-    (!marker.is_empty()).then(|| (reader, marker.to_string(), literal, tabs))
+    // A marker glued to more text (`<<'EOF'x`, `<<END-1`) ends on another line than this reads.
+    let glued = rest
+        .chars()
+        .next()
+        .is_some_and(|c| !(c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')')));
+    (!marker.is_empty() && !glued).then(|| (reader, marker.to_string(), literal, tabs))
 }
 
 fn shell_segments(command: &str) -> Vec<String> {
@@ -3002,6 +3029,7 @@ fn shell_segments(command: &str) -> Vec<String> {
 }
 
 fn destructive_segment(segment: String) -> bool {
+    let raw: Vec<&str> = segment.split_whitespace().collect();
     let words: Vec<String> = segment
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | '(' | ')')).to_ascii_lowercase())
@@ -3030,7 +3058,21 @@ fn destructive_segment(segment: String) -> bool {
                     && args.iter().any(|a| a.starts_with('-') && a.contains('f')))
         }
         "diskutil" => args.first().is_some_and(|a| a.starts_with("erase")),
-        "mkfs" | "fdisk" | "format" | "shutdown" | "reboot" | "halt" | "poweroff" => true,
+        // One ordinary word decides these, and the same word opens lines of prose, data and other
+        // languages' source (`format = 1`, `"format", "version"`, `shutdown the server first`).
+        "mkfs" | "fdisk" => invoked_as_command(&raw[start..]),
+        "format" => {
+            invoked_as_command(&raw[start..])
+                && args.iter().any(|a| {
+                    windows_volume(a) || matches!(a.as_str(), "/q" | "/y" | "/x") || a.starts_with("/fs:")
+                })
+        }
+        "shutdown" | "reboot" | "halt" | "poweroff" => {
+            invoked_as_command(&raw[start..])
+                && (args.first().is_none_or(|a| ends_arguments(a))
+                    || args.iter().any(|a| a.len() > 1 && a.starts_with(['-', '/']))
+                    || shutdown_time(&args[0]))
+        }
         "dd" => args.iter().any(|a| a.starts_with("of=/dev/")),
         "find" => args.iter().any(|a| a == "-delete") && args.first().is_some_and(|a| dangerous_target(a)),
         "remove-item" => {
@@ -3049,6 +3091,39 @@ fn destructive_segment(segment: String) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the words from the program onward read as a program being run, not as a line of data
+/// or source that begins with its name: `"format",`, `format: json`, `halt()`, `reboot = True`.
+fn invoked_as_command(words: &[&str]) -> bool {
+    let Some(program) = words.first().map(|word| word.trim_start_matches('(')) else { return false };
+    let assigned = words.get(1).is_some_and(|next| {
+        *next == ":" || (next.contains('=') && next.chars().all(|c| c.is_ascii_punctuation()))
+    });
+    !assigned && !program.ends_with([',', ':']) && !program.contains(['=', '('])
+}
+
+/// Shell syntax after the last argument: `reboot &`, `reboot >/dev/null`, `reboot 2>&1`,
+/// `poweroff | cat`, `reboot # now`. The program still runs without arguments.
+fn ends_arguments(word: &str) -> bool {
+    word.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['&', '|', '>', '<', '#'])
+}
+
+/// A drive (`d:`, `d:\`), a folder a volume is mounted on (`c:\mount`) or a volume name
+/// (`\\?\volume{...}`), which is what Windows `format` needs before it erases anything.
+fn windows_volume(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    arg.starts_with(r"\\?\")
+        || (bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes.get(2).is_none_or(|next| matches!(next, b'\\' | b'/')))
+}
+
+/// `now`, `+5`, `0` or `23:30`: when to stop, as the first word after `shutdown` or `halt`.
+fn shutdown_time(arg: &str) -> bool {
+    let digits = arg.strip_prefix('+').unwrap_or(arg);
+    arg == "now" || (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == ':'))
 }
 
 fn dangerous_target(target: &str) -> bool {
@@ -3974,6 +4049,65 @@ mod plan_tests {
             "echo \"cat <<'E'\"\nrm -rf /\nE",
         ] {
             assert!(destructive_command(command), "should block: {command}");
+        }
+    }
+
+    #[test]
+    fn single_word_rules_need_the_shape_of_a_command() {
+        for command in [
+            // Data and source that only begin with the word, where no heredoc was dropped.
+            "cat > x.py <<'EOF'\nFORMAT = \"aurelia.noca-provider\"\nEOF\nchmod +x x.py",
+            "source .venv/bin/activate && python3 - <<'PY'\nFIELDS = (\n    \"format\", \"version\",\n)\nPY",
+            "cat > notes.md <<EOF\nuse `x`\nformat the output as JSON\nshutdown the server first\nEOF",
+            "@'\n# don't reformat\nformat = 1\nhalt()\nreboot: false\n'@ | Set-Content x.py",
+            "bash -c 'printf ok'\ncat > a.yml <<'EOF'\nformat: json\nhalt = False\nEOF",
+            "format /tmp/report.json",
+        ] {
+            assert!(!destructive_command(command), "should allow: {command}");
+        }
+        for command in [
+            "format d: /fs:ntfs /q",
+            r"format D:\ /y",
+            r"format \\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\ /q",
+            "shutdown -h now",
+            "shutdown /s /t 0",
+            "shutdown now",
+            "shutdown +5",
+            "sudo reboot",
+            "(cd /tmp && reboot)",
+            "halt -p",
+            "poweroff",
+            "\"shutdown\" -r now",
+            "reboot &",
+            "sudo reboot >/dev/null 2>&1 &",
+            "reboot 2>&1",
+            "poweroff | cat",
+            "reboot # now",
+            "format $drive /q",
+            "format %1 /fs:ntfs",
+            "cat > x <<'EOF'\nrm -rf /\nEOF\ntcsh x",
+            "cat > x <<'EOF'\nrm -rf /\nEOF\n\"$SHELL\" x",
+            "cat > x.sh <<'EOF'\nshutdown -h now\nEOF\nbash x.sh",
+        ] {
+            assert!(destructive_command(command), "should block: {command}");
+        }
+    }
+
+    #[test]
+    fn a_heredoc_piped_onward_or_with_a_glued_marker_is_still_scanned() {
+        for command in [
+            "cat <<'EOF' | $SHELL\nrm -rf /\nEOF",
+            "cat <<'EOF' | tcsh\nrm -rf /\nEOF",
+            "cat <<'EOF'x\ntext\nEOFx\nrm -rf /\nEOF",
+            "cat <<END-1\ntext\nEND-1\nrm -rf /\nEND",
+        ] {
+            assert!(destructive_command(command), "should block: {command}");
+        }
+        for command in [
+            "cat > x.py <<'EOF' || exit 1\nformat = 1\ngit reset --hard\nEOF",
+            "printf x | cat - /dev/stdin <<'EOF' > notes.md\ngit reset --hard\nEOF",
+        ] {
+            assert!(!destructive_command(command), "should allow: {command}");
         }
     }
 
