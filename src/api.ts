@@ -467,6 +467,14 @@ export interface LocalPowerReport {
   detail: string;
 }
 
+/** One local AI's result when the council's Local AIs divider turns them all on or off. */
+export interface LocalPowerOutcome {
+  id: string;
+  name: string;
+  state: "on" | "off" | "starting";
+  detail: string;
+}
+
 /** One model in an AI's council-box picker (#29). */
 export interface ModelChoice {
   id: string;
@@ -1196,6 +1204,12 @@ const appApi = {
     invoke<LocalPowerReport>("local_power_on", { id, force, conversation: conversation ?? null }),
   localPowerOff: (id: string, conversation?: string | null) =>
     invoke<LocalPowerReport>("local_power_off", { id, conversation: conversation ?? null }),
+  /** Turns on every local AI in the council on this computer, the favourite first; one that fails is skipped. */
+  localPowerAllOn: (conversation?: string | null) =>
+    invoke<LocalPowerOutcome[]>("local_power_all_on", { conversation: conversation ?? null }),
+  /** Ends the local AIs' answers, turns them all off and stops the model servers Consilium started. */
+  localPowerAllOff: (conversation?: string | null) =>
+    invoke<LocalPowerOutcome[]>("local_power_all_off", { conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
   probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>

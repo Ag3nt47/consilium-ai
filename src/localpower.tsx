@@ -1,6 +1,7 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, type AgentInfo, type LocalPowerReport } from "./api";
+import { localPowerSwitches } from "./council-groups.mjs";
 import { wrappedFocusIndex } from "./feature-request.mjs";
 
 /** Whether this AI is a local model on this computer that is switched off (or still starting). */
@@ -156,4 +157,87 @@ export function LocalPowerButton({
       document.body,
     )}
   </>;
+}
+
+/**
+ * The council's divider above the local AIs, with one switch for all of them. Turn on starts each
+ * local AI in the council, the favourite first; one that cannot start is left off and the next is
+ * tried. Turn off ends their answers, turns them all off and stops their model servers.
+ */
+export function LocalPowerDivider({
+  agents,
+  conversation,
+  onChanged,
+  onError,
+}: {
+  agents: AgentInfo[];
+  /** The open conversation, where Consilium posts what each step did. */
+  conversation: string | null;
+  onChanged: () => void | Promise<void>;
+  onError: (message: string) => void;
+}) {
+  const [pending, setPending] = useState<"on" | "off" | null>(null);
+  const request = useRef(0);
+  const refresh = useRef(onChanged);
+  refresh.current = onChanged;
+  const switches = localPowerSwitches(agents, pending);
+
+  // A Turn on takes a while (each model loads its weights), so the cards follow it as it goes.
+  useEffect(() => {
+    if (pending === null) return;
+    const timer = window.setInterval(() => void Promise.resolve(refresh.current()).catch(() => undefined), 2000);
+    return () => window.clearInterval(timer);
+  }, [pending]);
+
+  async function run(action: "on" | "off") {
+    const revision = ++request.current;
+    setPending(action);
+    try {
+      const outcomes = action === "on" ? await api.localPowerAllOn(conversation) : await api.localPowerAllOff(conversation);
+      // With no conversation open there is no note to read, so say here who stayed off.
+      const skipped = action === "on" && !conversation ? outcomes.filter((outcome) => outcome.state === "off") : [];
+      if (skipped.length) onError(skipped.map((outcome) => `${outcome.name} stays off: ${outcome.detail}`).join("\n"));
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      // Turn off pressed during a Turn on owns the buttons until it finishes.
+      if (request.current === revision) setPending(null);
+      try {
+        await refresh.current();
+      } catch (e) {
+        onError(String(e));
+      }
+    }
+  }
+
+  return (
+    <div className="council-divider council-divider-local" role="group" aria-label="Local AIs">
+      <span className="council-divider-label">Local AIs</span>
+      {switches.status && <span className="council-divider-status" aria-live="polite">{switches.status}</span>}
+      {switches.total > 0 && (
+        <span className="council-divider-actions">
+          <button
+            type="button"
+            className="council-power council-power-on"
+            onClick={() => void run("on")}
+            disabled={!switches.canTurnOn}
+            aria-label="Turn on all local AIs"
+            title="Start the model server and turn on every local AI in the council, your favourite first. One that cannot start (not enough memory, or its server does not answer) is skipped and the next is tried."
+          >
+            <span className="local-power-icon" aria-hidden="true">⏻</span> {pending === "on" ? "Starting…" : "Turn on"}
+          </button>
+          <button
+            type="button"
+            className="council-power council-power-off"
+            onClick={() => void run("off")}
+            disabled={!switches.canTurnOff}
+            aria-label="Turn off all local AIs"
+            title="Stop the local AIs' answers, turn them all off and stop the model servers Consilium started, which frees their memory"
+          >
+            <span className="local-power-icon" aria-hidden="true">⏻</span> {pending === "off" ? "Stopping…" : "Turn off"}
+          </button>
+        </span>
+      )}
+    </div>
+  );
 }

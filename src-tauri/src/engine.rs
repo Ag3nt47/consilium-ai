@@ -2622,6 +2622,13 @@ don't repeat changes that are already made.",
         }
     }
 
+    /// Ends `agents`' answers in progress in every conversation running in this process; the
+    /// other AIs in those turns carry on. Returns how many answers were stopped.
+    pub fn stop_agents(&self, agents: &[String]) -> usize {
+        let councils: Vec<_> = self.running.lock().unwrap().values().map(|running| running.council.clone()).collect();
+        councils.iter().map(|council| agents.iter().filter(|agent| council.stop_agent(agent)).count()).sum()
+    }
+
     /// A note from Consilium itself, which the human and the AIs see.
     pub fn note(&self, conversation: &str, text: &str) -> Result<Event, String> {
         let e = self.store.append(conversation, council::CONSILIUM, "system", vec![], text)?;
@@ -7164,6 +7171,20 @@ mod tests {
     }
 
     #[test]
+    fn local_fallback_does_not_undo_a_turn_off() {
+        let on = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<std::collections::HashSet<_>>();
+        let mut pause = FallbackPause::default();
+        assert!(!pause.update(on(&[]), false), "models that were never on may be started");
+        assert!(!pause.update(on(&["small"]), false));
+        assert!(pause.update(on(&[]), false), "a Turn off while every cloud AI is out is kept");
+        assert!(pause.update(on(&[]), false), "and stays kept on later checks");
+        assert!(!pause.update(on(&["big"]), false), "turning any local model on resumes the fallback");
+        assert!(pause.update(on(&[]), false));
+        assert!(!pause.update(on(&[]), true), "a cloud AI coming back clears it");
+        assert!(!pause.update(on(&[]), false));
+    }
+
+    #[test]
     fn local_fallback_powers_on_the_top_ranked_model_only_when_every_cloud_ai_is_out() {
         let members = vec!["gpt".to_string(), "claude".into(), "small".into(), "big".into()];
         let priority = vec!["big".to_string(), "small".into()];
@@ -7321,10 +7342,32 @@ fn local_fallback_step(
 const LOCAL_FALLBACK_EVERY: Duration = Duration::from_secs(60);
 const LOCAL_FALLBACK_RETRY_MS: u64 = 30 * 60_000;
 
+/// Keeps the background check from undoing a Turn off. When a local model that was on goes off
+/// while every cloud AI is out, automatic power-on waits until a cloud AI is back or a local
+/// model is turned on again. A new message can still start a local model for its own turn.
+#[derive(Default)]
+struct FallbackPause {
+    on: std::collections::HashSet<String>,
+    paused: bool,
+}
+
+impl FallbackPause {
+    fn update(&mut self, on_now: std::collections::HashSet<String>, cloud_ready: bool) -> bool {
+        if cloud_ready || on_now.iter().any(|id| !self.on.contains(id)) {
+            self.paused = false;
+        } else if self.on.iter().any(|id| !on_now.contains(id)) {
+            self.paused = true;
+        }
+        self.on = on_now;
+        self.paused
+    }
+}
+
 /// Runs the local fallback for the life of the app (see `local_fallback_step`).
 pub async fn local_fallback_loop(engine: Arc<Engine>) {
     let mut auto_on: Vec<String> = Vec::new();
     let mut failed: HashMap<String, u64> = HashMap::new();
+    let mut pause = FallbackPause::default();
     loop {
         tokio::time::sleep(LOCAL_FALLBACK_EVERY).await;
         // The human may have switched a model off themselves; it's theirs again.
@@ -7335,13 +7378,20 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
         let priority = config.local_ai_priority();
         let bench = &engine.bench;
         let installed = |id: &str| agents::by_id(id).is_some_and(agents::installed);
+        let cloud_ready = |id: &str| installed(id) && bench.until(id, now).is_none() && !bench.measured_exhausted(id, now);
+        let (local, cloud): (Vec<&String>, Vec<&String>) = config.members.iter().partition(|id| agents::is_local_id(id));
+        let paused = pause.update(
+            local.into_iter().filter(|id| !crate::localpower::is_powered_off(id)).cloned().collect(),
+            cloud.into_iter().any(|id| cloud_ready(id)),
+        );
         let step = local_fallback_step(
             &config.members,
             &priority,
             agents::is_local_id,
-            |id| installed(id) && bench.until(id, now).is_none() && !bench.measured_exhausted(id, now),
+            cloud_ready,
             |id| installed(id) && !crate::localpower::is_powered_off(id) && bench.local_unavailable_until(id, now).is_none(),
-            |id| crate::localpower::is_powered_off(id)
+            |id| !paused
+                && crate::localpower::is_powered_off(id)
                 && bench.local_unavailable_until(id, now).is_none()
                 && !failed.contains_key(id),
             if engine.running_ids().is_empty() { auto_on.as_slice() } else { &[] },
@@ -7359,7 +7409,10 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
                 let result = crate::localpower::turn_on(&id, false).await;
                 say(&crate::localpower::status_note(&name, &result));
                 match result {
-                    Ok(_) => auto_on.push(id),
+                    Ok(_) => {
+                        pause.on.insert(id.clone());
+                        auto_on.push(id);
+                    }
                     Err(_) => {
                         failed.insert(id, now + LOCAL_FALLBACK_RETRY_MS);
                     }
@@ -7374,6 +7427,7 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
                         .map_err(|e| e.to_string());
                     say(&format!("A cloud AI is back, so Consilium turned off local model {name}, which it had turned on as a fallback."));
                     if result.is_ok() {
+                        pause.on.remove(&id);
                         auto_on.retain(|other| other != &id);
                     }
                 }
