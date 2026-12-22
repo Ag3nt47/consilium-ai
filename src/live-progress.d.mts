@@ -23,7 +23,7 @@ export interface LiveProgressStore {
   getSnapshot(): readonly LiveItem[];
   post(item: LiveItemInput): void;
   finish(id: string, outcome?: LiveOutcome, result?: { elapsedMs?: number; detail?: string }): void;
-  remove(id: string): void;
+  remove(id: string, state?: LiveItem["state"]): void;
   dismiss(id: string): void;
   sweep(): void;
 }

@@ -104,7 +104,7 @@ import { ChatAttachments } from "./ChatAttachments";
 import { ChatQuickHints } from "./ChatQuickHints";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
-import { LiveProgress, useCommandProgress } from "./LiveProgress";
+import { LiveProgress, useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
@@ -4607,6 +4607,7 @@ export default function App() {
   // distinguish a submitted command from a confirmed running command.
   const [backendRunning, setBackendRunning] = useState<Set<string>>(() => new Set());
   useCommandProgress(events);
+  useMessageProgress(current, events, (sender) => senderName(sender, agents));
   const autoRunOn = !!council?.auto_run_commands || chatAutoRun;
   const monitorCommands = autoRunOn || runningCommands.size > 0;
   useEffect(() => {
