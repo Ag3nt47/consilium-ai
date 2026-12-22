@@ -486,7 +486,7 @@ impl Council {
         who.retain(|(a, _)| {
             (!done.passed.contains(a) || state.dispatches.contains_key(a))
                 && !state.policy_blocked.contains(a)
-                && agents::by_id(a).is_some()
+                && host.resolve_agent(a).is_some()
                 && !crate::switched::is_off(store.dir(), &turn.conversation, a)
                 && !store.is_waiting(&turn.conversation, a)
         });
@@ -880,6 +880,16 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         }
         let now = now_ms();
         if let Some(until) = s.bench.until(&id, now) {
+            // A usage reading can arrive just after this AI's last answer. With nothing left to
+            // answer it isn't sitting out, and a stand-in would only repeat its work.
+            let owes = {
+                let st = s.state.lock().unwrap();
+                let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
+                st.dispatches.contains_key(&id) || st.answered.get(&id).copied().unwrap_or(0) < budget
+            };
+            if !owes {
+                break;
+            }
             note_as(
                 &s,
                 CONSILIUM,
@@ -1087,6 +1097,27 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 } else {
                     finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
                 }
+                break;
+            }
+            // #4971: a local AI with nothing to do answers IDLE. Like a CI wait, the text stays out
+            // of the chat and future prompts while its usage is still counted.
+            Ok(reply) if agents::is_local(agent) && prompt::is_idle(&reply.text) => {
+                s.bench.clear(&id);
+                answered_again(&s.turn.conversation, &id);
+                if let Ok(e) = s.store.append_hidden_usage(&s.turn.conversation, &id, reply.usage) {
+                    s.host.event(&e);
+                }
+                let mut st = s.state.lock().unwrap();
+                finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
+                // Idling on what came before the human's newest message doesn't count.
+                if st.generation == asked_in {
+                    *st.answered.entry(id.clone()).or_default() += 1;
+                    if !st.dispatches.contains_key(&id) {
+                        st.passed.insert(id.clone());
+                    }
+                }
+                finish_thinking(&s, &mut st, &id);
+                drop(st);
                 break;
             }
             Ok(reply) if rounds > 1 && prompt::is_pass(&reply.text) => {
@@ -1678,6 +1709,9 @@ mod tests {
         power_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         power_log: Mutex<Vec<String>>,
         auto_power: Arc<crate::auto_power::Registry>,
+        /// Runs once a reply is saved, before its author looks for more to do.
+        #[allow(clippy::type_complexity)]
+        on_message: Option<Box<dyn Fn(&Event) + Send + Sync>>,
         /// Answer `LOCAL_AI:` lines and local failures with notes, as the app does.
         care: bool,
     }
@@ -1726,6 +1760,9 @@ mod tests {
             })
         }
         fn event(&self, e: &Event) {
+            if let Some(hook) = self.on_message.as_ref().filter(|_| e.kind == "message") {
+                hook(e);
+            }
             if e.kind == "message" && e.sender == "gpt" {
                 if let Some(gate) = &self.wait_for_gpt {
                     gate.notify_one();
@@ -1801,6 +1838,7 @@ mod tests {
             power_gate: None,
             power_log: Mutex::new(vec![]),
             auto_power: Default::default(),
+            on_message: None,
         }
     }
 
@@ -1980,6 +2018,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_ai_known_only_to_the_host_is_asked_when_addressed() {
+        let local = crate::customai::test_agent(crate::customai::CustomAi {
+            id: "hostlocal".into(),
+            name: "Host Local".into(),
+            base_url: "http://127.0.0.1:18080/v1".into(),
+            model: "test-local".into(),
+            local: true,
+            host: None,
+            launcher: None,
+        });
+        let (store, c) = setup();
+        let mut host = fake(|_, _, _| Ok("ready".into()));
+        host.locals = vec![local];
+        host.installed.insert(local.id);
+        let events = go_with_members(&store, &c, Arc::new(host), &["hostlocal"], &["hostlocal"], 1, Arc::new(Bench::new())).await;
+        assert_eq!(said(&events), [("hostlocal".to_string(), "ready".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn running_out_of_usage_after_answering_needs_no_stand_in() {
+        let (store, c) = setup();
+        let bench = Arc::new(Bench::new());
+        let mut host = fake(|id, _, _| Ok(format!("{id} answered")));
+        // A usage reading can arrive between the saved answer and the AI's check for more work.
+        let reading = bench.clone();
+        host.on_message = Some(Box::new(move |e| {
+            if e.sender == "gpt" {
+                reading.bench("gpt", now_ms() + 3_600_000, true);
+            }
+        }));
+        let events = go(&store, &c, Arc::new(host), &["gpt"], 1, bench).await;
+        assert_eq!(said(&events), [("gpt".to_string(), "gpt answered".to_string())]);
+        assert!(!events.iter().any(|e| e.text.contains("sitting out")), "an AI that finished its part isn't sitting out");
+    }
+
+    #[tokio::test]
     async fn a_ci_wait_is_hidden_accounted_and_survives_a_restart() {
         let (store, c) = setup();
         let usage = crate::store::TokenUsage { input_tokens: 100, output_tokens: 4, total_tokens: 104, ..Default::default() };
@@ -1995,6 +2069,40 @@ mod tests {
         let resumed = Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new());
         tokio::time::timeout(Duration::from_secs(5), resumed.run()).await.expect("the filtered restart ends");
         assert!(host.asked.lock().unwrap().is_empty(), "a restart must not invoke a waiting AI");
+    }
+
+    #[tokio::test]
+    async fn only_a_local_ais_bare_idle_is_hidden_and_its_usage_is_counted() {
+        let local = crate::customai::test_agent(crate::customai::CustomAi {
+            id: "localidle".into(),
+            name: "Local Idle".into(),
+            base_url: "http://127.0.0.1:18080/v1".into(),
+            model: "test-local".into(),
+            local: true,
+            host: None,
+            launcher: None,
+        });
+        let usage = crate::store::TokenUsage { input_tokens: 100, output_tokens: 1, total_tokens: 101, ..Default::default() };
+
+        let (store, c) = setup();
+        let mut host = fake(|_, _, _| Ok("IDLE".into()));
+        host.locals = vec![local];
+        host.installed.extend([local.id]);
+        host.usage = Some(usage);
+        let events = go_with_members(&store, &c, Arc::new(host), &["localidle"], &["localidle"], 1, Arc::new(Bench::new())).await;
+        assert!(!events.iter().any(|e| e.sender == "localidle" && (e.kind == "message" || e.kind == "system" || e.kind == "error")));
+        assert!(events.iter().any(|e| e.sender == "localidle" && e.kind == "seen" && e.usage == Some(usage)));
+
+        let (store, c) = setup();
+        let mut host = fake(|_, _, _| Ok("IDLE until #12 is unblocked".into()));
+        host.locals = vec![local];
+        host.installed.extend([local.id]);
+        let events = go_with_members(&store, &c, Arc::new(host), &["localidle"], &["localidle"], 1, Arc::new(Bench::new())).await;
+        assert_eq!(said(&events), vec![("localidle".into(), "IDLE until #12 is unblocked".into())]);
+
+        let (store, c) = setup();
+        let events = go(&store, &c, Arc::new(fake(|_, _, _| Ok("IDLE".into()))), &["gpt"], 1, Arc::new(Bench::new())).await;
+        assert_eq!(said(&events), vec![("gpt".into(), "IDLE".into())]);
     }
 
     #[tokio::test]
