@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.88
 
+- A small pill under the Tasks button shows what is running, how far it is and about how long is left: command boxes on this computer, GitHub checks for the workspace's projects, voice pack downloads and release builds. Click it for a list with a progress bar for each item. An AI or a person can add an item by writing `PROGRESS: <name> | 72% | 10 min left` on its own line in chat, and end it with `| done` or `| failed`.
+- A local AI's request that names no task, command or file is held instead of being put to you, and a local AI's repeat of a question you already approved or denied is dropped. Cloud AIs reviewing a held request can only deny it.
+- A Claude session that was started before the last Claude update now holds back the next automatic update as well, instead of being updated underneath itself.
 - The Auto-run warning opens out of its button: a line rises from the button and opens into the box, the way the project chooser's boxes open (Netrunner and Retro '84 themes with effects on). It is still a warning you must answer before Auto-run turns on.
 - Long conversations stay smooth. Message cards that are off screen are no longer laid out or painted, so the chat does the work of the dozen cards in view instead of the hundred or more in the conversation: with 129 cards, one relayout of the chat dropped from 23 to 36 ms to 7 to 9 ms and one restyle from 76 to 96 ms to 22 to 29 ms. Each card keeps its recorded height, so the chat does not jump as cards leave the view. This applies on Windows; macOS and Linux keep drawing every card until their web view supports the clip margin that leaves room for a card's shadow.
 - A new message no longer redraws every message already in the conversation, and text that is typed out catches up after a busy moment instead of falling behind.
