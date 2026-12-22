@@ -1619,6 +1619,30 @@ code {
   gap: 12px;
 }
 
+/* Off-screen messages are not laid out or painted. A conversation draws a hundred or more cards,
+   each with its own frame, shadow and (in some themes) blur, and the browser worked through
+   every one of them whenever the chat's layout changed: an arriving message, a line of typed
+   text wrapping, a step of the follow glide. With 129 cards drawn, one relayout of the chat took
+   23 to 36 ms and one restyle 76 to 96 ms, each more than a frame; with the off-screen cards
+   skipped they take 7 to 9 ms and 22 to 29 ms. Those stalls are what cut arrival animations
+   short and made the chat jump in long conversations.
+   A skipped card keeps the height card-height-memory.mjs recorded for it, so the scroll position
+   does not move; a card with no recorded height is always drawn. It must also not shrink: the
+   chat is a flex column taller than its box, and a card whose contents are skipped has no
+   minimum height of its own, so without flex-shrink: 0 every skipped card was squashed down to
+   its padding.
+   The card under the pointer, the one holding focus and the one arriving are never skipped: the
+   property clips a card's contents to its box (plus the margin below, which leaves room for its
+   shadow), and a menu or glow that belongs to the card in use must not be clipped. An engine
+   without overflow-clip-margin would cut the shadows off, so it keeps drawing every card. */
+@supports (content-visibility: auto) and (overflow-clip-margin: 1px) {
+  .messages > [data-reveal="message"][data-height-known="true"]:not([data-reveal-active="true"], [data-reveal-waiting="true"], :hover, :focus-within) {
+    content-visibility: auto;
+    overflow-clip-margin: 48px;
+    flex-shrink: 0;
+  }
+}
+
 .empty {
   margin: auto;
   max-width: 460px;
@@ -6542,11 +6566,15 @@ button.attachment {
 .collapsible-toolbar > .toolbar-handle { order: 1; }
 .collapsible-toolbar > .btn { transition: width 0.15s ease, max-width 0.15s ease, opacity 0.15s ease; }
 .collapsible-ask > .chip { white-space: nowrap; transition: max-width 0.15s ease, opacity 0.15s ease; }
+/* `has-on` is set where each strip is drawn, while one of its own buttons or chips is switched
+   on. It stands for `:has(> .btn.on)` and `:has(> .chip.on)`: with those two selectors the browser
+   worked out the style of the whole window again every time anything was added to or removed
+   from the chat, which cost more the longer the conversation and stalled its animations. */
 @media (hover: hover) {
-  .collapsible-toolbar:not(:hover):not(:focus-within):not(:has(> .btn.on)) > .btn {
+  .collapsible-toolbar:not(:hover):not(:focus-within):not(.has-on) > .btn {
     width: 0; min-width: 0; max-width: 0; padding: 0; border-width: 0; opacity: 0; overflow: hidden; flex: 0 0 0;
   }
-  .collapsible-ask:has(> .chip.on):not(:hover):not(:focus-within) > .chip:not(.on) {
+  .collapsible-ask.has-on:not(:hover):not(:focus-within) > .chip:not(.on) {
     max-width: 0; padding-inline: 0; border-width: 0; margin-right: -6px; opacity: 0; overflow: hidden;
   }
 }

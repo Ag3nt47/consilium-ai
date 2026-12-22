@@ -8,8 +8,10 @@ import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
-import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatGlideStep, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
+import { rememberCardHeights } from "./card-height-memory.mjs";
+import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatGlideStep, chatMotionEnabled, chatScrollBehavior, jumpToLatestShown, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
+import { keepSame, sameProps } from "./same-content.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
 import { resetAnnouncement, resetsAvailableLabel } from "./reset-forecast.mjs";
@@ -694,12 +696,11 @@ type Decide = (key: string, request: string, requester: string, approved: boolea
 type Respond = (key: string, request: string, requester: string, response: string) => Promise<void>;
 
 /** Message text with REQUEST:, ADD_AI:, TASK:, and directive lines highlighted, with decision controls when supplied. */
-function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, autoApprovalKeys, autoApproves = false, reveal = false, writing = false, netrunner = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; autoApprovalKeys?: ReadonlySet<string>; autoApproves?: boolean; reveal?: boolean; writing?: boolean; netrunner?: boolean }) {
+function MessageBody({ event, agents = [], answered, deciding, decide, respond, commands, controls, original, autoApprovalKeys, autoApproves = false, reveal = false, writing = false, netrunner = false }: { event: ChatEvent; agents?: readonly AgentInfo[]; answered?: Map<string, RequestResolution>; deciding?: Set<string>; decide?: Decide; respond?: Respond; commands?: CommandActions; controls?: ControlActions; /** For a command's output report: the message whose command box it reports on. */ original?: ChatEvent; autoApprovalKeys?: ReadonlySet<string>; autoApproves?: boolean; reveal?: boolean; writing?: boolean; netrunner?: boolean }) {
   const text = event.text;
   const lines = text.split("\n");
   const fences = fencedBlocks(text);
   const receipt = commandRevealReceipt(event);
-  const original = receipt ? commands?.eventsById.get(receipt.eventId) : undefined;
   const originalFence = receipt && original && original.sender !== "human" &&
     (original.kind === "message" || original.kind === "error")
     ? fencedBlocks(original.text)[receipt.blockIndex]
@@ -891,7 +892,6 @@ type CommandActions = {
   handled: Map<string, CommandState>;
   running: Set<string>;
   outcomes: Map<string, "success" | "failed">;
-  eventsById: ReadonlyMap<string, ChatEvent>;
   run: (eventId: string, index: number) => void;
   edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => void;
   deny: (eventId: string, index: number, sender: string) => void;
@@ -2288,6 +2288,167 @@ function SystemStatusBox({ pressure, wifi, names, linkStatus }: { pressure: Syst
   );
 }
 
+/** The value from the last render when this render's holds the same content (see same-content.mjs). */
+function useSameContent<T>(value: T): T {
+  const kept = useRef(value);
+  kept.current = keepSame(kept.current, value);
+  return kept.current;
+}
+
+/** A function whose identity never changes and which runs the newest `fn`, for handlers given to memoized rows. */
+function useLatestCallback<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
+  const latest = useRef(fn);
+  useLayoutEffect(() => { latest.current = fn; });
+  return useCallback((...args: A) => latest.current(...args), []);
+}
+
+const NO_RECEIPTS: SeenReceipt[] = [];
+
+/** One drawn entry of the transcript, with the read receipts, owner line and command handoffs that belong to it. */
+type TranscriptRowProps = {
+  e: ChatEvent;
+  agents: AgentInfo[];
+  current: string | null;
+  cardArrivals: CardArrivals;
+  transferArrivals: CardArrivals;
+  cardReveal: boolean;
+  cardWriting: boolean;
+  netrunnerReveal: boolean;
+  readyForArrival: () => boolean;
+  /** This message's delete button was clicked once and waits for the confirming click. */
+  armed: boolean;
+  seen: SeenReceipt[];
+  /** The AIs working on this message and waiting to; absent when no turn is running. */
+  ownership?: { working: string[]; queued: string[] };
+  transfers?: PowerShellTransferItem[];
+  /** For a command's output report: the message whose command box it reports on. */
+  original?: ChatEvent;
+  answered: Map<string, RequestResolution>;
+  decidingRequests: Set<string>;
+  autoApprovalKeys: ReadonlySet<string>;
+  autoApproves: boolean;
+  commandActions: CommandActions;
+  controlActions: ControlActions;
+  decide: Decide;
+  respondToRequest: Respond;
+  replyTo: (e: ChatEvent) => void;
+  deleteMessage: (e: ChatEvent) => void;
+  bringIn: (a: AgentInfo) => void;
+  setError: (message: string | null) => void;
+};
+/** Lists worked out again for every row on each new message; a row is drawn again only when its own changed. */
+const TRANSCRIPT_ROW_LISTS = ["seen", "ownership", "transfers"] as const;
+
+// A conversation draws a few hundred of these. Each is drawn again only when something it shows
+// changed, not whenever the window around it does: a new message, a read receipt, a working
+// indicator or a status poll used to redraw every message on screen, which is what stalled the
+// arrival, typing and scrolling animations in a long or busy conversation.
+const TranscriptRow = memo(function TranscriptRow({
+  e, agents, current, cardArrivals, transferArrivals, cardReveal, cardWriting, netrunnerReveal, readyForArrival,
+  armed, seen, ownership, transfers, original, answered, decidingRequests, autoApprovalKeys, autoApproves,
+  commandActions, controlActions, decide, respondToRequest, replyTo, deleteMessage, bringIn, setError,
+}: TranscriptRowProps) {
+  return (
+    <Fragment>
+    <RevealOnArrival arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
+      {(active, waiting) => e.kind === "message" ? (
+        <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
+          data-reveal="message" data-reveal-active={active ? "true" : undefined}
+          data-reveal-waiting={waiting ? "true" : undefined}
+          data-reveal-speaker={e.sender === "human" ? "human" : e.sender === "consilium" ? "system" : "ai"}>
+          <CardReveal>
+            <div className="msg-head">
+              <span className="who">{senderName(e.sender, agents, e.via)}</span>
+              {e.to.length > 0 && e.sender === "human" && (
+                <span className="to">
+                  {"→ "}
+                  {e.to.map((t, idx) => (
+                    <Fragment key={t}>
+                      {idx > 0 && ", "}
+                      <span className="to-target" style={{ color: participantColor(t, agents) }}>
+                        {senderName(t, agents)}
+                      </span>
+                    </Fragment>
+                  ))}
+                </span>
+              )}
+              <span className="when">{time(e.ts)}</span>
+              <button
+                type="button"
+                className="msg-reply"
+                data-chat-hint={`Quote this message in the prompt box and address the reply to ${senderName(e.sender, agents, e.via)}.`}
+                aria-label={`Reply to ${senderName(e.sender, agents, e.via)}`}
+                onClick={() => replyTo(e)}
+              >
+                ↩
+              </button>
+              {e.sender === "human" && current && (
+                <button
+                  type="button"
+                  className={`msg-delete${armed ? " armed" : ""}`}
+                  data-chat-hint={armed
+                    ? "Click again to delete. The AIs will disregard this message and drop the unfinished tasks it started."
+                    : "Delete this message. The AIs will disregard it and drop the unfinished tasks it started."}
+                  aria-label={armed ? "Confirm deleting this message" : "Delete this message"}
+                  onClick={() => deleteMessage(e)}
+                >
+                  {armed ? "Delete?" : "🗑"}
+                </button>
+              )}
+              {e.usage && e.usage.total_tokens > 0 && (
+                <span
+                  className="tokens-tag"
+                  aria-label={e.usage.output_rate_milli !== undefined ? `Provider-reported completion rate: ${(e.usage.output_rate_milli / 1000).toFixed(1)} tokens per second` : undefined}
+                  title={`Turn usage:\n• Total: ${num(e.usage.total_tokens)}\n• Input: ${num(e.usage.input_tokens)}\n• Output: ${num(e.usage.output_tokens)}${e.usage.thinking_tokens ? `\n• Thinking: ${num(e.usage.thinking_tokens)}` : ""}${e.usage.cache_read_tokens ? `\n• Cache read: ${num(e.usage.cache_read_tokens)}` : ""}`}
+                >
+                  {formatTokens(e.usage.total_tokens)} tokens
+                  {e.usage.output_rate_milli !== undefined && ` · ${(e.usage.output_rate_milli / 1000).toFixed(1)} tok/s`}
+                </span>
+              )}
+            </div>
+            {e.attachments && e.attachments.length > 0 && (
+              current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
+            )}
+            <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} original={original} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
+            {e.sender === "human" && ownership && (
+              <TaskOwnership ids={ownership.working} queued={ownership.queued} objective={taskObjective(e.text)} agents={agents} />
+            )}
+            <ClaimedTask event={e} agents={agents} />
+            <SeenLine receipts={seen} agents={agents} />
+            {e.add_ai?.filter((id) => agents.some((a) => a.id === id && !a.member)).map((id) => {
+              const a = agents.find((x) => x.id === id)!;
+              return (
+                <div key={id} className="addai-suggest">
+                  {senderName(e.sender, agents)} suggests adding <b>{a.name}</b> to the council.
+                  <button title="Bring this AI into the council, installing it or opening its sign-in first if needed" className="btn primary small-btn" onClick={() => bringIn(a)}>
+                    {agentState(a) === "ready" ? `Add ${a.name}` : agentState(a) === "missing" ? `Install ${a.name}` : `Sign in to ${a.name}`}
+                  </button>
+                </div>
+              );
+            })}
+          </CardReveal>
+        </article>
+      ) : (
+        <div key={e.id} className={`note note-${e.kind}`}
+          data-reveal="message" data-reveal-active={active ? "true" : undefined}
+          data-reveal-waiting={waiting ? "true" : undefined}
+          data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
+          <CardReveal>
+            {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
+              <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} original={original} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
+            ) : <NoteBody text={e.sender === "consilium" && e.kind === "system" && e.text.includes("\nLinked AI switch outcome: ") ? e.text.split("\nLinked AI switch outcome: ", 1)[0] : e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
+          </CardReveal>
+        </div>
+      )}
+    </RevealOnArrival>
+    {transfers?.map(item => (
+      <PowerShellTransfer key={item.key} item={item} arrivals={transferArrivals} motion={cardReveal}
+        netrunner={netrunnerReveal} readyToReveal={readyForArrival} />
+    ))}
+    </Fragment>
+  );
+}, (previous, next) => sameProps(previous, next, TRANSCRIPT_ROW_LISTS));
+
 // The prompt box keeps its own text so typing re-renders only this textarea, not the whole
 // conversation (which made the caret lag in long chats). The app reads and sets it through a handle
 // and only hears about empty <-> non-empty changes, for the Send button.
@@ -2769,6 +2930,20 @@ export default function App() {
   // Follow new messages only while the human is at the bottom of the chat. Scrolling up to read
   // (or jumping to a request) pins the view until they scroll back down or press "New messages".
   const messagesRef = useRef<HTMLElement>(null);
+  // Off-screen cards are not drawn; each keeps the height recorded here so the chat does not jump.
+  const cardHeights = useRef<{ list: HTMLElement; stop: () => void } | null>(null);
+  useEffect(() => {
+    const list = messagesRef.current;
+    if (cardHeights.current?.list === list) return;
+    cardHeights.current?.stop();
+    cardHeights.current = list ? { list, stop: rememberCardHeights(list) } : null;
+  });
+  // Forgetting the list here matters: React's strict mode runs this cleanup and then the effect
+  // above again, and that effect starts recording only for a list it is not already holding.
+  useEffect(() => () => {
+    cardHeights.current?.stop();
+    cardHeights.current = null;
+  }, []);
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const followTarget = useRef<{ end: number; smooth: boolean; requestedAt: number } | null>(null);
@@ -3011,7 +3186,8 @@ export default function App() {
             };
           });
           saveCachedAgents(next);
-          return next;
+          // A refresh that found nothing new keeps the list the drawn messages already hold.
+          return keepSame(prev, next);
         });
         setCouncil((current) => {
           if (!current || localAiPreferencesRevision.current === localAiRevision) return nextCouncil;
@@ -3027,7 +3203,7 @@ export default function App() {
         if (usageRefreshRef.current) return;
         const usageRequest = api
           .usage()
-          .then((byId) => setAgents((prev) => prev.map((a) => ({ ...a, usage: byId[a.id] ?? null }))))
+          .then((byId) => setAgents((prev) => keepSame(prev, prev.map((a) => ({ ...a, usage: byId[a.id] ?? null })))))
           .then(() => api.resetForecast())
           .then((f) => setForecast(f ?? null))
           .then(() => api.claudeResetHistory())
@@ -3531,8 +3707,6 @@ export default function App() {
     const top = el.scrollTop;
     const nearBottom = chatAtEnd(el);
     const readerIntent = Date.now() - userScrollIntentRef.current < 400;
-    // The jump button shows whenever the view is off the bottom, not only when far up.
-    setAwayFromLatest(!nearBottom);
     // Only an upward scroll unpins: smooth auto-scrolls and growing content never move scrollTop up.
     if (top < lastScrollTopRef.current - 2 && readerIntent) {
       followRef.current = false;
@@ -3542,6 +3716,10 @@ export default function App() {
       followRef.current = true;
       setUnseen(0);
     }
+    // The jump button shows whenever a reader is off the bottom, not only when far up. While the
+    // chat is itself following to the newest message it is off the bottom for the length of the
+    // glide; drawing the button then added and removed an entry of the list in mid-motion.
+    setAwayFromLatest(jumpToLatestShown(nearBottom, followRef.current));
     lastScrollTopRef.current = top;
   }
 
@@ -4448,12 +4626,14 @@ export default function App() {
     () => (backendRunning.size ? new Set([...runningCommands, ...backendRunning]) : runningCommands),
     [runningCommands, backendRunning],
   );
-  const ranCommands = useMemo(() => handledCommands(events, (event, index) => {
+  // These lookups are worked out again from every new message and nearly always come out the
+  // same. Keeping the previous one when nothing in it changed lets the drawn messages stay.
+  const ranCommands = useSameContent(useMemo(() => handledCommands(events, (event, index) => {
     const fence = fencedBlocks(event.text)[index];
     return fence?.closed && shellName(fence.lang) ? `${fence.lang}\n${fence.code}` : null;
-  }), [events]);
-  const commandOutcomes = useMemo(() => commandRevealOutcomes(events), [events]);
-  const commandCollapse = useMemo(() => {
+  }), [events]));
+  const commandOutcomes = useSameContent(useMemo(() => commandRevealOutcomes(events), [events]));
+  const commandCollapse = useSameContent(useMemo(() => {
     const prompts = new Map<string, CommandBoxOutput["outcome"]>();
     const outputs = new Set<string>();
     let hasLaterMessage = false;
@@ -4469,8 +4649,20 @@ export default function App() {
       if (!prompts.has(receipt.key)) prompts.set(receipt.key, receipt.outcome);
     }
     return { prompts, outputs };
-  }, [events]);
+  }, [events]));
   const eventsById = useMemo(() => new Map(events.map((event) => [event.id, event])), [events]);
+  const eventsByIdRef = useRef(eventsById);
+  eventsByIdRef.current = eventsById;
+  // Each command output report, by its own id, with the message whose command box it reports on.
+  const receiptSources = useSameContent(useMemo(() => {
+    const sources = new Map<string, ChatEvent>();
+    for (const event of events) {
+      const receipt = commandRevealReceipt(event);
+      const source = receipt && eventsById.get(receipt.eventId);
+      if (source) sources.set(event.id, source);
+    }
+    return sources;
+  }, [events, eventsById]));
   const transferArrivals = useMemo(createCardArrivals, [current]);
   const [transfersSeen, setTransfersSeen] = useState<{ conversation: string | null; keys: Set<string>; direct: Set<string> }>({ conversation: null, keys: new Set(), direct: new Set() });
   const runningPowerShell = useMemo(() => {
@@ -4524,7 +4716,6 @@ export default function App() {
     running: busyCommands,
     outcomes: commandOutcomes,
     collapse: commandCollapse,
-    eventsById,
     canAlwaysRun: (sender: string) =>
       !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
     alwaysRun: (eventId: string, index: number) => {
@@ -4537,7 +4728,7 @@ export default function App() {
     autoRunChat: (eventId: string, index: number) => setAutoRunAsk({ eventId, index }),
     edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => {
       const key = `${eventId}#${index}`;
-      const event = eventsById.get(eventId);
+      const event = eventsByIdRef.current.get(eventId);
       const shell = shellName(fence.lang);
       if (current && event && shell && canEditCommand(event, fence) && !ranCommands.has(key) && !busyCommands.has(key)) {
         setCommandEdit({ conversation: current, eventId, index, code: fence.code, shell, opener });
@@ -4562,9 +4753,9 @@ export default function App() {
       const to = members.some((m) => m.id === sender) ? [sender] : [];
       api.send(current, deniedText(senderName(sender, agents), eventId, index), to, 1).catch((e) => setError(String(e)));
     },
-  }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, eventsById, current, members, agents, council?.auto_run_commands, chatAutoRun]);
+  }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, current, members, agents, council?.auto_run_commands, chatAutoRun]);
   const [runningControls, setRunningControls] = useState<Set<string>>(() => new Set());
-  const handledControls = useMemo(() => handledComputerControls(events), [events]);
+  const handledControls = useSameContent(useMemo(() => handledComputerControls(events), [events]));
   const controlActions = useMemo<ControlActions>(() => ({
     handled: handledControls,
     running: runningControls,
@@ -4588,7 +4779,20 @@ export default function App() {
       api.send(current, deniedComputerControl(senderName(sender, agents), eventId, index), to, 1).catch((error) => setError(String(error)));
     },
   }), [handledControls, runningControls, current, members, agents]);
-  const answered = useMemo(() => answeredRequests(events), [events]);
+  const answered = useSameContent(useMemo(() => answeredRequests(events), [events]));
+  // The drawn messages keep these handlers from one render to the next (see TranscriptRow).
+  const rowDecide = useLatestCallback(decide);
+  const rowRespond = useLatestCallback(respondToRequest);
+  const rowBringIn = useLatestCallback(bringIn);
+  const rowDelete = useLatestCallback((e: ChatEvent) => {
+    if (armedDelete !== e.id) { setArmedDelete(e.id); return; }
+    setArmedDelete(null);
+    const conversation = current;
+    if (!conversation) return;
+    api.removeMessage(conversation, e.id)
+      .then(() => { markDeleted(e.id); setEvents((prev) => prev.filter((item) => item.id !== e.id)); })
+      .catch((err) => setError(String(err)));
+  });
   const unanswered = useMemo(() => pendingRequests(events, answered, requestFloor), [events, answered, requestFloor]);
   const unansweredCmds = useMemo(() => pendingCommands(events, ranCommands, requestFloor, OS), [events, ranCommands, requestFloor]);
   const unansweredControls = useMemo(
@@ -5239,6 +5443,8 @@ export default function App() {
     if (!q) return paletteCommands;
     return paletteCommands.filter((c) => c.name.toLowerCase().includes(q) || (c.hint && c.hint.toLowerCase().includes(q)));
   }, [paletteCommands, paletteQuery]);
+  // The AIs offered as "Ask" chips: the council's members, less the local ones that are off.
+  const askChips = members.filter((a) => !isLocalOffline(a));
 
   return (
     <div className="app" data-backdrop={prefs.backdrop.enabled ? prefs.backdrop.mode : undefined}>
@@ -5746,7 +5952,7 @@ export default function App() {
                 {paletteKey}
               </button>
             </div>
-            <div className="topbar-tools collapsible-toolbar">
+            <div className={`topbar-tools collapsible-toolbar${auditOpen || repoOpen || branchesOpen ? " has-on" : ""}`}>
               <span className="toolbar-handle" aria-hidden="true" title="More actions: hover, or press Tab to reach them">&#8943;</span>
               <button
                 title="Ask every AI for a concise report of completed work, current work, blockers, uncommitted changes and next step"
@@ -5954,110 +6160,16 @@ export default function App() {
             </div>
           )}
           {visibleEvents.map((e) => e.kind === "seen" ? null : (
-            <Fragment key={e.id}>
-            <RevealOnArrival arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
-              {(active, waiting) => e.kind === "message" ? (
-                <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
-                  data-reveal="message" data-reveal-active={active ? "true" : undefined}
-                  data-reveal-waiting={waiting ? "true" : undefined}
-                  data-reveal-speaker={e.sender === "human" ? "human" : e.sender === "consilium" ? "system" : "ai"}>
-                  <CardReveal>
-                    <div className="msg-head">
-                      <span className="who">{senderName(e.sender, agents, e.via)}</span>
-                      {e.to.length > 0 && e.sender === "human" && (
-                        <span className="to">
-                          {"→ "}
-                          {e.to.map((t, idx) => (
-                            <Fragment key={t}>
-                              {idx > 0 && ", "}
-                              <span className="to-target" style={{ color: participantColor(t, agents) }}>
-                                {senderName(t, agents)}
-                              </span>
-                            </Fragment>
-                          ))}
-                        </span>
-                      )}
-                      <span className="when">{time(e.ts)}</span>
-                      <button
-                        type="button"
-                        className="msg-reply"
-                        data-chat-hint={`Quote this message in the prompt box and address the reply to ${senderName(e.sender, agents, e.via)}.`}
-                        aria-label={`Reply to ${senderName(e.sender, agents, e.via)}`}
-                        onClick={() => replyTo(e)}
-                      >
-                        ↩
-                      </button>
-                      {e.sender === "human" && current && (
-                        <button
-                          type="button"
-                          className={`msg-delete${armedDelete === e.id ? " armed" : ""}`}
-                          data-chat-hint={armedDelete === e.id
-                            ? "Click again to delete. The AIs will disregard this message and drop the unfinished tasks it started."
-                            : "Delete this message. The AIs will disregard it and drop the unfinished tasks it started."}
-                          aria-label={armedDelete === e.id ? "Confirm deleting this message" : "Delete this message"}
-                          onClick={() => {
-                            if (armedDelete !== e.id) { setArmedDelete(e.id); return; }
-                            setArmedDelete(null);
-                            const conversation = current;
-                            api.removeMessage(conversation, e.id)
-                              .then(() => { markDeleted(e.id); setEvents((prev) => prev.filter((item) => item.id !== e.id)); })
-                              .catch((err) => setError(String(err)));
-                          }}
-                        >
-                          {armedDelete === e.id ? "Delete?" : "🗑"}
-                        </button>
-                      )}
-                      {e.usage && e.usage.total_tokens > 0 && (
-                        <span
-                          className="tokens-tag"
-                          aria-label={e.usage.output_rate_milli !== undefined ? `Provider-reported completion rate: ${(e.usage.output_rate_milli / 1000).toFixed(1)} tokens per second` : undefined}
-                          title={`Turn usage:\n• Total: ${num(e.usage.total_tokens)}\n• Input: ${num(e.usage.input_tokens)}\n• Output: ${num(e.usage.output_tokens)}${e.usage.thinking_tokens ? `\n• Thinking: ${num(e.usage.thinking_tokens)}` : ""}${e.usage.cache_read_tokens ? `\n• Cache read: ${num(e.usage.cache_read_tokens)}` : ""}`}
-                        >
-                          {formatTokens(e.usage.total_tokens)} tokens
-                          {e.usage.output_rate_milli !== undefined && ` · ${(e.usage.output_rate_milli / 1000).toFixed(1)} tok/s`}
-                        </span>
-                      )}
-                    </div>
-                    {e.attachments && e.attachments.length > 0 && (
-                      current && <ChatAttachments conversation={current} attachments={e.attachments} onError={setError} />
-                    )}
-                    <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={e.sender === "human" ? undefined : decide} respond={e.sender === "human" ? undefined : respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
-                    {e.sender === "human" && busy && ownershipByMessage.has(e.id) && (
-                      <TaskOwnership ids={ownershipByMessage.get(e.id)!.working} queued={ownershipByMessage.get(e.id)!.queued} objective={taskObjective(e.text)} agents={agents} />
-                    )}
-                    <ClaimedTask event={e} agents={agents} />
-                    <SeenLine receipts={seenByMessage.get(e.id) ?? []} agents={agents} />
-                    {e.add_ai?.filter((id) => agents.some((a) => a.id === id && !a.member)).map((id) => {
-                      const a = agents.find((x) => x.id === id)!;
-                      return (
-                        <div key={id} className="addai-suggest">
-                          {senderName(e.sender, agents)} suggests adding <b>{a.name}</b> to the council.
-                          <button title="Bring this AI into the council, installing it or opening its sign-in first if needed" className="btn primary small-btn" onClick={() => bringIn(a)}>
-                            {agentState(a) === "ready" ? `Add ${a.name}` : agentState(a) === "missing" ? `Install ${a.name}` : `Sign in to ${a.name}`}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </CardReveal>
-                </article>
-              ) : (
-                <div key={e.id} className={`note note-${e.kind}`}
-                  data-reveal="message" data-reveal-active={active ? "true" : undefined}
-                  data-reveal-waiting={waiting ? "true" : undefined}
-                  data-reveal-speaker={e.kind === "system" || e.sender === "consilium" ? "system" : e.sender === "human" ? "human" : "ai"}>
-                  <CardReveal>
-                    {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
-                      <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
-                    ) : <NoteBody text={e.sender === "consilium" && e.kind === "system" && e.text.includes("\nLinked AI switch outcome: ") ? e.text.split("\nLinked AI switch outcome: ", 1)[0] : e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
-                  </CardReveal>
-                </div>
-              )}
-            </RevealOnArrival>
-            {transfersByEvent.get(e.id)?.map(item => (
-              <PowerShellTransfer key={item.key} item={item} arrivals={transferArrivals} motion={cardReveal}
-                netrunner={netrunnerReveal} readyToReveal={readyForArrival} />
-            ))}
-            </Fragment>
+            <TranscriptRow key={e.id} e={e} agents={agents} current={current}
+              cardArrivals={cardArrivals} transferArrivals={transferArrivals} cardReveal={cardReveal} cardWriting={cardWriting}
+              netrunnerReveal={netrunnerReveal} readyForArrival={readyForArrival}
+              armed={armedDelete === e.id} seen={seenByMessage.get(e.id) ?? NO_RECEIPTS}
+              ownership={busy ? ownershipByMessage.get(e.id) : undefined} transfers={transfersByEvent.get(e.id)}
+              original={receiptSources.get(e.id)} answered={answered} decidingRequests={decidingRequests}
+              autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves}
+              commandActions={commandActions} controlActions={controlActions}
+              decide={rowDecide} respondToRequest={rowRespond} replyTo={replyTo} deleteMessage={rowDelete}
+              bringIn={rowBringIn} setError={setError} />
           ))}
           {awayFromLatest && (
             <div className="jump-latest-wrap">
@@ -6138,9 +6250,9 @@ export default function App() {
               netrunner={netrunnerReveal}
             />
           )}
-          <div className="composer-controls collapsible-ask composer-feature-bar">
+          <div className={`composer-controls collapsible-ask composer-feature-bar${askChips.some((a) => targets.includes(a.id)) ? " has-on" : ""}`}>
             <span className="section-label">Ask</span>
-            {members.filter((a) => !isLocalOffline(a)).map((a) => (
+            {askChips.map((a) => (
               <label
                 key={a.id}
                 className={`chip chip-${a.id} ${targets.includes(a.id) ? "on" : ""}${isExhausted(a) ? " chip-exhausted" : ""}`}

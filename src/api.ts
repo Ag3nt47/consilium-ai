@@ -4,7 +4,7 @@ import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { demoApi } from "./demo";
+import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
 export interface CatalogTool {
@@ -1375,17 +1375,17 @@ export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Prom
 }
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(() => undefined);
+  if (!IN_APP) return Promise.resolve(onDemoEvent(fn));
   return listen<ChatEvent>("consilium://event", (msg) => fn(msg.payload));
 }
 
 export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(() => undefined);
+  if (!IN_APP) return Promise.resolve(onDemoTurn(fn));
   return listen<TurnState>("consilium://turn", (msg) => fn(msg.payload));
 }
 
 export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(() => undefined);
+  if (!IN_APP) return Promise.resolve(onDemoActivity(fn));
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
 }
 

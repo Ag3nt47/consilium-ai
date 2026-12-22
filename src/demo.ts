@@ -6,8 +6,11 @@
 // `step` (0-5) picks a moment in the scripted conversation; `setup=1` shows the first-run setup
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
+// `stream=400` then delivers an invented message every 400 ms, as a busy council would, to check
+// arrivals, following and the working indicators under load; `window.__consiliumDemo` delivers
+// one message, turn or activity update on request.
 // Nothing here touches the network or real conversations.
-import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentActivity, AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -342,6 +345,64 @@ const activeAgents = isBuild ? buildAgents : agents;
 const activeBoard: TaskBoard = isBuild ? buildBoard(demoStep) : demoBoard;
 const ACTIVE_CONV = isBuild ? BUILD : CONV;
 const loadedEvents = demoLong ? [...longHistory(demoLong), ...activeState.events] : activeState.events;
+
+/** Invented live traffic. The app's event streams are empty in a browser; these stand in for them. */
+const liveListeners = {
+  event: new Set<(event: ChatEvent) => void>(),
+  turn: new Set<(turn: TurnState) => void>(),
+  activity: new Set<(activity: AgentActivity) => void>(),
+};
+function subscribeLive<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+let liveCount = 0;
+const demoLive = {
+  conversation: ACTIVE_CONV,
+  /** Deliver one invented message (or note) as if it had just arrived. */
+  say(sender: string, text: string, kind: ChatEvent["kind"] = "message"): ChatEvent {
+    const event: ChatEvent = {
+      id: `demo-live-${++liveCount}`,
+      seq: 1_000_000 + liveCount,
+      ts: Date.now(),
+      conversation: ACTIVE_CONV,
+      sender,
+      kind,
+      to: [],
+      text,
+      requests: [],
+      add_ai: [],
+      seen: [],
+      usage: null,
+    };
+    liveListeners.event.forEach((listener) => listener(event));
+    return event;
+  },
+  turn(turn: Partial<TurnState>) {
+    const next: TurnState = { conversation: ACTIVE_CONV, state: "running", agent: null, round: 1, rounds: 1, ...turn };
+    liveListeners.turn.forEach((listener) => listener(next));
+  },
+  activity(agent: string, label: string, detail = "", kind = "working") {
+    const now = Date.now();
+    const next: AgentActivity = { conversation: ACTIVE_CONV, agent, kind, label, detail, started_at: now, updated_at: now };
+    liveListeners.activity.forEach((listener) => listener(next));
+  },
+};
+export const onDemoEvent = (listener: (event: ChatEvent) => void) => subscribeLive(liveListeners.event, listener);
+export const onDemoTurn = (listener: (turn: TurnState) => void) => subscribeLive(liveListeners.turn, listener);
+export const onDemoActivity = (listener: (activity: AgentActivity) => void) => subscribeLive(liveListeners.activity, listener);
+const demoStream = Math.max(0, Math.min(60_000, Math.floor(Number(params.get("stream") ?? 0)) || 0));
+if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+  (window as unknown as { __consiliumDemo: typeof demoLive }).__consiliumDemo = demoLive;
+  if (demoStream) {
+    const speakers = ["gpt", "claude", "gemini"];
+    window.setInterval(() => {
+      const n = liveCount + 1;
+      const output = n % 5 === 0 ? `\n\n\`\`\`text\n${Array.from({ length: 8 }, (_, line) => `step ${line + 1}: ok`).join("\n")}\n\`\`\`` : "";
+      demoLive.say(speakers[n % speakers.length], `Live message ${n}: ${"progress on the long-running job. ".repeat(1 + (n % 4))}${output}`);
+    }, Math.max(50, demoStream));
+  }
+}
 
 const demoCouncilForApprovals = { members: isBuild ? ALL : ["gpt", "claude", "gemini"], access: {}, default_workspace: null, default_access: "chat" as const, saved_grants: [] };
 
