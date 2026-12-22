@@ -2953,6 +2953,27 @@ Choose a project folder for this conversation to use {} access.",
     }
 }
 
+/// Tells a reviewer about the limits of its turn, so it decides instead of trying a denied tool.
+fn review_access_note(configured: Access) -> String {
+    format!(
+        "You are reviewing another AI's pending item. Every review turn is read-only, although the human set you to {}. \
+You can read files inside the project folder only, and you can't run commands. Decide from what you can see, or hold.",
+        access_name(configured)
+    )
+}
+
+/// Adds the reason to a tool denial in a review turn, whose access is lowered by design.
+fn explain_review_access(error: String, lowered_from: Option<Access>) -> String {
+    match lowered_from {
+        Some(configured) if error.contains("denied a tool call") => format!(
+            "{error} This was a review of a local AI's request, and reviews are always read-only. \
+Your {} setting is unchanged and applies to ordinary turns.",
+            access_name(configured)
+        ),
+        _ => error,
+    }
+}
+
 /// Whether this turn can follow a prompt path to recover a clipped cloud message.
 fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Option<&Path>) -> bool {
     local_process && access != Access::Chat && workspace.is_some()
@@ -2991,6 +3012,7 @@ impl council::Host for RealHost {
         // Without a project folder every AI runs at Chat, whatever access it is set to. Say so,
         // to the AI and in any denial, rather than letting a higher setting fail silently.
         let lowered_from = (workspace.is_none() && configured_access != Access::Chat).then_some(configured_access);
+        let review_lowered_from = (reviewing && workspace.is_some() && configured_access != access).then_some(configured_access);
         // The model chosen in this AI's council box (#29), read fresh like the folder.
         let chosen_model = settings.models.get(agent.id).cloned();
         // Keep project notes and shared memory compact for local models' smaller context windows.
@@ -3057,6 +3079,10 @@ impl council::Host for RealHost {
         if let Some(configured) = lowered_from {
             system.push_str("\n\n");
             system.push_str(&no_folder_note(configured));
+        }
+        if let Some(configured) = review_lowered_from {
+            system.push_str("\n\n");
+            system.push_str(&review_access_note(configured));
         }
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
@@ -3325,7 +3351,7 @@ checking what it would remove (list the folder first), so everything else still 
                 local_window,
             )
             .await
-            .map_err(|error| explain_lowered_access(error, lowered_from));
+            .map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
             // A local model's reply that left the request goes back to it once, with the reason;
             // what it still gets wrong after that is held, never run.
             let reply = match (focus.as_ref(), reply) {
@@ -6403,6 +6429,9 @@ mod tests {
         assert_eq!(explain_lowered_access(denial.clone(), None), denial, "a chat set to Chat needs no reason");
         assert_eq!(explain_lowered_access("Not logged in".into(), Some(Access::Edit)), "Not logged in");
         assert!(no_folder_note(Access::Unrestricted).contains("set you to Unrestricted"));
+        let review = explain_review_access(denial.clone(), Some(Access::Unrestricted));
+        assert!(review.contains("always read-only") && review.contains("Unrestricted setting is unchanged"));
+        assert_eq!(explain_review_access(denial.clone(), None), denial);
     }
 
     #[tokio::test(flavor = "multi_thread")]
