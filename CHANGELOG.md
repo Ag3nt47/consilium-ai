@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Automatic AI CLI updates wait for a newly installed program's slow first launch, judge success by the version now installed, and say why when an update fails. The updater's output is kept in the `cli-maintenance` folder, and records of finished attempts are cleaned up.
+
 ## 0.3.86
 
 - Local AIs keep a numbered assignment through automatic rounds, wait for command evidence, and cannot update unrelated task numbers. Directive-only shell boxes and exact copies of denied commands are held. Local Git checkout and switch proposals enter the existing authorized review flow. Mandatory local rules stay compact for small models.
