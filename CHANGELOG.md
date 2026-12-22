@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Delete All no longer fails on a computer with more conversations than its open-file limit (256 for a macOS app). Deletion held one lock file open per conversation, so a long-lived profile reported "stop every running conversation before deleting them all" on every attempt; the deletion was then never sent to linked computers, and a linked computer in that state could never apply one it received.
+
 ## 0.3.86
 
 - Local AIs keep a numbered assignment through automatic rounds, wait for command evidence, and cannot update unrelated task numbers. Directive-only shell boxes and exact copies of denied commands are held. Local Git checkout and switch proposals enter the existing authorized review flow. Mandatory local rules stay compact for small models.

@@ -746,25 +746,35 @@ impl Store {
     /// lock before removing the first file prevents a bulk cleanup from stopping halfway because
     /// one of the conversations is still being answered in the app or terminal.
     pub fn delete_many(&self, ids: &[String]) -> Result<usize, String> {
+        const BUSY: &str = "stop every running conversation before deleting them all";
         for id in ids {
             Self::check(id)?;
         }
-        let mut turns = Vec::with_capacity(ids.len());
-        let mut locked = HashSet::new();
-        for id in ids.iter().filter(|id| locked.insert(id.as_str())) {
-            match self.probe_turn_lock(id) {
-                TurnProbe::Free(file) => turns.push(file),
-                TurnProbe::Held | TurnProbe::Unknown => {
-                    return Err("stop every running conversation before deleting them all".into());
-                }
+        let mut seen = HashSet::new();
+        let unique: Vec<&String> = ids.iter().filter(|id| seen.insert(id.as_str())).collect();
+        // Probe one lock at a time. Holding every conversation's lock file open at once runs a
+        // long-lived profile into the per-process open-file limit (256 for a macOS app), and the
+        // failed opens then read as running conversations on every retry.
+        for id in &unique {
+            if !matches!(self.probe_turn_lock(id), TurnProbe::Free(_)) {
+                return Err(BUSY.into());
             }
         }
         if !ids.is_empty() {
             // Legacy task boards belong to the user's network. Import them before deleting chats.
             crate::tasks::migrate(&self.dir)?;
         }
-        for id in ids {
-            self.delete_files(id)?;
+        let mut busy = false;
+        for id in unique {
+            // Each conversation stays locked while its own files go, so no turn can start in it.
+            // One that started since the check above is kept, and the caller's retry removes it.
+            match self.probe_turn_lock(id) {
+                TurnProbe::Free(_turn) => self.delete_files(id)?,
+                TurnProbe::Held | TurnProbe::Unknown => busy = true,
+            }
+        }
+        if busy {
+            return Err(BUSY.into());
         }
         Ok(ids.len())
     }
@@ -1426,6 +1436,10 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
         window = window.saturating_mul(4);
     }
 }
+
+#[cfg(test)]
+#[path = "store_open_file_limit_tests.rs"]
+mod open_file_limit_tests;
 
 #[cfg(test)]
 mod tests {
