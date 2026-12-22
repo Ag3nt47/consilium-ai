@@ -8,6 +8,7 @@ import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
+import { rememberCardHeights } from "./card-height-memory.mjs";
 import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatGlideStep, chatMotionEnabled, chatScrollBehavior, jumpToLatestShown, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { keepSame, sameProps } from "./same-content.mjs";
@@ -2928,6 +2929,15 @@ export default function App() {
   // Follow new messages only while the human is at the bottom of the chat. Scrolling up to read
   // (or jumping to a request) pins the view until they scroll back down or press "New messages".
   const messagesRef = useRef<HTMLElement>(null);
+  // Off-screen cards are not drawn; each keeps the height recorded here so the chat does not jump.
+  const cardHeights = useRef<{ list: HTMLElement; stop: () => void } | null>(null);
+  useEffect(() => {
+    const list = messagesRef.current;
+    if (cardHeights.current?.list === list) return;
+    cardHeights.current?.stop();
+    cardHeights.current = list ? { list, stop: rememberCardHeights(list) } : null;
+  });
+  useEffect(() => () => cardHeights.current?.stop(), []);
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const followTarget = useRef<{ end: number; smooth: boolean; requestedAt: number } | null>(null);
