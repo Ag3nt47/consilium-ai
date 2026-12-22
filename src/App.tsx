@@ -67,7 +67,8 @@ import {
   type ReconnectSyncStatus,
   type OfflineUpdateStatus,
 } from "./api";
-import { LocalPowerButton, isLocalOffline } from "./localpower";
+import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
+import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { RuleBooks } from "./RuleBooks";
 import { ProcessInventoryView } from "./ProcessInventoryView";
@@ -5222,12 +5223,14 @@ export default function App() {
   // The council list rests on the top-most AI that is working, or else on the top-most one that
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
-  const councilFocusId = councilFocus(members.map((a) => ({
+  // Cloud AIs are drawn first and local AIs after them, under their own divider.
+  const councilList = councilGroups(members);
+  const councilFocusId = councilFocus(councilList.ordered.map((a) => ({
     id: a.id,
     working: busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id)),
     resting: !a.available || isExhausted(a) || isLocalOffline(a) || offHere.includes(a.id),
   })));
-  useCouncilFocus(councilListRef, councilFocusId, prefs.effects && !reducedMotion, members.map((a) => a.id).join(","));
+  useCouncilFocus(councilListRef, councilFocusId, prefs.effects && !reducedMotion, councilList.ordered.map((a) => a.id).join(","));
 
   const filteredCommands = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
@@ -5304,7 +5307,7 @@ export default function App() {
             </span>
           </div>
           <div className={`agent-list${members.length >= 5 ? " scrolls" : ""}`} ref={councilListRef}>
-          {members.map((a) => {
+          {councilList.ordered.map((a, index) => {
             const isWorking = busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id));
             const activity = activities[a.id];
             const lastSignal = activity?.updated_at ?? turnStartTime;
@@ -5317,7 +5320,21 @@ export default function App() {
             const off = offHere.includes(a.id);
             const localPosition = localAiPositions.get(a.id);
             return (
-              <div key={a.id} data-council-member={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
+              <Fragment key={a.id}>
+              {councilList.local.length > 0 && index === 0 && councilList.cloud.length > 0 && (
+                <div className="council-divider" role="group" aria-label="Cloud AIs">
+                  <span className="council-divider-label">Cloud AIs</span>
+                </div>
+              )}
+              {index === councilList.cloud.length && (
+                <LocalPowerDivider
+                  agents={councilList.local}
+                  conversation={current}
+                  onChanged={refreshAgentsAfterPower}
+                  onError={(e) => setError(e)}
+                />
+              )}
+              <div data-council-member={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
                 <AgentDot
                   agent={a}
                   onSetup={setupAgent}
@@ -5552,6 +5569,7 @@ export default function App() {
                   </>}
                 />
               </div>
+              </Fragment>
             );
           })}
           </div>

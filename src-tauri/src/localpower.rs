@@ -942,16 +942,22 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
 /// With `force`, it starts even when memory still looks short after freeing what it safely can.
 pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
-    turn_on_inner(id, force, false).await
+    turn_on_inner(id, force, false, true).await
+}
+
+/// Turn On for one model of a Turn On All: a model that is already on is never stopped to make
+/// room for the next one, so each model that fits stays on.
+pub async fn turn_on_keeping_others(id: &str) -> Result<PowerReport, String> {
+    turn_on_inner(id, false, false, false).await
 }
 
 /// Automatic standby must never displace a model the user already switched on.
 /// Claim ownership only if this start actually changes the card from off to on.
 pub(crate) async fn turn_on_for_fallback(id: &str) -> Result<PowerReport, String> {
-    turn_on_inner(id, false, true).await
+    turn_on_inner(id, false, true, false).await
 }
 
-async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerReport, String> {
+async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -> Result<PowerReport, String> {
     if !controlled(id) {
         return Err("Only local models on this computer have an on/off switch.".into());
     }
@@ -1001,7 +1007,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerRep
     // Make room: stop the other local model servers Consilium started.
     let mut freed = Vec::new();
     let mut avail = available_mb();
-    if avail < need && !fallback {
+    if avail < need && make_room {
         let others: Vec<Vec<String>> = with_power(|power| {
             power.servers.iter().filter(|(k, s)| **k != key && s.child.is_some()).map(|(_, s)| s.users.clone()).collect()
         });
@@ -1102,6 +1108,113 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerRep
         "Turned on.".to_string()
     };
     Ok(report(id, "on", freed, need, available_mb(), None, Vec::new(), detail))
+}
+
+/// One local model's result in a Turn On All or Turn Off All.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BatchOutcome {
+    pub id: String,
+    pub name: String,
+    /// "on", "off" or "starting" once its step finished.
+    pub state: String,
+    pub detail: String,
+}
+
+impl BatchOutcome {
+    pub fn new(id: &str, name: &str, result: &Result<PowerReport, String>) -> Self {
+        let (state, detail) = match result {
+            Ok(report) => (report.state.clone(), report.detail.clone()),
+            // "It's already starting" is not a model that stays off.
+            Err(error) => (state(id).unwrap_or("off").to_string(), error.clone()),
+        };
+        Self { id: id.to_string(), name: name.to_string(), state, detail }
+    }
+}
+
+/// Turn Off All cancels a Turn On All in progress: the batch reads this before each model.
+static BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Only one Turn On All runs at a time.
+static BATCH_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// A Turn On All in progress. Dropping it lets the next one start.
+pub struct Batch(u64);
+
+impl Batch {
+    /// None while another Turn On All is still running.
+    pub fn begin() -> Option<Self> {
+        if BATCH_RUNNING.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(Self(BATCH.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+
+    /// False once Turn Off All was pressed after this batch began.
+    pub fn current(&self) -> bool {
+        BATCH.load(Ordering::SeqCst) == self.0
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        BATCH_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Stops a Turn On All before its next model.
+pub fn cancel_batch() {
+    BATCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The order Turn On All starts local models in: the favourite, then the saved fallback order,
+/// then the rest as listed. Ids that are not candidates, and repeats, are left out.
+pub fn start_order(candidates: &[String], priority: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::with_capacity(candidates.len());
+    for id in priority.iter().chain(candidates) {
+        if candidates.contains(id) && !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    order
+}
+
+/// The Consilium note that closes a Turn On All. `cancelled` names the models it never reached
+/// because Turn Off All was pressed.
+pub fn all_on_note(outcomes: &[BatchOutcome], cancelled: &[String]) -> String {
+    let names = |on: bool| -> Vec<&str> {
+        outcomes.iter().filter(|outcome| (outcome.state == "on") == on).map(|outcome| outcome.name.as_str()).collect()
+    };
+    let (on, off) = (names(true), names(false));
+    let mut text = match (on.len(), outcomes.len()) {
+        (0, _) => "Local AIs: none could be turned on.".to_string(),
+        (n, total) if n == total && cancelled.is_empty() => format!("Local AIs: all {n} are ON ({}).", on.join(", ")),
+        (n, total) => format!("Local AIs: {n} of {} are ON ({}).", total + cancelled.len(), on.join(", ")),
+    };
+    if !off.is_empty() {
+        text.push_str(&format!(" Skipped and left off: {}. The reason for each is in its own note above.", off.join(", ")));
+    }
+    if !cancelled.is_empty() {
+        text.push_str(&format!(" Not started because Turn Off was pressed: {}.", cancelled.join(", ")));
+    }
+    text
+}
+
+/// The Consilium note after a Turn Off All. `stopped` is how many answers in progress it ended.
+pub fn all_off_note(outcomes: &[BatchOutcome], stopped: usize) -> String {
+    if outcomes.is_empty() {
+        return "Local AIs: every local AI on this computer was already off.".to_string();
+    }
+    let mut text = "Local AIs are OFF.".to_string();
+    if stopped > 0 {
+        text.push_str(&format!(" {stopped} answer{} in progress {} stopped.", if stopped == 1 { "" } else { "s" }, if stopped == 1 { "was" } else { "were" }));
+    }
+    for outcome in outcomes {
+        text.push_str(&format!("\n• {}: {}", outcome.name, outcome.detail));
+    }
+    let free = available_mb();
+    if free > 0 {
+        text.push_str(&format!("\nFree memory now: {:.1} GB.", free as f64 / 1024.0));
+    }
+    text
 }
 
 /// The name shown for a local model, falling back to its id.
@@ -1263,6 +1376,60 @@ mod tests {
             assert_eq!(state(id), None);
         }
         assert!(!is_on("qwen-test-never-started"));
+    }
+
+    fn outcome(name: &str, state: &str, detail: &str) -> BatchOutcome {
+        BatchOutcome { id: name.to_lowercase(), name: name.into(), state: state.into(), detail: detail.into() }
+    }
+
+    #[test]
+    fn turn_on_all_starts_the_favourite_first_then_the_saved_order_then_the_rest() {
+        let ids = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let candidates = ids(&["a", "b", "c", "d"]);
+        // The favourite leads, the saved order follows, and unlisted models keep their own order.
+        assert_eq!(start_order(&candidates, &ids(&["c", "a"])), ids(&["c", "a", "b", "d"]));
+        // A model that left the council, a deleted one and a repeat are not started.
+        assert_eq!(start_order(&candidates, &ids(&["gone", "d", "d"])), ids(&["d", "a", "b", "c"]));
+        assert_eq!(start_order(&candidates, &[]), candidates);
+        assert!(start_order(&[], &ids(&["a"])).is_empty());
+    }
+
+    #[test]
+    fn turn_on_all_reports_who_is_on_and_who_was_skipped() {
+        let on = outcome("Qwen", "on", "Turned on.");
+        let short = outcome("Gemma", "off", "Gemma needs about 9.0 GB of free memory and 2.0 GB is free.");
+        let failed = BatchOutcome::new("phi", "Phi", &Err("Phi's server didn't answer within 120 s, so it was stopped again.".into()));
+        assert_eq!(failed.state, "off");
+        assert_eq!(all_on_note(std::slice::from_ref(&on), &[]), "Local AIs: all 1 are ON (Qwen).");
+        // A failure does not stop the batch: the models after it are still tried and reported.
+        let note = all_on_note(&[short.clone(), on.clone(), failed], &[]);
+        assert!(note.starts_with("Local AIs: 1 of 3 are ON (Qwen)."), "{note}");
+        assert!(note.contains("Skipped and left off: Gemma, Phi."), "{note}");
+        assert_eq!(all_on_note(std::slice::from_ref(&short), &[]), "Local AIs: none could be turned on. Skipped and left off: Gemma. The reason for each is in its own note above.");
+        let stopped = all_on_note(&[on], &["Gemma".into()]);
+        assert!(stopped.starts_with("Local AIs: 1 of 2 are ON (Qwen)."), "{stopped}");
+        assert!(stopped.ends_with("Not started because Turn Off was pressed: Gemma."), "{stopped}");
+    }
+
+    #[test]
+    fn turn_off_all_reports_each_model_and_the_answers_it_ended() {
+        assert_eq!(all_off_note(&[], 0), "Local AIs: every local AI on this computer was already off.");
+        let note = all_off_note(&[outcome("Qwen", "off", "Turned off; its server was stopped and its memory released.")], 1);
+        assert!(note.starts_with("Local AIs are OFF. 1 answer in progress was stopped.\n• Qwen: Turned off; its server was stopped"), "{note}");
+        assert!(all_off_note(&[outcome("Qwen", "off", "It was already off.")], 2).contains("2 answers in progress were stopped."));
+        assert!(!all_off_note(&[outcome("Qwen", "off", "It was already off.")], 0).contains("in progress"));
+    }
+
+    #[test]
+    fn turn_off_all_stops_a_turn_on_all_before_its_next_model_and_only_one_runs_at_a_time() {
+        let batch = Batch::begin().expect("no batch is running");
+        assert!(batch.current());
+        assert!(Batch::begin().is_none(), "a second Turn On All must wait for the first");
+        cancel_batch();
+        assert!(!batch.current());
+        drop(batch);
+        let next = Batch::begin().expect("the finished batch released its place");
+        assert!(next.current());
     }
 
     #[test]

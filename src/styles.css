@@ -5917,6 +5917,20 @@ button.attachment {
    means a long council never squeezes the conversation list below its own share. */
 .sidebar .agents.many { flex: 1 1 0; }
 .agent-list.scrolls { max-height: none; }
+/* The council's two groups. Each divider is a labelled rule; the local one carries the switch
+   for every local AI at once. */
+.council-divider { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; margin-top: 2px; font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.council-divider::after { content: ""; flex: 1 1 12px; order: 1; height: 1px; background: var(--border); }
+.council-divider-label { font-weight: 600; white-space: nowrap; }
+.council-divider-status { letter-spacing: 0; text-transform: none; white-space: nowrap; }
+.council-divider-actions { display: inline-flex; gap: 4px; order: 2; }
+.council-power { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; background: transparent; font: inherit; font-size: 10.5px; font-weight: 600; line-height: 1.4; letter-spacing: 0; text-transform: none; white-space: nowrap; cursor: pointer; }
+.council-power-on { color: #2e9d4f; background: color-mix(in srgb, #2e9d4f 12%, transparent); }
+.council-power-on:hover:not(:disabled) { background: #2e9d4f; color: #fff; }
+.council-power-off { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.council-power-off:hover:not(:disabled) { background: var(--danger); color: #fff; }
+.council-power:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.council-power:disabled { opacity: 0.45; cursor: default; }
 .sidebar-foot { flex-shrink: 0; margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
 .sidebar-actions .btn { white-space: nowrap; }
 

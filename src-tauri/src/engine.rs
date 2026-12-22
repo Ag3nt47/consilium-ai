@@ -2622,6 +2622,13 @@ don't repeat changes that are already made.",
         }
     }
 
+    /// Ends `agents`' answers in progress in every conversation running in this process; the
+    /// other AIs in those turns carry on. Returns how many answers were stopped.
+    pub fn stop_agents(&self, agents: &[String]) -> usize {
+        let councils: Vec<_> = self.running.lock().unwrap().values().map(|running| running.council.clone()).collect();
+        councils.iter().map(|council| agents.iter().filter(|agent| council.stop_agent(agent)).count()).sum()
+    }
+
     /// A note from Consilium itself, which the human and the AIs see.
     pub fn note(&self, conversation: &str, text: &str) -> Result<Event, String> {
         let e = self.store.append(conversation, council::CONSILIUM, "system", vec![], text)?;
