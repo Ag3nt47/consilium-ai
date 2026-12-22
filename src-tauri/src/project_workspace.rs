@@ -1821,16 +1821,18 @@ fn serve_protocol(
     }
 }
 
+/// The default-project revocation test intentionally clears every process-local capability.
+/// Every test that issues or reads a preview capability, in this module or another, holds this
+/// for its whole body, so none of them registers or consumes a token during that operation.
+#[cfg(test)]
+pub(crate) fn isolated_roots() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // The default-project revocation test intentionally clears every process-local capability.
-    // Other workspace fixtures must not register or consume their tokens during that operation.
-    fn isolated_roots() -> std::sync::MutexGuard<'static, ()> {
-        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     fn fixture() -> PathBuf {
         let root =
