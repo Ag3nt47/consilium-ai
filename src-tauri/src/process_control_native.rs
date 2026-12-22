@@ -996,6 +996,28 @@ mod platform {
     }
 }
 
+/// On Linux `spawn` can return once the child has its new memory map but before the kernel
+/// gives it the new executable's name. A test that observes it in that gap records the old
+/// name, so every later identity check correctly reports a changed process. Wait it out.
+/// Systems without `/proc/PID/comm` have no such gap and return at once.
+#[cfg(test)]
+pub(crate) fn wait_for_exec(pid: u32, image: &std::path::Path) {
+    let name = image.file_name().unwrap().to_str().unwrap();
+    // The kernel keeps at most 15 bytes of the executable's file name.
+    let expected = &name.as_bytes()[..name.len().min(15)];
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(comm) = std::fs::read(format!("/proc/{pid}/comm")) {
+        if comm.strip_suffix(b"\n").unwrap_or(&comm) == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the test-owned child never took its executable's name"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1038,13 +1060,15 @@ mod tests {
             .stdin(Stdio::piped());
         #[cfg(target_os = "linux")]
         command.arg("40").stdin(Stdio::null());
-        ChildGuard(
+        let child = ChildGuard(
             command
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap(),
-        )
+        );
+        wait_for_exec(child.0.id(), path);
+        child
     }
 
     /// A copied tiny executable is used so the fixture never hashes the full Consilium
@@ -1176,7 +1200,8 @@ mod tests {
     fn only_exact_identity_of_a_synthetic_child_can_be_stopped() {
         use std::process::{Command, Stdio};
 
-        let child = Command::new(std::env::current_exe().unwrap())
+        let image = std::env::current_exe().unwrap();
+        let child = Command::new(&image)
             .args([
                 "--ignored",
                 "--exact",
@@ -1190,6 +1215,7 @@ mod tests {
             .unwrap();
         let mut child = ChildGuard(child);
         let pid = child.0.id();
+        wait_for_exec(pid, &image);
         let target = current_target(pid).expect("observe the test-owned child");
         let identity = match inspect(&target) {
             Ok(identity) => identity,
