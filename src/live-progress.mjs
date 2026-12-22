@@ -38,7 +38,7 @@ function median(values) {
  * - historyKey   names work that repeats, so earlier runs can predict this one
  * - showAfterMs  keeps short work from flashing on screen
  * - staleAfterMs drops the item when its source stops posting updates
- * - endsAt       for a timer: the time it runs out
+ * - endsAt       the time it should be over; without a percent the item is a timer
  */
 export function createLiveProgress({ now = () => Date.now(), storage = null } = {}) {
   const items = new Map();
@@ -99,8 +99,9 @@ export function createLiveProgress({ now = () => Date.now(), storage = null } = 
       publish();
     },
 
-    /** Removes an item without a result. */
-    remove(id) {
+    /** Removes an item without a result; with `state`, only while it is in that state. */
+    remove(id, state) {
+      if (state && items.get(id)?.state !== state) return;
       dismissed.delete(id);
       if (items.delete(id)) publish();
     },
@@ -154,6 +155,9 @@ export function estimate(item, at) {
   if (amount(item.endsAt)) {
     const remainingMs = Math.max(0, item.endsAt - at);
     const total = amount(item.startedAt) ? item.endsAt - item.startedAt : 0;
+    if (amount(item.percent)) {
+      return { percent: clamp(item.percent, 0, 100), remainingMs, estimated: false, overdue: at > item.endsAt };
+    }
     return { percent: total > 0 ? clamp((elapsed / total) * 100, 0, 100) : null, remainingMs, estimated: false, overdue: false };
   }
   if (amount(item.percent)) {
@@ -187,11 +191,13 @@ export function statusText(item, at) {
   if (item.state === "failed") return amount(item.tookMs) ? `Failed after ${duration(item.tookMs)}` : "Failed";
   if (item.state === "ended") return "Ended";
   const { percent, remainingMs, estimated, overdue } = estimate(item, at);
+  const timer = amount(item.endsAt) && !amount(item.percent);
+  if (timer && remainingMs === 0) return "Time is up";
   const parts = [];
   if (percent !== null) parts.push(`${estimated ? "about " : ""}${Math.floor(percent)}%`);
   if (overdue) parts.push("taking longer than usual");
   else if (remainingMs !== null) {
-    parts.push(amount(item.endsAt) ? `${duration(remainingMs)} left`
+    parts.push(timer ? `${duration(remainingMs)} left`
       : remainingMs < 10_000 ? "a few seconds left" : `about ${duration(remainingMs)} left`);
   }
   if (!parts.length || overdue) {
