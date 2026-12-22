@@ -30,6 +30,8 @@ const LOG_TAIL: u64 = 4 * 1024;
 const REASON_CHARS: usize = 240;
 const SPARE_DRAIN_WINDOW: Duration = Duration::from_secs(2 * 60);
 const MANUAL_SETUP_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// An update that has waited this long gets one note saying what it is waiting for.
+const WAITING_NOTE_AFTER: Duration = Duration::from_secs(60 * 60);
 const KINDS: [Kind; 4] = [
     Kind::Codex,
     Kind::ClaudeCode,
@@ -96,10 +98,25 @@ fn exclusive() -> Option<File> {
 // Individual provider turns and specialist runs hold the shared maintenance lease. A long-lived
 // journal entry can contain many queued answers and should not indefinitely prevent an update.
 fn safe_to_interrupt() -> bool {
-    crate::runcmd::running() == 0
-        && crate::runcmd::running_keys().is_empty()
-        && !crate::training::work_in_progress()
-        && !crate::voice_packs::work_in_progress()
+    work_in_progress().is_none()
+}
+
+fn work_in_progress() -> Option<&'static str> {
+    if crate::runcmd::running() != 0 || !crate::runcmd::running_keys().is_empty() {
+        Some("a command started from a chat is still running")
+    } else if crate::training::work_in_progress() {
+        Some("model training is running")
+    } else if crate::voice_packs::work_in_progress() {
+        Some("a voice pack is being installed or used")
+    } else {
+        None
+    }
+}
+
+/// Markers are read by their modification time. Write a changing value: replacing an empty file
+/// with an empty file is not certain to move that time on Windows.
+fn touch_marker(dir: &Path, name: &str) {
+    let _ = fs::write(dir.join(name), crate::store::now_ms().to_string());
 }
 
 fn recent_marker(dir: &Path, name: &str, window: Duration) -> bool {
@@ -121,13 +138,13 @@ pub(crate) fn manual_setup() -> Result<Option<File>, String> {
     let lease =
         try_shared().map_err(|_| "AI CLI maintenance is running. Retry Setup when it finishes.")?;
     if let Some(dir) = maintenance_dir() {
-        let _ = fs::write(dir.join("manual-setup"), b"");
+        touch_marker(&dir, "manual-setup");
     }
     Ok(lease)
 }
 
 fn request_spare_drain(dir: &Path) {
-    let _ = fs::write(dir.join("drain-spares"), b"");
+    touch_marker(dir, "drain-spares");
     agents::drop_spares();
 }
 
@@ -260,6 +277,18 @@ async fn plan(dir: &Path, kind: Kind, path: &Path) -> Option<setup::UpdatePlan> 
     setup::update_plan(kind, path, npm).ok()
 }
 
+/// Claude's desktop app and its own bundled copy are also called `claude` but don't use this
+/// installation. A program whose location can't be read is assumed to use it.
+fn uses_installation(kind: Kind, path: &Path, running: Option<&Path>) -> bool {
+    if kind != Kind::ClaudeCode || agent_updates::node_package(path, "@anthropic-ai/claude-code") {
+        return true;
+    }
+    match (running.and_then(canonical), canonical(path)) {
+        (Some(running), Some(installed)) => running == installed,
+        _ => true,
+    }
+}
+
 // Independent terminal sessions cannot participate in Consilium's lease. Defer if the
 // publisher tool appears active. Only inspect Node command lines when updating an npm CLI.
 fn publisher_process_running(kind: Kind, path: &Path) -> bool {
@@ -267,7 +296,11 @@ fn publisher_process_running(kind: Kind, path: &Path) -> bool {
     let Ok(mut system) = System::new() else {
         return true;
     };
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
     let name = match kind {
         Kind::Codex => "codex",
         Kind::ClaudeCode => "claude",
@@ -281,7 +314,7 @@ fn publisher_process_running(kind: Kind, path: &Path) -> bool {
             || process_name.eq_ignore_ascii_case(&format!("{name}.exe"))
     };
     if system.processes().values().any(|process| {
-        matches_name(process, name)
+        matches_name(process, name) && uses_installation(kind, path, process.exe())
             || kind == Kind::Codex
                 && [
                     "codexcli",
@@ -497,22 +530,134 @@ fn remember_failure(dir: &Path, kind: Kind, path: &Path, before: &str, latest: &
     }
 }
 
+/// The last result of each tool's check, so a check that changed nothing can still be explained.
+#[derive(Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+struct LastCheck {
+    installed: Option<String>,
+    latest: Option<String>,
+    result: String,
+    at: u64,
+}
+
+fn last_check_file(dir: &Path, kind: Kind) -> PathBuf {
+    dir.join(format!("last-check-{}.json", provider(kind)))
+}
+
+fn record_check(dir: &Path, kind: Kind, check: &LastCheck) {
+    if let Ok(bytes) = serde_json::to_vec(check) {
+        let _ = crate::store::write_atomic(&last_check_file(dir, kind), &bytes);
+    }
+}
+
+/// Keep the versions the check just found and replace only its result.
+fn record_waiting(dir: &Path, kind: Kind, latest: &str, reason: &str) {
+    let mut check = fs::read(last_check_file(dir, kind))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LastCheck>(&bytes).ok())
+        .unwrap_or_default();
+    check.latest = Some(latest.into());
+    check.result = format!("waiting: {reason}");
+    check.at = crate::store::now_ms();
+    record_check(dir, kind, &check);
+}
+
+/// How long one thing has been waiting, and whether the person has been told.
+#[derive(Default)]
+struct Waiting(Option<(String, Instant, bool)>);
+
+impl Waiting {
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// True once, when `what` has been waiting for `WAITING_NOTE_AFTER`.
+    fn note_due(&mut self, what: &str, now: Instant) -> bool {
+        match &mut self.0 {
+            Some((current, since, noted)) if current == what => {
+                let due = !*noted && now.duration_since(*since) >= WAITING_NOTE_AFTER;
+                *noted |= due;
+                due
+            }
+            waiting => {
+                *waiting = Some((what.to_owned(), now, false));
+                false
+            }
+        }
+    }
+}
+
+/// Record why an available update was not installed, and say so once if it keeps happening.
+fn waiting_for(
+    engine: &Engine,
+    dir: &Path,
+    kind: Kind,
+    waiting: &mut Waiting,
+    latest: &str,
+    reason: &str,
+) {
+    record_waiting(dir, kind, latest, reason);
+    if waiting.note_due(latest, Instant::now()) {
+        note(
+            engine,
+            &format!(
+                "{} {latest} is available but not installed yet: {reason}. Consilium keeps trying.",
+                label(kind)
+            ),
+        );
+    }
+}
+
 /// Detect outside the exclusive lease so ordinary requests aren't blocked by publisher HTTP checks.
 async fn candidate(dir: &Path, kind: Kind) -> Option<(PathBuf, String, String)> {
     let lease = try_shared().ok()??;
     let path = agents::find(kind)?;
-    if !agent_updates::automatic_supported(kind, &path) {
-        return None;
-    }
-    let before = version(dir, &path).await?;
-    drop(lease);
-    let check = agent_updates::check(kind, &path, &before).await;
-    let latest = check.latest_version?;
-    if failure_recent(dir, kind, &path, &before, &latest, crate::store::now_ms()) {
-        return None;
-    }
-    agent_updates::newer_stable(&before, &latest).then_some((path, latest, check.source))
+    let mut seen = LastCheck {
+        at: crate::store::now_ms(),
+        ..Default::default()
+    };
+    let found = inspect(dir, kind, &path, lease, &mut seen).await;
+    record_check(dir, kind, &seen);
+    found.map(|(latest, source)| (path, latest, source))
 }
+
+async fn inspect(
+    dir: &Path,
+    kind: Kind,
+    path: &Path,
+    lease: File,
+    seen: &mut LastCheck,
+) -> Option<(String, String)> {
+    if let Some(reason) = agent_updates::automatic_hold(kind, path) {
+        seen.result = format!("not updated by Consilium: {reason}");
+        return None;
+    }
+    let Some(before) = version(dir, path).await else {
+        seen.result = "the installed program did not report its version".into();
+        return None;
+    };
+    drop(lease);
+    seen.installed = Some(before.clone());
+    let check = agent_updates::check(kind, path, &before).await;
+    let Some(latest) = check.latest_version else {
+        seen.result = check
+            .error
+            .unwrap_or_else(|| format!("no release to compare with: {}", check.source));
+        return None;
+    };
+    seen.latest = Some(latest.clone());
+    if failure_recent(dir, kind, path, &before, &latest, crate::store::now_ms()) {
+        seen.result = "waiting to retry after a failed attempt".into();
+        return None;
+    }
+    if !agent_updates::newer_stable(&before, &latest) {
+        seen.result = format!("up to date with the {}", check.source);
+        return None;
+    }
+    seen.result = "update available".into();
+    Some((latest, check.source))
+}
+
+const SETUP_OPEN: &str = "an AI Setup window was opened in the last few minutes";
 
 /// A scan can update multiple tools before a single restart; if new work starts, leave the
 /// remaining tools for a later scan. All version/ownership checks are repeated under the lease.
@@ -520,6 +665,7 @@ async fn scan(
     engine: &Engine,
     dir: &Path,
     retry_after: &mut [Instant; KINDS.len()],
+    waiting: &mut [Waiting; KINDS.len()],
 ) -> (bool, bool) {
     let mut changed = false;
     let mut deferred = false;
@@ -531,14 +677,24 @@ async fn scan(
             break;
         }
         let Some((path, latest, source)) = candidate(dir, kind).await else {
+            waiting[index].clear();
             continue;
         };
         if recent_marker(dir, "manual-setup", MANUAL_SETUP_WINDOW) {
+            waiting_for(engine, dir, kind, &mut waiting[index], &latest, SETUP_OPEN);
             deferred = true;
             break;
         }
         request_spare_drain(dir);
         let Some(_lease) = exclusive() else {
+            waiting_for(
+                engine,
+                dir,
+                kind,
+                &mut waiting[index],
+                &latest,
+                "an AI is answering or another Consilium window is using the AI programs",
+            );
             deferred = true;
             break;
         };
@@ -546,10 +702,26 @@ async fn scan(
             || !engine.config.get().auto_update_agent_clis
             || recent_marker(dir, "manual-setup", MANUAL_SETUP_WINDOW)
         {
+            waiting_for(
+                engine,
+                dir,
+                kind,
+                &mut waiting[index],
+                &latest,
+                work_in_progress().unwrap_or(SETUP_OPEN),
+            );
             deferred = true;
             break;
         }
         let Ok(_exit_claim) = crate::restart::ExitClaim::take(&engine.data) else {
+            waiting_for(
+                engine,
+                dir,
+                kind,
+                &mut waiting[index],
+                &latest,
+                "Consilium is already preparing a restart or update",
+            );
             deferred = true;
             break;
         };
@@ -601,6 +773,14 @@ async fn scan(
             .await,
             Ok(false)
         ) {
+            waiting_for(
+                engine,
+                dir,
+                kind,
+                &mut waiting[index],
+                &latest,
+                "the program is open outside Consilium, so close its other windows and terminals",
+            );
             retry_after[index] = Instant::now() + CHECK_EVERY;
             continue;
         }
@@ -620,6 +800,7 @@ async fn scan(
         // receives backoff on the next launch.
         // Resolve its name now: the update moves the launcher to another versioned file.
         let attempt = failed_attempt_file(dir, kind, &path);
+        waiting[index].clear();
         remember_failure(dir, kind, &path, &before, &latest, crate::store::now_ms());
         let installed = install(dir, kind, &plan).await;
         let after = installed_after(dir, &path).await;
@@ -671,6 +852,8 @@ pub(crate) fn start(engine: Arc<Engine>) {
         prune_failures(&dir, crate::store::now_ms());
         let mut next_check = Instant::now();
         let mut retry_after = [Instant::now(); KINDS.len()];
+        let mut waiting: [Waiting; KINDS.len()] = Default::default();
+        let mut waiting_restart = Waiting::default();
         // A newly launched process has already accomplished a previous process's restart.
         let marker = pending_marker(&engine);
         let mut pending_restart =
@@ -683,6 +866,15 @@ pub(crate) fn start(engine: Arc<Engine>) {
                 agents::drop_spares();
             }
             if engine.config.get().auto_update_agent_clis {
+                if pending_restart && waiting_restart.note_due("restart", Instant::now()) {
+                    note(
+                        &engine,
+                        &format!(
+                            "An AI program was updated, but Consilium hasn't restarted yet: {}. It checks for more updates after the restart.",
+                            work_in_progress().unwrap_or("an AI is still answering")
+                        ),
+                    );
+                }
                 if pending_restart && safe_to_interrupt() {
                     request_spare_drain(&dir);
                     if let Some(lease) = exclusive() {
@@ -701,7 +893,8 @@ pub(crate) fn start(engine: Arc<Engine>) {
                         }
                     }
                 } else if !pending_restart && Instant::now() >= next_check {
-                    let (changed, deferred) = scan(&engine, &dir, &mut retry_after).await;
+                    let (changed, deferred) =
+                        scan(&engine, &dir, &mut retry_after, &mut waiting).await;
                     pending_restart = changed;
                     next_check = Instant::now() + if deferred { IDLE_RETRY } else { CHECK_EVERY };
                 }
@@ -776,6 +969,78 @@ mod tests {
             "1.1.0",
             1000 + CHECK_EVERY.as_millis() as u64
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rewriting_a_marker_always_renews_it() {
+        let dir =
+            std::env::temp_dir().join(format!("consilium-cli-marker-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        touch_marker(&dir, "drain-spares");
+        let file = File::options()
+            .write(true)
+            .open(dir.join("drain-spares"))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * SPARE_DRAIN_WINDOW)
+            .unwrap();
+        drop(file);
+        assert!(!recent_marker(&dir, "drain-spares", SPARE_DRAIN_WINDOW));
+        touch_marker(&dir, "drain-spares");
+        assert!(recent_marker(&dir, "drain-spares", SPARE_DRAIN_WINDOW));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_waiting_record_keeps_the_installed_version() {
+        let dir =
+            std::env::temp_dir().join(format!("consilium-cli-check-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let found = LastCheck {
+            installed: Some("2.1.354".into()),
+            latest: Some("2.1.356".into()),
+            result: "update available".into(),
+            at: 1,
+        };
+        record_check(&dir, Kind::ClaudeCode, &found);
+        record_waiting(&dir, Kind::ClaudeCode, "2.1.356", "it is open");
+        let bytes = fs::read(last_check_file(&dir, Kind::ClaudeCode)).unwrap();
+        let saved: LastCheck = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved.installed.as_deref(), Some("2.1.354"));
+        assert_eq!(saved.result, "waiting: it is open");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_waiting_update_is_mentioned_once_per_release() {
+        let start = Instant::now();
+        let later = start + WAITING_NOTE_AFTER;
+        let mut waiting = Waiting::default();
+        assert!(!waiting.note_due("2.1.356", start));
+        assert!(!waiting.note_due("2.1.356", later - Duration::from_secs(1)));
+        assert!(waiting.note_due("2.1.356", later));
+        assert!(!waiting.note_due("2.1.356", later + WAITING_NOTE_AFTER));
+        // A newer release starts its own wait, and so does one after the wait ended.
+        assert!(!waiting.note_due("2.1.357", later));
+        assert!(waiting.note_due("2.1.357", later + WAITING_NOTE_AFTER));
+        waiting.clear();
+        assert!(!waiting.note_due("2.1.357", later + WAITING_NOTE_AFTER));
+    }
+
+    #[test]
+    fn only_programs_from_this_installation_hold_back_a_claude_update() {
+        let dir =
+            std::env::temp_dir().join(format!("consilium-cli-running-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("desktop")).unwrap();
+        let installed = dir.join("claude.exe");
+        let desktop = dir.join("desktop").join("claude.exe");
+        fs::write(&installed, b"fixture").unwrap();
+        fs::write(&desktop, b"fixture").unwrap();
+        let blocks = |running| uses_installation(Kind::ClaudeCode, &installed, running);
+        assert!(blocks(Some(&installed)));
+        assert!(!blocks(Some(&desktop)));
+        assert!(blocks(None));
+        assert!(uses_installation(Kind::Codex, &installed, Some(&desktop)));
         fs::remove_dir_all(dir).unwrap();
     }
 
