@@ -124,7 +124,7 @@ async fn reconnect_clears_prior_signal_readiness_before_the_first_report() {
     let session_token = token.clone();
     let session_key = decode_hex(&peer.key).unwrap();
     let task = tokio::spawn(async move {
-        session_link.session(peer, session_key, BufReader::new(read), write, route, evidence, None, session_token).await;
+        session_link.session(peer, session_key, BufReader::new(read), write, route, evidence, None, session_token, None).await;
     });
     tokio::time::timeout(Duration::from_secs(1), async {
         while link.0.peers.lock().unwrap()["registered-pc"].generation == 3 {
