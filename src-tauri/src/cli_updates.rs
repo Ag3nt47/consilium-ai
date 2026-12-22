@@ -20,6 +20,14 @@ const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const IDLE_RETRY: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// A just-replaced executable is hundreds of megabytes that antivirus or Gatekeeper scans on its
+/// first launch, so the check after an update waits longer than an ordinary version probe.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+const VERIFY_ATTEMPTS: u32 = 2;
+const VERIFY_RETRY: Duration = Duration::from_secs(5);
+/// Only the end of the publisher's output is kept, for the note and the failure record.
+const LOG_TAIL: u64 = 4 * 1024;
+const REASON_CHARS: usize = 240;
 const SPARE_DRAIN_WINDOW: Duration = Duration::from_secs(2 * 60);
 const MANUAL_SETUP_WINDOW: Duration = Duration::from_secs(10 * 60);
 const KINDS: [Kind; 4] = [
@@ -155,10 +163,15 @@ fn note(engine: &Engine, message: &str) {
     }
 }
 
-async fn read_command(dir: &Path, program: &Path, args: &[&str]) -> Option<String> {
+async fn read_command(
+    dir: &Path,
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
     let mut command = agents::command(program);
     command.current_dir(dir).args(args).stderr(Stdio::null());
-    let output = tokio::time::timeout(PROBE_TIMEOUT, command.output())
+    let output = tokio::time::timeout(timeout, command.output())
         .await
         .ok()?
         .ok()?;
@@ -169,8 +182,26 @@ async fn read_command(dir: &Path, program: &Path, args: &[&str]) -> Option<Strin
 }
 
 async fn version(dir: &Path, path: &Path) -> Option<String> {
-    let output = read_command(dir, path, &["--version"]).await?;
+    version_within(dir, path, PROBE_TIMEOUT).await
+}
+
+async fn version_within(dir: &Path, path: &Path, timeout: Duration) -> Option<String> {
+    let output = read_command(dir, path, &["--version"], timeout).await?;
     agent_updates::semantic_version(&output).map(|v| v.to_string())
+}
+
+/// The version installed after an update attempt. A launcher can be missing for a moment while it
+/// is swapped, and the first launch can be slow, so one silent probe doesn't mean the update failed.
+async fn installed_after(dir: &Path, path: &Path) -> Option<String> {
+    for attempt in 0..VERIFY_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(VERIFY_RETRY).await;
+        }
+        if let Some(found) = version_within(dir, path, VERIFY_TIMEOUT).await {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn canonical(path: &Path) -> Option<PathBuf> {
@@ -208,8 +239,8 @@ fn npm_owns(path: &Path, prefix: &Path, root: &Path, package: &str) -> bool {
 
 async fn verified_npm(dir: &Path, path: &Path, package: &str) -> Option<PathBuf> {
     let npm = setup::npm_next_to(path).or_else(setup::npm)?;
-    let prefix = read_command(dir, &npm, &["prefix", "-g"]).await?;
-    let root = read_command(dir, &npm, &["root", "-g"]).await?;
+    let prefix = read_command(dir, &npm, &["prefix", "-g"], PROBE_TIMEOUT).await?;
+    let root = read_command(dir, &npm, &["root", "-g"], PROBE_TIMEOUT).await?;
     npm_owns(path, Path::new(&prefix), Path::new(&root), package).then_some(npm)
 }
 
@@ -307,25 +338,86 @@ fn publisher_process_running(kind: Kind, path: &Path) -> bool {
         })
 }
 
-async fn install(dir: &Path, plan: &setup::UpdatePlan) -> bool {
+fn provider(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Codex => "codex",
+        Kind::ClaudeCode => "claude",
+        Kind::Antigravity => "agy",
+        Kind::GeminiCli => "gemini",
+        _ => "api",
+    }
+}
+
+/// Run the publisher's updater, keeping its output so a failure can say why.
+async fn install(dir: &Path, kind: Kind, plan: &setup::UpdatePlan) -> Result<(), String> {
+    let log = dir.join(format!("update-{}.log", provider(kind)));
+    let (out, err) = match File::create(&log).and_then(|out| Ok((out.try_clone()?, out))) {
+        Ok((err, out)) => (Stdio::from(out), Stdio::from(err)),
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
     let mut command = agents::command(&plan.executable);
     command
         .current_dir(dir)
         .args(plan.args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
+        .stdout(out)
+        .stderr(err);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("the updater could not start: {error}"))?;
     let pid = child.id();
     let _registered = crate::reaper::Registered::new(pid);
     match tokio::time::timeout(UPDATE_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) => status.success(),
-        _ => {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => {
+            Err(last_line(&log).unwrap_or_else(|| format!("the updater ended with {status}")))
+        }
+        Ok(Err(error)) => Err(format!("the updater could not be followed: {error}")),
+        Err(_) => {
             agents::kill_tree(pid, &mut child).await;
-            false
+            Err(format!(
+                "the updater did not finish within {} minutes",
+                UPDATE_TIMEOUT.as_secs() / 60
+            ))
         }
     }
+}
+
+/// The last non-empty line the updater printed, shortened for a chat note.
+fn last_line(log: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(log).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(LOG_TAIL)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(LOG_TAIL).read_to_end(&mut tail).ok()?;
+    String::from_utf8_lossy(&tail)
+        .lines()
+        .rev()
+        .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|line| line.trim().chars().take(REASON_CHARS).collect::<String>())
+        .find(|line| !line.is_empty())
+}
+
+/// What an attempt achieved. The version now installed decides: an updater can exit with an error
+/// after replacing the program, and can exit cleanly without changing anything.
+fn outcome(
+    before: &str,
+    after: Option<&str>,
+    same_launcher: bool,
+    installed: Result<(), String>,
+) -> Result<String, String> {
+    if let Some(after) = after {
+        if same_launcher && agent_updates::newer_stable(before, after) {
+            return Ok(after.to_owned());
+        }
+    }
+    installed?;
+    Err(match after {
+        Some(_) if !same_launcher => "a different installation is now selected".into(),
+        Some(after) => format!("the updater finished but {after} is still installed"),
+        None => "the updated program did not report its version".into(),
+    })
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -337,14 +429,33 @@ struct FailedAttempt {
 }
 
 fn failed_attempt_file(dir: &Path, kind: Kind, path: &Path) -> PathBuf {
-    let provider = match kind {
-        Kind::Codex => "codex",
-        Kind::ClaudeCode => "claude",
-        Kind::Antigravity => "agy",
-        Kind::GeminiCli => "gemini",
-        _ => "api",
+    dir.join(format!(
+        "failed-{}-{}.json",
+        provider(kind),
+        install_key(path)
+    ))
+}
+
+/// Records are named after the resolved executable, which changes with every native update. Drop
+/// the ones whose backoff has ended so old versions don't leave files behind.
+fn prune_failures(dir: &Path, now: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
-    dir.join(format!("failed-{provider}-{}.json", install_key(path)))
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("failed-") || !name.ends_with(".json") {
+            continue;
+        }
+        let expired = fs::read(entry.path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<FailedAttempt>(&bytes).ok())
+            .is_some_and(|failed| now.saturating_sub(failed.at) >= CHECK_EVERY.as_millis() as u64);
+        if expired {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn install_key(path: &Path) -> String {
@@ -507,37 +618,47 @@ async fn scan(
         );
         // Persist an attempt before launching so a crash during a package replacement also
         // receives backoff on the next launch.
+        // Resolve its name now: the update moves the launcher to another versioned file.
+        let attempt = failed_attempt_file(dir, kind, &path);
         remember_failure(dir, kind, &path, &before, &latest, crate::store::now_ms());
-        let installed = install(dir, &plan).await;
-        let after = version(dir, &path).await;
+        let installed = install(dir, kind, &plan).await;
+        let after = installed_after(dir, &path).await;
+        let same_launcher = agents::find(kind).as_ref() == Some(&path);
         retry_after[index] = Instant::now() + CHECK_EVERY;
-        if installed
-            && agents::find(kind).as_ref() == Some(&path)
-            && after
-                .as_deref()
-                .is_some_and(|after| agent_updates::newer_stable(&before, after))
-        {
-            changed = true;
-            let _ = fs::remove_file(failed_attempt_file(dir, kind, &path));
-            mark_updated(engine);
-            note(
-                engine,
-                &format!(
-                    "{} updated to {}. Consilium will restart when idle.",
-                    label(kind),
-                    after.unwrap()
-                ),
-            );
-        } else {
-            remember_failure(
-                dir,
-                kind,
-                &path,
-                after.as_deref().unwrap_or(&before),
-                &latest,
-                crate::store::now_ms(),
-            );
-            note(engine, &format!("{} automatic update could not verify a newer installed version. Retrying on a future check.", label(kind)));
+        match outcome(&before, after.as_deref(), same_launcher, installed) {
+            Ok(now_installed) => {
+                changed = true;
+                let _ = fs::remove_file(&attempt);
+                let _ = fs::remove_file(failed_attempt_file(dir, kind, &path));
+                mark_updated(engine);
+                note(
+                    engine,
+                    &format!(
+                        "{} updated to {}. Consilium will restart when idle.",
+                        label(kind),
+                        now_installed
+                    ),
+                );
+            }
+            Err(reason) => {
+                remember_failure(
+                    dir,
+                    kind,
+                    &path,
+                    after.as_deref().unwrap_or(&before),
+                    &latest,
+                    crate::store::now_ms(),
+                );
+                note(
+                    engine,
+                    &format!(
+                        "{} was not updated to {}: {}. Retrying on a future check.",
+                        label(kind),
+                        latest,
+                        reason.trim_end_matches('.')
+                    ),
+                );
+            }
         }
     }
     (changed, deferred)
@@ -547,6 +668,7 @@ pub(crate) fn start(engine: Arc<Engine>) {
     tauri::async_runtime::spawn(async move {
         let Some(dir) = maintenance_dir() else { return };
         tokio::time::sleep(INITIAL_DELAY).await;
+        prune_failures(&dir, crate::store::now_ms());
         let mut next_check = Instant::now();
         let mut retry_after = [Instant::now(); KINDS.len()];
         // A newly launched process has already accomplished a previous process's restart.
@@ -654,6 +776,54 @@ mod tests {
             "1.1.0",
             1000 + CHECK_EVERY.as_millis() as u64
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_installed_version_decides_whether_an_update_worked() {
+        let failed = || Err("EBUSY: file in use".to_string());
+        // An updater that reports an error after replacing the program still updated it.
+        assert_eq!(
+            outcome("2.1.355", Some("2.1.356"), true, failed()),
+            Ok("2.1.356".into())
+        );
+        assert_eq!(
+            outcome("2.1.355", Some("2.1.355"), true, failed()),
+            Err("EBUSY: file in use".into())
+        );
+        assert!(outcome("2.1.355", Some("2.1.355"), true, Ok(())).is_err());
+        assert!(outcome("2.1.355", Some("2.1.356"), false, Ok(())).is_err());
+        assert!(outcome("2.1.355", None, true, Ok(())).is_err());
+    }
+
+    #[test]
+    fn the_updaters_last_line_explains_a_failure() {
+        let log =
+            std::env::temp_dir().join(format!("consilium-cli-log-{}.log", uuid::Uuid::new_v4()));
+        assert_eq!(last_line(&log), None);
+        fs::write(&log, "Checking for updates\nError: disk is full\r\n\n").unwrap();
+        assert_eq!(last_line(&log).as_deref(), Some("Error: disk is full"));
+        fs::write(&log, "x".repeat(10_000)).unwrap();
+        assert_eq!(last_line(&log).unwrap().len(), REASON_CHARS);
+        fs::remove_file(log).unwrap();
+    }
+
+    #[test]
+    fn expired_failure_records_are_pruned_and_current_ones_kept() {
+        let dir =
+            std::env::temp_dir().join(format!("consilium-cli-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("2.1.355");
+        let current = dir.join("2.1.356");
+        fs::write(&old, b"fixture").unwrap();
+        fs::write(&current, b"fixture").unwrap();
+        let hour = 60 * 60 * 1000;
+        remember_failure(&dir, Kind::ClaudeCode, &old, "2.1.355", "2.1.356", 1000);
+        remember_failure(&dir, Kind::ClaudeCode, &current, "2.1.356", "2.1.357", hour);
+        prune_failures(&dir, hour + 1);
+        assert!(!failed_attempt_file(&dir, Kind::ClaudeCode, &old).exists());
+        assert!(failed_attempt_file(&dir, Kind::ClaudeCode, &current).exists());
+        assert!(old.exists() && current.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
