@@ -479,6 +479,17 @@ export const demoApi = {
   }),
   requestPeerResources: async () => "demo-memory-scan",
   agents: async () => activeAgents,
+  localPowerAllOn: async () => {
+    const local = activeAgents.filter((agent) => agent.local_power);
+    await new Promise((resolve) => window.setTimeout(resolve, 600));
+    local.forEach((agent) => { agent.local_power = "on"; });
+    return local.map((agent) => ({ id: agent.id, name: agent.name, state: "on" as const, detail: "Turned on." }));
+  },
+  localPowerAllOff: async () => {
+    const local = activeAgents.filter((agent) => agent.local_power);
+    local.forEach((agent) => { agent.local_power = "off"; });
+    return local.map((agent) => ({ id: agent.id, name: agent.name, state: "off" as const, detail: "Turned off; its server was stopped and its memory released." }));
+  },
   usage: async () => Object.fromEntries(activeAgents.flatMap((a) => (a.usage ? [[a.id, a.usage]] : []))),
   list: async () => listedConversations(),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),

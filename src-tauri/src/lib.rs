@@ -1665,23 +1665,18 @@ fn note_local_power(state: &AppState, conversation: Option<&str>, text: &str) {
     }
 }
 
-/// Turns a local model on: frees memory if needed, starts its server and waits for it.
-/// Each step is posted as a Consilium note in `conversation`.
-#[tauri::command]
-async fn local_power_on(
-    state: State<'_, AppState>,
-    id: String,
-    force: bool,
-    conversation: Option<String>,
-) -> Result<localpower::PowerReport, String> {
-    let name = localpower::display_name(&id);
-    note_local_power(&state, conversation.as_deref(), &format!("Local model {name}: turning on. Consilium is checking free memory and starting its server."));
-    let result = localpower::turn_on(&id, force).await;
-    note_local_power(&state, conversation.as_deref(), &localpower::status_note(&name, &result));
+/// Turns one local model on and posts each step as a Consilium note in `conversation`. With
+/// `keep_others`, no model that is already on is stopped to make room for it.
+async fn power_on_local(state: &AppState, id: &str, force: bool, keep_others: bool, conversation: Option<&str>) -> Result<localpower::PowerReport, String> {
+    let name = localpower::display_name(id);
+    note_local_power(state, conversation, &format!("Local model {name}: turning on. Consilium is checking free memory and starting its server."));
+    let result = if keep_others { localpower::turn_on_keeping_others(id).await } else { localpower::turn_on(id, force).await };
+    note_local_power(state, conversation, &localpower::status_note(&name, &result));
     // Every activated model shows it has read the rules, without delaying the power-on click.
     if matches!(&result, Ok(report) if report.state == "on") {
         let engine = state.engine.clone();
-        let conversation = conversation.filter(|c| !c.is_empty());
+        let conversation = conversation.filter(|c| !c.is_empty()).map(str::to_string);
+        let id = id.to_string();
         tauri::async_runtime::spawn(async move {
             let dir = rulebooks::library_dir(&engine.data);
             let _asking = auto_power::global().busy(&id);
@@ -1693,6 +1688,66 @@ async fn local_power_on(
         });
     }
     result
+}
+
+/// Turns a local model on: frees memory if needed, starts its server and waits for it.
+/// Each step is posted as a Consilium note in `conversation`.
+#[tauri::command]
+async fn local_power_on(
+    state: State<'_, AppState>,
+    id: String,
+    force: bool,
+    conversation: Option<String>,
+) -> Result<localpower::PowerReport, String> {
+    power_on_local(&state, &id, force, false, conversation.as_deref()).await
+}
+
+/// The local models on this computer whose power Consilium controls.
+fn controlled_local_ais() -> Vec<String> {
+    customai::local_power_entries().into_iter().map(|entry| entry.id).filter(|id| localpower::controlled(id)).collect()
+}
+
+/// Turns on every local AI in the council on this computer, the favourite first and then down
+/// the saved order. One that cannot start (too little memory, no launcher, a server that does
+/// not answer) is left off and the next one is tried. Starting each one starts its model server.
+#[tauri::command]
+async fn local_power_all_on(state: State<'_, AppState>, conversation: Option<String>) -> Result<Vec<localpower::BatchOutcome>, String> {
+    let council = state.engine.config.get();
+    let candidates: Vec<String> = controlled_local_ais().into_iter().filter(|id| council.members.contains(id)).collect();
+    let order = localpower::start_order(&candidates, &council.local_ai_priority());
+    if order.is_empty() {
+        return Err("No local AI on this computer is in the council. Add one in Local AIs.".into());
+    }
+    let batch = localpower::Batch::begin().ok_or("The local AIs are already being turned on.")?;
+    let mut outcomes = Vec::new();
+    let mut cancelled = Vec::new();
+    for id in &order {
+        let name = localpower::display_name(id);
+        if !batch.current() {
+            cancelled.push(name);
+            continue;
+        }
+        let result = power_on_local(&state, id, false, true, conversation.as_deref()).await;
+        outcomes.push(localpower::BatchOutcome::new(id, &name, &result));
+    }
+    note_local_power(&state, conversation.as_deref(), &localpower::all_on_note(&outcomes, &cancelled));
+    Ok(outcomes)
+}
+
+/// Turns every local AI on this computer off: ends their answers in progress, cancels a Turn On
+/// All, and stops the model servers Consilium started so their memory is released.
+#[tauri::command]
+async fn local_power_all_off(state: State<'_, AppState>, conversation: Option<String>) -> Result<Vec<localpower::BatchOutcome>, String> {
+    localpower::cancel_batch();
+    let active: Vec<String> = controlled_local_ais().into_iter().filter(|id| localpower::state(id).is_some_and(|state| state != "off")).collect();
+    let stopped = state.engine.stop_agents(&active);
+    let outcomes = tauri::async_runtime::spawn_blocking(move || {
+        active.iter().map(|id| localpower::BatchOutcome::new(id, &localpower::display_name(id), &Ok(localpower::turn_off(id)))).collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    note_local_power(&state, conversation.as_deref(), &localpower::all_off_note(&outcomes, stopped));
+    Ok(outcomes)
 }
 
 /// What the Rule books menu shows: every rule book, who gets them, and the favourite local AI.
@@ -3210,6 +3265,8 @@ pub fn run() {
             stall::start(app.handle().clone(), app.state::<AppState>().engine.clone(), data.clone());
             // Keeps the council's local models (Ollama) loaded, so they answer without a cold start.
             ollama::keep_warm(app.state::<AppState>().engine.config.clone());
+            // Turns on the top-ranked local model when every cloud AI is out, and off again after.
+            tauri::async_runtime::spawn(engine::local_fallback_loop(app.state::<AppState>().engine.clone()));
             // Starts Gemini's Antigravity for the most recent chat's folder, ready for its first answer.
             {
                 let engine = app.state::<AppState>().engine.clone();
@@ -3494,7 +3551,9 @@ pub fn run() {
             azure_speech::set_azure_speech,
             azure_speech::synthesize_azure_speech,
             local_power_on,
-            local_power_off
+            local_power_off,
+            local_power_all_on,
+            local_power_all_off
         ])
         .build(context)
         .expect("error while starting Consilium")

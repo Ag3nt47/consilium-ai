@@ -352,6 +352,11 @@ pub(crate) fn is_review_reply(events: &[Event], reply: &Event) -> bool {
         .is_some_and(|id| events.iter().any(|e| e.id == id && invitation(e).is_some()))
 }
 
+/// A valid decision that carries no rewritten command.
+pub(crate) fn is_plain_decision(text: &str) -> bool {
+    parse_response(text).is_some_and(|response| !matches!(response.action, Action::Edit))
+}
+
 fn parse_response(text: &str) -> Option<Response> {
     let trimmed = text.trim();
     trimmed
