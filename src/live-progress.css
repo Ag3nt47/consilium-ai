@@ -1,0 +1,68 @@
+/* The "running now" box: a pill under the Tasks button that opens downwards, away from the
+   composer and new requests. Every dialog (z-index 20 and up) covers it. */
+.live-progress {
+  position: fixed;
+  right: 18px;
+  top: 88px;
+  z-index: 15;
+  max-width: min(300px, calc(100vw - 36px));
+  max-height: 50vh;
+  overflow-y: auto;
+  /* Some themes have see-through panels, and this box floats over text. */
+  background: linear-gradient(var(--panel-raised), var(--panel-raised)), var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 30px #0006;
+  font-size: 13px;
+  animation: live-progress-in 0.25s ease-out;
+}
+
+.live-progress[data-open="true"] { width: 300px; }
+
+.live-progress-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.live-progress-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--task-done); }
+.live-progress-dot[data-state="running"] { background: var(--accent); }
+.live-progress-dot[data-state="failed"] { background: var(--danger); }
+.live-progress-count { flex: none; }
+.live-progress-brief { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-weight: 400; }
+.live-progress-chevron { margin-left: auto; color: var(--muted); }
+
+.live-progress ul { list-style: none; margin: 0; padding: 0 12px 10px; display: grid; gap: 10px; }
+.live-progress li { display: grid; gap: 4px; min-width: 0; }
+.live-progress-title { display: flex; align-items: center; gap: 6px; }
+.live-progress-title > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-progress-title > button { border: 0; background: none; color: var(--muted); font-size: 16px; line-height: 1; padding: 2px 4px; cursor: pointer; }
+.live-progress-title > button:hover { color: var(--text); }
+.live-progress small { color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.live-progress li[data-state="success"] small { color: var(--task-done); }
+.live-progress li[data-state="failed"] small { color: var(--danger); }
+
+.live-progress-track { height: 5px; border-radius: 99px; overflow: hidden; background: var(--border); }
+.live-progress-track > span { display: block; height: 100%; background: var(--accent); transform-origin: left; transition: transform 1s linear; }
+.live-progress-track[data-unknown] > span { width: 30%; animation: live-progress-unknown 1.6s ease-in-out infinite alternate; }
+
+.live-progress-announcer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+@keyframes live-progress-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes live-progress-unknown { to { transform: translateX(233%); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .live-progress, .live-progress-track[data-unknown] > span { animation: none; }
+  .live-progress-track[data-unknown] > span { width: 100%; opacity: 0.45; }
+  .live-progress-track > span { transition: none; }
+}
