@@ -27,6 +27,8 @@ export const demoTheme = params.get("theme");
 export const demoVoice = params.get("voice") === "1";
 export const demoWallpaper = params.get("wallpaper") === "1";
 export const demoAddAi = params.get("addai") === "1";
+/** `progress=1` fills the live progress box, for screenshots. */
+export const demoProgress = params.get("progress") === "1";
 const needsSetup = params.get("setup") === "1";
 const demoLong = Math.max(0, Math.min(50_000, Math.floor(Number(params.get("long") ?? 0)) || 0));
 

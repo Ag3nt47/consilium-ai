@@ -102,6 +102,7 @@ import { ChatAttachments } from "./ChatAttachments";
 import { ChatQuickHints } from "./ChatQuickHints";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
+import { LiveProgress, useCommandProgress } from "./LiveProgress";
 import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
@@ -4427,6 +4428,7 @@ export default function App() {
   // (runcmd::running_keys). Poll during auto-run or a manual invocation; the latter can then
   // distinguish a submitted command from a confirmed running command.
   const [backendRunning, setBackendRunning] = useState<Set<string>>(() => new Set());
+  useCommandProgress(events);
   const autoRunOn = !!council?.auto_run_commands || chatAutoRun;
   const monitorCommands = autoRunOn || runningCommands.size > 0;
   useEffect(() => {
@@ -7654,6 +7656,7 @@ export default function App() {
           </div>
         </div>
       )}
+      <LiveProgress />
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
