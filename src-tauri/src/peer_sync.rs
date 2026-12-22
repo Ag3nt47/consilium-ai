@@ -4178,6 +4178,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     spawner.spawn_task(Box::pin(async move {
         loop {
             if let (Some(sync), Some(link)) = (SYNC.get(), crate::link_handle()) {
+                // Give a newly connected chat the first idle slot before queuing a board page.
+                reconcile::poll_new_sessions(sync, link);
                 if link.enabled() && link.has_peers() {
                     let _ = sync.poll_board_sync(link);
                 }
@@ -4774,6 +4776,8 @@ mod tests {
 
     #[test]
     fn replayed_workspace_transfer_cleans_chunks_without_reopening_the_pane() {
+        // This test opens a linked preview, which the default-project test would revoke.
+        let _serial = crate::project_workspace::isolated_roots();
         let root = std::env::temp_dir().join(format!(
             "peer-workspace-replay-{}",
             uuid::Uuid::new_v4()
