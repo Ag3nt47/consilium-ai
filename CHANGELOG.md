@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The council list is divided into Cloud AIs and Local AIs. The Local AIs divider has a green Turn on and a red Turn off for all of them. Turn on starts each local AI in the council with its model server, the favourite first and then down the saved order; one that cannot start (not enough memory, no launcher, a server that does not answer) is left off and the next is tried, and no model that is already on is stopped to make room. Turn off ends the local AIs' answers in progress, turns them all off and stops the model servers Consilium started, which releases their memory; pressed during a Turn on, it cancels the rest.
 - Delete All no longer fails on a computer with more conversations than its open-file limit (256 for a macOS app). Deletion held one lock file open per conversation, so a long-lived profile reported "stop every running conversation before deleting them all" on every attempt; the deletion was then never sent to linked computers, and a linked computer in that state could never apply one it received.
 - The council list rests on the top-most AI that is working, or else the top-most AI that can still answer, so a working AI below a run of exhausted ones stays in view. The move is smooth, follows reduced-motion and effects settings, and waits while the pointer, wheel, touch or keyboard is using the list.
 - The "is working on" line sits under the message each AI was actually handed. A message sent while that AI is still answering an earlier one shows "takes this next" instead of looking as if it were already being worked on.

@@ -175,7 +175,7 @@ test("stopping removes every listener, observer and pending move", () => {
 test("the sidebar marks each council card and feeds the list its resting AI", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /<div className=\{`agent-list\$\{members\.length >= 5 \? " scrolls" : ""\}`\} ref=\{councilListRef\}>/);
-  assert.match(app, /<div key=\{a\.id\} data-council-member=\{a\.id\}/);
+  assert.match(app, /<div data-council-member=\{a\.id\}/);
   assert.match(app, /resting: !a\.available \|\| isExhausted\(a\) \|\| isLocalOffline\(a\) \|\| offHere\.includes\(a\.id\)/);
   assert.match(app, /useCouncilFocus\(councilListRef, councilFocusId, prefs\.effects && !reducedMotion,/);
 });
