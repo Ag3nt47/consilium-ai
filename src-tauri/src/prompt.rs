@@ -980,7 +980,9 @@ use D: for Cargo targets when C: is tight; offload releases to the Mac).",
             "\n\nFor multi-step work, use your CLI's native task plan (update_plan, TodoWrite, or equivalent) when available, \
 with clear task labels, and update it when each step \
 finishes. Consilium shows these completed steps and the current task in its live progress box. Keep the plan accurate; \
-never invent a percentage or post repeated progress messages to the conversation.",
+never invent a percentage or post repeated progress messages to the conversation. To show a long build, download or timer \
+in that box, put `PROGRESS: <name> | <percent>% | <time> left` on its own line of a message you are sending anyway, \
+leaving out what you have not measured, and later `PROGRESS: <name> | done` or `| failed`.",
         );
     }
     s.push_str(
@@ -1486,6 +1488,11 @@ fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, usize) 
     )
 }
 
+/// True when a reply is just "IDLE" (a local AI has no assigned work it can do).
+pub fn is_idle(text: &str) -> bool {
+    text.trim().trim_end_matches('.').eq_ignore_ascii_case("idle")
+}
+
 /// True when a reply is just "PASS" (nothing to add in a discussion round).
 pub fn is_pass(text: &str) -> bool {
     text.trim().trim_end_matches('.').eq_ignore_ascii_case("pass")
@@ -1823,6 +1830,7 @@ mod tests {
             && s.contains("text/code files remain read-only"));
         assert!(s.contains("use your CLI's native task plan"));
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
+        assert!(s.contains("`PROGRESS: <name> | <percent>% | <time> left` on its own line"));
         assert!(s.contains("On a linked computer's conversation"));
         assert!(s.contains("Use `sudo` lines") && s.contains("Start-Process -Verb RunAs"));
     }

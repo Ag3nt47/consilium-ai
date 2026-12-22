@@ -1010,7 +1010,61 @@ pub(crate) fn hold_local_denied_commands(local: bool, reply: &str, events: &[Eve
 /// Bare approval words do not describe an action. Keep real questions and explicit human-only
 /// requests unmodified.
 fn bare_request(line: &str) -> bool {
-    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(bare_request_text)
+    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(untargeted_local_request_text)
+}
+
+/// A local model's request must name what it is about: a task number (`#123`) or a quoted
+/// command, path or reference in backticks. Small models otherwise flood the human with generic
+/// questions ("Is it okay to proceed?", "Is the task board up-to-date?") that no answer can act on.
+pub(crate) fn untargeted_local_request_text(request: &str) -> bool {
+    if bare_request_text(request) { return true; }
+    let body = request.trim_start();
+    let body = store::strip_prefix_ignore_ascii_case(body, "[HUMAN_ONLY]").unwrap_or(body);
+    let names_task = body.as_bytes().windows(2).any(|pair| pair[0] == b'#' && pair[1].is_ascii_digit());
+    let mut spans = body.split('`');
+    let quotes_target = spans.next().is_some() && spans.next().is_some_and(|span| !span.trim().is_empty()) && spans.next().is_some();
+    !(names_task || quotes_target)
+}
+
+/// The normalized text of a request, for comparing a new local request with ones already decided.
+fn request_key(request: &str) -> String {
+    let body = request.trim_start();
+    let body = store::strip_prefix_ignore_ascii_case(body, "[HUMAN_ONLY]").unwrap_or(body);
+    body.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_lowercase()
+}
+
+/// Drop a local model's REQUEST lines that repeat one already asked, approved or denied in this
+/// chat, or asked earlier in the same reply, so the same question cannot fill the tray.
+pub(crate) fn hold_decided_local_requests(local: bool, reply: &str, events: &[Event]) -> Option<(String, usize)> {
+    if !local { return None; }
+    let mut seen: HashSet<String> = HashSet::new();
+    for event in events.iter().filter(|event| event.kind == "message") {
+        if event.sender == "human" {
+            let text = event.text.lines().next().unwrap_or_default();
+            let decided = store::strip_prefix_ignore_ascii_case(text, "Denied:")
+                .or_else(|| store::strip_prefix_ignore_ascii_case(text, "Approved:"));
+            seen.extend(decided.map(request_key));
+        } else {
+            seen.extend(store::requests_in(&event.text).iter().map(|request| request_key(request)));
+        }
+    }
+    let mut fenced = false;
+    let mut held = 0;
+    let mut out = String::new();
+    for line in reply.split_inclusive('\n') {
+        if fenced {
+            fenced = !runcmd::fenced_block_end(line);
+        } else if runcmd::fenced_block_start(line).is_some() {
+            fenced = true;
+        } else if let Some(request) = store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:") {
+            if !seen.insert(request_key(request)) {
+                held += 1;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    (held > 0).then_some((out, held))
 }
 
 pub(crate) fn bare_request_text(request: &str) -> bool {
@@ -1854,23 +1908,63 @@ mod tests {
 
     #[test]
     fn bare_local_requests_are_neutralized_without_changing_real_questions() {
-        let reply = "REQUEST: Approve!\nREQUEST:\nrequest: yes?\nREQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.";
+        let reply = "REQUEST: Approve!\nREQUEST:\nrequest: yes?\nREQUEST: May I run `cargo test` for #4971?\nREQUEST: [HUMAN_ONLY] Install the driver for #12?\n```text\nREQUEST: Approve\n```\nDone.";
         let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
         assert_eq!(count, 4);
-        assert_eq!(kept, "REQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nExample: REQUEST: Approve\n```\nDone.");
-        assert_eq!(store::requests_in(&kept), vec!["May I run the test?", "[HUMAN_ONLY] Install the driver?"]);
+        assert_eq!(kept, "REQUEST: May I run `cargo test` for #4971?\nREQUEST: [HUMAN_ONLY] Install the driver for #12?\n```text\nExample: REQUEST: Approve\n```\nDone.");
+        assert_eq!(store::requests_in(&kept), vec!["May I run `cargo test` for #4971?", "[HUMAN_ONLY] Install the driver for #12?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
-        assert!(hold_bare_local_requests(true, "REQUEST: Approve the installation?").is_none());
+        assert!(hold_bare_local_requests(true, "REQUEST: Approve installing `ripgrep`?").is_none());
+    }
+
+    #[test]
+    fn untargeted_local_requests_are_held() {
+        for generic in [
+            "Is it okay to proceed?",
+            "Is the task board up-to-date?",
+            "[HUMAN_ONLY] Should I continue with the request or should I wait for the human?",
+            "Is the Windows parser audit at seq 2759 still unresolved?",
+            "Do you want me to turn off Qwen Coder?",
+            "Is ` ` fine?",
+        ] {
+            assert!(untargeted_local_request_text(generic), "{generic}");
+        }
+        for targeted in ["What blocks #4401?", "May I run `git status`?", "[HUMAN_ONLY] Merge PR #646?"] {
+            assert!(!untargeted_local_request_text(targeted), "{targeted}");
+        }
+        let (kept, count) = hold_bare_local_requests(true, "Checked.\nREQUEST: Is the request already done?\n").unwrap();
+        assert_eq!((kept.as_str(), count), ("Checked.\n", 1));
+    }
+
+    #[test]
+    fn local_requests_the_human_already_decided_are_held() {
+        let events = vec![
+            ev("d1", "human", "Denied: Is #4401 blocked?"),
+            ev("a1", "human", "Approved: [HUMAN_ONLY] Merge PR #646?"),
+            ev("g1", "gpt", "Denied: May I run `ls` for #7?"),
+        ];
+        let reply = "REQUEST: is  #4401 blocked\nREQUEST: Merge PR #646?\nREQUEST: May I run `ls` for #7?\n```text\nREQUEST: Is #4401 blocked?\n```\n";
+        let (kept, count) = hold_decided_local_requests(true, reply, &events).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(kept, "REQUEST: May I run `ls` for #7?\n```text\nREQUEST: Is #4401 blocked?\n```\n");
+        assert!(hold_decided_local_requests(false, reply, &events).is_none());
+        assert!(hold_decided_local_requests(true, "REQUEST: Run #9?", &events).is_none());
+
+        // A question still waiting for an answer, or asked twice in one reply, is held too.
+        let asked = vec![ev("q1", "qwen", "REQUEST: May I run `cargo test` for #12?")];
+        let reply = "REQUEST: [HUMAN_ONLY] may I run `cargo test` for #12\nREQUEST: Run #9?\nREQUEST: run #9\n";
+        let (kept, count) = hold_decided_local_requests(true, reply, &asked).unwrap();
+        assert_eq!((kept.as_str(), count), ("REQUEST: Run #9?\n", 2));
     }
 
     #[test]
     fn a_bare_request_in_a_runnable_shell_fence_holds_the_entire_fence() {
-        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test?";
+        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test for #12?";
         let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
         assert_eq!(count, 1);
-        assert_eq!(kept, "Before.\nREQUEST: May I run the test?");
+        assert_eq!(kept, "Before.\nREQUEST: May I run the test for #12?");
         assert!(runcmd::fenced_blocks(&kept).is_empty());
-        assert_eq!(store::requests_in(&kept), vec!["May I run the test?"]);
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test for #12?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
     }
 

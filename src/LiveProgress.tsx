@@ -3,6 +3,7 @@ import { api, IN_APP, type ChatEvent } from "./api";
 import { commandRevealReceipt } from "./CardReveal";
 import { fencedBlocks } from "./commands";
 import { demoProgress } from "./demo";
+import { followMessages } from "./progress-lines.mjs";
 import { describeCommand, estimate, isVisible, liveProgress, statusText } from "./live-progress.mjs";
 import "./live-progress.css";
 
@@ -80,6 +81,19 @@ export function useCommandProgress(events: readonly ChatEvent[]) {
     const timer = window.setInterval(() => void poll(), POLL_MS);
     return () => { live = false; window.clearInterval(timer); };
   }, []);
+}
+
+/** Posts what `PROGRESS:` lines in the open chat report. */
+export function useMessageProgress(conversation: string | null, events: readonly ChatEvent[], nameOf: (sender: string) => string) {
+  const follower = useRef<ReturnType<typeof followMessages> | null>(null);
+  const names = useRef(nameOf);
+  names.current = nameOf;
+  useEffect(() => {
+    const following = followMessages(liveProgress);
+    follower.current = following;
+    return () => following.stop();
+  }, [conversation]);
+  useEffect(() => { follower.current?.update(events, names.current); }, [conversation, events]);
 }
 
 /** The box in the corner that lists what is running, how far it is and about how long is left. */
