@@ -1955,6 +1955,7 @@ mod tests {
 
     #[test]
     fn classifies_mermaid_models_step_and_module_owned_files() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         for (name, bytes, kind) in [
@@ -2434,6 +2435,7 @@ mod tests {
 
     #[test]
     fn gltf_revision_changes_when_a_named_buffer_changes() {
+        let _serial = isolated_roots();
         let root = fixture();
         let conversation = conversation();
         std::fs::write(
