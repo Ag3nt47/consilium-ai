@@ -5317,7 +5317,9 @@ export default function App() {
             const isFrozen = Boolean(
               isWorking && lastSignal && Date.now() - lastSignal > 25_000 && agentLoad !== undefined && agentLoad < 1,
             );
-            const off = offHere.includes(a.id);
+            // A local AI whose server is off cannot answer in any chat.
+            const serverOff = isLocalOffline(a);
+            const off = serverOff || offHere.includes(a.id);
             const localPosition = localAiPositions.get(a.id);
             return (
               <Fragment key={a.id}>
@@ -5379,16 +5381,16 @@ export default function App() {
                   <button
                     type="button"
                     className="council-control-action power"
-                    disabled={!current}
+                    disabled={!current || serverOff}
                     onClick={() => void toggleOn(a.id)}
-                    title={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat: it won't be asked here, even when @mentioned or by auto-continue`}
-                    aria-label={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat`}
+                    title={serverOff ? `${a.name} is not running on this computer, so it is off in every chat` : off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat: it won't be asked here, even when @mentioned or by auto-continue`}
+                    aria-label={serverOff ? `${a.name} is off in this chat` : off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat`}
                     style={{ color: off ? "#2e9d4f" : "#d64545" }}
                   >
                     <span className="council-control-icon" aria-hidden="true">{off ? "\u25B6" : "\u25A0"}</span>
                     <span className="council-control-text">
-                      <b>{off ? "Start in this chat" : "Stop in this chat"}</b>
-                      <small>{off ? "Include this AI again" : "Pause without removing it"}</small>
+                      <b>{serverOff ? "Off in this chat" : off ? "Start in this chat" : "Stop in this chat"}</b>
+                      <small>{serverOff ? (a.local_power === "starting" ? "Still starting" : "Turn this local AI on first") : off ? "Include this AI again" : "Pause without removing it"}</small>
                     </span>
                   </button>
 

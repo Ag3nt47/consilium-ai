@@ -26,3 +26,14 @@ test("automatically removed local chips return only after their model turns on",
     "React state updaters must remain pure when StrictMode invokes them twice",
   );
 });
+
+test("a powered-off local model shows as off in the council chat switch", () => {
+  const start = app.indexOf("const serverOff = isLocalOffline(a);");
+  assert.notEqual(start, -1);
+  const end = app.indexOf("Model picker for", start);
+  assert.notEqual(end, -1);
+  const card = app.slice(start, end);
+  assert.match(card, /const off = serverOff \|\| offHere\.includes\(a\.id\)/);
+  assert.match(card, /disabled=\{!current \|\| serverOff\}\s+onClick=\{\(\) => void toggleOn\(a\.id\)\}/);
+  assert.match(card, /serverOff \? "Off in this chat"/);
+});
