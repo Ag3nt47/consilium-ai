@@ -186,12 +186,27 @@ struct PoolState {
     branch_operations: HashSet<String>,
 }
 
+struct PoolOwner {
+    file: std::fs::File,
+    creator_pid: u32,
+}
+
+impl Drop for PoolOwner {
+    fn drop(&mut self) {
+        if self.creator_pid == std::process::id() {
+            // A parallel fork can temporarily retain our file descriptor even after drop.
+            // Only the process that acquired the lease may explicitly release it.
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 pub struct AgentPoolManager {
     path: PathBuf,
     inner: Mutex<PoolState>,
     // Only one desktop/terminal process can hold the profile's active specialist pool. An OS
     // file lease disappears on crash, so an old worker cannot be mistaken for a live worker.
-    _owner: std::fs::File,
+    _owner: PoolOwner,
 }
 
 impl AgentPoolManager {
@@ -203,6 +218,10 @@ impl AgentPoolManager {
             .open(path.with_extension("lock"))
             .map_err(|e| e.to_string())?;
         owner.try_lock().map_err(|_| "Another Consilium process is managing this profile's specialists. Try again after its tasks have completed.")?;
+        let owner = PoolOwner {
+            file: owner,
+            creator_pid: std::process::id(),
+        };
         let mut saved: SavedPool = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Couldn't read the specialist roster: {e}"))?,
@@ -1184,6 +1203,27 @@ mod tests {
         assert!(reopened.specialists.iter().any(|s| s.id == other.id
             && s.status == SpecialistStatus::Idle
             && s.last_error.is_some()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_pool_owner_releases_an_inherited_profile_lease() {
+        let dir = temp();
+        let path = dir.join("roster.json");
+        let pool = AgentPoolManager::open(path.clone()).unwrap();
+        let inherited = PoolOwner {
+            file: pool._owner.file.try_clone().unwrap(),
+            creator_pid: pool._owner.creator_pid.wrapping_add(1),
+        };
+        drop(inherited);
+        assert!(AgentPoolManager::open(path.clone()).is_err());
+
+        let still_open = pool._owner.file.try_clone().unwrap();
+        drop(pool);
+        let reopened = AgentPoolManager::open(path)
+            .expect("the creator's drop releases the lease even with an inherited file");
+        drop(reopened);
+        drop(still_open);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

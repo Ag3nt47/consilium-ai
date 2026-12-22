@@ -297,6 +297,21 @@ pub enum Op {
     },
 }
 
+/// An explicitly numbered local assignment can update only its named tasks. A new title or
+/// merge into an unrelated task needs a new assignment. General backlog work has no number scope.
+pub(crate) fn retain_numbered_ops(ops: &mut Vec<Op>, scope: &HashSet<u32>) -> usize {
+    if scope.is_empty() { return 0; }
+    let before = ops.len();
+    let in_scope = |reference: &str| exact_task_number(reference).is_some_and(|number| scope.contains(&number));
+    ops.retain(|op| match op {
+        Op::Add { .. } => false,
+        Op::Merge { task, into } => in_scope(task) && in_scope(into),
+        Op::Take { task } | Op::Done { task } | Op::Block { task, .. } | Op::Hand { task, .. }
+        | Op::Reopen { task } | Op::Drop { task } | Op::Priority { task, .. } | Op::Effort { task, .. } => in_scope(task),
+    });
+    before - ops.len()
+}
+
 pub fn path(conversations: &Path, _conversation: &str) -> PathBuf {
     conversations.join(NETWORK_BOARD_FILE)
 }
@@ -1520,7 +1535,7 @@ impl TaskAudit {
             .map(|(source, target)| format!("#{source} -> #{target}")));
         candidates.extend(self.other_duplicate_notes.iter().filter(|id| visible(id)).take(limit).map(|id| format!("#{id} (duplicate note)")));
         if candidates.is_empty() { String::new() } else {
-            format!("\nTask audit candidates: {}. Check the existing work and its evidence. For confirmed duplicate titles with compatible state, use `TASK: merge #duplicate into #canonical`. Keep any distinct unfinished work.", candidates.join(", "))
+            format!("\nTask audit candidates: {}. Check both tasks and their evidence. Merge verified duplicates with `TASK: merge #duplicate into #canonical`. For differing titles, the duplicate owner marks `Duplicate of #n.` and the canonical owner or human must confirm the merge. Keep distinct unfinished work.", candidates.join(", "))
         }
     }
 }
@@ -1745,10 +1760,20 @@ impl Board {
         let j = self.tasks.iter().position(|task| task.id == target_id)?;
         let (source, target) = (&self.tasks[i], &self.tasks[j]);
         let explicitly_marked = duplicate_reference(source.note.as_deref()) == Some(target_id);
+        let same_title = source.title.to_lowercase() == target.title.to_lowercase();
+        let stable_canonical = !target.note.as_deref().is_some_and(|note| note.trim().to_ascii_lowercase().starts_with("duplicate"));
         if who == "consilium" {
-            if source.status != Status::Blocked || !explicitly_marked || duplicate_reference(target.note.as_deref()).is_some() { return None; }
+            if !same_title || source.status != Status::Blocked || !explicitly_marked || !stable_canonical { return None; }
+        } else if !same_title {
+            // A differently worded task needs an explicit duplicate marker from its owner and
+            // confirmation from the canonical task owner or the human. Never infer equivalence
+            // from title similarity or a note with multiple possible canonical tasks.
+            if source.status != Status::Blocked || !explicitly_marked || !stable_canonical
+                || (who != "human" && target.owner.as_deref() != Some(who)) {
+                return None;
+            }
         } else if !self.can_update(i, who) { return None; }
-        if source.title.to_lowercase() != target.title.to_lowercase() || source.status == Status::Doing
+        if source.status == Status::Doing
             || (source.owner.is_some() && source.owner != target.owner && !explicitly_marked)
             || source.priority < target.priority || source.effort.weight() > target.effort.weight()
             || (source.note.is_some() && source.note != target.note && !explicitly_marked)
@@ -2879,6 +2904,14 @@ mod tests {
     }
 
     #[test]
+    fn local_numbered_assignment_cannot_update_unrelated_or_new_tasks() {
+        let mut ops = task_lines("TASK: take #4703\nTASK: done #4753\nTASK: add Optional feature\nTASK: blocked Unrelated title - deferred\nTASK: merge #4703 into #1\nTASK: hand #4703 to @claude");
+        assert_eq!(retain_numbered_ops(&mut ops, &HashSet::new()), 0);
+        assert_eq!(retain_numbered_ops(&mut ops, &HashSet::from([4703])), 4);
+        assert_eq!(ops, task_lines("TASK: take #4703\nTASK: hand #4703 to @claude"));
+    }
+
+    #[test]
     fn audit_of_legacy_board_does_not_persist_repairs() {
         let d = dir();
         let path = path(&d, "c1");
@@ -2910,6 +2943,27 @@ mod tests {
         let record: serde_json::Value = serde_json::from_str(archive.trim()).unwrap();
         assert_eq!(record["duplicate"]["id"], 2);
         assert_eq!(record["canonical"]["id"], 1);
+    }
+
+    #[test]
+    fn differing_duplicate_titles_need_explicit_canonical_owner_review() {
+        let d = dir();
+        apply(&d, "c1", "claude", &task_lines("TASK: take Link the desktop apps")).unwrap();
+        apply(&d, "c1", "gpt", &task_lines("TASK: take Configure companion application connection\nTASK: take Validate independent reconnect path")).unwrap();
+        apply(&d, "c1", "claude", &task_lines("TASK: blocked #1 - External acceptance pending")).unwrap();
+        apply(&d, "c1", "gpt", &task_lines("TASK: blocked #2 - Duplicate of #1.\nTASK: blocked #3 - Independent acceptance test")).unwrap();
+        assert!(maintain_duplicates(&d).unwrap().is_none(), "different titles are never merged automatically");
+        assert!(apply(&d, "c1", "gpt", &task_lines("TASK: merge #2 into #1")).unwrap().is_none());
+        assert!(apply(&d, "c1", "claude", &task_lines("TASK: merge #3 into #1")).unwrap().is_none());
+        assert!(apply(&d, "c1", "claude", &task_lines("TASK: merge #2 into #1")).unwrap().unwrap().contains("merged duplicate #2"));
+        let board = load(&d, "c1");
+        assert_eq!(board.tasks.iter().map(|task| task.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(board.tasks[0].note.as_deref(), Some("External acceptance pending"));
+        let archive = std::fs::read_to_string(d.join("network.tasks-merged.jsonl")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(archive.trim()).unwrap();
+        assert_eq!(record["duplicate"]["title"], "Configure companion application connection");
+        assert_eq!(record["canonical"]["title"], "Link the desktop apps");
+        assert_eq!(record["reviewed_by"], "claude");
     }
 
     #[test]

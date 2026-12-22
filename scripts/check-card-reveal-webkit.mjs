@@ -121,8 +121,35 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '  const list = document.querySelector(".messages");',
   '  const history = fixture.article(historyText);',
   '  fixture.followBefore = { top: list.scrollTop, height: list.scrollHeight, oldTop: history.getBoundingClientRect().top };',
+  '  fixture.followRequests = [];',
+  '  const ownScrollTo = Object.getOwnPropertyDescriptor(list, "scrollTo");',
+  '  const nativeScrollTo = list.scrollTo;',
+  '  list.scrollTo = function (...args) {',
+  '    fixture.followRequests.push({ at: performance.now(), before: list.scrollTop, end: list.scrollHeight - list.clientHeight, top: args[0]?.top, behavior: args[0]?.behavior });',
+  '    return Reflect.apply(nativeScrollTo, this, args);',
+  '  };',
+  '  let followArticle = null;',
+  '  function recordFollow(source) {',
+  '    const article = followArticle?.isConnected ? followArticle : (followArticle = fixture.article(replyText));',
+  '    if (!article) return;',
+  '    fixture.followFrames.push({ at: performance.now(), source, top: list.scrollTop, gap: list.scrollHeight - list.clientHeight - list.scrollTop, oldTop: history.getBoundingClientRect().top, waiting: article.dataset.revealWaiting === "true", active: article.dataset.revealActive === "true", historyActive: history.dataset.revealActive === "true" });',
+  '  }',
+  '  const followScroll = () => recordFollow("scroll");',
+  '  list.addEventListener("scroll", followScroll, { passive: true });',
+  '  let followFrame = 0;',
+  '  function sampleFollow() {',
+  '    recordFollow("frame");',
+  '    followFrame = requestAnimationFrame(sampleFollow);',
+  '  }',
+  '  followFrame = requestAnimationFrame(sampleFollow);',
+  '  function stopFollow() {',
+  '    recordFollow("finish");',
+  '    cancelAnimationFrame(followFrame);',
+  '    list.removeEventListener("scroll", followScroll);',
+  '    if (ownScrollTo) Object.defineProperty(list, "scrollTo", ownScrollTo);',
+  '    else delete list.scrollTo;',
+  '  }',
   '  function record(article) {',
-  '    fixture.followFrames.push({ top: list.scrollTop, gap: list.scrollHeight - list.clientHeight - list.scrollTop, oldTop: history.getBoundingClientRect().top, waiting: article.dataset.revealWaiting === "true", active: article.dataset.revealActive === "true", historyActive: history.dataset.revealActive === "true" });',
   '    fixture.frames.push([article, ...article.querySelectorAll("[data-reveal]")].map(node => {',
   '      const aperture = node.querySelector(":scope > .reveal-decoration > .reveal-aperture");',
   '      const anchor = node.querySelector(":scope > .reveal-decoration > .reveal-anchor");',
@@ -137,7 +164,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '  const observer = new MutationObserver(() => {',
   '    const article = fixture.article(replyText);',
   '    if (!article) return;',
-  '    if (!fixture.frames.length) record(article);',
+  '    if (!fixture.frames.length) { recordFollow("mount"); record(article); }',
   '    const parts = getParts(article);',
   '    const key = JSON.stringify(parts);',
   '    if (key !== lastParts) fixture.observed.push(parts);',
@@ -153,6 +180,7 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   '      const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;',
   '      if (fixture.frames.length > 1 && (sawArrival || reduced) && fixture.frames.at(-1).every(card => !card.active && !card.waiting)) {',
   '        observer.disconnect();',
+  '        stopFollow();',
   '        fixture.finished = true;',
   '        return;',
   '      }',
@@ -790,15 +818,20 @@ async function runCase(origin, theme, reduced, width = 1240) {
     }, replyText);
     assert.deepEqual(repeated, { count: 1, active: false }, "duplicate live receipt does not replay the reveal");
     const strictPhases = boundsCase ? await checkStrictNetrunnerPhases(page) : null;
-    const follow = await page.evaluate(() => ({ before: window.cardRevealFixture.followBefore, frames: window.cardRevealFixture.followFrames }));
+    const follow = await page.evaluate(() => ({ before: window.cardRevealFixture.followBefore, frames: window.cardRevealFixture.followFrames, requests: window.cardRevealFixture.followRequests }));
     if (!reduced) {
       const firstActive = follow.frames.find(frame => frame.active);
       assert.ok(follow.frames.some(frame => frame.waiting), "a fresh card reserves its geometry before playing the entrance");
       assert.ok(firstActive && firstActive.gap <= 5, `the entrance begins only after the following transcript reaches its final position (first active gap: ${firstActive?.gap})`);
       assert.ok(follow.frames.every(frame => !frame.historyActive), "following the new card never restarts an older card");
       if (firstActive.top > follow.before.top + 20) {
+        const waiting = follow.frames.filter(frame => frame.waiting);
+        const trajectory = waiting.filter((frame, index) => !index || frame.top !== waiting[index - 1].top)
+          .map(({ source, top, gap, oldTop, at }) => ({ source, top, gap, oldTop, at: Math.round(at) }));
+        const diagnostics = JSON.stringify({ before: follow.before, firstActive, requests: follow.requests.slice(0, 16), trajectory: trajectory.slice(0, 24) });
+        assert.ok(follow.requests.some(request => request.top > request.before + 1 && request.top < request.end - 1), `following requests an intermediate scroll position: ${diagnostics}`);
         assert.ok(follow.frames.some(frame => frame.waiting && frame.top > follow.before.top + 1 && frame.top < firstActive.top - 1),
-          "old messages glide upward while the new card waits");
+          `old messages glide upward while the new card waits: ${diagnostics}`);
       }
     }
     const powerShellTransfer = theme === "netrunner" && (width === 1920 || reduced) ? await checkPowerShellTransfer(page, reduced) : null;

@@ -8,7 +8,7 @@ import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
-import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
+import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatGlideStep, chatMotionEnabled, chatScrollBehavior, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { mergeConversationEvent, mergeConversationEvents, markDeleted, orderConversationEvents } from "./conversation-events.mjs";
 import { attachPathBatch, attachmentFailureMessage } from "./attachment-batch.mjs";
@@ -30,6 +30,7 @@ import {
   CLAUDE_RESETS_SITE,
   IN_APP,
   onActivity,
+  onConversationsCleared,
   onEvent,
   onHistory,
   onInboxReplayed,
@@ -60,6 +61,7 @@ import {
   type UsageWindow,
   type ModelChoice,
   type LinkStatus,
+  type LinkedAiSwitchState,
   type ReconnectSyncStatus,
   type OfflineUpdateStatus,
 } from "./api";
@@ -104,7 +106,7 @@ import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
-import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "./agent-progress.mjs";
+import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
 import { explainabilityRow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
 import {
@@ -116,7 +118,7 @@ import {
 } from "./explainability-layout.mjs";
 
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
-const WINDOW_CONTROL = OS === "mac" && IN_APP;
+const WINDOW_CONTROL = (OS === "mac" || OS === "windows") && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
@@ -909,7 +911,7 @@ function commandRunHint(code: string): string {
     : "Run this now in the project folder. The output goes back to the AI that suggested it.";
 }
 
-/** A single, locally requested input or screenshot operation. It never exposes an Auto-run button. */
+/** A single, locally requested action on a selected window. It never exposes an Auto-run button. */
 function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent; fence: Fence; index: number; actions?: ControlActions }) {
   const key = `${event.id}#${index}`;
   const label = computerControlLabel(fence.code);
@@ -927,7 +929,7 @@ function ComputerControlBox({ event, fence, index, actions }: { event: ChatEvent
           ) : actions ? (
             <>
               <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.allow(event.id, index)}
-                title="Choose an app, then confirm the window in the macOS dialog.">
+                title="Choose a window, then confirm the action in the native dialog.">
                 {running ? "Reviewing…" : "Choose window…"}
               </button>
               <button type="button" className="btn small-btn deny" disabled={running} onClick={() => actions.deny(event.id, index, event.sender)}>
@@ -1195,7 +1197,7 @@ function TrayControl({ item, controls }: {
       <div className="computer-control-summary"><strong>{label.title}</strong><span>{label.detail}</span></div>
       <span className="request-actions">
         <button type="button" className="btn small-btn approve" disabled={running} onClick={() => controls.allow(item.event.id, item.index)}
-          title="Choose an app, then confirm the window in the macOS dialog.">
+          title="Choose a window, then confirm the action in the native dialog.">
           {running ? "Reviewing…" : "Choose window…"}
         </button>
         <button type="button" className="btn small-btn deny" disabled={running} onClick={() => controls.deny(item.event.id, item.index, item.event.sender)}>
@@ -2741,14 +2743,37 @@ export default function App() {
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const followTarget = useRef<{ end: number; smooth: boolean; requestedAt: number } | null>(null);
+  const followFrame = useRef(0);
+  const stopFollow = useCallback(() => {
+    if (followFrame.current) cancelAnimationFrame(followFrame.current);
+    followFrame.current = 0;
+  }, []);
   const followToEnd = useCallback((messages: HTMLElement, smooth: boolean, force = false) => {
     const end = Math.max(0, messages.scrollHeight - messages.clientHeight);
-    // The arrival effect, resize observer and mutation observer can run in the same frame.
-    // Reissuing the same native smooth scroll restarts it, making the old cards stutter.
-    if (!force && smooth && followTarget.current?.smooth && followTarget.current.end === end) return;
+    // The arrival effect and layout observers share one glide, which follows the live bottom.
+    // Native smooth scrolling can jump directly to its end after a stalled browser frame.
+    if (smooth && followFrame.current) return;
+    if (!force && smooth && followTarget.current?.smooth && followTarget.current.end === end && chatAtEnd(messages)) return;
+    stopFollow();
     followTarget.current = { end, smooth, requestedAt: performance.now() };
-    scrollChatToEnd(messages, chatScrollBehavior(smooth));
-  }, []);
+    if (!smooth || Math.abs(end - messages.scrollTop) <= 4) {
+      scrollChatToEnd(messages, chatScrollBehavior(false));
+      return;
+    }
+    let previousFrame: number | null = null;
+    const advance = (now: number) => {
+      followFrame.current = 0;
+      if (!followRef.current || messagesRef.current !== messages) return;
+      const target = Math.max(0, messages.scrollHeight - messages.clientHeight);
+      const frameMs = previousFrame === null ? 16 : now - previousFrame;
+      previousFrame = now;
+      const top = chatGlideStep(messages.scrollTop, target, frameMs);
+      messages.scrollTo({ top, behavior: "auto" });
+      if (followTarget.current) followTarget.current.end = target;
+      if (top !== target) followFrame.current = requestAnimationFrame(advance);
+    };
+    followFrame.current = requestAnimationFrame(advance);
+  }, [stopFollow]);
   const arrivalScrollSample = useRef<{ top: number; height: number; viewport: number; changedAt: number } | null>(null);
   const readyForArrival = useCallback(() => {
     const messages = messagesRef.current;
@@ -2767,9 +2792,9 @@ export default function App() {
     }
     // Keep the final viewport steady before starting the line, even if a worker's status
     // panel or an attachment changes height beside the transcript during the scroll.
-    if (chatAtEnd(messages)) return now - sample.changedAt >= 80;
-    if (now - sample.changedAt >= 180 && (!followTarget.current || now - followTarget.current.requestedAt >= 500)) {
-      // A stopped native smooth scroll may have ended at an old target. Resume toward the
+    if (chatAtEnd(messages) && !followFrame.current) return now - sample.changedAt >= 80;
+    if (!followFrame.current && now - sample.changedAt >= 180 && (!followTarget.current || now - followTarget.current.requestedAt >= 500)) {
+      // A completed glide may have ended at an old target. Resume toward the
       // actual bottom instead of exposing the new card before it has reached its location.
       followToEnd(messages, true, true);
       sample.changedAt = now;
@@ -2799,6 +2824,13 @@ export default function App() {
     return () => motion?.removeEventListener("change", update);
   }, []);
   const smoothChatMotion = chatMotionEnabled(prefs.effects, adaptiveMode, reducedMotion);
+  useLayoutEffect(() => {
+    if (!smoothChatMotion && followRef.current && messagesRef.current) {
+      followToEnd(messagesRef.current, false);
+    }
+    // A conversation change or disabled motion must cancel its pending animation frame.
+    return stopFollow;
+  }, [current, smoothChatMotion, followToEnd, stopFollow]);
   const cardReveal = smoothChatMotion;
   const netrunnerReveal = prefs.theme === "netrunner";
   const cardWriting = cardReveal && (prefs.theme === "netrunner" || prefs.theme === "retro84");
@@ -3181,6 +3213,11 @@ export default function App() {
         .catch(() => undefined);
       return () => { history(); retracted(); replayed(); };
     });
+    const unCleared = onConversationsCleared((ids) => {
+      if (disposed) return;
+      setCurrent((open) => open && ids.includes(open) ? null : open);
+      void refreshAfterEvent();
+    });
     const un2 = onTurn((t) => {
       if (t.conversation === currentRef.current) {
         turnUpdatesRef.current += 1;
@@ -3253,6 +3290,7 @@ export default function App() {
       un1.then((f) => f());
       unSpecialistVoice.then((f) => f(), () => undefined);
       unHistory.then((f) => f());
+      unCleared.then((f) => f());
       un2.then((f) => f());
       un3.then((f) => f());
       un4.then((f) => f());
@@ -3299,14 +3337,14 @@ export default function App() {
   }, [prefs.autoUpdate, updateHooks]);
 
   useEffect(() => {
-    if (!current) return;
-    let disposed = false;
     setPendingSnapshotWindow(null);
     setEvents([]);
     setTurn(null);
     setTurnStartTime(null);
     setActivities({});
     setRequestFloor(null);
+    if (!current) return;
+    let disposed = false;
     const newest = beginTranscriptRead(current);
     api.load(current)
       .then((loaded) => {
@@ -3413,20 +3451,29 @@ export default function App() {
     const el = messagesRef.current;
     if (!el) return;
     const mark = () => { userScrollIntentRef.current = Date.now(); };
-    const onWheel = (e: WheelEvent) => {
-      if (e.deltaY >= 0) return;
+    const unpin = () => {
       mark();
-      // An upward wheel/trackpad gesture expresses the reader's intent immediately. WebKit
-      // can defer the corresponding scroll event until after its momentum or our own glide.
       if (el.scrollHeight - el.clientHeight > 4) {
         followRef.current = false;
         followTarget.current = null;
         smoothFollowUntilRef.current = 0;
+        stopFollow();
       }
+    };
+    // Upward wheel/trackpad and touch gestures express the reader's intent before WebKit
+    // emits the corresponding scroll event, so they must interrupt the pending glide now.
+    const onWheel = (e: WheelEvent) => { if (e.deltaY < 0) unpin(); };
+    let touchY: number | null = null;
+    const onTouchStart = (e: TouchEvent) => { touchY = e.touches.length === 1 ? e.touches[0].clientY : null; };
+    const onTouchMove = (e: TouchEvent) => {
+      mark();
+      const y = e.touches.length === 1 ? e.touches[0].clientY : null;
+      if (y !== null && touchY !== null && y > touchY + 2) unpin();
+      touchY = y;
     };
     // Scrollbar drags hit the list itself; clicks on message controls (Collapse, Reply) hit children.
     const onPointer = (e: PointerEvent) => { if (e.target === el) mark(); };
-    const onKey = (e: KeyboardEvent) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) mark(); };
+    const onKey = (e: KeyboardEvent) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) unpin(); };
     const onClick = (e: MouseEvent) => {
       if (!followRef.current || !smoothChatMotion || !(e.target instanceof Element)) return;
       if (e.target.closest("summary, [data-chat-expands]")) {
@@ -3434,18 +3481,20 @@ export default function App() {
       }
     };
     el.addEventListener("wheel", onWheel, { passive: true });
-    el.addEventListener("touchmove", mark, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
     el.addEventListener("pointerdown", onPointer);
     el.addEventListener("keydown", onKey);
     el.addEventListener("click", onClick);
     return () => {
       el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("touchmove", mark);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("pointerdown", onPointer);
       el.removeEventListener("keydown", onKey);
       el.removeEventListener("click", onClick);
     };
-  }, [current, smoothChatMotion]);
+  }, [current, smoothChatMotion, stopFollow]);
 
   function onMessagesScroll() {
     const el = messagesRef.current;
@@ -3459,6 +3508,7 @@ export default function App() {
     if (top < lastScrollTopRef.current - 2 && readerIntent) {
       followRef.current = false;
       followTarget.current = null;
+      stopFollow();
     } else if (nearBottom && (!readerIntent || top > lastScrollTopRef.current + 2)) {
       followRef.current = true;
       setUnseen(0);
@@ -3474,7 +3524,7 @@ export default function App() {
     let frame = 0;
     const syncScroll = () => {
       if (!followRef.current) return;
-      const glide = smoothChatMotion && (performance.now() < smoothFollowUntilRef.current || Boolean(el.querySelector('[data-reveal-waiting="true"]')));
+      const glide = smoothChatMotion && (Boolean(followFrame.current) || performance.now() < smoothFollowUntilRef.current || Boolean(el.querySelector('[data-reveal-waiting="true"]')));
       followToEnd(el, glide);
       if (!glide) lastScrollTopRef.current = el.scrollTop;
     };
@@ -3540,6 +3590,9 @@ export default function App() {
   projectWorkspaceScopeRef.current = { conversation: current, root: projectWorkspaceRoot };
   const projectWorkspaceVisible = Boolean(
     current && projectWorkspaceRoot && projectWorkspace.layout.panes.length && !projectWorkspace.layout.chatOnly,
+  );
+  const projectWorkspaceMounted = Boolean(
+    current && projectWorkspaceRoot && projectWorkspace.layout.panes.length,
   );
   const projectShellRef = useRef<HTMLDivElement>(null);
   const openProjectWorkspace = createProjectWorkspaceActions({
@@ -3669,6 +3722,39 @@ export default function App() {
       setOffHere(await api.setAiOn(current, id, offHere.includes(id)));
     } catch (e) {
       setError(String(e));
+    }
+  }
+
+  const [linkedSwitchSnapshot, setLinkedSwitchSnapshot] = useState<{ conversation: string; states: LinkedAiSwitchState[] } | null>(null);
+  const linkedSwitches = linkedSwitchSnapshot?.conversation === current ? linkedSwitchSnapshot.states : [];
+  const [switchingLinked, setSwitchingLinked] = useState<string | null>(null);
+  useEffect(() => {
+    if (!current || !linkStatus?.enabled) return;
+    let disposed = false;
+    const refresh = () => api.linkedAiSwitches(current).then((states) => {
+      if (!disposed) setLinkedSwitchSnapshot((previous) => previous?.conversation === current
+        && JSON.stringify(previous.states) === JSON.stringify(states) ? previous : { conversation: current, states });
+    }).catch(() => undefined);
+    void refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [current, linkStatus?.enabled]);
+  const observedLinked = useMemo(() => observedLinkedAgents(events), [events]);
+  const linkedCouncil = useMemo(() => getLinkedCouncilEntries(current,
+    linkStatus?.enabled ? linkStatus.peers : [], observedLinked, linkedSwitches),
+  [current, observedLinked, linkStatus, linkedSwitches]);
+  async function switchLinkedAi(node: string, agent: string, on: boolean) {
+    if (!current) return;
+    const conversation = current;
+    setSwitchingLinked(`${node}/${agent}`);
+    try {
+      await api.setLinkedAiOn(conversation, node, agent, on);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      const states = await api.linkedAiSwitches(conversation).catch(() => null);
+      if (states && currentRef.current === conversation) setLinkedSwitchSnapshot({ conversation, states });
+      setSwitchingLinked(null);
     }
   }
 
@@ -4648,37 +4734,74 @@ export default function App() {
     }
   }
 
-  // Bulk cleanup is deliberately protected by two separate in-app prompts. After the final one,
-  // the backend stops any turns still running before deleting the first conversation, so one old
-  // or stuck turn cannot make the confirmed cleanup appear to do nothing.
+  // Both confirmations show the computer list saved by the backend for this operation.
   const [deleteAllStep, setDeleteAllStep] = useState<0 | 1 | 2>(0);
+  const [deleteAllPlan, setDeleteAllPlan] = useState<Awaited<ReturnType<typeof api.prepareRemoveAll>> | null>(null);
   const [deleteAllText, setDeleteAllText] = useState("");
   const [deletingAll, setDeletingAll] = useState(false);
-  function closeDeleteAll() {
-    if (deletingAll) return;
+  const [deleteAllError, setDeleteAllError] = useState<string | null>(null);
+  const deleteAllOperation = useRef<string | null>(null);
+
+  async function prepareDeleteAll() {
+    const operationId = (deleteAllOperation.current ??= crypto.randomUUID());
+    setDeleteAllStep(1);
+    setDeleteAllError(null);
+    try {
+      const plan = await api.prepareRemoveAll(operationId);
+      if (deleteAllOperation.current === operationId) setDeleteAllPlan(plan);
+    } catch (e) {
+      if (deleteAllOperation.current === operationId) {
+        setDeleteAllError(`Couldn't load the list of computers. ${e}`);
+      }
+    }
+  }
+  function resetDeleteAll() {
+    deleteAllOperation.current = null;
     setDeleteAllStep(0);
+    setDeleteAllPlan(null);
     setDeleteAllText("");
+    setDeleteAllError(null);
+  }
+  function closeDeleteAll() {
+    if (!deletingAll) resetDeleteAll();
   }
   async function deleteAllConfirmed() {
-    if (deletingAll || deleteAllText.trim().toUpperCase() !== "DELETE") return;
+    const operationId = deleteAllOperation.current;
+    if (deletingAll || !operationId || !deleteAllPlan || deleteAllStep !== 2 || deleteAllText.trim().toUpperCase() !== "DELETE") return;
     setDeletingAll(true);
+    setDeleteAllError(null);
     try {
-      const removed = await api.removeAll();
-      const fresh = await api.create();
-      await refreshList();
-      setCurrent(fresh.id);
-      setDeleteAllStep(0);
-      setDeleteAllText("");
-      setToast(`${removed} conversation${removed === 1 ? "" : "s"} deleted`);
+      const removed = await api.removeAll(operationId);
+      const peerCount = deleteAllPlan.peers.length;
+      const summary = `${removed} conversation${removed === 1 ? "" : "s"} deleted`;
+      await newConversation().catch((e) => {
+        setError(`Couldn't open a new conversation. ${e}`);
+        void refreshList().catch(() => undefined);
+      });
+      resetDeleteAll();
+      setToast(peerCount ? `${summary} here. Deletion requested on ${peerCount} linked computer${peerCount === 1 ? "" : "s"}.` : summary);
       setTimeout(() => setToast(null), 2500);
     } catch (e) {
-      setDeleteAllStep(0);
-      setDeleteAllText("");
-      setError(`Couldn't delete all conversations: ${e}`);
+      setDeleteAllError(`Couldn't finish deleting conversations. Try again to continue the same deletion. ${e}`);
+      void refreshList().catch(() => undefined);
     } finally {
       setDeletingAll(false);
     }
   }
+  const deleteAllComputers = deleteAllPlan && (
+    <>
+      <ul style={{ margin: 0, overflowWrap: "anywhere" }}>
+        <li>This computer ({conversations.length} conversation{conversations.length === 1 ? "" : "s"})</li>
+        {deleteAllPlan.peers.map((peer) => <li key={peer.id}>{peer.name}</li>)}
+      </ul>
+      {deleteAllPlan.peers.length > 0 && (
+        <p className="muted small">
+          Offline computers will receive the deletion request when they reconnect.
+          Computers running an older version will apply it after they update and reconnect.
+        </p>
+      )}
+    </>
+  );
 
   // Restart dialog: confirmation prompt with computer picker and Restart All
   type RestartTarget = { id: string; name: string; connected: boolean; isSelf: boolean };
@@ -5107,9 +5230,9 @@ export default function App() {
         <button
           type="button"
           className="link danger-link delete-all-conversations"
-          title="Delete every conversation and its attachments"
-          onClick={() => setDeleteAllStep(1)}
-          disabled={!conversations.length}
+          title="Delete conversations from this computer and its linked computers"
+          onClick={prepareDeleteAll}
+          disabled={deleteAllStep !== 0 || deletingAll}
         >
           Delete all conversations…
         </button>
@@ -5394,6 +5517,28 @@ export default function App() {
             );
           })}
           </div>
+          {linkedCouncil.length > 0 && <div className="linked-council" aria-label="Linked council controls">
+            <div className="section-label">Linked council</div>
+            {linkedCouncil.map(({ node, agent, computer }) => {
+              const state = linkedSwitches.find((item) => item.node === node && item.agent === agent);
+              const pending = state?.applied === null && !state.needs_new_request;
+              const active = switchingLinked === `${node}/${agent}`;
+              return <div key={`${node}/${agent}`} className="linked-council-row">
+                <div>{senderName(agent, agents)} <small className="muted">({computer})</small></div>
+                <div className="linked-council-actions">
+                  {pending ? <>
+                    <small>Waiting for {state.on ? "Start" : "Stop"} confirmation</small>
+                    <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, state.on)}>Retry</button>
+                    {state.on && <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)}>Stop</button>}
+                  </> : <>
+                    <small className="muted">{state?.needs_new_request ? "Pairing changed. Choose a new switch." : state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
+                    <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)} aria-label={`Stop ${agent} on ${computer} in this chat`}>Stop</button>
+                    <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, true)} aria-label={`Start ${agent} on ${computer} in this chat`}>Start</button>
+                  </>}
+                </div>
+              </div>;
+            })}
+          </div>}
           {council && (
             <button
               type="button"
@@ -5646,7 +5791,7 @@ export default function App() {
               <p>
                 Cloud AI command boxes in this chat will run right away, including commands that delete files,
                 rewrite git history, install software or need admin rights. Active local AIs can automatically run
-                ordinary commands; risky commands, Git pushes, installs and administrator actions wait for review.
+                ordinary commands; risky commands, Git pushes and branch switches, installs and administrator actions wait for review.
               </p>
               <p>
                 With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
@@ -5673,7 +5818,7 @@ export default function App() {
             ? ({ "--workspace-chat-width": `${projectWorkspace.layout.chatPercent}%` } as CSSProperties)
             : undefined}
         >
-        {projectWorkspaceVisible && current && projectWorkspaceRoot && (
+        {projectWorkspaceMounted && current && projectWorkspaceRoot && (
           <>
             <ProjectWorkspacePanel
               conversation={current}
@@ -5681,10 +5826,11 @@ export default function App() {
               layout={projectWorkspace.layout}
               agents={agents}
               eco={adaptiveMode === "eco"}
+              hidden={!projectWorkspaceVisible}
               update={projectWorkspace.update}
               openFile={() => void openProjectWorkspace()}
             />
-            <div
+            {projectWorkspaceVisible && <div
               className="project-workspace-splitter"
               role="separator"
               aria-label="Resize Project Workspace and chat"
@@ -5703,7 +5849,7 @@ export default function App() {
                   chatPercent: Math.max(28, Math.min(72, layout.chatPercent + direction * 2)),
                 }));
               }}
-            />
+            />}
           </>
         )}
         <section className="chat-column" aria-label="Conversation and Explainability">
@@ -5844,7 +5990,7 @@ export default function App() {
                   <CardReveal>
                     {e.kind === "error" && e.sender !== "human" && /^\s*REQUEST:\s*\S/im.test(e.text) ? (
                       <MessageBody event={e} agents={agents} answered={answered} deciding={decidingRequests} decide={decide} respond={respondToRequest} commands={commandActions} controls={controlActions} autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves} reveal={active} writing={active && cardWriting} netrunner={netrunnerReveal} />
-                    ) : <NoteBody text={e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
+                    ) : <NoteBody text={e.sender === "consilium" && e.kind === "system" && e.text.includes("\nLinked AI switch outcome: ") ? e.text.split("\nLinked AI switch outcome: ", 1)[0] : e.text} agents={agents} writing={active && cardWriting} netrunner={netrunnerReveal} />}
                   </CardReveal>
                 </div>
               )}
@@ -6012,7 +6158,7 @@ export default function App() {
                 className="btn small autorun-off"
                 aria-pressed={false}
                 onClick={() => setAutoRunAsk({})}
-                title="Auto-run is off in this chat. Click to turn on automatic eligible commands and ordinary request approvals, after a warning. Local risky and Git-publishing commands still wait for review."
+                title="Auto-run is off in this chat. Click to turn on automatic eligible commands and ordinary request approvals, after a warning. Local risky commands, Git publishing and branch switches still wait for review."
               >
                 Auto-run / auto-approve off · turn on
               </button>
@@ -7106,19 +7252,30 @@ export default function App() {
               if (e.key === "Escape") closeDeleteAll();
             }}
           >
-            <h2 id="confirm-delete-all-title">Delete all conversations?</h2>
-            <p>
-              This will delete all <strong>{conversations.length}</strong> conversation{conversations.length === 1 ? "" : "s"},
-              including their messages, attachments, task boards and handoff notes.
-            </p>
-            <p className="muted small">A second confirmation is required before anything is deleted.</p>
+            <h2 id="confirm-delete-all-title">{deleteAllPlan ? "Delete all conversations?" : "Prepare to delete all conversations"}</h2>
+            {deleteAllPlan ? (
+              <>
+                <p>
+                  All conversation history, including messages, attachments and handoff notes, will be deleted from these computers.
+                </p>
+                {deleteAllComputers}
+                <p className="muted small">A second confirmation is required before anything is deleted.</p>
+              </>
+            ) : deleteAllError ? (
+              <p className="error small" role="alert">{deleteAllError}</p>
+            ) : (
+              <p role="status">Loading the list of computers…</p>
+            )}
             <div className="confirm-actions">
               <button className="btn" autoFocus onClick={closeDeleteAll} title="Keep every conversation">
                 Cancel
               </button>
-              <button className="btn danger" onClick={() => setDeleteAllStep(2)} title="Continue to the final confirmation">
-                Continue
-              </button>
+              {deleteAllPlan && (
+                <button className="btn danger" onClick={() => setDeleteAllStep(2)} title="Continue to the final confirmation">
+                  Continue
+                </button>
+              )}
+              {!deleteAllPlan && deleteAllError && <button className="btn" onClick={prepareDeleteAll}>Retry</button>}
             </div>
           </div>
         </div>
@@ -7137,9 +7294,10 @@ export default function App() {
           >
             <h2 id="final-delete-all-title">Permanently delete every conversation?</h2>
             <p>
-              <strong>Final confirmation:</strong> this can't be undone. Type <strong>DELETE</strong> to confirm.
-              A new empty conversation will open afterwards.
+              Type <strong>DELETE</strong> to permanently delete all conversations from these computers. This can't be undone.
             </p>
+            {deleteAllComputers}
+            <p className="muted small">A new empty conversation will open on this computer afterwards.</p>
             <input
               className="delete-all-input"
               autoFocus
@@ -7152,9 +7310,10 @@ export default function App() {
                 if (e.key === "Enter") deleteAllConfirmed();
               }}
             />
+            {deleteAllError && <p className="error small" role="alert">{deleteAllError}</p>}
             <div className="confirm-actions">
-              <button className="btn" disabled={deletingAll} onClick={closeDeleteAll} title="Keep every conversation">
-                Cancel
+              <button className="btn" disabled={deletingAll} onClick={closeDeleteAll}>
+                {deleteAllError ? "Close" : "Cancel"}
               </button>
               <button
                 className="btn danger"

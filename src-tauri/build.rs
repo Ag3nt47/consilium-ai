@@ -149,8 +149,17 @@ fn main() {
         cc::Build::new().cpp(true).std("c++17").warnings(true).warnings_into_errors(true)
             .flag_if_supported("/EHsc").define("_WIN32_WINNT", "0x0A00")
             .file("src/process_audio/native_capture.cpp").compile("consilium_process_audio");
+        cc::Build::new().cpp(true).std("c++17").warnings(true).warnings_into_errors(true)
+            .flag_if_supported("/EHsc").define("_WIN32_WINNT", "0x0A00")
+            .file("src/window_control_windows.cpp").compile("consilium_window_control");
         println!("cargo:rustc-link-lib=Ole32");
         println!("cargo:rustc-link-lib=Mmdevapi");
+        println!("cargo:rustc-link-lib=OleAut32");
+        println!("cargo:rustc-link-lib=Uiautomationcore");
+        println!("cargo:rustc-link-lib=Comctl32");
+        println!("cargo:rustc-link-lib=Dwmapi");
+        println!("cargo:rustc-link-lib=Advapi32");
+        println!("cargo:rustc-link-lib=User32");
     }
     stamp_build();
     for part in PARTS {

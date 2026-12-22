@@ -552,6 +552,7 @@ fn conversation(engine: &Engine, o: &Opts) -> Result<ConversationMeta, String> {
 fn set_folder(engine: &Engine, id: &str, folder: &str) -> Result<ConversationMeta, String> {
     let f = folder.trim();
     let clear = f.is_empty() || f.eq_ignore_ascii_case("none");
+    let _lock = crate::project_workspace::lock_edits(&engine.data)?;
     engine.store.set_workspace(id, if clear { None } else { Some(f) })
 }
 
@@ -1148,7 +1149,7 @@ mod tests {
     }
 
     fn meta(id: &str, title: &str) -> ConversationMeta {
-        ConversationMeta { id: id.into(), title: title.into(), title_version: None, created: 0, updated: 0, workspace: None }
+        ConversationMeta { id: id.into(), title: title.into(), title_version: None, created: 0, mirrored_at: None, updated: 0, workspace: None }
     }
 
     #[test]

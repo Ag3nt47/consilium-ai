@@ -2,6 +2,11 @@ export interface WorkspacePane {
   path: string;
   title: string | null;
   owners: string[];
+  fileRevision: string | null;
+  lastActor: string | null;
+  lastChangedAt: number | null;
+  pendingActor: string | null;
+  pendingAt: number | null;
 }
 
 export interface WorkspaceLayout {
@@ -15,7 +20,7 @@ export interface WorkspaceLayout {
 }
 
 export interface WorkspaceCommand {
-  action: "open" | "close";
+  action: "open" | "update" | "close";
   path: string;
   title: string | null;
 }
@@ -29,9 +34,12 @@ export function sanitizeWorkspaceLayout(value: unknown): WorkspaceLayout;
 export function loadWorkspaceLayout(storage: Pick<Storage, "getItem">, conversation: string | null): WorkspaceLayout;
 export function saveWorkspaceLayout(storage: Pick<Storage, "setItem">, conversation: string | null, layout: WorkspaceLayout): void;
 export function openWorkspacePane(layout: WorkspaceLayout, path: string, owner: string, title?: string | null): WorkspaceLayout;
+export function declareWorkspaceChange(layout: WorkspaceLayout, path: string, actor: string, at: number, title?: string | null): WorkspaceLayout;
+export function observeWorkspaceRevision(layout: WorkspaceLayout, path: string, revision: string, observedAt: number): WorkspaceLayout;
+export function recordWorkspaceRevision(layout: WorkspaceLayout, path: string, revision: string, actor: string, changedAt: number): WorkspaceLayout;
 export function closeWorkspacePane(layout: WorkspaceLayout, path: string): WorkspaceLayout;
 export function resolveWorkspacePane(layout: WorkspaceLayout, requested: string, resolved: string): WorkspaceLayout;
 export function moveWorkspacePane(layout: WorkspaceLayout, path: string, offset: number): WorkspaceLayout;
-export function applyWorkspaceEvents(layout: WorkspaceLayout, events: Array<{ seq: number; kind: string; sender: string; text: string }>): WorkspaceLayout;
+export function applyWorkspaceEvents(layout: WorkspaceLayout, events: Array<{ seq: number; ts?: number; kind: string; sender: string; text: string }>): WorkspaceLayout;
 export function visibleWorkspacePanes(layout: WorkspaceLayout): WorkspacePane[];
 export function workspaceOverflowPanes(layout: WorkspaceLayout): WorkspacePane[];

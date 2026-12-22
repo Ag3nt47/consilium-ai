@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot } from "../src/agent-progress.mjs";
+import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "../src/agent-progress.mjs";
 
 const turn = { conversation: "chat", state: "running", agent: "gpt", agents: ["gpt", "claude", "gemini"] };
 const doing = (agent, progress, extra = {}) => ({ conversation: "chat", agent, kind: "tool", label: "Running checks", detail: "npm test", started_at: 1, updated_at: 2, progress, ...extra });
@@ -81,4 +81,25 @@ test("linked AI rows are scoped to the chat, connected computer and distinct nod
     { id: "gpt", node: "pc", computer: "Other PC", percent: 66 },
   ]);
   assert.deepEqual(getPeerProgressEntries(null, peers), []);
+});
+
+test("linked chat controls retain exact host identity from authenticated history and a saved stop", () => {
+  const observed = observedLinkedAgents([
+    { sender: "qwen", kind: "message", via: "Mac", source_event: "ev:mac/reply" },
+    { sender: "qwen", kind: "message", via: null, source_event: "ev:pc/local-reply" },
+    { sender: "gpt", kind: "message", via: "Mac", source_event: "ev:mac/fake/extra" },
+    { sender: "consilium", kind: "system", via: "Mac", source_event: "ev:mac/switch" },
+  ]);
+  assert.deepEqual(observed, [{ node: "mac", agent: "qwen" }]);
+  const peers = [
+    { node_id: "mac", name: "Mac", connected: false },
+    { node_id: "pc", name: "PC", connected: true, work_activities: [doing("qwen", undefined), doing("claude", undefined, { conversation: "other" })] },
+  ];
+  const rows = getLinkedCouncilEntries("chat", peers, observed, [{ node: "pc", agent: "phi", on: false, applied: true }]);
+  assert.deepEqual(rows, [
+    { node: "mac", agent: "qwen", computer: "Mac" },
+    { node: "pc", agent: "qwen", computer: "PC" },
+    { node: "pc", agent: "phi", computer: "PC" },
+  ]);
+  assert.deepEqual(getLinkedCouncilEntries("chat", [], observed, []), []);
 });

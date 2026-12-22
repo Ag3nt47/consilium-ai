@@ -8,10 +8,13 @@ on:
       - "package-lock.json"
       - "vite.config.ts"
       - "scripts/check-card-reveal-webkit.mjs"
+      - "scripts/check-workspace-renderer-browser.mjs"
       - "src/App.tsx"
       - "src/CardReveal.tsx"
       - "src/ChatQuickHints.tsx"
       - "src/MaterialCard.tsx"
+      - "src/WorkspaceModuleRenderer.tsx"
+      - "src/WorkspaceModel.tsx"
       - "src/api.ts"
       - "src/demo.ts"
       - "src/card-reveal*.css"
@@ -66,6 +69,11 @@ jobs:
           CONSILIUM_CARD_REVEAL_REPORT: ${{ runner.temp }}/card-reveal-webkit/result.json
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/consilium-webkit-browsers
         run: node scripts/check-card-reveal-webkit.mjs
+      - name: Exercise Workspace module renderer delivery boundary
+        env:
+          CONSILIUM_PLAYWRIGHT_MODULE: ${{ runner.temp }}/consilium-playwright/node_modules/playwright/index.mjs
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/consilium-webkit-browsers
+        run: node scripts/check-workspace-renderer-browser.mjs
       - uses: actions/upload-artifact@v7
         if: always()
         with:

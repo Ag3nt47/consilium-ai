@@ -16,12 +16,23 @@
   "pendingPorts": {
     "frontend": {
       "src/App.tsx": {
-        "maxMatches": 2,
+        "maxMatches": 3,
         "task": "#2469",
-        "reason": "The first window controller uses the native macOS Accessibility picker and adapter. Windows and Linux are pending."
+        "reason": "Native human-approved window controllers on macOS and Windows; Linux is pending."
       }
     },
-    "backend": {}
+    "backend": {
+      "src-tauri/src/computer_control.rs": {
+        "maxChecks": 10,
+        "task": "#2469",
+        "reason": "Native macOS Accessibility and Windows UI Automation adapters; Linux is pending."
+      },
+      "src-tauri/src/project_workspace.rs": {
+        "maxChecks": 6,
+        "task": "https://github.com/Ag3nt47/consilium-ai/pull/574",
+        "reason": "Optional module renderers require a native subframe navigation guard. Windows has the WebView2 guard; macOS and Linux withhold renderer documents and file bytes pending equivalent isolation. Built-in previews remain available."
+      }
+    }
   },
   "frontend": {
     "src/App.tsx": {
@@ -76,9 +87,9 @@
       "src-tauri/src/computer_control.rs": 3,
       "src-tauri/src/follow.rs": 28,
       "src-tauri/src/hivemind_status.rs": 2,
-      "src-tauri/src/lib.rs": 40,
+      "src-tauri/src/lib.rs": 43,
       "src-tauri/src/linux_update.rs": 14,
-      "src-tauri/src/link.rs": 2,
+      "src-tauri/src/link.rs": 3,
       "src-tauri/src/liveui.rs": 1,
       "src-tauri/src/materials.rs": 3,
       "src-tauri/src/mac_update.rs": 14,
@@ -90,11 +101,13 @@
       "src-tauri/src/pressure.rs": 1,
       "src-tauri/src/process_audio/mod.rs": 18,
       "src-tauri/src/process_audio/native.rs": 3,
+      "src-tauri/src/process_control_native.rs": 29,
+      "src-tauri/src/process_policy.rs": 6,
       "src-tauri/src/profile_instance_unix.rs": 3,
-      "src-tauri/src/project_workspace.rs": 3,
+      "src-tauri/src/project_workspace.rs": 5,
       "src-tauri/src/localpower.rs": 11,
       "src-tauri/src/projects.rs": 1,
-      "src-tauri/src/prompt.rs": 3,
+      "src-tauri/src/prompt.rs": 4,
       "src-tauri/src/reaper.rs": 11,
       "src-tauri/src/repo.rs": 1,
       "src-tauri/src/restart.rs": 19,
@@ -139,12 +152,12 @@
       "src-tauri/src/claude_resets.rs": "Platform subprocess handling.",
       "src-tauri/src/cli.rs": "OS shell quoting, terminal path handling, and native update-helper dispatch.",
       "src-tauri/src/command_outcomes.rs": "Command outcome tests select a harmless command for the local shell.",
-      "src-tauri/src/computer_control.rs": "Human-approved window control via macOS Accessibility. Windows and Linux return an unavailable result while #2469 ports are pending.",
+      "src-tauri/src/computer_control.rs": "Human-approved window control via macOS Accessibility and Windows UI Automation; Linux returns an unavailable result while #2469 remains pending.",
       "src-tauri/src/follow.rs": "Peer build matching: macOS release check, Windows installer download, Linux source build.",
       "src-tauri/src/hivemind_status.rs": "Windows uses GetProcessTimes for precise process creation time. macOS and Linux use sysinfo process start time.",
-      "src-tauri/src/lib.rs": "OS startup modules, per-profile single-instance activation, startup receipts, global shortcut modifier, and window close/reopen.",
+      "src-tauri/src/lib.rs": "OS startup modules, per-profile single-instance activation, startup receipts, Windows taskbar identity, global shortcut modifier, and window close/reopen.",
       "src-tauri/src/linux_update.rs": "Linux portable, AppImage, deb, and rpm update transactions with confirmed-start rollback.",
-      "src-tauri/src/link.rs": "Platform socket/TLS transport helpers.",
+      "src-tauri/src/link.rs": "Platform socket/TLS transport helpers. Unix sets SO_REUSEADDR on the IPv6 listener to match std's IPv4 listener; Windows allows that rebind by default.",
       "src-tauri/src/liveui.rs": "Unix fixture covers the platform-specific live UI filesystem behavior.",
       "src-tauri/src/materials.rs": "Windows and Unix test adapters create real file symbolic links before exercising the same native export check.",
       "src-tauri/src/mac_update.rs": "macOS bundle replacement transaction with confirmed-start rollback.",
@@ -156,11 +169,13 @@
       "src-tauri/src/pressure.rs": "The local process inventory labels Windows all-I/O counters separately from disk I/O on Unix.",
       "src-tauri/src/process_audio/mod.rs": "Windows WASAPI loopback audio capture with cross-platform stub.",
       "src-tauri/src/process_audio/native.rs": "Native Windows WASAPI implementation.",
+      "src-tauri/src/process_control_native.rs": "Exact process-instance Stop uses Windows handles, Linux pidfds and supported macOS task ports. Stable executable policy uses verified mapped-file identities on Linux and pinned local Windows file versions; capability is explicitly unavailable when safe native identity cannot be established.",
+      "src-tauri/src/process_policy.rs": "Synthetic enforcement tests spawn a disposable executable using the Windows or Linux fixture for the native policy adapter. Mac executable policy has no verified native file-identity adapter.",
       "src-tauri/src/profile_instance_unix.rs": "Unix per-profile file admission and per-user duplicate-launch activation sockets.",
-      "src-tauri/src/project_workspace.rs": "Cross-platform confined file previews, with a scoped WebView2 frame-navigation adapter.",
+      "src-tauri/src/project_workspace.rs": "Cross-platform confined previews and optimistic saves; Windows adds a scoped WebView2 navigation guard and ACL-preserving ReplaceFileW, while POSIX uses atomic rename.",
       "src-tauri/src/localpower.rs": "Local model server start/stop: process groups and launcher ownership checks on Unix, process trees on Windows.",
       "src-tauri/src/projects.rs": "Platform subprocess flags.",
-      "src-tauri/src/prompt.rs": "OS shell tag and elevation capability prompt.",
+      "src-tauri/src/prompt.rs": "OS shell tag, elevation capability and the Windows native empty-edit typing constraint.",
       "src-tauri/src/reaper.rs": "Per-OS child process reaping.",
       "src-tauri/src/repo.rs": "Platform subprocess flags.",
       "src-tauri/src/restart.rs": "OS-native relaunch and update-handoff helpers.",

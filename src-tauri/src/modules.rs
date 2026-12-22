@@ -15,7 +15,9 @@ pub(crate) const MANIFEST: &str = "module.json";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_MODULES: usize = 128;
 const MAX_ACTIONS: usize = 16;
+const MAX_RENDERERS: usize = 8;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_RENDERER_DOCUMENT_BYTES: usize = 48 * 1024;
 const MINI_SCANNER_MANIFEST: &[u8] =
     include_bytes!("../../examples/modules/angerona-mini-scanner/module.json");
 const OPTIMUS_STATUS_ID: &str = "optimus-status";
@@ -49,6 +51,22 @@ pub struct ModuleAction {
     pub files: Option<ModuleFiles>,
 }
 
+/// A renderer supplied by a module. Its document always runs in a network-blocked sandbox and
+/// receives only the selected file bytes through `postMessage`; it never runs in Consilium's
+/// document or gains Tauri/process authority. Keeping the document inside the manifest also puts
+/// its exact code under the signed module digest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleRenderer {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub format: String,
+    pub extensions: Vec<String>,
+    pub document: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -59,6 +77,9 @@ struct Manifest {
     description: String,
     #[serde(default)]
     connector: Option<ManifestConnector>,
+    #[serde(default)]
+    renderers: Vec<ModuleRenderer>,
+    #[serde(default)]
     actions: Vec<ModuleAction>,
 }
 
@@ -79,6 +100,7 @@ pub struct InstalledModule {
     pub connector: Option<crate::module_connectors::ConnectorStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<crate::module_packages::InstalledModulePackage>,
+    pub renderers: Vec<ModuleRenderer>,
     pub actions: Vec<ModuleAction>,
 }
 
@@ -204,8 +226,14 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
             crate::module_connectors::status(&connector.adapter)
         })
         .transpose()?;
-    if manifest.actions.is_empty() || manifest.actions.len() > MAX_ACTIONS {
-        return Err(format!("actions must contain 1 to {MAX_ACTIONS} entries"));
+    if manifest.actions.len() > MAX_ACTIONS {
+        return Err(format!("actions may contain at most {MAX_ACTIONS} entries"));
+    }
+    if manifest.renderers.len() > MAX_RENDERERS {
+        return Err(format!("renderers may contain at most {MAX_RENDERERS} entries"));
+    }
+    if manifest.actions.is_empty() && manifest.renderers.is_empty() {
+        return Err("a module needs at least one action or sandboxed renderer".into());
     }
 
     let mut action_ids = HashSet::new();
@@ -252,6 +280,60 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
         }
     }
 
+    let mut renderer_ids = HashSet::new();
+    let mut renderer_extensions = HashSet::new();
+    for renderer in &mut manifest.renderers {
+        if !valid_id(&renderer.id) || !renderer_ids.insert(renderer.id.clone()) {
+            return Err(format!(
+                "renderer id `{}` is invalid or duplicated",
+                renderer.id
+            ));
+        }
+        renderer.name = text(&renderer.name, "renderer name", 80, false)?;
+        if !renderer.description.trim().is_empty() {
+            renderer.description = text(
+                &renderer.description,
+                "renderer description",
+                300,
+                true,
+            )?;
+        }
+        if renderer.format != "sandboxed-html" {
+            return Err(format!(
+                "renderer `{}` uses unsupported format `{}`; expected sandboxed-html",
+                renderer.id, renderer.format
+            ));
+        }
+        if renderer.extensions.is_empty() || renderer.extensions.len() > 16 {
+            return Err(format!(
+                "renderer `{}` must list 1 to 16 file extensions",
+                renderer.id
+            ));
+        }
+        let mut extensions = HashSet::new();
+        renderer.extensions = renderer
+            .extensions
+            .iter()
+            .map(|value| extension(value))
+            .collect::<Result<Vec<_>, _>>()?;
+        renderer.extensions.retain(|value| extensions.insert(value.clone()));
+        for value in &renderer.extensions {
+            if !renderer_extensions.insert(value.clone()) {
+                return Err(format!(
+                    "file extension `{value}` is claimed by more than one renderer in this module"
+                ));
+            }
+        }
+        if renderer.document.trim().is_empty()
+            || renderer.document.len() > MAX_RENDERER_DOCUMENT_BYTES
+        {
+            return Err(format!(
+                "renderer `{}` needs an inline document up to {MAX_RENDERER_DOCUMENT_BYTES} bytes",
+                renderer.id
+            ));
+        }
+    }
+
     Ok(InstalledModule {
         id: manifest.id,
         name: manifest.name,
@@ -260,6 +342,7 @@ fn validate(mut manifest: Manifest, folder: &str) -> Result<InstalledModule, Str
         builtin: false,
         connector,
         package: None,
+        renderers: manifest.renderers,
         actions: manifest.actions,
     })
 }
@@ -398,7 +481,7 @@ mod tests {
         let manifest: Manifest = serde_json::from_slice(include_bytes!("../../examples/modules/angerona/module.json")).unwrap();
         let mut module = InstalledModule {
             id: manifest.id, name: manifest.name, version: manifest.version, description: manifest.description,
-            builtin: false, package: None, actions: manifest.actions,
+            builtin: false, package: None, actions: manifest.actions, renderers: vec![],
             connector: Some(crate::module_connectors::ConnectorStatus {
                 adapter: "angerona".into(), state: "installed".into(), installed: true, running: false,
                 version: Some("1.16.1".into()), executable: None,
@@ -500,6 +583,45 @@ mod tests {
         let action = &result.modules[0].actions[0];
         assert_eq!(action.id, "review");
         assert_eq!(action.files.as_ref().unwrap().extensions, ["md", "txt"]);
+    }
+
+    #[test]
+    fn renderer_only_modules_are_sandboxed_normalized_and_collision_checked() {
+        let renderer = serde_json::json!({
+            "schema_version": 1,
+            "id": "step-preview",
+            "name": "STEP Preview",
+            "version": "1.0.0",
+            "description": "Optional CAD preview.",
+            "renderers": [{
+                "id": "step",
+                "name": "STEP model",
+                "format": "sandboxed-html",
+                "extensions": [".STEP", "step", "stp"],
+                "document": "<!doctype html><script>addEventListener('message', () => {})</script>"
+            }]
+        });
+        let parsed = validate_manifest_bytes(&serde_json::to_vec(&renderer).unwrap()).unwrap();
+        assert!(parsed.actions.is_empty());
+        assert_eq!(parsed.renderers[0].extensions, ["step", "stp"]);
+
+        let mut unsafe_format = renderer.clone();
+        unsafe_format["renderers"][0]["format"] = serde_json::json!("webview");
+        assert!(validate_manifest_bytes(&serde_json::to_vec(&unsafe_format).unwrap())
+            .unwrap_err()
+            .contains("unsupported format"));
+
+        let mut collision = renderer;
+        collision["renderers"].as_array_mut().unwrap().push(serde_json::json!({
+            "id": "other",
+            "name": "Other",
+            "format": "sandboxed-html",
+            "extensions": ["STEP"],
+            "document": "<!doctype html>"
+        }));
+        assert!(validate_manifest_bytes(&serde_json::to_vec(&collision).unwrap())
+            .unwrap_err()
+            .contains("claimed by more than one renderer"));
     }
 
     #[test]

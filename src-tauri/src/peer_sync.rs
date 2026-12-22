@@ -94,6 +94,12 @@ const MAX_SYNC_MESSAGE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SYNC_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_CHUNKS: u32 =
     (MAX_SYNC_ATTACHMENT_BYTES.div_ceil(ATTACHMENT_CHUNK_BYTES)) as u32;
+const WORKSPACE_CHUNK_KIND: &str = "workspace_chunk_v1";
+const WORKSPACE_OPEN_KIND: &str = "workspace_open_v1";
+const MAX_WORKSPACE_FILES: usize = 16;
+const MAX_WORKSPACE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_WORKSPACE_STAGES_PER_PEER: usize = 8;
+const WORKSPACE_STAGE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default, Serialize, Deserialize)]
 struct Mirrors {
@@ -133,7 +139,65 @@ struct Mirrors {
     /// replaying an ambiguous old human message could run its council twice.
     #[serde(default)]
     chat_uncertain: HashMap<String, HashSet<String>>,
+    /// Latest host-specific switch request for each conversation and remote AI. Its pending
+    /// state survives restart; only the destination's authenticated receipt can confirm it.
+    #[serde(default)]
+    linked_switches: HashMap<String, Vec<LinkedSwitchState>>,
+    /// Exact, short-lived review grants from a mirror's authenticated conversation owner.
+    #[serde(default)]
+    owner_review_permits: HashMap<String, Vec<OwnerReviewPermit>>,
+    #[serde(default)]
+    owner_review_cutoffs: HashMap<String, OwnerReviewCutoff>,
 }
+
+const LINKED_SWITCH_KIND: &str = "linked_ai_switch_v1";
+const LINKED_SWITCH_OUTCOME_KIND: &str = "linked_ai_switch_outcome_v1";
+const LINKED_SWITCH_RECEIPT: &str = "Linked AI switch outcome: ";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LinkedSwitchRequest {
+    node: String,
+    agent: String,
+    on: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LinkedSwitchOutcome {
+    request: LinkedSwitchRequest,
+    applied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LinkedSwitchState {
+    node: String,
+    agent: String,
+    on: bool,
+    id: String,
+    /// None while pending, Some only after the destination validates and responds.
+    applied: Option<bool>,
+    #[serde(default)]
+    attempts: u8,
+    /// Missing on older saved requests. Never automatically renew their authority.
+    #[serde(default)]
+    pairing: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct LinkedSwitchView {
+    node: String,
+    agent: String,
+    on: bool,
+    id: String,
+    applied: Option<bool>,
+    needs_new_request: bool,
+}
+
+impl LinkedSwitchState {
+    fn request(&self) -> LinkedSwitchRequest {
+        LinkedSwitchRequest { node: self.node.clone(), agent: self.agent.clone(), on: self.on }
+    }
+}
+
 
 // The unreleased v1 sender could evict unfinished records. Keep its wire traffic separate from
 // lossless v2 chunks while retaining the existing version-1 on-disk replica/migration format.
@@ -229,6 +293,10 @@ pub struct Sync {
     relay_recovery: OnceLock<RelayRecovery>,
     wake: OnceLock<Wake>,
     owner_approval: OnceLock<OwnerApproval>,
+    owner_review: OnceLock<OwnerReview>,
+    switch_changed: OnceLock<SwitchChanged>,
+    switch_member: OnceLock<SwitchMember>,
+    switch_send: Mutex<()>,
     /// Per conversation: the human message the AIs here last started a turn of their own to react
     /// to another computer's answer for (its sequence number).
     reacted: Mutex<HashMap<String, u64>>,
@@ -265,6 +333,7 @@ pub struct Sync {
     board_change: OnceLock<BoardChange>,
     sync_note: OnceLock<SyncNote>,
     reply_filing: Mutex<()>,
+    workspace_dir: PathBuf,
 }
 
 #[derive(Clone, Serialize)]
@@ -275,6 +344,8 @@ pub struct PeerResourceReport {
     request_id: Option<String>,
     /// Credential-free local model routes learned from this authenticated peer packet.
     model_capabilities: Vec<crate::customai::ModelCapability>,
+    /// Local classification is independent of the optional provider model name.
+    local_review_agents: Vec<String>,
     voice_capabilities: Vec<crate::voice_packs::VoiceProfile>,
 }
 
@@ -288,12 +359,33 @@ enum Verdict {
 
 static SYNC: OnceLock<Sync> = OnceLock::new();
 
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceNotice {
+    pub conversation: String,
+    pub path: String,
+    pub name: String,
+    pub computer: String,
+    pub revision: String,
+    pub omitted: usize,
+}
+
+type WorkspaceHandler = Box<dyn Fn(WorkspaceNotice) + Send + std::marker::Sync>;
+static WORKSPACE_NOTIFIER: OnceLock<WorkspaceHandler> = OnceLock::new();
+
+pub fn set_workspace_notifier(
+    handler: impl Fn(WorkspaceNotice) + Send + std::marker::Sync + 'static,
+) {
+    let _ = WORKSPACE_NOTIFIER.set(Box::new(handler));
+}
+
 /// Packet kind for "the human deleted this message". Older builds ignore it.
 const RETRACT_KIND: &str = "retract";
 /// Only explicit, locally journaled ordinary automatic approvals use this control frame.
 const AUTO_APPROVAL_KIND: &str = "auto_approval_v1";
 const AUTO_APPROVAL_REQUEST_KIND: &str = "auto_approval_request_v1";
 const CLOUD_REVIEW_OUTCOME_KIND: &str = "cloud_review_outcome_v1";
+const LOCAL_REVIEW_INTENT_KIND: &str = "local_review_intent_v1";
+const LOCAL_REVIEW_REVOKE_KIND: &str = "local_review_revoke_v1";
 pub(crate) const PEER_CLOUD_REVIEW_OUTCOME: &str = "Peer cloud review outcome: ";
 const APPROVAL_INTENT_MAX_AGE_MS: u64 = 120_000;
 const MAX_APPROVAL_REFS: usize = 1024;
@@ -313,6 +405,35 @@ struct OwnerApprovalSnapshot {
     updated: u64,
     retracted: HashSet<String>,
     requests: Vec<crate::autocontinue::RemoteApprovalRequest>,
+    reviews: Vec<RemoteReviewItem>,
+}
+
+#[derive(Clone)]
+struct RemoteReviewItem {
+    item: crate::cloud_review::Item,
+    ts: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OwnerReviewIntent {
+    item: crate::cloud_review::Item,
+    issued_ms: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OwnerReviewPermit {
+    item: crate::cloud_review::Item,
+    owner: String,
+    pairing: String,
+    issued_ms: u64,
+    expires_ms: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OwnerReviewCutoff {
+    owner: String,
+    pairing: String,
+    issued_ms: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -339,6 +460,42 @@ fn review_quote(event: &Event, kind: crate::cloud_review::Kind, index: usize) ->
             crate::runcmd::closed_shell_box(&block).then(|| format!("{}\n{}", block.lang, block.code))
         }
     }
+}
+
+fn remote_review_candidates(events: &[Event], requests: &[crate::autocontinue::RemoteApprovalRequest], now: u64) -> Vec<RemoteReviewItem> {
+    use crate::cloud_review::{Item, Kind, MAX_AGE, MAX_PROPOSAL};
+    let proofs: Vec<_> = events.iter().filter_map(peer_cloud_review_proof).collect();
+    let mut requests_by_source = HashMap::<&str, Vec<_>>::new();
+    for request in requests { requests_by_source.entry(&request.source).or_default().push(request); }
+    let cutoff = now.saturating_sub(MAX_AGE);
+    let mut candidates = Vec::new();
+    for event in events.iter().filter(|event| event.via.is_some() && event.ts >= cutoff
+        && event.sender != "human" && event.sender != crate::council::CONSILIUM
+        && matches!(event.kind.as_str(), "message" | "error")) {
+        let Some(source) = event.source_event.as_ref().filter(|source| source_parts(source).is_some()) else { continue };
+        let asks = requests_by_source.get(source.as_str());
+        let blocks = if event.kind == "message" && event.text.contains("```") { crate::runcmd::fenced_blocks(&event.text) } else { vec![] };
+        if asks.is_none() && blocks.is_empty() { continue; }
+        let mut original = event.clone();
+        original.requests = crate::store::requests_in(&original.text);
+        let digest = crate::cloud_review::source_digest(&original);
+        let make_item = |index, kind| Item { event_id: source.clone(), index, kind, digest: digest.clone(), sender: event.sender.clone() };
+        for request in asks.into_iter().flatten() {
+            if review_quote(event, Kind::Request, request.index).is_some_and(|quote| quote.len() <= MAX_PROPOSAL) {
+                candidates.push(RemoteReviewItem { item: make_item(request.index, Kind::Request), ts: event.ts });
+            }
+        }
+        let Some((_, source_id)) = source_parts(source) else { continue };
+        for (index, block) in blocks.into_iter().enumerate() {
+            if !crate::runcmd::closed_shell_box(&block) || block.code.len() > MAX_PROPOSAL { continue; }
+            let item = make_item(index, Kind::Command);
+            let quote = format!("{}\n{}", block.lang, block.code);
+            if proofs.iter().any(|proof| proof.receipt.item == item && proof.quote == quote)
+                || crate::runcmd::handled(events, &event.id, index) || crate::runcmd::handled(events, source_id, index) { continue; }
+            candidates.push(RemoteReviewItem { item, ts: event.ts });
+        }
+    }
+    candidates
 }
 
 /// Imported cloud-review notes are evidence only. The originating node must match the
@@ -533,6 +690,34 @@ struct PreparedAttachment {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct WorkspaceFileWire {
+    path: String,
+    size: u64,
+    chunks: u32,
+    sha256: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkspaceChunkWire {
+    transfer: String,
+    owner: String,
+    file: WorkspaceFileWire,
+    index: u32,
+    data: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkspaceOpenWire {
+    transfer: String,
+    owner: String,
+    main: String,
+    revision: String,
+    files: Vec<WorkspaceFileWire>,
+    #[serde(default)]
+    omitted: usize,
+}
+
 /// Records a message typed in a mirror in the owner's conversation and runs its turn:
 /// (conversation, text, targets, sending computer's name, stable source event identity, files, runner trigger).
 type Relay = Box<dyn Fn(&str, &str, Vec<String>, &str, &str, Vec<crate::attach::Attachment>, Option<String>) -> Result<Event, String> + Send + std::marker::Sync>;
@@ -543,6 +728,9 @@ type RelayRecovery = Box<dyn Fn(&Event) -> Result<(), String> + Send + std::mark
 /// (conversation, the event, whether they may start a turn of their own). See `Engine::from_linked`.
 type Wake = Box<dyn Fn(&str, &Event, &dyn Fn() -> bool) + Send + std::marker::Sync>;
 type OwnerApproval = Box<dyn Fn(&str, &[(String, usize)]) + Send + std::marker::Sync>;
+type OwnerReview = Box<dyn Fn(&str, &crate::cloud_review::Item) + Send + std::marker::Sync>;
+type SwitchChanged = Box<dyn Fn(&str, &str, bool) + Send + std::marker::Sync>;
+type SwitchMember = Box<dyn Fn(&str) -> bool + Send + std::marker::Sync>;
 type BoardChange = Box<dyn Fn() + Send + std::marker::Sync>;
 type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
 
@@ -577,6 +765,10 @@ impl Sync {
             relay_recovery: OnceLock::new(),
             wake: OnceLock::new(),
             owner_approval: OnceLock::new(),
+            owner_review: OnceLock::new(),
+            switch_changed: OnceLock::new(),
+            switch_member: OnceLock::new(),
+            switch_send: Mutex::new(()),
             reacted: Mutex::new(HashMap::new()),
             addressed: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
@@ -597,6 +789,7 @@ impl Sync {
             board_change: OnceLock::new(),
             sync_note: OnceLock::new(),
             reply_filing: Mutex::new(()),
+            workspace_dir: link_dir.join("workspaces"),
         }
     }
 
@@ -684,11 +877,15 @@ impl Sync {
         Some(origin.clone())
     }
 
-    /// Publish an identity only after its mapping has been saved. Never perform I/O or acquire
-    /// `mirrors` while holding this tiny index lock.
+    /// Publish the identity while mirror creation still holds the cleanup admission lock.
+    /// Never perform I/O or acquire `mirrors` while holding this tiny index lock.
     fn remember_mirror(&self, node: &str, remote: &str, local: &str) {
         let identity = (node.to_string(), remote.to_string());
         self.mirror_origins.write().unwrap().insert(local.to_string(), identity);
+    }
+
+    fn forget_mirror(&self, local: &str) {
+        self.mirror_origins.write().unwrap().remove(local);
     }
 
     fn retain_failed_chat(&self, event: &Event) {
@@ -1545,6 +1742,9 @@ impl Sync {
                 .and_then(Value::as_array).into_iter().flatten()
                 .filter_map(|value| serde_json::from_value(value.clone()).ok())
                 .filter(valid_model_capability).take(16).collect();
+            let local_review_agents = packet.payload.get("local_review_agents").and_then(Value::as_array)
+                .into_iter().flatten().filter_map(Value::as_str).filter(|agent| *agent != "human" && peer_sender(agent))
+                .take(32).map(str::to_owned).collect();
             let mut seen_voice_ids = HashSet::new();
             let voice_capabilities = packet.payload.get("voice_capabilities")
                 .and_then(Value::as_array).into_iter().flatten()
@@ -1556,6 +1756,7 @@ impl Sync {
                 supports_request_id: correlation.is_some(),
                 request_id: correlation.and_then(Value::as_str).map(str::to_owned),
                 model_capabilities,
+                local_review_agents,
                 voice_capabilities,
             });
         }
@@ -1610,13 +1811,9 @@ impl Sync {
 
     /// An AI was switched on or off in a linked conversation: updates local state and notifies.
     fn take_switched(&self, packet: &PeerPacket, shared: Shared, computer: &str) -> Result<Option<Event>, String> {
-        let mut m = self.mirrors.lock().unwrap();
-        if m.filed.contains(&packet.id) {
+        if self.mirrors.lock().unwrap().filed.contains(&packet.id) {
             return Ok(None);
         }
-        m.filed.insert(packet.id.clone());
-        let _ = self.save(&m);
-        drop(m);
 
         #[derive(Deserialize)]
         struct SwitchedPayload {
@@ -1626,13 +1823,19 @@ impl Sync {
         let Ok(payload) = serde_json::from_str::<SwitchedPayload>(&shared.text) else {
             return Ok(None);
         };
+        if payload.agent == "human" || !peer_sender(&payload.agent) { return Ok(None); }
         let is_owner = shared.owner.is_some();
         let local_conv = if let Some(owner) = &shared.owner {
             let me = self.me.lock().unwrap().clone();
             if owner != &me {
                 return Ok(None);
             }
-            if self.store.meta(&shared.conversation).is_err() {
+            if self.store.meta(&shared.conversation).is_err() || self.is_mirror(&shared.conversation) {
+                return Ok(None);
+            }
+            let mirrors = self.mirrors.lock().unwrap();
+            if !mirrors.backfilled.contains(&shared.conversation)
+                && !mirrors.shared_with.get(&shared.conversation).is_some_and(|peers| peers.contains(&packet.node_id)) {
                 return Ok(None);
             }
             shared.conversation.clone()
@@ -1645,8 +1848,21 @@ impl Sync {
             local
         };
 
-        let was_on = !crate::switched::is_off(self.store.dir(), &local_conv, &payload.agent);
-        crate::switched::set(self.store.dir(), &local_conv, &payload.agent, payload.on)?;
+        let was_on = !crate::switched::shared_off(self.store.dir(), &local_conv).contains(&payload.agent);
+        let now_off = crate::switched::set(self.store.dir(), &local_conv, &payload.agent, payload.on)?;
+        if let Some(changed) = self.switch_changed.get() {
+            changed(&local_conv, &payload.agent, !now_off.contains(&payload.agent));
+        }
+        // A later legacy switch may supersede the last confirmed host-specific decision on
+        // the computer that sent it. Its old receipt remains in the journal, but its current
+        // per-host state has to be confirmed again. Never discard an outstanding request.
+        let mut mirrors = self.mirrors.lock().unwrap();
+        if let Some(states) = mirrors.linked_switches.get_mut(&local_conv) {
+            states.retain(|state| state.node != packet.node_id || state.agent != payload.agent || state.applied.is_none());
+        }
+        self.save(&mirrors)?;
+        drop(mirrors);
+        self.take_control_once(packet)?;
 
         if is_owner {
             if let Some(link) = crate::link_handle().filter(|l| l.enabled() && l.has_peers()) {
@@ -1665,8 +1881,174 @@ impl Sync {
         let state_str = if payload.on { "switched on" } else { "switched off" };
         let note = format!("Council: {agent_name} was {state_str} on {computer}.");
         let event = self.store.append_imported(&local_conv, crate::council::CONSILIUM, "system", vec![], &note, None, None)?;
-        self.notify(&local_conv, &event);
         Ok(Some(event))
+    }
+
+    fn linked_switch_packet<T: Serialize>(owner: &str, conversation: &str, id: &str, kind: &str, content: &T) -> Result<Value, String> {
+        serde_json::to_value(Shared {
+            conversation: conversation.into(), title: String::new(), id: id.into(),
+            sender: crate::council::CONSILIUM.into(), kind: kind.into(), to: vec![],
+            text: serde_json::to_string(content).map_err(|e| e.to_string())?, via: None,
+            routing: ChatRouting::default(), owner: Some(owner.into()), history: vec![],
+            attachments: vec![], attachments_omitted: 0, attachment_chunk: None, board_sync: None,
+        }).map_err(|e| e.to_string())
+    }
+
+    fn linked_switch_origin(&self, conversation: &str, peer: &str) -> Option<(String, String)> {
+        // Shared and mirror mappings intentionally outlive a deleted conversation as tombstones.
+        // They cannot authorize a new or retried per-chat control after Delete All.
+        self.store.meta(conversation).ok()?;
+        let (owner, remote) = self.progress_origin(conversation)?;
+        if self.is_mirror(conversation) {
+            return (owner == peer).then_some((owner, remote));
+        }
+        let mirrors = self.mirrors.lock().unwrap();
+        (mirrors.backfilled.contains(conversation)
+            || mirrors.shared_with.get(conversation).is_some_and(|nodes| nodes.contains(peer)))
+            .then_some((owner, remote))
+    }
+
+    fn observed_switch_sender(&self, conversation: &str, node: &str, agent: &str) -> bool {
+        self.store.load(conversation).is_ok_and(|events| events.iter().any(|event| {
+            event.sender == agent && event.via.is_some() && matches!(event.kind.as_str(), "message" | "error")
+                && event.source_event.as_deref().and_then(source_parts).is_some_and(|(origin, _)| origin == node)
+        }))
+    }
+
+    fn linked_switch_states(&self, conversation: &str) -> Vec<LinkedSwitchState> {
+        if self.store.meta(conversation).is_err() { return vec![]; }
+        self.mirrors.lock().unwrap().linked_switches.get(conversation).cloned().unwrap_or_default()
+    }
+
+    fn begin_linked_switch(
+        &self, conversation: &str, node: &str, agent: &str, on: bool, pairing: &str,
+        mut enqueue: impl FnMut(&str, Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _send = self.switch_send.lock().unwrap();
+        let (owner, remote) = self.linked_switch_origin(conversation, node)
+            .ok_or("This AI is not on the owner or mirror of this conversation.")?;
+        let mut mirrors = self.mirrors.lock().unwrap();
+        let original = mirrors.linked_switches.get(conversation).cloned();
+        let states = mirrors.linked_switches.entry(conversation.into()).or_default();
+        let previous = states.iter().find(|state| state.node == node && state.agent == agent
+            && state.pairing.as_deref() == Some(pairing)).cloned();
+        if on && previous.as_ref().is_some_and(|state| state.applied.is_none() && !state.on) {
+            return Err("Wait for the linked computer to confirm Stop, or retry it first.".into());
+        }
+        let mut state = match previous {
+            Some(state) if state.applied.is_none() && state.on == on => state,
+            _ => LinkedSwitchState { node: node.into(), agent: agent.into(), on,
+                id: uuid::Uuid::new_v4().to_string(), applied: None, attempts: 0, pairing: Some(pairing.into()) },
+        };
+        state.attempts = 1;
+        let payload = Self::linked_switch_packet(&owner, &remote, &state.id, LINKED_SWITCH_KIND, &state.request())?;
+        states.retain(|prior| prior.node != node || prior.agent != agent);
+        states.push(state);
+        if let Err(error) = self.save(&mirrors) {
+            if let Some(original) = original { mirrors.linked_switches.insert(conversation.into(), original); }
+            else { mirrors.linked_switches.remove(conversation); }
+            return Err(error);
+        }
+        drop(mirrors);
+        // Persist before admission, so an interrupted send can recover on reconnect.
+        enqueue(node, payload)
+    }
+
+    /// Retry the exact pending request at most three times automatically, without repeating
+    /// work on the destination. A person can explicitly retry a pending request after that.
+    fn retry_linked_switches(&self, node: &str, pairing: &str, mut enqueue: impl FnMut(Value) -> Result<(), String>) -> Result<(), String> {
+        // Serialize outbox admission with user switches; never queue a superseded Start after Stop.
+        let _send = self.switch_send.lock().unwrap();
+        let pending: Vec<_> = self.mirrors.lock().unwrap().linked_switches.iter().flat_map(|(local, states)| {
+            states.iter().filter(|state| state.node == node && state.applied.is_none() && state.attempts < 3
+                && state.pairing.as_deref() == Some(pairing))
+                .map(|state| (local.clone(), state.clone()))
+        }).collect();
+        // Filter deleted chats and obsolete sharing relationships before applying the retry
+        // budget, so four retained tombstones cannot permanently starve a live request.
+        let eligible = pending.into_iter().filter_map(|(local, pending)| {
+            let (owner, conversation) = self.linked_switch_origin(&local, node)?;
+            Some((local, pending, owner, conversation))
+        });
+        for (local, pending, owner, conversation) in eligible.take(4) {
+            let mut mirrors = self.mirrors.lock().unwrap();
+            let Some(state) = mirrors.linked_switches.get_mut(&local).and_then(|states| {
+                states.iter_mut().find(|state| state.id == pending.id && state.applied.is_none() && state.attempts < 3
+                    && state.pairing.as_deref() == Some(pairing))
+            }) else { continue };
+            let payload = Self::linked_switch_packet(&owner, &conversation, &state.id, LINKED_SWITCH_KIND, &state.request())?;
+            state.attempts += 1;
+            self.save(&mirrors)?;
+            drop(mirrors);
+            enqueue(payload)?;
+        }
+        Ok(())
+    }
+
+    fn linked_switch_note(outcome: &LinkedSwitchOutcome, computer: &str) -> Result<String, String> {
+        let state = if outcome.applied { if outcome.request.on { "enabled" } else { "stopped" } }
+            else { "not changed (the AI is no longer a configured council member)" };
+        Ok(format!("Council: {} was {state} for this chat on {computer}.\n{LINKED_SWITCH_RECEIPT}{}",
+            outcome.request.agent, serde_json::to_string(outcome).map_err(|e| e.to_string())?))
+    }
+
+    fn take_linked_switch(
+        &self, packet: &PeerPacket, shared: Shared, computer: &str,
+        mut enqueue: impl FnMut(&str, Value) -> Result<(), String>,
+    ) -> Result<Option<Event>, String> {
+        let Some((local, _)) = self.approval_proof_scope(packet, &shared) else { return Ok(None) };
+        let Ok(request) = serde_json::from_str::<LinkedSwitchRequest>(&shared.text) else { return Ok(None) };
+        if request.node != *self.me.lock().unwrap() || request.agent == "human"
+            || !peer_sender(&request.agent) || !crate::store::valid_id(&shared.id) || shared.text.len() > 4096 { return Ok(None); }
+        let source = format!("ev:{}/{}", packet.node_id, shared.id);
+        // Reuse the durable exact receipt when the same request returns. A late duplicate can
+        // never switch a model again after a subsequent Start or Stop.
+        let prior = self.store.load(&local)?.into_iter().find(|event| event.source_event.as_deref() == Some(source.as_str()));
+        let (outcome, event) = if let Some(prior) = prior {
+            let outcome = prior.text.lines().nth(1).and_then(|line| line.strip_prefix(LINKED_SWITCH_RECEIPT))
+                .and_then(|json| serde_json::from_str::<LinkedSwitchOutcome>(json).ok());
+            let Some(outcome) = outcome.filter(|outcome| outcome.request == request
+                && prior.sender == crate::council::CONSILIUM && prior.kind == "system") else { return Ok(None) };
+            (outcome, None)
+        } else {
+            let applied = self.switch_member.get().is_some_and(|member| member(&request.agent));
+            if applied {
+                crate::switched::set_targeted(self.store.dir(), &local, &request.agent, request.on)?;
+                if let Some(changed) = self.switch_changed.get() { changed(&local, &request.agent, request.on); }
+            }
+            let outcome = LinkedSwitchOutcome { request, applied };
+            let note = Self::linked_switch_note(&outcome, "this computer")?;
+            let event = self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note,
+                Some(computer.into()), Some(source))?;
+            (outcome, Some(event))
+        };
+        let payload = Self::linked_switch_packet(shared.owner.as_deref().unwrap_or_default(), &shared.conversation,
+            &shared.id, LINKED_SWITCH_OUTCOME_KIND, &outcome)?;
+        // The result is already durable. If queuing fails, a replay of the request resends it.
+        let _ = enqueue(&packet.node_id, payload);
+        Ok(event)
+    }
+
+    fn take_linked_switch_outcome(&self, packet: &PeerPacket, shared: Shared, computer: &str, pairing: &str) -> Result<Option<Event>, String> {
+        let Some((local, _)) = self.approval_proof_scope(packet, &shared) else { return Ok(None) };
+        let Ok(outcome) = serde_json::from_str::<LinkedSwitchOutcome>(&shared.text) else { return Ok(None) };
+        if outcome.request.node != packet.node_id || shared.text.len() > 4096 { return Ok(None); }
+        let mut mirrors = self.mirrors.lock().unwrap();
+        let Some(state) = mirrors.linked_switches.get_mut(&local).and_then(|states| states.iter_mut().find(|state| {
+            state.id == shared.id && state.request() == outcome.request && state.pairing.as_deref() == Some(pairing)
+        })) else { return Ok(None) };
+        if state.applied.is_some() { return Ok(None); }
+        state.applied = Some(outcome.applied);
+        if let Err(error) = self.save(&mirrors) {
+            if let Some(state) = mirrors.linked_switches.get_mut(&local).and_then(|states| states.iter_mut().find(|state| state.id == shared.id)) {
+                state.applied = None;
+            }
+            return Err(error);
+        }
+        drop(mirrors);
+        let source = format!("ev:{}/{}", packet.node_id, shared.id);
+        let note = Self::linked_switch_note(&outcome, computer)?;
+        self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note, Some(computer.into()), Some(source)).map(Some)
     }
 
     /// The id every linked computer knows `e` by: the origin it was copied from, or this
@@ -1826,6 +2208,7 @@ impl Sync {
             "kind": "resources",
             "resource_request_id": request_id,
             "model_capabilities": crate::customai::local_model_capabilities(),
+            "local_review_agents": crate::agents::all().into_iter().filter(|agent| crate::agents::is_local(agent)).map(|agent| agent.id).collect::<Vec<_>>(),
             "voice_capabilities": crate::voice_packs::local_voice_capabilities(),
             "to": [],
             "text": serialized,
@@ -1910,6 +2293,321 @@ impl Sync {
             });
         }
         (files, omitted)
+    }
+
+    fn workspace_payload(conversation: &str, kind: &str, text: String) -> Result<Value, String> {
+        serde_json::to_value(Shared {
+            conversation: conversation.to_string(),
+            title: String::new(),
+            id: uuid::Uuid::new_v4().to_string(),
+            sender: "human".into(),
+            kind: kind.into(),
+            to: vec![],
+            text,
+            via: None,
+            routing: ChatRouting::default(),
+            owner: None,
+            history: vec![],
+            attachments: vec![],
+            attachments_omitted: 0,
+            attachment_chunk: None,
+            board_sync: None,
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    fn workspace_packets(
+        &self,
+        conversation: &str,
+        owner: &str,
+        bundle: &crate::project_workspace::SyncBundle,
+    ) -> Result<Vec<Value>, String> {
+        let transfer = bundle.revision.get(..32).ok_or("Invalid workspace bundle revision.")?;
+        let files: Vec<WorkspaceFileWire> = bundle
+            .files
+            .iter()
+            .map(|file| WorkspaceFileWire {
+                path: file.path.clone(),
+                size: file.bytes.len() as u64,
+                chunks: file.bytes.len().max(1).div_ceil(ATTACHMENT_CHUNK_BYTES) as u32,
+                sha256: sha256_hex(&file.bytes),
+            })
+            .collect();
+        let mut paths = HashSet::new();
+        let mut packets = Vec::new();
+        for (source, file) in bundle.files.iter().zip(&files) {
+            validate_workspace_file(file)?;
+            if !paths.insert(file.path.to_lowercase()) {
+                return Err("Linked workspace contains paths that collide on another computer.".into());
+            }
+            let chunks: Vec<&[u8]> = if source.bytes.is_empty() {
+                vec![&[]]
+            } else {
+                source.bytes.chunks(ATTACHMENT_CHUNK_BYTES).collect()
+            };
+            for (index, bytes) in chunks.into_iter().enumerate() {
+                let chunk = WorkspaceChunkWire {
+                    transfer: transfer.to_string(),
+                    owner: owner.to_string(),
+                    file: file.clone(),
+                    index: index as u32,
+                    data: base64_encode(bytes),
+                };
+                packets.push(Self::workspace_payload(
+                    conversation,
+                    WORKSPACE_CHUNK_KIND,
+                    serde_json::to_string(&chunk).map_err(|error| error.to_string())?,
+                )?);
+            }
+        }
+        let open = WorkspaceOpenWire {
+            transfer: transfer.to_string(),
+            owner: owner.to_string(),
+            main: bundle.main.clone(),
+            revision: bundle.revision.clone(),
+            files,
+            omitted: bundle.omitted,
+        };
+        packets.push(Self::workspace_payload(
+            conversation,
+            WORKSPACE_OPEN_KIND,
+            serde_json::to_string(&open).map_err(|error| error.to_string())?,
+        )?);
+        Ok(packets)
+    }
+
+    /// The authenticated sender and exact canonical chat are part of every staging key.
+    /// Never create a staging directory for a chat this sender cannot share.
+    fn workspace_stage_root(
+        &self, packet: &PeerPacket, shared: &Shared, owner: &str, transfer: &str,
+        create: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if !valid_workspace_id(&packet.node_id, 96)
+            || !valid_workspace_id(owner, 96)
+            || !crate::store::valid_id(&shared.conversation)
+            || !valid_hex(transfer, 32)
+        {
+            return Err("Invalid linked workspace transfer identity.".into());
+        }
+        // The link directory is in the authorized app profile. Canonicalize its root and
+        // create/check each descendant before using it, so staged files cannot follow a
+        // reparse point or symlink outside that directory.
+        let link_dir = self.workspace_dir.parent().ok_or("Invalid linked workspace root.")?;
+        if create { std::fs::create_dir_all(link_dir).map_err(|error| error.to_string())?; }
+        if !link_dir.is_dir() { return Ok(None); }
+        let root = std::fs::canonicalize(link_dir).map_err(|error| error.to_string())?;
+        let parent = link_dir.parent().ok_or("Invalid linked workspace root.")?;
+        let name = link_dir.file_name().ok_or("Invalid linked workspace root.")?;
+        if root != std::fs::canonicalize(parent).map_err(|error| error.to_string())?.join(name) {
+            return Err("Linked workspace staging is outside its link folder.".into());
+        }
+        let Some(workspaces) = workspace_directory(&root, "workspaces", create)? else { return Ok(None); };
+        let Some(staging) = workspace_directory(&workspaces, "staging", create)? else { return Ok(None); };
+        let Some(peer) = workspace_directory(&staging, &packet.node_id, create)? else { return Ok(None); };
+        let name = format!("{owner}-{}-{transfer}", shared.conversation);
+        if !create { return workspace_directory(&peer, &name, false); }
+        // A peer may not accumulate unlimited unfinished revisions. Expire old incomplete
+        // transfers, then reject additional transfers until existing ones finish/expire.
+        let mut active = 0usize;
+        for entry in std::fs::read_dir(&peer).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let entry_name = entry.file_name();
+            let Some(entry_name) = entry_name.to_str() else { continue; };
+            let Some(path) = workspace_directory(&peer, entry_name, false)? else { continue; };
+            let stale = entry.metadata().ok().and_then(|metadata| metadata.modified().ok())
+                .is_some_and(|modified| modified.elapsed().is_ok_and(|age| age > WORKSPACE_STAGE_TTL));
+            if stale {
+                std::fs::remove_dir_all(&path).map_err(|error| error.to_string())?;
+                continue;
+            }
+            active += 1;
+            if active >= MAX_WORKSPACE_STAGES_PER_PEER && !peer.join(&name).is_dir() {
+                return Err("Too many unfinished linked workspace transfers for this computer.".into());
+            }
+        }
+        workspace_directory(&peer, &name, true)
+    }
+
+    fn clear_workspace_stage(&self, packet: &PeerPacket, shared: &Shared, owner: &str, transfer: &str) {
+        if let Ok(Some(path)) = self.workspace_stage_root(packet, shared, owner, transfer, false) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    fn take_workspace_chunk(&self, packet: &PeerPacket, shared: &Shared) -> Result<(), String> {
+        let chunk: WorkspaceChunkWire = serde_json::from_str(&shared.text)
+            .map_err(|_| "Invalid linked workspace chunk.".to_string())?;
+        if shared.sender != "human" || self.workspace_conversation(packet, shared, &chunk.owner).is_none() {
+            return Ok(());
+        }
+        validate_workspace_file(&chunk.file)?;
+        if chunk.index >= chunk.file.chunks {
+            return Err("Linked workspace chunk index is out of range.".into());
+        }
+        let bytes = base64_decode(&chunk.data).ok_or("Linked workspace chunk is not valid base64.")?;
+        let start = chunk.index as u64 * ATTACHMENT_CHUNK_BYTES as u64;
+        let expected = (chunk.file.size.saturating_sub(start)).min(ATTACHMENT_CHUNK_BYTES as u64);
+        if bytes.len() as u64 != expected {
+            return Err("Linked workspace chunk has the wrong size.".into());
+        }
+        let transfer = self.workspace_stage_root(packet, shared, &chunk.owner, &chunk.transfer, true)?
+            .ok_or("Linked workspace staging is unavailable.")?;
+        let directory = transfer.join(&chunk.file.sha256);
+        // Bound cumulative staged bytes and distinct file hashes before creating another file.
+        let mut file_count = 0usize;
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(&transfer).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_str().filter(|name| valid_hex(name, 64)).ok_or("Invalid linked workspace staging entry.")?;
+            let Some(path) = workspace_directory(&transfer, name, false)? else { continue; };
+            file_count += 1;
+            if file_count > MAX_WORKSPACE_FILES { return Err("Linked workspace staging contains too many files.".into()); }
+            for item in std::fs::read_dir(&path).map_err(|error| error.to_string())? {
+                let item = item.map_err(|error| error.to_string())?;
+                let meta = item.path().symlink_metadata().map_err(|error| error.to_string())?;
+                if !meta.is_file() || std::fs::canonicalize(item.path()).ok().as_ref() != Some(&item.path()) {
+                    return Err("Linked workspace staging entry is not a confined file.".into());
+                }
+                total = total.checked_add(meta.len()).ok_or("Linked workspace size overflowed.")?;
+                if total > MAX_WORKSPACE_BYTES { return Err("Linked workspace staging exceeds its byte limit.".into()); }
+            }
+        }
+        let path = directory.join(format!("{:04}.chunk", chunk.index));
+        if path.exists() {
+            if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                return Err("A replayed linked workspace chunk changed.".into());
+            }
+            return Ok(());
+        }
+        if (!directory.exists() && file_count >= MAX_WORKSPACE_FILES)
+            || total.saturating_add(bytes.len() as u64) > MAX_WORKSPACE_BYTES
+        {
+            return Err("Linked workspace transfer exceeds its staging limit.".into());
+        }
+        workspace_directory(&transfer, &chunk.file.sha256, true)?
+            .ok_or("Linked workspace file staging is unavailable.")?;
+        crate::store::write_atomic(&path, &bytes).map_err(|error| error.to_string())
+    }
+
+    fn workspace_conversation(
+        &self,
+        packet: &PeerPacket,
+        shared: &Shared,
+        owner: &str,
+    ) -> Option<String> {
+        let me = self.me.lock().unwrap().clone();
+        if owner == me {
+            let shared_with_peer = self.mirrors.lock().unwrap().shared_with
+                .get(&shared.conversation).is_some_and(|peers| peers.contains(&packet.node_id));
+            return (shared_with_peer && packet.node_id != me
+                && !self.is_mirror(&shared.conversation) && self.store.meta(&shared.conversation).is_ok())
+                .then(|| shared.conversation.clone());
+        }
+        if owner != packet.node_id {
+            return None;
+        }
+        self.mirrors
+            .lock()
+            .unwrap()
+            .map
+            .get(&format!("{owner}/{}", shared.conversation))
+            .filter(|conversation| self.store.meta(conversation).is_ok())
+            .cloned()
+    }
+
+    fn take_workspace_open(
+        &self,
+        packet: &PeerPacket,
+        shared: &Shared,
+        computer: &str,
+    ) -> Result<bool, String> {
+        let open: WorkspaceOpenWire = serde_json::from_str(&shared.text)
+            .map_err(|_| "Invalid linked workspace manifest.".to_string())?;
+        if shared.sender != "human" || !valid_hex(&open.revision, 64)
+            || open.transfer != open.revision[..32]
+            || !valid_workspace_id(&open.owner, 96)
+            || open.files.is_empty()
+            || open.files.len() > MAX_WORKSPACE_FILES
+            || open.omitted > 10_000
+        {
+            return Err("Linked workspace manifest is invalid.".into());
+        }
+        let Some(local) = self.workspace_conversation(packet, shared, &open.owner) else {
+            self.clear_workspace_stage(packet, shared, &open.owner, &open.transfer);
+            return Ok(false);
+        };
+        let main = workspace_relative(&open.main).ok_or("Linked workspace open path is invalid.")?;
+        let mut total = 0u64;
+        let mut paths = HashSet::new();
+        for file in &open.files {
+            validate_workspace_file(file)?;
+            if !paths.insert(file.path.to_lowercase()) {
+                return Err("Linked workspace manifest repeats a path.".into());
+            }
+            total = total.checked_add(file.size).ok_or("Linked workspace size overflowed.")?;
+        }
+        if total > MAX_WORKSPACE_BYTES || !open.files.iter().any(|file| file.path == open.main) {
+            return Err("Linked workspace exceeds its transfer limit or is missing its open file.".into());
+        }
+        let data = self.workspace_dir.parent().and_then(Path::parent)
+            .ok_or("Linked workspace data folder is invalid.")?;
+        let linked_path = format!("{}{}{}{}", crate::project_workspace::LINKED_PREFIX, open.transfer, "/", open.main);
+        if crate::project_workspace::preview_linked(data, &self.store, &local, &linked_path).is_ok() {
+            // Reliable delivery can replay every chunk and the manifest after this bundle was
+            // already published. Clear those newly staged chunks and do not reopen the pane or
+            // emit a second notice for the same immutable transfer.
+            self.clear_workspace_stage(packet, shared, &open.owner, &open.transfer);
+            return Ok(false);
+        }
+        let transfer = self.workspace_stage_root(packet, shared, &open.owner, &open.transfer, false)?
+            .ok_or("Linked workspace transfer is incomplete.")?;
+        let mut files = Vec::with_capacity(open.files.len());
+        for file in &open.files {
+            let directory = workspace_directory(&transfer, &file.sha256, false)?
+                .ok_or("Linked workspace file is incomplete.")?;
+            let mut bytes = Vec::with_capacity(file.size as usize);
+            for index in 0..file.chunks {
+                let path = directory.join(format!("{index:04}.chunk"));
+                let expected = file.size.saturating_sub(index as u64 * ATTACHMENT_CHUNK_BYTES as u64)
+                    .min(ATTACHMENT_CHUNK_BYTES as u64);
+                let meta = path.symlink_metadata().map_err(|_| "Linked workspace file is incomplete.")?;
+                if !meta.is_file() || meta.len() != expected
+                    || std::fs::canonicalize(&path).ok().as_ref() != Some(&path) {
+                    return Err("Linked workspace chunk is invalid.".into());
+                }
+                let chunk = std::fs::read(&path).map_err(|_| "Linked workspace file is incomplete.")?;
+                if chunk.len() as u64 != expected {
+                    return Err("Linked workspace chunk changed during transfer.".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
+                return Err(format!("Linked workspace file {} failed its integrity check.", file.path));
+            }
+            files.push(crate::project_workspace::SyncFile { path: file.path.clone(), bytes });
+        }
+        let path = crate::project_workspace::store_linked_bundle(
+            data,
+            &local,
+            &open.transfer,
+            &open.owner,
+            &open.main,
+            &open.revision,
+            files,
+        )?;
+        self.clear_workspace_stage(packet, shared, &open.owner, &open.transfer);
+        if let Some(notify) = WORKSPACE_NOTIFIER.get() {
+            notify(WorkspaceNotice {
+                conversation: local,
+                path,
+                name: main.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                computer: computer.to_string(),
+                revision: open.revision,
+                omitted: open.omitted,
+            });
+        }
+        Ok(true)
     }
 
     /// Bounded packets carrying `e`'s file bytes. They are sent before the message that names
@@ -2238,9 +2936,7 @@ impl Sync {
         if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation) { return None; }
         let me = self.me.lock().unwrap().clone();
         if me.is_empty() { return None; }
-        let local_models: HashSet<String> = self.resources.lock().unwrap().get(peer)
-            .map(|report| report.model_capabilities.iter().map(|model| model.agent.clone()).collect())
-            .unwrap_or_default();
+        let local_models = self.peer_local_review_agents(peer);
         let refs: Vec<_> = requests.iter().filter(|request| request.fresh_and_ready(now)
             && !local_models.contains(&request.sender)
             && source_parts(&request.source).is_some_and(|(node, _)| node == peer))
@@ -2251,6 +2947,125 @@ impl Sync {
             "sender": crate::council::CONSILIUM, "kind": AUTO_APPROVAL_REQUEST_KIND,
             "text": serde_json::to_string(&refs).ok()?,
         }))
+    }
+
+    fn peer_local_review_agents(&self, peer: &str) -> HashSet<String> {
+        self.resources.lock().unwrap().get(peer).map(|report| report.model_capabilities.iter()
+            .map(|model| model.agent.clone()).chain(report.local_review_agents.iter().cloned()).collect()).unwrap_or_default()
+    }
+
+    fn owner_review_packet(&self, conversation: &str, peer: &str, reviews: &[RemoteReviewItem], now: u64, cursor: usize) -> Option<Value> {
+        if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation)
+            || self.linked_switch_origin(conversation, peer).is_none() { return None; }
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() { return None; }
+        let local = self.peer_local_review_agents(peer);
+        let eligible: Vec<_> = reviews.iter().filter(|candidate| local.contains(&candidate.item.sender)
+            && source_parts(&candidate.item.event_id).is_some_and(|(node, _)| node == peer)
+            && (crate::autocontinue::AUTO_RUN_DELAY_SECS * 1000..crate::cloud_review::MAX_AGE).contains(&now.saturating_sub(candidate.ts)))
+            .collect();
+        let selected = eligible.get(cursor.checked_rem(eligible.len())?)?;
+        let intent = OwnerReviewIntent { item: selected.item.clone(), issued_ms: now };
+        Some(serde_json::json!({"conversation": conversation, "owner": me, "title": "", "id": uuid::Uuid::new_v4().to_string(),
+            "sender": crate::council::CONSILIUM, "kind": LOCAL_REVIEW_INTENT_KIND,
+            "text": serde_json::to_string(&intent).ok()? }))
+    }
+
+    fn take_owner_review(&self, packet: &PeerPacket, shared: Shared, pairing: &str, is_local: impl Fn(&str) -> bool) -> Result<Option<Event>, String> {
+        use crate::cloud_review::{Kind, MAX_AGE, MAX_PROPOSAL};
+        if shared.owner.as_deref() != Some(packet.node_id.as_str()) || shared.sender != crate::council::CONSILIUM
+            || !crate::store::valid_id(&shared.conversation) || !shared.attachments.is_empty() || shared.text.len() > 4096 { return Ok(None); }
+        let Ok(intent) = serde_json::from_str::<OwnerReviewIntent>(&shared.text) else { return Ok(None) };
+        let now = crate::store::now_ms();
+        if intent.issued_ms > now.saturating_add(30_000) || now.saturating_sub(intent.issued_ms) >= APPROVAL_INTENT_MAX_AGE_MS {
+            return Ok(None);
+        }
+        let Some((node, event_id)) = source_parts(&intent.item.event_id) else { return Ok(None) };
+        if node != *self.me.lock().unwrap() || !is_local(&intent.item.sender) { return Ok(None); }
+        let Some(conversation) = self.mirrors.lock().unwrap().map.get(&format!("{}/{}", packet.node_id, shared.conversation)).cloned() else { return Ok(None) };
+        if self.store.meta(&conversation).is_err() { return Ok(None); }
+        let item = crate::cloud_review::Item { event_id: event_id.into(), ..intent.item };
+        let events = self.store.load(&conversation)?;
+        // A completed review, Hold or admitted command already settles the review attempt.
+        // Accepted replies and unanswered invitations lack an outcome and may still need a
+        // refreshed grant, so only exact native outcome receipts suppress this wake.
+        if events.iter().filter_map(crate::cloud_review::receipt).any(|receipt| receipt.item == item) {
+            return Ok(None);
+        }
+        let Some(source) = events.iter().find(|event| event.id == item.event_id && event.sender == item.sender
+            && event.via.is_none() && event.source_event.is_none() && now.saturating_sub(event.ts) < MAX_AGE
+            && crate::cloud_review::source_digest(event) == item.digest) else { return Ok(None) };
+        let valid = match item.kind {
+            Kind::Request => source.requests.get(item.index).is_some_and(|text| text.len() <= MAX_PROPOSAL
+                && !crate::prompt::requires_human_approval(text)) && crate::cloud_review::request_pending(&events, &item),
+            Kind::Command => source.kind == "message" && crate::runcmd::fenced_blocks(&source.text).get(item.index)
+                .is_some_and(|block| crate::runcmd::closed_native_shell_box(block) && block.code.len() <= MAX_PROPOSAL)
+                && !crate::runcmd::handled(&events, &item.event_id, item.index),
+        };
+        if !valid { return Ok(None); }
+        let expires_ms = intent.issued_ms.saturating_add(APPROVAL_INTENT_MAX_AGE_MS).min(now.saturating_add(APPROVAL_INTENT_MAX_AGE_MS));
+        let permit = OwnerReviewPermit { item: item.clone(), owner: packet.node_id.clone(), pairing: pairing.into(), issued_ms: intent.issued_ms, expires_ms };
+        {
+            let mut mirrors = self.mirrors.lock().unwrap();
+            if mirrors.owner_review_cutoffs.get(&conversation).is_some_and(|cutoff| cutoff.owner == packet.node_id
+                && cutoff.pairing == pairing && intent.issued_ms <= cutoff.issued_ms) { return Ok(None); }
+            // Keep bounded, exact permissions. Repeated packets cannot extend an old grant;
+            // only a newly issued authorization from the owner can refresh it.
+            let original = mirrors.owner_review_permits.get(&conversation).cloned();
+            let permits = mirrors.owner_review_permits.entry(conversation.clone()).or_default();
+            // An active retry may wake the same item without changing its persisted grant.
+            if !permits.iter().any(|saved| saved.item == item && saved.pairing == pairing && saved.expires_ms >= expires_ms) {
+                permits.retain(|saved| saved.expires_ms > now && saved.pairing == pairing && saved.item != item);
+                if permits.len() >= 32 { permits.remove(0); }
+                permits.push(permit);
+                if let Err(error) = self.save(&mirrors) {
+                    if let Some(original) = original { mirrors.owner_review_permits.insert(conversation.clone(), original); }
+                    else { mirrors.owner_review_permits.remove(&conversation); }
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(review) = self.owner_review.get() { review(&conversation, &item); }
+        Ok(None)
+    }
+
+    fn owner_review_revoke_packet(&self, conversation: &str, peer: &str, issued_ms: u64) -> Option<Value> {
+        if self.is_mirror(conversation) || self.linked_switch_origin(conversation, peer).is_none() { return None; }
+        let me = self.me.lock().unwrap().clone();
+        if me.is_empty() { return None; }
+        Some(serde_json::json!({"conversation": conversation, "owner": me, "title": "", "id": uuid::Uuid::new_v4().to_string(),
+            "sender": crate::council::CONSILIUM, "kind": LOCAL_REVIEW_REVOKE_KIND, "text": issued_ms.to_string() }))
+    }
+
+    fn take_owner_review_revoke(&self, packet: &PeerPacket, shared: Shared, pairing: &str) -> Result<Option<Event>, String> {
+        if shared.owner.as_deref() != Some(packet.node_id.as_str()) || shared.sender != crate::council::CONSILIUM
+            || !crate::store::valid_id(&shared.conversation) || !shared.attachments.is_empty() { return Ok(None); }
+        let Ok(issued_ms) = shared.text.parse::<u64>() else { return Ok(None) };
+        if issued_ms > crate::store::now_ms().saturating_add(30_000) { return Ok(None); }
+        let mut mirrors = self.mirrors.lock().unwrap();
+        let Some(conversation) = mirrors.map.get(&format!("{}/{}", packet.node_id, shared.conversation)).cloned() else { return Ok(None) };
+        if self.store.meta(&conversation).is_err() { return Ok(None); }
+        if !mirrors.owner_review_cutoffs.get(&conversation).is_some_and(|cutoff| cutoff.owner == packet.node_id
+            && cutoff.pairing == pairing && cutoff.issued_ms >= issued_ms) {
+            mirrors.owner_review_cutoffs.insert(conversation, OwnerReviewCutoff {
+                owner: packet.node_id.clone(), pairing: pairing.into(), issued_ms,
+            });
+        }
+        // Revoke in memory even when the disk refuses the write. A replay of the exact or
+        // older cutoff retries the durable snapshot rather than restoring active grants.
+        self.save(&mirrors)?;
+        Ok(None)
+    }
+
+    fn owner_review_permits(&self, conversation: &str, pairing: &str, now: u64) -> Vec<OwnerReviewPermit> {
+        let Some((owner, _)) = self.origin(conversation) else { return vec![] };
+        if self.store.meta(conversation).is_err() { return vec![]; }
+        let mirrors = self.mirrors.lock().unwrap();
+        let cutoff = mirrors.owner_review_cutoffs.get(conversation)
+            .filter(|cutoff| cutoff.owner == owner && cutoff.pairing == pairing).map(|cutoff| cutoff.issued_ms);
+        mirrors.owner_review_permits.get(conversation).into_iter().flatten()
+            .filter(|permit| permit.owner == owner && permit.pairing == pairing && permit.expires_ms > now
+                && cutoff.is_none_or(|cutoff| permit.issued_ms > cutoff)).cloned().collect()
     }
 
     /// A reconnect/startup replays recent durable decisions even if the previous process ended
@@ -2333,7 +3148,9 @@ impl Sync {
             })
             .ok();
         }
-        let title = self.store.meta(&e.conversation).map(|m| m.title).unwrap_or_default();
+        let (title, created) = self.store.meta(&e.conversation)
+            .map(|meta| (meta.title, meta.created))
+            .unwrap_or_default();
         let mut payload = serde_json::to_value(Shared {
             conversation: e.conversation.clone(),
             title,
@@ -2352,6 +3169,9 @@ impl Sync {
             board_sync: None,
         })
         .ok()?;
+        if created != 0 {
+            payload["conversation_created"] = Value::from(created);
+        }
         if let Some(source) = canonical_source_of(e, &node) {
             payload["source_event"] = Value::String(source);
         }
@@ -2416,8 +3236,10 @@ impl Sync {
             return None;
         }
         earlier.reverse();
-        let title = self.store.meta(conversation).map(|m| m.title).unwrap_or_default();
-        serde_json::to_value(Shared {
+        let (title, created) = self.store.meta(conversation)
+            .map(|meta| (meta.title, meta.created))
+            .unwrap_or_default();
+        let mut payload = serde_json::to_value(Shared {
             conversation: conversation.to_string(),
             title,
             id: id.to_string(),
@@ -2434,7 +3256,28 @@ impl Sync {
             attachment_chunk: None,
             board_sync: None,
         })
-        .ok()
+        .ok()?;
+        if created != 0 {
+            payload["conversation_created"] = Value::from(created);
+        }
+        Some(payload)
+    }
+
+    fn create_peer_mirror(
+        &self,
+        packet: &PeerPacket,
+        conversation: &str,
+        title: &str,
+        owner_created: Option<u64>,
+    ) -> Result<Option<crate::store::ConversationMeta>, String> {
+        // Older owners omitted the creation time. Their original sequence is seeded from wall
+        // time and survives outbox replay, unlike the transport timestamp, which is re-signed.
+        let created = owner_created.filter(|created| *created != 0).unwrap_or(packet.seq);
+        crate::conversation_cleanup::admit_mirror(&self.store, &packet.node_id, created, || {
+            let meta = self.store.create_mirror(title, created)?;
+            self.remember_mirror(&packet.node_id, conversation, &meta.id);
+            Ok(meta)
+        })
     }
 
     /// History packets for this computer's recent conversations that one of `peers` (node ids of
@@ -2472,7 +3315,7 @@ impl Sync {
                 continue;
             };
             let mut packets = vec![packet];
-            for agent in crate::switched::off(self.store.dir(), &c.id) {
+            for agent in crate::switched::shared_off(self.store.dir(), &c.id) {
                 packets.push(self.switched_state_packet(c.id.clone(), None, &agent, false)
                     .ok_or_else(|| "cannot encode catch-up switch state".to_string())?);
             }
@@ -2534,7 +3377,14 @@ impl Sync {
             if let Err(error) = &result { eprintln!("peer chat reconciliation: {error}"); }
             return if transport_failed { Ok(None) } else { result };
         }
-        let shared: Shared = serde_json::from_value(packet.payload.clone()).map_err(|e| e.to_string())?;
+        let shared: Shared = match serde_json::from_value(packet.payload.clone()) {
+            Ok(shared) => shared,
+            Err(error) if matches!(packet.payload.get("kind").and_then(Value::as_str), Some(WORKSPACE_CHUNK_KIND | WORKSPACE_OPEN_KIND)) => {
+                eprintln!("peer workspace delivery rejected: {error}");
+                return Ok(None);
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         if shared.kind == AUTO_APPROVAL_KIND {
             return self.take_auto_approval(packet, shared, computer);
         }
@@ -2543,6 +3393,26 @@ impl Sync {
         }
         if shared.kind == CLOUD_REVIEW_OUTCOME_KIND {
             return self.take_cloud_review_outcome(packet, shared, computer);
+        }
+        if shared.kind == WORKSPACE_CHUNK_KIND {
+            if let Err(error) = self.take_workspace_chunk(packet, &shared) {
+                if let Ok(chunk) = serde_json::from_str::<WorkspaceChunkWire>(&shared.text) {
+                    self.clear_workspace_stage(packet, &shared, &chunk.owner, &chunk.transfer);
+                }
+                // A rejected read-only workspace transfer must never pin the reliable chat
+                // delivery worker. The sender may explicitly share the revision again.
+                eprintln!("peer workspace chunk rejected: {error}");
+            }
+            return Ok(None);
+        }
+        if shared.kind == WORKSPACE_OPEN_KIND {
+            if let Err(error) = self.take_workspace_open(packet, &shared, computer) {
+                if let Ok(open) = serde_json::from_str::<WorkspaceOpenWire>(&shared.text) {
+                    self.clear_workspace_stage(packet, &shared, &open.owner, &open.transfer);
+                }
+                eprintln!("peer workspace transfer rejected: {error}");
+            }
+            return Ok(None);
         }
         if shared.kind == "attachment_chunk" {
             self.take_attachment_chunk(packet, &shared)?;
@@ -2615,6 +3485,14 @@ impl Sync {
             if self.take_control_once(packet)? { crate::peer_processes::take_response(packet, &shared.text); }
             return Ok(None);
         }
+        if shared.kind == crate::process_actions::REQUEST_KIND {
+            if self.take_control_once(packet)? { crate::process_actions::take_request(packet, &shared.text); }
+            return Ok(None);
+        }
+        if shared.kind == crate::process_actions::RESPONSE_KIND {
+            if self.take_control_once(packet)? { crate::process_actions::take_response(packet, &shared.text); }
+            return Ok(None);
+        }
         if shared.kind == "switched" {
             return self.take_switched(packet, shared, computer);
         }
@@ -2660,13 +3538,18 @@ impl Sync {
             }
             None => {
                 let title = if shared.title.trim().is_empty() { "Conversation".to_string() } else { shared.title.clone() };
-                let meta = self.store.create(&title)?;
+                let created = packet.payload.get("conversation_created").and_then(Value::as_u64);
+                let Some(meta) = self.create_peer_mirror(packet, &shared.conversation, &title, created)?
+                else {
+                    self.discard_attachments(&packet.node_id, &shared.attachments);
+                    return Ok(None);
+                };
                 m.map.insert(key.clone(), meta.id.clone());
                 if let Err(error) = self.save(&m) {
                     m.map.remove(&key);
+                    self.forget_mirror(&meta.id);
                     return Err(error);
                 }
-                self.remember_mirror(&packet.node_id, &shared.conversation, &meta.id);
                 meta.id
             }
         };
@@ -2949,6 +3832,90 @@ fn validate_attachment(file: &SharedAttachment) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_hex(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_workspace_id(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Return only an actual direct child directory of an already-canonical cache parent.
+fn workspace_directory(parent: &Path, name: &str, create: bool) -> Result<Option<PathBuf>, String> {
+    if name.is_empty() || name.contains(['/', '\\', '\0', ':']) || matches!(name, "." | "..") {
+        return Err("Invalid linked workspace staging directory.".into());
+    }
+    let path = parent.join(name);
+    if create {
+        match std::fs::create_dir(&path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !meta.is_dir() || std::fs::canonicalize(&path).ok().as_ref() != Some(&path) {
+        return Err("Linked workspace staging is outside its cache folder.".into());
+    }
+    Ok(Some(path))
+}
+
+fn workspace_relative(value: &str) -> Option<PathBuf> {
+    // A shared path must be a normal portable file path, including on Windows where
+    // device names and alternate data streams can otherwise escape file semantics.
+    let portable = value.split('/').all(|part| {
+        let stem = part.split('.').next().unwrap_or_default().to_ascii_uppercase();
+        !part.is_empty() && !part.ends_with(['.', ' '])
+            && !part.contains([':', '<', '>', '"', '|', '?', '*'])
+            && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            && !((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
+    });
+    if !portable { return None; }
+    let path = Path::new(value);
+    if value.is_empty() || value.contains(['\0', '\\']) || path.is_absolute() {
+        return None;
+    }
+    let mut safe = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => safe.push(part),
+            _ => return None,
+        }
+    }
+    let normalized = safe
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    (!safe.as_os_str().is_empty() && normalized == value).then_some(safe)
+}
+
+fn validate_workspace_file(file: &WorkspaceFileWire) -> Result<(), String> {
+    if workspace_relative(&file.path).is_none()
+        || file.size > MAX_SYNC_ATTACHMENT_BYTES as u64
+        || !valid_hex(&file.sha256, 64)
+    {
+        return Err("Linked workspace file metadata is invalid.".into());
+    }
+    let expected = file.size.max(1).div_ceil(ATTACHMENT_CHUNK_BYTES as u64) as u32;
+    if file.chunks != expected || file.chunks == 0 || file.chunks > MAX_ATTACHMENT_CHUNKS {
+        return Err("Linked workspace file has an invalid chunk count.".into());
+    }
+    Ok(())
+}
+
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -3026,6 +3993,20 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     let _ = s.owner_approval.set(Box::new(move |conversation, references| {
         approval_engine.approve_peer_requests(conversation, references);
     }));
+    let reviewing = engine.clone();
+    let _ = s.owner_review.set(Box::new(move |conversation, item| {
+        let (engine, conversation, item) = (reviewing.clone(), conversation.to_owned(), item.clone());
+        // Keep provider readiness probing out of the serial peer inbox handler.
+        reviewing.spawn_task(Box::pin(async move { engine.review_peer_item(&conversation, &item); }));
+    }));
+    let switching = engine.clone();
+    let _ = s.switch_changed.set(Box::new(move |conversation, agent, on| {
+        switching.chat_switch_changed(conversation, agent, on);
+    }));
+    let membership = engine.clone();
+    let _ = s.switch_member.set(Box::new(move |agent| {
+        crate::agents::by_id(agent).is_some() && membership.config.is_member(agent)
+    }));
     let board_engine = engine.clone();
     let _ = s.board_change.set(Box::new(move || {
         board_engine.ui.task_board_changed();
@@ -3046,6 +4027,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         let mut approval_sessions = HashMap::new();
         let mut owner_approvals = HashMap::<String, OwnerApprovalSnapshot>::new();
         let mut approval_retries = HashMap::<(String, String), OwnerApprovalRetry>::new();
+        let mut review_positions = HashMap::<(String, String), usize>::new();
         let mut advertised_models = Vec::new();
         let mut advertised_voices = Vec::new();
         let mut models_advertised_at = std::time::Instant::now();
@@ -3079,6 +4061,13 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         .map(|peer| peer.node_id)
                         .collect();
                     connected.sort();
+                    for node in &connected {
+                        if link.peer_queue_idle(node) {
+                            if let Some(pairing) = link.pairing_binding(node) {
+                                let _ = s.retry_linked_switches(node, &pairing, |payload| link.send_bound_chat(node, &pairing, payload, false).map(|_| ()));
+                            }
+                        }
+                    }
                     if s.approval_replay_needed.swap(false, Ordering::AcqRel) { approval_sessions.clear(); }
                     approval_sessions.retain(|node, _| connected.contains(node));
                     let mut reconnected = false;
@@ -3115,13 +4104,23 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                                 saved.log_len != log_len || saved.updated != meta.updated || saved.retracted != retracted
                             }) {
                                 let Ok(events) = s.store.load(&meta.id) else { owner_approvals.remove(&meta.id); continue };
+                                let requests = crate::autocontinue::remote_approval_candidates(&events, now);
+                                let reviews = remote_review_candidates(&events, &requests, now);
                                 owner_approvals.insert(meta.id.clone(), OwnerApprovalSnapshot {
-                                    log_len, updated: meta.updated, retracted,
-                                    requests: crate::autocontinue::remote_approval_candidates(&events, now),
+                                    log_len, updated: meta.updated, retracted, requests, reviews,
                                 });
                             }
                             if let Some(saved) = owner_approvals.get(&meta.id).filter(|saved| s.store.log_len(&meta.id) == saved.log_len) {
                                 for node in &connected {
+                                    let key = (meta.id.clone(), node.clone());
+                                    let cursor = review_positions.get(&key).copied().unwrap_or(0);
+                                    if let Some(payload) = s.owner_review_packet(&meta.id, node, &saved.reviews, now, cursor) {
+                                        if let Some(pairing) = link.pairing_binding(node) {
+                                            if link.send_bound_chat(node, &pairing, payload, true).is_ok() {
+                                                review_positions.insert(key, cursor.wrapping_add(1));
+                                            }
+                                        }
+                                    }
                                     if let Some(payload) = s.owner_approval_packet(&meta.id, node, &saved.requests, now) {
                                         let Some(references) = payload.get("text").and_then(Value::as_str).map(str::to_owned) else { continue };
                                         let key = (meta.id.clone(), node.clone());
@@ -3138,7 +4137,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         }
                         owner_approvals.retain(|conversation, _| active.contains(conversation));
                         approval_retries.retain(|key, _| pending_retries.contains(key));
-                    } else { owner_approvals.clear(); approval_retries.clear(); }
+                        review_positions.retain(|(conversation, node), _| active.contains(conversation) && connected.contains(node));
+                    } else { owner_approvals.clear(); approval_retries.clear(); review_positions.clear(); }
                     let _ = s.poll_board_sync(link);
                     let models = crate::customai::local_model_capabilities();
                     let voices = crate::voice_packs::local_voice_capabilities();
@@ -3166,6 +4166,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     approval_sessions.clear();
                     owner_approvals.clear();
                     approval_retries.clear();
+                    review_positions.clear();
                     s.refresh_board_sessions(&[]);
                 }
             }
@@ -3294,8 +4295,7 @@ fn replay_inbox() {
         let snapshot = link.inbox_snapshot();
         let mut failed = HashSet::new();
         for p in &snapshot.packets {
-            let name = link.peer_name(&p.node_id);
-            match s.file(p, &name) {
+            match file_received(s, link, p) {
                 Ok(Some(event)) => note_replayed(&event.conversation),
                 Ok(None) => {}
                 Err(_) => {
@@ -3335,6 +4335,10 @@ pub fn board_sync_error() -> Option<String> {
         .or_else(|| sync.board_peer_errors.lock().unwrap().values().next().cloned())
 }
 
+pub(crate) fn mirror_owner(conversation: &str) -> Option<String> {
+    SYNC.get()?.origin(conversation).map(|(owner, _)| owner)
+}
+
 /// Canonical conversation identity for transient peer progress, from the in-memory mirror map.
 pub fn progress_origin(conversation: &str) -> Option<(String, String)> {
     SYNC.get()?.progress_origin(conversation)
@@ -3366,7 +4370,7 @@ pub fn share(e: &Event) {
     if let Some(history) = s.history_for(e) {
         let _ = link.send(PacketKind::Chat, history);
         let _ = s.poll_board_sync(link);
-        for agent in crate::switched::off(s.store.dir(), &e.conversation) {
+        for agent in crate::switched::shared_off(s.store.dir(), &e.conversation) {
             if let Some(switched) = s.switched_packet(&e.conversation, &agent, false) {
                 let _ = link.send(PacketKind::Chat, switched);
             }
@@ -3379,6 +4383,44 @@ pub fn share(e: &Event) {
         let complete = attachments.into_iter().all(|chunk| link.send(PacketKind::Chat, chunk).is_ok());
         if !complete || link.send(PacketKind::Chat, payload).is_err() { s.retain_failed_chat(e); }
     }
+}
+
+/// Copies one open Project Workspace file and its bounded referenced assets to linked computers.
+/// The peer receives an attachment-like read-only mirror; no project file is overwritten there.
+pub fn share_workspace(conversation: &str, workspace: &Path, path: &str) -> Result<usize, String> {
+    let (Some(sync), Some(link)) = (SYNC.get(), crate::link_handle()) else { return Ok(0) };
+    if !link.enabled() || !link.has_peers() || path.starts_with(crate::project_workspace::LINKED_PREFIX) {
+        return Ok(0);
+    }
+    let connected: HashSet<String> = link.connected_peer_ids().into_iter().collect();
+    let (owner, canonical, targets) = if let Some((owner, canonical)) = sync.origin(conversation) {
+        let targets = connected.contains(&owner).then_some(vec![owner.clone()]).unwrap_or_default();
+        (owner, canonical, targets)
+    } else {
+        let owner = sync.me.lock().unwrap().clone();
+        if owner.is_empty() || sync.store.meta(conversation).is_err() {
+            return Ok(0);
+        }
+        let mirrors = sync.mirrors.lock().unwrap();
+        let mut targets: Vec<String> = connected.into_iter().filter(|node| {
+            mirrors.shared_with.get(conversation).is_some_and(|shared| shared.contains(node))
+        }).collect();
+        targets.sort();
+        (owner, conversation.to_string(), targets)
+    };
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let bundle = crate::project_workspace::sync_bundle(workspace, path)?;
+    let packets = sync.workspace_packets(&canonical, &owner, &bundle)?;
+    let mut sent = 0usize;
+    for target in targets {
+        for packet in &packets {
+            link.send_connected_to(&target, PacketKind::Chat, packet.clone())?;
+        }
+        sent += 1;
+    }
+    Ok(sent)
 }
 
 /// Sends what the human typed in the mirror `conversation` to the computer that owns it, and
@@ -3435,6 +4477,87 @@ pub fn share_retraction(conversation: &str, e: &Event) {
     if let Some(packet) = s.retraction_packet(conversation, e) {
         let _ = link.send(PacketKind::Chat, packet);
     }
+}
+
+pub(crate) fn owner_review_permits(conversation: &str) -> Vec<crate::cloud_review::Item> {
+    let Some((sync, link)) = SYNC.get().zip(crate::link_handle().filter(|link| link.enabled())) else { return vec![] };
+    let Some((owner, _)) = sync.origin(conversation) else { return vec![] };
+    if link.session_generation(&owner).is_none() { return vec![]; }
+    let Some(pairing) = link.pairing_binding(&owner) else { return vec![] };
+    sync.owner_review_permits(conversation, &pairing, crate::store::now_ms()).into_iter().map(|permit| permit.item).collect()
+}
+
+pub(crate) fn owner_review_authorized(conversation: &str, item: &crate::cloud_review::Item) -> bool {
+    owner_review_permits(conversation).contains(item)
+}
+
+/// The local owner explicitly turned this chat's Auto-run off. Send a pairing-bound cutoff to
+/// existing connected mirrors. Earlier grants expire even if a route prevents delivery.
+pub(crate) fn revoke_owner_review(conversation: &str) {
+    let Some((sync, link)) = SYNC.get().zip(crate::link_handle().filter(|link| link.enabled())) else { return };
+    let now = crate::store::now_ms();
+    for peer in link.status().peers.into_iter().filter(|peer| peer.connected) {
+        if let Some(payload) = sync.owner_review_revoke_packet(conversation, &peer.node_id, now) {
+            if let Some(pairing) = link.pairing_binding(&peer.node_id) {
+                let _ = link.send_bound_chat(&peer.node_id, &pairing, payload, true);
+            }
+        }
+    }
+}
+
+/// An authenticated peer's model is eligible only after it actually contributed to this chat
+/// (or is currently reported working in it by that authenticated peer).
+fn switch_peer_observed(s: &Sync, conversation: &str, peer: &crate::link::PeerView, agent: &str) -> bool {
+    agent != "human" && peer_sender(agent) && s.linked_switch_origin(conversation, &peer.node_id).is_some()
+        && (s.observed_switch_sender(conversation, &peer.node_id, agent)
+            || peer.connected && peer.work_activities.iter().any(|activity| activity.conversation == conversation && activity.agent == agent)
+            || s.linked_switch_states(conversation).iter().any(|state| state.node == peer.node_id && state.agent == agent))
+}
+
+pub fn linked_ai_switches(conversation: &str) -> Vec<LinkedSwitchView> {
+    let Some(sync) = SYNC.get() else { return vec![] };
+    sync.linked_switch_states(conversation).into_iter().map(|state| {
+        let current = crate::link_handle().and_then(|link| link.pairing_binding(&state.node));
+        let needs_new_request = state.pairing.is_none() || state.pairing != current;
+        LinkedSwitchView { node: state.node, agent: state.agent, on: state.on, id: state.id,
+            applied: state.applied, needs_new_request }
+    }).collect()
+}
+
+/// A confirmed per-host switch supersedes the chat-wide default for that host. Avoid handing
+/// a new task to a peer while a Stop is outstanding; execution still belongs to the peer.
+pub(crate) fn linked_ai_enabled(conversation: &str, node: &str, agent: &str) -> Option<bool> {
+    let sync = SYNC.get()?;
+    let pairing = crate::link_handle()?.pairing_binding(node)?;
+    let mirrors = sync.mirrors.lock().unwrap();
+    let state = mirrors.linked_switches.get(conversation)?.iter().find(|state| state.node == node && state.agent == agent
+        && state.pairing.as_deref() == Some(pairing.as_str()))?;
+    match state.applied {
+        Some(true) => Some(state.on),
+        None if !state.on => Some(false),
+        _ => None,
+    }
+}
+
+pub fn set_linked_ai_on(conversation: &str, node: &str, agent: &str, on: bool) -> Result<(), String> {
+    let s = SYNC.get().ok_or("Linking is unavailable")?;
+    let link = crate::link_handle().filter(|link| link.enabled()).ok_or("Linking is disabled")?;
+    if !link.status().peers.iter().any(|peer| peer.node_id == node && switch_peer_observed(s, conversation, peer, agent)) {
+        return Err("No authenticated linked AI with that identity has worked in this conversation.".into());
+    }
+    let pairing = link.pairing_binding(node).ok_or("Pair the computer again before changing its chat switch.")?;
+    s.begin_linked_switch(conversation, node, agent, on, &pairing, |node, payload| link.send_bound_chat(node, &pairing, payload, false).map(|_| ()))
+}
+
+/// Backward-compatible entry for callers that provide an agent id missing from the local
+/// catalogue. Never guess between computers if more than one has used that id.
+pub(crate) fn switch_observed_ai(conversation: &str, agent: &str, on: bool) -> Result<(), String> {
+    let s = SYNC.get().ok_or("unknown AI")?;
+    let link = crate::link_handle().filter(|link| link.enabled()).ok_or("unknown AI")?;
+    let nodes: Vec<_> = link.status().peers.into_iter().filter(|peer| switch_peer_observed(s, conversation, peer, agent))
+        .map(|peer| peer.node_id).collect();
+    let [node] = nodes.as_slice() else { return Err("No unique authenticated linked AI; choose the computer explicitly.".into()) };
+    set_linked_ai_on(conversation, node, agent, on)
 }
 
 /// Sends an AI's switched on/off state in `conversation` to linked computers.
@@ -3527,11 +4650,59 @@ pub fn request_restart(target: Option<&str>) -> Result<usize, String> {
     Ok(link.status().peers.len())
 }
 
+/// These controls must retain the key that authorized them through durable redelivery.
+pub(crate) fn is_pair_bound_control(packet: &PeerPacket) -> bool {
+    packet.kind == PacketKind::Chat && (crate::conversation_cleanup::is_control(packet)
+        || matches!(packet.payload.get("kind").and_then(Value::as_str), Some(
+            LINKED_SWITCH_KIND | LINKED_SWITCH_OUTCOME_KIND | LOCAL_REVIEW_INTENT_KIND | LOCAL_REVIEW_REVOKE_KIND
+            | crate::process_actions::REQUEST_KIND | crate::process_actions::RESPONSE_KIND)))
+}
+
+fn file_received(sync: &Sync, link: &crate::link::Link, packet: &PeerPacket) -> Result<Option<Event>, String> {
+    if crate::conversation_cleanup::is_control(packet) {
+        crate::conversation_cleanup::receive(&sync.store, link, packet)?;
+        return Ok(None);
+    }
+    let computer = link.peer_name(&packet.node_id);
+    if is_pair_bound_control(packet) {
+        // A durable frame from a removed or replaced key is terminal, not an inbox failure.
+        let Some(pairing) = link.packet_pairing_binding(packet) else { return Ok(None) };
+        match packet.payload.get("kind").and_then(Value::as_str) {
+            Some(LINKED_SWITCH_KIND) => {
+                let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+                return sync.take_linked_switch(packet, shared, &computer, |node, payload| {
+                    link.send_bound_chat(node, &pairing, payload, false).map(|_| ())
+                });
+            }
+            Some(LOCAL_REVIEW_REVOKE_KIND) => {
+                let Ok(shared) = serde_json::from_value(packet.payload.clone()) else { return Ok(None) };
+                return sync.take_owner_review_revoke(packet, shared, &pairing);
+            }
+            Some(LOCAL_REVIEW_INTENT_KIND) => {
+                let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+                return sync.take_owner_review(packet, shared, &pairing, crate::agents::is_local_id);
+            }
+            Some(LINKED_SWITCH_OUTCOME_KIND) => {
+                let shared = serde_json::from_value(packet.payload.clone()).map_err(|error| error.to_string())?;
+                return sync.take_linked_switch_outcome(packet, shared, &computer, &pairing);
+            }
+            _ => {}
+        }
+    }
+    sync.file(packet, &computer)
+}
+
 /// Files a packet that just arrived from a paired computer.
-pub fn receive(packet: &PeerPacket) -> Option<Event> {
-    let (s, link) = SYNC.get().zip(crate::link_handle())?;
+pub fn receive(packet: &PeerPacket) -> Result<Option<Event>, String> {
+    let Some((sync, link)) = SYNC.get().zip(crate::link_handle()) else { return Ok(None) };
     wait_for_replay();
-    s.file(packet, &link.peer_name(&packet.node_id)).ok().flatten()
+    let result = file_received(sync, link, packet);
+    // Retry failed durable cleanup and review revocation writes. Invalid/stale controls are
+    // terminal; ordinary chat and renewable review intents keep their existing replay behavior.
+    if crate::conversation_cleanup::is_control(packet) || (packet.kind == PacketKind::Chat
+        && packet.payload.get("kind").and_then(Value::as_str) == Some(LOCAL_REVIEW_REVOKE_KIND)) {
+        result
+    } else { Ok(result.ok().flatten()) }
 }
 
 pub(crate) fn lan_notes() -> Result<Vec<crate::lan_notes::Note>, String> {
@@ -3601,6 +4772,114 @@ mod tests {
     fn board_body(mut packet: Value) -> Value {
         packet["board_sync"] = Value::Null;
         packet
+    }
+
+    #[test]
+    fn replayed_workspace_transfer_cleans_chunks_without_reopening_the_pane() {
+        let root = std::env::temp_dir().join(format!(
+            "peer-workspace-replay-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data = root.join("data");
+        let link_dir = data.join("link");
+        let store = Arc::new(Store::new(data.join("conversations")).unwrap());
+        let sync = Sync::new(store.clone(), &link_dir);
+        let local = store.create("Linked workspace replay").unwrap().id;
+        let remote = uuid::Uuid::new_v4().to_string();
+        sync.mirrors
+            .lock()
+            .unwrap()
+            .map
+            .insert(format!("peer-a/{remote}"), local.clone());
+
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("notes.md"), "# Shared once").unwrap();
+        let bundle = crate::project_workspace::sync_bundle(&project, "notes.md").unwrap();
+        let transfer = bundle.revision[..32].to_string();
+        let packets = sync.workspace_packets(&remote, "peer-a", &bundle).unwrap();
+        let (open, chunks) = packets.split_last().unwrap();
+        let incoming = |id: &str, payload: Value| PeerPacket {
+            version: 1,
+            id: id.into(),
+            node_id: "peer-a".into(),
+            timestamp_ms: 0,
+            kind: PacketKind::Chat,
+            seq: 0,
+            payload,
+            payload_sha256: String::new(),
+            mac: String::new(),
+        };
+
+        let staged = link_dir.join("workspaces/staging/peer-a").join(format!("peer-a-{remote}-{transfer}"));
+        let first_chunk = chunks.first().unwrap().clone();
+        let mut unshared = first_chunk.clone();
+        unshared["conversation"] = Value::String(uuid::Uuid::new_v4().to_string());
+        assert!(sync.file(&incoming("unshared-chunk", unshared), "Other computer").is_ok());
+        let mut agent = first_chunk.clone();
+        agent["sender"] = Value::String("qwen".into());
+        assert!(sync.file(&incoming("agent-chunk", agent), "Other computer").is_ok());
+        assert!(!link_dir.join("workspaces/staging").exists());
+        // A missing or malformed transfer must be consumed, not pin reliable inbox delivery.
+        assert!(sync.file(&incoming("missing-open", open.clone()), "Other computer").is_ok());
+        assert!(sync.file(&incoming("first-valid-chunk", first_chunk.clone()), "Other computer").is_ok());
+        assert!(staged.exists());
+        let mut bad_open = open.clone();
+        let mut manifest: WorkspaceOpenWire = serde_json::from_str(bad_open["text"].as_str().unwrap()).unwrap();
+        manifest.files[0].sha256 = "f".repeat(64);
+        bad_open["text"] = Value::String(serde_json::to_string(&manifest).unwrap());
+        assert!(sync.file(&incoming("invalid-open", bad_open), "Other computer").is_ok());
+        assert!(!staged.exists(), "a rejected manifest removes its staged bytes");
+
+        // Authenticated peers may stage at most eight incomplete revisions, and may finish
+        // previously staged revisions even when the quota is full.
+        for index in 0..=MAX_WORKSPACE_STAGES_PER_PEER {
+            let mut packet = first_chunk.clone();
+            let mut chunk: WorkspaceChunkWire = serde_json::from_str(packet["text"].as_str().unwrap()).unwrap();
+            chunk.transfer = format!("{index:032x}");
+            packet["text"] = Value::String(serde_json::to_string(&chunk).unwrap());
+            assert!(sync.file(&incoming(&format!("quota-{index}"), packet), "Other computer").is_ok());
+        }
+        let peer_staging = staged.parent().unwrap();
+        assert_eq!(std::fs::read_dir(peer_staging).unwrap().count(), MAX_WORKSPACE_STAGES_PER_PEER);
+        // Fixture-only cleanup before proving a complete, fresh retry and immutable replay.
+        for entry in std::fs::read_dir(peer_staging).unwrap() {
+            std::fs::remove_dir_all(entry.unwrap().path()).unwrap();
+        }
+
+        for (index, payload) in chunks.iter().cloned().enumerate() {
+            let packet = incoming(&format!("first-chunk-{index}"), payload.clone());
+            let shared: Shared = serde_json::from_value(payload).unwrap();
+            sync.take_workspace_chunk(&packet, &shared).unwrap();
+        }
+        let first_packet = incoming("first-open", open.clone());
+        let first_open: Shared = serde_json::from_value(open.clone()).unwrap();
+        assert!(sync
+            .take_workspace_open(&first_packet, &first_open, "Other computer")
+            .unwrap());
+
+        for (index, payload) in chunks.iter().cloned().enumerate() {
+            let packet = incoming(&format!("replay-chunk-{index}"), payload.clone());
+            let shared: Shared = serde_json::from_value(payload).unwrap();
+            sync.take_workspace_chunk(&packet, &shared).unwrap();
+        }
+        assert!(staged.exists(), "replayed chunks are staged until their manifest arrives");
+        let replay_packet = incoming("replay-open", open.clone());
+        let replay_open: Shared = serde_json::from_value(open.clone()).unwrap();
+        assert!(!sync
+            .take_workspace_open(&replay_packet, &replay_open, "Other computer")
+            .unwrap());
+        assert!(!staged.exists(), "the replayed manifest clears its redundant staged chunks");
+        assert!(crate::project_workspace::preview_linked(&data, &store, &local, &format!("@linked/{transfer}/notes.md")).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_wire_paths_are_portable() {
+        for invalid in ["../a", "/a", "a//b", "a/./b", "a\\b", "COM1.txt", "folder/NUL", "a:stream", "a. "] {
+            assert!(workspace_relative(invalid).is_none(), "accepted {invalid}");
+        }
+        assert!(workspace_relative("folder/notes.md").is_some());
     }
 
     #[test]
@@ -4253,6 +5532,14 @@ mod tests {
         let filed = b.file(&packet("node-a", "p1", payload), "MacBook").unwrap().expect("filed");
         let mirror_conv = filed.conversation;
         a.mirrors.lock().unwrap().backfilled.insert(conv.id.clone());
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = stopped.clone();
+        let expected = mirror_conv.clone();
+        assert!(b.switch_changed.set(Box::new(move |conversation, agent, on| {
+            assert_eq!(conversation, expected);
+            assert_eq!(agent, "claude");
+            signal.store(!on, Ordering::SeqCst);
+        })).is_ok());
 
         // 1. Owner switches an AI off, packet sent to mirror
         crate::switched::set(a.store.dir(), &conv.id, "claude", false).unwrap();
@@ -4260,6 +5547,7 @@ mod tests {
         let res = b.file(&packet("node-a", "p_sw_1", p_off), "MacBook").unwrap().expect("event logged");
         assert!(res.text.contains("Claude was switched off on MacBook"));
         assert!(crate::switched::is_off(b.store.dir(), &mirror_conv, "claude"), "claude is now off in mirror");
+        assert!(stopped.load(Ordering::SeqCst), "an imported Stop notifies the running engine");
 
         // 2. Mirror switches an AI on, packet sent back to owner
         crate::switched::set(b.store.dir(), &mirror_conv, "claude", true).unwrap();
@@ -4268,6 +5556,184 @@ mod tests {
         assert!(res_owner.text.contains("Claude was switched on on MSI"));
         assert!(!crate::switched::is_off(a.store.dir(), &conv.id, "claude"), "claude is now on in owner");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_specific_switch_is_durable_and_never_reapplies_a_stale_stop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("linked-switch-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, mirror_dir) = (root.join("owner"), root.join("mirror"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("c")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "node-owner".into();
+        *mirror.me.lock().unwrap() = "node-mirror".into();
+        let conv = owner.store.create("Work").unwrap();
+        let human = owner.store.append(&conv.id, "human", "message", vec![], "hello").unwrap();
+        let mirror_conv = mirror.file(&packet("node-owner", "chat", owner.outgoing(&human).unwrap()), "Owner").unwrap().unwrap().conversation;
+        owner.mirrors.lock().unwrap().backfilled.insert(conv.id.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        assert!(mirror.switch_member.set(Box::new(|agent| agent == "peeronlyqwen")).is_ok());
+        let expected_chat = mirror_conv.clone();
+        assert!(mirror.switch_changed.set(Box::new(move |conversation, agent, _on| {
+            assert_eq!(conversation, expected_chat);
+            assert_eq!(agent, "peeronlyqwen");
+            seen.fetch_add(1, Ordering::SeqCst);
+        })).is_ok());
+        let remote_reply = mirror.store.append(&mirror_conv, "peeronlyqwen", "message", vec![], "Work in progress").unwrap();
+        let contribution = serde_json::json!({ "owner": "node-owner", "conversation": conv.id,
+            "title": "Work", "id": remote_reply.id, "sender": "peeronlyqwen", "kind": "message", "text": remote_reply.text });
+        owner.file(&packet("node-mirror", "answer", contribution), "Mirror").unwrap().unwrap();
+        assert!(owner.observed_switch_sender(&conv.id, "node-mirror", "peeronlyqwen"));
+        assert!(!owner.observed_switch_sender(&conv.id, "node-impostor", "peeronlyqwen"));
+        assert!(!owner.observed_switch_sender(&conv.id, "node-mirror", "other-ai"));
+
+        let mut sent = Vec::new();
+        owner.begin_linked_switch(&conv.id, "node-mirror", "peeronlyqwen", false, "fixture-pair", |node, payload| {
+            assert_eq!(node, "node-mirror"); sent.push(payload); Ok(())
+        }).unwrap();
+        assert_eq!(owner.linked_switch_states(&conv.id)[0].applied, None);
+        assert!(!crate::switched::is_chat_off(owner.store.dir(), &conv.id, "peeronlyqwen"));
+        let pending = owner.linked_switch_states(&conv.id)[0].id.clone();
+        let owner = Sync::new(owner.store.clone(), &owner_dir);
+        *owner.me.lock().unwrap() = "node-owner".into();
+        assert_eq!(owner.linked_switch_states(&conv.id)[0].id, pending);
+        let stop = sent.pop().unwrap();
+        let mut receipts = Vec::new();
+        let frame = packet("node-owner", "stop", stop.clone());
+        mirror.take_linked_switch(&frame, serde_json::from_value(stop.clone()).unwrap(), "Owner", |node, result| {
+            assert_eq!(node, "node-owner"); receipts.push(result); Ok(())
+        }).unwrap().unwrap();
+        assert!(crate::switched::is_chat_off(mirror.store.dir(), &mirror_conv, "peeronlyqwen"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let receipt = receipts.pop().unwrap();
+        assert!(owner.take_linked_switch_outcome(&packet("node-impostor", "spoof", receipt.clone()),
+            serde_json::from_value(receipt.clone()).unwrap(), "Impostor", "fixture-pair").unwrap().is_none());
+        assert_eq!(owner.linked_switch_states(&conv.id)[0].applied, None);
+        assert!(owner.take_linked_switch_outcome(&packet("node-mirror", "ack", receipt.clone()),
+            serde_json::from_value(receipt).unwrap(), "Mirror", "fixture-pair").unwrap().is_some());
+        assert_eq!(owner.linked_switch_states(&conv.id)[0].applied, Some(true));
+
+        owner.begin_linked_switch(&conv.id, "node-mirror", "peeronlyqwen", true, "fixture-pair", |_, payload| { sent.push(payload); Ok(()) }).unwrap();
+        let start = sent.pop().unwrap();
+        let frame = packet("node-owner", "start", start.clone());
+        mirror.take_linked_switch(&frame, serde_json::from_value(start).unwrap(), "Owner", |_, _| Ok(())).unwrap();
+        assert!(!crate::switched::is_chat_off(mirror.store.dir(), &mirror_conv, "peeronlyqwen"));
+        let replay = packet("node-owner", "replay-stop", stop.clone());
+        assert!(mirror.take_linked_switch(&replay, serde_json::from_value(stop.clone()).unwrap(), "Owner", |_, _| Ok(())).unwrap().is_none());
+        assert!(!crate::switched::is_chat_off(mirror.store.dir(), &mirror_conv, "peeronlyqwen"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(mirror.take_linked_switch(&packet("node-impostor", "bad-owner", stop.clone()),
+            serde_json::from_value(stop).unwrap(), "Impostor", |_, _| Ok(())).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleted_chats_cannot_issue_or_starve_linked_switches() {
+        let root = std::env::temp_dir().join(format!("linked-switch-delete-{}", uuid::Uuid::new_v4()));
+        let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        *sync.me.lock().unwrap() = "node-owner".into();
+        for _ in 0..6 {
+            let conversation = sync.store.create("Shared chat").unwrap().id;
+            sync.mirrors.lock().unwrap().backfilled.insert(conversation.clone());
+            sync.begin_linked_switch(&conversation, "node-mirror", "peeronlyqwen", false, "fixture-pair", |_, _| Ok(())).unwrap();
+        }
+        // A restart retains the actual outstanding controls and conversation tombstones.
+        let sync = Sync::new(sync.store.clone(), &root);
+        *sync.me.lock().unwrap() = "node-owner".into();
+        let order: Vec<_> = sync.mirrors.lock().unwrap().linked_switches.keys().cloned().collect();
+        let (removed, surviving) = order.split_at(4);
+        // Exercise the same grouped deletion primitive used by Delete All. Select the first
+        // four saved retry candidates so skipping them after take(4) would send nothing.
+        assert_eq!(sync.store.delete_many(removed).unwrap(), 4);
+        for conversation in removed {
+            assert!(sync.linked_switch_states(conversation).is_empty());
+            assert!(sync.begin_linked_switch(conversation, "node-mirror", "peeronlyqwen", false, "fixture-pair", |_, _| {
+                panic!("a deleted chat queued a linked Stop");
+            }).is_err());
+        }
+        let mut queued = Vec::new();
+        sync.retry_linked_switches("node-mirror", "fixture-pair", |payload| {
+            queued.push(payload["conversation"].as_str().unwrap().to_owned());
+            Ok(())
+        }).unwrap();
+        queued.sort();
+        let mut expected = surviving.to_vec();
+        expected.sort();
+        assert_eq!(queued, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repaired_pairings_require_new_control_authority_but_keep_historical_chat() {
+        let root = std::env::temp_dir().join(format!("linked-switch-repair-{}", uuid::Uuid::new_v4()));
+        let link_dir = root.join("link");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let local = "node-owner";
+        let remote = "node-mirror";
+        let old_key = [3u8; 32];
+        let new_key = [4u8; 32];
+        let config = |key: &[u8]| serde_json::json!({"enabled": true, "node_id": local, "name": "Owner",
+            "peers": [{"node_id": remote, "name": "Mirror", "key": crate::watchdog::hex_encode(key), "addrs": []}]});
+        let open = |key: &[u8]| {
+            std::fs::write(link_dir.join("link.json"), serde_json::to_vec(&config(key)).unwrap()).unwrap();
+            crate::link::Link::open(&link_dir, 0, Arc::new(|_| Ok(()))).unwrap()
+        };
+        let old_link = open(&old_key);
+        let original = old_link.pairing_binding(remote).unwrap();
+        let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
+        *sync.me.lock().unwrap() = local.into();
+        let conv = sync.store.create("Shared conversation").unwrap().id;
+        sync.mirrors.lock().unwrap().backfilled.insert(conv.clone());
+        assert!(sync.switch_member.set(Box::new(|agent| agent == "peeronlyqwen")).is_ok());
+        sync.begin_linked_switch(&conv, remote, "peeronlyqwen", false, &original, |_, _| Ok(())).unwrap();
+        let old_request = sync.linked_switch_states(&conv)[0].id.clone();
+        let switch_id = uuid::Uuid::new_v4().to_string();
+        let request = LinkedSwitchRequest { node: local.into(), agent: "peeronlyqwen".into(), on: false };
+        let payload = Sync::linked_switch_packet(local, &conv, &switch_id, LINKED_SWITCH_KIND, &request).unwrap();
+        let signed = |payload: Value, key: &[u8]| PeerPacket::signed(remote, crate::store::now_ms(), PacketKind::Chat, 1, payload, key).unwrap();
+        let old = signed(payload.clone(), &old_key);
+        assert_eq!(old_link.packet_pairing_binding(&old).as_deref(), Some(original.as_str()));
+        drop(old_link);
+        // Replace the key in the isolated fixture, as Repair does without changing its node ID.
+        let link = open(&new_key);
+        let replacement = link.pairing_binding(remote).unwrap();
+        assert_ne!(original, replacement);
+        assert!(file_received(&sync, &link, &old).unwrap().is_none());
+        assert!(!crate::switched::is_chat_off(sync.store.dir(), &conv, "peeronlyqwen"));
+        for kind in [crate::process_actions::REQUEST_KIND, crate::process_actions::RESPONSE_KIND] {
+            // Invalid body prevents native work even on the verified path. The durable filing
+            // marker proves that only the newly authenticated process controls were dispatched.
+            let body = serde_json::json!({"conversation": "", "title": "", "id": "", "sender": "system",
+                "kind": kind, "text": "invalid body"});
+            let stale = signed(body.clone(), &old_key);
+            assert!(file_received(&sync, &link, &stale).unwrap().is_none());
+            assert!(!sync.mirrors.lock().unwrap().filed.contains(&stale.id));
+            let current = signed(body, &new_key);
+            assert!(file_received(&sync, &link, &current).unwrap().is_none());
+            assert!(sync.mirrors.lock().unwrap().filed.contains(&current.id));
+        }
+        assert!(file_received(&sync, &link, &signed(payload, &new_key)).unwrap().is_some());
+        assert!(crate::switched::is_chat_off(sync.store.dir(), &conv, "peeronlyqwen"));
+        let historic = serde_json::json!({"conversation": uuid::Uuid::new_v4(), "title": "Historical chat",
+            "id": uuid::Uuid::new_v4(), "sender": "human", "kind": "message", "text": "Keep this saved history"});
+        assert!(file_received(&sync, &link, &signed(historic, &old_key)).unwrap().is_some());
+        sync.retry_linked_switches(remote, &replacement, |_| panic!("old binding retried")).unwrap();
+        // An older pending record lacking a binding also needs a new explicit human request.
+        sync.mirrors.lock().unwrap().linked_switches.get_mut(&conv).unwrap()[0].pairing = None;
+        sync.retry_linked_switches(remote, &replacement, |_| panic!("legacy request retried")).unwrap();
+        sync.begin_linked_switch(&conv, remote, "peeronlyqwen", false, &replacement, |_, _| Ok(())).unwrap();
+        let current_request = sync.linked_switch_states(&conv)[0].clone();
+        assert_ne!(current_request.id, old_request);
+        assert_eq!(current_request.pairing.as_deref(), Some(replacement.as_str()));
+        let outcome = LinkedSwitchOutcome { request: current_request.request(), applied: true };
+        let receipt = Sync::linked_switch_packet(local, &conv, &current_request.id, LINKED_SWITCH_OUTCOME_KIND, &outcome).unwrap();
+        assert!(file_received(&sync, &link, &signed(receipt.clone(), &old_key)).unwrap().is_none());
+        assert_eq!(sync.linked_switch_states(&conv)[0].applied, None);
+        assert!(file_received(&sync, &link, &signed(receipt, &new_key)).unwrap().is_some());
+        assert_eq!(sync.linked_switch_states(&conv)[0].applied, Some(true));
+        drop(link);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5210,6 +6676,120 @@ mod tests {
     }
 
     #[test]
+    fn owner_local_review_grants_one_exact_item_without_enabling_mirror_auto_run() {
+        use crate::cloud_review::Kind;
+        let root = std::env::temp_dir().join(format!("peer-owner-local-review-{}", uuid::Uuid::new_v4()));
+        let owner_dir = root.join("owner");
+        let source_dir = root.join("source");
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let origin = Sync::new(Arc::new(Store::new(source_dir.join("c")).unwrap()), &source_dir);
+        *owner.me.lock().unwrap() = "node-owner".into();
+        *origin.me.lock().unwrap() = "node-source".into();
+        let conv = owner.store.create("Local review").unwrap().id;
+        let human = owner.store.append(&conv, "human", "message", vec![], "Find the actual project fix").unwrap();
+        let mirror = origin.file(&packet("node-owner", "chat", owner.outgoing(&human).unwrap()), "Owner").unwrap().unwrap().conversation;
+        owner.mirrors.lock().unwrap().backfilled.insert(conv.clone());
+        let sample = crate::resources::HostResources { computer: "Origin".into(), os: std::env::consts::OS.into(),
+            build_arch: None, free_disk_bytes: 100, total_disk_bytes: 1000, cpu_percent: 0, memory_percent: 0,
+            total_memory_mb: 4096, available_memory_mb: Some(2048), cores: 2, tools: vec![], updated_at: crate::store::now_ms() };
+        // The local ID is advertised even when the optional provider model name is blank.
+        let resource = serde_json::json!({"conversation":"", "title":"", "id":"resource", "sender":"system", "kind":"resources",
+            "local_review_agents":["peeronlyqwen"], "text":serde_json::to_string(&sample).unwrap()});
+        owner.file(&packet("node-source", "resources", resource), "Origin").unwrap();
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let request = origin.store.append(&mirror, "peeronlyqwen", "message", vec![], "REQUEST: Review the exact patch?").unwrap();
+        let command = origin.store.append(&mirror, "peeronlyqwen", "message", vec![], &format!("```{shell}\ngit status\n```" )).unwrap();
+        let cloud = origin.store.append(&mirror, "gpt", "message", vec![], "REQUEST: Cloud request?").unwrap();
+        for event in [&request, &command, &cloud] {
+            let contribution = serde_json::json!({"owner":"node-owner", "conversation":conv, "title":"Local review",
+                "id":event.id, "sender":event.sender, "kind":"message", "text":event.text});
+            owner.file(&packet("node-source", &event.id, contribution), "Origin").unwrap().unwrap();
+        }
+        let now = crate::store::now_ms() + crate::autocontinue::AUTO_RUN_DELAY_SECS * 1000;
+        let events = owner.store.load(&conv).unwrap();
+        let requests = crate::autocontinue::remote_approval_candidates(&events, now);
+        let candidates = remote_review_candidates(&events, &requests, now);
+        assert!(owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).is_none());
+        crate::auto_run::set(owner.store.dir(), &conv, true).unwrap();
+        assert!(owner.owner_review_packet(&conv, "unrelated", &candidates, now, 0).is_none());
+        let proposed_request = owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).unwrap();
+        let proposed_command = owner.owner_review_packet(&conv, "node-source", &candidates, now, 1).unwrap();
+        let cloud_approval = owner.owner_approval_packet(&conv, "node-source", &requests, now).unwrap();
+        let cloud_refs: Vec<(String, usize)> = serde_json::from_str(cloud_approval["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cloud_refs, vec![(format!("ev:node-source/{}", cloud.id), 0)]);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        assert!(origin.owner_review.set(Box::new(move |conversation, item| seen.lock().unwrap().push((conversation.to_owned(), item.clone())))).is_ok());
+        let accept = |packet: &PeerPacket, payload: Value, classified| origin.take_owner_review(packet, serde_json::from_value(payload).unwrap(), "fixture-pair", move |agent| classified && agent == "peeronlyqwen");
+        let incoming = packet("node-owner", "review-request", proposed_request.clone());
+        assert!(is_pair_bound_control(&incoming));
+        assert!(accept(&incoming, proposed_request.clone(), false).unwrap().is_none());
+        assert!(calls.lock().unwrap().is_empty(), "origin must independently classify the AI as local");
+        assert!(accept(&incoming, proposed_request.clone(), true).unwrap().is_none());
+        let grants = origin.owner_review_permits(&mirror, "fixture-pair", now);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].item.event_id, request.id);
+        assert_eq!(grants[0].item.kind, Kind::Request);
+        let command_packet = packet("node-owner", "review-command", proposed_command.clone());
+        assert!(accept(&command_packet, proposed_command.clone(), true).unwrap().is_none());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(calls.lock().unwrap()[1].1.event_id, command.id);
+        let mut expired = proposed_command.clone();
+        let mut intent: OwnerReviewIntent = serde_json::from_str(expired["text"].as_str().unwrap()).unwrap();
+        intent.issued_ms = crate::store::now_ms().saturating_sub(APPROVAL_INTENT_MAX_AGE_MS + 1);
+        expired["text"] = Value::from(serde_json::to_string(&intent).unwrap());
+        assert!(accept(&packet("node-owner", "restamped", expired.clone()), expired, true).unwrap().is_none());
+        let mut changed = proposed_command.clone();
+        let mut intent: OwnerReviewIntent = serde_json::from_str(changed["text"].as_str().unwrap()).unwrap();
+        intent.item.digest = "invalid".into();
+        changed["text"] = Value::from(serde_json::to_string(&intent).unwrap());
+        assert!(accept(&packet("node-owner", "changed", changed.clone()), changed, true).unwrap().is_none());
+        assert!(accept(&packet("impostor", "forged", proposed_request.clone()), proposed_request.clone(), true).unwrap().is_none());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(origin.owner_review_permits(&mirror, "replacement-pair", now).is_empty());
+        assert!(origin.owner_review_permits(&mirror, "fixture-pair", now + APPROVAL_INTENT_MAX_AGE_MS + 1).is_empty());
+        assert!(!crate::auto_run::is_on(origin.store.dir(), &mirror));
+        assert!(!origin.store.load(&mirror).unwrap().iter().any(|event| event.sender == crate::council::CONSILIUM));
+        let prior = origin.owner_review_permits(&mirror, "fixture-pair", now);
+        let command_permit = prior.iter().find(|permit| permit.item.kind == Kind::Command).unwrap();
+        // An actual durable Hold leaves the command card pending, but must not cause more
+        // review dispatches or permission writes on each subsequent owner retry.
+        let decision = crate::cloud_review::Decision { invitation_id: "fixture-review".into(),
+            invite: crate::cloud_review::Invitation { item: command_permit.item.clone(), reviewer: "claude".into(), workspace: None, deny_only: false },
+            response: crate::cloud_review::Response { action: crate::cloud_review::Action::Hold, code: None, reason: "Needs human review".into() } };
+        let note = crate::cloud_review::outcome_note(&decision, crate::cloud_review::Action::Hold, false, "Needs human review");
+        origin.store.append(&mirror, crate::council::CONSILIUM, "system", vec![], &note).unwrap();
+        let mut retry = proposed_command.clone();
+        let mut intent: OwnerReviewIntent = serde_json::from_str(retry["text"].as_str().unwrap()).unwrap();
+        intent.issued_ms += 1_000;
+        retry["text"] = Value::from(serde_json::to_string(&intent).unwrap());
+        assert!(accept(&packet("node-owner", "held-retry", retry.clone()), retry, true).unwrap().is_none());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(origin.owner_review_permits(&mirror, "fixture-pair", now).iter().find(|permit| permit.item.kind == Kind::Command).unwrap().expires_ms,
+            command_permit.expires_ms);
+        assert!(!crate::runcmd::handled(&origin.store.load(&mirror).unwrap(), &command.id, 0));
+        crate::auto_run::set(owner.store.dir(), &conv, false).unwrap();
+        assert!(owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).is_none());
+        let revoke = owner.owner_review_revoke_packet(&conv, "node-source", now + 1).unwrap();
+        let revoke_packet = packet("node-owner", "revoke", revoke.clone());
+        assert!(is_pair_bound_control(&revoke_packet));
+        let fault = origin.path.with_extension("json.tmp");
+        std::fs::create_dir(&fault).unwrap();
+        assert!(origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke.clone()).unwrap(), "fixture-pair").is_err());
+        assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty(), "a failed write must not restore live authority");
+        std::fs::remove_dir(&fault).unwrap();
+        origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke).unwrap(), "fixture-pair").unwrap();
+        assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
+        let reopened = Sync::new(origin.store.clone(), &source_dir);
+        assert!(reopened.owner_review_permits(&mirror, "fixture-pair", now).is_empty(), "same-packet retry persisted the cutoff");
+        // The request has no outcome, so only the explicit cutoff can reject this old grant.
+        assert!(accept(&incoming, proposed_request, true).unwrap().is_none());
+        assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn auto_approval_proof_survives_reconnect_before_its_request_and_cannot_resolve_another_node() {
         let root = std::env::temp_dir().join(format!("peer-auto-approval-{}", uuid::Uuid::new_v4()));
         let a_dir = root.join("a");
@@ -5687,7 +7267,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_process_inventory_control_packets_record_replay_once() {
+    fn remote_process_control_packets_record_replay_once() {
         let root = std::env::temp_dir().join(format!("peer-sync-proc-{}", uuid::Uuid::new_v4()));
         let sync = Sync::new(Arc::new(Store::new(root.join("c")).unwrap()), &root);
         let request_id = uuid::Uuid::new_v4().to_string();
@@ -5726,6 +7306,30 @@ mod tests {
         );
         assert!(sync.file(&resp_packet, "MSI-AGENT47").unwrap().is_none());
         assert!(sync.mirrors.lock().unwrap().filed.contains("proc-resp-1"));
+
+        // Process actions use the same durable replay gate, never ordinary chat routing.
+        let action_packet = packet(
+            "node-windows",
+            "proc-action-1",
+            serde_json::json!({
+                "conversation": "",
+                "title": "",
+                "id": "proc-action-1",
+                "sender": "system",
+                "kind": crate::process_actions::REQUEST_KIND,
+                "to": [],
+                "text": serde_json::json!({
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "requested_at_ms": crate::store::now_ms(),
+                    "operation": { "action": "stop", "identity": {
+                        "pid": 42, "name": "Synthetic", "start_time_secs": 1, "token": "synthetic"
+                    } }
+                }).to_string(),
+            }),
+        );
+        assert!(sync.file(&action_packet, "MSI-AGENT47").unwrap().is_none());
+        assert!(sync.mirrors.lock().unwrap().filed.contains("proc-action-1"));
+        assert!(sync.file(&action_packet, "MSI-AGENT47").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -18,6 +18,7 @@
 //!   them all at once and keeps the one that answers first, so the fastest working route wins and
 //!   a failed route falls back to the next on the following attempt.
 
+use crate::conversation_cleanup::CleanupTarget;
 use crate::peer_protocol::{PacketKind, PeerPacket, ReplayDisposition, ReplayLedger};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -730,6 +731,7 @@ struct PeerState {
     outbox: VecDeque<PeerPacket>,
     supports_lan_notes: bool,
     supports_voice_frames: bool,
+    cleanup_clock: Option<CleanupClock>,
     /// From the peer's latest heartbeat: Signal is running there, and when it was last used.
     signal_on: bool,
     /// A separate clock: unrelated authenticated traffic cannot renew Signal readiness.
@@ -789,6 +791,15 @@ impl PeerState {
     /// until `SEND_WINDOW` await acks. Bounds how far a heartbeat can sit behind replayed
     /// frames when the peer reads slowly (#1666).
     fn fill_window(&mut self, me: &str, key: &[u8], tx: &mpsc::UnboundedSender<String>) {
+        // Repairing a pairing can replace its key without recreating the durable queue.
+        // Never give an old control new authority by re-signing it with the replacement key.
+        let before = self.outbox.len();
+        self.outbox.retain(|packet| !crate::peer_sync::is_pair_bound_control(packet)
+            || packet.validate(me, key, packet.timestamp_ms).is_ok());
+        if self.outbox.len() != before {
+            self.outbox_dirty = true;
+            self.in_flight.retain(|id| self.outbox.iter().any(|packet| packet.id == *id));
+        }
         for p in self.outbox.iter() {
             if self.in_flight.len() >= SEND_WINDOW { break; }
             if self.in_flight.contains(&p.id) { continue; }
@@ -2383,14 +2394,33 @@ impl Link {
     }
 
     fn send_packet(&self, recipient: Option<&str>, connected_only: bool, kind: PacketKind, payload: Value) -> Result<String, String> {
+        self.send_packet_inner(recipient, connected_only, kind, payload, None)?
+            .ok_or_else(|| "No paired computers are connected.".into())
+    }
+
+    fn send_packet_inner(
+        &self,
+        recipient: Option<&str>,
+        connected_only: bool,
+        kind: PacketKind,
+        payload: Value,
+        required_pair: Option<(&str, Option<u64>)>,
+    ) -> Result<Option<String>, String> {
         if kind == PacketKind::Voice { return Err("Voice frames require a live voice session.".into()); }
-        let (me, peers) = {
+        let (me, peers, _pairing) = {
             let cfg = self.0.cfg.lock().unwrap();
             let peers = cfg.peers.iter()
                 .filter(|peer| recipient.is_none_or(|id| peer.node_id == id))
                 .cloned()
                 .collect::<Vec<_>>();
-            (cfg.node_id.clone(), peers)
+            if let Some((binding, _)) = required_pair {
+                if !cfg.enabled || peers.first().is_none_or(|peer| cleanup_binding(peer) != binding) {
+                    return Ok(None);
+                }
+            }
+            // Hold the pairing through bound control admission; unpair already takes these
+            // locks in the same order. Ordinary chat releases config before outbox I/O.
+            (cfg.node_id.clone(), peers, required_pair.map(|_| cfg))
         };
         if peers.is_empty() {
             return Err("no paired computers".into());
@@ -2407,7 +2437,16 @@ impl Link {
         if connected_only {
             prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| state.tx.is_some()));
         }
-        let first_id = prepared.first().ok_or("No paired computers are connected.")?.1.id.clone();
+        if let Some((_, Some(generation))) = required_pair {
+            prepared.retain(|(id, _, _)| states.get(id).is_some_and(|state| {
+                state.generation == generation && state.cleanup_clock.is_some() && !state.outbox.iter().any(|queued| {
+                    queued.kind == kind && queued.payload.get("kind") == payload.get("kind")
+                        && queued.payload.get("cleanup") == payload.get("cleanup")
+                })
+            }));
+        }
+        let Some((_, first, _)) = prepared.first() else { return Ok(None) };
+        let first_id = first.id.clone();
         if let Some((id, _)) = prepared.iter().find_map(|(id, _, _)| {
             let queued = states.get(id).map_or(0, |state| state.outbox.len());
             (queued >= OUTBOX_LIMIT).then_some((id, queued))
@@ -2435,7 +2474,7 @@ impl Link {
                 }
             }
         }
-        Ok(first_id)
+        Ok(Some(first_id))
     }
 
     /// An AI here (`our_ai`) was handed a message from `their_ai` on the computer shown as
@@ -2451,6 +2490,74 @@ impl Link {
     /// This computer's id among the linked computers.
     pub fn node_id(&self) -> String {
         self.0.cfg.lock().unwrap().node_id.clone()
+    }
+
+    pub(crate) fn cleanup_targets(&self) -> Vec<CleanupTarget> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let names: Vec<_> = cfg.peers.iter().map(|peer| (peer.node_id.clone(), peer.name.clone())).collect();
+        cfg.peers.iter().map(|peer| CleanupTarget {
+            id: peer.node_id.clone(),
+            name: nickname(&peer.node_id, &names),
+            binding: cleanup_binding(peer),
+        }).collect()
+    }
+
+    pub(crate) fn cleanup_target_is_paired(&self, target: &CleanupTarget) -> bool {
+        self.0.cfg.lock().unwrap().peers.iter()
+            .any(|peer| peer.node_id == target.id && cleanup_binding(peer) == target.binding)
+    }
+
+    /// Fingerprint of the current enrolled key; it changes when the same node pairs again.
+    pub(crate) fn pairing_binding(&self, node: &str) -> Option<String> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let peer = cfg.peers.iter().find(|peer| peer.node_id == node)?;
+        peer_key(peer).ok()?;
+        Some(cleanup_binding(peer))
+    }
+
+    /// Keep a short final native operation linearized against changing the pairing. The
+    /// operation must not call Link or wait for a remote response while holding this guard.
+    pub(crate) fn with_current_pairing<T>(&self, node: &str, binding: &str, operation: impl FnOnce() -> T) -> Option<T> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let peer = cfg.peers.iter().find(|peer| peer.node_id == node)?;
+        if !cfg.enabled || cleanup_binding(peer) != binding { return None; }
+        peer_key(peer).ok()?;
+        let result = operation();
+        drop(cfg);
+        Some(result)
+    }
+
+    /// Revalidate a control recovered from the durable inbox under the current pairing key.
+    pub(crate) fn packet_pairing_binding(&self, packet: &PeerPacket) -> Option<String> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let peer = cfg.peers.iter().find(|peer| peer.node_id == packet.node_id)?;
+        let key = peer_key(peer).ok()?;
+        // Restore a durable packet only under its original trust relationship. Its wire age
+        // was validated on arrival; a restart must not discard an already saved request.
+        packet.validate(&peer.node_id, &key, packet.timestamp_ms).ok()?;
+        Some(cleanup_binding(peer))
+    }
+
+    /// Admit a durable chat control under the same pairing that authorized the request.
+    /// Hold the link configuration through outbox admission so a re-pair cannot re-sign it.
+    pub(crate) fn send_bound_chat(&self, node: &str, binding: &str, payload: Value, connected_only: bool) -> Result<String, String> {
+        self.send_packet_inner(Some(node), connected_only, PacketKind::Chat, payload, Some((binding, None)))?
+            .ok_or_else(|| if connected_only { "The computer disconnected or its pairing changed. Issue a new request.".into() }
+                else { "The computer's pairing changed. Issue a new request.".into() })
+    }
+
+    pub(crate) fn cleanup_scope(&self, target: &str, confirmed: u64) -> Option<(u64, u64)> {
+        let states = self.0.peers.lock().unwrap();
+        let state = states.get(target).filter(|state| state.tx.is_some())?;
+        Some((state.generation, state.cleanup_clock?.cutoff(confirmed)))
+    }
+
+    pub(crate) fn send_cleanup_request(
+        &self, target: &CleanupTarget, generation: u64, cutoff: u64, mut payload: Value,
+    ) -> Result<(), String> {
+        payload["recipient_cutoff_ms"] = Value::from(cutoff);
+        self.send_packet_inner(Some(&target.id), true, PacketKind::Chat, payload, Some((&target.binding, Some(generation))))
+            .map(|_| ())
     }
 
     /// A reconnect must earn a new reconciliation receipt, even between UI polls.
@@ -2623,9 +2730,26 @@ impl Link {
 
     fn remember(&self, peer: Peer) -> Result<(), String> {
         let mut cfg = self.0.cfg.lock().unwrap();
+        let replaced = cfg.peers.iter().any(|saved| saved.node_id == peer.node_id && saved.key != peer.key);
+        let node = peer.node_id.clone();
         cfg.peers.retain(|p| p.node_id != peer.node_id);
         cfg.peers.push(peer);
-        self.save(&cfg)
+        self.save(&cfg)?;
+        if replaced {
+            // The saved queue remains available for historical chat, but no old-key session
+            // may publish or drain new controls after a pairing is repaired.
+            if let Some(state) = self.0.peers.lock().unwrap().get_mut(&node) {
+                if let Some(session) = state.session_cancel.take() { session.cancel(); }
+                state.tx = None;
+                state.generation = state.generation.wrapping_add(1);
+                state.in_flight.clear();
+                state.down_since_ms = now_ms();
+                state.reset_signal_report();
+                state.bluetooth_advertisement = None;
+            }
+            self.0.wake_dial.notify_waiters();
+        }
+        Ok(())
     }
 
     fn me(&self) -> (String, String) {
@@ -3280,6 +3404,7 @@ impl Link {
             s.packets_in = 0;
             s.supports_lan_notes = false;
             s.supports_voice_frames = false;
+            s.cleanup_clock = None;
             s.work_activities.clear();
             s.work_reported = None; s.busy_report = None;
             s.reset_signal_report();
@@ -3380,6 +3505,7 @@ impl Link {
                             "build": crate::build_id::Build::this(),
                             "lan_notes": true,
                             "voice_frames": true,
+                            "conversation_cleanup_v1": true,
                             "council": ai.council,
                             "read": ai.read,
                             "addrs": self.local_addrs(false),
@@ -3410,6 +3536,7 @@ impl Link {
     fn receive(&self, me: &str, key: &[u8], from: &str, generation: u64, packet: PeerPacket, tx: &mpsc::UnboundedSender<String>) {
         match packet.kind {
             PacketKind::Heartbeat => {
+                let observed_ms = now_ms();
                 let work_activities = mapped_work_activities(packet.payload.get("work_activities"), |owner, conversation| {
                     crate::peer_sync::progress_conversation(from, owner, conversation)
                 });
@@ -3432,6 +3559,8 @@ impl Link {
                         s.build = packet.payload.get("build").and_then(crate::build_id::Build::from_peer);
                         s.supports_lan_notes = packet.payload.get("lan_notes").and_then(Value::as_bool) == Some(true);
                         s.supports_voice_frames = packet.payload.get("voice_frames").and_then(Value::as_bool) == Some(true);
+                        s.cleanup_clock = (packet.payload.get("conversation_cleanup_v1").and_then(Value::as_bool) == Some(true))
+                            .then_some(CleanupClock { peer_sent: packet.timestamp_ms, here_received: observed_ms });
                         s.record_ai_report(&packet.payload);
                     }
                     if packet.payload.get("addrs").is_some() {
@@ -3459,6 +3588,12 @@ impl Link {
             }
             PacketKind::Acknowledgement => {
                 if let Some(id) = packet.payload.get("ack").and_then(Value::as_str) {
+                    // A late old-key acknowledgement must not drain the replacement pairing's
+                    // outbox with the previous session key, even if a generation was reused.
+                    let cfg = self.0.cfg.lock().unwrap();
+                    if !cfg.peers.iter().any(|peer| peer.node_id == from && peer_key(peer).is_ok_and(|saved| ct_eq(&saved, key))) {
+                        return;
+                    }
                     let mut states = self.0.peers.lock().unwrap();
                     if let Some(s) = states.get_mut(from) {
                         let before = s.outbox.len();
@@ -3854,6 +3989,34 @@ fn link_key(shared: &[u8], a: &str, b: &str) -> Vec<u8> {
     hmac(shared, format!("consilium-link-key-v1|{lo}|{hi}").as_bytes())
 }
 
+#[derive(Clone, Copy)]
+struct CleanupClock {
+    peer_sent: u64,
+    here_received: u64,
+}
+
+impl CleanupClock {
+    fn cutoff(self, confirmed_here: u64) -> u64 {
+        // The remote clock sample was sent at or before our receive time. Subtracting elapsed
+        // time from that receive point gives a conservative cutoff even with different clocks.
+        if confirmed_here >= self.here_received {
+            self.peer_sent.saturating_add(confirmed_here - self.here_received)
+        } else {
+            self.peer_sent.saturating_sub(self.here_received - confirmed_here)
+        }
+    }
+}
+
+fn cleanup_binding(peer: &Peer) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"consilium cleanup pairing\0");
+    hash.update(peer.node_id.as_bytes());
+    hash.update([0]);
+    hash.update(peer.key.as_bytes());
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn peer_key(peer: &Peer) -> Result<Vec<u8>, String> {
     decode_hex(&peer.key).filter(|k| k.len() == 32).ok_or_else(|| format!("{} has a damaged key; pair it again", peer.name))
 }
@@ -4053,6 +4216,10 @@ fn bounded_ip_endpoints(mut ipv4: Vec<String>, mut ipv6: Vec<String>, limit: usi
 fn bind_ipv6_listener(port: u16) -> std::io::Result<TcpListener> {
     let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
     socket.set_only_v6(true)?;
+    // std's IPv4 listener already does this on Unix. Without it, a restart fails to rebind while an
+    // earlier session sits in TIME_WAIT. Windows gives the option a different, unsafe meaning.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
     let host = if cfg!(test) { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
     socket.bind(&SocketAddr::from((host, port)).into())?;
     socket.listen(128)?;
@@ -4445,6 +4612,24 @@ mod tests {
             server.write_all(format!("{greeting}\n").as_bytes()).await.unwrap();
             assert_eq!(peerlink_greeting(client).await, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn ipv6_listener_rebinds_after_a_recently_closed_session() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("IPv6 loopback unavailable");
+            return;
+        }
+        let listener = bind_ipv6_listener(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        // The listening side closes first, which leaves its port in TIME_WAIT.
+        drop(server);
+        assert_eq!(client.read(&mut [0_u8; 1]).await.unwrap(), 0);
+        drop(client);
+        drop(listener);
+        bind_ipv6_listener(address.port()).unwrap();
     }
 
     #[tokio::test]
@@ -5240,6 +5425,18 @@ mod tests {
             assert_eq!(std::fs::read(&link.0.inbox_path).unwrap(), original);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn cleanup_clock_keeps_conversations_created_after_confirmation_on_a_skewed_peer() {
+        let confirmed = 100_000;
+        let late_heartbeat = CleanupClock { peer_sent: 95_000, here_received: 110_050 };
+        assert_eq!(late_heartbeat.cutoff(confirmed), 84_950);
+        assert!(late_heartbeat.cutoff(confirmed) < 86_000, "chat created one second after confirmation");
+
+        let early_heartbeat = CleanupClock { peer_sent: 114_000, here_received: 99_050 };
+        assert_eq!(early_heartbeat.cutoff(confirmed), 114_950);
+        assert!(early_heartbeat.cutoff(confirmed) < 116_000, "chat created one second after confirmation");
     }
 
     pub(super) fn node(dir: &Path, name: &str) -> (Link, Arc<Mutex<Vec<PeerPacket>>>) {
@@ -6448,6 +6645,56 @@ mod window_tests {
         let next = s.outbox.iter().find(|p| p.seq == 65).unwrap();
         assert!(s.in_flight.contains(&next.id));
         assert_eq!(s.in_flight.len(), SEND_WINDOW);
+    }
+
+    #[test]
+    fn replacing_a_pairing_drops_only_old_bound_controls_from_the_saved_outbox() {
+        let dir = std::env::temp_dir().join(format!("link-control-repair-{}", uuid::Uuid::new_v4()));
+        let link_dir = dir.join("node-host");
+        let link = Link::open(&link_dir, 0, Arc::new(|_| Ok(()))).unwrap();
+        let remote = "node-peer";
+        let old_key = window_test_key();
+        let new_key = window_test_key();
+        let make_peer = |key: &[u8]| Peer { node_id: remote.into(), name: "Peer".into(), key: hex(key), addrs: vec![] };
+        link.remember(make_peer(&old_key)).unwrap();
+        link.0.cfg.lock().unwrap().enabled = true;
+        let original = link.pairing_binding(remote).unwrap();
+        let bound = ["linked_ai_switch_v1", "linked_ai_switch_outcome_v1", "process_action_request_v1",
+            "process_action_response_v1", "conversation_cleanup_v1", "conversation_cleanup_receipt_v1"];
+        for kind in bound {
+            link.send_bound_chat(remote, &original, json!({"kind": kind}), false).unwrap();
+        }
+        link.send_to(remote, PacketKind::Chat, json!({"kind": "message", "text": "retain historical chat"})).unwrap();
+        // Repair directly, preserving the saved queue as Link::remember does in production.
+        link.remember(make_peer(&new_key)).unwrap();
+        let replacement = link.pairing_binding(remote).unwrap();
+        assert_ne!(replacement, original);
+        assert!(link.with_current_pairing::<()>(remote, &original, || panic!("stale pair admitted action")).is_none());
+        assert_eq!(link.with_current_pairing(remote, &replacement, || 7), Some(7));
+        assert!(link.send_bound_chat(remote, &original, json!({"kind": "linked_ai_switch_v1"}), false).is_err());
+        link.send_bound_chat(remote, &replacement, json!({"kind": "linked_ai_switch_v1", "fresh": true}), false).unwrap();
+        drop(link);
+        let link = Link::open(&link_dir, 0, Arc::new(|_| Ok(()))).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let local = link.node_id();
+        {
+            let mut peers = link.0.peers.lock().unwrap();
+            let state = peers.get_mut(remote).unwrap();
+            assert_eq!(state.outbox.len(), 8, "all old/new durable frames survived restart before admission");
+            state.fill_window(&local, &new_key, &tx);
+            assert_eq!(state.outbox.len(), 2);
+            assert_eq!(state.outbox[0].payload["kind"], "message");
+            assert_eq!(state.outbox[1].payload["fresh"], true);
+            assert!(state.outbox_dirty);
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        link.flush_outbox(remote);
+        let saved: HashMap<String, Vec<PeerPacket>> = serde_json::from_slice(&std::fs::read(link_dir.join("outbox.json")).unwrap()).unwrap();
+        assert_eq!(saved[remote].len(), 2, "pruned frames are removed durably");
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

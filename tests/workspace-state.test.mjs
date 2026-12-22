@@ -6,8 +6,10 @@ import {
   emptyWorkspaceLayout,
   loadWorkspaceLayout,
   moveWorkspacePane,
+  observeWorkspaceRevision,
   openWorkspacePane,
   parseWorkspaceCommands,
+  recordWorkspaceRevision,
   resolveWorkspacePane,
   saveWorkspaceLayout,
   visibleWorkspacePanes,
@@ -24,22 +26,54 @@ test("workspace directives accept quoted paths and ignore examples in fences", (
     "WORKSPACE: close docs/guide.md",
   ].join("\n")), [
     { action: "open", path: "docs/guide.md", title: "Reader guide" },
-    { action: "open", path: "site/home page.html", title: "Landing page" },
+    { action: "update", path: "site/home page.html", title: "Landing page" },
     { action: "close", path: "docs/guide.md", title: null },
   ]);
 });
 
 test("events open shared panes once, preserve owners and never replay handled commands", () => {
   const events = [
-    { seq: 1, kind: "message", sender: "gpt", text: "WORKSPACE: open site/index.html as Demo" },
-    { seq: 2, kind: "message", sender: "claude", text: "WORKSPACE: open site/index.html" },
+    { seq: 1, ts: 100, kind: "message", sender: "gpt", text: "WORKSPACE: open site/index.html as Demo" },
+    { seq: 2, ts: 200, kind: "message", sender: "claude", text: "WORKSPACE: update site/index.html" },
     { seq: 3, kind: "message", sender: "human", text: "Looks good" },
   ];
   const first = applyWorkspaceEvents(emptyWorkspaceLayout(), events);
   assert.equal(first.panes.length, 1);
   assert.deepEqual(first.panes[0].owners, ["gpt", "claude"]);
+  assert.equal(first.panes[0].pendingActor, "claude");
   assert.equal(first.lastSeq, 3);
   assert.deepEqual(applyWorkspaceEvents(first, events), first);
+});
+
+test("observed revisions bind AI declarations, human saves, and otherwise say external", () => {
+  let layout = applyWorkspaceEvents(emptyWorkspaceLayout(), [
+    { seq: 1, ts: 100, kind: "message", sender: "gpt", text: "WORKSPACE: open book.md" },
+  ]);
+  layout = observeWorkspaceRevision(layout, "book.md", "rev-1", 150);
+  assert.equal(layout.panes[0].lastActor, "gpt");
+  assert.equal(layout.panes[0].lastChangedAt, 100);
+
+  layout = observeWorkspaceRevision(layout, "book.md", "rev-2", 300);
+  assert.equal(layout.panes[0].lastActor, "external");
+  assert.equal(layout.panes[0].lastChangedAt, 300);
+
+  layout = recordWorkspaceRevision(layout, "book.md", "rev-3", "human", 400);
+  assert.equal(layout.panes[0].lastActor, "human");
+  assert.equal(layout.panes[0].fileRevision, "rev-3");
+  assert.ok(layout.panes[0].owners.includes("human"));
+});
+
+test("a declaration arriving after the reader saw the bytes corrects external attribution", () => {
+  let layout = openWorkspacePane(emptyWorkspaceLayout(), "site/index.html", "human");
+  layout = observeWorkspaceRevision(layout, "site/index.html", "rev-1", 100);
+  layout = observeWorkspaceRevision(layout, "site/index.html", "rev-2", 200);
+  assert.equal(layout.panes[0].lastActor, "external");
+  layout = applyWorkspaceEvents(layout, [
+    { seq: 1, ts: 180, kind: "message", sender: "claude", text: "WORKSPACE: update site/index.html" },
+  ]);
+  layout = observeWorkspaceRevision(layout, "site/index.html", "rev-2", 220);
+  assert.equal(layout.panes[0].lastActor, "claude");
+  assert.equal(layout.panes[0].lastChangedAt, 180);
 });
 
 test("human layout changes persist per conversation", () => {
