@@ -5,7 +5,8 @@
 // That stays well inside GitHub's 60 anonymous requests an hour alongside the update checks.
 import { useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { activeReleaseRun, buildProgress, typicalBuildMs, type BuildProgress, type ReleaseJob, type ReleaseRun } from "./release-build.mjs";
+import { noticeBoard } from "./progress-notices.mjs";
+import { activeReleaseRun, buildProgress, buildTimeLeftMs, installerJobs, typicalBuildMs, type BuildProgress, type ReleaseJob, type ReleaseRun } from "./release-build.mjs";
 import { expectedRelease, REPO } from "./updates";
 
 const IDLE_POLL_MS = 10 * 60 * 1000;
@@ -14,6 +15,7 @@ const TICK_MS = 15 * 1000;
 const MIN_GAP_MS = 60 * 1000;
 const TIMEOUT_MS = 15 * 1000;
 const API = `https://api.github.com/repos/${REPO}/actions`;
+const NOTICE_ID = "release-build";
 
 async function getJson(url: string): Promise<unknown> {
   const controller = new AbortController();
@@ -118,9 +120,40 @@ export function ReleaseBuildBadge({ onFinished }: { onFinished?: () => void }) {
   }, [seen]);
 
   const progress: BuildProgress | null = seen ? buildProgress(seen.run, seen.jobs, seen.typicalMs, now) : null;
-  if (!seen || !progress) return null;
   const version = expectedRelease();
   const name = `Consilium ${version ? `v${version.replace(/^v/i, "")}` : "update"}`;
+
+  // The same build as a progress notice, with the time left as a number that counts down. It is
+  // posted when what it says changes, not on every tick, so a finished or failed build leaves
+  // the notices after a few seconds while this emblem stays.
+  const runId = seen?.run.id;
+  const percent = progress?.percent;
+  const stage = progress?.stage;
+  const complete = percent === 100;
+  const leftMinutes = seen && progress && stage !== "failed" && !complete
+    ? Math.ceil((buildTimeLeftMs(seen.run, seen.typicalMs, now) ?? 0) / 60_000) || null
+    : null;
+  const installers = seen ? installerJobs(seen.jobs) : null;
+  const built = installers ? `${installers.done} of ${installers.total} installers built` : "";
+  useEffect(() => {
+    if (percent === undefined || stage === undefined) {
+      noticeBoard.clear(NOTICE_ID);
+      return;
+    }
+    noticeBoard.post({
+      id: NOTICE_ID,
+      label: `Building ${name}`,
+      source: "GitHub",
+      percent,
+      leftMs: leftMinutes === null ? null : leftMinutes * 60_000,
+      state: stage === "failed" ? "failed" : complete ? "done" : "running",
+      detail: stage === "publishing" ? "Publishing the release" : built,
+      href: runId ? `https://github.com/${REPO}/actions/runs/${runId}` : `https://github.com/${REPO}/actions`,
+    });
+  }, [percent, stage, complete, leftMinutes, built, name, runId]);
+  useEffect(() => () => noticeBoard.clear(NOTICE_ID), []);
+
+  if (!seen || !progress) return null;
   const title = progress.stage === "failed"
     ? `${name} release build failed on GitHub: ${progress.label}. Click to open the run.`
     : `${name} is being built on GitHub: ${progress.label}. Click to open the build.`;

@@ -71,6 +71,18 @@ export function installerJobs(jobs) {
 }
 
 /**
+ * Milliseconds a running build has left if it takes as long as recent ones; null when the run has
+ * no start time or has already run longer than that.
+ */
+export function buildTimeLeftMs(run, typicalMs = DEFAULT_BUILD_MS, now = Date.now()) {
+  if (!run || run.status === "completed") return null;
+  const start = ms(run.run_started_at) ?? ms(run.created_at);
+  if (start === null) return null;
+  const left = typicalMs - Math.max(0, now - start);
+  return left > 0 ? left : null;
+}
+
+/**
  * What the emblem shows: { percent, stage, label }, where stage is "building", "publishing" or
  * "failed"; or null when it shouldn't show (no run, or the run turned out to have nothing to build).
  */

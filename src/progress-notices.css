@@ -1,0 +1,68 @@
+/* "Running now": progress notices (ProgressNotices.tsx). The cards sit over the top right of the
+   chat and never take part in its layout, so a notice arriving or leaving moves nothing. Only
+   the cards take the pointer; the gaps between them let clicks through to the chat. */
+.progress-notices {
+  position: fixed;
+  top: 92px;
+  right: 22px;
+  z-index: 28;
+  width: min(300px, calc(100vw - 44px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+.progress-notices-more { align-self: flex-end; font-size: 11px; color: var(--muted); }
+.progress-notice {
+  position: relative;
+  padding: 9px 11px 9px;
+  border-radius: 10px;
+  pointer-events: auto;
+  font-size: 12px;
+  --rv-surface: var(--panel-raised, var(--panel));
+}
+.progress-notice-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.progress-notice-label {
+  flex: 1; min-width: 0; padding: 0; border: 0; background: none; font: inherit; font-weight: 600;
+  color: var(--text); text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+button.progress-notice-label { cursor: pointer; }
+button.progress-notice-label:hover { color: var(--accent); }
+.progress-notice-source {
+  flex: none; max-width: 40%; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px;
+  font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.progress-notice-close {
+  flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: none;
+  color: var(--muted); font-size: 14px; line-height: 1; cursor: pointer;
+}
+.progress-notice-close:hover { color: var(--text); background: color-mix(in srgb, var(--text) 12%, transparent); }
+.progress-notice-close:focus-visible, button.progress-notice-label:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.progress-notice-meter {
+  height: 5px; margin: 8px 0 6px; border-radius: 999px; overflow: hidden;
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+}
+/* The fill is scaled, not resized, so a change of percentage never causes layout. */
+.progress-notice-meter > span {
+  display: block; width: 100%; height: 100%; border-radius: inherit; background: var(--accent);
+  transform-origin: left center; transition: transform 0.6s cubic-bezier(.2, .8, .2, 1);
+}
+.progress-notice-meter-unknown > span { width: 35%; animation: progress-notice-seek 1.4s ease-in-out infinite; }
+@keyframes progress-notice-seek {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(300%); }
+}
+.progress-notice-done .progress-notice-meter > span { background: #22c55e; }
+.progress-notice-failed .progress-notice-meter > span { background: #ef4444; }
+.progress-notice-foot { display: flex; align-items: baseline; gap: 8px; min-width: 0; color: var(--muted); }
+.progress-notice-percent { flex: none; color: var(--text); font-variant-numeric: tabular-nums; }
+.progress-notice-left { flex: none; white-space: nowrap; }
+.progress-notice-done .progress-notice-left { color: #22c55e; }
+.progress-notice-failed .progress-notice-left { color: #ef4444; }
+.progress-notice-detail { flex: 1; min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  .progress-notice-meter > span { transition: none; }
+  .progress-notice-meter-unknown > span { animation: none; width: 100%; opacity: 0.45; }
+}
+[data-effects="off"] .progress-notice-meter > span { transition: none; }
+[data-effects="off"] .progress-notice-meter-unknown > span { animation: none; width: 100%; opacity: 0.45; }

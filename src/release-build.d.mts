@@ -18,4 +18,5 @@ export function activeReleaseRun(runs: ReleaseRun[] | null | undefined): Release
 export function typicalBuildMs(runs: ReleaseRun[] | null | undefined): number;
 export function jobFraction(job: ReleaseJob | null | undefined): number;
 export function installerJobs(jobs: ReleaseJob[] | null | undefined): { total: number; done: number; failed: boolean; builds: ReleaseJob[] } | null;
+export function buildTimeLeftMs(run: ReleaseRun | null | undefined, typicalMs?: number, now?: number): number | null;
 export function buildProgress(run: ReleaseRun | null, jobs: ReleaseJob[] | null | undefined, typicalMs?: number, now?: number): BuildProgress | null;

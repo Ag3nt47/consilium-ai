@@ -72,3 +72,14 @@ test("no emblem when nothing will be built", () => {
   assert.ok(buildProgress(live, [job("prepare", "in_progress", null, steps(2, 6))]));
   assert.equal(buildProgress(null, null), null);
 });
+
+test("the time a running build has left is a number, and absent once it is over or overdue", async () => {
+  const { buildTimeLeftMs } = await import("../src/release-build.mjs");
+  const start = Date.parse("2026-12-22T21:43:00Z");
+  const run = { status: "in_progress", run_started_at: "2026-12-22T21:43:00Z" };
+  assert.equal(buildTimeLeftMs(run, 30 * 60_000, start + 20 * 60_000), 10 * 60_000);
+  assert.equal(buildTimeLeftMs(run, 30 * 60_000, start + 31 * 60_000), null, "longer than recent builds: no estimate");
+  assert.equal(buildTimeLeftMs({ status: "completed", run_started_at: "2026-12-22T21:43:00Z" }, 30 * 60_000, start), null);
+  assert.equal(buildTimeLeftMs({ status: "in_progress" }, 30 * 60_000, start), null, "no start time");
+  assert.equal(buildTimeLeftMs(null), null);
+});

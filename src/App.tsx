@@ -9,6 +9,8 @@ import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } f
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
 import { rememberCardHeights } from "./card-height-memory.mjs";
+import { ProgressNotices } from "./ProgressNotices";
+import { noticesFromActivity, noticesFromMessages } from "./progress-notices.mjs";
 import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatGlideStep, chatMotionEnabled, chatScrollBehavior, jumpToLatestShown, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { keepSame, sameProps } from "./same-content.mjs";
@@ -3827,6 +3829,13 @@ export default function App() {
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
   const progressPeers = linkStatus?.enabled ? linkStatus.peers : [];
   const localProgress = getProgressEntries(current, turn, activities);
+  // Running things to show in the "Running now" box: PROGRESS: lines in this conversation and
+  // the plans its working AIs have reported.
+  const progressNotices = useMemo(() => {
+    const nameOf = (id: string) => senderName(id, agents);
+    const working = Object.values(activities).filter((activity) => activity.conversation === current);
+    return [...noticesFromMessages(events, nameOf), ...noticesFromActivity(working, nameOf)];
+  }, [events, activities, agents, current]);
   const peerProgress = getPeerProgressEntries(current, progressPeers);
   const hasProgress = busy || peerProgress.length > 0;
   const hasReportedProgress = localProgress.some((entry) => entry.percent !== null)
@@ -7761,6 +7770,7 @@ export default function App() {
           </div>
         </div>
       )}
+      <ProgressNotices notices={progressNotices} />
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
