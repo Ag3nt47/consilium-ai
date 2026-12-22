@@ -4774,6 +4774,8 @@ mod tests {
 
     #[test]
     fn replayed_workspace_transfer_cleans_chunks_without_reopening_the_pane() {
+        // This test opens a linked preview, which the default-project test would revoke.
+        let _serial = crate::project_workspace::isolated_roots();
         let root = std::env::temp_dir().join(format!(
             "peer-workspace-replay-{}",
             uuid::Uuid::new_v4()
