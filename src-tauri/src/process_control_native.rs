@@ -999,29 +999,23 @@ mod platform {
 /// On Linux `spawn` can return once the child has its new memory map but before the kernel
 /// gives it the new executable's name. A test that observes it in that gap records the old
 /// name, so every later identity check correctly reports a changed process. Wait it out.
-#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+/// Systems without `/proc/PID/comm` have no such gap and return at once.
+#[cfg(test)]
 pub(crate) fn wait_for_exec(pid: u32, image: &std::path::Path) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        // The kernel keeps at most 15 bytes of the executable's file name.
-        let name = image.file_name().unwrap().as_bytes();
-        let expected = &name[..name.len().min(15)];
-        let until = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let comm = std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
-            if comm.strip_suffix(b"\n").unwrap_or(&comm) == expected {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < until,
-                "the test-owned child never took its executable's name"
-            );
-            std::thread::sleep(Duration::from_millis(1));
+    let name = image.file_name().unwrap().to_str().unwrap();
+    // The kernel keeps at most 15 bytes of the executable's file name.
+    let expected = &name.as_bytes()[..name.len().min(15)];
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(comm) = std::fs::read(format!("/proc/{pid}/comm")) {
+        if comm.strip_suffix(b"\n").unwrap_or(&comm) == expected {
+            return;
         }
+        assert!(
+            std::time::Instant::now() < until,
+            "the test-owned child never took its executable's name"
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (pid, image);
 }
 
 #[cfg(test)]
