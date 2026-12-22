@@ -12,9 +12,13 @@ test("only the human's own messages get a delete button", () => {
 });
 
 test("deleting takes a second click before anything is removed", () => {
-  const handler = app.slice(app.indexOf('className={`msg-delete'), app.indexOf("</button>", app.indexOf('className={`msg-delete')));
+  const button = app.slice(app.indexOf('className={`msg-delete'), app.indexOf("</button>", app.indexOf('className={`msg-delete')));
+  assert.match(button, /onClick=\{\(\) => deleteMessage\(e\)\}/);
+  assert.match(app, /deleteMessage=\{rowDelete\}/);
+  const handler = app.slice(app.indexOf("const rowDelete = useLatestCallback("), app.indexOf("\n  });", app.indexOf("const rowDelete = useLatestCallback(")));
   assert.match(handler, /if \(armedDelete !== e\.id\) \{ setArmedDelete\(e\.id\); return; \}/);
   assert.ok(handler.indexOf("setArmedDelete(e.id)") < handler.indexOf("api.removeMessage"));
+  assert.ok(handler.includes("api.removeMessage"));
 });
 
 test("the button reaches the registered backend command", () => {

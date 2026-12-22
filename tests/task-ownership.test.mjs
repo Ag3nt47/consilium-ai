@@ -51,7 +51,8 @@ test("nothing is shown when no AI is working or no human message exists", () => 
 test("the transcript draws ownership from receipts under every message that has it", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /taskOwnership\(events, thinkingKey \? thinkingKey\.split\(","\) : \[\]\)/);
-  assert.match(app, /e\.sender === "human" && busy && ownershipByMessage\.has\(e\.id\)/);
+  assert.match(app, /ownership=\{busy \? ownershipByMessage\.get\(e\.id\) : undefined\}/);
+  assert.match(app, /e\.sender === "human" && ownership && \(\s*<TaskOwnership ids=\{ownership\.working\} queued=\{ownership\.queued\}/);
   assert.match(app, /<span>takes this next<\/span>/);
   assert.doesNotMatch(app, /latestHumanMessage/);
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
