@@ -2863,7 +2863,98 @@ fn destructive_command(command: &str) -> bool {
 /// The first shell segment that trips the brake, so the stop message can name it even when the
 /// full command is longer than the activity-detail limit.
 fn destructive_part(command: &str) -> Option<String> {
-    shell_segments(command).into_iter().find(|segment| destructive_segment(segment.clone()))
+    shell_segments(&without_inert_heredocs(command))
+        .into_iter()
+        .find(|segment| destructive_segment(segment.clone()))
+}
+
+/// Drops here-document bodies that are only data or another language's source, so a Python line
+/// such as `"format", "version"` isn't read as the `format` command. Anything uncertain is kept
+/// and scanned: a body with command substitution, an unknown reader, a missing end marker, or a
+/// command that also names a shell which could run the body.
+fn without_inert_heredocs(command: &str) -> String {
+    const READERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "cat", "tee", "git", "gh"];
+    const SHELLS: &[&str] = &[
+        "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "source", ".", "eval",
+        "exec", "xargs", "ssh", "chmod",
+    ];
+    let lines: Vec<&str> = command.split('\n').collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped = false;
+    let mut quote = None;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        kept.push(line);
+        index += 1;
+        let Some((reader, marker, literal, tabs)) = heredoc_start(line, &mut quote) else { continue };
+        if !READERS.contains(&reader.as_str()) {
+            continue;
+        }
+        let ends = |line: &&str| {
+            let line = line.trim_end_matches('\r');
+            (if tabs { line.trim_start_matches('\t') } else { line }) == marker
+        };
+        let Some(length) = lines[index..].iter().position(ends) else { continue };
+        let body = &lines[index..index + length];
+        if !literal && body.iter().any(|line| line.contains("$(") || line.contains('`')) {
+            continue;
+        }
+        index += length + 1;
+        dropped = true;
+    }
+    let outside = kept.join("\n");
+    let names_shell = outside
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`' | '\'' | '"'))
+        .any(|word| SHELLS.contains(&word.rsplit('/').next().unwrap_or(word)));
+    if dropped && !names_shell { outside } else { command.to_string() }
+}
+
+/// The reading program, end marker, whether the marker is quoted (no expansion) and whether tabs
+/// are stripped, when this line opens exactly one here-document. `quote` carries across lines.
+fn heredoc_start(line: &str, quote: &mut Option<char>) -> Option<(String, String, bool, bool)> {
+    let mut starts = Vec::new();
+    let mut segment = 0;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if let Some(open) = *quote {
+            if ch == open {
+                *quote = None;
+            } else if ch == '\\' && open == '"' {
+                chars.next();
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => *quote = Some(ch),
+            '\\' => {
+                chars.next();
+            }
+            ';' | '|' | '&' => segment = at + 1,
+            '<' if line[at..].starts_with("<<") => {
+                let mut width = 0;
+                while chars.peek().is_some_and(|(_, next)| *next == '<') {
+                    chars.next();
+                    width += 1;
+                }
+                if width == 1 {
+                    starts.push((segment, at));
+                }
+            }
+            _ => {}
+        }
+    }
+    let [(segment, at)] = starts[..] else { return None };
+    let reader = line[segment..at].split_whitespace().next()?;
+    let reader = reader.rsplit('/').next().unwrap_or(reader).to_string();
+    let after = &line[at + 2..];
+    let tabs = after.starts_with('-');
+    let after = after.strip_prefix('-').unwrap_or(after).trim_start();
+    let (marker, literal) = match after.chars().next()? {
+        mark @ ('\'' | '"') => (after[1..].split(mark).next()?, true),
+        _ => (after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?, false),
+    };
+    (!marker.is_empty()).then(|| (reader, marker.to_string(), literal, tabs))
 }
 
 fn shell_segments(command: &str) -> Vec<String> {
@@ -3435,10 +3526,30 @@ fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> 
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
-    if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
-        return Err(claude_denial_message(access, denials));
-    }
     let text = result["result"].as_str().unwrap_or_default().to_string();
+    if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
+        let note = claude_denial_message(access, denials);
+        // A blocked file read doesn't make the rest of the answer unsafe, so keep that answer
+        // with a note. Any other denied tool, an error, or a reply with command boxes (which could
+        // retry the denied action through the human's terminal) still discards the reply.
+        let only_reads = denials.iter().all(|denial| {
+            matches!(denial["tool_name"].as_str(), Some("Read" | "Grep" | "Glob"))
+        });
+        // A cloud review must be exactly one decision line, so a note would make it unreadable. The
+        // decision goes through the engine's own checks; nothing here ran the denied tool.
+        if only_reads
+            && result["is_error"].as_bool() != Some(true)
+            && matches!(access, Access::Chat | Access::Read)
+            && crate::cloud_review::is_plain_decision(&text)
+        {
+            return Ok(text);
+        }
+        let has_command_box = text.contains("```") || text.contains("~~~");
+        if only_reads && result["is_error"].as_bool() != Some(true) && !text.trim().is_empty() && !has_command_box {
+            return Ok(format!("{note}\n\n{text}"));
+        }
+        return Err(note);
+    }
     if result["is_error"].as_bool() == Some(true) {
         return Err(tail(if text.is_empty() { stderr } else { &text }));
     }
@@ -3838,6 +3949,50 @@ mod plan_tests {
         ] {
             assert!(!destructive_command(command), "should allow: {command}");
         }
+    }
+
+    #[test]
+    fn destructive_guard_ignores_heredoc_data_but_not_shell_input() {
+        for command in [
+            "python3 - <<'PY'\nFIELDS = (\n    \"format\", \"version\",\n)\nformat = 1\nPY",
+            "cd x && git worktree add -q ../y -b z && cat > y.py <<'EOF'\nformat = 'json'\nEOF\ngit status",
+            "cat > notes.md <<EOF\ngit reset --hard\nEOF",
+            "git commit -F - <<-'END'\n\tshutdown handling\n\tEND",
+        ] {
+            assert!(!destructive_command(command), "should allow: {command}");
+        }
+        for command in [
+            "bash <<'EOF'\nrm -rf /\nEOF",
+            "/bin/sh -s <<EOF\nrm -rf ~\nEOF",
+            "ssh host <<'EOF'\nshutdown now\nEOF",
+            "cat <<'EOF' | bash\nrm -rf /\nEOF",
+            "cat > x.sh <<'EOF'\nrm -rf /\nEOF\nbash x.sh",
+            "cat > x <<'EOF'\nrm -rf /\nEOF\nchmod +x x && ./x",
+            "cat <<EOF\n$(\nrm -rf /\n)\nEOF",
+            "cat <<'EOF'\ntext\nEOF\nrm -rf /",
+            "cat <<'EOF'\nrm -rf /",
+            "echo \"cat <<'E'\"\nrm -rf /\nE",
+        ] {
+            assert!(destructive_command(command), "should block: {command}");
+        }
+    }
+
+    #[test]
+    fn a_denied_read_keeps_a_cloud_review_decision_intact() {
+        let reply = |text: &str, tool: &str, access| {
+            let out = serde_json::json!({
+                "type": "result", "is_error": false, "result": text,
+                "permission_denials": [{"tool_name": tool}],
+            })
+            .to_string();
+            claude_reply(&out, "", true, access)
+        };
+        let deny = r#"LOCAL_REVIEW: {"action":"deny","reason":"off task","code":null}"#;
+        assert_eq!(reply(deny, "Read", Access::Read).unwrap(), deny);
+        assert!(reply(deny, "Bash", Access::Read).is_err());
+        // A rewritten command could retry what was denied, so it keeps the note and stays inert.
+        let edit = r#"LOCAL_REVIEW: {"action":"edit","reason":"narrower","code":"cat x"}"#;
+        assert_ne!(reply(edit, "Read", Access::Read).unwrap(), edit);
     }
 
     #[test]
@@ -5344,6 +5499,18 @@ printf 'done' > "$out""#
             go(&p, Kind::ClaudeCode, Access::Edit, None, "s").await.unwrap_err(),
             "Claude Code denied a tool call. Access mode is Chat. Denied tools include Write.",
         );
+        // A denied file read keeps the answer, with a note naming the denial.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"Answer without the file","permission_denials":[{"tool_name":"Read"}]}'"#);
+        assert_eq!(
+            go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap(),
+            "Claude Code denied a tool call. Access mode is Chat. Denied tools include Read.\n\nAnswer without the file",
+        );
+        // ...but not when the answer carries a command box: that could retry the read another way.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"```powershell\\nGet-Content x\\n```","permission_denials":[{"tool_name":"Read"}]}'"#);
+        assert!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.is_err());
+        // ...nor when a read and a write were both denied.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"Partial","permission_denials":[{"tool_name":"Read"},{"tool_name":"Write"}]}'"#);
+        assert!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.is_err());
     }
 
     #[tokio::test]
