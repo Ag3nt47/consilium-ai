@@ -18,6 +18,7 @@ import { wifiColor, wifiDetail, wifiLabel } from "./wifi-strength.mjs";
 import { createAgentReadyScheduler } from "./usage-ready-refresh.mjs";
 import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-status";
 import { observeSidebarFit } from "./sidebar-fit.mjs";
+import { councilFocus, followCouncilFocus } from "./council-focus.mjs";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
@@ -1834,6 +1835,23 @@ function useSidebarFit(ref: { current: HTMLElement | null }) {
     const el = ref.current;
     if (el) return observeSidebarFit(el);
   }, [ref]);
+}
+
+/** Rests the council list on the card for `id`; `layout` changes when the cards themselves do. */
+function useCouncilFocus(ref: { current: HTMLElement | null }, id: string | null, glide: boolean, layout: string) {
+  const follower = useRef<{ element: HTMLElement; follow: ReturnType<typeof followCouncilFocus> } | null>(null);
+  useEffect(() => {
+    const element = ref.current;
+    if (follower.current?.element !== element) {
+      follower.current?.follow.stop();
+      follower.current = element ? { element, follow: followCouncilFocus(element) } : null;
+    }
+    follower.current?.follow.rest(id, glide);
+  }, [ref, id, glide, layout]);
+  useEffect(() => () => {
+    follower.current?.follow.stop();
+    follower.current = null;
+  }, []);
 }
 
 function measureSlotContentHeight(slot: HTMLElement): number {
@@ -5190,6 +5208,15 @@ export default function App() {
 
   const sidebarRef = useRef<HTMLElement | null>(null);
   useSidebarFit(sidebarRef);
+  // The council list rests on the top-most AI that is working, or else on the top-most one that
+  // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
+  const councilListRef = useRef<HTMLDivElement | null>(null);
+  const councilFocusId = councilFocus(members.map((a) => ({
+    id: a.id,
+    working: busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id)),
+    resting: !a.available || isExhausted(a) || isLocalOffline(a) || offHere.includes(a.id),
+  })));
+  useCouncilFocus(councilListRef, councilFocusId, prefs.effects && !reducedMotion, members.map((a) => a.id).join(","));
 
   const filteredCommands = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
@@ -5265,7 +5292,7 @@ export default function App() {
               </button>
             </span>
           </div>
-          <div className={`agent-list${members.length >= 5 ? " scrolls" : ""}`}>
+          <div className={`agent-list${members.length >= 5 ? " scrolls" : ""}`} ref={councilListRef}>
           {members.map((a) => {
             const isWorking = busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id));
             const activity = activities[a.id];
@@ -5279,7 +5306,7 @@ export default function App() {
             const off = offHere.includes(a.id);
             const localPosition = localAiPositions.get(a.id);
             return (
-              <div key={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
+              <div key={a.id} data-council-member={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
                 <AgentDot
                   agent={a}
                   onSetup={setupAgent}
