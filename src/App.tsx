@@ -2937,7 +2937,12 @@ export default function App() {
     cardHeights.current?.stop();
     cardHeights.current = list ? { list, stop: rememberCardHeights(list) } : null;
   });
-  useEffect(() => () => cardHeights.current?.stop(), []);
+  // Forgetting the list here matters: React's strict mode runs this cleanup and then the effect
+  // above again, and that effect starts recording only for a list it is not already holding.
+  useEffect(() => () => {
+    cardHeights.current?.stop();
+    cardHeights.current = null;
+  }, []);
   const thinkingSlotRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const followTarget = useRef<{ end: number; smooth: boolean; requestedAt: number } | null>(null);

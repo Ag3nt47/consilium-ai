@@ -92,4 +92,7 @@ test("the chat list records its cards' heights", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /import \{ rememberCardHeights \} from "\.\/card-height-memory\.mjs";/);
   assert.match(app, /rememberCardHeights\(list\)/);
+  // Strict mode runs the cleanup and then the effects again; a cleanup that stopped recording but
+  // kept the list would leave the restarted effect believing it was still recording.
+  assert.match(app, /cardHeights\.current\?\.stop\(\);\s+cardHeights\.current = null;/);
 });
