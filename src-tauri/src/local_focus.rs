@@ -1033,21 +1033,21 @@ fn request_key(request: &str) -> String {
     body.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_lowercase()
 }
 
-/// Drop a local model's REQUEST lines that repeat one the human (or a cloud reviewer) already
-/// approved or denied, so a local model cannot put the same decided question back in the tray.
+/// Drop a local model's REQUEST lines that repeat one already asked, approved or denied in this
+/// chat, or asked earlier in the same reply, so the same question cannot fill the tray.
 pub(crate) fn hold_decided_local_requests(local: bool, reply: &str, events: &[Event]) -> Option<(String, usize)> {
     if !local { return None; }
-    let decided: HashSet<String> = events.iter()
-        .filter(|event| event.sender == "human" && event.kind == "message")
-        .filter_map(|event| {
+    let mut seen: HashSet<String> = HashSet::new();
+    for event in events.iter().filter(|event| event.kind == "message") {
+        if event.sender == "human" {
             let text = event.text.lines().next().unwrap_or_default();
-            store::strip_prefix_ignore_ascii_case(text, "Denied:")
-                .or_else(|| store::strip_prefix_ignore_ascii_case(text, "Approved:"))
-                .map(request_key)
-        })
-        .filter(|key| !key.is_empty())
-        .collect();
-    if decided.is_empty() { return None; }
+            let decided = store::strip_prefix_ignore_ascii_case(text, "Denied:")
+                .or_else(|| store::strip_prefix_ignore_ascii_case(text, "Approved:"));
+            seen.extend(decided.map(request_key));
+        } else {
+            seen.extend(store::requests_in(&event.text).iter().map(|request| request_key(request)));
+        }
+    }
     let mut fenced = false;
     let mut held = 0;
     let mut out = String::new();
@@ -1057,7 +1057,7 @@ pub(crate) fn hold_decided_local_requests(local: bool, reply: &str, events: &[Ev
         } else if runcmd::fenced_block_start(line).is_some() {
             fenced = true;
         } else if let Some(request) = store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:") {
-            if decided.contains(&request_key(request)) {
+            if !seen.insert(request_key(request)) {
                 held += 1;
                 continue;
             }
@@ -1949,16 +1949,22 @@ mod tests {
         assert_eq!(kept, "REQUEST: May I run `ls` for #7?\n```text\nREQUEST: Is #4401 blocked?\n```\n");
         assert!(hold_decided_local_requests(false, reply, &events).is_none());
         assert!(hold_decided_local_requests(true, "REQUEST: Run #9?", &events).is_none());
+
+        // A question still waiting for an answer, or asked twice in one reply, is held too.
+        let asked = vec![ev("q1", "qwen", "REQUEST: May I run `cargo test` for #12?")];
+        let reply = "REQUEST: [HUMAN_ONLY] may I run `cargo test` for #12\nREQUEST: Run #9?\nREQUEST: run #9\n";
+        let (kept, count) = hold_decided_local_requests(true, reply, &asked).unwrap();
+        assert_eq!((kept.as_str(), count), ("REQUEST: Run #9?\n", 2));
     }
 
     #[test]
     fn a_bare_request_in_a_runnable_shell_fence_holds_the_entire_fence() {
-        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test?";
+        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test for #12?";
         let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
         assert_eq!(count, 1);
-        assert_eq!(kept, "Before.\nREQUEST: May I run the test?");
+        assert_eq!(kept, "Before.\nREQUEST: May I run the test for #12?");
         assert!(runcmd::fenced_blocks(&kept).is_empty());
-        assert_eq!(store::requests_in(&kept), vec!["May I run the test?"]);
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test for #12?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
     }
 

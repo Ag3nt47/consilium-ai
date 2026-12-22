@@ -1486,6 +1486,11 @@ fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, usize) 
     )
 }
 
+/// True when a reply is just "IDLE" (a local AI has no assigned work it can do).
+pub fn is_idle(text: &str) -> bool {
+    text.trim().trim_end_matches('.').eq_ignore_ascii_case("idle")
+}
+
 /// True when a reply is just "PASS" (nothing to add in a discussion round).
 pub fn is_pass(text: &str) -> bool {
     text.trim().trim_end_matches('.').eq_ignore_ascii_case("pass")
