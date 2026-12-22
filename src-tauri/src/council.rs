@@ -2034,15 +2034,17 @@ mod tests {
         let (store, c) = setup();
         let mut host = fake(|_, _, _| Ok("IDLE".into()));
         host.locals = vec![local];
+        host.installed.extend([local.id]);
         host.usage = Some(usage);
-        let events = go(&store, &c, Arc::new(host), &["localidle"], 1, Arc::new(Bench::new())).await;
+        let events = go_with_members(&store, &c, Arc::new(host), &["localidle"], &["localidle"], 1, Arc::new(Bench::new())).await;
         assert!(!events.iter().any(|e| e.sender == "localidle" && (e.kind == "message" || e.kind == "system" || e.kind == "error")));
         assert!(events.iter().any(|e| e.sender == "localidle" && e.kind == "seen" && e.usage == Some(usage)));
 
         let (store, c) = setup();
         let mut host = fake(|_, _, _| Ok("IDLE until #12 is unblocked".into()));
         host.locals = vec![local];
-        let events = go(&store, &c, Arc::new(host), &["localidle"], 1, Arc::new(Bench::new())).await;
+        host.installed.extend([local.id]);
+        let events = go_with_members(&store, &c, Arc::new(host), &["localidle"], &["localidle"], 1, Arc::new(Bench::new())).await;
         assert_eq!(said(&events), vec![("localidle".into(), "IDLE until #12 is unblocked".into())]);
 
         let (store, c) = setup();

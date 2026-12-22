@@ -6054,8 +6054,8 @@ mod tests {
         }
         let events = app.store.load(&conv).unwrap();
         let replies: Vec<_> = events.iter().filter(|e| e.kind == "message" && e.via.is_none() && e.sender != "human").collect();
-        assert_eq!(replies.len(), 3, "each permitted linked turn gets one fresh answer");
-        assert!(replies.iter().all(|e| e.sender == "gpt"), "only the addressed local AI answers");
+        assert_eq!(replies.len(), 3, "each permitted linked turn gets one fresh answer: {:?}", replies.iter().map(|e| (&e.sender, &e.text)).collect::<Vec<_>>());
+        assert!(replies.iter().all(|e| e.sender == "gpt"), "only the addressed local AI answers: {:?}", replies.iter().map(|e| (&e.sender, &e.text)).collect::<Vec<_>>());
         let remote = app.store.append_imported(
             &conv, "claude", "message", vec![], "@gpt-windows-pc over the loop limit", Some("MacBook".into()), None,
         ).unwrap();
