@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.87
 
 - The council list is divided into Cloud AIs and Local AIs. The Local AIs divider has a green Turn on and a red Turn off for all of them. Turn on starts each local AI in the council with its model server, the favourite first and then down the saved order; one that cannot start (not enough memory, no launcher, a server that does not answer) is left off and the next is tried, and no model that is already on is stopped to make room. Turn off ends the local AIs' answers in progress, turns them all off and stops the model servers Consilium started, which releases their memory; pressed during a Turn on, it cancels the rest.
 - Delete All no longer fails on a computer with more conversations than its open-file limit (256 for a macOS app). Deletion held one lock file open per conversation, so a long-lived profile reported "stop every running conversation before deleting them all" on every attempt; the deletion was then never sent to linked computers, and a linked computer in that state could never apply one it received.
