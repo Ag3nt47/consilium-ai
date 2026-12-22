@@ -182,7 +182,8 @@ async fn sample(engine: &Engine, skip_if_fresh: bool) -> Snapshot {
 
 /// Refreshes in the background if the saved reading is old, so the next turn's AIs see fresh numbers.
 pub fn refresh_if_stale(engine: &std::sync::Arc<Engine>) {
-    if now_ms().saturating_sub(load(&engine.data).at) < STALE_MS {
+    // Tests use stand-in AIs. A real reading of this computer's plans (an AI at 0%) would bench them.
+    if cfg!(test) || now_ms().saturating_sub(load(&engine.data).at) < STALE_MS {
         return;
     }
     let e = engine.clone();
