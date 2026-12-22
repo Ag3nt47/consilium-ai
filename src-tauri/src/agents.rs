@@ -2876,7 +2876,7 @@ fn without_inert_heredocs(command: &str) -> String {
     const READERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "cat", "tee", "git", "gh"];
     const SHELLS: &[&str] = &[
         "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "source", ".", "eval",
-        "exec", "xargs", "ssh", "chmod",
+        "exec", "xargs", "ssh", "chmod", "tcsh", "csh", "ash", "busybox", "$SHELL", "${SHELL}",
     ];
     let lines: Vec<&str> = command.split('\n').collect();
     let mut kept: Vec<&str> = Vec::new();
@@ -3061,10 +3061,15 @@ fn destructive_segment(segment: String) -> bool {
         // One ordinary word decides these, and the same word opens lines of prose, data and other
         // languages' source (`format = 1`, `"format", "version"`, `shutdown the server first`).
         "mkfs" | "fdisk" => invoked_as_command(&raw[start..]),
-        "format" => invoked_as_command(&raw[start..]) && args.iter().any(|a| windows_volume(a)),
+        "format" => {
+            invoked_as_command(&raw[start..])
+                && args.iter().any(|a| {
+                    windows_volume(a) || matches!(a.as_str(), "/q" | "/y" | "/x") || a.starts_with("/fs:")
+                })
+        }
         "shutdown" | "reboot" | "halt" | "poweroff" => {
             invoked_as_command(&raw[start..])
-                && (args.is_empty()
+                && (args.first().is_none_or(|a| ends_arguments(a))
                     || args.iter().any(|a| a.len() > 1 && a.starts_with(['-', '/']))
                     || shutdown_time(&args[0]))
         }
@@ -3096,6 +3101,12 @@ fn invoked_as_command(words: &[&str]) -> bool {
         *next == ":" || (next.contains('=') && next.chars().all(|c| c.is_ascii_punctuation()))
     });
     !assigned && !program.ends_with([',', ':']) && !program.contains(['=', '('])
+}
+
+/// Shell syntax after the last argument: `reboot &`, `reboot >/dev/null`, `reboot 2>&1`,
+/// `poweroff | cat`, `reboot # now`. The program still runs without arguments.
+fn ends_arguments(word: &str) -> bool {
+    word.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['&', '|', '>', '<', '#'])
 }
 
 /// A drive (`d:`, `d:\`), a folder a volume is mounted on (`c:\mount`) or a volume name
@@ -4067,6 +4078,15 @@ mod plan_tests {
             "halt -p",
             "poweroff",
             "\"shutdown\" -r now",
+            "reboot &",
+            "sudo reboot >/dev/null 2>&1 &",
+            "reboot 2>&1",
+            "poweroff | cat",
+            "reboot # now",
+            "format $drive /q",
+            "format %1 /fs:ntfs",
+            "cat > x <<'EOF'\nrm -rf /\nEOF\ntcsh x",
+            "cat > x <<'EOF'\nrm -rf /\nEOF\n\"$SHELL\" x",
             "cat > x.sh <<'EOF'\nshutdown -h now\nEOF\nbash x.sh",
         ] {
             assert!(destructive_command(command), "should block: {command}");
