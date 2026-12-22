@@ -4214,6 +4214,22 @@ fn bounded_ip_endpoints(mut ipv4: Vec<String>, mut ipv6: Vec<String>, limit: usi
 }
 
 fn bind_ipv6_listener(port: u16) -> std::io::Result<TcpListener> {
+    // A child process being started briefly holds a copy of every open socket, so a port this app
+    // has just closed can stay busy for some milliseconds. Giving up at once would leave the link
+    // without IPv6 until its next restart.
+    let mut tries = 0;
+    loop {
+        match try_bind_ipv6_listener(port) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 15 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn try_bind_ipv6_listener(port: u16) -> std::io::Result<TcpListener> {
     let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
     socket.set_only_v6(true)?;
     // std's IPv4 listener already does this on Unix. Without it, a restart fails to rebind while an
