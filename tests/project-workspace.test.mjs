@@ -22,7 +22,7 @@ const config = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.
 const prompt = readFileSync(new URL("../src-tauri/src/prompt.rs", import.meta.url), "utf8");
 
 test("project workspace stays hidden until a project conversation has an open pane", () => {
-  assert.match(app, /current && projectWorkspaceRoot && projectWorkspace\.layout\.panes\.length/);
+  assert.match(app, /current && workspaceIsOpen\(projectWorkspace\.layout\) && !projectWorkspace\.layout\.chatOnly/);
   assert.match(app, /conversation-shell\$\{projectWorkspaceVisible \? " with-project-workspace" : ""\}/);
   assert.match(app, /Chat full width/);
 });
