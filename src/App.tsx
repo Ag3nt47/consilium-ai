@@ -111,6 +111,7 @@ import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
+import { autoRunBoxPlace } from "./autorun-box.mjs";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
 import { explainabilityRow } from "./explainability-rows.mjs";
@@ -4571,7 +4572,11 @@ export default function App() {
   // hidden, so switching into an auto-run chat never flashes the tray open before it minimizes.
   const [chatAutoRunFor, setChatAutoRunFor] = useState<string | null>(null);
   // The box that asked for auto-run, or `{}` when it was asked from the composer with no box waiting.
-  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId?: string; index?: number } | null>(null);
+  // `anchor` is the composer button it was asked from, so the warning can open out of that button.
+  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId?: string; index?: number; anchor?: { right: number; top: number } } | null>(null);
+  const autoRunPlace = autoRunAsk?.anchor
+    ? autoRunBoxPlace(autoRunAsk.anchor, { width: window.innerWidth, height: window.innerHeight })
+    : null;
   useEffect(() => {
     setChatAutoRunState(false);
     setChatAutoRunFor(null);
@@ -6050,7 +6055,18 @@ export default function App() {
           />
         </div>
         {autoRunAsk && (
-          <div className="autorun-overlay" role="dialog" aria-modal="true">
+          <div
+            className={`autorun-overlay${autoRunPlace ? " from-button" : ""}`}
+            role="dialog"
+            aria-modal="true"
+            style={autoRunPlace ? ({
+              "--autorun-right": `${autoRunPlace.right}px`,
+              "--autorun-bottom": `${autoRunPlace.bottom}px`,
+              "--autorun-room": `${autoRunPlace.maxHeight}px`,
+              "--autorun-link": `${autoRunPlace.link ?? 0}px`,
+            } as CSSProperties) : undefined}
+          >
+            <div className={`autorun-root${autoRunPlace && autoRunPlace.link !== null ? " linked" : ""}`}>
             <div className="autorun-dialog">
               <h3>Turn on Auto-run and auto-approve?</h3>
               <p>
@@ -6073,6 +6089,7 @@ export default function App() {
                   {autoRunAsk.eventId !== undefined ? "Turn on and run this box" : "Turn on auto-run"}
                 </button>
               </div>
+            </div>
             </div>
           </div>
         )}
@@ -6328,7 +6345,10 @@ export default function App() {
                 type="button"
                 className="btn small autorun-off"
                 aria-pressed={false}
-                onClick={() => setAutoRunAsk({})}
+                onClick={(event) => {
+                  const button = event.currentTarget.getBoundingClientRect();
+                  setAutoRunAsk({ anchor: { right: button.right, top: button.top } });
+                }}
                 title="Auto-run is off in this chat. Click to turn on automatic eligible commands and ordinary request approvals, after a warning. Local risky commands, Git publishing and branch switches still wait for review."
               >
                 Auto-run / auto-approve off · turn on

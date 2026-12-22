@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The Auto-run warning opens out of its button: a line rises from the button and opens into the box, the way the project chooser's boxes open (Netrunner and Retro '84 themes with effects on). It is still a warning you must answer before Auto-run turns on.
 - Long conversations stay smooth. Message cards that are off screen are no longer laid out or painted, so the chat does the work of the dozen cards in view instead of the hundred or more in the conversation: with 129 cards, one relayout of the chat dropped from 23 to 36 ms to 7 to 9 ms and one restyle from 76 to 96 ms to 22 to 29 ms. Each card keeps its recorded height, so the chat does not jump as cards leave the view. This applies on Windows; macOS and Linux keep drawing every card until their web view supports the clip margin that leaves room for a card's shadow.
 - A new message no longer redraws every message already in the conversation, and text that is typed out catches up after a busy moment instead of falling behind.
 - The "new messages" button no longer flashes while the chat is following along; it appears only after you scroll away from the end.
