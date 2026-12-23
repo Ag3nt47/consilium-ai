@@ -2343,6 +2343,33 @@ async fn project_workspace_preview(
     .map_err(|error| error.to_string())?
 }
 
+/// Saves a copy of an open workspace file where the human chose in the system dialog.
+#[tauri::command]
+async fn project_workspace_export(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    expected_workspace: Option<String>,
+    destination: String,
+) -> Result<(), String> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let destination = std::path::Path::new(&destination);
+        if path.starts_with(project_workspace::LINKED_PREFIX) {
+            return project_workspace::export_linked(&engine.data, &engine.store, &id, &path, destination);
+        }
+        project_workspace::export_scoped(
+            &engine.data, &id, expected_workspace.as_deref().map(std::path::Path::new), &path, destination,
+            || engine.store.meta(&id)?.workspace
+                .or_else(|| engine.config.get().default_workspace)
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// A renderer may receive file bytes only after native navigation isolation attaches to its frame.
 #[tauri::command]
 fn project_workspace_module_guard(name: String) -> serde_json::Value {
@@ -3432,6 +3459,7 @@ pub fn run() {
             project_versions,
             project_tree,
             project_workspace_preview,
+            project_workspace_export,
             project_workspace_save,
             project_workspace_share,
             project_workspace_module_guard,
