@@ -3816,7 +3816,7 @@ button.attachment {
   transform: translateY(-3px);
   transition: none;
 }
-[data-effects="on"]:not([data-performance="eco"]) .chat-card-expansion {
+[data-effects="on"]:not([data-motion="still"]) .chat-card-expansion {
   transition: grid-template-rows 300ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease, transform 260ms ease;
 }
 .chat-card-expansion[data-open="true"] {
@@ -4929,15 +4929,19 @@ button.attachment {
   text-shadow: none !important;
 }
 
-/* Adaptive fail-forward mode: retain every control and message while dropping GPU-heavy polish.
-   The backend selects this only on constrained hardware or sustained high pressure. */
-[data-performance="eco"] *,
-[data-performance="eco"] *::before,
-[data-performance="eco"] *::after {
+/* Constrained hardware does not animate at all. This follows the computer, not the moment: a
+   build that fills the CPU on a healthy computer must not make cards appear without their
+   entrance, or cut one off half way. See performance-mode.mjs. */
+[data-motion="still"] *,
+[data-motion="still"] *::before,
+[data-motion="still"] *::after {
   animation: none !important;
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
 }
+
+/* Adaptive fail-forward mode: retain every control and message while dropping GPU-heavy polish.
+   The app enters it on constrained hardware, or after the load has stayed high for a while. */
 
 [data-performance="eco"] .fx-scanlines {
   display: none !important;
@@ -6476,7 +6480,7 @@ button.attachment {
   transform: translateY(-3px);
   transition: none;
 }
-[data-effects="on"]:not([data-performance="eco"]) .request-tray-expansion {
+[data-effects="on"]:not([data-motion="still"]) .request-tray-expansion {
   transition: grid-template-rows 280ms cubic-bezier(.2, .8, .2, 1), opacity 170ms ease, transform 240ms ease;
 }
 .request-tray-expansion[data-open="true"] {
@@ -7753,6 +7757,14 @@ button.attachment {
   border-radius: 0.35rem;
 }
 
+/* A collapsed box shows that resting the mouse on it will open it. */
+@media (hover: hover) {
+  .command-disclosure:not([open]) > summary:hover {
+    border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+  }
+}
+
 .command-disclosure > summary:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: 2px;
@@ -7815,11 +7827,11 @@ button.attachment {
 .powershell-transfer-result[data-outcome="success"] { color: #4ade80; }
 .powershell-transfer-result[data-outcome="failed"] { color: var(--danger); }
 @media (prefers-reduced-motion: no-preference) {
-  [data-effects="on"]:not([data-performance="eco"]) .powershell-transfer[data-transfer-active="true"] > .powershell-transfer-line {
+  [data-effects="on"]:not([data-motion="still"]) .powershell-transfer[data-transfer-active="true"] > .powershell-transfer-line {
     animation: powershell-transfer-extend 440ms cubic-bezier(.22, .61, .36, 1) both,
       card-anchor-settle 180ms ease-out 440ms forwards;
   }
-  [data-effects="on"]:not([data-performance="eco"]) .powershell-transfer-expansion {
+  [data-effects="on"]:not([data-motion="still"]) .powershell-transfer-expansion {
     transition: grid-template-rows 360ms cubic-bezier(.25, .1, .25, 1), opacity 220ms ease-out;
   }
 }
@@ -7837,7 +7849,7 @@ button.attachment {
     overflow: clip;
     transition: none;
   }
-  [data-effects="on"]:not([data-performance="eco"]) .command-disclosure::details-content {
+  [data-effects="on"]:not([data-motion="still"]) .command-disclosure::details-content {
     transition: block-size 280ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease,
       content-visibility 280ms allow-discrete;
   }
@@ -7867,3 +7879,30 @@ button.attachment {
 .full-screen-controls button:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
 .full-screen-controls button.close:hover { background: #c42b1c; color: #fff; }
 @media (prefers-reduced-motion: no-preference) { .full-screen-controls { transition: transform 0.16s ease, visibility 0.16s; } }
+
+/* A window an AI made asks to read live data (WindowBridge.tsx). It sits over the foot of
+   that window, so it is plain which window is asking. */
+.window-bridge-ask {
+  position: absolute;
+  z-index: 3;
+  inset: auto 8px 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel) 96%, transparent);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  font-size: 12px;
+}
+
+.window-bridge-ask > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.window-bridge-ask > button {
+  flex: none;
+}

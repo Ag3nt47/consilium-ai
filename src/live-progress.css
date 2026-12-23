@@ -1,13 +1,7 @@
-/* The "running now" box: a pill under the Tasks button that opens downwards, away from the
-   composer and new requests. Every dialog (z-index 20 and up) covers it. */
+/* The surface of a status box: Consilium's own "running now" list and the boxes AIs draw. Where a
+   box sits is the dock's business (status-box.css); every dialog (z-index 20 and up) covers it. */
 .live-progress {
-  position: fixed;
-  right: 18px;
-  top: 88px;
-  z-index: 15;
-  max-width: min(300px, calc(100vw - 36px));
-  max-height: 50vh;
-  overflow-y: auto;
+  max-width: 100%;
   /* Some themes have see-through panels, and this box floats over text. */
   background: linear-gradient(var(--panel-raised), var(--panel-raised)), var(--bg);
   color: var(--text);
@@ -18,7 +12,7 @@
   animation: live-progress-in 0.25s ease-out;
 }
 
-.live-progress[data-open="true"] { width: 300px; }
+.live-progress[data-open="true"] { width: 100%; }
 
 .live-progress-head {
   display: flex;
@@ -144,8 +138,8 @@
 }
 
 /* With effects on, those two themes open their menus as a line that grows and then unfolds
-   (see chooser-line-up in styles.css). This box hangs under the Tasks button, so its line drops
-   down the right edge and the box unfolds to the left. */
+   (see chooser-line-up in styles.css). A status box is centred over the chat, so its line spreads
+   from the middle of its top edge and the box unfolds downwards. */
 @media (prefers-reduced-motion: no-preference) {
   [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .live-progress {
     animation: live-progress-line-down var(--chooser-line-time, 260ms) var(--chooser-line-ease, ease-out) backwards;
@@ -153,8 +147,8 @@
 }
 
 @keyframes live-progress-line-down {
-  0% { clip-path: inset(0 0 100% calc(100% - 2px)); border-right-color: var(--accent); }
-  45% { clip-path: inset(0 0 0 calc(100% - 2px)); border-right-color: var(--accent); }
+  0% { clip-path: inset(0 50% calc(100% - 2px) 50%); border-top-color: var(--accent); }
+  45% { clip-path: inset(0 0 calc(100% - 2px) 0); border-top-color: var(--accent); }
   100% { clip-path: inset(0); }
 }
 
