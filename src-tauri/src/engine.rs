@@ -3518,7 +3518,11 @@ checking what it would remove (list the folder first), so everything else still 
                 }
                 if let Some((text, count)) = crate::local_focus::hold_bare_local_requests(local, &answer.text) {
                     answer.text = text;
-                    held.push(format!("Consilium held {count} incomplete REQUEST directive(s) from {}. Ask only one specific, necessary yes-or-no question.", agent.name));
+                    held.push(format!("Consilium held {count} REQUEST(s) from {} that name no task number or `quoted` command. Name the #task and the exact action, or reply IDLE.", agent.name));
+                }
+                if let Some((text, count)) = crate::local_focus::hold_decided_local_requests(local, &answer.text, &events) {
+                    answer.text = text;
+                    held.push(format!("Consilium held {count} REQUEST(s) from {} that repeat a question already asked or answered in this chat.", agent.name));
                 }
                 if let Some((text, count)) = crate::local_focus::hold_local_protocol_boxes(local, &answer.text) {
                     answer.text = text;
@@ -4156,11 +4160,11 @@ mod tests {
         assert_eq!(reply.text, one);
         let (reply, _) = ask_named_local_model(&engine, &conv, "LlamaBatch", "llama-test", vec![spam]).await;
         assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty(), "Llama receives the same guard");
-        let ask = "REQUEST: Approve\nREQUEST: May I run the test?";
+        let ask = "REQUEST: Approve\nREQUEST: May I run `cargo test` for #4971?";
         let (reply, _) = ask_named_local_model(&engine, &conv, "LlamaBatch", "llama-test", vec![ask]).await;
-        assert_eq!(crate::store::requests_in(&reply.text), vec!["May I run the test?"]);
+        assert_eq!(crate::store::requests_in(&reply.text), vec!["May I run `cargo test` for #4971?"]);
         let notes = engine.store.load(&conv).unwrap();
-        assert_eq!(notes.iter().filter(|e| e.sender == council::CONSILIUM && e.text.contains("held 1 incomplete REQUEST")).count(), 1);
+        assert_eq!(notes.iter().filter(|e| e.sender == council::CONSILIUM && e.text.contains("held 1 REQUEST(s)")).count(), 1);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6050,8 +6054,8 @@ mod tests {
         }
         let events = app.store.load(&conv).unwrap();
         let replies: Vec<_> = events.iter().filter(|e| e.kind == "message" && e.via.is_none() && e.sender != "human").collect();
-        assert_eq!(replies.len(), 3, "each permitted linked turn gets one fresh answer");
-        assert!(replies.iter().all(|e| e.sender == "gpt"), "only the addressed local AI answers");
+        assert_eq!(replies.len(), 3, "each permitted linked turn gets one fresh answer: {:?}", replies.iter().map(|e| (&e.sender, &e.text)).collect::<Vec<_>>());
+        assert!(replies.iter().all(|e| e.sender == "gpt"), "only the addressed local AI answers: {:?}", replies.iter().map(|e| (&e.sender, &e.text)).collect::<Vec<_>>());
         let remote = app.store.append_imported(
             &conv, "claude", "message", vec![], "@gpt-windows-pc over the loop limit", Some("MacBook".into()), None,
         ).unwrap();

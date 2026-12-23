@@ -7,7 +7,8 @@ const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 test("Ask omits powered-off or starting local models and keeps the routing guard", () => {
   const askStart = app.indexOf('<span className="section-label">Ask</span>');
   const askRow = app.slice(askStart, app.indexOf('<span className="spacer" />', askStart));
-  assert.match(askRow, /members\.filter\(\(a\) => !isLocalOffline\(a\)\)\.map\(\(a\) =>/);
+  assert.match(app, /const askChips = members\.filter\(\(a\) => !isLocalOffline\(a\)\);/);
+  assert.match(askRow, /\{askChips\.map\(\(a\) =>/);
   assert.match(askRow, /isExhausted\(a\) \? " chip-exhausted"/);
   assert.match(askRow, /checked=\{targets\.includes\(a\.id\)\} onChange=\{\(\) => toggleTarget\(a\.id\)\}/);
   assert.match(app, /const localOfflineIds = members\.filter\(isLocalOffline\)/);

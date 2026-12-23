@@ -29,6 +29,16 @@ export function chatAtEnd(element) {
   return element.scrollHeight - element.scrollTop - element.clientHeight <= 4;
 }
 
+/**
+ * Whether the jump-to-latest button belongs on screen: the view is off the newest message and
+ * the chat is not already on its way there.
+ * @param {boolean} atEnd
+ * @param {boolean} following
+ */
+export function jumpToLatestShown(atEnd, following) {
+  return !atEnd && !following;
+}
+
 /** Keep the latest row visible without coupling the DOM helper to React. */
 /**
  * @param {{ scrollHeight: number, scrollTo(options: ScrollToOptions): void }} element

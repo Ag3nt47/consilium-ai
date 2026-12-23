@@ -283,10 +283,19 @@ fn uses_installation(kind: Kind, path: &Path, running: Option<&Path>) -> bool {
     if kind != Kind::ClaudeCode || agent_updates::node_package(path, "@anthropic-ai/claude-code") {
         return true;
     }
-    match (running.and_then(canonical), canonical(path)) {
-        (Some(running), Some(installed)) => running == installed,
-        _ => true,
-    }
+    let (Some(running), Some(installed)) = (running.and_then(canonical), canonical(path)) else {
+        return true;
+    };
+    let (Some(running), Some(installed)) = (running.parent(), installed.parent()) else {
+        return true;
+    };
+    // Versions sit side by side in one folder, so a session on an older one matches too. Windows
+    // keeps the launcher in `.local/bin` and the versions in `.local/share/claude/versions`.
+    running == installed
+        || installed
+            .parent()
+            .and_then(|root| canonical(&root.join("share").join("claude").join("versions")))
+            .is_some_and(|versions| running == versions)
 }
 
 // Independent terminal sessions cannot participate in Consilium's lease. Defer if the
@@ -1031,15 +1040,25 @@ mod tests {
     fn only_programs_from_this_installation_hold_back_a_claude_update() {
         let dir =
             std::env::temp_dir().join(format!("consilium-cli-running-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(dir.join("desktop")).unwrap();
-        let installed = dir.join("claude.exe");
+        let versions = dir.join("share").join("claude").join("versions");
+        for folder in [&dir.join("bin"), &dir.join("desktop"), &versions] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let installed = dir.join("bin").join("claude.exe");
         let desktop = dir.join("desktop").join("claude.exe");
-        fs::write(&installed, b"fixture").unwrap();
-        fs::write(&desktop, b"fixture").unwrap();
+        let (older, newer) = (versions.join("2.1.354"), versions.join("2.1.356"));
+        for file in [&installed, &desktop, &older, &newer] {
+            fs::write(file, b"fixture").unwrap();
+        }
         let blocks = |running| uses_installation(Kind::ClaudeCode, &installed, running);
         assert!(blocks(Some(&installed)));
+        assert!(blocks(Some(&older)), "a version behind the launcher");
         assert!(!blocks(Some(&desktop)));
         assert!(blocks(None));
+        // On macOS and Linux the launcher is a link to the current version.
+        let linked = |running| uses_installation(Kind::ClaudeCode, &newer, running);
+        assert!(linked(Some(&older)), "an older version beside the current one");
+        assert!(!linked(Some(&desktop)));
         assert!(uses_installation(Kind::Codex, &installed, Some(&desktop)));
         fs::remove_dir_all(dir).unwrap();
     }
