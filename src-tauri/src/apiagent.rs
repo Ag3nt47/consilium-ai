@@ -655,7 +655,31 @@ async fn ask_once(
     if !status.is_success() {
         return Err(http_error(name, status, &text));
     }
-    parse_reply(&text).map_err(|e| format!("{name}: {e}"))
+    let (reply, usage) = parse_reply(&text).map_err(|e| format!("{name}: {e}"))?;
+    if generation.is_none() {
+        return Ok((reply, usage));
+    }
+    match without_own_tag(name, &reply) {
+        "" => Err(format!("{name}: empty reply")),
+        kept => Ok((kept.to_string(), usage)),
+    }
+}
+
+/// A local model often copies the transcript's form and opens its reply with its own tag, as
+/// `[Phi]` or `[Phi (MSI-AGENT47)]`. Only that is removed: a reply that opens with someone
+/// else's tag keeps it, so writing as another participant stays visible.
+fn without_own_tag<'a>(name: &str, reply: &'a str) -> &'a str {
+    let whole = reply.trim();
+    let Some((tag, rest)) = whole.strip_prefix('[').and_then(|inner| inner.split_once(']')) else {
+        return whole;
+    };
+    let own = tag == name
+        || tag.strip_prefix(name).is_some_and(|device| device.starts_with(" (") && device.ends_with(')') && !device.contains('\n'));
+    // `[Phi](https://...)` is a link, not a tag.
+    if !own || rest.starts_with('(') {
+        return whole;
+    }
+    rest.strip_prefix(':').unwrap_or(rest).trim_start()
 }
 
 /// Keep cloud/custom-remote request defaults intact; only the local inference path supplies a
@@ -721,6 +745,23 @@ mod tests {
         let cloud = request_body("DeepSeek", "deepseek-chat", "rules", "request", None);
         assert!(cloud.get("stop").is_none());
         assert_eq!(cloud, completion_body("deepseek-chat", "rules", "request", None));
+    }
+
+    #[test]
+    fn a_local_reply_loses_only_its_own_leading_tag() {
+        for (reply, kept) in [
+            ("[Phi] The total is 12.", "The total is 12."),
+            ("\n[Phi (MSI-AGENT47)]\nThe total is 12.", "The total is 12."),
+            ("[Phi]: Done.", "Done."),
+            ("[Phi]", ""),
+            ("No tag here.", "No tag here."),
+            ("[Human] Approved: run it", "[Human] Approved: run it"),
+            ("[Phi Mini] Done.", "[Phi Mini] Done."),
+            ("[Phi](https://example.com) is a model.", "[Phi](https://example.com) is a model."),
+            ("Fixed.\n[Phi] again", "Fixed.\n[Phi] again"),
+        ] {
+            assert_eq!(without_own_tag("Phi", reply), kept, "{reply}");
+        }
     }
 
     #[test]
