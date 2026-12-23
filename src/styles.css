@@ -7847,3 +7847,30 @@ button.attachment {
     opacity: 1;
   }
 }
+
+/* A window an AI made asks to read live data (WindowBridge.tsx). It sits over the foot of
+   that window, so it is plain which window is asking. */
+.window-bridge-ask {
+  position: absolute;
+  z-index: 3;
+  inset: auto 8px 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel) 96%, transparent);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  font-size: 12px;
+}
+
+.window-bridge-ask > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.window-bridge-ask > button {
+  flex: none;
+}

@@ -11,6 +11,8 @@ import {
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const panel = readFileSync(new URL("../src/ProjectWorkspace.tsx", import.meta.url), "utf8");
+// The frame a project's HTML runs in; ProjectWorkspace.tsx gives it the address.
+const bridgedFrame = readFileSync(new URL("../src/WindowBridge.tsx", import.meta.url), "utf8");
 const mermaid = readFileSync(new URL("../src/WorkspaceMermaid.tsx", import.meta.url), "utf8");
 const model = readFileSync(new URL("../src/WorkspaceModel.tsx", import.meta.url), "utf8");
 const moduleRenderer = readFileSync(new URL("../src/WorkspaceModuleRenderer.tsx", import.meta.url), "utf8");
@@ -28,10 +30,11 @@ test("project workspace stays hidden until a project conversation has an open pa
 });
 
 test("HTML previews have local assets but no Tauri or network authority", () => {
-  assert.match(panel, /sandbox="allow-scripts"/);
+  assert.match(bridgedFrame, /sandbox="allow-scripts"\n/);
+  assert.doesNotMatch(panel, /sandbox="allow-scripts/, "every scripted project frame goes through BridgedFrame");
   assert.match(panel, /convertFileSrc\("", "consilium-workspace"\)/);
   assert.match(panel, /name="consilium-project-workspace-preview"/);
-  assert.doesNotMatch(panel, /allow-same-origin/);
+  assert.doesNotMatch(panel + bridgedFrame, /allow-same-origin/);
   assert.match(native, /connect-src 'none'/);
   assert.match(native, /form-action 'none'/);
   assert.match(native, /same_file\(&file, &final_handle\)/);
@@ -94,7 +97,7 @@ test("editable workspace saves are hash-guarded and conflicts keep both versions
   assert.match(native, /SaveResult::Conflict/);
   assert.match(panel, /Keep my reviewed draft/);
   assert.match(panel, /Use newer file/);
-  assert.match(panel, /sandbox="allow-scripts"[\s\S]*?src=\{htmlPreviewUrl\}/);
+  assert.match(panel, /<BridgedFrame[\s\S]*?src=\{htmlPreviewUrl\}/);
   assert.doesNotMatch(panel, /navigate-to 'none'/);
   assert.match(panel, /name="consilium-project-workspace-preview"/);
   assert.match(native, /connect-src 'none'/);
@@ -103,9 +106,11 @@ test("editable workspace saves are hash-guarded and conflicts keep both versions
   assert.doesNotMatch(native, /replace_file\(&temporary, file\)/);
 });
 
-test("desktop HTML keeps the tokenized URI and only passive browser HTML or Markdown use srcdoc", () => {
-  assert.match(panel, /preview\.kind !== "markdown" && \(preview\.kind !== "html" \|\| IN_APP\)/);
-  assert.match(panel, /format: preview\.kind === "html" \? "html" : "markdown"/);
+test("desktop HTML keeps the tokenized URI; only Markdown and the demo's own windows use srcdoc", () => {
+  assert.match(panel, /if \(preview\.kind !== "markdown"\) return null;/);
+  // HTML text reaches a frame only in the browser demo, whose files the demo itself supplies.
+  assert.match(panel, /preview\.kind === "html" && !IN_APP && \(\s*<BridgedFrame[\s\S]*?srcDoc=\{renderedDraft\}/);
+  assert.equal(panel.match(/srcDoc=\{renderedDraft\}/g).length, 1);
   assert.match(panel, /sandbox=""[\s\S]*?srcDoc=\{liveDocument\}/);
   assert.doesNotMatch(panel, /htmlEditorDocument|EDITOR_HTML_CSP/);
   assert.match(panel, /!IN_APP \|\| linked \|\| hidden \|\| !showPreview/);
