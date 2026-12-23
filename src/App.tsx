@@ -104,7 +104,9 @@ import { ChatAttachments } from "./ChatAttachments";
 import { ChatQuickHints } from "./ChatQuickHints";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
-import { LIVE_PROGRESS_BOX, LiveProgress, useCommandProgress, useMessageProgress } from "./LiveProgress";
+import { useCommandProgress, useMessageProgress } from "./LiveProgress";
+import { StatusBoxCard, StatusDock } from "./StatusBox";
+import { isStatusLanguage } from "./status-boxes.mjs";
 import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
@@ -733,6 +735,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         const fi = fenceAt.get(i);
         if (fi !== undefined) {
           const fence = fences[fi];
+          if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
@@ -6139,6 +6142,8 @@ export default function App() {
           </>
         )}
         <section className="chat-column" aria-label="Conversation and Explainability">
+        <StatusDock events={events} nameOf={(sender) => senderName(sender, agents)}
+          onSay={(text) => { draftBox.current?.set(text); draftBox.current?.focus(); }} />
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (
             <div className="empty">
@@ -7793,7 +7798,6 @@ export default function App() {
           </div>
         </div>
       )}
-      {LIVE_PROGRESS_BOX && <LiveProgress />}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );

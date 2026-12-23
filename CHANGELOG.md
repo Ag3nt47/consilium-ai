@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Status boxes are centred over the top of the chat instead of sitting in the window's corner, and an AI can draw its own. In a `status` block it lays the box out from progress bars, timers, checklists, number tiles, small line charts, text and buttons, and Consilium draws it in the app's theme; posting the same box again updates it in place, and a button puts its text in your message box for you to send. A box opens when it appears, then folds to its heading so it does not sit over the conversation: rest the mouse on it to open it again, or click the heading to keep it open. Consilium's own list of running commands, checks and builds, switched off in 0.3.89, is back as one of these boxes.
+
 ## 0.3.89
 
 - Consilium checks for AI CLI updates at every startup, before any AI answers, instead of 90 seconds later when the council is already busy. AI turns wait for that check, up to a time limit, and for an update that is already installing. The lock an update waits on is also released the moment the last AI turn ends.
