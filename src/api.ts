@@ -1210,7 +1210,7 @@ const appApi = {
   /** Turns on every local AI in the council on this computer, the favourite first; one that fails is skipped. */
   localPowerAllOn: (conversation?: string | null) =>
     invoke<LocalPowerOutcome[]>("local_power_all_on", { conversation: conversation ?? null }),
-  /** Ends the local AIs' answers, turns them all off and stops the model servers Consilium started. */
+  /** Ends the local AIs' answers, turns them all off and stops their model servers, even ones already running. */
   localPowerAllOff: (conversation?: string | null) =>
     invoke<LocalPowerOutcome[]>("local_power_all_off", { conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),

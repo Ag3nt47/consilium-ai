@@ -66,5 +66,5 @@ test("the divider's buttons call the all-on and all-off commands with the open c
   // Turn on never stops a model that is already on to make room for the next one.
   assert.match(lib, /power_on_local\(&state, id, false, true, conversation\.as_deref\(\)\)/);
   // Turn off cancels a Turn on in progress and ends local answers before the servers stop.
-  assert.match(lib, /localpower::cancel_batch\(\);[\s\S]{0,400}state\.engine\.stop_agents\(&active\);[\s\S]{0,400}localpower::turn_off\(id\)/);
+  assert.match(lib, /localpower::cancel_batch\(\);[\s\S]{0,400}state\.engine\.stop_agents\(&active\);[\s\S]{0,400}localpower::turn_all_off\(&active, &all\)/);
 });

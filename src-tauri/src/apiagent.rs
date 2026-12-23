@@ -410,7 +410,7 @@ pub(crate) async fn run_here(
         Err(e) if e != "stopped" && provider.local && !cancel.is_cancelled() => {
             // A local model's turn shouldn't be lost to a hiccup: start Ollama if it is down on
             // this computer, and ask once more, saying why when the answer came back empty.
-            if is_unreachable(&e) && !start_local_ollama(provider.base_url).await {
+            if is_unreachable(&e) && (crate::localpower::is_powered_off(agent) || !start_local_ollama(provider.base_url).await) {
                 return Err(e);
             }
             let enhanced = if e.ends_with("empty reply") {
