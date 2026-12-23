@@ -106,6 +106,9 @@ import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
 import { LIVE_PROGRESS_BOX, LiveProgress, useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { TaskBoardPanel } from "./tasks";
+import { WindowBridgeContext } from "./WindowBridge";
+import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
+import { estimate as estimateProgress, liveProgress } from "./live-progress.mjs";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
@@ -3021,6 +3024,28 @@ export default function App() {
   usageVisible.current = showUsage;
 
   const adaptiveMode = pressure?.adaptive_mode ?? "balanced";
+  // What a window an AI made may read and do through the bridge (WindowBridge.tsx). It reads
+  // the newest state each time it is asked, so one object serves for the app's whole life.
+  const bridgeState = useRef({ agents, activities, pressure, current });
+  bridgeState.current = { agents, activities, pressure, current };
+  const windowBridge = useMemo<BridgeSources>(() => ({
+    tasks: async () => {
+      const now = bridgeState.current;
+      return now.current ? tasksForWindow(await api.tasksGet(now.current), (id) => senderName(id, now.agents)) : [];
+    },
+    ais: () => aisForWindow(bridgeState.current.agents, bridgeState.current.activities, bridgeState.current.current),
+    running: () => runningForWindow(liveProgress.getSnapshot(), Date.now(), estimateProgress),
+    computer: () => computerForWindow(bridgeState.current.pressure),
+    applyTask: async (op) => {
+      const conversation = bridgeState.current.current;
+      if (!conversation) throw new Error("No conversation is open.");
+      await api.tasksApply(conversation, op);
+    },
+    say: (text) => {
+      draftBox.current?.set(text);
+      draftBox.current?.focus();
+    },
+  }), []);
   const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
     && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
   useEffect(() => {
@@ -6106,16 +6131,18 @@ export default function App() {
         >
         {projectWorkspaceMounted && current && (
           <>
-            <ProjectWorkspacePanel
-              conversation={current}
-              root={projectWorkspaceRoot}
-              layout={projectWorkspace.layout}
-              agents={agents}
-              eco={adaptiveMode === "eco"}
-              hidden={!projectWorkspaceVisible}
-              update={projectWorkspace.update}
-              openFile={() => void openProjectWorkspace()}
-            />
+            <WindowBridgeContext.Provider value={windowBridge}>
+              <ProjectWorkspacePanel
+                conversation={current}
+                root={projectWorkspaceRoot}
+                layout={projectWorkspace.layout}
+                agents={agents}
+                eco={adaptiveMode === "eco"}
+                hidden={!projectWorkspaceVisible}
+                update={projectWorkspace.update}
+                openFile={() => void openProjectWorkspace()}
+              />
+            </WindowBridgeContext.Provider>
             {projectWorkspaceVisible && <div
               className="project-workspace-splitter"
               role="separator"

@@ -769,6 +769,10 @@ and dashboards; and `link` with one HTTPS URL for an external website or live ma
 the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.";
 
 /// How to show a project file beside the chat (see `project_workspace`).
+/// How a window an AI wrote reads live Consilium data and sends something back
+/// (src/window-bridge.mjs). Kept to the message shapes: the page itself is the AI's to design.
+pub(crate) const WINDOW_BRIDGE_GUIDANCE: &str = "\n\nLive data in a window you make: an HTML file you open in the Project Workspace can talk to Consilium from its script with `parent.postMessage({ consilium: 1, ... }, \"*\")` and `addEventListener(\"message\", ...)`. `{ watch: [\"tasks\", \"ais\", \"running\", \"computer\"] }` sends `{ consilium: 1, topic, data }` now and whenever one changes; `{ id, ask: \"tasks\" }` answers once. `tasks` is the shared task list, `ais` is who is working on what, `running` is commands, checks and builds with a percentage when one is known, `computer` is processor and memory use. `{ id, task: { op: \"add\" | \"take\" | \"done\" | \"reopen\" | \"block\" | \"hand\" | \"priority\", task: \"#12\", ... } }` changes the task list, and `{ say: \"text\" }` puts text in the human's message box without sending it; both work only while the human is using your window. The human is asked once to allow a window to read. A window is sandboxed: it has no network, and a `<form>` cannot submit there, so use a button's click. Use this for a task board, a dashboard or a control panel instead of writing numbers into the file by hand.";
+
 pub(crate) const PROJECT_WORKSPACE_GUIDANCE: &str = "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. Opening the same path updates or joins its existing pane. After changing a file with your normal tools, put `WORKSPACE: update <project-relative path>` on its own line so the live pane reloads and credits the change to you. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. The human can edit HTML and Markdown/book files in place. Saves use the loaded file hash and show both versions when a newer revision is detected before replacement. Images/SVG and text/code files remain read-only. The same panes also show things that are not project files, for the human to use: `WORKSPACE: open https://<address> [as <title>]` shows a web page and `WORKSPACE: open map <latitude>,<longitude>[,<zoom>] [as <title>]` shows a map; you cannot see or act inside those. To make a window of your own (a tool, a game, a 3D view, a chart), write it as one self-contained HTML file in the project, with no network requests, and open it; any AI can then change that file and post `WORKSPACE: update`. Do not put these directives inside a code fence.";
 
 /// What an AI is told about its place in a discussion of several rounds; empty for a single answer.
@@ -940,6 +944,7 @@ masks the output of a preceding step (such as a delete).",
     s.push_str(MATERIALS_GUIDANCE);
     if ctx.workspace.is_some() {
         s.push_str(PROJECT_WORKSPACE_GUIDANCE);
+        s.push_str(WINDOW_BRIDGE_GUIDANCE);
     }
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(
@@ -1826,6 +1831,7 @@ mod tests {
         assert!(s.contains("Generative materials:") && s.contains("one closed `material` fence"));
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
+        assert!(s.contains("Live data in a window you make:") && s.contains("parent.postMessage({ consilium: 1"));
         assert!(s.contains("WORKSPACE: close <project-relative path>")
             && s.contains("Saves use the loaded file hash")
             && s.contains("text/code files remain read-only"));
