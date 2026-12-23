@@ -1012,12 +1012,17 @@ impl Engine {
         let config = self.config.get();
         let local_priority = config.local_ai_priority();
         let ready = crate::task_balance::new_work_owners(&ready, &capacity, &local_priority);
+        if ready.is_empty() && !pending {
+            return Ok(None);
+        }
+        let events = if pending { Vec::new() } else { self.store.load(conversation).unwrap_or_default() };
         let Some(note) = crate::tasks::reassign_with_capacity(
             self.store.dir(),
             conversation,
             unavailable,
             &ready,
             &capacity,
+            &events,
         )? else {
             return Ok(None);
         };
@@ -2810,6 +2815,8 @@ impl RealHost {
         -> std::io::Result<(Option<crate::task_reservations::Lease>, String)> {
         let mut note = String::new();
         let mut numbers = HashMap::new();
+        let mut handoffs = HashMap::new();
+        let mut handoff_guidance = "";
         let lease = crate::task_reservations::reserve(&self.data.join("task-reservations"), |active| {
             let (mut board, mut keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
                 .map_err(std::io::Error::other)?;
@@ -2871,16 +2878,25 @@ impl RealHost {
                 note.push_str(&format!("\nTasks running in other requests: {}. Leave that work to its running request.",
                     busy.join(", ")));
             }
+            handoffs = crate::tasks::handoff::owned(&board, agent.id, &reserved);
+            // Cloud AIs have the format in their full instructions. A local AI's window is small,
+            // so it gets the format only with a task it could hand off.
+            if agents::is_local(agent) {
+                handoff_guidance = crate::tasks::handoff::guidance_for(&board, agent.id, &reserved);
+            }
             numbers = keys.into_iter().map(|(id, key)| (key, id)).collect();
             Ok(claims)
         })?;
         if let Some(lease) = &lease {
-            let granted = lease.claims().iter()
-                .filter_map(|claim| claim.task.as_ref().and_then(|key| numbers.get(key)))
-                .map(|id| format!("#{id}")).collect::<Vec<_>>();
+            let granted: Vec<u32> = lease.claims().iter()
+                .filter_map(|claim| claim.task.as_ref().and_then(|key| numbers.get(key)).copied())
+                .collect();
             if !granted.is_empty() {
+                let labels = granted.iter().map(|id| format!("#{id}")).collect::<Vec<_>>();
                 note.push_str(&format!("\nTasks reserved for this request: {}. Existing ownership remains authoritative; claim unowned work with TASK: take.",
-                    granted.join(", ")));
+                    labels.join(", ")));
+                note.push_str(&crate::tasks::handoff::for_granted(&handoffs, &granted, events));
+                note.push_str(handoff_guidance);
             }
         }
         Ok((lease, note))
