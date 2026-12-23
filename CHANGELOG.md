@@ -1,17 +1,20 @@
 # Changelog
 
-## 0.3.89
+## Unreleased
 
-- The live-progress pill under the Tasks button is switched off for now. Running work will be shown in the workspace's AI-made boxes once those are ready, and the pill's code stays in place until then. `PROGRESS:` lines in chat are plain text again.
-- The Project Workspace is now the one box beside the chat, with chat on the left. A pane can hold a secure web page or a map as well as a project file, so it opens in any conversation: type a web address or `map 48.85, 2.35` into its address box, or an AI opens one with `WORKSPACE: open https://…` or `WORKSPACE: open map <latitude>,<longitude>`. On Linux, sites that refuse to be shown inside another app stay blank and offer Open in browser. AIs cannot see or act inside web pages yet.
-- A new message can no longer be refused because a program Consilium was starting held on to the chat's turn lock after the previous turn had ended (macOS and Linux).
-- Project files open in the workspace have an Export button that saves a copy wherever you choose, including files shared by a linked computer. A page's own download buttons stay blocked inside its preview.
 - On Windows and macOS each web page in the workspace has a web view of its own, so sites that refuse to be shown inside another app now load, and the address bar shows where the page is. Sign-ins are kept: separately for each pane's address on Windows and macOS 14 or later, and as one shared set on older macOS. Pages cannot reach Consilium, this computer or the home network, or use the camera, microphone, location or clipboard. A page is hidden while a Consilium menu or dialog is over it. Linux still shows web pages in a frame.
 - A file downloaded from a web page in the workspace asks where to save it every time (Windows and macOS). A page can download one file at a time and must wait a few seconds after you cancel. Files reach a page only through the system's file picker, so one dragged onto it is refused.
 - Windows has full screen: press F11 or the Full screen button. It covers the title bar and the taskbar. Move the pointer to the top edge for minimise, leave full screen and close, or to the bottom edge for the taskbar.
-- AI CLI updates are checked as soon as Consilium starts, and AI turns wait for that check up to a time limit, so a turn no longer starts on a CLI that is about to be replaced. If an update is already installing, turns wait for it to finish. Stopping a turn ends its wait at once.
-- `consilium ask` no longer fails with "cannot move the file to a different disk drive" in a Windows terminal whose AppData folder is virtualised.
-- A copy of Consilium started with a separate `CONSILIUM_DATA` folder keeps its own Signal settings in that folder, so a trial copy cannot post to your real group. Normal installs keep their settings where they are. If you always run Consilium from a custom data folder, set up Signal again once after this update.
+
+## 0.3.89
+
+- Consilium checks for AI CLI updates at every startup, before any AI answers, instead of 90 seconds later when the council is already busy. AI turns wait for that check, up to a time limit, and for an update that is already installing. The lock an update waits on is also released the moment the last AI turn ends.
+- A copy of Consilium started on a separate data folder keeps its own Signal settings, so a trial copy can no longer connect and post to the real group.
+- `consilium ask` from a terminal whose AppData folder is virtualised (one started by a packaged app) saves the council turn instead of failing with "cannot move the file to a different disk drive".
+- The live-progress pill under the Tasks button is switched off for now. Running work will be shown in the workspace's AI-made boxes once those are ready, and the pill's code stays in place until then. `PROGRESS:` lines in chat are plain text again.
+- The Project Workspace is now the one box beside the chat, with chat on the left. A pane can hold a secure web page or a map as well as a project file, so it opens in any conversation: type a web address or `map 48.85, 2.35` into its address box, or an AI opens one with `WORKSPACE: open https://…` or `WORKSPACE: open map <latitude>,<longitude>`. Sites that refuse to be shown inside another app stay blank and offer Open in browser. AIs cannot see or act inside web pages yet.
+- A new message can no longer be refused because a program Consilium was starting held on to the chat's turn lock after the previous turn had ended (macOS and Linux).
+- Project files open in the workspace have an Export button that saves a copy wherever you choose, including files shared by a linked computer. A page's own download buttons stay blocked inside its preview.
 
 ## 0.3.88
 
