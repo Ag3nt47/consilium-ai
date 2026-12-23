@@ -1,0 +1,77 @@
+/* Status boxes: centred over the top of the chat, like the notes Consilium posts in it, so a box
+   never sits off to one side of the conversation it belongs to. Each box is a .live-progress
+   surface, so every theme's border, lettering and meter (live-progress.css) apply to it. */
+.chat-column { position: relative; }
+
+.status-dock {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: min(440px, calc(100% - 32px));
+  max-height: 70%;
+  overflow-y: auto;
+  scrollbar-width: none;
+  /* The dock is as wide as its widest box could be; clicks beside a narrower one reach the chat. */
+  pointer-events: none;
+}
+.status-dock > * { pointer-events: auto; flex: none; }
+
+.status-box-head { display: flex; align-items: center; }
+.status-box-head > .live-progress-head { flex: 1; min-width: 0; }
+.status-box-head > .live-progress-head:disabled { cursor: default; color: inherit; opacity: 1; }
+.status-box .live-progress-count { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-box .live-progress-brief { margin-left: auto; padding-left: 10px; white-space: nowrap; color: var(--muted); font-weight: 400; }
+.status-box-hide { flex: none; margin-right: 6px; padding: 0 6px; border: 0; background: none; color: var(--muted); font-size: 15px; line-height: 1; cursor: pointer; }
+.status-box-hide:hover { color: var(--text); }
+
+/* A folded box is only as wide as its heading, so it covers little of the chat. */
+.status-dock > .status-box[data-open="false"] { width: auto; max-width: 100%; }
+.status-box-body { display: flex; flex-direction: column; gap: 9px; padding: 2px 12px 12px; }
+.status-box-body small { color: var(--muted); font-size: 11px; }
+.status-box-text { margin: 0; line-height: 1.4; overflow-wrap: anywhere; }
+.status-box-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.status-box-row > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-box-value { flex: none; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--accent); }
+.status-box-bar { display: flex; flex-direction: column; gap: 4px; }
+.status-box-timer .status-box-value { font-size: 15px; }
+
+.status-box-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; }
+.status-box-steps li { display: flex; gap: 8px; line-height: 1.35; overflow-wrap: anywhere; }
+.status-box-steps li > span { flex: none; width: 1em; text-align: center; color: var(--muted); }
+.status-box-steps li[data-state="todo"] { color: var(--muted); }
+.status-box-steps li[data-state="done"] > span { color: var(--task-done, var(--accent)); }
+.status-box-steps li[data-state="doing"] { font-weight: 600; }
+.status-box-steps li[data-state="doing"] > span { color: var(--accent); }
+.status-box-steps li[data-state="failed"], .status-box-steps li[data-state="failed"] > span { color: var(--danger); }
+
+.status-box-stats { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px; }
+.status-box-stats > div { padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border)); border-radius: calc(var(--radius) * 0.6); min-width: 0; }
+.status-box-stats dt { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-box-stats dd { margin: 2px 0 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.status-box-spark svg { display: block; width: 100%; height: 28px; margin-top: 4px; }
+.status-box-spark path { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
+
+.status-box-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.status-box-buttons button { padding: 5px 12px; border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border)); border-radius: calc(var(--radius) * 0.6); background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+.status-box-buttons button:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.status-box-buttons button:disabled { opacity: 0.55; cursor: default; }
+
+.status-box[data-state="failed"] { border-color: color-mix(in srgb, var(--danger) 55%, var(--border)); }
+
+/* In its message a box is part of the record: centred in the card, without the float's shadow. */
+.status-box[data-inline] { align-self: center; width: min(440px, 100%); margin: 4px auto; box-shadow: none; }
+/* It was already there when the message was drawn, so it does not open again (this outranks the themed opening). */
+:root .live-progress.status-box[data-inline] { animation: none; }
+.status-box-error, .status-box-closed { margin: 4px auto; }
+
+[data-theme="netrunner"] :is(.status-box-body, .status-box-buttons button) { font-family: var(--mono); font-size: 12px; }
+[data-theme="netrunner"] :is(.status-box-stats > div, .status-box-buttons button) { border-radius: 0; }
+[data-theme="retro84"] .status-box-stats dt, [data-theme="retro84"] .status-box-buttons button { text-transform: uppercase; letter-spacing: 0.06em; }
+[data-theme="retro84"] .status-box-spark path { stroke: #ff4fd8; filter: drop-shadow(0 0 3px #ff4fd8); }

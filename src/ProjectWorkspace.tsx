@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { BridgedFrame } from "./WindowBridge";
 import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
@@ -88,13 +89,13 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
 }
 
 function previewDocument(preview: ProjectWorkspacePreview, content = preview.content): string | null {
-  // The browser demo can render synthetic HTML passively, without a native project token.
-  // Desktop HTML always uses the isolated custom protocol, including unsaved drafts.
-  if (preview.kind !== "markdown" && (preview.kind !== "html" || IN_APP)) return null;
+  // HTML is never drawn from its text in the app: desktop HTML always uses the isolated custom
+  // protocol, including unsaved drafts. The browser demo runs its own synthetic windows.
+  if (preview.kind !== "markdown") return null;
   const material: MaterialDocument = {
     version: 1,
     title: preview.name,
-    format: preview.kind === "html" ? "html" : "markdown",
+    format: "markdown",
     content,
     height: 640,
     filename: preview.name,
@@ -421,17 +422,24 @@ function WorkspacePreview({
             </section>
           )}
           {showPreview && !hidden && preview.kind === "html" && IN_APP && (htmlPreviewUrl ? (
-            <iframe
+            <BridgedFrame
               key={`${preview.path}:${preview.kind}`}
+              windowKey={`${conversation}:${pane.path}`}
               name="consilium-project-workspace-preview"
               title={`Live HTML preview: ${preview.name}`}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
               src={htmlPreviewUrl}
             />
           ) : (
             <div className="project-workspace-state" role="status">{htmlDraftError || "Updating HTML preview…"}</div>
           ))}
+          {showPreview && !hidden && preview.kind === "html" && !IN_APP && (
+            <BridgedFrame
+              key={`${preview.path}:${preview.kind}`}
+              windowKey={`${conversation}:${pane.path}`}
+              title={`Demo window: ${preview.name}`}
+              srcDoc={renderedDraft}
+            />
+          )}
           {showPreview && liveDocument && (
             <iframe
               key={`${preview.path}:${preview.kind}`}
@@ -449,12 +457,11 @@ function WorkspacePreview({
     <div className="project-workspace-preview" data-kind={preview.kind}>
       {error && <div className="project-workspace-stale" role="status">Preview refresh failed: {error}</div>}
       {linked && preview.kind === "html" && protocolPreviewUrl && (
-        <iframe
+        <BridgedFrame
           key={preview.revision}
+          windowKey={`${conversation}:${pane.path}`}
           name="consilium-project-workspace-preview"
           title={`Live project preview: ${preview.name}`}
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
           src={protocolPreviewUrl}
         />
       )}
