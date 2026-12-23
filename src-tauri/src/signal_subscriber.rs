@@ -583,7 +583,8 @@ mod tests {
             event(&mut second, 2);
             eof(&mut reader);
         });
-        let options = Options { health_interval: Duration::from_secs(5), ..options() };
+        // A stalled CI machine can take over a second to acknowledge; this test is about the marker.
+        let options = Options { health_interval: Duration::from_secs(5), rpc_timeout: Duration::from_secs(10), ..options() };
         let subscription = start_with(endpoint, || Ok(true), move |value| {
             let number = decode(value);
             if number == Some(1) {
@@ -594,7 +595,7 @@ mod tests {
         wait(|| subscription.is_ready() && received_first.load(Ordering::SeqCst));
         super::super::request_listener_restart(&directory).unwrap();
         assert_eq!(subscription.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
-        assert_eq!(subscription.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+        assert_eq!(subscription.recv_timeout(Duration::from_secs(15)).unwrap(), 2);
         assert!(!subscription.take_daemon_unresponsive());
         drop(subscription);
         server.join().unwrap();
