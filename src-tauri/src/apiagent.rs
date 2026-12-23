@@ -638,7 +638,7 @@ async fn ask_once(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<(String, Option<TokenUsage>), String> {
-    let body = completion_body(model, system, prompt, generation);
+    let body = request_body(name, model, system, prompt, generation);
     let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key)
         .json(&body)
         .timeout(timeout)
@@ -678,9 +678,50 @@ fn completion_body(model: &str, system: &str, prompt: &str, generation: Option<L
     body
 }
 
+/// Where a local model's reply ends. Asked for one message, a small model often writes the next
+/// ones too: the human's answer, a command receipt it made up, its own name again. Measured on a
+/// four-core laptop, phi4-mini went on like that for five minutes, until its reply budget ran
+/// out; cut at the first invented line, the same reply took one minute. Every line of the
+/// transcript it is shown starts with one of these, so a real reply has no reason to. The tags
+/// are left open, because a message from a linked computer or from Signal is tagged
+/// `[Human (MSI-AGENT47)]` or `[Human (Signal)]`, and those are the tags a model copies in a
+/// linked chat. The chat-completions API takes at most four.
+fn local_stops(name: &str) -> Vec<String> {
+    vec!["\n[Human".into(), format!("\n[{name}"), "\n[Consilium".into(), "\nRan command from ".into()]
+}
+
+/// `completion_body`, and for a local model the places its reply must end.
+fn request_body(name: &str, model: &str, system: &str, prompt: &str, generation: Option<LocalGeneration>) -> serde_json::Value {
+    let mut body = completion_body(model, system, prompt, generation);
+    if generation.is_some() {
+        body["stop"] = serde_json::json!(local_stops(name));
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_reply_ends_where_the_model_starts_writing_someone_elses_line() {
+        let local = request_body("Qwen Coder", "qwen2.5-coder:7b", "rules", "request", Some(LocalGeneration::new("qwen2.5-coder:7b", Some(4096))));
+        assert_eq!(local["stop"], serde_json::json!(["\n[Human", "\n[Qwen Coder", "\n[Consilium", "\nRan command from "]));
+        // An open tag also ends the reply at the tags a linked chat shows: another computer's
+        // human or AI, and a message that came in over Signal.
+        let stops: Vec<String> = serde_json::from_value(local["stop"].clone()).unwrap();
+        for invented in ["\n[Human] ok", "\n[Human (MSI-AGENT47)] ok", "\n[Human (Signal)] ok", "\n[Qwen Coder (MacBook)] done", "\n[Consilium] note"] {
+            assert!(stops.iter().any(|stop| invented.starts_with(stop.as_str())), "{invented}");
+        }
+        assert_eq!(stops.len(), 4);
+        // The budget and sampling the request already carried are untouched.
+        assert_eq!(local["max_tokens"], 1024);
+        assert_eq!(local["messages"][1]["content"], "request");
+        // Cloud and custom remote APIs keep their own defaults.
+        let cloud = request_body("DeepSeek", "deepseek-chat", "rules", "request", None);
+        assert!(cloud.get("stop").is_none());
+        assert_eq!(cloud, completion_body("deepseek-chat", "rules", "request", None));
+    }
 
     #[test]
     fn local_status_distinguishes_configured_model_and_actual_server_listing() {

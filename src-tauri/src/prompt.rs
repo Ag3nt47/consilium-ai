@@ -768,6 +768,18 @@ validated content. Use SVG for pictures, diagrams, and offline maps; Markdown fo
 and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
 the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.";
 
+/// How to draw a live status box above the chat (see `src/status-boxes.mjs`).
+pub(crate) const STATUS_BOX_GUIDANCE: &str = "\n\nStatus boxes: to keep live state in the human's view (a build, a download, a countdown, \
+a checklist, a few numbers, a choice), emit one closed `status` fence containing exactly one JSON object: \
+{\"id\":\"short-name\",\"title\":\"...\",\"state\":\"running|done|failed\",\"blocks\":[...]}. Lay it out yourself from up to 8 blocks: \
+{\"type\":\"bar\",\"label\":\"...\",\"percent\":72,\"note\":\"...\"}, {\"type\":\"timer\",\"label\":\"...\",\"left\":\"10 min\"} (or \
+\"until\" with an ISO time, or \"since\" to count up), {\"type\":\"steps\",\"items\":[{\"text\":\"...\",\"state\":\"done|doing|todo|failed\"}]}, \
+{\"type\":\"stats\",\"items\":[{\"label\":\"...\",\"value\":\"...\"}]}, {\"type\":\"spark\",\"label\":\"...\",\"values\":[1,2,3]}, \
+{\"type\":\"text\",\"text\":\"...\"} and {\"type\":\"buttons\",\"items\":[{\"label\":\"...\",\"say\":\"...\"}]}, whose `say` text is put in \
+the human's message box for them to send. Consilium draws the box in the app's theme, centred above the chat. Send the same \
+id again in a later message to update it, with state done or failed to finish it, or {\"id\":\"...\",\"close\":true} to remove \
+it. Show only what you measured: leave out a percentage or a time you do not know.";
+
 /// How to show a project file beside the chat (see `project_workspace`).
 /// How a window an AI wrote reads live Consilium data and sends something back
 /// (src/window-bridge.mjs). Kept to the message shapes: the page itself is the AI's to design.
@@ -942,6 +954,7 @@ masks the output of a preceding step (such as a delete).",
         );
     }
     s.push_str(MATERIALS_GUIDANCE);
+    s.push_str(STATUS_BOX_GUIDANCE);
     if ctx.workspace.is_some() {
         s.push_str(PROJECT_WORKSPACE_GUIDANCE);
         s.push_str(WINDOW_BRIDGE_GUIDANCE);
@@ -1830,6 +1843,7 @@ mod tests {
         assert!(s.contains("Put slow commands (compiles, downloads) in their own separate blocks"));
         assert!(s.contains("Generative materials:") && s.contains("one closed `material` fence"));
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
+        assert!(s.contains("Status boxes:") && s.contains("one closed `status` fence") && s.contains("leave out a percentage or a time you do not know"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
         assert!(s.contains("Live data in a window you make:") && s.contains("parent.postMessage({ consilium: 1"));
         assert!(s.contains("WORKSPACE: close <project-relative path>")
