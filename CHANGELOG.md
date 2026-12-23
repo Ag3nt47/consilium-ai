@@ -8,6 +8,7 @@
 - A local AI's reply now ends where it starts writing someone else's line. Small models asked for one message often carried on with the human's answer, a made-up command result and their own name again, until their reply budget ran out. On a four-core laptop that took Phi five minutes; cut at the first invented line, the same reply took one.
 - A window an AI makes in the workspace can now show live data and act on it. Through a small bridge it can read your task list, what each AI is doing, what is running and this computer's load, change a task, and put text in your message box. You are asked once before a window may read, and it can change something only while you are working in it. Two starters are in `docs/window-starters`: a task board you drag cards across, and a dashboard.
 - On macOS and Linux, a project page open in the workspace can no longer leave for a web address, so a window you allowed to read live data cannot carry it away. Windows already blocked this. On every system, a page that opens in the same window afterwards has to be allowed again before it can read anything.
+- Text that a workspace window or a status box puts in your message box is added below what you have already typed. It used to replace it.
 
 ## 0.3.89
 

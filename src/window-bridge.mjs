@@ -24,6 +24,17 @@ export const WATCH_MS = 3000;
 /** Changes one window may make in a minute; a loop in a window's script stops here. */
 export const MAX_CHANGES_PER_MINUTE = 30;
 
+/**
+ * The message box after a window or a status box puts `said` in it. What the person had already
+ * typed stays, with the new text on a line below; pressing the same button twice adds it once.
+ */
+export function addToDraft(draft, said) {
+  const typed = draft.trimEnd();
+  if (!typed) return said;
+  if (typed === said || typed.endsWith(`\n${said}`)) return draft;
+  return `${typed}\n${said}`;
+}
+
 const text = (value, max) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "");
 const requestId = (value) => (typeof value === "string" || typeof value === "number") && String(value).length <= 64 ? String(value) : null;
 const taskRef = (value) => {

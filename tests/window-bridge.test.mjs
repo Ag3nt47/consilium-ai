@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  MAX_CHANGES_PER_MINUTE, aisForWindow, computerForWindow, createWindowBridge, createWindowLine, fromOpenAddress, readBridgeMessage,
+  MAX_CHANGES_PER_MINUTE, addToDraft, aisForWindow, computerForWindow, createWindowBridge, createWindowLine, fromOpenAddress,
+  readBridgeMessage,
   runningForWindow, taskChange, tasksForWindow,
 } from "../src/window-bridge.mjs";
 
@@ -243,4 +244,13 @@ test("the starters speak the bridge's protocol", () => {
     assert.match(page, /send\(\{ watch: \[/, name);
     assert.doesNotMatch(page, /fetch\(|XMLHttpRequest|https?:\/\//, `${name} needs no network`);
   }
+});
+
+test("text put in the message box keeps what the person had typed", () => {
+  assert.equal(addToDraft("", "Claude, stop."), "Claude, stop.");
+  assert.equal(addToDraft("  \n", "Claude, stop."), "Claude, stop.");
+  assert.equal(addToDraft("Half a thought", "Claude, stop."), "Half a thought\nClaude, stop.");
+  const once = addToDraft("Half a thought\n", "Claude, stop.");
+  assert.equal(addToDraft(once, "Claude, stop."), once);
+  assert.equal(addToDraft("Tell Claude, stop.", "Claude, stop."), "Tell Claude, stop.\nClaude, stop.");
 });
