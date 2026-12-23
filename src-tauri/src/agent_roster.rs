@@ -732,6 +732,7 @@ async fn run_specialist(
     // Hold the maintenance lease through specialist result persistence, not just its CLI call.
     let mut _maintenance_lease = None;
     let work = async {
+        crate::cli_updates::wait_startup(&token).await;
         _maintenance_lease = Some(crate::cli_updates::wait_shared(&token).await?);
         run_turn(&pool, &engine, &specialist, &token, requester).await
     };

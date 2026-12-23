@@ -15,7 +15,12 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const INITIAL_DELAY: Duration = Duration::from_secs(90);
+/// How long after launch AI turns wait for the first update check. Being offline or a slow
+/// release server must not hold a chat for longer.
+const STARTUP_HOLD: Duration = Duration::from_secs(20);
+/// How long the restart after a startup update keeps trying for the lease. Installing can outlast
+/// `STARTUP_HOLD`, so this is counted from the restart attempt.
+const RESTART_RETRY: Duration = Duration::from_secs(15);
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const IDLE_RETRY: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -707,7 +712,9 @@ async fn scan(
             break;
         }
         request_spare_drain(dir);
-        let Some(_lease) = exclusive() else {
+        let Some(_lease) =
+            retry_during_startup(STARTUP.get(), Duration::from_secs(1), exclusive).await
+        else {
             waiting_for(
                 engine,
                 dir,
@@ -719,6 +726,9 @@ async fn scan(
             deferred = true;
             break;
         };
+        if let Some(gate) = STARTUP.get() {
+            gate.updating.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if !safe_to_interrupt()
             || !engine.config.get().auto_update_agent_clis
             || recent_marker(dir, "manual-setup", MANUAL_SETUP_WINDOW)
@@ -866,10 +876,92 @@ async fn scan(
     (changed, deferred)
 }
 
+/// Holds AI turns after launch until the first update check has finished.
+struct StartupGate {
+    since: Instant,
+    limit: Duration,
+    /// An update has the AI programs locked, so the time limit no longer applies.
+    updating: std::sync::atomic::AtomicBool,
+    done: CancellationToken,
+}
+
+impl StartupGate {
+    fn new(limit: Duration) -> Self {
+        Self {
+            since: Instant::now(),
+            limit,
+            updating: std::sync::atomic::AtomicBool::new(false),
+            done: CancellationToken::new(),
+        }
+    }
+
+    /// Turns are still being held and the time limit has not passed.
+    fn holding(&self) -> bool {
+        !self.done.is_cancelled() && self.since.elapsed() < self.limit
+    }
+
+    async fn wait(&self, cancel: &CancellationToken) {
+        tokio::select! {
+            _ = self.done.cancelled() => return,
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(self.limit.saturating_sub(self.since.elapsed())) => {}
+        }
+        if self.updating.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::select! {
+                _ = self.done.cancelled() => {}
+                _ = cancel.cancelled() => {}
+            }
+        }
+    }
+}
+
+/// Unset in processes that never run the update loop, such as the terminal command.
+static STARTUP: std::sync::OnceLock<StartupGate> = std::sync::OnceLock::new();
+
+/// Waits for the first update check after launch. Call it before taking the shared lease: a turn
+/// that already holds the lease would block the update it is waiting for.
+pub(crate) async fn wait_startup(cancel: &CancellationToken) {
+    if let Some(gate) = STARTUP.get() {
+        gate.wait(cancel).await;
+    }
+}
+
+/// Tries `take` once, and keeps trying while the startup gate holds turns: a status check at
+/// launch can hold the shared lease for a few seconds.
+async fn retry_during_startup<T>(
+    gate: Option<&StartupGate>,
+    every: Duration,
+    mut take: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    loop {
+        if let Some(taken) = take() {
+            return Some(taken);
+        }
+        if !gate.is_some_and(StartupGate::holding) {
+            return None;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// Opens the startup gate when dropped, so a check that ends early or panics never holds turns.
+struct OpenOnDrop(CancellationToken);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub(crate) fn start(engine: Arc<Engine>) {
+    // Close the gate before returning, so no turn can start ahead of the first check.
+    let gate = STARTUP.get_or_init(|| StartupGate::new(STARTUP_HOLD));
+    let mut startup = Some(OpenOnDrop(gate.done.clone()));
     tauri::async_runtime::spawn(async move {
-        let Some(dir) = maintenance_dir() else { return };
-        tokio::time::sleep(INITIAL_DELAY).await;
+        let Some(dir) = maintenance_dir() else {
+            drop(startup.take());
+            return;
+        };
         prune_failures(&dir, crate::store::now_ms());
         let mut next_check = Instant::now();
         let mut retry_after = [Instant::now(); KINDS.len()];
@@ -898,7 +990,11 @@ pub(crate) fn start(engine: Arc<Engine>) {
                 }
                 if pending_restart && safe_to_interrupt() {
                     request_spare_drain(&dir);
-                    if let Some(lease) = exclusive() {
+                    let window = startup.is_some().then(|| StartupGate::new(RESTART_RETRY));
+                    let lease =
+                        retry_during_startup(window.as_ref(), Duration::from_secs(1), exclusive)
+                            .await;
+                    if let Some(lease) = lease {
                         // Journaled work remains recoverable; no new local provider turn, specialist,
                         // or command can begin before the process exits.
                         if safe_to_interrupt()
@@ -918,8 +1014,13 @@ pub(crate) fn start(engine: Arc<Engine>) {
                         scan(&engine, &dir, &mut retry_after, &mut waiting).await;
                     pending_restart = changed;
                     next_check = Instant::now() + if deferred { IDLE_RETRY } else { CHECK_EVERY };
+                    if changed {
+                        // Try the restart now, before a waiting turn can start.
+                        continue;
+                    }
                 }
             }
+            drop(startup.take());
             tokio::time::sleep(IDLE_RETRY).await;
         }
     });
@@ -928,6 +1029,71 @@ pub(crate) fn start(engine: Arc<Engine>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SOON: Duration = Duration::from_millis(50);
+    const LONG: Duration = Duration::from_secs(60);
+
+    async fn still_waiting(gate: &StartupGate, cancel: &CancellationToken) -> bool {
+        tokio::time::timeout(SOON * 4, gate.wait(cancel)).await.is_err()
+    }
+
+    #[tokio::test]
+    async fn a_busy_lease_is_retried_only_during_the_startup_hold() {
+        let every = Duration::from_millis(5);
+        let mut tries = 0;
+        let mut third_time = || {
+            tries += 1;
+            (tries == 3).then_some(())
+        };
+        let gate = StartupGate::new(LONG);
+        assert!(retry_during_startup(Some(&gate), every, &mut third_time).await.is_some());
+
+        let mut tries = 0;
+        let mut never = || {
+            tries += 1;
+            None::<()>
+        };
+        gate.done.cancel();
+        assert!(retry_during_startup(Some(&gate), every, &mut never).await.is_none());
+        assert!(retry_during_startup(None, every, &mut never).await.is_none());
+        assert_eq!(tries, 2);
+
+        let short = StartupGate::new(SOON);
+        assert!(retry_during_startup(Some(&short), every, || None::<()>).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn turns_wait_for_the_startup_check_to_finish() {
+        let gate = StartupGate::new(LONG);
+        let cancel = CancellationToken::new();
+        assert!(still_waiting(&gate, &cancel).await);
+        drop(OpenOnDrop(gate.done.clone()));
+        assert!(!still_waiting(&gate, &cancel).await);
+    }
+
+    #[tokio::test]
+    async fn a_slow_startup_check_stops_holding_turns_at_the_limit() {
+        let gate = StartupGate::new(SOON);
+        assert!(!still_waiting(&gate, &CancellationToken::new()).await);
+    }
+
+    #[tokio::test]
+    async fn a_startup_update_holds_turns_past_the_limit() {
+        let gate = StartupGate::new(SOON);
+        let cancel = CancellationToken::new();
+        gate.updating.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(still_waiting(&gate, &cancel).await);
+        gate.done.cancel();
+        assert!(!still_waiting(&gate, &cancel).await);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_leaves_the_startup_wait() {
+        let gate = StartupGate::new(LONG);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(!still_waiting(&gate, &cancel).await);
+    }
 
     #[test]
     fn shared_work_and_maintenance_exclude_each_other() {
