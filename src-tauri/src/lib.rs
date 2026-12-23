@@ -174,6 +174,7 @@ mod switched;
 mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
+mod full_screen;
 mod practice;
 mod work_check;
 mod file_check;
@@ -3879,6 +3880,9 @@ pub fn run() {
         // On macOS, closing the window hides it and the AIs keep working; the Dock icon brings it
         // back, and Quit (Cmd+Q) quits. Elsewhere closing quits, and the turn resumes next launch.
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Resized(_)) && window.label() == "main" {
+                full_screen::follow(window);
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if cfg!(target_os = "macos") {
                     api.prevent_close();
@@ -4039,6 +4043,7 @@ pub fn run() {
             project_tree,
             project_workspace_preview,
             project_workspace_export,
+            full_screen::full_screen,
             project_workspace_save,
             project_workspace_share,
             project_workspace_module_guard,
