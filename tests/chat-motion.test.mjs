@@ -10,11 +10,11 @@ import {
   scrollChatToEnd,
 } from "../src/chat-motion.mjs";
 
-test("chat motion respects effects, adaptive mode, and reduced motion", () => {
-  assert.equal(chatMotionEnabled(true, "balanced", false), true);
-  assert.equal(chatMotionEnabled(false, "balanced", false), false);
-  assert.equal(chatMotionEnabled(true, "eco", false), false);
-  assert.equal(chatMotionEnabled(true, "full", true), false);
+test("chat motion respects effects, still hardware, and reduced motion", () => {
+  assert.equal(chatMotionEnabled(true, false, false), true);
+  assert.equal(chatMotionEnabled(false, false, false), false);
+  assert.equal(chatMotionEnabled(true, true, false), false);
+  assert.equal(chatMotionEnabled(true, false, true), false);
   assert.equal(chatScrollBehavior(true), "smooth");
   assert.equal(chatScrollBehavior(false), "auto");
   assert.ok(SMOOTH_CHAT_FOLLOW_MS >= 300 && SMOOTH_CHAT_FOLLOW_MS <= 600);
@@ -64,8 +64,8 @@ test("message and card motion is one-shot and accessibility safe", () => {
   assert.match(styles, /\.chat-card-expansion\[data-open="true"\]/);
   assert.match(styles, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.chat-card-expansion,\s*\.request-tray-expansion \{\s*transition: none !important/);
   assert.match(styles, /@supports selector\(details::details-content\) \{\s*@media \(prefers-reduced-motion: reduce\) \{\s*\.command-disclosure::details-content/);
-  assert.match(styles, /\[data-effects="on"\]:not\(\[data-performance="eco"\]\) \.chat-card-expansion/);
-  assert.match(styles, /\[data-effects="on"\]:not\(\[data-performance="eco"\]\) \.request-tray-expansion/);
+  assert.match(styles, /\[data-effects="on"\]:not\(\[data-motion="still"\]\) \.chat-card-expansion/);
+  assert.match(styles, /\[data-effects="on"\]:not\(\[data-motion="still"\]\) \.request-tray-expansion/);
   assert.match(material, /previewMounted[\s\S]*?MATERIAL_PREVIEW_COLLAPSE_MS/);
   assert.match(material, /aria-hidden=\{!preview\}[\s\S]*?inert=\{!preview \? true : undefined\}/);
 });

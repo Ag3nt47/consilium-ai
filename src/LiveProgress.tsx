@@ -16,11 +16,10 @@ if (!IN_APP && demoProgress) {
 }
 
 /**
- * Off for now. The owner wants running work shown in the workspace's AI-made boxes, so this box
- * waits until those are good enough to carry it. Nothing else is removed: the shared list, its
- * styles and the feeds below stay, so setting this to true brings the box back as it was.
+ * Whether Consilium lists its own running work (command boxes, checks, downloads, builds) in the
+ * status dock, beside the boxes AIs draw there (see StatusBox.tsx). Off, nothing polls for it.
  */
-export const LIVE_PROGRESS_BOX: boolean = false;
+export const LIVE_PROGRESS_BOX: boolean = true;
 
 const COLLAPSED_KEY = "consilium.live-progress.collapsed";
 const POLL_MS = 3_000;
@@ -104,7 +103,7 @@ export function useMessageProgress(conversation: string | null, events: readonly
   useEffect(() => { follower.current?.update(events, names.current); }, [conversation, events]);
 }
 
-/** The box in the corner that lists what is running, how far it is and about how long is left. */
+/** Consilium's own box in the status dock: what is running, how far it is and about how long is left. */
 export function LiveProgress() {
   const items = useSyncExternalStore(liveProgress.subscribe, liveProgress.getSnapshot);
   const [now, setNow] = useState(() => Date.now());

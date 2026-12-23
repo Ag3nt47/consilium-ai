@@ -4,7 +4,7 @@ export function chatGlideStep(top: number, end: number, frameMs: number): number
 
 export function chatMotionEnabled(
   effects: boolean,
-  adaptiveMode: string,
+  still: boolean,
   reducedMotion: boolean,
 ): boolean;
 
