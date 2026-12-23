@@ -1241,7 +1241,16 @@ mod macos_publication {
             assert!(result.is_err());
             assert!(lease.file.is_none());
             drop(lease);
-            assert!(claim_macos_staging(&data.0).is_ok());
+            // A process started by another test can briefly hold a copy of this lock, so retry.
+            // A handle that was never closed still fails at the deadline.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while let Err(error) = claim_macos_staging(&data.0) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the closed handle still holds the lease: {error}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             assert!(data.0.join("update/staging.lock").is_file());
         }
 
