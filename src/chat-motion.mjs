@@ -9,14 +9,16 @@ export function chatGlideStep(top, end, frameMs) {
   return top + Math.sign(gap) * Math.max(1, Math.abs(gap) * fraction);
 }
 
-/** Chat motion follows both the in-app effects switch and the OS accessibility setting. */
 /**
+ * Chat motion follows the in-app effects switch and the OS accessibility setting. `still` is
+ * true only on hardware that should not animate at all (see performance-mode.mjs): a busy
+ * moment on a healthy computer must not switch the chat's motion off and on.
  * @param {boolean} effects
- * @param {string} adaptiveMode
+ * @param {boolean} still
  * @param {boolean} reducedMotion
  */
-export function chatMotionEnabled(effects, adaptiveMode, reducedMotion) {
-  return Boolean(effects) && adaptiveMode !== "eco" && !reducedMotion;
+export function chatMotionEnabled(effects, still, reducedMotion) {
+  return Boolean(effects) && !still && !reducedMotion;
 }
 
 /** @param {boolean} enabled */
