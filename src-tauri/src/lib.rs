@@ -1735,7 +1735,7 @@ async fn local_power_all_on(state: State<'_, AppState>, conversation: Option<Str
 }
 
 /// Turns every local AI on this computer off: ends their answers in progress, cancels a Turn On
-/// All, and stops the model servers Consilium started so their memory is released.
+/// All, and stops their model servers, even ones already running, so their memory is released.
 #[tauri::command]
 async fn local_power_all_off(state: State<'_, AppState>, conversation: Option<String>) -> Result<Vec<localpower::BatchOutcome>, String> {
     localpower::cancel_batch();
