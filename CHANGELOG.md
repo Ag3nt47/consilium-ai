@@ -4,6 +4,7 @@
 
 - Local AIs are no longer told to ask you for permission. A command that needs approval already waits for it, and a decision they cannot make is handed to a cloud AI. Small models used to ask a question instead of doing the task.
 - Local AIs change a file by writing only the old and new lines. Consilium checks them against the file, puts back indentation the model dropped, and turns them into one ordinary command box, which still waits for Run, Auto-run or review as before. An edit that does not fit goes back to the model once with the reason. The files a request names are put into the local AI's prompt as they are now, so it no longer has to write a command to read them first.
+- A local AI's reply no longer opens with its own name tag, such as `[Phi]`, which small models copy from the transcript. A reply that opens with someone else's tag is left as it is, so it stays visible.
 
 ## 0.3.89
 
