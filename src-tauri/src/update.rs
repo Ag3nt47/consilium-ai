@@ -1230,6 +1230,19 @@ mod macos_publication {
             assert!(claim_macos_staging(&data.0).is_ok());
         }
 
+        /// A process started by another test can briefly hold a copy of a lock that was just
+        /// released, so this retries. A handle that was never closed still fails at the deadline.
+        fn assert_lease_is_released(data: &std::path::Path) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while let Err(error) = claim_macos_staging(data) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the released lease is still held: {error}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
         #[test]
         fn an_unlock_error_still_closes_the_owned_staging_handle() {
             let data = Scratch::new();
@@ -1241,16 +1254,7 @@ mod macos_publication {
             assert!(result.is_err());
             assert!(lease.file.is_none());
             drop(lease);
-            // A process started by another test can briefly hold a copy of this lock, so retry.
-            // A handle that was never closed still fails at the deadline.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while let Err(error) = claim_macos_staging(&data.0) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the closed handle still holds the lease: {error}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+            assert_lease_is_released(&data.0);
             assert!(data.0.join("update/staging.lock").is_file());
         }
 
@@ -1269,7 +1273,7 @@ mod macos_publication {
                 "a failed unlock must not bypass a still-inherited lock"
             );
             drop(inherited);
-            assert!(claim_macos_staging(&data.0).is_ok());
+            assert_lease_is_released(&data.0);
         }
 
         #[cfg(unix)]
