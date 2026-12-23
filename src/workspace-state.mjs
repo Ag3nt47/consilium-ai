@@ -10,8 +10,108 @@ export function emptyWorkspaceLayout() {
     maximized: null,
     chatPercent: DEFAULT_CHAT_PERCENT,
     chatOnly: false,
+    launcher: false,
     lastSeq: 0,
   };
+}
+
+/** Longest web address a pane keeps. */
+const MAX_ADDRESS_LENGTH = 2000;
+const DEFAULT_MAP_ZOOM = 12;
+const MAP_TARGET = /^map(?::|\s)\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(\d{1,2}))?$/i;
+/** Schemes that are never a file in the project and never something a pane may load. */
+const REFUSED_SCHEME = /^(?:javascript|data|vbscript|file|blob|about|view-source|chrome|edge|ms-[a-z-]+):/i;
+
+/**
+ * The workspace shows more than project files: a pane can also hold a web page or a map. Those
+ * are named by an address instead of a path. This returns the one spelling of an address that
+ * panes are keyed by, or null when the text is not an address a pane may show:
+ *
+ *  - a web page: `https://…` only. Plain http would be loaded in the clear inside the app, and
+ *    an address carrying a user name or password is refused so sign-in details never end up in
+ *    a pane's name, the saved layout or the chat.
+ *  - a map: `map:<latitude>,<longitude>[,<zoom>]`, also written `map 48.85, 2.35`.
+ */
+export function workspaceAddress(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text || text.length > MAX_ADDRESS_LENGTH || text.includes("\0")) return null;
+  const map = MAP_TARGET.exec(text);
+  if (map) {
+    const latitude = Number(map[1]);
+    const longitude = Number(map[2]);
+    const zoom = map[3] === undefined ? DEFAULT_MAP_ZOOM : Number(map[3]);
+    if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || zoom < 1 || zoom > 19) return null;
+    return `map:${latitude},${longitude},${zoom}`;
+  }
+  if (!/^https:\/\//i.test(text) || /\s/.test(text)) return null;
+  try {
+    const url = new URL(text);
+    if (url.protocol !== "https:" || !url.hostname || url.username || url.password) return null;
+    // Consilium's own pages and its project-file previews are served from localhost names. A pane
+    // must never frame those as a web page, because a web pane runs with its site's own origin.
+    if (/(^|\.)localhost\.?$/i.test(url.hostname)) return null;
+    return url.href.length <= MAX_ADDRESS_LENGTH ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What a pane shows, from its key: `{ kind: "web", url, host }`, `{ kind: "map", latitude,
+ * longitude, zoom }` or `{ kind: "file", path }`.
+ */
+export function workspaceTarget(path) {
+  const key = String(path ?? "");
+  const map = /^map:(-?[\d.]+),(-?[\d.]+),(\d+)$/.exec(key);
+  if (map) return { kind: "map", latitude: Number(map[1]), longitude: Number(map[2]), zoom: Number(map[3]) };
+  if (key.startsWith("https://")) {
+    try {
+      return { kind: "web", url: key, host: new URL(key).hostname };
+    } catch {
+      // Fall through: a key that is not a URL after all is treated as a file name.
+    }
+  }
+  return { kind: "file", path: key };
+}
+
+/** The name a pane shows when nobody gave it a title. */
+export function workspacePaneLabel(path) {
+  const target = workspaceTarget(path);
+  if (target.kind === "web") return target.host.replace(/^www\./, "");
+  if (target.kind === "map") return `Map ${target.latitude}, ${target.longitude}`;
+  return target.path.split("/").pop() || target.path;
+}
+
+/**
+ * The address of an embeddable OpenStreetMap view centred on a map pane's point. The view shown
+ * is about 900 by 600 map pixels at the pane's zoom, with a marker on the point.
+ */
+export function workspaceMapEmbedUrl(target) {
+  const degreesPerPixel = 360 / (256 * 2 ** target.zoom);
+  const halfWidth = degreesPerPixel * 450;
+  // Lines of latitude are closer together on screen away from the equator.
+  const halfHeight = degreesPerPixel * 300 * Math.max(0.1, Math.cos((target.latitude * Math.PI) / 180));
+  const round = (value) => Math.round(value * 1e5) / 1e5;
+  const west = round(Math.max(-180, target.longitude - halfWidth));
+  const east = round(Math.min(180, target.longitude + halfWidth));
+  const south = round(Math.max(-85, target.latitude - halfHeight));
+  const north = round(Math.min(85, target.latitude + halfHeight));
+  return `https://www.openstreetmap.org/export/embed.html?bbox=${west}%2C${south}%2C${east}%2C${north}`
+    + `&layer=mapnik&marker=${target.latitude}%2C${target.longitude}`;
+}
+
+/**
+ * What a person typed into the workspace's address box, as a pane key: a map, or a web address
+ * with `https://` added when they left it off. Files are opened with the file picker, not here,
+ * because a bare name such as `notes.md` cannot be told apart from a site.
+ */
+export function workspaceAddressFromEntry(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return null;
+  const direct = workspaceAddress(text);
+  if (direct) return direct;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(text) || /\s/.test(text)) return null;
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)+(?::\d+)?(?:[/?#]|$)/i.test(text) ? workspaceAddress(`https://${text}`) : null;
 }
 
 export function normalizeWorkspacePath(raw) {
@@ -19,6 +119,10 @@ export function normalizeWorkspacePath(raw) {
   if ((path.startsWith('"') && path.endsWith('"')) || (path.startsWith("'") && path.endsWith("'"))) {
     path = path.slice(1, -1).trim();
   }
+  const address = workspaceAddress(path);
+  if (address) return address;
+  // Anything else that names a scheme is not a file: an http page, a refused address, script.
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) || REFUSED_SCHEME.test(path) || /^map(?::|\s+-?\d)/i.test(path)) return null;
   path = path.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/{2,}/g, "/");
   return path && !path.includes("\0") ? path : null;
 }
@@ -96,6 +200,8 @@ export function sanitizeWorkspaceLayout(value) {
     maximized: panes.some((pane) => pane.path === value.maximized) ? value.maximized : null,
     chatPercent: Math.max(28, Math.min(72, Number(value.chatPercent) || DEFAULT_CHAT_PERCENT)),
     chatOnly: Boolean(value.chatOnly),
+    // The empty box is only worth restoring while it is still empty.
+    launcher: Boolean(value.launcher) && panes.length === 0,
     lastSeq: Math.max(0, Number(value.lastSeq) || 0),
   };
 }
@@ -142,7 +248,7 @@ export function openWorkspacePane(layout, path, owner, title = null) {
       pendingAt: null,
     });
   }
-  return { ...layout, panes, selected: normalized, chatOnly: false };
+  return { ...layout, panes, selected: normalized, chatOnly: false, launcher: false };
 }
 
 /** Records who says they changed a file. The next observed revision binds the claim to bytes. */
@@ -291,4 +397,14 @@ export function visibleWorkspacePanes(layout) {
 
 export function workspaceOverflowPanes(layout) {
   return layout.panes.length > 4 ? layout.panes.slice(3) : [];
+}
+
+/** Whether the workspace has anything to draw: a pane, or the empty box a person opened. */
+export function workspaceIsOpen(layout) {
+  return layout.panes.length > 0 || Boolean(layout.launcher);
+}
+
+/** Whether any pane is a project file, which needs the conversation's project folder. */
+export function workspaceHasFiles(layout) {
+  return layout.panes.some((pane) => workspaceTarget(pane.path).kind === "file");
 }

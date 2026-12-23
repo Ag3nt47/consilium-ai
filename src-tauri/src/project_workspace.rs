@@ -955,6 +955,18 @@ fn linked_preview_root(data: &Path, conversation: &str, transfer: &str) -> Resul
 /// Opens a durable, read-only copy received over PeerLink. Bind the token to the actual persisted
 /// conversation and authenticated transfer manifest, independently of the editable local project.
 pub fn preview_linked(data: &Path, store: &crate::store::Store, conversation: &str, requested: &str) -> Result<Preview, String> {
+    let (admission, normalized) = admit_linked(data, store, conversation, requested)?;
+    let mut opened = read_admitted_preview(conversation, &admission, &normalized)?;
+    // Keep the opaque mirror identity in UI state. Returning only the project-relative suffix
+    // would make the next refresh reopen a same-named file from the local project instead.
+    opened.path = requested.to_string();
+    Ok(opened)
+}
+
+/// The admission for a linked copy, and the file's path inside it.
+fn admit_linked(
+    data: &Path, store: &crate::store::Store, conversation: &str, requested: &str,
+) -> Result<(PreviewAdmission, String), String> {
     let rest = requested.strip_prefix(LINKED_PREFIX).ok_or("Invalid linked workspace path.")?;
     let (transfer, path) = rest.split_once('/').ok_or("Invalid linked workspace path.")?;
     let path = safe_relative_path(path).ok_or("Invalid linked workspace file path.")?;
@@ -969,11 +981,7 @@ pub fn preview_linked(data: &Path, store: &crate::store::Store, conversation: &s
         Component::Normal(value) => Some(value.to_string_lossy()),
         _ => None,
     }).collect::<Vec<_>>().join("/");
-    let mut opened = read_admitted_preview(conversation, &admission, &normalized)?;
-    // Keep the opaque mirror identity in UI state. Returning only the project-relative suffix
-    // would make the next refresh reopen a same-named file from the local project instead.
-    opened.path = requested.to_string();
-    Ok(opened)
+    Ok((admission, normalized))
 }
 
 pub(crate) fn store_linked_bundle(
@@ -1336,17 +1344,73 @@ fn admit_preview(
 }
 
 fn read_admitted_preview(conversation: &str, admission: &PreviewAdmission, requested: &str) -> Result<Preview, String> {
+    while_admitted(conversation, admission, || preview_in_root(&admission.token, &admission.root, requested, admission.linked))
+}
+
+/// Runs `read` only while the admission is live, and drops its result if it expired meanwhile.
+fn while_admitted<T>(
+    conversation: &str, admission: &PreviewAdmission, read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let is_current = || roots().read().ok().is_some_and(|guard| {
         guard.by_token.get(&admission.token).is_some_and(|live| live.profile == admission.profile && live.conversation == conversation && live.root == admission.root && live.linked.is_some() == admission.linked)
     });
     if !is_current() {
         return Err("This workspace preview has expired. Open the file again.".into());
     }
-    let preview = preview_in_root(&admission.token, &admission.root, requested, admission.linked)?;
+    let result = read()?;
     if !is_current() {
         return Err("This workspace preview has expired. Open the file again.".into());
     }
-    Ok(preview)
+    Ok(result)
+}
+
+/// Saves a byte-for-byte copy of an open workspace file where the human chose in the system
+/// dialog. The source passes the same admission, confinement and size limits as its preview.
+pub(crate) fn export_scoped(
+    profile: &Path,
+    conversation: &str,
+    expected_workspace: Option<&Path>,
+    requested: &str,
+    destination: &Path,
+    current_workspace: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    let admission = admit_preview(profile, conversation, expected_workspace, current_workspace)?;
+    export_admitted(conversation, &admission, requested, destination)
+}
+
+pub(crate) fn export_linked(
+    data: &Path, store: &crate::store::Store, conversation: &str, requested: &str, destination: &Path,
+) -> Result<(), String> {
+    let (admission, normalized) = admit_linked(data, store, conversation, requested)?;
+    export_admitted(conversation, &admission, &normalized, destination)
+}
+
+fn export_admitted(
+    conversation: &str, admission: &PreviewAdmission, requested: &str, destination: &Path,
+) -> Result<(), String> {
+    let (source, bytes) = while_admitted(conversation, admission, || {
+        read_previewable(&admission.root, requested, admission.linked)
+    })?;
+    if !destination.is_absolute() {
+        return Err("Choose an absolute export path.".into());
+    }
+    // A copy keeps its type, so a page or note can't be saved as something that runs.
+    if extension(destination) != extension(&source) {
+        return Err(format!("The exported copy must end in .{}.", extension(&source)));
+    }
+    if !destination.parent().is_some_and(Path::is_dir) {
+        return Err("The export folder does not exist.".into());
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(destination) {
+        if !metadata.is_file() {
+            return Err("Choose a regular file, not a folder or symbolic link.".into());
+        }
+        if std::fs::canonicalize(destination).is_ok_and(|path| path == source) {
+            return Err("That is the open file itself. Choose another name or folder.".into());
+        }
+    }
+    crate::materials::write_export_atomic_with(destination, &bytes, |from, to| std::fs::rename(from, to))
+        .map_err(|error| format!("Couldn't export the file: {error}"))
 }
 
 /// A late preview from a previously selected project must not become the basis of a new edit.
@@ -1362,6 +1426,12 @@ pub(crate) fn preview_scoped(
 }
 
 fn preview_in_root(token: &str, root: &Path, requested: &str, linked: bool) -> Result<Preview, String> {
+    let (file, bytes) = read_previewable(root, requested, linked)?;
+    preview_from_bytes(token, root, &file, bytes)
+}
+
+/// Reads one project file that the workspace can show, within the limit for its kind.
+fn read_previewable(root: &Path, requested: &str, linked: bool) -> Result<(PathBuf, Vec<u8>), String> {
     let opened = confined_file(root, Path::new(requested.trim()))?;
     let kind = preview_kind(&opened.path)
         .or_else(|| (!extension(&opened.path).is_empty()).then_some("module"))
@@ -1377,9 +1447,8 @@ fn preview_in_root(token: &str, root: &Path, requested: &str, linked: bool) -> R
             "This {kind} file is too large for the workspace preview."
         ));
     }
-    let file = opened.path;
     let bytes = bounded_read(opened.file, limit)?;
-    preview_from_bytes(token, root, &file, bytes)
+    Ok((opened.path, bytes))
 }
 
 #[cfg(windows)]
@@ -1942,6 +2011,13 @@ mod tests {
             assert!(preview(&conversation, &root, "escape.md")
                 .unwrap_err()
                 .contains("outside"));
+            let link = outside.with_extension("link.md");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(export_scoped(&root, &conversation, Some(&root), "notes.md", &link, || Ok(root.clone()))
+                .unwrap_err()
+                .contains("symbolic link"));
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+            std::fs::remove_file(link).unwrap();
             let loaded = preview(&conversation, &root, "notes.md").unwrap();
             let other = root.join("other.md");
             std::fs::write(&other, &loaded.content).unwrap();
@@ -1953,6 +2029,41 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn exports_an_exact_copy_of_an_open_file_and_nothing_outside_the_project() {
+        let _serial = isolated_roots();
+        let root = fixture();
+        let conversation = conversation();
+        let out = std::env::temp_dir().join(format!("consilium-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&out).unwrap();
+        let export = |requested: &str, destination: &Path| {
+            export_scoped(&root, &conversation, Some(&root), requested, destination, || Ok(root.clone()))
+        };
+
+        export("assets/logo.png", &out.join("logo.PNG")).unwrap();
+        assert_eq!(std::fs::read(out.join("logo.PNG")).unwrap(), [1, 2, 3]);
+        // The page is copied as written, without the preview's own protections added to it.
+        export("site/index.html", &out.join("page.html")).unwrap();
+        assert_eq!(std::fs::read(out.join("page.html")).unwrap(), std::fs::read(root.join("site/index.html")).unwrap());
+        std::fs::write(out.join("notes.md"), "older and much longer than the new copy").unwrap();
+        export("notes.md", &out.join("notes.md")).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("notes.md")).unwrap(), "# Safe\n\nHello");
+
+        assert!(export("notes.md", &out.join("notes.exe")).unwrap_err().contains(".md"));
+        assert!(export("notes.md", Path::new("notes.md")).unwrap_err().contains("absolute"));
+        assert!(export("notes.md", &out.join("missing/notes.md")).unwrap_err().contains("folder"));
+        assert!(export("notes.md", &root.join("notes.md")).unwrap_err().contains("open file itself"));
+        assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), "# Safe\n\nHello");
+        let outside = out.join("outside.md");
+        std::fs::write(&outside, "secret").unwrap();
+        assert!(export(&outside.to_string_lossy(), &out.join("copy.md")).unwrap_err().contains("outside"));
+        let elsewhere = export_scoped(&root, &conversation, Some(&root), "notes.md", &out.join("copy.md"), || Ok(out.clone()));
+        assert!(elsewhere.unwrap_err().contains("project folder changed"));
+        assert!(!out.join("copy.md").exists());
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(out).unwrap();
     }
 
     #[test]

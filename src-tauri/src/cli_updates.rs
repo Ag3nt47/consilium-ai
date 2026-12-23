@@ -47,7 +47,19 @@ fn maintenance_dir() -> Option<PathBuf> {
     )
 }
 
-fn lock_at(dir: &Path, exclusive: bool) -> Result<File, TryLockError> {
+/// A held maintenance lock. The operating system also releases it if this process ends.
+#[derive(Debug)]
+pub(crate) struct Lease(File);
+
+impl Drop for Lease {
+    /// Unlocks before closing. A program this process is starting at that moment briefly has its
+    /// own copy of the file, and closing alone would leave the lock held until that copy is gone.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_at(dir: &Path, exclusive: bool) -> Result<Lease, TryLockError> {
     fs::create_dir_all(dir).map_err(TryLockError::Error)?;
     let file = OpenOptions::new()
         .read(true)
@@ -61,14 +73,14 @@ fn lock_at(dir: &Path, exclusive: bool) -> Result<File, TryLockError> {
     } else {
         file.try_lock_shared()?;
     }
-    Ok(file)
+    Ok(Lease(file))
 }
 
 /// Normal work stays available if the lock folder cannot be created. Maintenance itself fails
 /// closed unless it owns the exclusive lease.
 pub(crate) struct MaintenanceBusy;
 
-pub(crate) fn try_shared() -> Result<Option<File>, MaintenanceBusy> {
+pub(crate) fn try_shared() -> Result<Option<Lease>, MaintenanceBusy> {
     match maintenance_dir().map(|dir| lock_at(&dir, false)) {
         Some(Ok(file)) => Ok(Some(file)),
         Some(Err(TryLockError::WouldBlock)) => Err(MaintenanceBusy),
@@ -76,7 +88,7 @@ pub(crate) fn try_shared() -> Result<Option<File>, MaintenanceBusy> {
     }
 }
 
-pub(crate) async fn wait_shared(cancel: &CancellationToken) -> Result<Option<File>, String> {
+pub(crate) async fn wait_shared(cancel: &CancellationToken) -> Result<Option<Lease>, String> {
     loop {
         if cancel.is_cancelled() {
             return Err("stopped".into());
@@ -91,7 +103,7 @@ pub(crate) async fn wait_shared(cancel: &CancellationToken) -> Result<Option<Fil
     }
 }
 
-fn exclusive() -> Option<File> {
+fn exclusive() -> Option<Lease> {
     lock_at(&maintenance_dir()?, true).ok()
 }
 
@@ -134,7 +146,7 @@ pub(crate) fn maintenance_requested() -> bool {
 /// The setup terminal is detached so the person can read and confirm its command. Give that
 /// workflow first use of the publisher's installer; a newly opened terminal must not race an
 /// unattended update already in progress.
-pub(crate) fn manual_setup() -> Result<Option<File>, String> {
+pub(crate) fn manual_setup() -> Result<Option<Lease>, String> {
     let lease =
         try_shared().map_err(|_| "AI CLI maintenance is running. Retry Setup when it finishes.")?;
     if let Some(dir) = maintenance_dir() {
@@ -633,7 +645,7 @@ async fn inspect(
     dir: &Path,
     kind: Kind,
     path: &Path,
-    lease: File,
+    lease: Lease,
     seen: &mut LastCheck,
 ) -> Option<(String, String)> {
     if let Some(reason) = agent_updates::automatic_hold(kind, path) {
@@ -933,6 +945,21 @@ mod tests {
         assert!(matches!(lock_at(&dir, true), Err(TryLockError::WouldBlock)));
         drop(maintenance);
         assert!(lock_at(&dir, true).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_released_lease_is_free_even_while_a_starting_program_has_a_copy() {
+        let dir =
+            std::env::temp_dir().join(format!("consilium-cli-copy-{}", uuid::Uuid::new_v4()));
+        for exclusive in [false, true] {
+            let lease = lock_at(&dir, exclusive).unwrap();
+            // Stands in for the copy a child process holds between fork and exec.
+            let copy = lease.0.try_clone().unwrap();
+            drop(lease);
+            assert!(lock_at(&dir, true).is_ok());
+            drop(copy);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

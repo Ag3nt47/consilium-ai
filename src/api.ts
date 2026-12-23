@@ -1068,6 +1068,9 @@ const appApi = {
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
   projectWorkspacePreview: (id: string, path: string, expectedWorkspace: string) =>
     invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path, expectedWorkspace }),
+  /** Copies an open file, as it is on disk, to the place chosen in the system dialog. */
+  projectWorkspaceExport: (id: string, path: string, expectedWorkspace: string, destination: string) =>
+    invoke<void>("project_workspace_export", { id, path, expectedWorkspace, destination }),
   projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
     invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
   projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>

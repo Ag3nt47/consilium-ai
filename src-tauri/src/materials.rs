@@ -6,7 +6,7 @@ use std::path::Path;
 
 const MAX_EXPORTED_BYTES: usize = 512 * 1024;
 
-fn write_export_atomic_with(
+pub(crate) fn write_export_atomic_with(
     path: &Path,
     content: &[u8],
     replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
