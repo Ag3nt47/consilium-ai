@@ -37,7 +37,7 @@ pub type Reply = Pin<Box<dyn Future<Output = Result<CompletedReply, String>> + S
 pub struct CompletedReply {
     pub reply: Result<AgentReply, String>,
     pub workload: Option<crate::task_reservations::Lease>,
-    pub maintenance: Option<std::fs::File>,
+    pub maintenance: Option<crate::cli_updates::Lease>,
 }
 
 impl From<AgentReply> for CompletedReply {

@@ -364,7 +364,7 @@ static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 #[derive(Debug)]
 pub struct RunGuard {
     key: String,
-    _cli_lease: Option<std::fs::File>,
+    _cli_lease: Option<crate::cli_updates::Lease>,
 }
 impl Drop for RunGuard {
     fn drop(&mut self) {
