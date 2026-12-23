@@ -3308,6 +3308,8 @@ pub fn run() {
                         .map(std::path::PathBuf::from)
                         .filter(|p| p.is_dir());
                     let Some(folder) = folder else { return };
+                    // A waiting Antigravity process holds the lease the first update check needs.
+                    cli_updates::wait_startup(&tokio_util::sync::CancellationToken::new()).await;
                     let access = agents::effective_access("gemini", engine.config.access("gemini"), true);
                     agents::prewarm_antigravity(gemini, access, &folder, engine.config.model("gemini").as_deref()).await;
                 });

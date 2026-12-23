@@ -15,6 +15,12 @@ if (!IN_APP && demoProgress) {
   liveProgress.post({ id: "demo:timer", title: "Usage limit resets", startedAt: now - 1_800_000, endsAt: now + 1_500_000 });
 }
 
+/**
+ * Whether Consilium lists its own running work (command boxes, checks, downloads, builds) in the
+ * status dock, beside the boxes AIs draw there (see StatusBox.tsx). Off, nothing polls for it.
+ */
+export const LIVE_PROGRESS_BOX: boolean = true;
+
 const COLLAPSED_KEY = "consilium.live-progress.collapsed";
 const POLL_MS = 3_000;
 /** A receipt normally lands within a second of the command ending. */
@@ -32,7 +38,7 @@ export function useCommandProgress(events: readonly ChatEvent[]) {
   const latest = useRef(events);
   useEffect(() => { latest.current = events; }, [events]);
   useEffect(() => {
-    if (!IN_APP) return;
+    if (!IN_APP || !LIVE_PROGRESS_BOX) return;
     let live = true;
     let first = true;
     const running = new Set<string>();
@@ -89,6 +95,7 @@ export function useMessageProgress(conversation: string | null, events: readonly
   const names = useRef(nameOf);
   names.current = nameOf;
   useEffect(() => {
+    if (!LIVE_PROGRESS_BOX) return;
     const following = followMessages(liveProgress);
     follower.current = following;
     return () => following.stop();
@@ -96,7 +103,7 @@ export function useMessageProgress(conversation: string | null, events: readonly
   useEffect(() => { follower.current?.update(events, names.current); }, [conversation, events]);
 }
 
-/** The box in the corner that lists what is running, how far it is and about how long is left. */
+/** Consilium's own box in the status dock: what is running, how far it is and about how long is left. */
 export function LiveProgress() {
   const items = useSyncExternalStore(liveProgress.subscribe, liveProgress.getSnapshot);
   const [now, setNow] = useState(() => Date.now());

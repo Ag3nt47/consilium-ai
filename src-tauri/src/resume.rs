@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -310,6 +310,27 @@ impl TurnLedger {
     }
 }
 
+/// Rewrites a journal that cannot be replaced by a rename. A terminal started by a packaged
+/// (MSIX) Windows app sees a merged AppData folder: its new files are stored privately, so
+/// renaming one over the shared journal fails with "not the same device" although both paths are
+/// in one folder. Writing to the existing file still reaches the shared one. The caller holds the
+/// journal locks. The old contents are put back if the write fails; only a crash or power loss
+/// during this short write can leave the journal incomplete.
+fn overwrite_existing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let previous = std::fs::read(path)?;
+    // Never created here: a new file would be private to the packaged app and unseen by Consilium.
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let mut write = |contents: &[u8]| {
+        file.seek(std::io::SeekFrom::Start(0))?;
+        file.write_all(contents)?;
+        file.set_len(contents.len() as u64)?;
+        file.sync_all()
+    };
+    write(bytes).inspect_err(|_| {
+        let _ = write(&previous);
+    })
+}
+
 impl Journal {
     pub fn load(path: PathBuf) -> Self {
         Journal {
@@ -340,6 +361,12 @@ impl Journal {
     }
 
     fn save(&self, items: &JournalState) -> std::io::Result<()> {
+        self.save_with(items, crate::store::rename_into_place)
+    }
+
+    fn save_with(
+        &self, items: &JournalState, rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(items).map_err(std::io::Error::other)?;
         let name = self.path.file_name().and_then(|name| name.to_str()).unwrap_or("turns.json");
         let tmp = self.path.with_file_name(format!(
@@ -350,8 +377,16 @@ impl Journal {
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
-            // A failed rename must not rewrite the prior turn in place during a handoff.
-            crate::store::rename_into_place(&tmp, &self.path)
+            // A failed rename must not rewrite the prior turn in place during a handoff. The one
+            // exception is a virtualised folder, where no rename can ever succeed.
+            match rename(&tmp, &self.path) {
+                Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                    overwrite_existing(&self.path, &bytes)?;
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(())
+                }
+                renamed => renamed,
+            }
         })();
         if saved.is_err() {
             let _ = std::fs::remove_file(tmp);
@@ -744,6 +779,38 @@ mod tests {
         assert!(stopped.stopped);
         assert_eq!(stopped.after, Some(99));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn only_a_virtualised_folder_lets_the_journal_be_rewritten_in_place() {
+        let dir = std::env::temp_dir().join(format!("consilium-virtual-journal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = Journal::load(dir.join("turns.json"));
+        let refuse = |kind: std::io::ErrorKind| move |_: &std::path::Path, _: &std::path::Path| Err(std::io::Error::from(kind));
+        let state = |ids: &[&str]| JournalState {
+            turns: ids.iter().map(|id| (id.to_string(), Pending::new(id, vec!["gpt".into()], 1))).collect(),
+            ..Default::default()
+        };
+        let saved = || {
+            let mut ids: Vec<_> = journal.read_checked().unwrap().turns.into_keys().collect();
+            ids.sort();
+            ids
+        };
+
+        // With no shared journal to write to, a private one must not be reported as saved.
+        assert!(journal.save_with(&state(&["a"]), refuse(std::io::ErrorKind::CrossesDevices)).is_err());
+        assert!(!journal.path.exists());
+
+        journal.save(&state(&["a", "b"])).unwrap();
+        assert!(journal.save_with(&state(&["c"]), refuse(std::io::ErrorKind::PermissionDenied)).is_err());
+        assert_eq!(saved(), ["a", "b"], "any other refusal keeps the prior turns");
+
+        journal.save_with(&state(&["c"]), refuse(std::io::ErrorKind::CrossesDevices)).unwrap();
+        assert_eq!(saved(), ["c"], "a shorter journal leaves no old bytes behind");
+
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["turns.json"], "no temporary files are left");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
