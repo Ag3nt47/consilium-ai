@@ -1715,7 +1715,8 @@ fn protect_html(bytes: Vec<u8>, token: &str) -> Result<Vec<u8>, String> {
         String::from_utf8(bytes).map_err(|_| "The HTML file is not valid UTF-8.".to_string())?;
     let text = prefix_root_attributes(&text, token);
     let guard = format!(
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"{HTML_CSP}\"><meta name=\"referrer\" content=\"no-referrer\">{}",
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{HTML_CSP}\"><meta name=\"referrer\" content=\"no-referrer\"><script>{}</script>{}",
+        include_str!("window_port.js"),
         preview_guard(token)
     );
     let index = html_guard_offset(&text);
@@ -1820,7 +1821,7 @@ const FRAME_CSP: &str = "default-src 'none'; frame-src consilium-workspace: http
 /// Keeps a project's HTML page from leaving for a web address, and taking what it read along.
 /// The app's own policy must allow web frames (live Material cards), and a page's policy cannot
 /// limit where the page itself goes; the policy of the page around it can. So the page is served
-/// inside a small one that allows only this protocol, and relays messages both ways.
+/// inside a small one that allows only this protocol, and passes on the page's port.
 fn contained(uri: &tauri::http::Uri, served: tauri::http::Response<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
     let html = served.headers().get(tauri::http::header::CONTENT_TYPE)
         .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
@@ -2331,6 +2332,18 @@ mod tests {
         assert_eq!(contained(&uri("/tok/a.html?revision=1&consilium-framed=1"), html()).body(), b"<p>page</p>");
         assert_eq!(contained(&uri("/tok/a.js"), response(200, "text/javascript; charset=utf-8", b"1".to_vec())).body(), b"1");
         assert_eq!(contained(&uri("/tok/a.html"), response(404, "text/plain; charset=utf-8", b"gone".to_vec())).status(), 404);
+    }
+
+    #[test]
+    fn a_project_page_opens_its_own_port_before_any_script_of_its_own() {
+        let page = "<!doctype html><script>first()</script>";
+        let served = String::from_utf8(protect_html(page.as_bytes().to_vec(), "tok").unwrap()).unwrap();
+        let port = served.find("consiliumPort: 1").unwrap();
+        assert!(port < served.find("first()").unwrap());
+        assert_eq!(served.matches("new MessageChannel()").count(), 1);
+        // The frame around it passes on the port and never a plain message.
+        let frame = include_str!("workspace_frame.html");
+        assert!(frame.contains("event.data?.consiliumPort === 1") && !frame.contains("postMessage(event.data"));
     }
 
     #[test]

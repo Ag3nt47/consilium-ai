@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  MAX_CHANGES_PER_MINUTE, aisForWindow, computerForWindow, createWindowBridge, readBridgeMessage,
+  MAX_CHANGES_PER_MINUTE, aisForWindow, computerForWindow, createWindowBridge, createWindowLine, readBridgeMessage,
   runningForWindow, taskChange, tasksForWindow,
 } from "../src/window-bridge.mjs";
 
@@ -160,9 +160,59 @@ test("a window that loads again has to be allowed again", async () => {
   assert.equal(asks(), 1);
 });
 
+test("an answer still being read when the window moves on is dropped", async () => {
+  const sent = [];
+  let finish;
+  const bridge = createWindowBridge({
+    send: (message) => sent.push(message),
+    sources: { tasks: () => new Promise((resolve) => { finish = resolve; }), applyTask: async () => {} },
+  });
+  bridge.allow();
+  for (const request of [{ consilium: 1, id: 1, ask: "tasks" }, { consilium: 1, watch: ["tasks"] }]) {
+    bridge.receive(request);
+    bridge.reset();
+    finish([{ id: 1 }]);
+    await flush();
+    bridge.allow();
+  }
+  bridge.receive({ consilium: 1, id: 2, task: { op: "done", task: "#1" } });
+  bridge.reset();
+  await flush();
+  assert.deepEqual(sent, []);
+});
+
+test("a second document in the frame gets a line of its own and nothing of the first one's", async () => {
+  const events = [];
+  const line = createWindowLine({ onMessage: (data) => events.push(data), onAway: () => events.push("away") });
+  const pages = [new MessageChannel(), new MessageChannel(), new MessageChannel()];
+  const got = pages.map(() => []);
+  pages.forEach((page, index) => { page.port1.onmessage = (event) => got[index].push(event.data); });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  try {
+    line.connect(pages[0].port2, "a");
+    pages[0].port1.postMessage("one");
+    line.send("for one");
+    await settle();
+    pages[1].port1.postMessage("two");
+    line.connect(pages[1].port2, "a");
+    pages[0].port1.postMessage("late");
+    line.send("for two");
+    await settle();
+    assert.deepEqual(events, ["one", "away", "two"]);
+    assert.deepEqual(got.slice(0, 2), [["for one"], ["for two"]]);
+    // An edit gives the frame a new address: the same window, so nothing is forgotten.
+    line.connect(pages[2].port2, "b");
+    assert.equal(events.filter((event) => event === "away").length, 1);
+  } finally {
+    line.close();
+    pages.forEach((page) => { page.port1.close(); page.port2.close(); });
+  }
+});
+
 test("the bridge is attached only to project windows, and takes messages only from its own frame", () => {
   const frame = readFileSync(new URL("../src/WindowBridge.tsx", import.meta.url), "utf8");
-  assert.match(frame, /event\.source === frame\.current\?\.contentWindow/);
+  assert.match(frame, /event\.source !== frame\.current\?\.contentWindow\) return;/);
+  assert.doesNotMatch(frame, /contentWindow\?*\.postMessage|onLoad/, "a page is reached only over its own port");
   assert.match(frame, /sandbox="allow-scripts"/);
   assert.doesNotMatch(frame, /allow-same-origin|allow-top-navigation|allow-popups/);
   const workspace = readFileSync(new URL("../src/ProjectWorkspace.tsx", import.meta.url), "utf8");

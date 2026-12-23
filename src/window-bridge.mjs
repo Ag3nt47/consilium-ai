@@ -139,6 +139,36 @@ export function computerForWindow(pressure) {
 }
 
 /**
+ * The line to the document in a window's frame. Each document sends a port of its own before its
+ * scripts run (src-tauri/src/window_port.js). The frame's window object stays the same when the
+ * page inside changes, so it cannot tell two pages apart; a port can, because it dies with its
+ * document. A second port for the same address means the window went somewhere by itself, or
+ * loaded again: `onAway` runs before anything the new document says is read.
+ */
+export function createWindowLine({ onMessage, onAway }) {
+  let port = null;
+  let opened = null;
+  const close = () => {
+    if (!port) return;
+    port.onmessage = null;
+    port.close();
+    port = null;
+  };
+  return {
+    connect(next, address) {
+      const away = opened === address;
+      opened = address;
+      close();
+      if (away) onAway();
+      port = next;
+      next.onmessage = (event) => { if (port === next) onMessage(event.data); };
+    },
+    send(message) { port?.postMessage(message); },
+    close,
+  };
+}
+
+/**
  * One window's side of the bridge, without a browser: `send` posts to the window, `sources`
  * read the app. Returns what to call with each message, on each tick, and when the window
  * loads again or closes.
@@ -149,6 +179,9 @@ export function createWindowBridge({ send, sources, working = () => true, now = 
   let watching = [];
   let last = {};
   let changes = [];
+  // Counts the documents this bridge has served: an answer still being read when the window
+  // moves on is dropped, not handed to the page that opened after it.
+  let page = 0;
   const waiting = [];
 
   const read = async (topic) => {
@@ -159,16 +192,20 @@ export function createWindowBridge({ send, sources, working = () => true, now = 
   };
   const reply = (id, body) => send({ consilium: BRIDGE_VERSION, ...(id !== null ? { id } : {}), ...body });
   const answer = async (id, topic) => {
+    const asker = page;
     try {
-      reply(id, { ok: true, topic, data: await read(topic) });
+      const data = await read(topic);
+      if (asker === page) reply(id, { ok: true, topic, data });
     } catch {
-      reply(id, { ok: false, error: `Consilium could not read ${topic}.` });
+      if (asker === page) reply(id, { ok: false, error: `Consilium could not read ${topic}.` });
     }
   };
   const push = async () => {
+    const watcher = page;
     for (const topic of watching) {
       let data;
       try { data = await read(topic); } catch { continue; }
+      if (watcher !== page) return;
       const shape = JSON.stringify(data);
       if (shape === last[topic]) continue;
       last[topic] = shape;
@@ -201,9 +238,10 @@ export function createWindowBridge({ send, sources, working = () => true, now = 
       if (!working()) return reply(message.kind === "task" ? message.id : null, { ok: false, error: "Click in this window first: a window can change something only while you are working in it." });
       if (!mayChange()) return reply(message.kind === "task" ? message.id : null, { ok: false, error: "Too many changes in a minute." });
       if (message.kind === "say") return sources.say(message.text);
+      const sender = page;
       return void Promise.resolve().then(() => sources.applyTask(message.op)).then(
-        () => { reply(message.id, { ok: true }); void push(); },
-        (error) => reply(message.id, { ok: false, error: text(String(error?.message ?? error), 200) || "Consilium refused that change." }),
+        () => { if (sender === page) { reply(message.id, { ok: true }); void push(); } },
+        (error) => { if (sender === page) reply(message.id, { ok: false, error: text(String(error?.message ?? error), 200) || "Consilium refused that change." }); },
       );
     },
     allow() {
@@ -216,6 +254,6 @@ export function createWindowBridge({ send, sources, working = () => true, now = 
     },
     tick() { if (allowed && watching.length) void push(); },
     /** The window loaded another page, or the same one again: it has to be allowed afresh. */
-    reset() { allowed = false; asked = false; watching = []; last = {}; waiting.splice(0); },
+    reset() { page += 1; allowed = false; asked = false; watching = []; last = {}; waiting.splice(0); },
   };
 }
