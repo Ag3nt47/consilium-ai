@@ -332,3 +332,11 @@ test("a picker result cannot add the old project's file after the conversation s
   assert.equal(previews, 0);
   assert.equal(commits, 0);
 });
+
+test("a project pane exports a copy only to the place chosen in the system dialog", () => {
+  const start = panel.indexOf("const exportCopy = async");
+  const flow = panel.slice(start, panel.indexOf("<article", start));
+  assert.ok(start > 0);
+  assert.match(flow, /await saveDialog\([\s\S]*if \(!destination\) return;[\s\S]*api\.projectWorkspaceExport\(conversation, pane\.path, from, destination\)/);
+  assert.match(nativeApp, /project_workspace_preview,\s+project_workspace_export,/);
+});

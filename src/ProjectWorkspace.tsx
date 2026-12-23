@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
@@ -497,6 +498,7 @@ function PaneCard({
   const label = pane.title || workspacePaneLabel(pane.path);
   const [sharing, setSharing] = useState(false);
   const [shareNotice, setShareNotice] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const resolve = useCallback((requested: string, resolved: string) => {
     update((current) => resolveWorkspacePane(current, requested, resolved));
   }, [update]);
@@ -506,6 +508,26 @@ function PaneCard({
   const saved = useCallback((path: string, revision: string, changedAt: number) => {
     update((current) => recordWorkspaceRevision(current, path, revision, "human", changedAt));
   }, [update]);
+  const exportCopy = async (from: string) => {
+    const name = pane.path.split(/[\\/]/).pop() || label;
+    const extension = /\.([^.]+)$/.exec(name)?.[1];
+    setExporting(true);
+    setShareNotice(null);
+    try {
+      const destination = await saveDialog({
+        title: `Export ${name}`,
+        defaultPath: name,
+        filters: extension ? [{ name: `${extension.toUpperCase()} file`, extensions: [extension] }] : undefined,
+      });
+      if (!destination) return;
+      await api.projectWorkspaceExport(conversation, pane.path, from, destination);
+      setShareNotice(`Exported ${destination.split(/[\\/]/).pop()}`);
+    } catch (reason) {
+      setShareNotice(String(reason));
+    } finally {
+      setExporting(false);
+    }
+  };
   return (
     <article
       hidden={hidden}
@@ -532,6 +554,15 @@ function PaneCard({
           {pane.owners.length > 1 && <em>shared</em>}
         </div>
         <div className="project-workspace-pane-actions">
+          {IN_APP && root && target.kind === "file" && (
+            <button type="button" className="link" disabled={exporting}
+              title="Save a copy of this file somewhere else. Unsaved edits are not included."
+              aria-label={`Export a copy of ${pane.path}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                void exportCopy(root);
+              }}>{exporting ? "Exporting…" : "Export"}</button>
+          )}
           {root && target.kind === "file" && !pane.path.startsWith("@linked/") && (
             <button type="button" className="link" disabled={sharing}
               title="Share this bounded file bundle with linked computers"
