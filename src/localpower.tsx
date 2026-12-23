@@ -232,7 +232,7 @@ export function LocalPowerDivider({
             onClick={() => void run("off")}
             disabled={!switches.canTurnOff}
             aria-label="Turn off all local AIs"
-            title="Stop the local AIs' answers, turn them all off and stop the model servers Consilium started, which frees their memory"
+            title="Stop the local AIs' answers, turn them all off and stop their model servers, which frees their memory. This includes a server that was already running, such as Ollama, even if another app is using it."
           >
             <span className="local-power-icon" aria-hidden="true">⏻</span> {pending === "off" ? "Stopping…" : "Turn off"}
           </button>

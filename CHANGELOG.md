@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Turn off on the Local AIs divider also stops model servers that were already running, even if another app is using them, and closes the Ollama app when it runs that server, so it cannot start it again. Turning off a single local AI, or quitting Consilium, still leaves a server you started yourself running.
+- While a local AI's power switch is off, its chat switch shows as off too, and a message can no longer start Ollama for it.
+
 ## 0.3.89
 
 - The Project Workspace is now the one box beside the chat, with chat on the left. A pane can hold a secure web page or a map as well as a project file, so it opens in any conversation: type a web address or `map 48.85, 2.35` into its address box, or an AI opens one with `WORKSPACE: open https://…` or `WORKSPACE: open map <latitude>,<longitude>`. Sites that refuse to be shown inside another app stay blank and offer Open in browser. AIs cannot see or act inside web pages yet.

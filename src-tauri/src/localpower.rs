@@ -7,8 +7,9 @@
 //!   free memory and, when short, frees room safely: it stops the other local models it started
 //!   itself. It never closes the person's own apps; if memory is still short it says which apps
 //!   use the most and starts only when the person chooses "Start anyway".
-//! - Turning off (or quitting Consilium) ends only the server Consilium started. A server the
-//!   person started themselves (an Ollama other apps rely on, say) is left running.
+//! - Turning one off (or quitting Consilium) ends only the server Consilium started. A server the
+//!   person started themselves (an Ollama other apps rely on, say) is left running. "Turn all off"
+//!   is the exception: it also stops a local AI's server that was already running.
 //! - Models assigned to another linked computer are not switched here: they use that computer's
 //!   resources, not this one's.
 
