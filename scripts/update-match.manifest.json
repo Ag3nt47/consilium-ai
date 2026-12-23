@@ -134,6 +134,7 @@
       "src-tauri/src/wifi.rs": 14,
       "src-tauri/src/wifi/ethernet.rs": 11,
       "src-tauri/src/wifi/linux_radio.rs": 1,
+      "src-tauri/src/web_panes.rs": 1,
       "src-tauri/src/windows_update.rs": 15,
       "src-tauri/src/worktree.rs": 3
     },
@@ -202,6 +203,7 @@
       "src-tauri/src/wifi.rs": "OS Wi-Fi RSSI and enable-only radio recovery adapters for CoreWLAN macOS, Native WLAN Windows, and NetworkManager Linux (#4447).",
       "src-tauri/src/wifi/linux_radio.rs": "Linux NetworkManager adapter; pure radio-state policy tests compile on every platform (#4447).",
       "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux.",
+      "src-tauri/src/web_panes.rs": "Windows and macOS lay a child web view over each web pane; WebKitGTK cannot place one at a position, so Linux keeps the sandboxed iframe.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees."
     }
