@@ -50,6 +50,7 @@ export interface WindowLine {
   send(message: Record<string, unknown>): void;
   close(): void;
 }
+export function fromOpenAddress(reported: unknown, address: string | undefined): boolean;
 export function createWindowLine(options: { onMessage: (data: unknown) => void; onAway: () => void }): WindowLine;
 export function createWindowBridge(options: {
   send: (message: Record<string, unknown>) => void;

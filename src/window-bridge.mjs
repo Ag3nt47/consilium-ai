@@ -139,6 +139,17 @@ export function computerForWindow(pressure) {
 }
 
 /**
+ * Whether a port came from the version of the window that is meant to be open. `reported` is the
+ * address of the page around the document (src-tauri/src/workspace_frame.html), which only that
+ * page can set. When Consilium gives the window a new address, a page the old one went to may
+ * still send its port; it must not be taken for the new file's.
+ */
+export function fromOpenAddress(reported, address) {
+  if (typeof reported !== "string" || !address) return false;
+  try { return new URL(reported).href === new URL(address).href; } catch { return false; }
+}
+
+/**
  * The line to the document in a window's frame. Each document sends a port of its own before its
  * scripts run (src-tauri/src/window_port.js). The frame's window object stays the same when the
  * page inside changes, so it cannot tell two pages apart; a port can, because it dies with its

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  MAX_CHANGES_PER_MINUTE, aisForWindow, computerForWindow, createWindowBridge, createWindowLine, readBridgeMessage,
+  MAX_CHANGES_PER_MINUTE, aisForWindow, computerForWindow, createWindowBridge, createWindowLine, fromOpenAddress, readBridgeMessage,
   runningForWindow, taskChange, tasksForWindow,
 } from "../src/window-bridge.mjs";
 
@@ -207,6 +207,21 @@ test("a second document in the frame gets a line of its own and nothing of the f
     line.close();
     pages.forEach((page) => { page.port1.close(); page.port2.close(); });
   }
+});
+
+test("a port is taken only from the version of the window that is meant to be open", () => {
+  for (const base of ["consilium-workspace://localhost", "http://consilium-workspace.localhost"]) {
+    const url = (revision) => `${base}/tok/my%20page.html?revision=${revision}`;
+    assert.equal(fromOpenAddress(url(2), url(2)), true);
+    assert.equal(fromOpenAddress(url(1), url(2)), false, "a page the old version went to");
+  }
+  assert.equal(fromOpenAddress("http://consilium-workspace.localhost/a%20b.html", "http://CONSILIUM-workspace.localhost/a b.html"), true, "one address, written two ways");
+  for (const reported of [undefined, null, {}, "", "not an address"]) assert.equal(fromOpenAddress(reported, "http://consilium-workspace.localhost/a.html"), false);
+  const frame = readFileSync(new URL("../src/WindowBridge.tsx", import.meta.url), "utf8");
+  assert.ok(frame.indexOf("!fromOpenAddress(event.data.address, served.current)) return;") < frame.indexOf("line.connect("));
+  assert.match(frame, /served\.current !== undefined && !fromOpenAddress/);
+  const outer = readFileSync(new URL("../src-tauri/src/workspace_frame.html", import.meta.url), "utf8");
+  assert.match(outer, /\{ consiliumPort: 1, address: location\.href \}/);
 });
 
 test("the bridge is attached only to project windows, and takes messages only from its own frame", () => {

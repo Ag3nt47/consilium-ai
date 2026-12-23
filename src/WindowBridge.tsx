@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
-import { WATCH_MS, createWindowBridge, createWindowLine, type BridgeSources, type WindowBridge } from "./window-bridge.mjs";
+import { WATCH_MS, createWindowBridge, createWindowLine, fromOpenAddress, type BridgeSources, type WindowBridge } from "./window-bridge.mjs";
 import windowPort from "../src-tauri/src/window_port.js?raw";
 
 /** The live data and the two ways back that a window made by an AI may use; null: no bridge. */
@@ -34,6 +34,8 @@ export function BridgedFrame({ windowKey, name, title, src, srcDoc }: {
   key.current = windowKey;
   const address = useRef("");
   address.current = src ?? srcDoc ?? "";
+  const served = useRef(src);
+  served.current = src;
   // Whether the frame still shows the file Consilium opened, so an Allow may be remembered for it.
   const ownFile = useRef(true);
   const opened = useRef<string | null>(null);
@@ -70,6 +72,8 @@ export function BridgedFrame({ windowKey, name, title, src, srcDoc }: {
     const onMessage = (event: MessageEvent) => {
       if (!event.source || event.source !== frame.current?.contentWindow) return;
       if (event.data?.consiliumPort !== 1 || event.ports.length !== 1) return;
+      // The browser demo has no page around the document, so no address to compare.
+      if (served.current !== undefined && !fromOpenAddress(event.data.address, served.current)) return;
       if (opened.current !== address.current) {
         // An Allow given to a page the window went to is not one for the file itself.
         if (!ownFile.current) { live.reset(); setAsking(false); }
