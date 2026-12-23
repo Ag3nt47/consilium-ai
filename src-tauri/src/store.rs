@@ -298,7 +298,7 @@ pub struct Store {
 }
 
 enum TurnProbe {
-    Free(fs::File),
+    Free(TurnLock),
     Held,
     Unknown,
 }
@@ -306,7 +306,15 @@ enum TurnProbe {
 /// Held while this process runs a conversation's AIs. The operating system releases it when the
 /// file is closed, so a quit or crash can never leave a conversation locked.
 pub struct TurnLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for TurnLock {
+    /// Unlocks before closing. A program this process is starting at that moment briefly has its
+    /// own copy of the file, and closing alone would leave the lock held until that copy is gone.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 #[derive(Debug)]
@@ -365,7 +373,7 @@ impl Store {
         Self::check(id).ok()?;
         match self.probe_turn_lock(id) {
             TurnProbe::Free(_) if !self.conversation_exists(id) => None,
-            TurnProbe::Free(file) => Some(TurnLock { _file: file }),
+            TurnProbe::Free(lock) => Some(lock),
             TurnProbe::Held | TurnProbe::Unknown => None,
         }
     }
@@ -382,7 +390,7 @@ impl Store {
                 continue;
             };
             match file.try_lock() {
-                Ok(()) => return TurnProbe::Free(file),
+                Ok(()) => return TurnProbe::Free(TurnLock { file }),
                 Err(std::fs::TryLockError::WouldBlock) => return TurnProbe::Held,
                 Err(std::fs::TryLockError::Error(_)) => continue,
             }
@@ -1928,6 +1936,19 @@ mod tests {
         drop(lock);
         assert!(!b.turn_locked(&c.id));
         assert!(b.try_turn_lock(&c.id).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_released_turn_lock_is_free_even_while_a_starting_program_has_a_copy() {
+        let (store, dir) = temp_store();
+        let c = store.create("x").unwrap();
+        let lock = store.try_turn_lock(&c.id).expect("free at first");
+        // Stands in for the copy a child process holds between fork and exec.
+        let copy = lock.file.try_clone().unwrap();
+        drop(lock);
+        assert!(!store.turn_locked(&c.id));
+        drop(copy);
         fs::remove_dir_all(dir).unwrap();
     }
 

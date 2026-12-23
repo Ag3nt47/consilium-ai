@@ -22,7 +22,7 @@ const config = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.
 const prompt = readFileSync(new URL("../src-tauri/src/prompt.rs", import.meta.url), "utf8");
 
 test("project workspace stays hidden until a project conversation has an open pane", () => {
-  assert.match(app, /current && projectWorkspaceRoot && projectWorkspace\.layout\.panes\.length/);
+  assert.match(app, /current && workspaceIsOpen\(projectWorkspace\.layout\) && !projectWorkspace\.layout\.chatOnly/);
   assert.match(app, /conversation-shell\$\{projectWorkspaceVisible \? " with-project-workspace" : ""\}/);
   assert.match(app, /Chat full width/);
 });
@@ -331,4 +331,12 @@ test("a picker result cannot add the old project's file after the conversation s
   assert.equal(await opening, "stale");
   assert.equal(previews, 0);
   assert.equal(commits, 0);
+});
+
+test("a project pane exports a copy only to the place chosen in the system dialog", () => {
+  const start = panel.indexOf("const exportCopy = async");
+  const flow = panel.slice(start, panel.indexOf("<article", start));
+  assert.ok(start > 0);
+  assert.match(flow, /await saveDialog\([\s\S]*if \(!destination\) return;[\s\S]*api\.projectWorkspaceExport\(conversation, pane\.path, from, destination\)/);
+  assert.match(nativeApp, /project_workspace_preview,\s+project_workspace_export,/);
 });
