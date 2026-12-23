@@ -768,6 +768,18 @@ validated content. Use SVG for pictures, diagrams, and offline maps; Markdown fo
 and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
 the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.";
 
+/// How to draw a live status box above the chat (see `src/status-boxes.mjs`).
+pub(crate) const STATUS_BOX_GUIDANCE: &str = "\n\nStatus boxes: to keep live state in the human's view (a build, a download, a countdown, \
+a checklist, a few numbers, a choice), emit one closed `status` fence containing exactly one JSON object: \
+{\"id\":\"short-name\",\"title\":\"...\",\"state\":\"running|done|failed\",\"blocks\":[...]}. Lay it out yourself from up to 8 blocks: \
+{\"type\":\"bar\",\"label\":\"...\",\"percent\":72,\"note\":\"...\"}, {\"type\":\"timer\",\"label\":\"...\",\"left\":\"10 min\"} (or \
+\"until\" with an ISO time, or \"since\" to count up), {\"type\":\"steps\",\"items\":[{\"text\":\"...\",\"state\":\"done|doing|todo|failed\"}]}, \
+{\"type\":\"stats\",\"items\":[{\"label\":\"...\",\"value\":\"...\"}]}, {\"type\":\"spark\",\"label\":\"...\",\"values\":[1,2,3]}, \
+{\"type\":\"text\",\"text\":\"...\"} and {\"type\":\"buttons\",\"items\":[{\"label\":\"...\",\"say\":\"...\"}]}, whose `say` text is put in \
+the human's message box for them to send. Consilium draws the box in the app's theme, centred above the chat. Send the same \
+id again in a later message to update it, with state done or failed to finish it, or {\"id\":\"...\",\"close\":true} to remove \
+it. Show only what you measured: leave out a percentage or a time you do not know.";
+
 /// How to show a project file beside the chat (see `project_workspace`).
 pub(crate) const PROJECT_WORKSPACE_GUIDANCE: &str = "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. Opening the same path updates or joins its existing pane. After changing a file with your normal tools, put `WORKSPACE: update <project-relative path>` on its own line so the live pane reloads and credits the change to you. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. The human can edit HTML and Markdown/book files in place. Saves use the loaded file hash and show both versions when a newer revision is detected before replacement. Images/SVG and text/code files remain read-only. The same panes also show things that are not project files, for the human to use: `WORKSPACE: open https://<address> [as <title>]` shows a web page and `WORKSPACE: open map <latitude>,<longitude>[,<zoom>] [as <title>]` shows a map; you cannot see or act inside those. To make a window of your own (a tool, a game, a 3D view, a chart), write it as one self-contained HTML file in the project, with no network requests, and open it; any AI can then change that file and post `WORKSPACE: update`. Do not put these directives inside a code fence.";
 
@@ -938,6 +950,7 @@ masks the output of a preceding step (such as a delete).",
         );
     }
     s.push_str(MATERIALS_GUIDANCE);
+    s.push_str(STATUS_BOX_GUIDANCE);
     if ctx.workspace.is_some() {
         s.push_str(PROJECT_WORKSPACE_GUIDANCE);
     }
@@ -1825,6 +1838,7 @@ mod tests {
         assert!(s.contains("Put slow commands (compiles, downloads) in their own separate blocks"));
         assert!(s.contains("Generative materials:") && s.contains("one closed `material` fence"));
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
+        assert!(s.contains("Status boxes:") && s.contains("one closed `status` fence") && s.contains("leave out a percentage or a time you do not know"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
         assert!(s.contains("WORKSPACE: close <project-relative path>")
             && s.contains("Saves use the loaded file hash")

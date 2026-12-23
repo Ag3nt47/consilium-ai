@@ -4,6 +4,7 @@
 
 - Chat animations no longer drop out while the computer is busy. Every animation in the app was switched off whenever CPU or memory use reached 90% and switched back on when it dipped, checked every three seconds, so during a build new messages appeared with no entrance and one in progress could be cut off. Animations now stay on; only the costly extras (blur, scanlines, glows) are dropped, and only after the load has stayed high for 20 seconds. Computers with two cores or 4 GB of memory still run without animations, as before.
 - A collapsed PowerShell command or output box in the chat opens while the mouse rests on it and closes again after the mouse leaves, with the same expanding motion as a click. Click its heading to keep it open.
+- Status boxes are centred over the top of the chat instead of sitting in the window's corner, and an AI can draw its own. In a `status` block it lays the box out from progress bars, timers, checklists, number tiles, small line charts, text and buttons, and Consilium draws it in the app's theme; posting the same box again updates it in place, and a button puts its text in your message box for you to send. A box opens when it appears, then folds to its heading so it does not sit over the conversation: rest the mouse on it to open it again, or click the heading to keep it open. Consilium's own list of running commands, checks and builds, switched off in 0.3.89, is back as one of these boxes.
 
 ## 0.3.89
 
