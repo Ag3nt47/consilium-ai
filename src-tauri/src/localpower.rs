@@ -730,6 +730,141 @@ fn turn_off_inner(id: &str, automatic: bool) -> Option<PowerReport> {
     Some(report(id, "off", Vec::new(), 0, available_mb(), None, Vec::new(), detail))
 }
 
+/// "Turn all off": switches off every model in `active`, then also stops model servers that were
+/// already running at the address of any AI in `all`. Quitting the app never does the second part.
+pub fn turn_all_off(active: &[String], all: &[String]) -> Vec<BatchOutcome> {
+    let outcome = |id: &str| BatchOutcome::new(id, &display_name(id), &Ok(turn_off(id)));
+    let mut outcomes: Vec<BatchOutcome> = active.iter().map(|id| outcome(id)).collect();
+    for (id, detail) in stop_running_servers(all) {
+        let index = active.iter().position(|a| *a == id).unwrap_or_else(|| {
+            outcomes.push(outcome(&id));
+            outcomes.len() - 1
+        });
+        outcomes[index].detail = detail;
+    }
+    outcomes
+}
+
+/// Stops each recognised model server on this computer that Consilium could start again, and
+/// says what happened for every AI that uses it. A port with a model that is on is left alone.
+fn stop_running_servers(ids: &[String]) -> Vec<(String, String)> {
+    let ports: Vec<(&String, u16)> = ids.iter().filter_map(|id| Some((id, restartable_port(id)?))).collect();
+    let mut results: std::collections::BTreeMap<u16, Option<String>> = std::collections::BTreeMap::new();
+    for (_, port) in &ports {
+        let in_use = ports.iter().any(|(id, p)| p == port && state(id).is_some_and(|state| state != "off"));
+        if !in_use {
+            results.entry(*port).or_insert_with(|| stop_server_on(*port));
+        }
+    }
+    ports.into_iter().filter_map(|(id, port)| Some((id.clone(), results.get(&port)?.clone()?))).collect()
+}
+
+fn restartable_port(id: &str) -> Option<u16> {
+    launcher_for(id)?;
+    loopback_port(&crate::customai::entry(id)?.base_url)
+}
+
+fn loopback_port(base_url: &str) -> Option<u16> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if local { url.port_or_known_default() } else { None }
+}
+
+fn is_model_server(program: &str) -> bool {
+    let name = program.trim().rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    matches!(name.strip_suffix(".exe").unwrap_or(&name), "ollama" | "llama-server")
+}
+
+fn stop_server_on(port: u16) -> Option<String> {
+    let servers = || -> Vec<u32> {
+        listeners(port).into_iter().filter(|pid| program_name(*pid).is_some_and(|name| is_model_server(&name))).collect()
+    };
+    let found = servers();
+    if found.is_empty() {
+        return None;
+    }
+    for pid in found {
+        stop_external(pid);
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(500));
+        if servers().is_empty() {
+            return Some(format!("Off. The model server on port {port} was stopped and its memory released."));
+        }
+    }
+    Some(format!("Off, but the model server on port {port} is still running. Another program may be restarting it."))
+}
+
+fn tool_output(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    Some(String::from_utf8_lossy(&cmd.output().ok()?.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn listeners(port: u16) -> Vec<u32> {
+    tool_output("netstat", &["-ano"]).map(|text| parse_listeners(&text, port)).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn listeners(port: u16) -> Vec<u32> {
+    tool_output("lsof", &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+        .map(|text| text.lines().filter_map(|line| line.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Listening processes in Windows `netstat -ano` output. The state column is translated on
+/// some systems, so a listener is recognised by its empty remote address instead.
+#[cfg(any(windows, test))]
+fn parse_listeners(text: &str, port: u16) -> Vec<u32> {
+    let suffix = format!(":{port}");
+    let mut pids: Vec<u32> = text
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let listening = fields.len() >= 5
+                && fields[0] == "TCP"
+                && fields[1].ends_with(&suffix)
+                && matches!(fields[2], "0.0.0.0:0" | "[::]:0");
+            if listening { fields.last()?.parse().ok() } else { None }
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[cfg(windows)]
+fn program_name(pid: u32) -> Option<String> {
+    let text = tool_output("tasklist", &["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])?;
+    text.trim().strip_prefix('"')?.split('"').next().map(str::to_string)
+}
+
+#[cfg(not(windows))]
+fn program_name(pid: u32) -> Option<String> {
+    tool_output("ps", &["-o", "comm=", "-p", &pid.to_string()])
+}
+
+#[cfg(windows)]
+fn stop_external(pid: u32) {
+    signal_group(pid, true);
+}
+
+/// Only the server itself is signalled: its process group can belong to the person's terminal.
+#[cfg(unix)]
+fn stop_external(pid: u32) {
+    // SAFETY: kill has no memory preconditions, and `pid` was just read from the system.
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+}
+
 /// Ends every server Consilium started, including ones still starting, before it returns;
 /// called when the app quits. A start's async task need not run again for its process to end.
 pub fn stop_all() {
@@ -1814,5 +1949,36 @@ mod tests {
         drop(answering);
         let (at_work, idle) = split_at_work(vec![vec!["power-test-qwen".to_string()]], &|id| crate::auto_power::global().is_busy(id));
         assert!(at_work.is_empty() && idle.len() == 1);
+    }
+}
+
+#[cfg(test)]
+mod all_off_tests {
+    use super::*;
+
+    #[test]
+    fn listeners_are_found_by_exact_port_in_any_language() {
+        let text = "  TCP    127.0.0.1:11434   0.0.0.0:0         LISTENING    12184\r\n  TCP    [::1]:11434       [::]:0            ABH\u{d6}REN      12185\r\n  TCP    127.0.0.1:11434   127.0.0.1:50000   ESTABLISHED  7\r\n  TCP    127.0.0.1:1143    0.0.0.0:0         LISTENING    8\r\n";
+        assert_eq!(parse_listeners(text, 11434), vec![12184, 12185]);
+        assert!(parse_listeners(text, 434).is_empty());
+    }
+
+    #[test]
+    fn only_known_model_servers_are_stopped() {
+        assert!(is_model_server("ollama.exe"));
+        assert!(is_model_server("/Applications/Ollama.app/Contents/Resources/ollama\n"));
+        assert!(is_model_server("llama-server"));
+        assert!(!is_model_server("ssh"));
+        assert!(!is_model_server("svchost.exe"));
+        assert!(!is_model_server(""));
+    }
+
+    #[test]
+    fn only_servers_on_this_computer_have_a_port_to_stop() {
+        assert_eq!(loopback_port("http://127.0.0.1:11434/v1"), Some(11434));
+        assert_eq!(loopback_port("http://localhost:8080"), Some(8080));
+        assert_eq!(loopback_port("http://[::1]:8080"), Some(8080));
+        assert_eq!(loopback_port("http://192.168.1.5:11434"), None);
+        assert_eq!(loopback_port("https://example.com"), None);
     }
 }

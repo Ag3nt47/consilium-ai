@@ -1739,11 +1739,10 @@ async fn local_power_all_on(state: State<'_, AppState>, conversation: Option<Str
 #[tauri::command]
 async fn local_power_all_off(state: State<'_, AppState>, conversation: Option<String>) -> Result<Vec<localpower::BatchOutcome>, String> {
     localpower::cancel_batch();
-    let active: Vec<String> = controlled_local_ais().into_iter().filter(|id| localpower::state(id).is_some_and(|state| state != "off")).collect();
+    let all = controlled_local_ais();
+    let active: Vec<String> = all.iter().filter(|id| localpower::state(id).is_some_and(|state| state != "off")).cloned().collect();
     let stopped = state.engine.stop_agents(&active);
-    let outcomes = tauri::async_runtime::spawn_blocking(move || {
-        active.iter().map(|id| localpower::BatchOutcome::new(id, &localpower::display_name(id), &Ok(localpower::turn_off(id)))).collect::<Vec<_>>()
-    })
+    let outcomes = tauri::async_runtime::spawn_blocking(move || localpower::turn_all_off(&active, &all))
     .await
     .map_err(|e| e.to_string())?;
     note_local_power(&state, conversation.as_deref(), &localpower::all_off_note(&outcomes, stopped));
