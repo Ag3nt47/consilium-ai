@@ -2,7 +2,7 @@
 
 ## 0.3.89
 
-- The live-progress box under the Tasks button now wears the theme around it: frosted in Glass, a square plate with corner marks and a segmented meter in Netrunner, a neon border and sunset meter in Retro '84. With effects on, Netrunner and Retro '84 open it as a line that drops from the Tasks button and unfolds. A command box whose first line only stores a value is titled by its first real command.
+- The live-progress pill under the Tasks button is switched off for now. Running work will be shown in the workspace's AI-made boxes once those are ready, and the pill's code stays in place until then. `PROGRESS:` lines in chat are plain text again.
 - The Project Workspace is now the one box beside the chat, with chat on the left. A pane can hold a secure web page or a map as well as a project file, so it opens in any conversation: type a web address or `map 48.85, 2.35` into its address box, or an AI opens one with `WORKSPACE: open https://…` or `WORKSPACE: open map <latitude>,<longitude>`. Sites that refuse to be shown inside another app stay blank and offer Open in browser. AIs cannot see or act inside web pages yet.
 - A new message can no longer be refused because a program Consilium was starting held on to the chat's turn lock after the previous turn had ended (macOS and Linux).
 - Project files open in the workspace have an Export button that saves a copy wherever you choose, including files shared by a linked computer. A page's own download buttons stay blocked inside its preview.

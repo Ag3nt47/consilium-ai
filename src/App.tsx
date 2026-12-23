@@ -104,7 +104,7 @@ import { ChatAttachments } from "./ChatAttachments";
 import { ChatQuickHints } from "./ChatQuickHints";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
-import { LiveProgress, useCommandProgress, useMessageProgress } from "./LiveProgress";
+import { LIVE_PROGRESS_BOX, LiveProgress, useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { TaskBoardPanel } from "./tasks";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
@@ -7793,7 +7793,7 @@ export default function App() {
           </div>
         </div>
       )}
-      <LiveProgress />
+      {LIVE_PROGRESS_BOX && <LiveProgress />}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
