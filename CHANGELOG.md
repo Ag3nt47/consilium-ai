@@ -9,6 +9,9 @@
 - On Windows and macOS each web page in the workspace has a web view of its own, so sites that refuse to be shown inside another app now load, and the address bar shows where the page is. Sign-ins are kept: separately for each pane's address on Windows and macOS 14 or later, and as one shared set on older macOS. Pages cannot reach Consilium, this computer or the home network, or use the camera, microphone, location or clipboard. A page is hidden while a Consilium menu or dialog is over it. Linux still shows web pages in a frame.
 - A file downloaded from a web page in the workspace asks where to save it every time (Windows and macOS). A page can download one file at a time and must wait a few seconds after you cancel. Files reach a page only through the system's file picker, so one dragged onto it is refused.
 - Windows has full screen: press F11 or the Full screen button. It covers the title bar and the taskbar. Move the pointer to the top edge for minimise, leave full screen and close, or to the bottom edge for the taskbar.
+- AI CLI updates are checked as soon as Consilium starts, and AI turns wait for that check up to a time limit, so a turn no longer starts on a CLI that is about to be replaced. If an update is already installing, turns wait for it to finish. Stopping a turn ends its wait at once.
+- `consilium ask` no longer fails with "cannot move the file to a different disk drive" in a Windows terminal whose AppData folder is virtualised.
+- A copy of Consilium started with a separate `CONSILIUM_DATA` folder keeps its own Signal settings in that folder, so a trial copy cannot post to your real group. Normal installs keep their settings where they are. If you always run Consilium from a custom data folder, set up Signal again once after this update.
 
 ## 0.3.88
 
