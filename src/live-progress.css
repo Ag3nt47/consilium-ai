@@ -11,7 +11,7 @@
   /* Some themes have see-through panels, and this box floats over text. */
   background: linear-gradient(var(--panel-raised), var(--panel-raised)), var(--bg);
   color: var(--text);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
   border-radius: var(--radius);
   box-shadow: 0 10px 30px #0006;
   font-size: 13px;
@@ -41,6 +41,7 @@
 .live-progress-count { flex: none; }
 .live-progress-brief { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-weight: 400; }
 .live-progress-chevron { margin-left: auto; color: var(--muted); }
+.live-progress-head:hover .live-progress-chevron, .live-progress-head:focus-visible .live-progress-chevron { color: var(--accent); }
 
 .live-progress ul { list-style: none; margin: 0; padding: 0 12px 10px; display: grid; gap: 10px; }
 .live-progress li { display: grid; gap: 4px; min-width: 0; }
@@ -57,6 +58,105 @@
 .live-progress-track[data-unknown] > span { width: 30%; animation: live-progress-unknown 1.6s ease-in-out infinite alternate; }
 
 .live-progress-announcer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---------- The box wears the theme of the app around it ----------
+   It belongs with the menus that open from the top bar (.update-menu-pop, .folder-panel, .task-pop),
+   so each theme gives it the same border, surface, lettering and meter as those. */
+
+/* Glass: frosted, with the lit top edge. The surface stays dense because the box floats over text. */
+[data-theme="glass"] .live-progress {
+  border-color: rgba(255, 255, 255, 0.14);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.015) 42%),
+    rgba(18, 26, 42, 0.84);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 1px 0 0 rgba(255, 255, 255, 0.07),
+    0 16px 42px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(24px) saturate(145%);
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
+}
+[data-theme="glass"] .live-progress-track { background: rgba(255, 255, 255, 0.1); }
+[data-theme="glass"] .live-progress-track > span {
+  border-radius: 99px;
+  background: linear-gradient(90deg, rgba(186, 230, 253, 0.35), #bae6fd);
+  box-shadow: 0 0 8px rgba(186, 230, 253, 0.8);
+}
+[data-theme="glass"] .live-progress-dot[data-state="running"] { background: #bae6fd; box-shadow: 0 0 8px rgba(186, 230, 253, 0.8); }
+
+/* Netrunner: a square HUD plate with corner marks, console lettering and a segmented meter. */
+[data-theme="netrunner"] .live-progress {
+  border-radius: 0;
+  border-color: #294047;
+  background:
+    linear-gradient(var(--accent), var(--accent)) left top / 13px 1px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) left top / 1px 13px no-repeat,
+    linear-gradient(#2eff7b, #2eff7b) right bottom / 13px 1px no-repeat,
+    linear-gradient(#2eff7b, #2eff7b) right bottom / 1px 13px no-repeat,
+    rgba(9, 13, 16, 0.98);
+  box-shadow: 8px 8px 0 rgba(0, 240, 255, 0.055), 0 0 24px rgba(0, 240, 255, 0.1);
+}
+[data-theme="netrunner"] .live-progress-count {
+  font-family: var(--brand-font);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+[data-theme="netrunner"] :is(.live-progress-brief, .live-progress small) { font-family: var(--mono); font-size: 11px; }
+[data-theme="netrunner"] .live-progress-title > span { font-family: var(--mono); font-size: 12px; }
+[data-theme="netrunner"] .live-progress-dot { border-radius: 0; box-shadow: 0 0 6px currentColor; }
+[data-theme="netrunner"] .live-progress-dot[data-state="running"] { color: var(--accent); }
+[data-theme="netrunner"] .live-progress-dot[data-state="failed"] { color: var(--danger); }
+/* The mask cuts the track and its fill into the same blocks, however far the fill has got. */
+[data-theme="netrunner"] .live-progress-track {
+  height: 4px;
+  border-radius: 0;
+  background: #1f2a33;
+  -webkit-mask-image: repeating-linear-gradient(90deg, #000 0 5px, transparent 5px 7px);
+  mask-image: repeating-linear-gradient(90deg, #000 0 5px, transparent 5px 7px);
+}
+[data-theme="netrunner"] .live-progress li[data-state="success"] small { color: #2eff7b; }
+
+/* Retro '84: neon tube border, glowing capitals and the sunset meter. */
+[data-theme="retro84"] .live-progress {
+  border-color: rgba(255, 42, 133, 0.58);
+  background:
+    linear-gradient(145deg, rgba(255, 42, 133, 0.13), transparent 48%),
+    rgba(26, 7, 46, 0.97);
+  box-shadow:
+    inset 0 0 20px rgba(139, 92, 246, 0.1),
+    0 0 9px rgba(255, 42, 133, 0.2),
+    0 0 22px rgba(0, 245, 212, 0.06);
+}
+[data-theme="retro84"] .live-progress-count {
+  text-transform: uppercase;
+  letter-spacing: 0.075em;
+  text-shadow: 0 0 7px currentColor;
+}
+[data-theme="retro84"] .live-progress-dot { box-shadow: 0 0 7px currentColor; }
+[data-theme="retro84"] .live-progress-dot[data-state="running"] { background: #00f5d4; color: #00f5d4; }
+[data-theme="retro84"] .live-progress-dot[data-state="failed"] { color: var(--danger); }
+[data-theme="retro84"] .live-progress-track { height: 4px; background: rgba(255, 42, 133, 0.2); }
+[data-theme="retro84"] .live-progress-track > span {
+  background: linear-gradient(90deg, #ff2a85, #ffd166, #00f5d4);
+  box-shadow: 0 0 8px #ff2a85;
+}
+
+/* With effects on, those two themes open their menus as a line that grows and then unfolds
+   (see chooser-line-up in styles.css). This box hangs under the Tasks button, so its line drops
+   down the right edge and the box unfolds to the left. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .live-progress {
+    animation: live-progress-line-down var(--chooser-line-time, 260ms) var(--chooser-line-ease, ease-out) backwards;
+  }
+}
+
+@keyframes live-progress-line-down {
+  0% { clip-path: inset(0 0 100% calc(100% - 2px)); border-right-color: var(--accent); }
+  45% { clip-path: inset(0 0 0 calc(100% - 2px)); border-right-color: var(--accent); }
+  100% { clip-path: inset(0); }
+}
 
 @keyframes live-progress-in { from { opacity: 0; transform: translateY(8px); } }
 @keyframes live-progress-unknown { to { transform: translateX(233%); } }

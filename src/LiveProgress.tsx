@@ -15,6 +15,13 @@ if (!IN_APP && demoProgress) {
   liveProgress.post({ id: "demo:timer", title: "Usage limit resets", startedAt: now - 1_800_000, endsAt: now + 1_500_000 });
 }
 
+/**
+ * Off for now. The owner wants running work shown in the workspace's AI-made boxes, so this box
+ * waits until those are good enough to carry it. Nothing else is removed: the shared list, its
+ * styles and the feeds below stay, so setting this to true brings the box back as it was.
+ */
+export const LIVE_PROGRESS_BOX: boolean = false;
+
 const COLLAPSED_KEY = "consilium.live-progress.collapsed";
 const POLL_MS = 3_000;
 /** A receipt normally lands within a second of the command ending. */
@@ -32,7 +39,7 @@ export function useCommandProgress(events: readonly ChatEvent[]) {
   const latest = useRef(events);
   useEffect(() => { latest.current = events; }, [events]);
   useEffect(() => {
-    if (!IN_APP) return;
+    if (!IN_APP || !LIVE_PROGRESS_BOX) return;
     let live = true;
     let first = true;
     const running = new Set<string>();
@@ -89,6 +96,7 @@ export function useMessageProgress(conversation: string | null, events: readonly
   const names = useRef(nameOf);
   names.current = nameOf;
   useEffect(() => {
+    if (!LIVE_PROGRESS_BOX) return;
     const following = followMessages(liveProgress);
     follower.current = following;
     return () => following.stop();

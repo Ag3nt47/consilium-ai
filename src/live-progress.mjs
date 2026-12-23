@@ -209,6 +209,10 @@ export function statusText(item, at) {
 
 const LONG_WORK = /^(?:cargo|npm|npx|pnpm|yarn|node|python3?|pytest|dotnet|msbuild|cmake|make|gradle|gradlew|xcodebuild|swift|go|docker|git (?:clone|fetch|pull|push)|gh run watch|pip3?|curl|tar)\b/i;
 
+// A line that only stores a value says nothing about the work: `$w = 'C:\\build'` in PowerShell,
+// `out="$HOME/log"` in a shell. A line that stores what a program printed is kept.
+const STORES_A_VALUE = /^(?:\$[\w:]+\s*=\s*(?:['"\d@[]|\$(?:true|false|null|env:)\b)|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)$)/i;
+
 /**
  * Names a command box: the first line that starts a known build or tool, otherwise the first line
  * that is a command. `repeats` is true only for the former, whose timing is comparable.
@@ -217,7 +221,7 @@ export function describeCommand(code) {
   const lines = code.split(/\r?\n/)
     .flatMap((line) => line.split(/&&|;|\|\|/))
     .map((line) => line.trim().replace(/^(?:\$\s+|sudo\s+|&\s+)/, "").replace(/\s+/g, " "))
-    .filter((line) => line && !/^(?:#|::|rem\b|@?echo\b|cd\b|set\b|export\b|['"]|\W+$)/i.test(line));
+    .filter((line) => line && !/^(?:#|::|rem\b|@?echo\b|cd\b|set\b|export\b|['"]|\W+$)/i.test(line) && !STORES_A_VALUE.test(line));
   const work = lines.find((line) => LONG_WORK.test(line));
   const line = work ?? lines[0] ?? "Command";
   return { title: line.length > 64 ? `${line.slice(0, 63)}…` : line, line, repeats: !!work };
