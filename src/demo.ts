@@ -433,6 +433,13 @@ try {
 } catch {
   demoRuleBookFiles = {};
 }
+// The starter windows, loaded when one is opened in the browser demo; a Node test has none.
+let demoWindowFiles: Record<string, () => Promise<string>> = {};
+try {
+  demoWindowFiles = import.meta.glob<string>("../docs/window-starters/*.html", { query: "?raw", import: "default" });
+} catch {
+  demoWindowFiles = {};
+}
 const demoShippedRuleBooks = new Map<string, string>();
 const demoRuleBookAuthors = new Map<string, string>();
 const demoRuleBooksOff = new Set<string>();
@@ -698,6 +705,14 @@ export const demoApi = {
   mergeAgentBranch: async () => "0000000",
   discardAgentBranch: async () => undefined,
   tasksGet: async () => activeBoard,
+  // The two starter windows, so the window bridge can be tried without the desktop app.
+  projectWorkspacePreview: async (_id: string, path: string, expectedWorkspace: string) => {
+    const name = path.split("/").pop() ?? path;
+    const load = Object.entries(demoWindowFiles).find(([file]) => file.endsWith(`/${name}`))?.[1];
+    if (!load) throw new Error(`The demo has no file at ${path}.`);
+    const content = await load();
+    return { path, name, workspace_root: expectedWorkspace, kind: "html" as const, content, url: null, file_revision: "demo", revision: "demo", size: content.length };
+  },
   tasksStagePlan: async (_id: string, plan: string, priority: TaskPriority) => {
     const titles = plan.split(/\r?\n/).map((line) => line
       .replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\[ \]\s+)?/, "").trim()).filter(Boolean);
@@ -720,6 +735,8 @@ export const demoApi = {
     const t = activeBoard.tasks.find((x) => x.id === num);
     if (op.op === "add" && op.title) activeBoard.tasks.push({ id: ++activeBoard.next, title: op.title, owner: null, status: "todo", priority: op.priority, by: "human", updated: Date.now() });
     if (t && op.op === "done") t.status = "done";
+    if (t && op.op === "take") Object.assign(t, { owner: t.owner ?? "human", status: "doing" });
+    if (t && op.op === "block") t.status = "blocked";
     if (t && op.op === "reopen") t.status = t.owner ? "doing" : "todo";
     if (t && op.op === "hand" && op.to) Object.assign(t, { owner: op.to, status: "doing" });
     if (t && op.op === "priority") t.priority = op.priority;

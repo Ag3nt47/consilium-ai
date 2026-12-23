@@ -1679,7 +1679,7 @@ mod tests {
         }
 
         async fn wait_started(&self) {
-            tokio::time::timeout(Duration::from_secs(5), self.started.notified()).await.expect("the answer starts");
+            tokio::time::timeout(HANG_LIMIT, self.started.notified()).await.expect("the answer starts");
         }
     }
 
@@ -1818,6 +1818,12 @@ mod tests {
         }
     }
 
+    /// Only catches a turn that never ends. A busy CI machine can stall for over ten seconds, and
+    /// these tests check what a turn does, not how fast the machine is.
+    const HANG_LIMIT: Duration = Duration::from_secs(60);
+    /// For turns that must end without waiting for a slow AI: shorter than that AI's delay (30 s or more).
+    const STOP_LIMIT: Duration = Duration::from_secs(20);
+
     fn fake(script: impl Fn(&str, u32, &[Event]) -> Result<String, String> + Send + Sync + 'static) -> Fake {
         Fake {
             script: Box::new(script),
@@ -1868,7 +1874,7 @@ mod tests {
         bench: Arc<Bench>,
     ) -> Vec<Event> {
         let turn = Turn { conversation: c.into(), targets: ids(targets), rounds, members: ids(members) };
-        tokio::time::timeout(Duration::from_secs(10), run(turn, store.clone(), bench, host, CancellationToken::new()))
+        tokio::time::timeout(HANG_LIMIT, run(turn, store.clone(), bench, host, CancellationToken::new()))
             .await
             .expect("the turn ends");
         store.load(c).unwrap()
@@ -1900,7 +1906,7 @@ mod tests {
         let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt", "claude"]) };
         let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(),
             CancellationToken::new(), None, (HashMap::new(), 0), HashMap::from([("gpt".into(), VecDeque::from([Dispatch::from(&invitation)]))]), None);
-        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        tokio::time::timeout(HANG_LIMIT, council.run()).await.unwrap();
         let events = store.load(&c).unwrap();
         let reply = events.iter().find(|event| event.trigger.as_deref() == Some(invitation.id.as_str()) && event.sender == "gpt" && event.kind == "message").unwrap();
         assert!(reply.text.starts_with("Cloud review returned no valid decision."));
@@ -2006,7 +2012,7 @@ mod tests {
             conversation, targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]),
         };
         tokio::time::timeout(
-            Duration::from_secs(5),
+            HANG_LIMIT,
             run(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new()),
         ).await.expect("the turn ends and drops its lease");
 
@@ -2067,7 +2073,7 @@ mod tests {
         let host = Arc::new(fake(|_, _, _| Ok("must not run".into())));
         let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]) };
         let resumed = Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new());
-        tokio::time::timeout(Duration::from_secs(5), resumed.run()).await.expect("the filtered restart ends");
+        tokio::time::timeout(HANG_LIMIT, resumed.run()).await.expect("the filtered restart ends");
         assert!(host.asked.lock().unwrap().is_empty(), "a restart must not invoke a waiting AI");
     }
 
@@ -2166,7 +2172,7 @@ mod tests {
         gate.release.notify_one();
         gate.wait_started().await;
         gate.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), done).await.expect("the fresh message is answered").unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.expect("the fresh message is answered").unwrap();
 
         assert!(!store.is_waiting(&c, "gpt"), "the stale WAIT cannot race the human message back in");
         let events = store.load(&c).unwrap();
@@ -2223,7 +2229,7 @@ mod tests {
         }));
         let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt", "claude"]) };
         let council = Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new());
-        tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the mention is answered");
+        tokio::time::timeout(HANG_LIMIT, council.run()).await.expect("the mention is answered");
         assert!(!store.is_waiting(&c, "claude"));
         assert!(host.asked.lock().unwrap().iter().any(|(id, _)| id == "claude"));
         let messages = store.load(&c).unwrap();
@@ -2259,7 +2265,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(council.stop_agent("claude"));
-        tokio::time::timeout(Duration::from_secs(5), running).await.expect("the turn ends without waiting for Claude").unwrap();
+        tokio::time::timeout(STOP_LIMIT, running).await.expect("the turn ends without waiting for Claude").unwrap();
         let ev = store.load(&c).unwrap();
         assert_eq!(said(&ev), vec![("gpt".into(), "hi from gpt".into())]);
         assert!(ev.iter().any(|e| e.sender == "claude" && e.text == "Stopped Claude."), "its stop is noted");
@@ -2386,9 +2392,9 @@ mod tests {
         let runner = council.clone();
         let done = tokio::spawn(async move { runner.run().await });
         peer.wait_started().await;
-        tokio::time::timeout(Duration::from_secs(5), exit.reached.notified()).await.unwrap();
+        tokio::time::timeout(HANG_LIMIT, exit.reached.notified()).await.unwrap();
         exit.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 if !council.shared.state.lock().unwrap().live.contains("gpt") { break; }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2403,7 +2409,7 @@ mod tests {
             assert!(!st.extra.contains_key("gpt"));
         }
         peer.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.unwrap().unwrap();
         assert_eq!(host.asked.lock().unwrap().iter().filter(|(id, _)| id == "gpt").count(), 1);
         let events = store.load(&c).unwrap();
         assert_eq!(events.iter().filter(|event| event.kind == "error").count(), 1);
@@ -2432,7 +2438,7 @@ mod tests {
                 gate.wait_started().await;
                 if let Some(exit) = &exit {
                     gate.release.notify_one();
-                    tokio::time::timeout(Duration::from_secs(5), exit.reached.notified()).await.unwrap();
+                    tokio::time::timeout(HANG_LIMIT, exit.reached.notified()).await.unwrap();
                 }
                 let text = if command_report { "Ran command from Claude's message (exit 0)" } else { "follow-up" };
                 let human = store.append(&c, "human", "message", ids(&["gpt"]), text).unwrap();
@@ -2442,7 +2448,7 @@ mod tests {
                     gate.wait_started().await;
                     gate.release.notify_one();
                 }
-                tokio::time::timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+                tokio::time::timeout(HANG_LIMIT, done).await.unwrap().unwrap();
                 assert_eq!(host.asked.lock().unwrap().len(), if command_report { 1 } else { 2 });
                 let events = store.load(&c).unwrap();
                 assert_eq!(events.iter().filter(|e| e.kind == "error").count(), 1);
@@ -2819,7 +2825,7 @@ mod tests {
         let turn = Turn { conversation: c.clone(), targets: restored.targets, rounds: 1, members: ids(&[top.id, "gpt"]) };
         let council = Council::new_with_allowance(turn, store.clone(), bench, host.clone(), CancellationToken::new(),
             Some(store.last_seq(&c)), (HashMap::new(), 0), restored.dispatches, restored.fallback_activation);
-        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        tokio::time::timeout(HANG_LIMIT, council.run()).await.unwrap();
         assert_eq!(*host.power_log.lock().unwrap(), vec![format!("on {}", top.id)]);
         assert!(!host.local_powered_off(top.id));
         assert!(host.auto_power.owns(top.id));
@@ -2842,10 +2848,10 @@ mod tests {
             Some(store.last_seq(&c)), (HashMap::new(), 0), HashMap::new(), Some(top.id.to_string())));
         let runner = council.clone();
         let done = tokio::spawn(async move { runner.run().await });
-        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+        tokio::time::timeout(HANG_LIMIT, started.notified()).await.unwrap();
         crate::switched::set(store.dir(), &c, top.id, false).unwrap();
         assert!(council.stop_agent(top.id));
-        tokio::time::timeout(Duration::from_secs(5), done).await.unwrap().unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.unwrap().unwrap();
         assert!(host.local_powered_off(top.id));
         assert!(!host.auto_power.owns(top.id));
         assert!(host.asked.lock().unwrap().is_empty());
@@ -2904,11 +2910,11 @@ mod tests {
         let host = Arc::new(host);
         let turn = Turn { conversation: c.clone(), targets: ids(&["gpt"]), rounds: 1, members: ids(&[top.id, "gpt"]) };
         let running = tokio::spawn(run(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new()));
-        tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("power-on starts");
+        tokio::time::timeout(HANG_LIMIT, started.notified()).await.expect("power-on starts");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!running.is_finished(), "the turn closed while its stand-in was starting");
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), running).await.expect("the turn ends").expect("the turn task");
+        tokio::time::timeout(HANG_LIMIT, running).await.expect("the turn ends").expect("the turn task");
         assert_eq!(said(&store.load(&c).unwrap()), [(top.id.to_string(), "local here".to_string())]);
     }
 
@@ -2956,13 +2962,13 @@ mod tests {
         let exit = hold_worker_exit(&council, top.id);
         let runner = council.clone();
         let done = tokio::spawn(async move { runner.run().await });
-        tokio::time::timeout(Duration::from_secs(5), exit.reached.notified()).await.expect("the local model answers");
+        tokio::time::timeout(HANG_LIMIT, exit.reached.notified()).await.expect("the local model answers");
         go_with_members(&store, &other, host.clone(), &["gemini"], &["gemini"], 1, Arc::new(Bench::new())).await;
         assert_eq!(*host.power_log.lock().unwrap(), vec![format!("on {}", top.id)], "a model still in its turn stays on");
         assert!(host.auto_power.owns(top.id));
         bench.clear("gpt");
         exit.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), done).await.expect("the turn ends").expect("the turn task");
+        tokio::time::timeout(HANG_LIMIT, done).await.expect("the turn ends").expect("the turn task");
         assert_eq!(*host.power_log.lock().unwrap(), vec![format!("on {}", top.id), format!("off {}", top.id)], "the switch-off was deferred, not lost");
         assert!(!host.auto_power.owns(top.id));
     }
@@ -3007,7 +3013,7 @@ mod tests {
             c2.cancel();
         });
         let turn = Turn { conversation: c.clone(), targets: ids(&["gpt", "claude"]), rounds: 3, members: ids(&["gpt", "claude"]) };
-        tokio::time::timeout(Duration::from_secs(3), run(turn, store.clone(), Arc::new(Bench::new()), Arc::new(f), cancel))
+        tokio::time::timeout(STOP_LIMIT, run(turn, store.clone(), Arc::new(Bench::new()), Arc::new(f), cancel))
             .await
             .expect("stopped promptly");
         let ev = store.load(&c).unwrap();
@@ -3046,7 +3052,7 @@ mod tests {
         let council = Council::new_after(
             turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(), Some(boundary.seq),
         );
-        tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the fresh turn ends");
+        tokio::time::timeout(HANG_LIMIT, council.run()).await.expect("the fresh turn ends");
         let mut asked = host.asked.lock().unwrap().clone();
         asked.sort();
         assert_eq!(asked, vec![("claude".into(), 1), ("gpt".into(), 1)]);
@@ -3067,7 +3073,7 @@ mod tests {
         let council = Council::new_after(
             turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(), Some(boundary.seq),
         );
-        tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the resumed turn ends");
+        tokio::time::timeout(HANG_LIMIT, council.run()).await.expect("the resumed turn ends");
         assert_eq!(*host.asked.lock().unwrap(), vec![("gpt".into(), 2)]);
         let events = store.load(&c).unwrap();
         assert_eq!(events.iter().filter(|e| e.text == "completed in this turn").count(), 1);
@@ -3096,7 +3102,7 @@ mod tests {
             let council = Council::new_with_allowance(
                 turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(), Some(boundary), (extra.clone(), pulled_in), HashMap::new(), None,
             );
-            tokio::time::timeout(Duration::from_secs(5), council.run()).await.expect("the restored turn ends");
+            tokio::time::timeout(HANG_LIMIT, council.run()).await.expect("the restored turn ends");
             let mut asked = host.asked.lock().unwrap().clone();
             asked.sort();
             let expected = if include_unstarted { vec![("gemini".into(), 1), ("gpt".into(), 2)] } else { vec![("gpt".into(), 2)] };
@@ -3121,12 +3127,12 @@ mod tests {
         let exit = hold_worker_exit(&council, "gpt");
         let runner = council.clone();
         let done = tokio::spawn(async move { runner.run().await });
-        tokio::time::timeout(Duration::from_secs(5), exit.reached.notified()).await.expect("the worker reaches its exit");
+        tokio::time::timeout(HANG_LIMIT, exit.reached.notified()).await.expect("the worker reaches its exit");
         let ask = store.append_imported(&c, "claude", "message", vec![], "arrived at exit", Some("MacBook".into()), None).unwrap();
         assert!(council.mentioned(&ask, &ids(&["gpt"]), &spawn_here));
         assert_eq!(*host.allowance_updates.lock().unwrap(), vec![(HashMap::from([("gpt".to_string(), 1)]), 1)]);
         exit.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), done).await.expect("the follow-up is answered").unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.expect("the follow-up is answered").unwrap();
         assert_eq!(*host.asked.lock().unwrap(), vec![("gpt".into(), 1), ("gpt".into(), 2)]);
     }
 
@@ -3145,14 +3151,14 @@ mod tests {
             let exit = hold_worker_exit(&council, "gpt");
             let runner = council.clone();
             let done = tokio::spawn(async move { runner.run().await });
-            tokio::time::timeout(Duration::from_secs(5), exit.reached.notified()).await.expect("the worker reaches its exit");
+            tokio::time::timeout(HANG_LIMIT, exit.reached.notified()).await.expect("the worker reaches its exit");
             if outcome == "stop" {
                 assert!(council.stop_agent("gpt"));
             }
             let ask = store.append_imported(&c, "claude", "message", vec![], "peer follow-up", Some("MacBook".into()), None).unwrap();
             assert!(council.mentioned(&ask, &ids(&["gpt"]), &spawn_here));
             exit.release.notify_one();
-            tokio::time::timeout(Duration::from_secs(5), done).await.expect("the halted turn ends").unwrap();
+            tokio::time::timeout(HANG_LIMIT, done).await.expect("the halted turn ends").unwrap();
             assert_eq!(*host.asked.lock().unwrap(), vec![("gpt".into(), 1)], "{outcome} must remain stopped");
         }
     }
@@ -3193,7 +3199,7 @@ mod tests {
         let ask = store.append_imported(&c, "claude", "message", vec![], "past the cap", Some("MacBook".into()), None).unwrap();
         assert!(council.mentioned(&ask, &ids(&["gpt"]), &spawn_here));
         gates[2].release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), done).await.expect("the bounded turn ends").unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.expect("the bounded turn ends").unwrap();
         assert_eq!(*host.asked.lock().unwrap(), vec![("gpt".into(), 1), ("gpt".into(), 2), ("gpt".into(), 3)]);
         assert_eq!(*snapshots.lock().unwrap(), vec![
             (1, vec![]),
@@ -3227,7 +3233,7 @@ mod tests {
         gate.release.notify_one();
         gate.wait_started().await;
         gate.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), done).await.expect("the turn ends after the fresh answer").unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.expect("the turn ends after the fresh answer").unwrap();
         assert_eq!(*host.asked.lock().unwrap(), vec![("gpt".into(), 1), ("gpt".into(), 1)]);
     }
 
@@ -3243,7 +3249,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let ask = store.append_imported(&c, "claude", "message", vec![], "@gemini-pc can you check?", Some("MacBook".into()), None).unwrap();
         assert!(council.mentioned(&ask, &ids(&["gemini"]), &spawn_here));
-        tokio::time::timeout(Duration::from_secs(10), done).await.expect("the turn ends").unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.expect("the turn ends").unwrap();
         let s = said(&store.load(&c).unwrap());
         assert_eq!(s.iter().filter(|(a, _)| a == "gemini").count(), 1, "gemini was brought in once: {s:?}");
         assert_eq!(s.iter().filter(|(a, _)| a == "gpt").count(), 1);
@@ -3284,7 +3290,7 @@ mod tests {
         let delivered = delivery.join();
         gate.release.notify_one();
         assert!(delivered.expect("Delivering a peer mention from a plain thread must not panic"));
-        tokio::time::timeout(Duration::from_secs(10), done).await.expect("the turn ends").unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.expect("the turn ends").unwrap();
 
         let events = said(&store.load(&conversation).unwrap());
         assert_eq!(
@@ -3309,7 +3315,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let remote = store.append_imported(&c, "claude", "message", vec![], "from the Mac", Some("MacBook".into()), None).unwrap();
         assert!(council.heard(&remote));
-        tokio::time::timeout(Duration::from_secs(10), done).await.expect("the turn ends").unwrap();
+        tokio::time::timeout(HANG_LIMIT, done).await.expect("the turn ends").unwrap();
         let s = said(&store.load(&c).unwrap());
         assert_eq!(
             s.iter().filter(|(a, _)| a == "gpt").map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
@@ -3334,7 +3340,7 @@ mod tests {
         let council = Arc::new(Council::new(turn, store.clone(), Arc::new(Bench::new()), host.clone(), cancel.clone()));
         let runner = council.clone();
         let done = tokio::spawn(async move { runner.run().await });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(STOP_LIMIT, async {
             while !host.asked.lock().unwrap().iter().any(|(id, _)| id == "gpt") {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -3350,7 +3356,7 @@ mod tests {
         });
         assert!(intake.join().expect("Joining from Signal's plain thread must not panic"));
 
-        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        let reply = tokio::time::timeout(STOP_LIMIT, async {
             loop {
                 if let Some(reply) = store.load(&c).unwrap().into_iter().find(|event| event.sender == "claude" && event.kind == "message") {
                     break reply;
@@ -3359,7 +3365,7 @@ mod tests {
             }
         }).await;
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(5), done).await.expect("The fake council must stop promptly").unwrap();
+        tokio::time::timeout(STOP_LIMIT, done).await.expect("The fake council must stop promptly").unwrap();
         assert_eq!(reply.expect("The newly addressed AI must record a real reply").text, "claude heard: phone follow-up");
         assert_eq!(store.load(&c).unwrap().iter().filter(|event| event.sender == "claude" && event.kind == "message").count(), 1);
     }
@@ -3400,7 +3406,7 @@ mod tests {
             .append(&c, "human", "message", ids(&["gemini"]), "also this")
             .unwrap();
         assert!(council.join(&msg, &ids(&["gpt", "claude", "gemini"]), &|task| { tokio::spawn(task); }));
-        tokio::time::timeout(Duration::from_secs(10), done)
+        tokio::time::timeout(HANG_LIMIT, done)
             .await
             .expect("the turn ends")
             .unwrap();

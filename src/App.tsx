@@ -9,6 +9,8 @@ import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } f
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
 import { rememberCardHeights } from "./card-height-memory.mjs";
+import { createHoverExpand } from "./hover-expand.mjs";
+import { INITIAL_PERFORMANCE, nextPerformance } from "./performance-mode.mjs";
 import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatGlideStep, chatMotionEnabled, chatScrollBehavior, jumpToLatestShown, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { keepSame, sameProps } from "./same-content.mjs";
@@ -104,8 +106,13 @@ import { ChatAttachments } from "./ChatAttachments";
 import { ChatQuickHints } from "./ChatQuickHints";
 import { isMaterialLanguage } from "./materials.mjs";
 import { CiBadge, ProjectVersions } from "./projects";
-import { LIVE_PROGRESS_BOX, LiveProgress, useCommandProgress, useMessageProgress } from "./LiveProgress";
+import { useCommandProgress, useMessageProgress } from "./LiveProgress";
+import { StatusBoxCard, StatusDock } from "./StatusBox";
+import { isStatusLanguage } from "./status-boxes.mjs";
 import { TaskBoardPanel } from "./tasks";
+import { WindowBridgeContext } from "./WindowBridge";
+import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
+import { estimate as estimateProgress, liveProgress } from "./live-progress.mjs";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
@@ -733,6 +740,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         const fi = fenceAt.get(i);
         if (fi !== undefined) {
           const fence = fences[fi];
+          if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
@@ -2707,6 +2715,9 @@ export default function App() {
   const [forecast, setForecast] = useState<ResetForecast | null>(null);
   const [claudeResets, setClaudeResets] = useState<ClaudeResetHistory | null>(null);
   const [pressure, setPressure] = useState<SystemPressure | null>(null);
+  // Each pressure sample names a mode for that one moment; this is the steady answer the app
+  // acts on, so a build that spikes the CPU does not switch every animation off and on.
+  const [steady, setSteady] = useState(INITIAL_PERFORMANCE);
   const [wifi, setWifi] = useState<WifiStatus | null>(null);
   const [staged, setStaged] = useState<StagedUpdate | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<UpdateDownloadStatus>({ active: false, version: "" });
@@ -3020,7 +3031,29 @@ export default function App() {
   cardArrivalsRef.current = cardArrivals;
   usageVisible.current = showUsage;
 
-  const adaptiveMode = pressure?.adaptive_mode ?? "balanced";
+  const adaptiveMode = steady.mode;
+  // What a window an AI made may read and do through the bridge (WindowBridge.tsx). It reads
+  // the newest state each time it is asked, so one object serves for the app's whole life.
+  const bridgeState = useRef({ agents, activities, pressure, current });
+  bridgeState.current = { agents, activities, pressure, current };
+  const windowBridge = useMemo<BridgeSources>(() => ({
+    tasks: async () => {
+      const now = bridgeState.current;
+      return now.current ? tasksForWindow(await api.tasksGet(now.current), (id) => senderName(id, now.agents)) : [];
+    },
+    ais: () => aisForWindow(bridgeState.current.agents, bridgeState.current.activities, bridgeState.current.current),
+    running: () => runningForWindow(liveProgress.getSnapshot(), Date.now(), estimateProgress),
+    computer: () => computerForWindow(bridgeState.current.pressure),
+    applyTask: async (op) => {
+      const conversation = bridgeState.current.current;
+      if (!conversation) throw new Error("No conversation is open.");
+      await api.tasksApply(conversation, op);
+    },
+    say: (text) => {
+      draftBox.current?.set(text);
+      draftBox.current?.focus();
+    },
+  }), []);
   const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
     && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
   useEffect(() => {
@@ -3029,7 +3062,7 @@ export default function App() {
     motion?.addEventListener("change", update);
     return () => motion?.removeEventListener("change", update);
   }, []);
-  const smoothChatMotion = chatMotionEnabled(prefs.effects, adaptiveMode, reducedMotion);
+  const smoothChatMotion = chatMotionEnabled(prefs.effects, steady.still, reducedMotion);
   useLayoutEffect(() => {
     if (!smoothChatMotion && followRef.current && messagesRef.current) {
       followToEnd(messagesRef.current, false);
@@ -3046,7 +3079,9 @@ export default function App() {
     const poll = async () => {
       try {
         const p = await api.systemPressure();
-        if (mounted) setPressure(p);
+        if (!mounted) return;
+        setPressure(p);
+        setSteady((state) => nextPerformance(state, p, Date.now()));
       } catch {
         // ignore
       }
@@ -3089,7 +3124,8 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.dataset.performance = adaptiveMode;
-  }, [adaptiveMode]);
+    document.documentElement.dataset.motion = steady.still ? "still" : "live";
+  }, [adaptiveMode, steady.still]);
 
   useEffect(() => {
     if (!prefs.bingWallpaper) {
@@ -3647,6 +3683,45 @@ export default function App() {
     el.scrollTop = el.scrollHeight - fromEnd;
     lastScrollTopRef.current = el.scrollTop;
   }, [windowStart]);
+
+  // Collapsed command boxes open while the mouse rests on them and close after it leaves; a
+  // click keeps one open. Only real pointer movement counts (see hover-expand.mjs).
+  useEffect(() => {
+    const el = messagesRef.current;
+    if (!el) return;
+    const hover = createHoverExpand<HTMLDetailsElement>({
+      isOpen: (box) => box.open,
+      setOpen: (box, open) => {
+        if (!box.isConnected) return;
+        // The chat glides to keep its end in view while the box grows, as it does for a click.
+        if (followRef.current && smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+        box.open = open;
+      },
+      later: (run, ms) => window.setTimeout(run, ms),
+      cancel: (timer) => window.clearTimeout(timer as number),
+    });
+    let lastX = NaN;
+    let lastY = NaN;
+    const onMove = (e: PointerEvent) => {
+      // A scroll can report a "move" for a pointer that has not moved; touch has no hover.
+      if (e.pointerType !== "mouse" || (e.screenX === lastX && e.screenY === lastY)) return;
+      lastX = e.screenX;
+      lastY = e.screenY;
+      const box = e.target instanceof Element ? e.target.closest<HTMLDetailsElement>("details.command-disclosure") : null;
+      hover.move(box && el.contains(box) ? box : null);
+    };
+    const onClick = (e: MouseEvent) => {
+      const box = e.target instanceof Element ? e.target.closest("summary")?.parentElement : null;
+      if (box instanceof HTMLDetailsElement && box.matches(".command-disclosure") && hover.click(box)) e.preventDefault();
+    };
+    document.addEventListener("pointermove", onMove, { passive: true });
+    el.addEventListener("click", onClick);
+    return () => {
+      document.removeEventListener("pointermove", onMove);
+      el.removeEventListener("click", onClick);
+      hover.stop();
+    };
+  }, [current, smoothChatMotion]);
 
   // Shows the floating jump-to-latest button whenever the chat is scrolled off the bottom.
   const [awayFromLatest, setAwayFromLatest] = useState(false);
@@ -5534,7 +5609,9 @@ export default function App() {
             const isFrozen = Boolean(
               isWorking && lastSignal && Date.now() - lastSignal > 25_000 && agentLoad !== undefined && agentLoad < 1,
             );
-            const off = offHere.includes(a.id);
+            // A local AI whose server is off cannot answer in any chat.
+            const serverOff = isLocalOffline(a);
+            const off = serverOff || offHere.includes(a.id);
             const localPosition = localAiPositions.get(a.id);
             return (
               <Fragment key={a.id}>
@@ -5596,16 +5673,16 @@ export default function App() {
                   <button
                     type="button"
                     className="council-control-action power"
-                    disabled={!current}
+                    disabled={!current || serverOff}
                     onClick={() => void toggleOn(a.id)}
-                    title={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat: it won't be asked here, even when @mentioned or by auto-continue`}
-                    aria-label={off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat`}
+                    title={serverOff ? `${a.name} is not running on this computer, so it is off in every chat` : off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat: it won't be asked here, even when @mentioned or by auto-continue`}
+                    aria-label={serverOff ? `${a.name} is off in this chat` : off ? `Start ${a.name} in this chat` : `Stop ${a.name} in this chat`}
                     style={{ color: off ? "#2e9d4f" : "#d64545" }}
                   >
                     <span className="council-control-icon" aria-hidden="true">{off ? "\u25B6" : "\u25A0"}</span>
                     <span className="council-control-text">
-                      <b>{off ? "Start in this chat" : "Stop in this chat"}</b>
-                      <small>{off ? "Include this AI again" : "Pause without removing it"}</small>
+                      <b>{serverOff ? "Off in this chat" : off ? "Start in this chat" : "Stop in this chat"}</b>
+                      <small>{serverOff ? (a.local_power === "starting" ? "Still starting" : "Turn this local AI on first") : off ? "Include this AI again" : "Pause without removing it"}</small>
                     </span>
                   </button>
 
@@ -6106,16 +6183,18 @@ export default function App() {
         >
         {projectWorkspaceMounted && current && (
           <>
-            <ProjectWorkspacePanel
-              conversation={current}
-              root={projectWorkspaceRoot}
-              layout={projectWorkspace.layout}
-              agents={agents}
-              eco={adaptiveMode === "eco"}
-              hidden={!projectWorkspaceVisible}
-              update={projectWorkspace.update}
-              openFile={() => void openProjectWorkspace()}
-            />
+            <WindowBridgeContext.Provider value={windowBridge}>
+              <ProjectWorkspacePanel
+                conversation={current}
+                root={projectWorkspaceRoot}
+                layout={projectWorkspace.layout}
+                agents={agents}
+                eco={adaptiveMode === "eco"}
+                hidden={!projectWorkspaceVisible}
+                update={projectWorkspace.update}
+                openFile={() => void openProjectWorkspace()}
+              />
+            </WindowBridgeContext.Provider>
             {projectWorkspaceVisible && <div
               className="project-workspace-splitter"
               role="separator"
@@ -6139,6 +6218,8 @@ export default function App() {
           </>
         )}
         <section className="chat-column" aria-label="Conversation and Explainability">
+        <StatusDock events={events} nameOf={(sender) => senderName(sender, agents)}
+          onSay={(text) => { draftBox.current?.set(text); draftBox.current?.focus(); }} />
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (
             <div className="empty">
@@ -7793,7 +7874,6 @@ export default function App() {
           </div>
         </div>
       )}
-      {LIVE_PROGRESS_BOX && <LiveProgress />}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
