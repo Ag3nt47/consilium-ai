@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A local AI's reply now ends where it starts writing someone else's line. Small models asked for one message often carried on with the human's answer, a made-up command result and their own name again, until their reply budget ran out. On a four-core laptop that took Phi five minutes; cut at the first invented line, the same reply took one.
+
 ## 0.3.89
 
 - Consilium checks for AI CLI updates at every startup, before any AI answers, instead of 90 seconds later when the council is already busy. AI turns wait for that check, up to a time limit, and for an update that is already installing. The lock an update waits on is also released the moment the last AI turn ends.
