@@ -3291,6 +3291,8 @@ checking what it would remove (list the folder first), so everything else still 
                 // A gate error fails forward rather than disabling the council.
                 Some(Err(_)) | None => None,
             };
+            // Wait for the first update check after launch before taking the lease it needs.
+            crate::cli_updates::wait_startup(&cancel).await;
             // Do not admit an answer during CLI maintenance. Carry this lease into council's
             // durable reply commit, including API answers and local post-processing.
             let maintenance = crate::cli_updates::wait_shared(&cancel).await?;
