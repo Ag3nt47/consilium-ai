@@ -204,7 +204,7 @@ impl Drift {
                 } else {
                     "It asks the human instead of doing the request.".to_string()
                 },
-                "Choose the most sensible option yourself, say in one line which you chose, and carry on. If the request is already done, say what you did and stop. Only when you cannot go on at all without the human, send one line starting REQUEST: with that single question.".to_string(),
+                "Choose the most sensible option yourself, say in one line which you chose, and carry on. If the request is already done, say what you did and stop. Only when you cannot go on at all, write one line starting BEYOND: that says what decision or fact is missing.".to_string(),
             ),
             Drift::Rambling(words) => (
                 format!("It is about {words} words of plan and explanation, and it changes nothing."),
@@ -634,7 +634,7 @@ be run until something has been seen to fail.",
             ),
         }
         s.push_str(
-            "\n- Decide small details yourself and say in one line what you chose. Ask with REQUEST: only when you cannot go on without the human, and ask one question at most.",
+            "\n- Decide small details yourself and say in one line what you chose. Don't ask for permission: a command that needs approval waits for it by itself.",
         );
         if self.can_act {
             s.push_str("\n- One step per message: one command box, or the finished answer.");
@@ -1708,9 +1708,7 @@ Rules for every reply:
 - Write only your own next message, in plain text, with no [Name] tag.
 - Follow only the newest request to you in FOCUS. If unassigned, wait unless FOCUS permits claiming an unowned board task.
 - Answer or act. Keep text short around a command box; no plans, recaps or restated requests.
-- Decide small details yourself. Only when you cannot continue without the human, ask on one line starting REQUEST: \
-(they answer with Approve or Deny, so make it a yes-or-no question; start it with [HUMAN_ONLY] when only they know the answer). \
-One request at most; withdraw one you no longer need with WITHDRAW: and its text. Do not repeat a pending request or pretend to approve a command.
+- Decide small details yourself. Don't ask for permission: a command that needs approval waits for it by itself. Never pretend to approve a command.
 - Use @name to address another participant. Lines tagged [Consilium] are notes from the app: use them, don't answer them.
 - If policy, network or access rules refuse an action, report the reason and stop. Don't retry it or pass it to someone else.
 - If the request needs something you cannot do here (the internet, a tool that isn't installed, a decision only the human \
@@ -2424,9 +2422,11 @@ Shall I proceed with these changes?",
         assert!(s.contains("never switch another AI's dirty worktree"));
         assert!(s.contains("Build with npm run build.") && s.contains("The human prefers small commits"));
         assert!(s.contains("BEYOND:") && f.brief().contains("BEYOND:"));
-        for absent in ["Generative materials", "WAIT: ci", "ADD_AI", "Offline Consilium updates", "WORKSPACE: open", "REMEMBER:", "Window control"] {
+        for absent in ["REQUEST:", "WITHDRAW:", "Generative materials", "WAIT: ci", "ADD_AI", "Offline Consilium updates", "WORKSPACE: open", "REMEMBER:", "Window control"] {
             assert!(!s.contains(absent), "{absent} is not part of this request");
         }
+        // Small models reach for REQUEST: first when it is offered, so nothing they read offers it.
+        assert!(!f.brief().contains("REQUEST:") && !Drift::Asking(1).correction().contains("REQUEST:"));
         let full = prompt::system("qwen", 1, 1, &ctx);
         assert!(s.chars().count() * 2 < full.chars().count(), "{} of {} characters", s.chars().count(), full.chars().count());
         assert!(s.chars().count() < 3_600, "{} characters", s.chars().count());

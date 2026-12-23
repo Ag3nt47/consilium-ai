@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Local AIs are no longer told to ask you for permission. A command that needs approval already waits for it, and a decision they cannot make is handed to a cloud AI. Small models used to ask a question instead of doing the task.
+
 ## 0.3.89
 
 - Consilium checks for AI CLI updates at every startup, before any AI answers, instead of 90 seconds later when the council is already busy. AI turns wait for that check, up to a time limit, and for an update that is already installing. The lock an update waits on is also released the moment the last AI turn ends.
