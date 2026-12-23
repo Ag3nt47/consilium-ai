@@ -1643,7 +1643,6 @@ rather than guessing."
     if crate::computer_control::AVAILABLE && about(&["app", "window", "click", "press", "button", "menu", "type ", "control"]) {
         s.push_str(prompt::COMPUTER_CONTROL_GUIDANCE);
     }
-    s.push_str(crate::tasks::handoff::GUIDANCE);
     if prompt::may_prepare_offline_update(true, ctx) && about(&["update", "upgrade", "offline"]) {
         s.push_str(prompt::OFFLINE_UPDATE_GUIDANCE);
     }

@@ -2749,6 +2749,7 @@ impl RealHost {
         let mut note = String::new();
         let mut numbers = HashMap::new();
         let mut handoffs = HashMap::new();
+        let mut handoff_guidance = "";
         let lease = crate::task_reservations::reserve(&self.data.join("task-reservations"), |active| {
             let (mut board, mut keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
                 .map_err(std::io::Error::other)?;
@@ -2811,6 +2812,11 @@ impl RealHost {
                     busy.join(", ")));
             }
             handoffs = crate::tasks::handoff::owned(&board, agent.id, &reserved);
+            // Cloud AIs have the format in their full instructions. A local AI's window is small,
+            // so it gets the format only with a task it could hand off.
+            if agents::is_local(agent) {
+                handoff_guidance = crate::tasks::handoff::guidance_for(&board, agent.id, &reserved);
+            }
             numbers = keys.into_iter().map(|(id, key)| (key, id)).collect();
             Ok(claims)
         })?;
@@ -2823,6 +2829,7 @@ impl RealHost {
                 note.push_str(&format!("\nTasks reserved for this request: {}. Existing ownership remains authoritative; claim unowned work with TASK: take.",
                     labels.join(", ")));
                 note.push_str(&crate::tasks::handoff::for_granted(&handoffs, &granted, events));
+                note.push_str(handoff_guidance);
             }
         }
         Ok((lease, note))

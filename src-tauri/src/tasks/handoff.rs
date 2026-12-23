@@ -176,6 +176,20 @@ pub(crate) fn owned(board: &Board, agent: &str, reserved: &HashSet<u32>) -> Hash
         .collect()
 }
 
+/// The checkpoint format, for an agent that owns unfinished work reserved for this request.
+pub(crate) fn guidance_for(board: &Board, agent: &str, reserved: &HashSet<u32>) -> &'static str {
+    let owns = board.tasks.iter().any(|t| {
+        reserved.contains(&t.id)
+            && t.owner.as_deref() == Some(agent)
+            && t.status == Status::Doing
+    });
+    if owns {
+        GUIDANCE
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn for_granted(
     refs: &HashMap<u32, String>,
     granted: &[u32],
@@ -304,6 +318,9 @@ mod tests {
         let refs = owned(&board, "gpt", &reserved);
         assert!(owned(&board, "gemini", &reserved).is_empty());
         assert!(owned(&board, "gpt", &HashSet::new()).is_empty());
+        assert_eq!(guidance_for(&board, "gpt", &reserved), GUIDANCE);
+        assert_eq!(guidance_for(&board, "gemini", &reserved), "");
+        assert_eq!(guidance_for(&board, "gpt", &HashSet::new()), "");
         assert!(for_granted(&refs, &[10], &events).is_empty());
         let prompt = for_granted(&refs, &[1], &events);
         assert!(prompt.contains("Remaining steps: Test pause"), "{prompt}");

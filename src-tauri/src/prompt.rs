@@ -940,7 +940,10 @@ command box only for an administrator command that has not been denied, or when 
 other than a policy or access denial.",
         );
     }
-    s.push_str(crate::tasks::handoff::GUIDANCE);
+    // A local AI gets this only with a task it owns (see RealHost::reserve_work).
+    if !agents::is_local_id(me) {
+        s.push_str(crate::tasks::handoff::GUIDANCE);
+    }
     if ctx.workspace.is_some() && matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
         s.push_str(
             "\n\nFor council implementation, work at full capacity and assign deliverables and file scope once with @mentions. \
@@ -1840,36 +1843,31 @@ mod tests {
     }
 
     #[test]
-    fn numbered_task_handoff_contract_reaches_cloud_and_local_models() {
+    fn handoff_format_is_in_cloud_instructions_and_left_out_of_local_ones() {
         let members = vec!["gpt".to_string(), "qwencoder".to_string()];
+        let ctx = |access, workspace| Context {
+            members: &members,
+            workspace,
+            access,
+            memory: None,
+            read_attachments: false,
+            project_notes: None,
+        };
         let skill = include_str!("../../docs/local-skills/kit-task-handoff.md");
-        for (me, access, workspace) in [
-            ("gpt", Access::Unrestricted, Some("/tmp/consilium")),
-            ("qwencoder", Access::Read, Some("/tmp/consilium")),
-            ("qwencoder", Access::Chat, None),
+        let cloud = system("gpt", 1, 1, &ctx(Access::Unrestricted, Some("/tmp/consilium")));
+        for field in [
+            "HANDOFF #", "Workspace:", "Branch:", "Changed files:",
+            "Completed work:", "Remaining steps:", "Next command:",
+            "Verification command:", "Expected result:", "Blocker:",
+            "END HANDOFF",
         ] {
-            let ctx = Context {
-                members: &members,
-                workspace,
-                access,
-                memory: None,
-                read_attachments: false,
-                project_notes: None,
-            };
-            let text = if me == "gpt" {
-                system(me, 1, 1, &ctx)
-            } else {
-                crate::local_focus::system(me, 1, 1, &ctx, None, "windows", true)
-            };
-            for field in [
-                "HANDOFF #", "Workspace:", "Branch:", "Changed files:",
-                "Completed work:", "Remaining steps:", "Next command:",
-                "Verification command:", "Expected result:", "Blocker:",
-                "END HANDOFF",
-            ] {
-                assert!(text.contains(field), "{me} prompt missing {field}");
-                assert!(skill.contains(field), "handoff skill missing {field}");
-            }
+            assert!(cloud.contains(field), "cloud prompt missing {field}");
+            assert!(skill.contains(field), "handoff skill missing {field}");
+        }
+        // A local AI gets the format only with a task it owns (RealHost::reserve_work).
+        for (access, workspace) in [(Access::Read, Some("/tmp/consilium")), (Access::Chat, None)] {
+            let local = crate::local_focus::system("qwencoder", 1, 1, &ctx(access, workspace), None, "windows", true);
+            assert!(!local.contains("HANDOFF #"));
         }
     }
 
