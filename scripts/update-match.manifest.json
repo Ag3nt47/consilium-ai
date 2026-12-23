@@ -35,6 +35,10 @@
     }
   },
   "frontend": {
+    "src/FullScreen.tsx": {
+      "maxMatches": 1,
+      "reason": "Full-screen button, F11 and window controls for Windows; macOS has its own full screen (#5039)."
+    },
     "src/App.tsx": {
       "maxMatches": 1,
       "reason": "Global quick-summon shortcut label (Command+Option+Space vs Ctrl+Alt+Space)."
@@ -136,6 +140,7 @@
       "src-tauri/src/wifi/linux_radio.rs": 1,
       "src-tauri/src/web_downloads.rs": 5,
       "src-tauri/src/web_panes.rs": 1,
+      "src-tauri/src/full_screen.rs": 9,
       "src-tauri/src/windows_update.rs": 15,
       "src-tauri/src/worktree.rs": 3
     },
@@ -205,6 +210,7 @@
       "src-tauri/src/wifi/linux_radio.rs": "Linux NetworkManager adapter; pure radio-state policy tests compile on every platform (#4447).",
       "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux.",
       "src-tauri/src/web_downloads.rs": "Each system has its own mark for files from the internet: macOS quarantine and the Windows Zone.Identifier stream. Linux has none.",
+      "src-tauri/src/full_screen.rs": "Windows full screen with edge reveal; macOS has the same behaviour built in and Linux desktops provide their own (#5039).",
       "src-tauri/src/web_panes.rs": "Windows and macOS lay a child web view over each web pane; WebKitGTK cannot place one at a position, so Linux keeps the sandboxed iframe.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees."

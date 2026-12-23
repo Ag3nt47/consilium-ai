@@ -1077,6 +1077,8 @@ const appApi = {
   webPaneGo: (pane: string, to: "back" | "reload" | "start") => invoke<void>("web_pane_go", { pane, to }),
   /** Ends one web pane's page, or all of them. Sign-ins are kept. */
   webPaneClose: (pane: string | null) => invoke<void>("web_pane_close", { pane }),
+  /** Windows only. Returns whether the window is full screen; `state` only asks. */
+  fullScreen: (action: "state" | "toggle" | "exit" | "minimize" | "close") => invoke<boolean>("full_screen", { action }),
   projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
     invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
   projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
@@ -1364,6 +1366,12 @@ export type WebPaneNotice = { pane: string; kind: "loading" | "loaded" | WebPane
 export function onWebPane(fn: (notice: WebPaneNotice) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => {});
   return listen<WebPaneNotice>("web-pane", (msg) => fn(msg.payload));
+}
+
+/** Full screen started or ended, or the pointer reached or left the top edge. */
+export function onFullScreen(fn: (state: { on: boolean; controls: boolean }) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => {});
+  return listen<{ on: boolean; controls: boolean }>("full-screen", (msg) => fn(msg.payload));
 }
 
 export function onProjectWorkspaceSync(fn: (notice: ProjectWorkspaceSyncNotice) => void): Promise<UnlistenFn> {

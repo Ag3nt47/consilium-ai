@@ -7,6 +7,7 @@
 - Project files open in the workspace have an Export button that saves a copy wherever you choose, including files shared by a linked computer. A page's own download buttons stay blocked inside its preview.
 - On Windows and macOS each web page in the workspace has a web view of its own, so sites that refuse to be shown inside another app now load, and the address bar shows where the page is. Sign-ins are kept: separately for each pane's address on Windows and macOS 14 or later, and as one shared set on older macOS. Pages cannot reach Consilium, this computer or the home network, or use the camera, microphone, location or clipboard. A page is hidden while a Consilium menu or dialog is over it. Linux still shows web pages in a frame.
 - A file downloaded from a web page in the workspace asks where to save it every time (Windows and macOS). A page can download one file at a time and must wait a few seconds after you cancel. Files reach a page only through the system's file picker, so one dragged onto it is refused.
+- Windows has full screen: press F11 or the Full screen button. It covers the title bar and the taskbar. Move the pointer to the top edge for minimise, leave full screen and close, or to the bottom edge for the taskbar.
 
 ## 0.3.88
 
