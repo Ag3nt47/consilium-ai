@@ -750,10 +750,10 @@ pub fn turn_all_off(active: &[String], all: &[String]) -> Vec<BatchOutcome> {
 fn stop_running_servers(ids: &[String]) -> Vec<(String, String)> {
     let ports: Vec<(&String, u16)> = ids.iter().filter_map(|id| Some((id, restartable_port(id)?))).collect();
     let mut results: std::collections::BTreeMap<u16, Option<String>> = std::collections::BTreeMap::new();
+    let in_use = |port: u16| ports.iter().any(|(id, p)| *p == port && state(id).is_some_and(|state| state != "off"));
     for (_, port) in &ports {
-        let in_use = ports.iter().any(|(id, p)| p == port && state(id).is_some_and(|state| state != "off"));
-        if !in_use {
-            results.entry(*port).or_insert_with(|| stop_server_on(*port));
+        if !in_use(*port) {
+            results.entry(*port).or_insert_with(|| stop_server_on(*port, || in_use(*port)));
         }
     }
     ports.into_iter().filter_map(|(id, port)| Some((id.clone(), results.get(&port)?.clone()?))).collect()
@@ -772,29 +772,98 @@ fn loopback_port(base_url: &str) -> Option<u16> {
 }
 
 fn is_model_server(program: &str) -> bool {
-    let name = program.trim().rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
-    matches!(name.strip_suffix(".exe").unwrap_or(&name), "ollama" | "llama-server")
+    matches!(program_base(program).as_str(), "ollama" | "llama-server")
 }
 
-fn stop_server_on(port: u16) -> Option<String> {
+/// The program's file name in lower case, without its folder or `.exe`.
+fn program_base(program: &str) -> String {
+    let name = program.trim().rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+fn stop_server_on(port: u16, in_use: impl Fn() -> bool) -> Option<String> {
     let servers = || -> Vec<u32> {
         listeners(port).into_iter().filter(|pid| program_name(*pid).is_some_and(|name| is_model_server(&name))).collect()
     };
-    let found = servers();
+    let stop_app = || {
+        if servers().into_iter().any(|pid| program_name(pid).is_some_and(|name| program_base(&name) == "ollama")) {
+            stop_ollama_app();
+        }
+    };
+    let stopped = stop_until_quiet(servers, |pid| { stop_external(pid); }, stop_app, in_use, Duration::from_millis(500))?;
+    Some(if stopped {
+        format!("Off. The model server on port {port} was stopped and its memory released.")
+    } else {
+        format!("Off, but the model server on port {port} is still running. Another program may be restarting it.")
+    })
+}
+
+/// Checks in a row that must find no server before it counts as stopped. Ollama's desktop app
+/// restarts its server one second after it ends, so one empty check proves nothing.
+const QUIET_CHECKS: u32 = 6;
+
+/// Stops the servers and waits until they stay away. If one comes back or will not end, the Ollama
+/// desktop app is closed too. `None`: nothing was running, or an AI here was turned on again.
+fn stop_until_quiet(
+    servers: impl Fn() -> Vec<u32>,
+    stop: impl Fn(u32),
+    stop_app: impl Fn(),
+    in_use: impl Fn() -> bool,
+    every: Duration,
+) -> Option<bool> {
+    let mut found = servers();
     if found.is_empty() {
         return None;
     }
-    for pid in found {
-        stop_external(pid);
-    }
-    for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(500));
-        if servers().is_empty() {
-            return Some(format!("Off. The model server on port {port} was stopped and its memory released."));
+    for round in 0..3 {
+        if round > 0 {
+            stop_app();
+            found = servers();
+        }
+        if in_use() {
+            return None;
+        }
+        for pid in &found {
+            stop(*pid);
+        }
+        let mut quiet = 0;
+        for _ in 0..12 {
+            std::thread::sleep(every);
+            let now = servers();
+            if in_use() {
+                return None;
+            }
+            if now.iter().any(|pid| !found.contains(pid)) {
+                break; // a new server took its place
+            }
+            quiet = if now.is_empty() { quiet + 1 } else { 0 };
+            if quiet == QUIET_CHECKS {
+                return Some(true);
+            }
         }
     }
-    Some(format!("Off, but the model server on port {port} is still running. Another program may be restarting it."))
+    Some(false)
 }
+
+#[cfg(windows)]
+fn stop_ollama_app() {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/IM", "ollama app.exe", "/T", "/F"])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// The desktop app is `Ollama`; its server is `ollama`, which this exact match leaves alone.
+#[cfg(target_os = "macos")]
+fn stop_ollama_app() {
+    let _ = std::process::Command::new("pkill").args(["-x", "Ollama"]).status();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn stop_ollama_app() {}
 
 fn tool_output(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = std::process::Command::new(program);
@@ -1980,5 +2049,47 @@ mod all_off_tests {
         assert_eq!(loopback_port("http://[::1]:8080"), Some(8080));
         assert_eq!(loopback_port("http://192.168.1.5:11434"), None);
         assert_eq!(loopback_port("https://example.com"), None);
+    }
+
+    /// A server that its desktop app, or something else when `stubborn`, restarts after two empty
+    /// checks. Returns the result, the servers stopped and whether the app is still running.
+    fn stop_fake(app: bool, stubborn: bool, turned_on: bool) -> (Option<bool>, Vec<u32>, bool) {
+        use std::cell::{Cell, RefCell};
+        let running = Cell::new(Some(1u32));
+        let empty_checks = Cell::new(0);
+        let app = Cell::new(app);
+        let stopped = RefCell::new(Vec::new());
+        let result = stop_until_quiet(
+            || {
+                if running.get().is_none() {
+                    empty_checks.set(empty_checks.get() + 1);
+                    if empty_checks.get() > 2 && (app.get() || stubborn) {
+                        running.set(Some(stopped.borrow().len() as u32 + 1));
+                        empty_checks.set(0);
+                    }
+                }
+                running.get().into_iter().collect()
+            },
+            |pid| {
+                stopped.borrow_mut().push(pid);
+                running.set(None);
+            },
+            || app.set(false),
+            || turned_on && running.get() == Some(2),
+            Duration::ZERO,
+        );
+        (result, stopped.into_inner(), app.get())
+    }
+
+    #[test]
+    fn a_server_counts_as_stopped_only_once_it_stays_away() {
+        assert_eq!(stop_fake(false, false, false), (Some(true), vec![1], false));
+        assert_eq!(stop_fake(true, false, false), (Some(true), vec![1, 2], false), "its desktop app is closed too");
+        assert_eq!(stop_fake(false, true, false), (Some(false), vec![1, 2, 3], false), "never report a server that returns as off");
+    }
+
+    #[test]
+    fn a_server_turned_on_again_meanwhile_is_left_running() {
+        assert_eq!(stop_fake(true, false, true), (None, vec![1], true));
     }
 }
