@@ -126,6 +126,7 @@ mod switched;
 mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
+mod web_panes;
 mod practice;
 mod work_check;
 #[cfg(windows)]
@@ -1973,7 +1974,7 @@ async fn run_command(state: State<'_, AppState>, id: String, event_id: String, i
 
 /// Opens the native window picker for one stored request from this computer's AI.
 #[tauri::command]
-async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+async fn run_computer_control(window: tauri::Webview, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
     if !computer_control::AVAILABLE {
         return Err("Window control is available on Windows and macOS.".into());
     }
@@ -1988,7 +1989,7 @@ async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, App
     let (event, action) = computer_control::take(&events, &event_id, index)?;
     computer_control::mark_started(&engine.data.join("computer-control-started"), &id, &event_id, index)?;
     let reference = computer_control::reference(&event_id, index);
-    let result = computer_control::perform(window, action, prompt::label(&event.sender)).await
+    let result = computer_control::perform(window.window(), action, prompt::label(&event.sender)).await
         .unwrap_or_else(|error| format!("The request could not be completed. {error}"));
     // Accessibility labels are app-controlled. A label containing an @mention must not widen
     // routing beyond the requesting agent. The JSON representation still decodes to the label.
@@ -2000,7 +2001,7 @@ async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, App
 /// authorize replacing its stored script, and auto-run never invokes this path.
 #[tauri::command]
 async fn run_edited_command(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: State<'_, AppState>,
     id: String,
     event_id: String,
@@ -2034,7 +2035,7 @@ async fn run_edited_command(
             .title("Review edited command")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(action.to_owned(), "Cancel".into()))
-            .parent(&window)
+            .parent(&window.window())
             .show_with_result(move |result| { let _ = decision.send(result); });
         if !matches!(confirmed.await, Ok(MessageDialogResult::Custom(button)) if button == action) {
             return Ok(None);
@@ -2601,7 +2602,7 @@ fn system_pressure() -> pressure::SystemPressure {
 
 /// Reads the cached local System Status process sample without refreshing OS processes.
 #[tauri::command]
-async fn process_inventory(window: tauri::WebviewWindow) -> Result<pressure::ProcessInventory, String> {
+async fn process_inventory(window: tauri::Webview) -> Result<pressure::ProcessInventory, String> {
     if window.label() != "main" {
         return Err("Open the process inventory in the main Consilium window.".into());
     }
@@ -2611,7 +2612,7 @@ async fn process_inventory(window: tauri::WebviewWindow) -> Result<pressure::Pro
 /// Requests a live process inventory snapshot from one authenticated, connected peer computer.
 #[tauri::command]
 async fn remote_process_inventory(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     node_id: String,
 ) -> Result<pressure::ProcessInventory, String> {
     if window.label() != "main" {
@@ -2623,22 +2624,28 @@ async fn remote_process_inventory(
 /// Opens native human review for an exact local or paired-host process instance.
 #[tauri::command]
 async fn request_process_stop(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     node_id: Option<String>,
     target: process_control_native::ProcessTarget,
 ) -> Result<process_actions::ActionResult, String> {
-    process_actions::request_stop(window, node_id, target).await
+    if window.label() != "main" {
+        return Err("Review process actions in the main Consilium window.".into());
+    }
+    process_actions::request_stop(window.window(), node_id, target).await
 }
 
 /// Reviews an executable policy change on its owning computer through native human consent.
 #[tauri::command]
 async fn request_process_policy(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     node_id: Option<String>,
     action: process_policy::PolicyAction,
     subject: process_actions::PolicySubject,
 ) -> Result<process_actions::ActionResult, String> {
-    process_actions::request_policy(window, node_id, action, subject).await
+    if window.label() != "main" {
+        return Err("Review process actions in the main Consilium window.".into());
+    }
+    process_actions::request_policy(window.window(), node_id, action, subject).await
 }
 
 /// Samples Wi-Fi link quality (0-100%, red to green) for the bar under PC pressure.
@@ -2858,7 +2865,7 @@ fn register_quick_summon(app: &AppHandle) -> bool {
             if pressed != &shortcut || event.state() != ShortcutState::Pressed {
                 return;
             }
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
@@ -2881,7 +2888,7 @@ impl tauri::Resource for profile_instance::ProfileInstance {}
 fn activate_main_window(handle: &AppHandle) {
     let app = handle.clone();
     let _ = handle.run_on_main_thread(move || {
-        let Some(window) = app.get_webview_window("main") else { return };
+        let Some(window) = app.get_window("main") else { return };
         let _ = window.show();
         #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
@@ -3001,7 +3008,10 @@ pub fn run() {
     }
     let mut builder = tauri::Builder::<tauri::Wry>::default()
         .register_asynchronous_uri_scheme_protocol("consilium-workspace", |context, request, responder| {
-            let engine = context.app_handle().try_state::<AppState>().map(|state| state.engine.clone());
+            // Web pages beside the chat have web views of their own and never read project files.
+            let engine = (context.webview_label() == "main")
+                .then(|| context.app_handle().try_state::<AppState>().map(|state| state.engine.clone()))
+                .flatten();
             tauri::async_runtime::spawn_blocking(move || {
                 responder.respond(project_workspace::protocol(engine.as_deref(), request));
             });
@@ -3321,7 +3331,7 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let (Some(live), Some(data)) = (LIVE.get(), data_dir()) else { return };
                 if live.check(&data) {
-                    if let Some(w) = handle.get_webview_window("main") {
+                    if let Some(w) = handle.get_webview("main") {
                         let _ = w.eval("location.reload()");
                     }
                 }
@@ -3332,9 +3342,12 @@ pub fn run() {
         // back, and Quit (Cmd+Q) quits. Elsewhere closing quits, and the turn resumes next launch.
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos") && window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if window.label() == "main" {
+                    // The app quits with its last window, so a page's own windows must not outlive it.
+                    web_panes::close_popups(window.app_handle());
                 }
             }
         })
@@ -3460,6 +3473,9 @@ pub fn run() {
             project_tree,
             project_workspace_preview,
             project_workspace_export,
+            web_panes::web_pane_place,
+            web_panes::web_pane_go,
+            web_panes::web_pane_close,
             project_workspace_save,
             project_workspace_share,
             project_workspace_module_guard,
@@ -3588,7 +3604,7 @@ pub fn run() {
         .run(|app, event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
-                if let Some(w) = app.get_webview_window("main") {
+                if let Some(w) = app.get_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }

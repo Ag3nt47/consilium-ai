@@ -1071,6 +1071,11 @@ const appApi = {
   /** Copies an open file, as it is on disk, to the place chosen in the system dialog. */
   projectWorkspaceExport: (id: string, path: string, expectedWorkspace: string, destination: string) =>
     invoke<void>("project_workspace_export", { id, path, expectedWorkspace, destination }),
+  /** Lays a web pane's own page over `place`, or hides it. False: this computer needs the iframe. */
+  webPanePlace: (pane: string, place: WebPanePlace | null) => invoke<boolean>("web_pane_place", { pane, place }),
+  webPaneGo: (pane: string, to: "back" | "reload" | "start") => invoke<void>("web_pane_go", { pane, to }),
+  /** Ends one web pane's page, or all of them. Sign-ins are kept. */
+  webPaneClose: (pane: string | null) => invoke<void>("web_pane_close", { pane }),
   projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
     invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
   projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
@@ -1351,6 +1356,15 @@ export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn
 }
 
 /** A linked computer opened or refreshed one bounded attachment-style workspace copy. */
+/** A web pane's position in this page's pixels, with the width this page thinks the window has. */
+export type WebPanePlace = { x: number; y: number; width: number; height: number; viewport: number };
+export type WebPaneNotice = { pane: string; kind: "loading" | "loaded" | "blocked" | "download"; url: string };
+
+export function onWebPane(fn: (notice: WebPaneNotice) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => {});
+  return listen<WebPaneNotice>("web-pane", (msg) => fn(msg.payload));
+}
+
 export function onProjectWorkspaceSync(fn: (notice: ProjectWorkspaceSyncNotice) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => {});
   return listen<ProjectWorkspaceSyncNotice>("consilium://workspace", (msg) => fn(msg.payload));

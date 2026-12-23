@@ -1,0 +1,360 @@
+//! Web pages in the project workspace, each in a web view of its own.
+//!
+//! A page in an iframe can refuse to be framed and loses its sign-in to third-party cookie rules.
+//! Here every web pane is a real child web view laid over its place in the main window. The page
+//! never gets anything from Consilium:
+//!
+//!  - Tauri refuses every command from an address that is not the app's own, and the app's
+//!    capability names the main web view alone.
+//!  - A pane can only move to public `https` addresses, so it can neither become one of the app's
+//!    own pages (which would count as local) nor open one on this computer or the home network.
+//!  - Camera, microphone, location and the like are refused, and downloads are refused until they
+//!    can ask where to save.
+//!
+//! Sign-ins are kept in a profile per pane address (WebView2, macOS 14 and later). Older macOS has
+//! no such profiles, so its panes share one set. On Linux a child web view cannot be placed at a
+//! position, so the page keeps its iframe there.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebviewBuilder};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl, WebviewWindowBuilder};
+
+const NOTICE: &str = "web-pane";
+const MAIN: &str = "main";
+const MAX_PANES: usize = 24;
+/// Windows a page opened itself, such as a sign-in. More than this is a page misbehaving.
+const MAX_POPUPS: usize = 4;
+const POPUP_PREFIX: &str = "web-popup-";
+
+static NEXT: AtomicU32 = AtomicU32::new(1);
+/// Pane address to the label of its web view. Labels are never reused, because a closing web view
+/// keeps its label until the event loop has let go of it.
+static PANES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// One pane is created or closed at a time, so two requests cannot both create it.
+static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Where a pane is, in the page's own pixels, and how wide the page thinks the window is.
+#[derive(Clone, Copy, Deserialize)]
+pub struct Place {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    viewport: f64,
+}
+
+#[derive(Clone, Serialize)]
+struct Notice {
+    pane: String,
+    kind: &'static str,
+    url: String,
+}
+
+fn private_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
+        || ip.is_multicast() || a == 0 || (a == 100 && (64..128).contains(&b))
+}
+
+fn private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => private_v4(ip),
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
+                || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+                || ip.to_ipv4().is_some_and(private_v4)
+        }
+    }
+}
+
+/// A public `https` address: the only kind a pane may show.
+fn public_page(url: &Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        return !private_ip(ip);
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host.contains('.')
+        && ![".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|end| host.ends_with(end))
+}
+
+/// What a pane may navigate to. macOS asks this about frames inside the page too, and those are
+/// often empty or built by the page itself.
+fn may_open(url: &Url) -> bool {
+    match url.scheme() {
+        "about" => matches!(url.path(), "blank" | "srcdoc"),
+        "blob" => Url::parse(url.path()).is_ok_and(|inner| public_page(&inner)),
+        _ => public_page(url),
+    }
+}
+
+/// Nothing that reads the person or their computer. Games may still hold the pointer and play sound.
+fn permission(kind: PermissionKind) -> PermissionResponse {
+    match kind {
+        PermissionKind::PointerLock | PermissionKind::Autoplay => PermissionResponse::Default,
+        _ => PermissionResponse::Deny,
+    }
+}
+
+/// The sign-in profile of a pane, the same one each time that address is opened.
+fn profile(pane: &str) -> [u8; 16] {
+    let digest = Sha256::digest(format!("consilium-web-pane:{pane}").as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    id
+}
+
+/// Turns page pixels into window units, which differ when the page is zoomed.
+fn bounds(place: Place, window_width: f64) -> Option<(LogicalPosition<f64>, LogicalSize<f64>)> {
+    let all = [place.x, place.y, place.width, place.height, place.viewport, window_width];
+    if all.iter().any(|n| !n.is_finite() || n.abs() > 100_000.0) || place.viewport < 1.0 || window_width < 1.0 {
+        return None;
+    }
+    if place.width < 1.0 || place.height < 1.0 {
+        return None;
+    }
+    let scale = window_width / place.viewport;
+    Some((
+        LogicalPosition::new(place.x * scale, place.y * scale),
+        LogicalSize::new(place.width * scale, place.height * scale),
+    ))
+}
+
+fn label_of(pane: &str) -> Option<String> {
+    PANES.lock().unwrap().as_ref()?.get(pane).cloned()
+}
+
+fn view(app: &AppHandle, pane: &str) -> Option<Webview> {
+    app.get_webview(&label_of(pane)?)
+}
+
+fn tell(app: &AppHandle, pane: &str, kind: &'static str, url: &str) {
+    let url = url.chars().take(2000).collect();
+    let _ = app.emit_to(MAIN, NOTICE, Notice { pane: pane.into(), kind, url });
+}
+
+/// Every one of these comes from the app's own page.
+fn from_main(webview: &Webview) -> Result<(), String> {
+    if webview.label() == MAIN { Ok(()) } else { Err("Only Consilium's main window can do that.".into()) }
+}
+
+/// Closes the windows web pages opened for themselves.
+pub fn close_popups(app: &AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with(POPUP_PREFIX) {
+            let _ = window.close();
+        }
+    }
+}
+
+fn popup(app: &AppHandle, pane: &str, url: &Url, features: tauri::webview::NewWindowFeatures) -> NewWindowResponse<tauri::Wry> {
+    let open = app.webview_windows().keys().filter(|label| label.starts_with(POPUP_PREFIX)).count();
+    if !may_open(url) || open >= MAX_POPUPS {
+        tell(app, pane, "blocked", url.as_str());
+        return NewWindowResponse::Deny;
+    }
+    let label = format!("{POPUP_PREFIX}{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let built = WebviewWindowBuilder::new(app, label, WebviewUrl::External(Url::parse("about:blank").expect("a constant address")))
+        .title("Web page")
+        .inner_size(900.0, 700.0)
+        .window_features(features)
+        .profile_identifier(profile(pane))
+        .on_navigation(may_open)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_download(|_, _| false)
+        .on_permission_request(|_, kind| permission(kind))
+        // The site's own title could claim to be anyone, so the window is named by its address.
+        .on_page_load(|window, page| {
+            let _ = window.set_title(page.url().host_str().unwrap_or("Web page"));
+        })
+        .build();
+    match built {
+        Ok(window) => NewWindowResponse::Create { window },
+        Err(_) => {
+            tell(app, pane, "blocked", url.as_str());
+            NewWindowResponse::Deny
+        }
+    }
+}
+
+fn create(app: &AppHandle, pane: &str, url: Url, at: LogicalPosition<f64>, size: LogicalSize<f64>) -> Result<(), String> {
+    let window = app.get_window(MAIN).ok_or("Consilium's main window is not open.")?;
+    let label = format!("web-pane-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let (loads, blocks, popups, downloads) = (app.clone(), app.clone(), app.clone(), app.clone());
+    let (load_pane, block_pane, popup_pane, download_pane) = (pane.to_string(), pane.to_string(), pane.to_string(), pane.to_string());
+    let builder = WebviewBuilder::new(&label, WebviewUrl::External(url))
+        .profile_identifier(profile(pane))
+        .focused(false)
+        .disable_drag_drop_handler()
+        .on_navigation(move |url| {
+            let allowed = may_open(url);
+            if !allowed {
+                tell(&blocks, &block_pane, "blocked", url.as_str());
+            }
+            allowed
+        })
+        .on_new_window(move |url, features| popup(&popups, &popup_pane, &url, features))
+        .on_download(move |_, event| {
+            if let DownloadEvent::Requested { url, .. } = event {
+                tell(&downloads, &download_pane, "download", url.as_str());
+            }
+            false
+        })
+        .on_permission_request(|_, kind| permission(kind))
+        .on_page_load(move |_, page| {
+            let kind = match page.event() {
+                PageLoadEvent::Started => "loading",
+                PageLoadEvent::Finished => "loaded",
+            };
+            tell(&loads, &load_pane, kind, page.url().as_str());
+        });
+    window.add_child(builder, at, size).map_err(|error| error.to_string())?;
+    PANES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pane.into(), label);
+    Ok(())
+}
+
+/// Shows a pane's page at `place`, opening it the first time, or hides it when `place` is null.
+/// Returns false where this computer cannot do it, and the page then uses its iframe.
+#[tauri::command]
+pub async fn web_pane_place(webview: Webview, pane: String, place: Option<Place>) -> Result<bool, String> {
+    from_main(&webview)?;
+    if cfg!(target_os = "linux") {
+        return Ok(false);
+    }
+    let app = webview.app_handle().clone();
+    let _changing = CHANGING.lock().await;
+    let window = webview.window();
+    let width = window.inner_size().map_err(|error| error.to_string())?.width as f64
+        / window.scale_factor().map_err(|error| error.to_string())?;
+    let existing = view(&app, &pane);
+    let Some((at, size)) = place.and_then(|place| bounds(place, width)) else {
+        if let Some(existing) = existing {
+            existing.hide().map_err(|error| error.to_string())?;
+        }
+        return Ok(true);
+    };
+    if let Some(existing) = existing {
+        existing
+            .set_bounds(tauri::Rect { position: at.into(), size: size.into() })
+            .and_then(|()| existing.show())
+            .map_err(|error| error.to_string())?;
+        return Ok(true);
+    }
+    let url = Url::parse(&pane).ok().filter(public_page)
+        .ok_or("Consilium's web panes open public https addresses only, not ones on this computer or your network.")?;
+    if PANES.lock().unwrap().as_ref().is_some_and(|panes| panes.len() >= MAX_PANES) {
+        return Err("Too many web panes are open. Close one first.".into());
+    }
+    create(&app, &pane, url, at, size)?;
+    Ok(true)
+}
+
+/// Goes back, reloads, or returns to the address the pane was opened with.
+#[tauri::command]
+pub async fn web_pane_go(webview: Webview, pane: String, to: String) -> Result<(), String> {
+    from_main(&webview)?;
+    let Some(view) = view(webview.app_handle(), &pane) else { return Ok(()) };
+    match to.as_str() {
+        "back" => view.eval("history.back()"),
+        "reload" => view.reload(),
+        "start" => view.navigate(Url::parse(&pane).map_err(|error| error.to_string())?),
+        _ => return Err("Unknown web pane action.".into()),
+    }
+    .map_err(|error| error.to_string())
+}
+
+/// Ends a pane's page, or every page when no pane is named. Its sign-ins are kept.
+#[tauri::command]
+pub async fn web_pane_close(webview: Webview, pane: Option<String>) -> Result<(), String> {
+    from_main(&webview)?;
+    let _changing = CHANGING.lock().await;
+    let labels: Vec<String> = {
+        let mut panes = PANES.lock().unwrap();
+        let Some(panes) = panes.as_mut() else { return Ok(()) };
+        match pane {
+            Some(pane) => panes.remove(&pane).into_iter().collect(),
+            None => panes.drain().map(|(_, label)| label).collect(),
+        }
+    };
+    for label in labels {
+        if let Some(view) = webview.app_handle().get_webview(&label) {
+            view.close().map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opens(address: &str) -> bool {
+        may_open(&Url::parse(address).unwrap())
+    }
+
+    #[test]
+    fn a_pane_opens_public_https_pages_only() {
+        for address in ["https://example.com/a?b#c", "https://1.1.1.1/", "https://[2606:4700::1111]/", "about:blank",
+            "about:srcdoc", "blob:https://example.com/0b1c"] {
+            assert!(opens(address), "{address}");
+        }
+        for address in ["http://example.com/", "https://me:secret@example.com/", "file:///etc/passwd", "data:text/html,hi",
+            "javascript:alert(1)", "about:config", "blob:http://localhost/1", "blob:null/1"] {
+            assert!(!opens(address), "{address}");
+        }
+    }
+
+    #[test]
+    fn a_pane_never_reaches_the_apps_own_pages_or_the_local_network() {
+        for address in ["tauri://localhost/", "http://tauri.localhost/", "https://tauri.localhost/", "consilium-workspace://localhost/x",
+            "http://consilium-workspace.localhost/x", "ipc://localhost/", "https://localhost:1420/", "https://LOCALHOST./",
+            "https://127.0.0.1/", "https://2130706433/", "https://0x7f.1/", "https://10.0.0.1/", "https://192.168.1.1/",
+            "https://172.16.0.1/", "https://169.254.169.254/", "https://100.64.0.1/", "https://0.0.0.0/", "https://[::1]/",
+            "https://[::ffff:192.168.1.1]/", "https://[fe80::1]/", "https://[fd00::1]/", "https://router/", "https://nas.local/",
+            "https://metadata.google.internal/", "https://box.lan./"] {
+            assert!(!opens(address), "{address}");
+        }
+    }
+
+    #[test]
+    fn a_page_gets_no_camera_microphone_location_clipboard_or_files() {
+        for kind in [PermissionKind::Camera, PermissionKind::Microphone, PermissionKind::Geolocation, PermissionKind::ClipboardRead,
+            PermissionKind::DisplayCapture, PermissionKind::FileSystemAccess, PermissionKind::Notifications, PermissionKind::Other] {
+            assert_eq!(permission(kind), PermissionResponse::Deny, "{kind}");
+        }
+        assert_eq!(permission(PermissionKind::PointerLock), PermissionResponse::Default);
+    }
+
+    #[test]
+    fn each_address_keeps_its_own_profile() {
+        assert_eq!(profile("https://example.com/"), profile("https://example.com/"));
+        assert_ne!(profile("https://example.com/"), profile("https://example.com/other"));
+    }
+
+    #[test]
+    fn a_place_follows_page_zoom_and_an_empty_one_hides_the_pane() {
+        let place = Place { x: 100.0, y: 50.0, width: 400.0, height: 300.0, viewport: 800.0 };
+        let (at, size) = bounds(place, 1200.0).unwrap();
+        assert_eq!((at.x, at.y, size.width, size.height), (150.0, 75.0, 600.0, 450.0));
+        assert!(bounds(Place { width: 0.0, ..place }, 1200.0).is_none());
+        assert!(bounds(Place { x: f64::NAN, ..place }, 1200.0).is_none());
+        assert!(bounds(Place { viewport: 0.0, ..place }, 1200.0).is_none());
+    }
+
+    #[test]
+    fn only_the_main_web_view_has_the_apps_capability() {
+        let capability: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert_eq!(capability["webviews"], serde_json::json!([MAIN]));
+        assert!(capability.get("windows").is_none(), "a window's capability also covers every web view inside it");
+        assert!(capability.get("remote").is_none());
+    }
+}
