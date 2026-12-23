@@ -4122,7 +4122,9 @@ mod tests {
         });
         let host = RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1));
         let events = engine.store.load(conv).unwrap();
-        let done = tokio::time::timeout(Duration::from_secs(30),
+        // Only catches a hang. An answer can include real checks in this computer's own shell, which
+        // take far longer on a busy CI machine and have their own, longer limits.
+        let done = tokio::time::timeout(Duration::from_secs(180),
             council::Host::ask(&host, agent, 1, 1, events, CancellationToken::new()))
             .await.expect("the local model answers").unwrap();
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();

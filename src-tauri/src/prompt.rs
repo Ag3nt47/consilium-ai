@@ -32,7 +32,8 @@ const MAX_WORKSPACE_DIFF_BYTES: usize = 12_000;
 const MAX_WORKSPACE_STATUS_BYTES: usize = 8_000;
 const LOCAL_WORKSPACE_DIFF_BYTES: usize = 2_000;
 const LOCAL_WORKSPACE_STATUS_BYTES: usize = 1_200;
-const GIT_COMMAND_TIMEOUT: Duration = Duration::from_millis(1_500);
+// The tests check what Git reports, not how fast a busy CI machine starts it.
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 20_000 } else { 1_500 });
 const PEER_STATUS_BYTES: usize = 64 * 1024;
 const MAX_UNTRACKED_PREFLIGHT_FILES: usize = 4;
 const MAX_UNTRACKED_PREFLIGHT_BYTES: u64 = 256 * 1024;
