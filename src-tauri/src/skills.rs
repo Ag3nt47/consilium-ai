@@ -672,7 +672,12 @@ mod tests {
         assert!(!ok && said.contains("No such file: missing.html"), "{said}");
         let (said, ok) = run_tool(&library, &project, "page-check", &[], "");
         assert!(!ok && said.contains("Usage: page-check FILE.html"), "{said}");
-        let (said, ok) = run_tool(&library, &project, "page-check", &["list.html"], "");
+        // A browser's first start on a busy CI machine can outlast page-check's own limit, so that
+        // one answer is asked for once more. Any other answer is judged as it is.
+        let (mut said, mut ok) = run_tool(&library, &project, "page-check", &["list.html"], "");
+        if said.contains("The browser did not finish loading") {
+            (said, ok) = run_tool(&library, &project, "page-check", &["list.html"], "");
+        }
         if said.contains("No browser that can run without a window was found") {
             assert!(!ok, "{said}");
         } else {

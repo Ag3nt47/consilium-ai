@@ -111,6 +111,7 @@ import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
+import { workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
@@ -3796,11 +3797,12 @@ export default function App() {
   const projectWorkspaceRoot = meta?.workspace ?? council?.default_workspace ?? null;
   const projectWorkspaceScopeRef = useRef({ conversation: current, root: projectWorkspaceRoot });
   projectWorkspaceScopeRef.current = { conversation: current, root: projectWorkspaceRoot };
+  // The workspace is also the box for web pages and maps, which need no project folder.
   const projectWorkspaceVisible = Boolean(
-    current && projectWorkspaceRoot && projectWorkspace.layout.panes.length && !projectWorkspace.layout.chatOnly,
+    current && workspaceIsOpen(projectWorkspace.layout) && !projectWorkspace.layout.chatOnly,
   );
   const projectWorkspaceMounted = Boolean(
-    current && projectWorkspaceRoot && projectWorkspace.layout.panes.length,
+    current && workspaceIsOpen(projectWorkspace.layout),
   );
   const projectShellRef = useRef<HTMLDivElement>(null);
   const openProjectWorkspace = createProjectWorkspaceActions({
@@ -3816,7 +3818,8 @@ export default function App() {
   const resizeProjectWorkspace = (clientX: number) => {
     const bounds = projectShellRef.current?.getBoundingClientRect();
     if (!bounds || bounds.width <= 0) return;
-    const chatPercent = Math.max(28, Math.min(72, ((bounds.right - clientX) / bounds.width) * 100));
+    // Chat sits to the left of the workspace, so its width runs from the shell's left edge.
+    const chatPercent = Math.max(28, Math.min(72, ((clientX - bounds.left) / bounds.width) * 100));
     projectWorkspace.update((layout) => ({ ...layout, chatPercent }));
   };
   const beginProjectWorkspaceResize = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -5896,19 +5899,20 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-actions">
-            {current && projectWorkspaceRoot && (
+            {current && (
               <button
                 type="button"
                 className={`btn ghost compact-action workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
                 onClick={() => {
                   if (!projectWorkspace.layout.panes.length) {
-                    void openProjectWorkspace();
+                    // Opens or closes the empty box, where a web address, a map or a file is chosen.
+                    projectWorkspace.update((layout) => ({ ...layout, launcher: !layout.launcher, chatOnly: false }));
                   } else {
                     projectWorkspace.update((layout) => ({ ...layout, chatOnly: !layout.chatOnly }));
                   }
                 }}
                 title={!projectWorkspace.layout.panes.length
-                  ? "Open a project file beside the conversation"
+                  ? "Open a web page, a map or a project file beside the conversation"
                   : projectWorkspace.layout.chatOnly
                   ? "Restore the Project Workspace beside chat"
                   : "Give chat the full window; keep workspace panes ready"}
@@ -6100,7 +6104,7 @@ export default function App() {
             ? ({ "--workspace-chat-width": `${projectWorkspace.layout.chatPercent}%` } as CSSProperties)
             : undefined}
         >
-        {projectWorkspaceMounted && current && projectWorkspaceRoot && (
+        {projectWorkspaceMounted && current && (
           <>
             <ProjectWorkspacePanel
               conversation={current}
@@ -6123,7 +6127,7 @@ export default function App() {
               tabIndex={0}
               onPointerDown={beginProjectWorkspaceResize}
               onKeyDown={(event) => {
-                const direction = event.key === "ArrowLeft" ? 1 : event.key === "ArrowRight" ? -1 : 0;
+                const direction = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
                 if (!direction) return;
                 event.preventDefault();
                 projectWorkspace.update((layout) => ({
