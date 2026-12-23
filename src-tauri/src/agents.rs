@@ -1497,7 +1497,7 @@ struct Spare {
     key: String,
     child: tokio::process::Child,
     born: std::time::Instant,
-    _cli_lease: Option<std::fs::File>,
+    _cli_lease: Option<crate::cli_updates::Lease>,
 }
 
 static SPARES: std::sync::Mutex<Vec<Spare>> = std::sync::Mutex::new(Vec::new());

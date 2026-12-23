@@ -33,7 +33,7 @@ struct Job {
 /// Only one dependency install, training run or evaluation may use the local runtime at a time.
 struct JobGuard {
     token: CancellationToken,
-    _maintenance: Option<std::fs::File>,
+    _maintenance: Option<crate::cli_updates::Lease>,
 }
 impl JobGuard {
     fn start(name: &str) -> Result<Self, String> {
