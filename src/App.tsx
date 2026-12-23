@@ -9,6 +9,8 @@ import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } f
 import { hiddenFromTray } from "./tray-filter.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
 import { rememberCardHeights } from "./card-height-memory.mjs";
+import { createHoverExpand } from "./hover-expand.mjs";
+import { INITIAL_PERFORMANCE, nextPerformance } from "./performance-mode.mjs";
 import { SMOOTH_CHAT_FOLLOW_MS, chatAtEnd, chatGlideStep, chatMotionEnabled, chatScrollBehavior, jumpToLatestShown, scrollChatToEnd } from "./chat-motion.mjs";
 import { advanceStart, earlierStart, initialStart, startForIndex } from "./transcript-window.mjs";
 import { keepSame, sameProps } from "./same-content.mjs";
@@ -2710,6 +2712,9 @@ export default function App() {
   const [forecast, setForecast] = useState<ResetForecast | null>(null);
   const [claudeResets, setClaudeResets] = useState<ClaudeResetHistory | null>(null);
   const [pressure, setPressure] = useState<SystemPressure | null>(null);
+  // Each pressure sample names a mode for that one moment; this is the steady answer the app
+  // acts on, so a build that spikes the CPU does not switch every animation off and on.
+  const [steady, setSteady] = useState(INITIAL_PERFORMANCE);
   const [wifi, setWifi] = useState<WifiStatus | null>(null);
   const [staged, setStaged] = useState<StagedUpdate | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<UpdateDownloadStatus>({ active: false, version: "" });
@@ -3023,7 +3028,7 @@ export default function App() {
   cardArrivalsRef.current = cardArrivals;
   usageVisible.current = showUsage;
 
-  const adaptiveMode = pressure?.adaptive_mode ?? "balanced";
+  const adaptiveMode = steady.mode;
   const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
     && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
   useEffect(() => {
@@ -3032,7 +3037,7 @@ export default function App() {
     motion?.addEventListener("change", update);
     return () => motion?.removeEventListener("change", update);
   }, []);
-  const smoothChatMotion = chatMotionEnabled(prefs.effects, adaptiveMode, reducedMotion);
+  const smoothChatMotion = chatMotionEnabled(prefs.effects, steady.still, reducedMotion);
   useLayoutEffect(() => {
     if (!smoothChatMotion && followRef.current && messagesRef.current) {
       followToEnd(messagesRef.current, false);
@@ -3049,7 +3054,9 @@ export default function App() {
     const poll = async () => {
       try {
         const p = await api.systemPressure();
-        if (mounted) setPressure(p);
+        if (!mounted) return;
+        setPressure(p);
+        setSteady((state) => nextPerformance(state, p, Date.now()));
       } catch {
         // ignore
       }
@@ -3092,7 +3099,8 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.dataset.performance = adaptiveMode;
-  }, [adaptiveMode]);
+    document.documentElement.dataset.motion = steady.still ? "still" : "live";
+  }, [adaptiveMode, steady.still]);
 
   useEffect(() => {
     if (!prefs.bingWallpaper) {
@@ -3650,6 +3658,45 @@ export default function App() {
     el.scrollTop = el.scrollHeight - fromEnd;
     lastScrollTopRef.current = el.scrollTop;
   }, [windowStart]);
+
+  // Collapsed command boxes open while the mouse rests on them and close after it leaves; a
+  // click keeps one open. Only real pointer movement counts (see hover-expand.mjs).
+  useEffect(() => {
+    const el = messagesRef.current;
+    if (!el) return;
+    const hover = createHoverExpand<HTMLDetailsElement>({
+      isOpen: (box) => box.open,
+      setOpen: (box, open) => {
+        if (!box.isConnected) return;
+        // The chat glides to keep its end in view while the box grows, as it does for a click.
+        if (followRef.current && smoothChatMotion) smoothFollowUntilRef.current = performance.now() + SMOOTH_CHAT_FOLLOW_MS;
+        box.open = open;
+      },
+      later: (run, ms) => window.setTimeout(run, ms),
+      cancel: (timer) => window.clearTimeout(timer as number),
+    });
+    let lastX = NaN;
+    let lastY = NaN;
+    const onMove = (e: PointerEvent) => {
+      // A scroll can report a "move" for a pointer that has not moved; touch has no hover.
+      if (e.pointerType !== "mouse" || (e.screenX === lastX && e.screenY === lastY)) return;
+      lastX = e.screenX;
+      lastY = e.screenY;
+      const box = e.target instanceof Element ? e.target.closest<HTMLDetailsElement>("details.command-disclosure") : null;
+      hover.move(box && el.contains(box) ? box : null);
+    };
+    const onClick = (e: MouseEvent) => {
+      const box = e.target instanceof Element ? e.target.closest("summary")?.parentElement : null;
+      if (box instanceof HTMLDetailsElement && box.matches(".command-disclosure") && hover.click(box)) e.preventDefault();
+    };
+    document.addEventListener("pointermove", onMove, { passive: true });
+    el.addEventListener("click", onClick);
+    return () => {
+      document.removeEventListener("pointermove", onMove);
+      el.removeEventListener("click", onClick);
+      hover.stop();
+    };
+  }, [current, smoothChatMotion]);
 
   // Shows the floating jump-to-latest button whenever the chat is scrolled off the bottom.
   const [awayFromLatest, setAwayFromLatest] = useState(false);
