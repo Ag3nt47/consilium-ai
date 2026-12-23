@@ -781,16 +781,33 @@ fn program_base(program: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
 }
 
+/// Whether a process name is Ollama's desktop app: `ollama app.exe` on Windows, `Ollama` on macOS.
+/// Its server is `ollama`, so the capital letter matters.
+fn is_ollama_app(name: &str) -> bool {
+    name == "Ollama" || name.eq_ignore_ascii_case("ollama app.exe")
+}
+
+/// Whether the desktop app started this server, and so would start it again.
+fn started_by_ollama_app(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let Ok(mut sys) = System::new() else { return false };
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    sys.process(Pid::from_u32(pid))
+        .and_then(|server| server.parent())
+        .and_then(|parent| sys.process(parent))
+        .is_some_and(|parent| is_ollama_app(&parent.name().to_string_lossy()))
+}
+
 fn stop_server_on(port: u16, in_use: impl Fn() -> bool) -> Option<String> {
     let servers = || -> Vec<u32> {
         listeners(port).into_iter().filter(|pid| program_name(*pid).is_some_and(|name| is_model_server(&name))).collect()
     };
     let stop_app = || {
-        if servers().into_iter().any(|pid| program_name(pid).is_some_and(|name| program_base(&name) == "ollama")) {
+        if servers().into_iter().any(started_by_ollama_app) {
             stop_ollama_app();
         }
     };
-    let stopped = stop_until_quiet(servers, |pid| { stop_external(pid); }, stop_app, in_use, Duration::from_millis(500))?;
+    let stopped = stop_until_quiet(servers, server_starting, |pid| { stop_external(pid); }, stop_app, in_use, Duration::from_millis(500))?;
     Some(if stopped {
         format!("Off. The model server on port {port} was stopped and its memory released.")
     } else {
@@ -802,24 +819,30 @@ fn stop_server_on(port: u16, in_use: impl Fn() -> bool) -> Option<String> {
 /// restarts its server one second after it ends, so one empty check proves nothing.
 const QUIET_CHECKS: u32 = 6;
 
-/// Stops the servers and waits until they stay away. If one comes back or will not end, the Ollama
-/// desktop app is closed too. `None`: nothing was running, or an AI here was turned on again.
+/// Checks in total that may wait for a server that is still starting, about a minute.
+const STARTING_CHECKS: u32 = 120;
+
+/// Calls `stop_app` first (a desktop app restarts its server), then stops the servers and waits until
+/// they stay away. A server that is still `starting` has no port yet, so it only delays the answer.
+/// `None`: nothing was running, or an AI here was turned on again.
 fn stop_until_quiet(
     servers: impl Fn() -> Vec<u32>,
+    starting: impl Fn() -> bool,
     stop: impl Fn(u32),
     stop_app: impl Fn(),
     in_use: impl Fn() -> bool,
     every: Duration,
 ) -> Option<bool> {
-    let mut found = servers();
-    if found.is_empty() {
+    if servers().is_empty() {
         return None;
     }
-    for round in 0..3 {
-        if round > 0 {
-            stop_app();
-            found = servers();
+    let mut waits = 0;
+    for _ in 0..3 {
+        if in_use() {
+            return None;
         }
+        stop_app();
+        let found = servers();
         if in_use() {
             return None;
         }
@@ -827,8 +850,11 @@ fn stop_until_quiet(
             stop(*pid);
         }
         let mut quiet = 0;
-        for _ in 0..12 {
+        let mut checks = 0;
+        while checks < 12 && waits < STARTING_CHECKS {
             std::thread::sleep(every);
+            // Asked first, so a server that opens its port in between is seen by `servers`.
+            let still_starting = starting();
             let now = servers();
             if in_use() {
                 return None;
@@ -836,6 +862,12 @@ fn stop_until_quiet(
             if now.iter().any(|pid| !found.contains(pid)) {
                 break; // a new server took its place
             }
+            if still_starting {
+                waits += 1;
+                quiet = 0;
+                continue;
+            }
+            checks += 1;
             quiet = if now.is_empty() { quiet + 1 } else { 0 };
             if quiet == QUIET_CHECKS {
                 return Some(true);
@@ -876,6 +908,45 @@ fn tool_output(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&cmd.output().ok()?.stdout).into_owned())
 }
 
+/// Whether an Ollama server started in the last minute and is not listening on any port yet.
+fn server_starting() -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let Ok(mut sys) = System::new() else { return false };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).without_tasks(),
+    );
+    let recent: Vec<u32> = sys
+        .processes()
+        .iter()
+        .filter(|(_, p)| {
+            p.run_time() < 60
+                && program_base(&p.name().to_string_lossy()) == "ollama"
+                && p.cmd().iter().any(|arg| arg.to_string_lossy() == "serve")
+        })
+        .map(|(pid, _)| pid.as_u32())
+        .collect();
+    if recent.is_empty() {
+        return false;
+    }
+    let listening = all_listeners();
+    recent.iter().any(|pid| !listening.contains(pid))
+}
+
+/// Every process listening on any TCP port.
+#[cfg(windows)]
+fn all_listeners() -> Vec<u32> {
+    tool_output("netstat", &["-ano"]).map(|text| parse_listening(&text, "")).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn all_listeners() -> Vec<u32> {
+    tool_output("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-t"])
+        .map(|text| text.lines().filter_map(|line| line.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
 #[cfg(windows)]
 fn listeners(port: u16) -> Vec<u32> {
     tool_output("netstat", &["-ano"]).map(|text| parse_listeners(&text, port)).unwrap_or_default()
@@ -892,14 +963,19 @@ fn listeners(port: u16) -> Vec<u32> {
 /// some systems, so a listener is recognised by its empty remote address instead.
 #[cfg(any(windows, test))]
 fn parse_listeners(text: &str, port: u16) -> Vec<u32> {
-    let suffix = format!(":{port}");
+    parse_listening(text, &format!(":{port}"))
+}
+
+/// As `parse_listeners`, for local addresses ending in `suffix`; an empty one matches every port.
+#[cfg(any(windows, test))]
+fn parse_listening(text: &str, suffix: &str) -> Vec<u32> {
     let mut pids: Vec<u32> = text
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let listening = fields.len() >= 5
                 && fields[0] == "TCP"
-                && fields[1].ends_with(&suffix)
+                && fields[1].ends_with(suffix)
                 && matches!(fields[2], "0.0.0.0:0" | "[::]:0");
             if listening { fields.last()?.parse().ok() } else { None }
         })
@@ -1138,7 +1214,7 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
     let detail = if owned {
         "Turned on. It shares the server Consilium started for another local model; that server stops when the last model using it is turned off."
     } else {
-        "Turned on. Its server was already running, so Consilium will leave it running when turned off."
+        "Turned on. Its server was already running. Turning off only this AI leaves that server running; Turn off all local AIs stops it if Consilium can start it again."
     };
     Ok(report(id, "on", freed, 0, available_mb(), None, Vec::new(), detail.into()))
 }
@@ -2070,6 +2146,7 @@ mod all_off_tests {
                 }
                 running.get().into_iter().collect()
             },
+            || false,
             |pid| {
                 stopped.borrow_mut().push(pid);
                 running.set(None);
@@ -2082,14 +2159,78 @@ mod all_off_tests {
     }
 
     #[test]
+    fn the_ollama_app_is_told_apart_from_its_server() {
+        assert!(is_ollama_app("ollama app.exe"));
+        assert!(is_ollama_app("Ollama"));
+        assert!(!is_ollama_app("ollama"));
+        assert!(!is_ollama_app("ollama.exe"));
+        assert!(!is_ollama_app("explorer.exe"));
+    }
+
+    #[test]
     fn a_server_counts_as_stopped_only_once_it_stays_away() {
         assert_eq!(stop_fake(false, false, false), (Some(true), vec![1], false));
-        assert_eq!(stop_fake(true, false, false), (Some(true), vec![1, 2], false), "its desktop app is closed too");
+        assert_eq!(stop_fake(true, false, false), (Some(true), vec![1], false), "its desktop app is closed first, so it never restarts");
         assert_eq!(stop_fake(false, true, false), (Some(false), vec![1, 2, 3], false), "never report a server that returns as off");
     }
 
     #[test]
+    fn a_server_that_is_still_starting_counts_as_running() {
+        use std::cell::{Cell, RefCell};
+        let running = Cell::new(Some(1u32));
+        let checks_left = Cell::new(0u32);
+        let stopped = RefCell::new(Vec::new());
+        let result = stop_until_quiet(
+            || running.get().into_iter().collect(),
+            || {
+                let left = checks_left.get();
+                if left == 0 {
+                    return false;
+                }
+                checks_left.set(left - 1);
+                if left == 1 {
+                    running.set(Some(2));
+                }
+                true
+            },
+            |pid| {
+                stopped.borrow_mut().push(pid);
+                running.set(None);
+                if pid == 1 {
+                    checks_left.set(40); // longer than three full rounds of checks
+                }
+            },
+            || {},
+            || false,
+            Duration::ZERO,
+        );
+        assert_eq!((result, stopped.into_inner()), (Some(true), vec![1, 2]));
+    }
+
+    #[test]
+    fn a_server_that_never_finishes_starting_is_not_reported_as_stopped() {
+        let stopped = std::cell::Cell::new(false);
+        let result = stop_until_quiet(
+            || if stopped.get() { vec![] } else { vec![1] },
+            || true,
+            |_| stopped.set(true),
+            || {},
+            || false,
+            Duration::ZERO,
+        );
+        assert_eq!(result, Some(false));
+    }
+
+    #[test]
     fn a_server_turned_on_again_meanwhile_is_left_running() {
-        assert_eq!(stop_fake(true, false, true), (None, vec![1], true));
+        assert_eq!(stop_fake(false, true, true), (None, vec![1], false));
+    }
+
+    #[test]
+    fn the_desktop_app_is_left_open_while_an_ai_on_its_server_is_on() {
+        let touched = std::cell::Cell::new(false);
+        let result = stop_until_quiet(|| vec![1], || false, |_| touched.set(true), || touched.set(true), || true, Duration::ZERO);
+        assert_eq!(result, None);
+        assert!(!touched.get());
     }
 }
