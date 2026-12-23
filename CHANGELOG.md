@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A window an AI makes in the workspace can now show live data and act on it. Through a small bridge it can read your task list, what each AI is doing, what is running and this computer's load, change a task, and put text in your message box. You are asked once before a window may read, and it can change something only while you are working in it. Two starters are in `docs/window-starters`: a task board you drag cards across, and a dashboard.
+- On macOS and Linux, a project page open in the workspace can no longer leave for a web address, so a window you allowed to read live data cannot carry it away. Windows already blocked this.
 
 ## 0.3.89
 

@@ -1808,7 +1808,33 @@ pub(crate) fn protocol(engine: Option<&crate::engine::Engine>, request: tauri::h
     let Some(engine) = engine else {
         return response(503, "text/plain; charset=utf-8", b"Project Workspace is not ready.".to_vec());
     };
-    protocol_for_profile(&engine.data, &engine.store, &engine.config, request)
+    let uri = request.uri().clone();
+    let served = protocol_for_profile(&engine.data, &engine.store, &engine.config, request);
+    // Windows cancels these navigations natively (see `windows_navigation`).
+    if windows_navigation::module_supported() { served } else { contained(&uri, served) }
+}
+
+const FRAMED: &str = "consilium-framed=1";
+const FRAME_CSP: &str = "default-src 'none'; frame-src consilium-workspace: http://consilium-workspace.localhost; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'";
+
+/// Keeps a project's HTML page from leaving for a web address, and taking what it read along.
+/// The app's own policy must allow web frames (live Material cards), and a page's policy cannot
+/// limit where the page itself goes; the policy of the page around it can. So the page is served
+/// inside a small one that allows only this protocol, and relays messages both ways.
+fn contained(uri: &tauri::http::Uri, served: tauri::http::Response<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
+    let html = served.headers().get(tauri::http::header::CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
+    let query = uri.query().unwrap_or_default();
+    if served.status() != 200 || !html || query.split('&').any(|pair| pair == FRAMED) {
+        return served;
+    }
+    let separator = if query.is_empty() { "" } else { "&" };
+    let src = format!("{}?{query}{separator}{FRAMED}", uri.path())
+        .replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let page = include_str!("workspace_frame.html").replace("{SRC}", &src);
+    let mut response = response(200, "text/html; charset=utf-8", page.into_bytes());
+    response.headers_mut().insert("Content-Security-Policy", tauri::http::HeaderValue::from_static(FRAME_CSP));
+    response
 }
 
 fn serve_protocol(
@@ -2288,6 +2314,23 @@ mod tests {
             .unwrap()
             .contains(&format!("url('/{token}/assets/logo.png')")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_page_is_served_inside_a_page_that_allows_no_web_address() {
+        let html = || response(200, "text/html; charset=utf-8", b"<p>page</p>".to_vec());
+        let uri = |text: &str| text.parse::<tauri::http::Uri>().unwrap();
+        let outer = contained(&uri("consilium-workspace://localhost/tok/a%20b.html?revision=1&consilium-draft=ab"), html());
+        let policy = outer.headers()["Content-Security-Policy"].to_str().unwrap().to_owned();
+        assert!(policy.contains("frame-src consilium-workspace: http://consilium-workspace.localhost;") && !policy.contains("https:"), "{policy}");
+        let page = String::from_utf8(outer.into_body()).unwrap();
+        assert!(page.contains(r#"sandbox="allow-scripts" referrerpolicy="no-referrer" src="/tok/a%20b.html?revision=1&amp;consilium-draft=ab&amp;consilium-framed=1""#), "{page}");
+        assert!(!page.contains("allow-same-origin") && !page.contains("<p>page</p>"));
+        assert!(String::from_utf8(contained(&uri("/tok/a.html"), html()).into_body()).unwrap().contains(r#"src="/tok/a.html?consilium-framed=1""#));
+        // The page itself, other files and errors are passed on as they are.
+        assert_eq!(contained(&uri("/tok/a.html?revision=1&consilium-framed=1"), html()).body(), b"<p>page</p>");
+        assert_eq!(contained(&uri("/tok/a.js"), response(200, "text/javascript; charset=utf-8", b"1".to_vec())).body(), b"1");
+        assert_eq!(contained(&uri("/tok/a.html"), response(404, "text/plain; charset=utf-8", b"gone".to_vec())).status(), 404);
     }
 
     #[test]
