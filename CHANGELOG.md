@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.90
 
 - Chat animations no longer drop out while the computer is busy. Every animation in the app was switched off whenever CPU or memory use reached 90% and switched back on when it dipped, checked every three seconds, so during a build new messages appeared with no entrance and one in progress could be cut off. Animations now stay on; only the costly extras (blur, scanlines, glows) are dropped, and only after the load has stayed high for 20 seconds. Computers with two cores or 4 GB of memory still run without animations, as before.
 - A collapsed PowerShell command or output box in the chat opens while the mouse rests on it and closes again after the mouse leaves, with the same expanding motion as a click. Click its heading to keep it open.
