@@ -8,20 +8,21 @@
 //!    capability names the main web view alone.
 //!  - A pane can only move to public `https` addresses, so it can neither become one of the app's
 //!    own pages (which would count as local) nor open one on this computer or the home network.
-//!  - Camera, microphone, location and the like are refused, and downloads are refused until they
-//!    can ask where to save.
+//!  - Camera, microphone, location and the like are refused. Every download asks where to save
+//!    (`web_downloads`), and a file reaches a page only through the system's file picker.
 //!
 //! Sign-ins are kept in a profile per pane address (WebView2, macOS 14 and later). Older macOS has
 //! no such profiles, so its panes share one set. On Linux a child web view cannot be placed at a
 //! position, so the page keeps its iframe there.
 
+use crate::web_downloads;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebviewBuilder};
+use tauri::webview::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl, WebviewWindowBuilder};
 
 const NOTICE: &str = "web-pane";
@@ -29,7 +30,31 @@ const MAIN: &str = "main";
 const MAX_PANES: usize = 24;
 /// Windows a page opened itself, such as a sign-in. More than this is a page misbehaving.
 const MAX_POPUPS: usize = 4;
-const POPUP_PREFIX: &str = "web-popup-";
+pub(crate) const POPUP_PREFIX: &str = "web-popup-";
+
+/// Runs before a page's own scripts, in every frame, and keeps files dragged onto the page from
+/// reaching it. Dragging things about inside the page still works. The page cannot undo this by
+/// replacing the functions it uses, because they are taken first.
+const NO_DROPPED_FILES: &str = r#"(() => {
+  const call = Function.prototype.call;
+  const taken = (run) => call.bind(run);
+  const getter = (type, name) => taken(Object.getOwnPropertyDescriptor(type.prototype, name).get);
+  const data = getter(DragEvent, "dataTransfer"), types = getter(DataTransfer, "types");
+  const effect = taken(Object.getOwnPropertyDescriptor(DataTransfer.prototype, "dropEffect").set);
+  const refuse = taken(Event.prototype.preventDefault), stop = taken(Event.prototype.stopImmediatePropagation);
+  const refuseFiles = (event) => {
+    const dragged = data(event);
+    const kinds = dragged ? types(dragged) : [];
+    for (let i = 0; i < kinds.length; i++) {
+      if (kinds[i] !== "Files") continue;
+      refuse(event);
+      stop(event);
+      effect(dragged, "none");
+      return;
+    }
+  };
+  for (const kind of ["dragenter", "dragover", "drop"]) window.addEventListener(kind, refuseFiles, true);
+})();"#;
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
 /// Pane address to the label of its web view. Labels are never reused, because a closing web view
@@ -89,7 +114,7 @@ fn public_page(url: &Url) -> bool {
 
 /// What a pane may navigate to. macOS asks this about frames inside the page too, and those are
 /// often empty or built by the page itself.
-fn may_open(url: &Url) -> bool {
+pub(crate) fn may_open(url: &Url) -> bool {
     match url.scheme() {
         "about" => matches!(url.path(), "blank" | "srcdoc"),
         "blob" => Url::parse(url.path()).is_ok_and(|inner| public_page(&inner)),
@@ -137,7 +162,7 @@ fn view(app: &AppHandle, pane: &str) -> Option<Webview> {
     app.get_webview(&label_of(pane)?)
 }
 
-fn tell(app: &AppHandle, pane: &str, kind: &'static str, url: &str) {
+pub(crate) fn tell(app: &AppHandle, pane: &str, kind: &'static str, url: &str) {
     let url = url.chars().take(2000).collect();
     let _ = app.emit_to(MAIN, NOTICE, Notice { pane: pane.into(), kind, url });
 }
@@ -163,6 +188,7 @@ fn popup(app: &AppHandle, pane: &str, url: &Url, features: tauri::webview::NewWi
         return NewWindowResponse::Deny;
     }
     let label = format!("{POPUP_PREFIX}{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let download_pane = pane.to_string();
     let built = WebviewWindowBuilder::new(app, label, WebviewUrl::External(Url::parse("about:blank").expect("a constant address")))
         .title("Web page")
         .inner_size(900.0, 700.0)
@@ -170,7 +196,9 @@ fn popup(app: &AppHandle, pane: &str, url: &Url, features: tauri::webview::NewWi
         .profile_identifier(profile(pane))
         .on_navigation(may_open)
         .on_new_window(|_, _| NewWindowResponse::Deny)
-        .on_download(|_, _| false)
+        .initialization_script_for_all_frames(NO_DROPPED_FILES)
+        .disable_drag_drop_handler()
+        .on_download(move |view, event| web_downloads::on_download(&view, &download_pane, event))
         .on_permission_request(|_, kind| permission(kind))
         // The site's own title could claim to be anyone, so the window is named by its address.
         .on_page_load(|window, page| {
@@ -189,11 +217,12 @@ fn popup(app: &AppHandle, pane: &str, url: &Url, features: tauri::webview::NewWi
 fn create(app: &AppHandle, pane: &str, url: Url, at: LogicalPosition<f64>, size: LogicalSize<f64>) -> Result<(), String> {
     let window = app.get_window(MAIN).ok_or("Consilium's main window is not open.")?;
     let label = format!("web-pane-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let (loads, blocks, popups, downloads) = (app.clone(), app.clone(), app.clone(), app.clone());
+    let (loads, blocks, popups) = (app.clone(), app.clone(), app.clone());
     let (load_pane, block_pane, popup_pane, download_pane) = (pane.to_string(), pane.to_string(), pane.to_string(), pane.to_string());
     let builder = WebviewBuilder::new(&label, WebviewUrl::External(url))
         .profile_identifier(profile(pane))
         .focused(false)
+        .initialization_script_for_all_frames(NO_DROPPED_FILES)
         .disable_drag_drop_handler()
         .on_navigation(move |url| {
             let allowed = may_open(url);
@@ -203,12 +232,7 @@ fn create(app: &AppHandle, pane: &str, url: Url, at: LogicalPosition<f64>, size:
             allowed
         })
         .on_new_window(move |url, features| popup(&popups, &popup_pane, &url, features))
-        .on_download(move |_, event| {
-            if let DownloadEvent::Requested { url, .. } = event {
-                tell(&downloads, &download_pane, "download", url.as_str());
-            }
-            false
-        })
+        .on_download(move |view, event| web_downloads::on_download(&view, &download_pane, event))
         .on_permission_request(|_, kind| permission(kind))
         .on_page_load(move |_, page| {
             let kind = match page.event() {
@@ -272,7 +296,8 @@ pub async fn web_pane_go(webview: Webview, pane: String, to: String) -> Result<(
     .map_err(|error| error.to_string())
 }
 
-/// Ends a pane's page, or every page when no pane is named. Its sign-ins are kept.
+/// Ends a pane's page, or every page when no pane is named. Its sign-ins are kept, and a download
+/// it started is finished first.
 #[tauri::command]
 pub async fn web_pane_close(webview: Webview, pane: Option<String>) -> Result<(), String> {
     from_main(&webview)?;
@@ -287,6 +312,12 @@ pub async fn web_pane_close(webview: Webview, pane: Option<String>) -> Result<()
     };
     for label in labels {
         if let Some(view) = webview.app_handle().get_webview(&label) {
+            if web_downloads::keep_until_done(&label) {
+                // The page itself ends now; only its download carries on, out of sight.
+                view.hide().map_err(|error| error.to_string())?;
+                let _ = view.navigate(Url::parse("about:blank").expect("a constant address"));
+                continue;
+            }
             view.close().map_err(|error| error.to_string())?;
         }
     }

@@ -30,3 +30,20 @@ export function webPanePlace(rect, viewport, uncovered) {
     viewport: viewport.width,
   };
 }
+
+/**
+ * What a pane says about something its page did.
+ *
+ * @param {string} kind
+ * @param {string} detail an address, a file name or the reason, depending on the kind
+ */
+export function webPaneNotice(kind, detail) {
+  const short = detail.length > 200 ? `${detail.slice(0, 200)}…` : detail;
+  switch (kind) {
+    case "download": return `Downloading ${short}. Choose where to save it.`;
+    case "saved": return `Saved to ${short}`;
+    case "download-cancelled": return `Download cancelled: ${short}`;
+    case "download-failed": return `Not downloaded. ${short}`;
+    default: return `Consilium blocked an address this page tried to open: ${short}`;
+  }
+}

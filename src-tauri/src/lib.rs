@@ -126,6 +126,7 @@ mod switched;
 mod hivemind_status;
 mod waiting;
 pub mod wallpaper;
+mod web_downloads;
 mod web_panes;
 mod practice;
 mod work_check;
@@ -3287,6 +3288,7 @@ pub fn run() {
             }));
             // Frees disk held by installed or superseded builds and interrupted downloads,
             // before any new download can start.
+            web_downloads::sweep();
             let swept = update::sweep_stale(&data);
             if !swept.is_empty() {
                 eprintln!("update: removed {} stale update file(s)", swept.len());
@@ -3341,6 +3343,9 @@ pub fn run() {
         // On macOS, closing the window hides it and the AIs keep working; the Dock icon brings it
         // back, and Quit (Cmd+Q) quits. Elsewhere closing quits, and the turn resumes next launch.
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                web_downloads::view_closed(window.app_handle(), window.label());
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if cfg!(target_os = "macos") && window.label() == "main" {
                     api.prevent_close();

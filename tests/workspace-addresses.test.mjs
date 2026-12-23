@@ -161,3 +161,13 @@ test("a web page's own view is drawn only where nothing of Consilium's is in fro
   assert.equal(webPanePlace({ ...rect, left: -50 }, window, () => true), null, "partly off the side");
   assert.equal(webPanePlace({ ...rect, width: 0 }, window, () => true), null, "chat at full width");
 });
+
+test("a pane says what happened to a download, and never at unreadable length", async () => {
+  const { webPaneNotice } = await import("../src/web-pane-place.mjs");
+  assert.equal(webPaneNotice("download", "a.zip"), "Downloading a.zip. Choose where to save it.");
+  assert.equal(webPaneNotice("saved", "/tmp/a.zip"), "Saved to /tmp/a.zip");
+  assert.match(webPaneNotice("download-cancelled", "a.zip"), /cancelled/);
+  assert.match(webPaneNotice("download-failed", "a.zip: the download did not finish"), /^Not downloaded/);
+  assert.match(webPaneNotice("blocked", "http://example.com/"), /blocked an address/);
+  assert.ok(webPaneNotice("blocked", `https://example.com/${"a".repeat(5000)}`).length < 300);
+});

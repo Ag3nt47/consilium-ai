@@ -1,6 +1,7 @@
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
 import type { CiStatus } from "./projects";
+import type { WebPaneNoticeKind } from "./web-pane-place.mjs";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -1358,7 +1359,7 @@ export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn
 /** A linked computer opened or refreshed one bounded attachment-style workspace copy. */
 /** A web pane's position in this page's pixels, with the width this page thinks the window has. */
 export type WebPanePlace = { x: number; y: number; width: number; height: number; viewport: number };
-export type WebPaneNotice = { pane: string; kind: "loading" | "loaded" | "blocked" | "download"; url: string };
+export type WebPaneNotice = { pane: string; kind: "loading" | "loaded" | WebPaneNoticeKind; url: string };
 
 export function onWebPane(fn: (notice: WebPaneNotice) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => {});

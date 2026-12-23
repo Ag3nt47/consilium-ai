@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, IN_APP, onWebPane } from "./api";
-import { webPanePlace } from "./web-pane-place.mjs";
+import { webPaneNotice, webPanePlace } from "./web-pane-place.mjs";
 
 /** How often a pane checks that its page is still in the right place and nothing is in front of it. */
 const FOLLOW_MS = 150;
@@ -80,9 +80,7 @@ export default function WebPageView({ url, fallback, onAddress, onFramed }: {
         if (event.url.startsWith("https://")) onAddress(event.url);
         if (event.kind === "loading") setNotice(null);
       } else {
-        setNotice(event.kind === "download"
-          ? "This page tried to download a file. Use Open in browser for downloads."
-          : `Consilium blocked an address this page tried to open: ${event.url.slice(0, 120)}`);
+        setNotice(webPaneNotice(event.kind, event.url));
       }
     }).then((unlisten) => { if (live) stop = unlisten; else unlisten(); });
     return () => { live = false; stop?.(); };
