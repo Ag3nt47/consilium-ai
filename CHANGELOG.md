@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.91
 
 - AIs can draw interactive cards in the chat from data: a chart (hover readout, series you can switch off, CSV and SVG export), proposed changes you accept or reject one by one, an approval with its risk and how to undo it, a tree of work with Pause, Resume and Retry, and a Mermaid diagram. Consilium checks each card and draws it in the app's theme; a card that fails its checks is shown as plain text. A click is sent to the AI that drew the card as one typed line, at most once, and never to a card a newer version has replaced. An approval card answers the AI only: a command still follows your Auto-run setting. See `docs/GENERATIVE_WIDGETS.md`.
 - More kinds of AI-drawn card. An AI can also draw a 3D model built from measured parts (turn it, zoom it, export it as STL or OBJ), a map of a place, a sortable table (CSV export), a task board, a timeline, a grid of test results, a row of numbers with meters, a vote, a form and a run of steps. A form that asks for a password or key is refused.
