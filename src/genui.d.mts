@@ -42,7 +42,7 @@ export interface FormField { id: string; label: string; kind: "text" | "textarea
 export interface FormData { intro: string; submit: string; fields: FormField[] }
 export interface StepsData { steps: { id: string; title: string; state: "done" | "doing" | "todo" | "failed" | "skipped"; command: string; output: string; seconds: number | null }[] }
 
-interface WidgetBase { id: string; version: number; title: string; state: LifecycleState; run: string; theme: ThemeOverride; message: string }
+interface WidgetBase { id: string; version: number; title: string; state: LifecycleState; run: string; theme: ThemeOverride; message: string; digest: string }
 export type Widget =
   | (WidgetBase & { type: "chart"; data: ChartData | null })
   | (WidgetBase & { type: "diff"; data: DiffData | null })
@@ -60,10 +60,14 @@ export type Widget =
   | (WidgetBase & { type: "form"; data: FormData | null })
   | (WidgetBase & { type: "steps"; data: StepsData | null });
 
-export interface ActionEvent { widget_id: string; version: number; action: string; payload: Record<string, unknown>; key: string }
+/** Who drew a card. `via` names the linked computer that AI is on, when it is not this one. */
+export interface WidgetAuthor { sender: string; via?: string | null }
+export interface ActionEvent { widget_id: string; version: number; card: string; action: string; payload: Record<string, unknown>; key: string }
 export interface SentAction extends ActionEvent { at: number }
 export interface WidgetIndex {
-  latest: Map<string, { version: number; sender: string; eventId: string }>;
+  latest: Map<string, { version: number; card: string }>;
+  newest: Map<string, string>;
+  /** By card (`cardRef`). */
   sent: Map<string, SentAction[]>;
 }
 export type DispatchResult =
@@ -83,11 +87,13 @@ export function widgetText(widget: Widget): string[];
 export const CHANGE_ACTION: "request_change";
 export function chartCsv(data: ChartData): string;
 export function tableCsv(data: TableData): string;
-export function actionEvent(widget: Widget, action: string, payload?: Record<string, unknown>): ActionEvent | null;
-export function actionLine(event: ActionEvent): string;
+export function cardRef(event: { id: string; source_event?: string | null }, widget: Widget): string;
+export function isReplaced(index: WidgetIndex, widget: Widget, card: string, author: WidgetAuthor): boolean;
+export function actionEvent(widget: Widget, card: string, action: string, payload?: Record<string, unknown>): ActionEvent | null;
+export function actionLine(event: ActionEvent, author?: WidgetAuthor): string;
 export function readActionLine(text: string): ActionEvent | null;
-export function indexWidgets(events: readonly { id: string; sender: string; kind: string; text: string; ts: number }[]): WidgetIndex;
+export function indexWidgets(events: readonly { id: string; sender: string; kind: string; text: string; ts: number; via?: string | null; source_event?: string | null }[]): WidgetIndex;
 export function createActionRouter(options: {
   index: () => WidgetIndex;
-  deliver: (event: ActionEvent, widget: Widget) => unknown;
-}): { dispatch(widget: Widget, action: string, payload?: Record<string, unknown>): Promise<DispatchResult> };
+  deliver: (event: ActionEvent, author: WidgetAuthor) => unknown;
+}): { dispatch(widget: Widget, card: string, author: WidgetAuthor, action: string, payload?: Record<string, unknown>): Promise<DispatchResult> };
