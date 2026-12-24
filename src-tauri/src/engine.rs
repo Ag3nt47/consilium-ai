@@ -1015,14 +1015,14 @@ impl Engine {
         if ready.is_empty() && !pending {
             return Ok(None);
         }
-        let events = if pending { Vec::new() } else { self.store.load(conversation).unwrap_or_default() };
+        let events = (!pending).then(|| self.store.load(conversation).unwrap_or_default());
         let Some(note) = crate::tasks::reassign_with_capacity(
             self.store.dir(),
             conversation,
             unavailable,
             &ready,
             &capacity,
-            &events,
+            events.as_deref(),
         )? else {
             return Ok(None);
         };
