@@ -589,7 +589,8 @@ export const demoApi = {
   openExternalUrl: async () => undefined,
   setVoice: async (_id: string, on: boolean) =>
     ev("consilium", on ? "Voice chat is on." : "Voice chat is off.", 6, "system"),
-  send: async () => state.events[0],
+  // The demo has no engine: a sent message simply appears, so a widget's action shows in the chat.
+  send: async (_id?: string, text?: string) => (text ? demoLive.say("human", text) : state.events[0]),
   stop: async () => true,
   running: async () => (activeState.thinking ? [ACTIVE_CONV] : []),
   liveTurn: async (id: string) => (demoTurn && id === demoTurn.conversation ? { turn: demoTurn, activities: [] } : null),
