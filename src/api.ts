@@ -1083,8 +1083,8 @@ const appApi = {
     invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
   projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
     invoke<string>("project_workspace_stage_html_draft", { id, path, content, expectedRoot, previewToken }),
-  projectWorkspaceReleaseHtmlDraft: (previewToken: string, nonce: string) =>
-    invoke<void>("project_workspace_release_html_draft", { previewToken, nonce }),
+  projectWorkspaceReleaseHtmlDraft: (previewToken: string, draftId: string) =>
+    invoke<void>("project_workspace_release_html_draft", { previewToken, draftId }),
   projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
   projectWorkspaceModuleGuard: (name: string) =>
@@ -1218,7 +1218,7 @@ const appApi = {
   /** Turns on every local AI in the council on this computer, the favourite first; one that fails is skipped. */
   localPowerAllOn: (conversation?: string | null) =>
     invoke<LocalPowerOutcome[]>("local_power_all_on", { conversation: conversation ?? null }),
-  /** Ends the local AIs' answers, turns them all off and stops the model servers Consilium started. */
+  /** Ends the local AIs' answers, turns them all off and stops their model servers, even ones already running. */
   localPowerAllOff: (conversation?: string | null) =>
     invoke<LocalPowerOutcome[]>("local_power_all_off", { conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
