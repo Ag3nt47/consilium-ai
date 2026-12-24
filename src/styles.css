@@ -1440,6 +1440,14 @@ code {
   background: white;
 }
 
+/* What the workspace shows keeps its own colours: the app's theme stops at the workspace's own
+   frame. A page that has both a light and a dark palette is told which to use by the Preview
+   button in the workspace's header (preview-scheme.mjs); without a choice it gets this
+   computer's own setting, as it would in a browser. */
+.project-workspace iframe {
+  color-scheme: var(--workspace-preview-scheme, light dark);
+}
+
 .project-workspace-image {
   width: 100%;
   height: 100%;
