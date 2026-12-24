@@ -116,7 +116,7 @@ pub struct Task {
     pub priority: Priority,
     #[serde(default, skip_serializing_if = "Effort::is_normal")]
     pub effort: Effort,
-    /// Why it's blocked, if it is.
+    /// Blocker, or a reference to an explicit handoff while work is in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Who changed it last, and when (ms since the epoch).
@@ -506,16 +506,24 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
 pub fn reassign_unavailable(
     conversations: &Path, conversation: &str, unavailable: &[String], ready: &[String],
 ) -> Result<Option<String>, String> {
-    reassign_with_capacity(conversations, conversation, unavailable, ready, &std::collections::HashMap::new())
+    reassign_with_capacity(conversations, conversation, unavailable, ready, &Default::default(), Some(&[]))
 }
 
+pub(crate) mod handoff;
+
+/// `events` is `None` when the caller saw a saved transfer and so did not load the chat. If that
+/// transfer is gone once the board is locked, nothing moves: a new transfer made without the chat
+/// would lose the previous owner's handoff. The next attempt loads it.
 pub fn reassign_with_capacity(
     conversations: &Path,
     conversation: &str,
     unavailable: &[String],
     ready: &[String],
     capacity: &std::collections::HashMap<String, u8>,
+    events: Option<&[crate::store::Event]>,
 ) -> Result<Option<String>, String> {
+    // Parse once before taking the shared board lock, even for large batch transfers.
+    let references = events.map(|events| handoff::references(events, conversation, unavailable));
     let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
     let ready: Vec<&str> = ready
@@ -564,6 +572,9 @@ pub fn reassign_with_capacity(
         std::fs::remove_file(reassignment_path(conversations, conversation)).map_err(|e| e.to_string())?;
         return Ok(None);
     }
+    let Some(references) = references else {
+        return Ok(None);
+    };
     if unavailable.is_empty() || ready.is_empty() {
         return Ok(None);
     }
@@ -601,7 +612,7 @@ pub fn reassign_with_capacity(
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
         if task.status != Status::Blocked {
             task.status = Status::Doing;
-            task.note = None;
+            task.note = references.get(&(task.id, previous.clone())).cloned();
         }
         task.by = "consilium".into();
         task.updated = now.saturating_add(offset as u64);

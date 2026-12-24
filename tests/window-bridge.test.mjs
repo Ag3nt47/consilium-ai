@@ -238,7 +238,7 @@ test("the bridge is attached only to project windows, and takes messages only fr
 });
 
 test("the starters speak the bridge's protocol", () => {
-  for (const name of ["task-board.html", "dashboard.html"]) {
+  for (const name of ["task-board.html", "dashboard.html", "progress.html"]) {
     const page = readFileSync(new URL(`../docs/window-starters/${name}`, import.meta.url), "utf8");
     assert.match(page, /parent\.postMessage\(\{ consilium: 1, \.\.\.message \}, "\*"\)/, name);
     assert.match(page, /send\(\{ watch: \[/, name);

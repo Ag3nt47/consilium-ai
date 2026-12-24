@@ -410,7 +410,7 @@ pub(crate) async fn run_here(
         Err(e) if e != "stopped" && provider.local && !cancel.is_cancelled() => {
             // A local model's turn shouldn't be lost to a hiccup: start Ollama if it is down on
             // this computer, and ask once more, saying why when the answer came back empty.
-            if is_unreachable(&e) && !start_local_ollama(provider.base_url).await {
+            if is_unreachable(&e) && (crate::localpower::is_powered_off(agent) || !start_local_ollama(provider.base_url).await) {
                 return Err(e);
             }
             let enhanced = if e.ends_with("empty reply") {
@@ -655,7 +655,35 @@ async fn ask_once(
     if !status.is_success() {
         return Err(http_error(name, status, &text));
     }
-    parse_reply(&text).map_err(|e| format!("{name}: {e}"))
+    let (reply, usage) = parse_reply(&text).map_err(|e| format!("{name}: {e}"))?;
+    if generation.is_none() {
+        return Ok((reply, usage));
+    }
+    let own = without_own_tag(name, &reply);
+    if own.is_empty() {
+        return Err(format!("{name}: empty reply"));
+    }
+    Ok((own.to_string(), usage))
+}
+
+/// A local model sometimes opens its reply with its own transcript tag (`[Phi] The log shows…`),
+/// copying the lines it was shown. No stop sequence can catch that, because it is the first thing
+/// the model writes, so the tag is cut here and the chat does not show the name twice. Only the
+/// model's own tag goes, with or without a computer's name after it; any other opening bracket is
+/// part of the reply.
+fn without_own_tag<'a>(name: &str, reply: &'a str) -> &'a str {
+    let Some(rest) = reply.trim_start().strip_prefix('[') else { return reply };
+    let Some(end) = rest.find(']') else { return reply };
+    let tag = &rest[..end];
+    // `[Phi]` or `[Phi (MSI-AGENT47)]`; `get` is None where the name's length falls inside a letter.
+    let after_name = tag.get(name.len()..).unwrap_or_default();
+    let own = !name.is_empty()
+        && tag.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name))
+        && (after_name.is_empty() || (after_name.starts_with(" (") && after_name.ends_with(')')));
+    if !own {
+        return reply;
+    }
+    rest[end + 1..].trim_start_matches(':').trim_start()
 }
 
 /// Keep cloud/custom-remote request defaults intact; only the local inference path supplies a
@@ -702,6 +730,19 @@ fn request_body(name: &str, model: &str, system: &str, prompt: &str, generation:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_reply_loses_its_own_opening_name_tag() {
+        assert_eq!(without_own_tag("Phi", "[Phi] The log shows two errors."), "The log shows two errors.");
+        assert_eq!(without_own_tag("Phi", "  [phi (MSI-AGENT47)]: Done."), "Done.");
+        assert_eq!(without_own_tag("Phi", "[Phi]"), "");
+        // Any other opening bracket is the reply itself.
+        for kept in ["[Phi's notes] first", "[Qwen] is wrong about this", "[1] first point", "Phi: hello", "[Phi", "[Phi (open"] {
+            assert_eq!(without_own_tag("Phi", kept), kept);
+        }
+        assert_eq!(without_own_tag("", "[] odd"), "[] odd");
+        assert_eq!(without_own_tag("Qwen Coder", "[Qw\u{e9}n Coder] hi"), "[Qw\u{e9}n Coder] hi");
+    }
 
     #[test]
     fn a_local_reply_ends_where_the_model_starts_writing_someone_elses_line() {

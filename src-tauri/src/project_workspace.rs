@@ -656,9 +656,9 @@ pub(crate) fn stage_html_draft(
 }
 
 /// Superseded/unmounted editor generations release their own immutable payload, never another's.
-pub(crate) fn release_html_draft(preview_token: &str, nonce: &str) {
+pub(crate) fn release_html_draft(preview_token: &str, draft_id: &str) {
     roots().write().unwrap_or_else(|poisoned| poisoned.into_inner()).drafts
-        .retain(|draft| draft.token != preview_token || draft.nonce != nonce);
+        .retain(|draft| draft.token != preview_token || draft.nonce != draft_id);
 }
 
 fn draft_nonce(query: Option<&str>) -> Result<Option<&str>, String> {
