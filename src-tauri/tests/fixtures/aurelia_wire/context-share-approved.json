@@ -1,0 +1,31 @@
+{
+  "wire_version": "1.0",
+  "message_id": "33333333-3333-4333-8333-333333333333",
+  "message_type": "aurelia.context.share.decision",
+  "correlation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "causation_id": "11111111-1111-4111-8111-111111111111",
+  "source": {
+    "client_id": "aurelia-approval",
+    "instance_id": "local"
+  },
+  "destination": {
+    "client_id": "aurelia-wire",
+    "instance_id": "windows-primary"
+  },
+  "sent_at": "2026-12-16T15:00:10Z",
+  "expires_at": "2026-12-16T15:01:10Z",
+  "idempotency_key": "context-decision:appointment-42:r7",
+  "payload": {
+    "request_message_id": "11111111-1111-4111-8111-111111111111",
+    "context_id": "22222222-2222-4222-8222-222222222222",
+    "context_revision": 7,
+    "context_sha256": "26bc1fa44df7203f438692551464066a28e2ac11cd313dcce5b529ff537f2f07",
+    "provider_id": "consilium",
+    "decision": "approved",
+    "decided_at": "2026-12-16T15:00:09Z",
+    "decided_by": "human",
+    "grant_id": "44444444-4444-4444-8444-444444444444",
+    "approved_scopes": ["READ_WINDOW"],
+    "valid_until": "2026-12-16T15:01:10Z"
+  }
+}

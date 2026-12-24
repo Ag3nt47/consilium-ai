@@ -19,6 +19,9 @@ mod ci;
 pub mod auto_run;
 mod cloud_review;
 pub mod bridge;
+mod aurelia_wire;
+#[doc(hidden)]
+pub use aurelia_wire::serve_aurelia_provider_stdio;
 pub mod cli;
 pub mod escalation;
 mod config;
