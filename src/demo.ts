@@ -21,7 +21,12 @@ let demoRemoteProcessGeneration = 0;
 // failing, the hand-over to a cloud AI and the rule book that AI then writes.
 const isRulesScene = params.get("scene") === "rules";
 const isLocalScene = params.get("scene") === "local" || isRulesScene;
-export const demoScene = params.get("scene") === "build" || isLocalScene ? "build" : "default";
+// scene=cards is scene=build's council on another project: a PowerShell box that Run answers with
+// a scripted result, the cards an AI draws (four kinds of chart, a map, a 3D model), a route map
+// as a material, a status box and a window in the Project Workspace. `play=2500` then delivers
+// the rest of the script one message every 2.5 s, so the arrivals can be watched.
+const isCardsScene = params.get("scene") === "cards";
+export const demoScene = params.get("scene") === "build" || isLocalScene || isCardsScene ? "build" : "default";
 export const demoStep = Math.max(0, Math.min(demoScene === "build" ? 99 : 5, Number(params.get("step") ?? 99)));
 export const demoSettings = params.get("settings") === "1";
 /** `rulebooks=1` opens the Rule books menu, for screenshots. */
@@ -194,7 +199,9 @@ const buildAgents: AgentInfo[] = isLocalScene ? [
 const buildConversations: Conversation[] = [
   isLocalScene
     ? { id: BUILD, title: isRulesScene ? "Sync test fails on slow computers" : "Pager: show the last page", created: T0, updated: T0 + 6 * 60e3, workspace: "/projects/trailhead" }
-    : { id: BUILD, title: "Fieldline v1: plan, build, ship", created: T0, updated: T0 + 95 * 60e3, workspace: "/projects/fieldline" },
+    : isCardsScene
+      ? { id: BUILD, title: "Ridgeline Loop: track, charts, map, launch art", created: T0, updated: T0 + 40 * 60e3, workspace: "/projects/trailhead" }
+      : { id: BUILD, title: "Fieldline v1: plan, build, ship", created: T0, updated: T0 + 95 * 60e3, workspace: "/projects/fieldline" },
   ...conversations.map((c) => ({ ...c, id: c.id, updated: c.updated - 864e5 })),
 ];
 const tok = (i: number, o: number) => ({ input_tokens: i, output_tokens: o, cache_read_tokens: 0, cache_creation_tokens: 0, thinking_tokens: 0, total_tokens: i + o });
@@ -261,7 +268,101 @@ function localScript(): ChatEvent[] {
     bev("qwen", "```bash\ncargo test pager::tests::empty_list 2>&1 | tail -3\n```", 3.6),
   ];
 }
-const buildScript: ChatEvent[] = isLocalScene ? localScript() : [
+// scene=cards: the council on a trail guide. Everything a card shows is invented here.
+const fenced = (lang: string, value: unknown) => `\`\`\`${lang}\n${JSON.stringify(value)}\n\`\`\``;
+const card = (widget_id: string, type: string, title: string, data: unknown) =>
+  fenced("widget", { widget_id, type, version: 1, title, lifecycle_state: "ready", source_run_id: "ridgeline", data });
+const round1 = (value: number) => Math.round(value * 10) / 10;
+/** The loop's height every 300 m: 1,180 m at the trailhead, 1,922 m at the summit. */
+const climbProfile = Array.from({ length: 43 }, (_, i) => {
+  const km = i * 0.3;
+  const rise = Math.sin((Math.PI * km) / 12.6);
+  return [round1(km), Math.round(1180 + 742 * rise ** 1.4 + 16 * rise * Math.sin(km * 2.3))];
+});
+/** Pace against slope for two sets of recorded hikes; steeper either way is slower. */
+const paceAgainstSlope = (shift: number) => Array.from({ length: 28 }, (_, i) => {
+  const slope = -13 + i + shift;
+  return [round1(slope), round1(10.5 + 0.035 * slope * slope + 0.22 * slope + 1.3 * Math.sin(i * 1.7 + shift * 4))];
+});
+/** A summit marker for the launch art: two peaks on a plinth, a sun ring and a trail of beads. */
+function summitMarker() {
+  const parts: Record<string, unknown>[] = [
+    { name: "Base", shape: "cylinder", radius: 3.2, height: 0.35, position: [0, 0.175, 0], color: "#3d4a55" },
+    { name: "Plinth", shape: "cylinder", radius: 2.7, height: 0.3, position: [0, 0.5, 0], color: "#566572" },
+    { name: "Main peak", shape: "cone", radius: 1.5, height: 3.2, position: [-0.3, 2.25, 0], color: "#1f8a7a" },
+    { name: "Snow cap", shape: "cone", radius: 0.49, height: 1, position: [-0.3, 3.37, 0], color: "#f2f7fa" },
+    { name: "Second peak", shape: "cone", radius: 1.1, height: 2.2, position: [1.05, 1.75, 0.5], color: "#236f93" },
+    { name: "Second snow cap", shape: "cone", radius: 0.37, height: 0.7, position: [1.05, 2.51, 0.5], color: "#f2f7fa" },
+    { name: "Foothill", shape: "cone", radius: 0.95, height: 1.3, position: [-1.5, 1.3, 0.9], color: "#2a9d6f" },
+    { name: "Sun ring", shape: "torus", radius: 2.35, tube: 0.07, position: [0, 2.7, -0.7], color: "#f2b33d" },
+    { name: "Sun", shape: "sphere", radius: 0.42, position: [1.6, 4.05, -0.7], color: "#ffd166" },
+    { name: "Cairn", shape: "lathe", profile: [[0, 0], [0.34, 0], [0.38, 0.12], [0.26, 0.22], [0.3, 0.34], [0.2, 0.44], [0.22, 0.54], [0.12, 0.64], [0, 0.68]], position: [1.9, 0.65, 1.3], color: "#aab4bb" },
+  ];
+  for (let i = 0; i < 11; i++) {
+    const y = 0.8 + i * 0.25;
+    const reach = (1.5 * (3.85 - y)) / 3.2 + 0.07;
+    parts.push({ name: `Trail bead ${i + 1}`, shape: "sphere", radius: 0.085, position: [round1(-0.3 + reach * Math.cos(i * 0.8 + 0.6)), y, round1(reach * Math.sin(i * 0.8 + 0.6))], color: "#ff8c42" });
+  }
+  [[-2.1, -0.9], [-1.6, -1.7], [2.2, -0.6], [0.3, 2.2], [-0.9, 2]].forEach(([x, z], i) => {
+    parts.push({ name: `Tree trunk ${i + 1}`, shape: "cylinder", radius: 0.06, height: 0.3, position: [x, 0.8, z], color: "#6b4f3a" });
+    parts.push({ name: `Tree ${i + 1}`, shape: "cone", radius: 0.27, height: 0.7, position: [x, 1.3, z], color: "#2f7d4f" });
+  });
+  return { units: "cm", note: "Printable at 8 cm across. The beads mark the trail's six waypoints and the turns between them.", parts };
+}
+/** The loop drawn as an offline map: contours, the river, the trail and its waypoints. */
+const routeMapSvg = [
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" font-family="system-ui, sans-serif">',
+  '<rect width="760" height="440" rx="10" fill="#0c1a1d"/>',
+  ...[300, 250, 200, 155, 112, 72, 36].map((r, i) => `<ellipse cx="${470 - i * 3}" cy="${166 - i * 3}" rx="${r}" ry="${Math.round(r * 0.62)}" transform="rotate(-16 470 166)" fill="${i === 6 ? "#16393a" : "none"}" stroke="#2a5c58" stroke-opacity="${round1(0.35 + i * 0.08)}" stroke-width="1.2"/>`),
+  ...[92, 58, 28].map((r) => `<ellipse cx="150" cy="118" rx="${r}" ry="${Math.round(r * 0.7)}" transform="rotate(24 150 118)" fill="none" stroke="#2a5c58" stroke-opacity="0.5" stroke-width="1.2"/>`),
+  '<path d="M300 0 C285 70 250 120 262 190 C272 250 330 300 322 360 C318 395 300 420 292 440" fill="none" stroke="#2f7fb3" stroke-width="5" stroke-linecap="round" stroke-opacity="0.8"/>',
+  '<ellipse cx="628" cy="366" rx="74" ry="34" fill="#143c52" stroke="#2f7fb3" stroke-opacity="0.7"/>',
+  '<text x="628" y="371" fill="#7fb8dc" font-size="12" text-anchor="middle" font-style="italic">Mirror Tarn</text>',
+  '<path d="M118 342 C150 300 190 280 232 252 C276 222 306 196 352 182 C396 168 430 150 470 150 C520 150 566 196 560 250 C554 304 440 338 322 356 C250 366 170 366 118 342 Z" fill="none" stroke="#ffb347" stroke-opacity="0.2" stroke-width="12" stroke-linejoin="round"/>',
+  '<path d="M118 342 C150 300 190 280 232 252 C276 222 306 196 352 182 C396 168 430 150 470 150 C520 150 566 196 560 250 C554 304 440 338 322 356 C250 366 170 366 118 342 Z" fill="none" stroke="#ffb347" stroke-width="3.5" stroke-linejoin="round" stroke-dasharray="10 5"/>',
+  ...([[118, 342, "1", "Trailhead", "0 km · 1,180 m", -8, 30, "start"], [232, 252, "2", "Fern Gully", "2.4 km · 1,410 m", -16, -16, "end"], [352, 182, "3", "The Saddle", "4.6 km · 1,705 m", -20, -24, "end"], [470, 150, "4", "Summit", "6.3 km · 1,922 m", 0, -36, "middle"], [560, 250, "5", "Lookout", "8.1 km · 1,640 m", 20, 2, "start"], [322, 356, "6", "Mill Bridge", "10.4 km · 1,265 m", 22, 30, "start"]] as const).flatMap(([x, y, n, name, detail, dx, dy, anchor]) => [
+    `<circle cx="${x}" cy="${y}" r="11" fill="#0c1a1d" stroke="#ffb347" stroke-width="2.5"/>`,
+    `<text x="${x}" y="${y + 4}" fill="#ffd9a0" font-size="12" font-weight="700" text-anchor="middle">${n}</text>`,
+    `<text x="${x + dx}" y="${y + dy}" fill="#e9f3f2" font-size="13" font-weight="600" text-anchor="${anchor}">${name}</text>`,
+    `<text x="${x + dx}" y="${y + dy + 15}" fill="#8fb3ad" font-size="11" text-anchor="${anchor}">${detail}</text>`,
+  ]),
+  '<text x="24" y="34" fill="#e9f3f2" font-size="17" font-weight="700">Ridgeline Loop</text>',
+  '<text x="24" y="54" fill="#8fb3ad" font-size="12">12.6 km · 742 m of climbing · clockwise from the trailhead</text>',
+  '<path d="M716 60 L724 30 L732 60 L724 53 Z" fill="#e9f3f2"/><text x="724" y="76" fill="#8fb3ad" font-size="11" text-anchor="middle">N</text>',
+  '<path d="M24 412 H104" stroke="#e9f3f2" stroke-width="2"/><path d="M24 407 V417 M104 407 V417" stroke="#e9f3f2" stroke-width="2"/><text x="64" y="402" fill="#8fb3ad" font-size="11" text-anchor="middle">1 km</text>',
+  "</svg>",
+].join("");
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function cardsScript(): ChatEvent[] {
+  const check = bev("claude", "TASK: take #1\nBefore anyone draws from the recorded track, I'll check it.\n```powershell\nnpm run trail:check -- data\\ridgeline-loop.gpx\n```", 0.6);
+  const routeStatus = (percent: number, done: boolean) => fenced("status", {
+    id: "route-map",
+    title: "Route map",
+    state: done ? "done" : "running",
+    blocks: [
+      { type: "bar", label: "Layers drawn", percent, note: done ? "contours, river, trail, waypoints, labels" : "contours and river are in" },
+      { type: "steps", items: [{ text: "Contours and river", state: "done" }, { text: "Trail and waypoints", state: done ? "done" : "doing" }, { text: "Labels and scale", state: done ? "done" : "todo" }] },
+    ],
+  });
+  return [
+    bev("human", "Build the Ridgeline Loop page for the trail guide: check the GPS track, chart the climb and the visitor numbers, map the route, and make a 3D summit marker for the launch art. Show me each piece as it lands.", 0.1, "message", ALL),
+    check,
+    bev("human", `Ran command from Claude's message (exit 0, succeeded, 3.4 s):\n\`\`\`text\nridgeline-loop.gpx   1,284 points   12.6 km   +742 m / -742 m\n  loop closes within 8 m of the start\n  2 duplicate points removed\n  6 waypoints named\nTrack is ready to draw from.\n\`\`\`\n(command ref ${check.id}#0)`, 0.9),
+    bev("claude", `The track is clean, so here is the climb: 742 m up to the summit at 6.3 km, then the same down.\nTASK: done #1\n${card("climb", "chart", "Ridgeline Loop: the climb", { kind: "area", unit: " m", x_label: "Distance (km)", y_label: "Height", series: [{ name: "Height above sea level", points: climbProfile }] })}`, 2.2),
+    bev("gpt", `TASK: take #2\nVisitor counts from the gate, this year against last. July and August carry the season.\nTASK: done #2\n${card("visitors", "chart", "Hikers through the gate each month", { kind: "bar", categories: MONTHS, series: [{ name: "2025", values: [210, 260, 480, 910, 1620, 2380, 3140, 3020, 1890, 1040, 390, 240] }, { name: "2026", values: [240, 310, 560, 1080, 1840, 2710, 3520, 3390, 2160, 1180, 450, null] }] })}`, 4.1),
+    bev("deepseek", `TASK: take #3\nPace against slope from 56 recorded hikes. The page's time estimate uses this curve: about 10 minutes a kilometre on the flat, 18 on the steepest climb.\n${card("pace", "chart", "Pace against slope", { kind: "scatter", unit: " min/km", x_label: "Slope (%)", y_label: "Pace", series: [{ name: "Morning hikes", points: paceAgainstSlope(0) }, { name: "Afternoon hikes", points: paceAgainstSlope(0.5) }] })}`, 6.3),
+    bev("gemini", `TASK: take #4\nSaturday's forecast for the opening, at the trailhead and at the summit.\n${card("forecast", "chart", "Opening day: temperature by hour", { kind: "line", unit: " °C", categories: ["06:00", "08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "20:00"], series: [{ name: "Trailhead", values: [7, 10, 15, 19, 21, 20, 16, 12] }, { name: "Summit", values: [0, 2, 6, 9, 11, 10, 7, 3] }] })}`, 8),
+    bev("gemini", `And where the walk starts, for the page's "getting there" section.\nTASK: done #4\n${card("trailhead", "map", "Where the loop starts", { latitude: 46.6242, longitude: 8.0414, zoom: 14, label: "Trailhead" })}`, 9.4),
+    bev("grok", `TASK: take #5\nThe summit marker for the launch art: two peaks on a plinth, a sun ring behind them and a line of beads for the trail. Turn it, then ask for changes under the card.\nTASK: done #5\n${card("summit-marker", "model", "Summit marker", summitMarker())}`, 11),
+    bev("llama", `TASK: take #6\nWaypoint notes, written on this computer with no connection.\nTASK: done #6\n${card("waypoints", "table", "Waypoints", { caption: "Click a column to sort by it.", columns: ["Waypoint", "km", "Height (m)", "Note"], rows: [["Trailhead", 0, 1180, "Car park, water tap, map board"], ["Fern Gully", 2.4, 1410, "Shade and a stream crossing"], ["The Saddle", 4.6, 1705, "First view of the summit"], ["Summit", 6.3, 1922, "Exposed: turn back in high wind"], ["Lookout", 8.1, 1640, "Bench facing Mirror Tarn"], ["Mill Bridge", 10.4, 1265, "Last water before the car park"]] })}`, 14),
+    bev("deepseek", `Drawing the route as an offline map, so the page works with no signal.\n${routeStatus(55, false)}`, 17),
+    bev("deepseek", `The route map: six waypoints, each with its distance and height from Claude's checked track.\nTASK: done #3\n${routeStatus(100, true)}\n${fenced("material", { version: 1, title: "Ridgeline Loop route map", format: "svg", content: routeMapSvg, height: 470, filename: "ridgeline-loop-route.svg" })}`, 21),
+    bev("gemini", "The task board is open beside the chat, so you can drag a task or add one while we finish.\nWORKSPACE: open docs/window-starters/task-board.html", 27),
+    bev("consilium", "GitHub checks passed for trailhead main @4be21c7 (macOS, Windows, Linux).", 36, "system"),
+    bev("claude", "All six pieces are on main and the checks are green on all three systems.\n\nREQUEST: Publish the Ridgeline Loop page?", 40),
+  ];
+}
+const buildScript: ChatEvent[] = isLocalScene ? localScript() : isCardsScene ? cardsScript() : [
   bev("human", "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app, a REST API and Stripe billing. Plan it, split the work between you, and ship v1 behind green CI.", 0.1, "message", ALL),
   bev("claude", "", 0.2, "seen", [], ["build-101"]),
   bev("claude", "Plan: one monorepo, six tracks, one git worktree each. Nothing merges to main without CI passing on macOS, Windows and Linux.\n\n- **API + data model** (Rust/axum, Postgres): me\n- **Web dashboard**: @gpt\n- **Mobile app** (Expo, offline-first): @gemini\n- **Billing** (Stripe): @grok\n- **Scheduling + route optimizer**: @deepseek\n- **Seed data + API docs**, local only: @llama\n\nTASK: take API and data model", 1.5),
@@ -292,6 +393,15 @@ const buildTasks: [string, string, number, number][] = isRulesScene ? [] : isLoc
   ["Fix the pager's last page", "qwen", 2, 8],
   ["Publish the 1.4.2 release notes", "gpt", 8, 10],
   ["Add a test for an empty list", "qwen", 8, 99],
+] : isCardsScene ? [
+  ["Check the GPS track", "claude", 2, 4],
+  ["Chart the visitor numbers", "gpt", 5, 5],
+  ["Pace and route map", "deepseek", 6, 12],
+  ["Forecast and trailhead map", "gemini", 7, 8],
+  ["Summit marker for the launch art", "grok", 9, 9],
+  ["Waypoint notes, offline", "llama", 10, 10],
+  ["Try the page with no signal", "gemini", 13, 99],
+  ["Publish the Ridgeline Loop page", "claude", 99, 99],
 ] : [
   ["API and data model", "claude", 2, 8],
   ["Web dashboard", "gpt", 3, 12],
@@ -301,7 +411,7 @@ const buildTasks: [string, string, number, number][] = isRulesScene ? [] : isLoc
   ["Seed data and API docs", "llama", 7, 12],
 ];
 function buildBoard(step: number): TaskBoard {
-  const shown = step >= (isLocalScene ? 1 : 2) ? buildTasks : [];
+  const shown = step >= (isLocalScene || isCardsScene ? 1 : 2) ? buildTasks : [];
   return {
     next: shown.length + 1,
     tasks: shown.map(([title, owner, take, done], i) => ({
@@ -357,6 +467,21 @@ function subscribeLive<T>(listeners: Set<(value: T) => void>, listener: (value: 
   return () => { listeners.delete(listener); };
 }
 let liveCount = 0;
+// Where a stepped scene's script has got to: `step` loads the first part, and the rest can be
+// delivered live, by `play`, by `window.__consiliumDemo.next()` or by Run on a command box.
+let scriptNext = isBuild ? activeState.events.length : 0;
+const scriptSent = new Set<string>();
+const demoRunning = new Set<string>();
+function deliverScripted(event: ChatEvent): ChatEvent {
+  scriptSent.add(event.id);
+  liveListeners.event.forEach((listener) => listener(event));
+  const shown = buildScript.filter((entry, index) => entry.kind !== "seen" && (index < scriptNext || scriptSent.has(entry.id))).length;
+  activeBoard.tasks = buildBoard(shown).tasks;
+  const waiting = buildScript.find((entry, index) => index >= scriptNext && !scriptSent.has(entry.id) && entry.kind !== "seen");
+  const answers = waiting && waiting.sender !== "human" && waiting.sender !== "consilium" ? waiting.sender : null;
+  demoLive.turn(answers ? { agent: answers } : { state: "idle" });
+  return event;
+}
 const demoLive = {
   conversation: ACTIVE_CONV,
   /** Deliver one invented message (or note) as if it had just arrived. */
@@ -382,6 +507,12 @@ const demoLive = {
     const next: TurnState = { conversation: ACTIVE_CONV, state: "running", agent: null, round: 1, rounds: 1, ...turn };
     liveListeners.turn.forEach((listener) => listener(next));
   },
+  /** Deliver the stepped scene's next scripted message as if it had just arrived. */
+  next(): ChatEvent | null {
+    while (scriptSent.has(buildScript[scriptNext]?.id)) scriptNext++;
+    const event = isBuild ? buildScript[scriptNext] : undefined;
+    return event ? deliverScripted(event) : null;
+  },
   activity(agent: string, label: string, detail = "", kind = "working") {
     const now = Date.now();
     const next: AgentActivity = { conversation: ACTIVE_CONV, agent, kind, label, detail, started_at: now, updated_at: now };
@@ -394,6 +525,8 @@ export const onDemoActivity = (listener: (activity: AgentActivity) => void) => s
 const demoStream = Math.max(0, Math.min(60_000, Math.floor(Number(params.get("stream") ?? 0)) || 0));
 if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
   (window as unknown as { __consiliumDemo: typeof demoLive }).__consiliumDemo = demoLive;
+  const demoPlay = Math.max(0, Math.min(60_000, Math.floor(Number(params.get("play") ?? 0)) || 0));
+  if (demoPlay && isBuild) window.setInterval(() => demoLive.next(), Math.max(400, demoPlay));
   if (demoStream) {
     const speakers = ["gpt", "claude", "gemini"];
     window.setInterval(() => {
@@ -690,7 +823,17 @@ export const demoApi = {
   openAttachment: async () => undefined,
   previewAttachment: async () => { throw new Error("Attachment previews are not available in the browser demo"); },
   openApp: async () => undefined,
-  runCommand: async () => { throw new Error("Run works in the app, not the demo"); },
+  // The demo runs nothing. Where the script holds a command's result, Run delivers it after a pause.
+  runCommand: async (_id: string, eventId: string, index: number) => {
+    const key = `${eventId}#${index}`;
+    const result = isBuild ? buildScript.find((event) => !scriptSent.has(event.id) && event.text.endsWith(`(command ref ${key})`)) : undefined;
+    if (!result || buildScript.indexOf(result) < scriptNext) throw new Error("Run works in the app, not the demo");
+    demoRunning.add(key);
+    await new Promise((resolve) => setTimeout(resolve, 2600));
+    demoRunning.delete(key);
+    return scriptSent.has(result.id) ? result : deliverScripted(result);
+  },
+  runningCommands: async () => [...demoRunning],
   runEditedCommand: async () => { throw new Error("Run edited works in the app, not the demo"); },
   pickFiles: async () => [],
   setResetForecast: async () => undefined,
@@ -997,4 +1140,4 @@ export const demoTurn: TurnState | null = activeState.thinking
   ? { conversation: ACTIVE_CONV, state: "running", agent: activeState.thinking, round: isBuild ? 1 : demoStep >= 3 ? 2 : 1, rounds: isBuild ? 1 : 3 }
   : null;
 
-export const demoDraft = isRulesScene ? (demoStep === 1 ? "@qwen The sync test fails on slow computers. Make `cargo test sync` pass." : "") : demoStep !== 0 ? "" : isLocalScene ? "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown…" : isBuild ? "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app…" : demoStep === 0 ? "Our image service re-renders thumbnails on every request and p95 latency is 900 ms…" : "";
+export const demoDraft = isCardsScene ? (demoStep === 0 ? "Build the Ridgeline Loop page for the trail guide: check the GPS track, chart the climb…" : "") : isRulesScene ? (demoStep === 1 ? "@qwen The sync test fails on slow computers. Make `cargo test sync` pass." : "") : demoStep !== 0 ? "" : isLocalScene ? "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown…" : isBuild ? "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app…" : demoStep === 0 ? "Our image service re-renders thumbnails on every request and p95 latency is 900 ms…" : "";
