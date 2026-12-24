@@ -128,6 +128,10 @@ test("the dock sits centred over the chat column, and the app draws a status fen
   assert.ok(box.includes("{LIVE_PROGRESS_BOX && <LiveProgress />}"), "Consilium's own list is drawn in the dock, behind its switch");
   assert.doesNotMatch(box, /dangerouslySetInnerHTML|innerHTML|<iframe/, "a box is drawn from its blocks, never from markup the writer sent");
   const progress = read("../src/LiveProgress.tsx");
-  assert.match(progress, /export const LIVE_PROGRESS_BOX: boolean = true;/);
-  assert.ok(progress.includes("if (!IN_APP || !LIVE_PROGRESS_BOX) return;") && progress.includes("if (!LIVE_PROGRESS_BOX) return;"));
+  // The owner had Consilium's own list taken out of the chat (twice). Its data stays on for the
+  // windows AIs make, which read it through the bridge.
+  assert.match(progress, /export const LIVE_PROGRESS_BOX: boolean = false;/);
+  assert.match(progress, /export const LIVE_PROGRESS_FEEDS: boolean = true;/);
+  assert.ok(progress.includes("if (!IN_APP || !LIVE_PROGRESS_FEEDS) return;") && progress.includes("if (!LIVE_PROGRESS_FEEDS) return;"));
+  assert.ok(read("../src/App.tsx").includes("running: () => runningForWindow(liveProgress.getSnapshot()"), "an AI-made window still gets the list");
 });
