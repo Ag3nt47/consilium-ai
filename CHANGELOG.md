@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A third starter window, a progress view, sits beside the task board and the dashboard in `docs/window-starters`. Opened in the workspace it lists what is running, how far along each item is, about how long it has left and how long it has taken, with the times counting on between updates and a button that puts a question about an item in your message box. It is the replacement for the progress pill that was switched off in 0.3.89, made as a window an AI can change.
+
 ## 0.3.90
 
 - Local AIs are no longer told to ask you for permission. A command that needs approval already waits for it, and a decision they cannot make is handed to a cloud AI. Small models used to ask a question instead of doing the task.
