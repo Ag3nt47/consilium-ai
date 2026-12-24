@@ -1,0 +1,309 @@
+/* Generative UI widgets (WidgetCard.tsx). The shell (border, header, badges, action bar, footer) is
+   bound to Consilium's theme tokens, so a widget looks like part of the app in every theme. What a
+   chart or diagram draws on is its own canvas: it follows the app by default and can be switched
+   to a fixed light or dark palette for a preview or an export. */
+.genui-card {
+  --genui-canvas: color-mix(in srgb, var(--panel) 88%, black);
+  --genui-ink: var(--text);
+  --genui-faint: var(--muted);
+  --genui-line: color-mix(in srgb, var(--border) 70%, transparent);
+  --genui-s1: var(--accent);
+  --genui-s2: var(--c-gpt);
+  --genui-s3: var(--c-claude);
+  --genui-s4: var(--task-take);
+  --genui-s5: var(--task-hand);
+  --genui-s6: var(--task-priority);
+  --genui-s7: var(--task-reopen);
+  --genui-s8: var(--task-done);
+  margin: 8px 0;
+  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--border));
+  border-radius: 10px;
+  overflow: hidden;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--panel) 92%, black), color-mix(in srgb, var(--accent) 7%, var(--panel)));
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.18);
+  font-size: 13px;
+}
+.genui-card[data-genui-theme="light"] {
+  --genui-canvas: #ffffff; --genui-ink: #1b1f24; --genui-faint: #5c6670; --genui-line: #d9dee3;
+  --genui-s1: #2563eb; --genui-s2: #059669; --genui-s3: #d97706; --genui-s4: #7c3aed; --genui-s5: #db2777; --genui-s6: #0891b2; --genui-s7: #65a30d; --genui-s8: #dc2626;
+}
+.genui-card[data-genui-theme="dark"] {
+  --genui-canvas: #0f1115; --genui-ink: #e8eaed; --genui-faint: #9aa3ad; --genui-line: #2b313a;
+  --genui-s1: #60a5fa; --genui-s2: #34d399; --genui-s3: #fbbf24; --genui-s4: #a78bfa; --genui-s5: #f472b6; --genui-s6: #22d3ee; --genui-s7: #a3e635; --genui-s8: #f87171;
+}
+[data-theme="netrunner"] .genui-card { border-radius: 0; box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 18%, transparent); }
+[data-theme="retro84"] .genui-card { box-shadow: 0 0 18px color-mix(in srgb, var(--accent) 26%, transparent); }
+[data-theme="glass"] .genui-card { background: color-mix(in srgb, var(--panel) 62%, transparent); backdrop-filter: blur(14px); }
+.genui-card[data-genui-state="stale"] { opacity: 0.62; }
+
+.genui-head { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 4px 10px; border-bottom: 1px solid var(--genui-line); }
+.genui-collapse, .genui-twist { flex: none; width: 20px; padding: 0; border: 0; background: none; color: var(--muted); font: inherit; cursor: pointer; text-align: center; }
+.genui-collapse:hover, button.genui-twist:hover { color: var(--accent); }
+.genui-type { flex: none; padding: 1px 7px; border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); border-radius: 999px; color: var(--accent); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; }
+[data-theme="netrunner"] .genui-type { border-radius: 0; }
+.genui-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.genui-badge { flex: none; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11px; }
+.genui-card[data-genui-state="error"] .genui-badge { background: color-mix(in srgb, var(--danger) 20%, transparent); color: var(--danger); }
+
+.genui-body { padding: 10px; display: grid; gap: 8px; }
+.genui-canvas { padding: 8px; border-radius: 6px; background: var(--genui-canvas); color: var(--genui-ink); }
+.genui-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.genui-primary { border-color: var(--accent); color: var(--accent); }
+.genui-danger { border-color: var(--danger); color: var(--danger); }
+.genui-note { color: var(--muted); font-size: 12px; }
+.genui-error { color: var(--danger); }
+.genui-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 10px; border-top: 1px solid var(--genui-line); color: var(--muted); font-size: 11px; }
+.genui-foot > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.genui-source-toggle { flex: none; padding: 0; border: 0; background: none; color: var(--muted); font: inherit; text-decoration: underline; cursor: pointer; }
+.genui-source-toggle:hover { color: var(--accent); }
+.genui-source, .genui-text { margin: 0; padding: 10px; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.genui-source { border-top: 1px solid var(--genui-line); color: var(--muted); }
+.genui-fallback { box-shadow: none; border-style: dashed; }
+.genui-action-line { color: var(--muted); font-size: 12px; }
+
+.genui-skeleton { display: grid; gap: 8px; padding: 6px 0; }
+.genui-skeleton i { display: block; height: 12px; border-radius: 6px; background: linear-gradient(90deg, var(--genui-line), color-mix(in srgb, var(--accent) 22%, var(--genui-line)), var(--genui-line)); background-size: 200% 100%; animation: genui-shimmer 1.4s linear infinite; }
+.genui-skeleton i:nth-child(2) { width: 82%; }
+.genui-skeleton i:nth-child(3) { width: 58%; }
+@keyframes genui-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .genui-skeleton i { animation: none; } }
+:root[data-motion="none"] .genui-skeleton i, :root[data-effects="off"] .genui-skeleton i { animation: none; }
+
+/* Chart */
+.genui-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 4px; }
+.genui-series { display: inline-flex; align-items: center; gap: 5px; padding: 1px 4px; border: 0; background: none; color: var(--genui-ink); font: inherit; font-size: 12px; cursor: pointer; }
+.genui-series[aria-pressed="false"] { opacity: 0.42; text-decoration: line-through; }
+.genui-series i, .genui-tip i { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 2px; }
+.genui-plot { position: relative; }
+.genui-plot svg { display: block; width: 100%; height: auto; touch-action: none; }
+.genui-grid { stroke: var(--genui-line); stroke-width: 1; }
+.genui-guide { stroke: var(--genui-faint); stroke-width: 1; stroke-dasharray: 3 3; }
+.genui-tick { fill: var(--genui-faint); font-size: 10px; font-family: inherit; }
+.genui-axis { fill: var(--genui-faint); font-size: 11px; font-family: inherit; }
+.genui-tip { position: absolute; top: 6px; z-index: 1; display: grid; gap: 2px; padding: 6px 8px; border: 1px solid var(--genui-line); border-radius: 6px; background: var(--genui-canvas); color: var(--genui-ink); font-size: 11px; white-space: nowrap; pointer-events: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25); }
+.genui-tip[data-side="right"] { transform: translateX(10px); }
+.genui-tip[data-side="left"] { transform: translateX(calc(-100% - 10px)); }
+.genui-tip span { display: flex; align-items: center; gap: 5px; }
+
+/* Proposed changes */
+.genui-subject { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.genui-change { border: 1px solid var(--genui-line); border-radius: 6px; overflow: hidden; }
+.genui-change + .genui-change { margin-top: 8px; }
+.genui-change[data-choice="accept"] { border-color: var(--task-done); }
+.genui-change[data-choice="reject"] { border-color: var(--danger); opacity: 0.8; }
+.genui-change-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; padding: 5px 8px; border-bottom: 1px solid var(--genui-line); }
+.genui-change-head small { color: var(--muted); }
+.genui-choices { display: inline-flex; gap: 4px; margin-left: auto; }
+.genui-choice { padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; background: none; color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; }
+.genui-choice:disabled { cursor: default; }
+.genui-choice[data-value="accept"][aria-pressed="true"] { border-color: var(--task-done); color: var(--task-done); }
+.genui-choice[data-value="reject"][aria-pressed="true"] { border-color: var(--danger); color: var(--danger); }
+.genui-sides { display: grid; grid-template-columns: 1fr 1fr; }
+.genui-sides pre { margin: 0; padding: 8px; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.genui-before { background: color-mix(in srgb, var(--danger) 9%, transparent); }
+.genui-after { background: color-mix(in srgb, var(--task-done) 9%, transparent); border-left: 1px solid var(--genui-line); }
+@container (max-width: 420px) { .genui-sides { grid-template-columns: 1fr; } }
+
+/* Approval */
+.genui-approval { display: grid; gap: 8px; }
+.genui-ask { font-size: 14px; }
+.genui-risk { margin-right: 8px; padding: 1px 7px; border-radius: 999px; font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; background: color-mix(in srgb, var(--task-done) 22%, transparent); color: var(--task-done); }
+.genui-approval[data-risk="medium"] .genui-risk { background: color-mix(in srgb, var(--task-blocked) 22%, transparent); color: var(--task-blocked); }
+.genui-approval[data-risk="high"] .genui-risk { background: color-mix(in srgb, var(--danger) 22%, transparent); color: var(--danger); }
+.genui-command { margin: 0; padding: 8px; border: 1px solid var(--genui-line); border-radius: 6px; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.genui-details { margin: 0; padding-left: 18px; }
+.genui-facts { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; }
+.genui-facts dt { color: var(--muted); }
+.genui-facts dd { margin: 0; }
+.genui-answered { font-weight: 600; color: var(--task-done); }
+.genui-answered[data-answer="reject"] { color: var(--danger); }
+.genui-caveat { color: var(--muted); }
+
+/* Work tree */
+.genui-tree ul { margin: 0; padding: 0; list-style: none; }
+.genui-tree ul ul { margin-left: 13px; padding-left: 8px; border-left: 1px solid var(--genui-line); }
+.genui-node { display: flex; align-items: center; gap: 6px; min-height: 26px; }
+.genui-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.genui-node[data-status="running"] .genui-dot { background: var(--task-take); }
+.genui-node[data-status="done"] .genui-dot { background: var(--task-done); }
+.genui-node[data-status="blocked"] .genui-dot, .genui-node[data-status="paused"] .genui-dot { background: var(--task-blocked); }
+.genui-node[data-status="failed"] .genui-dot { background: var(--danger); }
+.genui-label { min-width: 0; overflow-wrap: anywhere; }
+.genui-status, .genui-owner { flex: none; color: var(--muted); font-size: 11px; }
+.genui-owner::before { content: "· "; }
+.genui-node-action { margin-left: auto; }
+.genui-node-note { margin: 0 0 4px 34px; color: var(--muted); font-size: 12px; }
+
+/* Diagram */
+.genui-diagram { display: grid; gap: 6px; justify-items: center; overflow: auto; }
+.genui-diagram small { color: var(--genui-faint); }
+.genui-card[data-genui-theme="light"] .workspace-mermaid svg { filter: invert(1) hue-rotate(180deg); }
+
+/* Arrival: the box opens (card-reveal), then the content fills in piece by piece, the way a
+   command box's text is written after its frame. Only opacity, position and a line's dash move,
+   so the card has its final size from the first frame and every control works at once. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-effects="on"] .genui-card[data-genui-arriving="true"] :is(
+    .genui-body > *, .genui-change, .genui-tree li, .genui-details li, .genui-facts > *, .genui-legend > *, .genui-plot rect, .genui-plot circle
+  ) {
+    animation: genui-fill 320ms ease-out both;
+    animation-delay: calc(var(--genui-start, 0ms) + var(--genui-step, 0) * 90ms);
+  }
+  [data-effects="on"] .genui-card[data-genui-arriving="true"] .genui-line {
+    stroke-dasharray: 1;
+    animation: genui-draw 900ms ease-out both;
+    animation-delay: calc(var(--genui-start, 0ms) + 180ms);
+  }
+  .genui-card[data-genui-arriving="true"] :is(.genui-body > *, .genui-change, .genui-tree li, .genui-details li, .genui-legend > *):nth-child(2) { --genui-step: 1; }
+  .genui-card[data-genui-arriving="true"] :is(.genui-body > *, .genui-change, .genui-tree li, .genui-details li, .genui-legend > *):nth-child(3) { --genui-step: 2; }
+  .genui-card[data-genui-arriving="true"] :is(.genui-body > *, .genui-change, .genui-tree li, .genui-details li, .genui-legend > *):nth-child(4) { --genui-step: 3; }
+  .genui-card[data-genui-arriving="true"] :is(.genui-body > *, .genui-change, .genui-tree li, .genui-details li, .genui-legend > *):nth-child(n + 5) { --genui-step: 4; }
+}
+:root[data-motion="none"] .genui-card[data-genui-arriving="true"] * { animation: none; }
+@keyframes genui-fill { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes genui-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+
+/* 3D model and map */
+.genui-model { display: grid; gap: 6px; }
+.genui-model-view { height: 320px; border-radius: 4px; cursor: grab; touch-action: none; }
+.genui-model-view:active { cursor: grabbing; }
+.genui-model-view canvas { display: block; width: 100%; height: 100%; }
+.genui-model small { color: var(--genui-faint); }
+.genui-map iframe { display: block; width: 100%; height: 320px; border: 1px solid var(--genui-line); border-radius: 6px; background: #e8e8e8; color-scheme: light; }
+.genui-map-bar { display: flex; justify-content: space-between; gap: 8px; margin-top: 4px; color: var(--muted); font-size: 11px; }
+
+/* Pin and send-back buttons in a card's header */
+.genui-pin { flex: none; padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; background: none; color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; }
+.genui-pin:hover { border-color: var(--accent); color: var(--accent); }
+[data-theme="netrunner"] .genui-pin { border-radius: 0; }
+.genui-send-back { font-size: 14px; line-height: 1; padding: 2px 10px; border-color: var(--accent); color: var(--accent); }
+.genui-card[data-genui-minimized="true"] { box-shadow: none; opacity: 0.86; }
+
+/* The pinned view. While a widget is pinned, it takes the larger share of the chat column and
+   stays put; the conversation runs on in a narrower, smaller column to its right. Everything else
+   in the column (the message box, the notices) keeps the full width underneath. Where the column
+   is already narrow (the workspace is open, or a small window) the widget sits above the chat. */
+.chat-column:has(> .genui-stage) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(250px, 30%, 400px);
+  grid-template-rows: minmax(0, 1fr);
+  grid-auto-rows: auto;
+}
+.chat-column:has(> .genui-stage) > * { grid-column: 1 / -1; }
+.chat-column:has(> .genui-stage) > .genui-stage { grid-column: 1; grid-row: 1; }
+.chat-column:has(> .genui-stage) > .messages { grid-column: 2; grid-row: 1; min-height: 0; zoom: 0.8; border-left: 1px solid var(--border); }
+.genui-stage { min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 14px 16px; }
+.genui-stage > .genui-card { width: 100%; max-width: 1100px; margin: auto; flex: none; }
+.genui-stage .genui-model-view { height: min(58vh, 560px); }
+.genui-stage .genui-map iframe { height: min(58vh, 560px); }
+.genui-stage :is(.genui-source, .genui-text, .genui-sides pre) { max-height: 46vh; }
+.conversation-shell.with-project-workspace > .chat-column:has(> .genui-stage) { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(180px, 52%) minmax(0, 1fr); }
+.conversation-shell.with-project-workspace > .chat-column:has(> .genui-stage) > .messages { grid-column: 1; grid-row: 2; zoom: 0.9; border-left: 0; border-top: 1px solid var(--border); }
+@media (max-width: 980px) {
+  .chat-column:has(> .genui-stage) { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(180px, 52%) minmax(0, 1fr); }
+  .chat-column:has(> .genui-stage) > .messages { grid-column: 1; grid-row: 2; zoom: 0.9; border-left: 0; border-top: 1px solid var(--border); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  /* The notification's two beats: a line across the middle, then the box opens from it. */
+  [data-effects="on"] .genui-stage > .genui-card { animation: genui-stage-open 520ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+}
+@keyframes genui-stage-open {
+  0% { clip-path: inset(50% 50% 50% 50%); }
+  40% { clip-path: inset(49.6% 0 49.6% 0); }
+  100% { clip-path: inset(0 0 0 0); }
+}
+
+/* Table and results grid */
+.genui-table { max-height: 420px; overflow: auto; }
+.genui-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.genui-table caption { caption-side: bottom; padding-top: 6px; color: var(--muted); text-align: left; }
+.genui-table :is(th, td) { padding: 4px 8px; border-bottom: 1px solid var(--genui-line); text-align: left; vertical-align: top; }
+.genui-table thead th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 600; }
+.genui-table th button { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.genui-table td[data-number] { text-align: right; font-variant-numeric: tabular-nums; }
+.genui-matrix caption { caption-side: top; padding: 0 0 6px; }
+.genui-matrix td { text-align: center; font-weight: 700; }
+.genui-matrix td small { font-weight: 400; color: var(--muted); }
+.genui-matrix td[data-cell="pass"] { color: var(--task-done); background: color-mix(in srgb, var(--task-done) 10%, transparent); }
+.genui-matrix td[data-cell="fail"] { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.genui-matrix td[data-cell="warn"] { color: var(--task-blocked); background: color-mix(in srgb, var(--task-blocked) 10%, transparent); }
+.genui-matrix td[data-cell="running"] { color: var(--task-take); }
+.genui-matrix td[data-cell="skip"] { color: var(--muted); }
+
+/* Board */
+.genui-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(170px, 1fr); gap: 8px; overflow-x: auto; }
+.genui-board section { min-width: 0; padding: 6px; border: 1px solid var(--genui-line); border-radius: 6px; }
+.genui-board h4 { margin: 0 0 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.genui-board h4 small { font-weight: 400; }
+.genui-board-card { display: grid; gap: 3px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: color-mix(in srgb, var(--panel-raised) 80%, transparent); }
+.genui-board-card + .genui-board-card { margin-top: 6px; }
+.genui-board-card :is(small, p) { margin: 0; color: var(--muted); font-size: 11px; }
+.genui-board-card select { max-width: 100%; border: 1px solid var(--border); border-radius: 4px; background: var(--panel); color: var(--text); font: inherit; font-size: 11px; }
+.genui-asked { color: var(--accent) !important; }
+[data-theme="netrunner"] :is(.genui-board section, .genui-board-card, .genui-stat, .genui-change, .genui-command) { border-radius: 0; }
+
+/* Timeline */
+.genui-timeline { display: grid; gap: 4px; }
+.genui-timeline-ends { display: flex; justify-content: space-between; margin-left: 34%; color: var(--muted); font-size: 10px; }
+.genui-timeline-row { display: grid; grid-template-columns: 34% 1fr; align-items: center; gap: 0; }
+.genui-timeline-label { padding-right: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.genui-timeline-label small { color: var(--muted); }
+.genui-timeline-track { position: relative; height: 16px; border-left: 1px solid var(--genui-line); border-right: 1px solid var(--genui-line); background: color-mix(in srgb, var(--genui-line) 35%, transparent); }
+.genui-timeline-track i { position: absolute; top: 3px; height: 10px; border-radius: 3px; background: var(--muted); }
+.genui-timeline-track i[data-status="running"] { background: var(--task-take); }
+.genui-timeline-track i[data-status="done"] { background: var(--task-done); }
+.genui-timeline-track i:is([data-status="blocked"], [data-status="paused"]) { background: var(--task-blocked); }
+.genui-timeline-track i[data-status="failed"] { background: var(--danger); }
+.genui-timeline-track i[data-milestone] { width: 10px; margin-left: -5px; border-radius: 0; transform: rotate(45deg); }
+
+/* Numbers */
+.genui-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
+.genui-stat { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--genui-line); border-radius: 6px; }
+.genui-stat small { color: var(--muted); font-size: 11px; }
+.genui-stat b { font-size: 20px; font-variant-numeric: tabular-nums; }
+.genui-stat b span { margin-left: 2px; font-size: 12px; font-weight: 400; color: var(--muted); }
+.genui-meter { display: block; height: 5px; border-radius: 3px; overflow: hidden; background: var(--genui-line); }
+.genui-meter i { display: block; height: 100%; background: var(--accent); }
+.genui-stat[data-state="ok"] .genui-meter i, .genui-stat[data-state="ok"] b { color: var(--task-done); background-color: transparent; }
+.genui-stat[data-state="ok"] .genui-meter i { background: var(--task-done); }
+.genui-stat[data-state="warn"] b { color: var(--task-blocked); }
+.genui-stat[data-state="warn"] .genui-meter i { background: var(--task-blocked); }
+.genui-stat[data-state="bad"] b { color: var(--danger); }
+.genui-stat[data-state="bad"] .genui-meter i { background: var(--danger); }
+
+/* Vote and form */
+.genui-poll, .genui-form { display: grid; gap: 8px; }
+.genui-form p { margin: 0; }
+.genui-option { display: flex; align-items: baseline; gap: 8px; padding: 5px 8px; border: 1px solid var(--genui-line); border-radius: 6px; cursor: pointer; }
+.genui-option + .genui-option { margin-top: 4px; }
+.genui-option[data-picked] { border-color: var(--accent); }
+.genui-option small { color: var(--muted); }
+.genui-field { display: grid; gap: 3px; }
+.genui-field[data-kind="checkbox"] { grid-template-columns: 1fr auto; align-items: center; }
+.genui-field > span { color: var(--muted); font-size: 12px; }
+.genui-field em { color: var(--danger); font-style: normal; }
+.genui-field :is(input:not([type="checkbox"]), select, textarea) { width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: 4px; background: color-mix(in srgb, var(--panel) 80%, black); color: var(--text); font: inherit; }
+.genui-field :is(input, select, textarea):focus-visible { outline: 1px solid var(--accent); }
+
+/* Steps */
+.genui-steps { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; }
+.genui-step { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+.genui-step i { flex: none; width: 16px; text-align: center; font-style: normal; color: var(--muted); }
+.genui-steps li[data-state="done"] .genui-step i { color: var(--task-done); }
+.genui-steps li[data-state="doing"] .genui-step i { color: var(--task-take); }
+.genui-steps li[data-state="failed"] .genui-step i { color: var(--danger); }
+.genui-step-title { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: var(--text); font: inherit; text-align: left; }
+button.genui-step-title { cursor: pointer; text-decoration: underline dotted; }
+.genui-steps .genui-command { margin: 2px 0 6px 24px; }
+
+/* The box under a pinned card for asking for a change */
+.genui-change-box { display: flex; gap: 6px; margin-top: 8px; }
+.genui-change-box input { flex: 1; min-width: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; background: color-mix(in srgb, var(--panel) 80%, black); color: var(--text); font: inherit; }
+.genui-change-box input:focus-visible { outline: 1px solid var(--accent); }
+[data-theme="netrunner"] .genui-change-box input { border-radius: 0; }
+
+/* The box under a pinned card for asking for a change */
+.genui-change-box { display: flex; gap: 6px; margin-top: 8px; }
+.genui-change-box input { flex: 1; min-width: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; background: color-mix(in srgb, var(--panel) 80%, black); color: var(--text); font: inherit; }
+.genui-change-box input:focus-visible { outline: 1px solid var(--accent); }
+[data-theme="netrunner"] .genui-change-box input { border-radius: 0; }
