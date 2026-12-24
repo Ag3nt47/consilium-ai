@@ -268,6 +268,50 @@ fn evidence(report: &str) -> String {
     clipped(telling.or(output.last()).copied().unwrap_or("no output"), EVIDENCE_CHARS)
 }
 
+/// Replaces command references that name no box in this chat. A shortened id of at least eight
+/// characters counts, and a message copied from a linked computer keeps its original id too.
+/// Text inside a fence is left alone, so a command is never changed.
+pub(crate) fn replace_unknown_command_refs(text: &str, events: &[Event]) -> Option<(String, usize)> {
+    const OPENS: &str = "command ref ";
+    let known = |id: &str, index: usize| {
+        let matches = |full: &str| full == id || (id.len() >= 8 && full.starts_with(id));
+        events.iter().any(|event| {
+            let original = event.source_event.as_deref().and_then(|source| source.rsplit('/').next());
+            (matches(&event.id) || original.is_some_and(matches))
+                && runcmd::fenced_blocks(&event.text).into_iter().nth(index).is_some()
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut fenced = false;
+    let mut count = 0;
+    for line in text.split_inclusive('\n') {
+        if fenced {
+            fenced = !runcmd::fenced_block_end(line);
+            out.push_str(line);
+            continue;
+        }
+        fenced = runcmd::fenced_block_start(line).is_some();
+        let mut rest = line;
+        while let Some(at) = rest.find(OPENS) {
+            let after = &rest[at + OPENS.len()..];
+            let end = after.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '#')).unwrap_or(after.len());
+            let unknown = after[..end].split_once('#')
+                .and_then(|(id, index)| Some((id, index.parse::<usize>().ok()?)))
+                .is_some_and(|(id, index)| !known(id, index));
+            if unknown {
+                out.push_str(&rest[..at]);
+                out.push_str("unknown command reference");
+                count += 1;
+            } else {
+                out.push_str(&rest[..at + OPENS.len() + end]);
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+    }
+    (count > 0).then_some((out, count))
+}
+
 /// The command boxes these messages report as run, each as `runcmd::reference` writes it, with
 /// what failed for one that did not succeed. A report closes with the reference, so it is read
 /// once here and not searched for per box.
@@ -1913,6 +1957,36 @@ mod tests {
         assert_eq!(store::requests_in(&kept), vec!["May I run `cargo test` for #4971?", "[HUMAN_ONLY] Install the driver for #12?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
         assert!(hold_bare_local_requests(true, "REQUEST: Approve installing `ripgrep`?").is_none());
+    }
+
+    #[test]
+    fn only_command_refs_without_a_box_in_the_chat_are_replaced() {
+        let fence = "`".repeat(3);
+        let boxed = format!("Run this:\n{fence}powershell\nGet-Date\n{fence}");
+        let mut copied = ev("local-copy", "claude", &boxed);
+        copied.source_event = Some("ev:node/689fd4d5-8d27-462d-80dc-752f1bcf8f94".into());
+        let events = [ev("40e57c2a-1111-4222-8333-444455556666", "claude", &boxed), copied];
+        for real in [
+            "(command ref 40e57c2a-1111-4222-8333-444455556666#0)",
+            "command ref 40e57c2a#0",
+            "command ref 689fd4d5#0",
+            "see the command ref above",
+        ] {
+            assert_eq!(replace_unknown_command_refs(real, &events), None, "{real}");
+        }
+        for invented in ["(command ref 12345678#0)", "(command ref 40e57c2a#3)", "(command ref 40e5#0)"] {
+            assert_eq!(
+                replace_unknown_command_refs(invented, &events),
+                Some(("(unknown command reference)".into(), 1)),
+                "{invented}"
+            );
+        }
+        let command = format!("{fence}bash\ngrep 'command ref 12345678#0' chat.log\n{fence}\n");
+        assert_eq!(replace_unknown_command_refs(&command, &events), None, "a command is never changed");
+        assert_eq!(
+            replace_unknown_command_refs(&format!("{command}See command ref 12345678#0."), &events),
+            Some((format!("{command}See unknown command reference."), 1)),
+        );
     }
 
     #[test]
