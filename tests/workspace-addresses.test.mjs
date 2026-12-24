@@ -131,7 +131,7 @@ test("only the web pane may run a page with its own origin, and it can never tak
     assert.ok(!sandbox.includes(refused), refused);
   }
   assert.match(pane, /referrerPolicy="no-referrer"/);
-  assert.match(pane, /\{!hidden && \(target\.kind === "web"\s*\? <WebPageView[^\n]*\n\s*: frame\)\}/, "a hidden pane's page is not kept running");
+  assert.match(pane, /\{!hidden && <WebPageView[^\n]*fallback=\{frame\} \/>\}/, "a hidden pane's page is not kept running");
 });
 
 test("AIs are told how to open a web page, a map and a window of their own, and what they cannot do", async () => {

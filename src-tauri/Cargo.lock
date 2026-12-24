@@ -622,6 +622,7 @@ dependencies = [
  "objc2-core-wlan",
  "objc2-foundation",
  "objc2-io-bluetooth",
+ "objc2-web-kit",
  "png",
  "regex",
  "reqwest 0.12.28",

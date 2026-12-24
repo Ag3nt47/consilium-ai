@@ -1786,6 +1786,9 @@ fn protocol_for_profile(
 }
 
 pub(crate) fn protocol(engine: Option<&crate::engine::Engine>, request: tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
+    if !crate::main_view::may_show_pages() {
+        return response(403, "text/plain; charset=utf-8", b"Project files are not previewed here, because this version of macOS cannot keep a page off the network.".to_vec());
+    }
     if request.uri().path().starts_with(MODULE_RENDERER_ROUTE) {
         let document = if request.method() == tauri::http::Method::GET && request.uri().query().is_none() {
             windows_navigation::take_module(request.uri().path())

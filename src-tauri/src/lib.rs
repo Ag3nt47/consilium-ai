@@ -43,6 +43,7 @@ mod liveui;
 mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
+mod main_view;
 mod materials;
 mod handover_log;
 mod memory;
@@ -2999,6 +3000,7 @@ pub fn run() {
         }
     }
     let mut context = tauri::generate_context!();
+    main_view::defer(context.config_mut());
     if let Some(data) = data_dir() {
         // Read-only: a duplicate launch reaches this before the single-instance guard closes it,
         // so disk cleanup waits for the plugin setup immediately after that guard.
@@ -3054,6 +3056,7 @@ pub fn run() {
         // Remembers the window's size, position, maximized and full-screen state across restarts.
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(move |app| {
+            main_view::open(app)?;
             #[cfg(windows)]
             {
                 let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
