@@ -24,6 +24,7 @@ import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-stat
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { councilFocus, followCouncilFocus } from "./council-focus.mjs";
 import { taskOwnership } from "./task-ownership.mjs";
+import { FullScreenButton, FullScreenControls } from "./FullScreen";
 import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
@@ -5959,6 +5960,7 @@ export default function App() {
         className={`main ${wallpaper && prefs.bingWallpaper && !prefs.backdrop.enabled ? "has-wallpaper" : ""}`}
         style={wallpaper && prefs.bingWallpaper ? ({ "--bing-wallpaper": `url(${wallpaper.data_url})` } as React.CSSProperties) : undefined}
       >
+        <FullScreenControls />
         <header className="topbar">
           <div className="title-block">
             {meta
@@ -6074,6 +6076,7 @@ export default function App() {
                 <span className="topbar-action-icon" aria-hidden="true">⟳</span>
                 <span className="topbar-action-label">Restart</span>
               </button>
+              <FullScreenButton />
               <button
                 title="Open the audit log: every approval, request, update, council change, phone message and error, newest first"
                 className={`btn ghost compact-action ${auditOpen ? "on" : ""}`}

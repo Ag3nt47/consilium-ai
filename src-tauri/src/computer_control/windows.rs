@@ -42,7 +42,7 @@ fn read_reply(pointer: *mut c_char) -> Option<String> {
 }
 
 async fn on_main<T: Send + 'static>(
-    window: &tauri::WebviewWindow,
+    window: &tauri::Window,
     run: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -82,7 +82,7 @@ fn sanitize_result(result: String) -> String {
 }
 
 pub async fn perform(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     action: Action,
     requester: String,
 ) -> Result<String, String> {
