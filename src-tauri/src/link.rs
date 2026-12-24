@@ -5940,9 +5940,6 @@ mod tests {
     async fn a_blocked_outgoing_write_does_not_block_incoming_messages() {
         use tokio::io::AsyncReadExt;
 
-        // The pipe holds one byte, so a frame takes a switch between tasks for every byte. That is
-        // quick, except on a busy computer; a real stall still fails.
-        let limit = Duration::from_secs(20);
         let dir = std::env::temp_dir().join(format!("link-duplex-{}", uuid::Uuid::new_v4()));
         let (local, received) = node(&dir, "local");
         let (remote, _) = node(&dir, "remote");
@@ -5972,16 +5969,16 @@ mod tests {
         });
         // Prove that a write has started, then leave that direction blocked.
         let mut first_byte = [0];
-        tokio::time::timeout(limit, remote_stream.read_exact(&mut first_byte))
+        tokio::time::timeout(Duration::from_secs(2), remote_stream.read_exact(&mut first_byte))
             .await.unwrap().unwrap();
-        tokio::time::timeout(limit, remote_stream.write_all(line.as_bytes()))
+        tokio::time::timeout(Duration::from_secs(2), remote_stream.write_all(line.as_bytes()))
             .await.unwrap().unwrap();
-        let delivered = tokio::time::timeout(limit, async {
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
             while received.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.is_ok();
-        let resumed = delivered && tokio::time::timeout(limit, async {
+        let resumed = delivered && tokio::time::timeout(Duration::from_secs(2), async {
             let stream = AsyncReadExt::chain(std::io::Cursor::new(first_byte), remote_stream);
             let mut reader = BufReader::new(stream);
             let mut got_outbound = false;
