@@ -6,8 +6,10 @@
 //!
 //!  - Tauri refuses every command from an address that is not the app's own, and the app's
 //!    capability names the main web view alone.
-//!  - A pane can only move to public `https` addresses, so it can neither become one of the app's
-//!    own pages (which would count as local) nor open one on this computer or the home network.
+//!  - A pane can only move to `https` addresses that look public, so it cannot become one of the
+//!    app's own pages (which would count as local). Private IP addresses and names such as `.local`
+//!    are refused. Names are not looked up, so a public name that points to a private address is not
+//!    caught, and what a page itself requests is left to the browser's own rules.
 //!  - Camera, microphone, location and the like are refused. Every download asks where to save
 //!    (`web_downloads`), and a file reaches a page only through the system's file picker.
 //!
