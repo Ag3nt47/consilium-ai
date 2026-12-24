@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Consilium's own "running" box no longer appears over the chat. The list it showed is still kept, and the progress window in `docs/window-starters` shows it when you or an AI opens that window in the workspace. Status boxes an AI draws are not affected.
 - A third starter window, a progress view, sits beside the task board and the dashboard in `docs/window-starters`. Opened in the workspace it lists what is running, how far along each item is, about how long it has left and how long it has taken, with the times counting on between updates and a button that puts a question about an item in your message box. It is the replacement for the progress pill that was switched off in 0.3.89, made as a window an AI can change.
 
 ## 0.3.90
