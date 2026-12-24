@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Load live on a link card, and Load live map on a map card, open the site or map in the Project Workspace beside the chat instead of inside the card. The chat itself is kept off the network, so a live frame there would stay blank.
 - On macOS a project page or preview can no longer send anything out of the app. Blocking a page from moving to another address was not enough: it could still open an early connection or a WebRTC one. Consilium's main window now reaches only its own files and `api.github.com`, and a map in the workspace has a web view of its own. Windows does not have this yet, so do not open HTML files you don't trust there.
 - On Windows and macOS each web page in the workspace has a web view of its own, so sites that refuse to be shown inside another app now load, and the address bar shows where the page is. Sign-ins are kept: separately for each pane's address on Windows and macOS 14 or later, and as one shared set on older macOS. Pages cannot reach Consilium, this computer or the home network, or use the camera, microphone, location or clipboard. A page is hidden while a Consilium menu or dialog is over it. Linux still shows web pages in a frame.
 - A file downloaded from a web page in the workspace asks where to save it every time (Windows and macOS). A page can download one file at a time and must wait a few seconds after you cancel. Files reach a page only through the system's file picker, so one dragged onto it is refused.

@@ -60,7 +60,7 @@ The limit is 128 KiB for one widget.
   loads no file and no address: the object is only what its parts say.
 - **map**: `latitude`, `longitude`, optionally `zoom` (1 to 19) and a `label`. The map is an
   OpenStreetMap frame whose address is built from those numbers alone. It stays offline until you
-  choose **Load live map**.
+  choose **Load live map**, which opens it in the Project Workspace.
 - **table**: up to 12 `columns` and 300 `rows`, with an optional `caption`. Click a column to
   sort by it. Exports as CSV.
 - **kanban**: up to 8 `columns`, each with an `id`, a `title` and `cards` (`id`, `title`,

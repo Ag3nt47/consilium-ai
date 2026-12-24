@@ -8,6 +8,7 @@ import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs"
 import { participantColor } from "./chat-highlights.mjs";
 import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, stageScopedWorkspaceDraft, workspacePreviewUrl } from "./project-workspace-actions.mjs";
 import WorkspaceAddressPane from "./WorkspaceAddressPane";
+import { onOpenInWorkspace } from "./workspace-open";
 import WorkspaceMermaid from "./WorkspaceMermaid";
 import WorkspaceModel from "./WorkspaceModel";
 import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
@@ -80,6 +81,13 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
       live = false;
       unlisten?.();
     };
+  }, [conversation, loadedFor]);
+
+  useEffect(() => {
+    if (!conversation || loadedFor !== conversation) return;
+    return onOpenInWorkspace(({ address, title }) => {
+      setStored((layout) => openWorkspacePane(layout, address, "human", title));
+    });
   }, [conversation, loadedFor]);
 
   const layout = loadedFor === conversation ? stored : emptyWorkspaceLayout();

@@ -766,7 +766,7 @@ event handlers, forms, frames, remote URLs, or external assets; use inline CSS a
 keeps the material in the transcript, previews it only after the human clicks Preview or Open window, and exports \
 validated content. Use SVG for pictures, diagrams, and offline maps; Markdown for documents; HTML for example websites \
 and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
-the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.";
+the human explicitly clicks Load live to open it in a Project Workspace pane, or Open website to use their browser.";
 
 /// How to draw a live status box above the chat (see `src/status-boxes.mjs`).
 pub(crate) const STATUS_BOX_GUIDANCE: &str = "\n\nStatus boxes: to keep live state in the human's view (a build, a download, a countdown, \
