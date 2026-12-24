@@ -295,6 +295,11 @@ mod tests {
             message(6, Some("Test Remote"), "HANDOFF #1\nBranch: another-chat\nEND HANDOFF"),
         ];
         events[5].conversation = "another".into();
+        // A saved transfer another run cleared first: without the chat, nothing may move.
+        let reassign = |events| tasks::reassign_with_capacity(&d, "c", &[owner.into()], &["gpt".into()], &HashMap::new(), events);
+        assert_eq!(reassign(None).unwrap(), None);
+        assert_eq!(tasks::load(&d, "c").tasks[0].owner.as_deref(), Some(owner));
+        assert!(!tasks::has_pending_reassignment(&d, "c"));
         // Use a built-in recipient so the fixture needs no custom model catalog.
         let receipt = tasks::reassign_with_capacity(
             &d,
@@ -302,12 +307,13 @@ mod tests {
             &[owner.into()],
             &["gpt".into()],
             &HashMap::new(),
-            &events,
+            Some(&events),
         )
         .unwrap()
         .expect("eligible recipient");
         let replay = tasks::reassign_unavailable(&d, "c", &[], &[]).unwrap();
         assert_eq!(replay.as_deref(), Some(receipt.as_str()));
+        assert_eq!(reassign(None).unwrap().as_deref(), Some(receipt.as_str()), "a saved transfer needs no chat");
         assert!(!receipt.contains("cargo test"));
         let board = tasks::load(&d, "c");
         assert_eq!(board.tasks[0].owner.as_deref(), Some("gpt"));
