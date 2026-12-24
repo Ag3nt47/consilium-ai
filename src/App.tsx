@@ -109,6 +109,8 @@ import { CiBadge, ProjectVersions } from "./projects";
 import { useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { StatusBoxCard, StatusDock } from "./StatusBox";
 import { isStatusLanguage } from "./status-boxes.mjs";
+import { ACTION_PREFIX, actionLine, isWidgetLanguage } from "./genui.mjs";
+import { WidgetActionLine, WidgetCard, useWidgetHub } from "./WidgetCard";
 import { TaskBoardPanel } from "./tasks";
 import { WindowBridgeContext } from "./WindowBridge";
 import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
@@ -741,6 +743,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (fi !== undefined) {
           const fence = fences[fi];
           if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
+          if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} order={fi} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
@@ -776,6 +779,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           );
         }
         if (inside.has(i)) return null;
+        if (event.sender === "human" && line.includes(ACTION_PREFIX)) return <div key={i}><WidgetActionLine text={line} /></div>;
         if (/^\s*\(command ref [^\s#)]+#\d+\)\s*$/.test(line)) return null;
         const add = /^\s*ADD_AI:\s*(.*)$/i.exec(line);
         if (add && add[1].trim()) {
@@ -4505,6 +4509,14 @@ export default function App() {
 
   // Attachments belong to the conversation they were made in.
   useEffect(() => setPending([]), [current]);
+
+  // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line.
+  useWidgetHub(events, (action, _widget, author) => {
+    if (!current) throw new Error("No conversation is open.");
+    const to = author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
+    ownSendRef.current = true;
+    return api.send(current, actionLine(action), to, 1).then(showSentMessage);
+  });
 
   // A spoken message is sent as soon as the human pauses.
   sendTextRef.current = (text: string) => {

@@ -780,6 +780,26 @@ the human's message box for them to send. Consilium draws the box in the app's t
 id again in a later message to update it, with state done or failed to finish it, or {\"id\":\"...\",\"close\":true} to remove \
 it. Show only what you measured: leave out a percentage or a time you do not know.";
 
+/// Interactive cards an AI draws from data (src/genui.mjs). Kept to the envelope, the five
+/// types and what a click sends back; Consilium checks every payload and shows a bad one as text.
+pub(crate) const WIDGET_GUIDANCE: &str = "\n\nWidgets: to give the human an interactive card (a chart, changes to accept or reject, an approval, \
+a tree of work, a diagram), emit one closed `widget` fence containing exactly one JSON object: \
+{\"widget_id\":\"short-name\",\"type\":\"chart|diff|approval|tree|diagram\",\"version\":1,\"title\":\"...\",\
+\"lifecycle_state\":\"loading|partial|ready|stale|error\",\"source_run_id\":\"the task or run this came from\",\"data\":{...}}. \
+Data by type: chart {\"kind\":\"line|area|bar|scatter\",\"unit\":\"ms\",\"x_label\":\"...\",\"y_label\":\"...\",\"series\":[{\"name\":\"...\",\
+\"points\":[[x,y]]}]} or with \"categories\":[\"Mon\"] and \"values\":[3] per series; diff {\"subject\":\"file\",\"changes\":[{\"id\":\"c1\",\
+\"heading\":\"...\",\"before\":\"...\",\"after\":\"...\",\"note\":\"...\"}]}; approval {\"action\":\"what will happen\",\"risk\":\"low|medium|high\",\
+\"command\":\"...\",\"details\":[\"...\"],\"blast_radius\":\"...\",\"rollback\":\"...\"}; tree {\"nodes\":[{\"id\":\"a\",\"parent\":\"root\",\
+\"label\":\"...\",\"owner\":\"...\",\"status\":\"queued|running|paused|blocked|failed|done\",\"note\":\"...\"}]}; diagram {\"language\":\"mermaid\",\
+\"code\":\"graph TD; A-->B\",\"caption\":\"...\"}. Consilium draws the card in the app's theme and shows a payload that fails its checks as plain \
+text. To update a card, post the same widget_id with a higher version; the older card is then marked replaced and takes no more \
+answers. The human's click reaches you as a line `WIDGET-ACTION: {\"widget_id\":\"...\",\"version\":1,\"action\":\"...\",\"payload\":{...}}` \
+with action approve_once, approve_session or reject (approval), apply_changes with accepted and rejected change ids (diff), or \
+pause_task, resume_task or retry_task with a node id (tree). Act on that line only when its widget_id and version match a card you \
+posted. An approval card is your question to the human, not permission to skip a REQUEST or a command approval. Use lifecycle_state \
+loading with empty data while you work, and error with {\"message\":\"...\"} when it failed. For a visual no type covers, use a \
+material or a window in the Project Workspace.";
+
 /// How to show a project file beside the chat (see `project_workspace`).
 /// How a window an AI wrote reads live Consilium data and sends something back
 /// (src/window-bridge.mjs). Kept to the message shapes: the page itself is the AI's to design.
@@ -955,6 +975,7 @@ masks the output of a preceding step (such as a delete).",
     }
     s.push_str(MATERIALS_GUIDANCE);
     s.push_str(STATUS_BOX_GUIDANCE);
+    s.push_str(WIDGET_GUIDANCE);
     if ctx.workspace.is_some() {
         s.push_str(PROJECT_WORKSPACE_GUIDANCE);
         s.push_str(WINDOW_BRIDGE_GUIDANCE);
@@ -1848,6 +1869,7 @@ mod tests {
         assert!(s.contains("Generative materials:") && s.contains("one closed `material` fence"));
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("Status boxes:") && s.contains("one closed `status` fence") && s.contains("leave out a percentage or a time you do not know"));
+        assert!(s.contains("Widgets:") && s.contains("one closed `widget` fence") && s.contains("WIDGET-ACTION:") && s.contains("not permission to skip a REQUEST"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
         assert!(s.contains("Live data in a window you make:") && s.contains("parent.postMessage({ consilium: 1"));
         assert!(s.contains("WORKSPACE: close <project-relative path>")

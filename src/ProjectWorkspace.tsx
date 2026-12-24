@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { BridgedFrame } from "./WindowBridge";
+import { PREVIEW_SCHEME_KEY, PREVIEW_SCHEME_LABELS, nextPreviewScheme, previewColorScheme, readPreviewScheme, type PreviewScheme } from "./preview-scheme.mjs";
 import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
@@ -639,6 +640,9 @@ export function ProjectWorkspacePanel({
   update: (change: LayoutUpdate) => void;
   openFile: () => void;
 }) {
+  const [previewScheme, setPreviewScheme] = useState<PreviewScheme>(() => {
+    try { return readPreviewScheme(localStorage.getItem(PREVIEW_SCHEME_KEY)); } catch { return "native"; }
+  });
   const visible = visibleWorkspacePanes(layout);
   const visiblePaths = new Set(visible.map((pane) => pane.path));
   const overflow = workspaceOverflowPanes(layout);
@@ -651,6 +655,9 @@ export function ProjectWorkspacePanel({
     update((current) => openWorkspacePane(current, address, "human"));
     setEntry("");
   };
+  // What is shown in the workspace keeps its own colours; this only tells a page that has both
+  // a light and a dark palette which one to use (preview-scheme.mjs).
+  const previewStyle = { "--workspace-preview-scheme": previewColorScheme(previewScheme, getComputedStyle(document.documentElement).colorScheme) } as CSSProperties;
   return (
     <section className="project-workspace" aria-label="Project Workspace" hidden={hidden}>
       <header className="project-workspace-head">
@@ -674,6 +681,16 @@ export function ProjectWorkspacePanel({
           {entryError && <small role="alert">Enter a secure web address (https) or map latitude, longitude.</small>}
         </form>
         {root && <span className="project-workspace-live"><i /> {eco ? "Eco live" : "Live"}</span>}
+        <button type="button" className="btn small-btn project-workspace-scheme"
+          data-chat-hint="Which palette a page with both a light and a dark one uses here: Native (this computer's setting), Match app theme, Light or Dark. Pages keep their own colours either way."
+          aria-label={`Preview colours: ${PREVIEW_SCHEME_LABELS[previewScheme]}. Press to change.`}
+          onClick={() => setPreviewScheme((current) => {
+            const next = nextPreviewScheme(current);
+            try { localStorage.setItem(PREVIEW_SCHEME_KEY, next); } catch { /* the choice lasts until the app closes */ }
+            return next;
+          })}>
+          Preview: {PREVIEW_SCHEME_LABELS[previewScheme]}
+        </button>
         {root && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
         <button type="button" className="btn small-btn"
           onClick={() => update((current) => (current.panes.length ? { ...current, chatOnly: true } : { ...current, launcher: false }))}>
@@ -696,7 +713,7 @@ export function ProjectWorkspacePanel({
           <p>Type a web address or a map point above{root ? ", or open a project file" : ""}. AIs in this conversation can open things here too.</p>
         </div>
       )}
-      <div className={`project-workspace-grid tiles-${visible.length}`}>
+      <div className={`project-workspace-grid tiles-${visible.length}`} style={previewStyle}>
         {layout.panes.map((pane) => (
           <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
         ))}

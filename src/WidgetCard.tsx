@@ -1,0 +1,493 @@
+import { Component, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { api, IN_APP } from "./api";
+import { CardReveal, nestedRevealStyle } from "./CardReveal";
+import { clock } from "./fmt";
+import {
+  WIDGET_TYPES, chartCsv, createActionRouter, indexWidgets, parseWidget, readActionLine, widgetFallback, widgetText,
+  type ActionEvent, type ApprovalData, type ChartData, type DiagramData, type DiffData, type DispatchResult,
+  type SentAction, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
+} from "./genui.mjs";
+import "./genui.css";
+
+const WorkspaceMermaid = lazy(() => import("./WorkspaceMermaid"));
+
+// ---------------------------------------------------------------------------------------------
+// The hub: what the open conversation says about its widgets, and how an action leaves the app.
+// The app feeds it (useWidgetHub); every card reads it.
+
+type Deliver = (event: ActionEvent, widget: Widget, author: string | undefined) => unknown;
+
+const EMPTY: WidgetIndex = { latest: new Map(), sent: new Map() };
+let hubIndex = EMPTY;
+let hubDeliver: Deliver | null = null;
+const hubListeners = new Set<() => void>();
+const subscribeHub = (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener); }; };
+const readHub = () => hubIndex;
+
+const router = createActionRouter({
+  index: readHub,
+  deliver: (event, widget) => {
+    if (!hubDeliver) throw new Error("No conversation is open.");
+    return hubDeliver(event, widget, hubIndex.latest.get(widget.id)?.sender);
+  },
+});
+
+/** Called once by the app: keeps the widget index in step with the chat and supplies the way out. */
+export function useWidgetHub(events: readonly { id: string; sender: string; kind: string; text: string; ts: number }[], deliver: Deliver) {
+  const index = useMemo(() => indexWidgets(events), [events]);
+  useEffect(() => {
+    hubIndex = index;
+    for (const listener of hubListeners) listener();
+  }, [index]);
+  useEffect(() => {
+    hubDeliver = deliver;
+    return () => { hubDeliver = null; };
+  });
+}
+
+const REFUSED: Record<Exclude<DispatchResult, { ok: true }>["reason"], string> = {
+  "unknown-action": "This widget cannot send that.",
+  "not-ready": "This widget is not ready for an answer.",
+  superseded: "A newer version of this widget is further down the chat. Answer that one.",
+  answered: "This widget was already answered.",
+  failed: "That could not be sent. Try again.",
+};
+
+/** Sends one action and says, in the card, what happened to it. */
+function useActions(widget: Widget, by: string) {
+  const [note, setNote] = useState("");
+  const send = async (action: string, payload?: Record<string, unknown>) => {
+    const result = await router.dispatch(widget, action, payload);
+    setNote(result.ok ? (result.repeated ? "Already sent." : `Sent to ${by}.`) : REFUSED[result.reason]);
+    return result.ok;
+  };
+  return { note, send };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saving what a widget made.
+
+async function saveText(filename: string, kind: string, mime: string, content: string): Promise<string> {
+  if (!IN_APP) {
+    const url = URL.createObjectURL(new Blob([content], { type: mime }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    return `Downloaded ${filename}`;
+  }
+  const path = await saveDialog({ title: `Export ${filename}`, defaultPath: filename, filters: [{ name: kind, extensions: [filename.split(".").pop() ?? "txt"] }] });
+  if (!path) return "";
+  await api.saveMaterial(path, content);
+  return `Saved ${filename}`;
+}
+
+const fileStem = (title: string) => title.normalize("NFKD").replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^[-_.]+|[-_.]+$/g, "").slice(0, 60) || "consilium-widget";
+
+/** The drawn SVG as a file of its own: the theme's colours are written into it, since a file has no theme. */
+function standaloneSvg(svg: SVGSVGElement): string {
+  const copy = svg.cloneNode(true) as SVGSVGElement;
+  const drawn = [svg, ...svg.querySelectorAll<SVGElement>("*")];
+  [copy, ...copy.querySelectorAll<SVGElement>("*")].forEach((node, index) => {
+    const style = getComputedStyle(drawn[index]);
+    for (const property of ["fill", "stroke", "stroke-width", "stroke-dasharray", "opacity", "fill-opacity", "font-family", "font-size", "font-weight", "text-anchor"]) {
+      node.setAttribute(property, style.getPropertyValue(property));
+    }
+    node.removeAttribute("class");
+  });
+  copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  copy.style.background = getComputedStyle(svg.closest(".genui-canvas") ?? svg).backgroundColor;
+  return new XMLSerializer().serializeToString(copy);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chart
+
+const VIEW = { width: 640, height: 260, left: 52, right: 14, top: 12, bottom: 34 };
+const SERIES = 8;
+
+function ticks(low: number, high: number, wanted = 5): number[] {
+  const span = high - low || Math.abs(high) || 1;
+  const rough = span / wanted;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  const ratio = rough / power;
+  const step = power * (ratio >= 7.5 ? 10 : ratio >= 3.5 ? 5 : ratio >= 1.5 ? 2 : 1);
+  const out: number[] = [];
+  for (let value = Math.floor(low / step) * step; value <= high + step * 0.5 && out.length < 12; value += step) out.push(Number(value.toPrecision(12)));
+  if (out[out.length - 1] < high) out.push(Number((out[out.length - 1] + step).toPrecision(12)));
+  return out;
+}
+
+const short = (value: number) => (Math.abs(value) >= 10_000 ? value.toLocaleString(undefined, { notation: "compact", maximumFractionDigits: 1 }) : Number(value.toPrecision(4)).toLocaleString());
+
+function ChartWidget({ data, spoken, svgRef }: { data: ChartData; spoken: string; svgRef: React.RefObject<SVGSVGElement | null> }) {
+  const [hidden, setHidden] = useState<ReadonlySet<number>>(new Set());
+  const [hover, setHover] = useState<number | null>(null);
+  const shown = data.series.map((series, index) => ({ ...series, index })).filter((series) => !hidden.has(series.index));
+  const points = shown.flatMap((series) => series.points.filter((point) => point.y !== null));
+  const xs = data.categories ? data.categories.map((_, index) => index) : [...new Set(points.map((point) => point.x))].sort((a, b) => a - b);
+  const ys = points.map((point) => point.y as number);
+  // Bars and areas are measured from zero, so zero is always on their axis.
+  const fromZero = data.kind === "bar" || data.kind === "area";
+  const yTicks = ys.length ? ticks(Math.min(...ys, ...(fromZero ? [0] : [])), Math.max(...ys, ...(fromZero ? [0] : []))) : [0, 1];
+  const yLow = yTicks[0];
+  const yHigh = yTicks[yTicks.length - 1];
+  const inner = { width: VIEW.width - VIEW.left - VIEW.right, height: VIEW.height - VIEW.top - VIEW.bottom };
+  const band = data.categories ? inner.width / data.categories.length : 0;
+  const xLow = xs[0] ?? 0;
+  const xHigh = xs[xs.length - 1] ?? 1;
+  const px = (x: number) => (data.categories ? VIEW.left + (x + 0.5) * band : VIEW.left + (xHigh === xLow ? 0.5 : (x - xLow) / (xHigh - xLow)) * inner.width);
+  const py = (y: number) => VIEW.top + (1 - (y - yLow) / (yHigh - yLow || 1)) * inner.height;
+  const xTicks = data.categories
+    ? xs.filter((_, index) => index % Math.ceil(xs.length / 10) === 0)
+    : ticks(xLow, xHigh, 6).filter((value) => value >= xLow && value <= xHigh);
+  const xText = (x: number) => (data.categories ? data.categories[x] : short(x));
+
+  const move = (event: React.PointerEvent<SVGSVGElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    const at = ((event.clientX - box.left) / box.width) * VIEW.width;
+    let nearest: number | null = null;
+    for (const x of xs) if (nearest === null || Math.abs(px(x) - at) < Math.abs(px(nearest) - at)) nearest = x;
+    setHover(nearest);
+  };
+  const toggle = (index: number) => setHidden((now) => {
+    const next = new Set(now);
+    if (!next.delete(index)) next.add(index);
+    return next;
+  });
+  const barWidth = Math.max(2, (band * 0.8) / Math.max(1, shown.length));
+
+  return (
+    <div className="genui-chart">
+      <div className="genui-legend" role="group" aria-label="Series">
+        {data.series.map((series, index) => (
+          <button key={index} type="button" className="genui-series" aria-pressed={!hidden.has(index)} onClick={() => toggle(index)}
+            data-chat-hint={hidden.has(index) ? `Show ${series.name}` : `Hide ${series.name}`}>
+            <i style={{ background: `var(--genui-s${(index % SERIES) + 1})` }} />{series.name}
+          </button>
+        ))}
+      </div>
+      <div className="genui-plot">
+        <svg ref={svgRef} viewBox={`0 0 ${VIEW.width} ${VIEW.height}`} role="img" aria-label={`${data.kind} chart. ${spoken}`}
+          onPointerMove={move} onPointerLeave={() => setHover(null)}>
+          {yTicks.map((value) => (
+            <g key={value}>
+              <line className="genui-grid" x1={VIEW.left} x2={VIEW.width - VIEW.right} y1={py(value)} y2={py(value)} />
+              <text className="genui-tick" x={VIEW.left - 6} y={py(value) + 3.5} textAnchor="end">{short(value)}{data.unit}</text>
+            </g>
+          ))}
+          {xTicks.map((x) => <text key={x} className="genui-tick" x={px(x)} y={VIEW.height - VIEW.bottom + 15} textAnchor="middle">{xText(x)}</text>)}
+          {data.xLabel && <text className="genui-axis" x={VIEW.left + inner.width / 2} y={VIEW.height - 4} textAnchor="middle">{data.xLabel}</text>}
+          {data.yLabel && <text className="genui-axis" x={12} y={VIEW.top + inner.height / 2} textAnchor="middle" transform={`rotate(-90 12 ${VIEW.top + inner.height / 2})`}>{data.yLabel}</text>}
+          {shown.map((series, order) => {
+            const color = `var(--genui-s${(series.index % SERIES) + 1})`;
+            const drawn = series.points.filter((point) => point.y !== null) as { x: number; y: number }[];
+            if (data.kind === "bar") {
+              return drawn.map((point) => (
+                <rect key={`${series.index}:${point.x}`} x={px(point.x) - (barWidth * shown.length) / 2 + order * barWidth} width={barWidth - 1}
+                  y={Math.min(py(point.y), py(0))} height={Math.abs(py(point.y) - py(0))} fill={color} opacity={hover === null || hover === point.x ? 1 : 0.55} />
+              ));
+            }
+            if (data.kind === "scatter") return drawn.map((point, index) => <circle key={`${series.index}:${index}`} cx={px(point.x)} cy={py(point.y)} r={3.2} fill={color} />);
+            const path = drawn.map((point, index) => `${index ? "L" : "M"}${px(point.x).toFixed(1)} ${py(point.y).toFixed(1)}`).join(" ");
+            return (
+              <g key={series.index}>
+                {data.kind === "area" && drawn.length > 1 && (
+                  <path d={`${path} L${px(drawn[drawn.length - 1].x).toFixed(1)} ${py(Math.max(0, yLow))} L${px(drawn[0].x).toFixed(1)} ${py(Math.max(0, yLow))} Z`} fill={color} fillOpacity={0.16} stroke="none" />
+                )}
+                <path d={path} fill="none" stroke={color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+                {drawn.length === 1 && <circle cx={px(drawn[0].x)} cy={py(drawn[0].y)} r={3.2} fill={color} />}
+              </g>
+            );
+          })}
+          {hover !== null && data.kind !== "bar" && <line className="genui-guide" x1={px(hover)} x2={px(hover)} y1={VIEW.top} y2={VIEW.height - VIEW.bottom} />}
+          {hover !== null && data.kind !== "bar" && shown.map((series) => {
+            const point = series.points.find((candidate) => candidate.x === hover && candidate.y !== null);
+            return point ? <circle key={series.index} cx={px(hover)} cy={py(point.y as number)} r={4} fill={`var(--genui-s${(series.index % SERIES) + 1})`} stroke="var(--genui-canvas)" strokeWidth={1.5} /> : null;
+          })}
+        </svg>
+        {hover !== null && (
+          <div className="genui-tip" style={{ left: `${(px(hover) / VIEW.width) * 100}%` }} data-side={px(hover) > VIEW.width * 0.62 ? "left" : "right"}>
+            <b>{xText(hover)}</b>
+            {shown.map((series) => {
+              const point = series.points.find((candidate) => candidate.x === hover && candidate.y !== null);
+              return point ? <span key={series.index}><i style={{ background: `var(--genui-s${(series.index % SERIES) + 1})` }} />{series.name}: {short(point.y as number)}{data.unit}</span> : null;
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Proposed changes
+
+type Choice = "accept" | "reject";
+
+function DiffWidget({ data, answer, locked, send }: { data: DiffData; answer: SentAction | undefined; locked: boolean; send: (action: string, payload?: Record<string, unknown>) => Promise<boolean> }) {
+  const [picked, setPicked] = useState<Record<string, Choice>>({});
+  const sentChoice = (id: string): Choice | undefined => {
+    if (!answer) return undefined;
+    return (answer.payload.accepted as string[] | undefined)?.includes(id) ? "accept" : (answer.payload.rejected as string[] | undefined)?.includes(id) ? "reject" : undefined;
+  };
+  const choice = (id: string) => sentChoice(id) ?? picked[id];
+  const all = (value: Choice) => setPicked(Object.fromEntries(data.changes.map((change) => [change.id, value])));
+  const decided = data.changes.every((change) => picked[change.id]);
+  const done = Boolean(answer) || locked;
+  return (
+    <div className="genui-diff">
+      {data.subject && <div className="genui-subject">{data.subject}</div>}
+      {data.changes.map((change) => (
+        <section key={change.id} className="genui-change" data-choice={choice(change.id)}>
+          <div className="genui-change-head">
+            <b>{change.heading || change.id}</b>
+            {change.note && <small>{change.note}</small>}
+            <span className="genui-choices" role="group" aria-label={`Decision for ${change.heading || change.id}`}>
+              {(["accept", "reject"] as const).map((value) => (
+                <button key={value} type="button" className="genui-choice" data-value={value} aria-pressed={choice(change.id) === value} disabled={done}
+                  onClick={() => setPicked((now) => ({ ...now, [change.id]: value }))}>{value === "accept" ? "Accept" : "Reject"}</button>
+              ))}
+            </span>
+          </div>
+          <div className="genui-sides">
+            <pre className="genui-before" aria-label="Before">{change.before || " "}</pre>
+            <pre className="genui-after" aria-label="After">{change.after || " "}</pre>
+          </div>
+        </section>
+      ))}
+      {!done && (
+        <div className="genui-actions">
+          <button type="button" className="btn small-btn" onClick={() => all("accept")}>Accept all</button>
+          <button type="button" className="btn small-btn" onClick={() => all("reject")}>Reject all</button>
+          <button type="button" className="btn small-btn genui-primary" disabled={!decided}
+            data-chat-hint={decided ? "Send these decisions to the AI that proposed the changes." : "Accept or reject each change first."}
+            onClick={() => void send("apply_changes", {
+              accepted: data.changes.filter((change) => picked[change.id] === "accept").map((change) => change.id),
+              rejected: data.changes.filter((change) => picked[change.id] === "reject").map((change) => change.id),
+            })}>Send decisions</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Approval
+
+const ANSWERS: Record<string, string> = { approve_once: "You approved this once", approve_session: "You approved this for the session", reject: "You rejected this" };
+
+function ApprovalWidget({ data, answer, locked, send }: { data: ApprovalData; answer: SentAction | undefined; locked: boolean; send: (action: string) => Promise<boolean> }) {
+  return (
+    <div className="genui-approval" data-risk={data.risk}>
+      <div className="genui-ask"><span className="genui-risk">{data.risk} risk</span>{data.action}</div>
+      {data.command && <pre className="genui-command">{data.command}</pre>}
+      {data.details.length > 0 && <ul className="genui-details">{data.details.map((detail, index) => <li key={index}>{detail}</li>)}</ul>}
+      {(data.blastRadius || data.rollback) && (
+        <dl className="genui-facts">
+          {data.blastRadius && <><dt>Affects</dt><dd>{data.blastRadius}</dd></>}
+          {data.rollback && <><dt>To undo</dt><dd>{data.rollback}</dd></>}
+        </dl>
+      )}
+      {answer ? <div className="genui-answered" data-answer={answer.action}>{ANSWERS[answer.action] ?? "Answered"} at {clock(answer.at)}.</div> : !locked && (
+        <div className="genui-actions">
+          <button type="button" className="btn small-btn genui-primary" onClick={() => void send("approve_once")}>Approve once</button>
+          <button type="button" className="btn small-btn" onClick={() => void send("approve_session")}>Approve for this session</button>
+          <button type="button" className="btn small-btn genui-danger" onClick={() => void send("reject")}>Reject</button>
+        </div>
+      )}
+      <small className="genui-caveat">Your answer goes to the AI as a message. A command it then runs still follows your Auto-run setting.</small>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Work tree
+
+const NODE_ACTIONS: Partial<Record<TreeNode["status"], { action: string; label: string }>> = {
+  running: { action: "pause_task", label: "Pause" },
+  queued: { action: "pause_task", label: "Pause" },
+  paused: { action: "resume_task", label: "Resume" },
+  failed: { action: "retry_task", label: "Retry" },
+  blocked: { action: "retry_task", label: "Retry" },
+};
+
+function TreeWidget({ data, sent, locked, send }: { data: TreeData; sent: readonly SentAction[]; locked: boolean; send: (action: string, payload?: Record<string, unknown>) => Promise<boolean> }) {
+  const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
+  const children = useMemo(() => {
+    const map = new Map<string | null, TreeNode[]>();
+    for (const node of data.nodes) map.set(node.parent, [...(map.get(node.parent) ?? []), node]);
+    return map;
+  }, [data]);
+  const branch = (parent: string | null): ReactNode => {
+    const nodes = children.get(parent);
+    if (!nodes) return null;
+    return (
+      <ul role={parent === null ? "tree" : "group"}>
+        {nodes.map((node) => {
+          const kids = children.has(node.id);
+          const open = !closed.has(node.id);
+          const offer = NODE_ACTIONS[node.status];
+          const asked = offer && sent.some((taken) => taken.action === offer.action && taken.payload.node === node.id);
+          return (
+            <li key={node.id} role="treeitem" aria-expanded={kids ? open : undefined} aria-selected={false}>
+              <div className="genui-node" data-status={node.status}>
+                {kids
+                  ? <button type="button" className="genui-twist" aria-label={open ? `Collapse ${node.label}` : `Expand ${node.label}`}
+                    onClick={() => setClosed((now) => { const next = new Set(now); if (!next.delete(node.id)) next.add(node.id); return next; })}>{open ? "▾" : "▸"}</button>
+                  : <span className="genui-twist" aria-hidden="true">·</span>}
+                <i className="genui-dot" aria-hidden="true" />
+                <span className="genui-label">{node.label}</span>
+                <span className="genui-status">{node.status}</span>
+                {node.owner && <span className="genui-owner">{node.owner}</span>}
+                {offer && !locked && (
+                  <button type="button" className="btn small-btn genui-node-action" disabled={asked}
+                    onClick={() => void send(offer.action, { node: node.id })}>{asked ? `${offer.label} sent` : offer.label}</button>
+                )}
+              </div>
+              {node.note && <div className="genui-node-note">{node.note}</div>}
+              {kids && open && branch(node.id)}
+            </li>
+          );
+        })}
+      </ul>
+    );
+  };
+  return <div className="genui-tree">{branch(null)}</div>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diagram
+
+function DiagramWidget({ data }: { data: DiagramData }) {
+  return (
+    <div className="genui-diagram">
+      <Suspense fallback={<div className="genui-skeleton" aria-hidden="true"><i /><i /><i /></div>}>
+        <WorkspaceMermaid source={data.code} eco={false} />
+      </Suspense>
+      {data.caption && <small>{data.caption}</small>}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shell every widget sits in, and the text fallback.
+
+/** Tier 3: the widget as plain text, with the reason it was not drawn. */
+function WidgetFallback({ source, error, reveal, order }: { source: string; error: string; reveal: boolean; order: number }) {
+  const fallback = useMemo(() => widgetFallback(source, error), [source, error]);
+  return (
+    <div className="genui-card genui-fallback" role="group" aria-label={`Widget shown as text: ${fallback.title}`}
+      data-reveal="module" data-reveal-nested="true" data-reveal-active={reveal ? "true" : undefined} style={nestedRevealStyle(order)}>
+      <CardReveal>
+        <header className="genui-head"><span className="genui-type">Text</span><span className="genui-title">{fallback.title}</span></header>
+        <pre className="genui-text">{fallback.lines.join("\n")}</pre>
+        <footer className="genui-foot"><span>Shown as text: {fallback.reason}</span></footer>
+      </CardReveal>
+    </div>
+  );
+}
+
+class DrawGuard extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? this.props.fallback : this.props.children; }
+}
+
+const BADGES: Record<Widget["state"], string> = { loading: "Loading", partial: "Still arriving", ready: "", stale: "Out of date", error: "Failed" };
+const THEME_NAMES: Record<ThemeOverride, string> = { app: "App theme", light: "Light", dark: "Dark" };
+
+function WidgetShell({ widget, source, by, at, reveal, order }: { widget: Widget; source: string; by: string; at: number; reveal: boolean; order: number }) {
+  const index = useSyncExternalStore(subscribeHub, readHub);
+  const [collapsed, setCollapsed] = useState(false);
+  const [showSource, setShowSource] = useState(false);
+  const [theme, setTheme] = useState<ThemeOverride>(widget.theme);
+  const [saved, setSaved] = useState("");
+  const svg = useRef<SVGSVGElement | null>(null);
+  const body = useId();
+  const { note, send } = useActions(widget, by);
+  const newest = index.latest.get(widget.id)?.version ?? widget.version;
+  const replaced = newest > widget.version;
+  const state = replaced ? "stale" : widget.state;
+  const sent = index.sent.get(`${widget.id}@${widget.version}`) ?? [];
+  const answer = sent.find((taken) => WIDGET_TYPES[widget.type].actions[taken.action]?.once);
+  const locked = state !== "ready" && state !== "partial";
+  const visual = widget.type === "chart" || widget.type === "diagram";
+  const exportFile = (filename: string, kind: string, mime: string, content: string) => {
+    saveText(filename, kind, mime, content).then(setSaved, () => setSaved("That could not be saved."));
+  };
+
+  return (
+    <div className="genui-card" data-genui-type={widget.type} data-genui-state={state} data-genui-theme={visual ? theme : undefined}
+      role="group" aria-label={`${WIDGET_TYPES[widget.type].label}: ${widget.title}`}
+      data-reveal="module" data-reveal-nested="true" data-reveal-active={reveal ? "true" : undefined} style={nestedRevealStyle(order)}>
+      <CardReveal>
+        <header className="genui-head">
+          <button type="button" className="genui-collapse" aria-expanded={!collapsed} aria-controls={body}
+            aria-label={collapsed ? `Expand ${widget.title}` : `Collapse ${widget.title}`} onClick={() => setCollapsed((now) => !now)}>{collapsed ? "▸" : "▾"}</button>
+          <span className="genui-type">{WIDGET_TYPES[widget.type].label}</span>
+          <span className="genui-title">{widget.title}</span>
+          {(replaced || BADGES[widget.state]) && <span className="genui-badge">{replaced ? `Replaced by v${newest}` : BADGES[widget.state]}</span>}
+        </header>
+        {!collapsed && (
+          <div className="genui-body" id={body}>
+            {widget.state === "loading" && <div className="genui-skeleton" role="status" aria-label="Loading"><i /><i /><i /></div>}
+            {widget.state === "error" && <div className="genui-error" role="alert">{widget.message}</div>}
+            {widget.data && (
+              <div className={visual ? "genui-canvas" : undefined}>
+                {widget.type === "chart" && <ChartWidget data={widget.data} spoken={widgetText(widget).join(". ")} svgRef={svg} />}
+                {widget.type === "diagram" && <DiagramWidget data={widget.data} />}
+                {widget.type === "diff" && <DiffWidget data={widget.data} answer={answer} locked={locked} send={send} />}
+                {widget.type === "approval" && <ApprovalWidget data={widget.data} answer={answer} locked={locked} send={send} />}
+                {widget.type === "tree" && <TreeWidget data={widget.data} sent={sent} locked={locked} send={send} />}
+              </div>
+            )}
+            {widget.data && visual && (
+              <div className="genui-actions">
+                <button type="button" className="btn small-btn" data-chat-hint="Preview this under the app's theme, a light palette or a dark one."
+                  onClick={() => setTheme((now) => (now === "app" ? "light" : now === "light" ? "dark" : "app"))}>Palette: {THEME_NAMES[theme]}</button>
+                {widget.type === "chart" && widget.data && (
+                  <>
+                    <button type="button" className="btn small-btn" onClick={() => exportFile(`${fileStem(widget.title)}.csv`, "CSV data", "text/csv;charset=utf-8", chartCsv(widget.data as ChartData))}>Export CSV</button>
+                    <button type="button" className="btn small-btn" onClick={() => svg.current && exportFile(`${fileStem(widget.title)}.svg`, "SVG image", "image/svg+xml;charset=utf-8", standaloneSvg(svg.current))}>Export SVG</button>
+                  </>
+                )}
+              </div>
+            )}
+            {(note || saved) && <div className="genui-note" role="status">{note || saved}</div>}
+          </div>
+        )}
+        <footer className="genui-foot">
+          <span>{by} · {clock(at)} · {widget.run} · v{widget.version}</span>
+          <button type="button" className="genui-source-toggle" aria-expanded={showSource} onClick={() => setShowSource((now) => !now)}>{showSource ? "Hide source" : "Source"}</button>
+        </footer>
+        {showSource && <pre className="genui-source">{source}</pre>}
+      </CardReveal>
+    </div>
+  );
+}
+
+/**
+ * One closed widget fence. A payload that passes its checks is drawn by Consilium in the theme; one
+ * that does not, or whose drawing throws, is shown as plain text, so a bad widget never breaks
+ * the chat.
+ */
+export function WidgetCard({ source, by, at, reveal = false, order = 0 }: { source: string; by: string; at: number; reveal?: boolean; order?: number }) {
+  const parsed = useMemo(() => parseWidget(source), [source]);
+  if (!parsed.ok) return <WidgetFallback source={source} error={parsed.error} reveal={reveal} order={order} />;
+  const text = <WidgetFallback source={source} error="it could not be drawn on this computer." reveal={reveal} order={order} />;
+  return (
+    <DrawGuard fallback={text}>
+      <WidgetShell widget={parsed.widget} source={source} by={by} at={at} reveal={reveal} order={order} />
+    </DrawGuard>
+  );
+}
+
+/** A `WIDGET-ACTION:` line in the person's own message, said in words instead of as JSON. */
+export function WidgetActionLine({ text }: { text: string }) {
+  const action = readActionLine(text);
+  if (!action) return <>{text}</>;
+  return <span className="genui-action-line" title={text}>↳ {action.action.replaceAll("_", " ")} · {action.widget_id} v{action.version}</span>;
+}
