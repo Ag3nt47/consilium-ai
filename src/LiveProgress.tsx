@@ -16,10 +16,16 @@ if (!IN_APP && demoProgress) {
 }
 
 /**
- * Whether Consilium lists its own running work (command boxes, checks, downloads, builds) in the
- * status dock, beside the boxes AIs draw there (see StatusBox.tsx). Off, nothing polls for it.
+ * Whether Consilium draws its own list of running work (command boxes, checks, downloads, builds)
+ * over the chat, in the status dock (see StatusBox.tsx). Off at the owner's request until the
+ * windows AIs make are good enough to carry it: the progress starter window shows the same list.
  */
-export const LIVE_PROGRESS_BOX: boolean = true;
+export const LIVE_PROGRESS_BOX: boolean = false;
+/**
+ * Whether Consilium keeps that list at all. It stays on with the box off, because a window an AI
+ * makes reads it through the window bridge's `running` topic (see window-bridge.mjs).
+ */
+export const LIVE_PROGRESS_FEEDS: boolean = true;
 
 const COLLAPSED_KEY = "consilium.live-progress.collapsed";
 const POLL_MS = 3_000;
@@ -38,7 +44,7 @@ export function useCommandProgress(events: readonly ChatEvent[]) {
   const latest = useRef(events);
   useEffect(() => { latest.current = events; }, [events]);
   useEffect(() => {
-    if (!IN_APP || !LIVE_PROGRESS_BOX) return;
+    if (!IN_APP || !LIVE_PROGRESS_FEEDS) return;
     let live = true;
     let first = true;
     const running = new Set<string>();
@@ -95,7 +101,7 @@ export function useMessageProgress(conversation: string | null, events: readonly
   const names = useRef(nameOf);
   names.current = nameOf;
   useEffect(() => {
-    if (!LIVE_PROGRESS_BOX) return;
+    if (!LIVE_PROGRESS_FEEDS) return;
     const following = followMessages(liveProgress);
     follower.current = following;
     return () => following.stop();
