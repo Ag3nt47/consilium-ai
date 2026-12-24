@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A local AI's reply no longer starts with its own name in brackets. Small models sometimes copy the chat's own labelling and open with `[Phi] …`; that tag is now removed, so the name is not shown twice. Anything else in brackets is left alone.
 - A third starter window, a progress view, sits beside the task board and the dashboard in `docs/window-starters`. Opened in the workspace it lists what is running, how far along each item is, about how long it has left and how long it has taken, with the times counting on between updates and a button that puts a question about an item in your message box. It is the replacement for the progress pill that was switched off in 0.3.89, made as a window an AI can change.
 
 ## 0.3.90
