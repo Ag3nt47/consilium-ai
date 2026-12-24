@@ -6,8 +6,11 @@
 // `step` (0-5) picks a moment in the scripted conversation; `setup=1` shows the first-run setup
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
+// `stream=400` then delivers an invented message every 400 ms, as a busy council would, to check
+// arrivals, following and the working indicators under load; `window.__consiliumDemo` delivers
+// one message, turn or activity update on request.
 // Nothing here touches the network or real conversations.
-import type { AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentActivity, AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -27,6 +30,8 @@ export const demoTheme = params.get("theme");
 export const demoVoice = params.get("voice") === "1";
 export const demoWallpaper = params.get("wallpaper") === "1";
 export const demoAddAi = params.get("addai") === "1";
+/** `progress=1` fills the live progress box, for screenshots. */
+export const demoProgress = params.get("progress") === "1";
 const needsSetup = params.get("setup") === "1";
 const demoLong = Math.max(0, Math.min(50_000, Math.floor(Number(params.get("long") ?? 0)) || 0));
 
@@ -341,6 +346,64 @@ const activeBoard: TaskBoard = isBuild ? buildBoard(demoStep) : demoBoard;
 const ACTIVE_CONV = isBuild ? BUILD : CONV;
 const loadedEvents = demoLong ? [...longHistory(demoLong), ...activeState.events] : activeState.events;
 
+/** Invented live traffic. The app's event streams are empty in a browser; these stand in for them. */
+const liveListeners = {
+  event: new Set<(event: ChatEvent) => void>(),
+  turn: new Set<(turn: TurnState) => void>(),
+  activity: new Set<(activity: AgentActivity) => void>(),
+};
+function subscribeLive<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+let liveCount = 0;
+const demoLive = {
+  conversation: ACTIVE_CONV,
+  /** Deliver one invented message (or note) as if it had just arrived. */
+  say(sender: string, text: string, kind: ChatEvent["kind"] = "message"): ChatEvent {
+    const event: ChatEvent = {
+      id: `demo-live-${++liveCount}`,
+      seq: 1_000_000 + liveCount,
+      ts: Date.now(),
+      conversation: ACTIVE_CONV,
+      sender,
+      kind,
+      to: [],
+      text,
+      requests: [],
+      add_ai: [],
+      seen: [],
+      usage: null,
+    };
+    liveListeners.event.forEach((listener) => listener(event));
+    return event;
+  },
+  turn(turn: Partial<TurnState>) {
+    const next: TurnState = { conversation: ACTIVE_CONV, state: "running", agent: null, round: 1, rounds: 1, ...turn };
+    liveListeners.turn.forEach((listener) => listener(next));
+  },
+  activity(agent: string, label: string, detail = "", kind = "working") {
+    const now = Date.now();
+    const next: AgentActivity = { conversation: ACTIVE_CONV, agent, kind, label, detail, started_at: now, updated_at: now };
+    liveListeners.activity.forEach((listener) => listener(next));
+  },
+};
+export const onDemoEvent = (listener: (event: ChatEvent) => void) => subscribeLive(liveListeners.event, listener);
+export const onDemoTurn = (listener: (turn: TurnState) => void) => subscribeLive(liveListeners.turn, listener);
+export const onDemoActivity = (listener: (activity: AgentActivity) => void) => subscribeLive(liveListeners.activity, listener);
+const demoStream = Math.max(0, Math.min(60_000, Math.floor(Number(params.get("stream") ?? 0)) || 0));
+if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+  (window as unknown as { __consiliumDemo: typeof demoLive }).__consiliumDemo = demoLive;
+  if (demoStream) {
+    const speakers = ["gpt", "claude", "gemini"];
+    window.setInterval(() => {
+      const n = liveCount + 1;
+      const output = n % 5 === 0 ? `\n\n\`\`\`text\n${Array.from({ length: 8 }, (_, line) => `step ${line + 1}: ok`).join("\n")}\n\`\`\`` : "";
+      demoLive.say(speakers[n % speakers.length], `Live message ${n}: ${"progress on the long-running job. ".repeat(1 + (n % 4))}${output}`);
+    }, Math.max(50, demoStream));
+  }
+}
+
 const demoCouncilForApprovals = { members: isBuild ? ALL : ["gpt", "claude", "gemini"], access: {}, default_workspace: null, default_access: "chat" as const, saved_grants: [] };
 
 function listedConversations() {
@@ -369,6 +432,13 @@ try {
   demoRuleBookFiles = import.meta.glob<string>("../docs/rulebooks/*.md", { query: "?raw", import: "default" });
 } catch {
   demoRuleBookFiles = {};
+}
+// The starter windows, loaded when one is opened in the browser demo; a Node test has none.
+let demoWindowFiles: Record<string, () => Promise<string>> = {};
+try {
+  demoWindowFiles = import.meta.glob<string>("../docs/window-starters/*.html", { query: "?raw", import: "default" });
+} catch {
+  demoWindowFiles = {};
 }
 const demoShippedRuleBooks = new Map<string, string>();
 const demoRuleBookAuthors = new Map<string, string>();
@@ -479,6 +549,17 @@ export const demoApi = {
   }),
   requestPeerResources: async () => "demo-memory-scan",
   agents: async () => activeAgents,
+  localPowerAllOn: async () => {
+    const local = activeAgents.filter((agent) => agent.local_power);
+    await new Promise((resolve) => window.setTimeout(resolve, 600));
+    local.forEach((agent) => { agent.local_power = "on"; });
+    return local.map((agent) => ({ id: agent.id, name: agent.name, state: "on" as const, detail: "Turned on." }));
+  },
+  localPowerAllOff: async () => {
+    const local = activeAgents.filter((agent) => agent.local_power);
+    local.forEach((agent) => { agent.local_power = "off"; });
+    return local.map((agent) => ({ id: agent.id, name: agent.name, state: "off" as const, detail: "Turned off; its server was stopped and its memory released." }));
+  },
   usage: async () => Object.fromEntries(activeAgents.flatMap((a) => (a.usage ? [[a.id, a.usage]] : []))),
   list: async () => listedConversations(),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),
@@ -624,6 +705,14 @@ export const demoApi = {
   mergeAgentBranch: async () => "0000000",
   discardAgentBranch: async () => undefined,
   tasksGet: async () => activeBoard,
+  // The two starter windows, so the window bridge can be tried without the desktop app.
+  projectWorkspacePreview: async (_id: string, path: string, expectedWorkspace: string) => {
+    const name = path.split("/").pop() ?? path;
+    const load = Object.entries(demoWindowFiles).find(([file]) => file.endsWith(`/${name}`))?.[1];
+    if (!load) throw new Error(`The demo has no file at ${path}.`);
+    const content = await load();
+    return { path, name, workspace_root: expectedWorkspace, kind: "html" as const, content, url: null, file_revision: "demo", revision: "demo", size: content.length };
+  },
   tasksStagePlan: async (_id: string, plan: string, priority: TaskPriority) => {
     const titles = plan.split(/\r?\n/).map((line) => line
       .replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\[ \]\s+)?/, "").trim()).filter(Boolean);
@@ -646,6 +735,8 @@ export const demoApi = {
     const t = activeBoard.tasks.find((x) => x.id === num);
     if (op.op === "add" && op.title) activeBoard.tasks.push({ id: ++activeBoard.next, title: op.title, owner: null, status: "todo", priority: op.priority, by: "human", updated: Date.now() });
     if (t && op.op === "done") t.status = "done";
+    if (t && op.op === "take") Object.assign(t, { owner: t.owner ?? "human", status: "doing" });
+    if (t && op.op === "block") t.status = "blocked";
     if (t && op.op === "reopen") t.status = t.owner ? "doing" : "todo";
     if (t && op.op === "hand" && op.to) Object.assign(t, { owner: op.to, status: "doing" });
     if (t && op.op === "priority") t.priority = op.priority;

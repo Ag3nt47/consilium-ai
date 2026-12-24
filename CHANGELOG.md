@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+- A third starter window, a progress view, sits beside the task board and the dashboard in `docs/window-starters`. Opened in the workspace it lists what is running, how far along each item is, about how long it has left and how long it has taken, with the times counting on between updates and a button that puts a question about an item in your message box. It is the replacement for the progress pill that was switched off in 0.3.89, made as a window an AI can change.
+
+## 0.3.90
+
+- Local AIs are no longer told to ask you for permission. A command that needs approval already waits for it, and a decision they cannot make is handed to a cloud AI. Small models used to ask a question instead of doing the task.
+- Chat animations no longer drop out while the computer is busy. Every animation in the app was switched off whenever CPU or memory use reached 90% and switched back on when it dipped, checked every three seconds, so during a build new messages appeared with no entrance and one in progress could be cut off. Animations now stay on; only the costly extras (blur, scanlines, glows) are dropped, and only after the load has stayed high for 20 seconds. Computers with two cores or 4 GB of memory still run without animations, as before.
+- A collapsed PowerShell command or output box in the chat opens while the mouse rests on it and closes again after the mouse leaves, with the same expanding motion as a click. Click its heading to keep it open.
+- Turn off for all local AIs now also stops model servers that were already running, not only the ones Consilium started. If the Ollama app started the server, the app is closed first so it cannot start it again; an Ollama app running a different server is left alone. A local AI's chat switch shows as off while its power switch is off, and a message can no longer restart Ollama for a local AI that is switched off.
+- Status boxes are centred over the top of the chat instead of sitting in the window's corner, and an AI can draw its own. In a `status` block it lays the box out from progress bars, timers, checklists, number tiles, small line charts, text and buttons, and Consilium draws it in the app's theme; posting the same box again updates it in place, and a button puts its text in your message box for you to send. A box opens when it appears, then folds to its heading so it does not sit over the conversation: rest the mouse on it to open it again, or click the heading to keep it open. Consilium's own list of running commands, checks and builds, switched off in 0.3.89, is back as one of these boxes.
+- A local AI's reply now ends where it starts writing someone else's line. Small models asked for one message often carried on with the human's answer, a made-up command result and their own name again, until their reply budget ran out. On a four-core laptop that took Phi five minutes; cut at the first invented line, the same reply took one.
+- A window an AI makes in the workspace can now show live data and act on it. Through a small bridge it can read your task list, what each AI is doing, what is running and this computer's load, change a task, and put text in your message box. You are asked once before a window may read, and it can change something only while you are working in it. Two starters are in `docs/window-starters`: a task board you drag cards across, and a dashboard.
+
+## 0.3.89
+
+- Consilium checks for AI CLI updates at every startup, before any AI answers, instead of 90 seconds later when the council is already busy. AI turns wait for that check, up to a time limit, and for an update that is already installing. The lock an update waits on is also released the moment the last AI turn ends.
+- A copy of Consilium started on a separate data folder keeps its own Signal settings, so a trial copy can no longer connect and post to the real group.
+- `consilium ask` from a terminal whose AppData folder is virtualised (one started by a packaged app) saves the council turn instead of failing with "cannot move the file to a different disk drive".
+- The live-progress pill under the Tasks button is switched off for now. Running work will be shown in the workspace's AI-made boxes once those are ready, and the pill's code stays in place until then. `PROGRESS:` lines in chat are plain text again.
+- The Project Workspace is now the one box beside the chat, with chat on the left. A pane can hold a secure web page or a map as well as a project file, so it opens in any conversation: type a web address or `map 48.85, 2.35` into its address box, or an AI opens one with `WORKSPACE: open https://…` or `WORKSPACE: open map <latitude>,<longitude>`. Sites that refuse to be shown inside another app stay blank and offer Open in browser. AIs cannot see or act inside web pages yet.
+- A new message can no longer be refused because a program Consilium was starting held on to the chat's turn lock after the previous turn had ended (macOS and Linux).
+- Project files open in the workspace have an Export button that saves a copy wherever you choose, including files shared by a linked computer. A page's own download buttons stay blocked inside its preview.
+
+## 0.3.88
+
+- A small pill under the Tasks button shows what is running, how far it is and about how long is left: command boxes on this computer, GitHub checks for the workspace's projects, voice pack downloads and release builds. Click it for a list with a progress bar for each item. An AI or a person can add an item by writing `PROGRESS: <name> | 72% | 10 min left` on its own line in chat, and end it with `| done` or `| failed`.
+- A local AI's request that names no task, command or file is held instead of being put to you, and a local AI's repeat of a question you already approved or denied is dropped. Cloud AIs reviewing a held request can only deny it.
+- A Claude session that was started before the last Claude update now holds back the next automatic update as well, instead of being updated underneath itself.
+- The Auto-run warning opens out of its button: a line rises from the button and opens into the box, the way the project chooser's boxes open (Netrunner and Retro '84 themes with effects on). It is still a warning you must answer before Auto-run turns on.
+- Long conversations stay smooth. Message cards that are off screen are no longer laid out or painted, so the chat does the work of the dozen cards in view instead of the hundred or more in the conversation: with 129 cards, one relayout of the chat dropped from 23 to 36 ms to 7 to 9 ms and one restyle from 76 to 96 ms to 22 to 29 ms. Each card keeps its recorded height, so the chat does not jump as cards leave the view. This applies on Windows; macOS and Linux keep drawing every card until their web view supports the clip margin that leaves room for a card's shadow.
+- A new message no longer redraws every message already in the conversation, and text that is typed out catches up after a busy moment instead of falling behind.
+- The "new messages" button no longer flashes while the chat is following along; it appears only after you scroll away from the end.
+- The message box, command box or module under the pointer is highlighted in the accent colour. The highlight never changes a box's size, and a box inside a message highlights by itself.
+
+## 0.3.87
+
+- Automatic AI CLI updates wait for a newly installed program's slow first launch, judge success by the version now installed, and say why when an update fails. The updater's output is kept in the `cli-maintenance` folder, and records of finished attempts are cleaned up.
+- The council list is divided into Cloud AIs and Local AIs. The Local AIs divider has a green Turn on and a red Turn off for all of them. Turn on starts each local AI in the council with its model server, the favourite first and then down the saved order; one that cannot start (not enough memory, no launcher, a server that does not answer) is left off and the next is tried, and no model that is already on is stopped to make room. Turn off ends the local AIs' answers in progress, turns them all off and stops the model servers Consilium started, which releases their memory; pressed during a Turn on, it cancels the rest.
+- Delete All no longer fails on a computer with more conversations than its open-file limit (256 for a macOS app). Deletion held one lock file open per conversation, so a long-lived profile reported "stop every running conversation before deleting them all" on every attempt; the deletion was then never sent to linked computers, and a linked computer in that state could never apply one it received.
+- The council list rests on the top-most AI that is working, or else the top-most AI that can still answer, so a working AI below a run of exhausted ones stays in view. The move is smooth, follows reduced-motion and effects settings, and waits while the pointer, wheel, touch or keyboard is using the list.
+- The "is working on" line sits under the message each AI was actually handed. A message sent while that AI is still answering an earlier one shows "takes this next" instead of looking as if it were already being worked on.
+
 ## 0.3.86
 
 - Local AIs keep a numbered assignment through automatic rounds, wait for command evidence, and cannot update unrelated task numbers. Directive-only shell boxes and exact copies of denied commands are held. Local Git checkout and switch proposals enter the existing authorized review flow. Mandatory local rules stay compact for small models.

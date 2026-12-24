@@ -730,6 +730,286 @@ fn turn_off_inner(id: &str, automatic: bool) -> Option<PowerReport> {
     Some(report(id, "off", Vec::new(), 0, available_mb(), None, Vec::new(), detail))
 }
 
+/// "Turn all off": switches off every model in `active`, then also stops model servers that were
+/// already running at the address of any AI in `all`. Quitting the app never does the second part.
+pub fn turn_all_off(active: &[String], all: &[String]) -> Vec<BatchOutcome> {
+    let outcome = |id: &str| BatchOutcome::new(id, &display_name(id), &Ok(turn_off(id)));
+    let mut outcomes: Vec<BatchOutcome> = active.iter().map(|id| outcome(id)).collect();
+    for (id, detail) in stop_running_servers(all) {
+        let index = active.iter().position(|a| *a == id).unwrap_or_else(|| {
+            outcomes.push(outcome(&id));
+            outcomes.len() - 1
+        });
+        outcomes[index].detail = detail;
+    }
+    outcomes
+}
+
+/// Stops each recognised model server on this computer that Consilium could start again, and
+/// says what happened for every AI that uses it. A port with a model that is on is left alone.
+fn stop_running_servers(ids: &[String]) -> Vec<(String, String)> {
+    let ports: Vec<(&String, u16)> = ids.iter().filter_map(|id| Some((id, restartable_port(id)?))).collect();
+    let mut results: std::collections::BTreeMap<u16, Option<String>> = std::collections::BTreeMap::new();
+    let in_use = |port: u16| ports.iter().any(|(id, p)| *p == port && state(id).is_some_and(|state| state != "off"));
+    for (_, port) in &ports {
+        if !in_use(*port) {
+            results.entry(*port).or_insert_with(|| stop_server_on(*port, || in_use(*port)));
+        }
+    }
+    ports.into_iter().filter_map(|(id, port)| Some((id.clone(), results.get(&port)?.clone()?))).collect()
+}
+
+fn restartable_port(id: &str) -> Option<u16> {
+    launcher_for(id)?;
+    loopback_port(&crate::customai::entry(id)?.base_url)
+}
+
+fn loopback_port(base_url: &str) -> Option<u16> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if local { url.port_or_known_default() } else { None }
+}
+
+fn is_model_server(program: &str) -> bool {
+    matches!(program_base(program).as_str(), "ollama" | "llama-server")
+}
+
+/// The program's file name in lower case, without its folder or `.exe`.
+fn program_base(program: &str) -> String {
+    let name = program.trim().rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+/// Whether a process name is Ollama's desktop app: `ollama app.exe` on Windows, `Ollama` on macOS.
+/// Its server is `ollama`, so the capital letter matters.
+fn is_ollama_app(name: &str) -> bool {
+    name == "Ollama" || name.eq_ignore_ascii_case("ollama app.exe")
+}
+
+/// Whether the desktop app started this server, and so would start it again.
+fn started_by_ollama_app(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let Ok(mut sys) = System::new() else { return false };
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    sys.process(Pid::from_u32(pid))
+        .and_then(|server| server.parent())
+        .and_then(|parent| sys.process(parent))
+        .is_some_and(|parent| is_ollama_app(&parent.name().to_string_lossy()))
+}
+
+fn stop_server_on(port: u16, in_use: impl Fn() -> bool) -> Option<String> {
+    let servers = || -> Vec<u32> {
+        listeners(port).into_iter().filter(|pid| program_name(*pid).is_some_and(|name| is_model_server(&name))).collect()
+    };
+    let stop_app = || {
+        if servers().into_iter().any(started_by_ollama_app) {
+            stop_ollama_app();
+        }
+    };
+    let stopped = stop_until_quiet(servers, server_starting, |pid| { stop_external(pid); }, stop_app, in_use, Duration::from_millis(500))?;
+    Some(if stopped {
+        format!("Off. The model server on port {port} was stopped and its memory released.")
+    } else {
+        format!("Off, but the model server on port {port} is still running. Another program may be restarting it.")
+    })
+}
+
+/// Checks in a row that must find no server before it counts as stopped. Ollama's desktop app
+/// restarts its server one second after it ends, so one empty check proves nothing.
+const QUIET_CHECKS: u32 = 6;
+
+/// Checks in total that may wait for a server that is still starting, about a minute.
+const STARTING_CHECKS: u32 = 120;
+
+/// Calls `stop_app` first (a desktop app restarts its server), then stops the servers and waits until
+/// they stay away. A server that is still `starting` has no port yet, so it only delays the answer.
+/// `None`: nothing was running, or an AI here was turned on again.
+fn stop_until_quiet(
+    servers: impl Fn() -> Vec<u32>,
+    starting: impl Fn() -> bool,
+    stop: impl Fn(u32),
+    stop_app: impl Fn(),
+    in_use: impl Fn() -> bool,
+    every: Duration,
+) -> Option<bool> {
+    if servers().is_empty() {
+        return None;
+    }
+    let mut waits = 0;
+    for _ in 0..3 {
+        if in_use() {
+            return None;
+        }
+        stop_app();
+        let found = servers();
+        if in_use() {
+            return None;
+        }
+        for pid in &found {
+            stop(*pid);
+        }
+        let mut quiet = 0;
+        let mut checks = 0;
+        while checks < 12 && waits < STARTING_CHECKS {
+            std::thread::sleep(every);
+            // Asked first, so a server that opens its port in between is seen by `servers`.
+            let still_starting = starting();
+            let now = servers();
+            if in_use() {
+                return None;
+            }
+            if now.iter().any(|pid| !found.contains(pid)) {
+                break; // a new server took its place
+            }
+            if still_starting {
+                waits += 1;
+                quiet = 0;
+                continue;
+            }
+            checks += 1;
+            quiet = if now.is_empty() { quiet + 1 } else { 0 };
+            if quiet == QUIET_CHECKS {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+#[cfg(windows)]
+fn stop_ollama_app() {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/IM", "ollama app.exe", "/T", "/F"])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// The desktop app is `Ollama`; its server is `ollama`, which this exact match leaves alone.
+#[cfg(target_os = "macos")]
+fn stop_ollama_app() {
+    let _ = std::process::Command::new("pkill").args(["-x", "Ollama"]).status();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn stop_ollama_app() {}
+
+fn tool_output(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    Some(String::from_utf8_lossy(&cmd.output().ok()?.stdout).into_owned())
+}
+
+/// Whether an Ollama server started in the last minute and is not listening on any port yet.
+fn server_starting() -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let Ok(mut sys) = System::new() else { return false };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).without_tasks(),
+    );
+    let recent: Vec<u32> = sys
+        .processes()
+        .iter()
+        .filter(|(_, p)| {
+            p.run_time() < 60
+                && program_base(&p.name().to_string_lossy()) == "ollama"
+                && p.cmd().iter().any(|arg| arg.to_string_lossy() == "serve")
+        })
+        .map(|(pid, _)| pid.as_u32())
+        .collect();
+    if recent.is_empty() {
+        return false;
+    }
+    let listening = all_listeners();
+    recent.iter().any(|pid| !listening.contains(pid))
+}
+
+/// Every process listening on any TCP port.
+#[cfg(windows)]
+fn all_listeners() -> Vec<u32> {
+    tool_output("netstat", &["-ano"]).map(|text| parse_listening(&text, "")).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn all_listeners() -> Vec<u32> {
+    tool_output("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-t"])
+        .map(|text| text.lines().filter_map(|line| line.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn listeners(port: u16) -> Vec<u32> {
+    tool_output("netstat", &["-ano"]).map(|text| parse_listeners(&text, port)).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn listeners(port: u16) -> Vec<u32> {
+    tool_output("lsof", &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+        .map(|text| text.lines().filter_map(|line| line.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Listening processes in Windows `netstat -ano` output. The state column is translated on
+/// some systems, so a listener is recognised by its empty remote address instead.
+#[cfg(any(windows, test))]
+fn parse_listeners(text: &str, port: u16) -> Vec<u32> {
+    parse_listening(text, &format!(":{port}"))
+}
+
+/// As `parse_listeners`, for local addresses ending in `suffix`; an empty one matches every port.
+#[cfg(any(windows, test))]
+fn parse_listening(text: &str, suffix: &str) -> Vec<u32> {
+    let mut pids: Vec<u32> = text
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let listening = fields.len() >= 5
+                && fields[0] == "TCP"
+                && fields[1].ends_with(suffix)
+                && matches!(fields[2], "0.0.0.0:0" | "[::]:0");
+            if listening { fields.last()?.parse().ok() } else { None }
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[cfg(windows)]
+fn program_name(pid: u32) -> Option<String> {
+    let text = tool_output("tasklist", &["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])?;
+    text.trim().strip_prefix('"')?.split('"').next().map(str::to_string)
+}
+
+#[cfg(not(windows))]
+fn program_name(pid: u32) -> Option<String> {
+    tool_output("ps", &["-o", "comm=", "-p", &pid.to_string()])
+}
+
+#[cfg(windows)]
+fn stop_external(pid: u32) {
+    signal_group(pid, true);
+}
+
+/// Only the server itself is signalled: its process group can belong to the person's terminal.
+#[cfg(unix)]
+fn stop_external(pid: u32) {
+    // SAFETY: kill has no memory preconditions, and `pid` was just read from the system.
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+}
+
 /// Ends every server Consilium started, including ones still starting, before it returns;
 /// called when the app quits. A start's async task need not run again for its process to end.
 pub fn stop_all() {
@@ -934,7 +1214,7 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
     let detail = if owned {
         "Turned on. It shares the server Consilium started for another local model; that server stops when the last model using it is turned off."
     } else {
-        "Turned on. Its server was already running, so Consilium will leave it running when turned off."
+        "Turned on. Its server was already running. Turning off only this AI leaves that server running; Turn off all local AIs stops it if Consilium can start it again."
     };
     Ok(report(id, "on", freed, 0, available_mb(), None, Vec::new(), detail.into()))
 }
@@ -942,16 +1222,22 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
 /// With `force`, it starts even when memory still looks short after freeing what it safely can.
 pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
-    turn_on_inner(id, force, false).await
+    turn_on_inner(id, force, false, true).await
+}
+
+/// Turn On for one model of a Turn On All: a model that is already on is never stopped to make
+/// room for the next one, so each model that fits stays on.
+pub async fn turn_on_keeping_others(id: &str) -> Result<PowerReport, String> {
+    turn_on_inner(id, false, false, false).await
 }
 
 /// Automatic standby must never displace a model the user already switched on.
 /// Claim ownership only if this start actually changes the card from off to on.
 pub(crate) async fn turn_on_for_fallback(id: &str) -> Result<PowerReport, String> {
-    turn_on_inner(id, false, true).await
+    turn_on_inner(id, false, true, false).await
 }
 
-async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerReport, String> {
+async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -> Result<PowerReport, String> {
     if !controlled(id) {
         return Err("Only local models on this computer have an on/off switch.".into());
     }
@@ -1001,7 +1287,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerRep
     // Make room: stop the other local model servers Consilium started.
     let mut freed = Vec::new();
     let mut avail = available_mb();
-    if avail < need && !fallback {
+    if avail < need && make_room {
         let others: Vec<Vec<String>> = with_power(|power| {
             power.servers.iter().filter(|(k, s)| **k != key && s.child.is_some()).map(|(_, s)| s.users.clone()).collect()
         });
@@ -1102,6 +1388,113 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool) -> Result<PowerRep
         "Turned on.".to_string()
     };
     Ok(report(id, "on", freed, need, available_mb(), None, Vec::new(), detail))
+}
+
+/// One local model's result in a Turn On All or Turn Off All.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BatchOutcome {
+    pub id: String,
+    pub name: String,
+    /// "on", "off" or "starting" once its step finished.
+    pub state: String,
+    pub detail: String,
+}
+
+impl BatchOutcome {
+    pub fn new(id: &str, name: &str, result: &Result<PowerReport, String>) -> Self {
+        let (state, detail) = match result {
+            Ok(report) => (report.state.clone(), report.detail.clone()),
+            // "It's already starting" is not a model that stays off.
+            Err(error) => (state(id).unwrap_or("off").to_string(), error.clone()),
+        };
+        Self { id: id.to_string(), name: name.to_string(), state, detail }
+    }
+}
+
+/// Turn Off All cancels a Turn On All in progress: the batch reads this before each model.
+static BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Only one Turn On All runs at a time.
+static BATCH_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// A Turn On All in progress. Dropping it lets the next one start.
+pub struct Batch(u64);
+
+impl Batch {
+    /// None while another Turn On All is still running.
+    pub fn begin() -> Option<Self> {
+        if BATCH_RUNNING.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(Self(BATCH.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+
+    /// False once Turn Off All was pressed after this batch began.
+    pub fn current(&self) -> bool {
+        BATCH.load(Ordering::SeqCst) == self.0
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        BATCH_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Stops a Turn On All before its next model.
+pub fn cancel_batch() {
+    BATCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The order Turn On All starts local models in: the favourite, then the saved fallback order,
+/// then the rest as listed. Ids that are not candidates, and repeats, are left out.
+pub fn start_order(candidates: &[String], priority: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::with_capacity(candidates.len());
+    for id in priority.iter().chain(candidates) {
+        if candidates.contains(id) && !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    order
+}
+
+/// The Consilium note that closes a Turn On All. `cancelled` names the models it never reached
+/// because Turn Off All was pressed.
+pub fn all_on_note(outcomes: &[BatchOutcome], cancelled: &[String]) -> String {
+    let names = |on: bool| -> Vec<&str> {
+        outcomes.iter().filter(|outcome| (outcome.state == "on") == on).map(|outcome| outcome.name.as_str()).collect()
+    };
+    let (on, off) = (names(true), names(false));
+    let mut text = match (on.len(), outcomes.len()) {
+        (0, _) => "Local AIs: none could be turned on.".to_string(),
+        (n, total) if n == total && cancelled.is_empty() => format!("Local AIs: all {n} are ON ({}).", on.join(", ")),
+        (n, total) => format!("Local AIs: {n} of {} are ON ({}).", total + cancelled.len(), on.join(", ")),
+    };
+    if !off.is_empty() {
+        text.push_str(&format!(" Skipped and left off: {}. The reason for each is in its own note above.", off.join(", ")));
+    }
+    if !cancelled.is_empty() {
+        text.push_str(&format!(" Not started because Turn Off was pressed: {}.", cancelled.join(", ")));
+    }
+    text
+}
+
+/// The Consilium note after a Turn Off All. `stopped` is how many answers in progress it ended.
+pub fn all_off_note(outcomes: &[BatchOutcome], stopped: usize) -> String {
+    if outcomes.is_empty() {
+        return "Local AIs: every local AI on this computer was already off.".to_string();
+    }
+    let mut text = "Local AIs are OFF.".to_string();
+    if stopped > 0 {
+        text.push_str(&format!(" {stopped} answer{} in progress {} stopped.", if stopped == 1 { "" } else { "s" }, if stopped == 1 { "was" } else { "were" }));
+    }
+    for outcome in outcomes {
+        text.push_str(&format!("\n• {}: {}", outcome.name, outcome.detail));
+    }
+    let free = available_mb();
+    if free > 0 {
+        text.push_str(&format!("\nFree memory now: {:.1} GB.", free as f64 / 1024.0));
+    }
+    text
 }
 
 /// The name shown for a local model, falling back to its id.
@@ -1263,6 +1656,60 @@ mod tests {
             assert_eq!(state(id), None);
         }
         assert!(!is_on("qwen-test-never-started"));
+    }
+
+    fn outcome(name: &str, state: &str, detail: &str) -> BatchOutcome {
+        BatchOutcome { id: name.to_lowercase(), name: name.into(), state: state.into(), detail: detail.into() }
+    }
+
+    #[test]
+    fn turn_on_all_starts_the_favourite_first_then_the_saved_order_then_the_rest() {
+        let ids = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let candidates = ids(&["a", "b", "c", "d"]);
+        // The favourite leads, the saved order follows, and unlisted models keep their own order.
+        assert_eq!(start_order(&candidates, &ids(&["c", "a"])), ids(&["c", "a", "b", "d"]));
+        // A model that left the council, a deleted one and a repeat are not started.
+        assert_eq!(start_order(&candidates, &ids(&["gone", "d", "d"])), ids(&["d", "a", "b", "c"]));
+        assert_eq!(start_order(&candidates, &[]), candidates);
+        assert!(start_order(&[], &ids(&["a"])).is_empty());
+    }
+
+    #[test]
+    fn turn_on_all_reports_who_is_on_and_who_was_skipped() {
+        let on = outcome("Qwen", "on", "Turned on.");
+        let short = outcome("Gemma", "off", "Gemma needs about 9.0 GB of free memory and 2.0 GB is free.");
+        let failed = BatchOutcome::new("phi", "Phi", &Err("Phi's server didn't answer within 120 s, so it was stopped again.".into()));
+        assert_eq!(failed.state, "off");
+        assert_eq!(all_on_note(std::slice::from_ref(&on), &[]), "Local AIs: all 1 are ON (Qwen).");
+        // A failure does not stop the batch: the models after it are still tried and reported.
+        let note = all_on_note(&[short.clone(), on.clone(), failed], &[]);
+        assert!(note.starts_with("Local AIs: 1 of 3 are ON (Qwen)."), "{note}");
+        assert!(note.contains("Skipped and left off: Gemma, Phi."), "{note}");
+        assert_eq!(all_on_note(std::slice::from_ref(&short), &[]), "Local AIs: none could be turned on. Skipped and left off: Gemma. The reason for each is in its own note above.");
+        let stopped = all_on_note(&[on], &["Gemma".into()]);
+        assert!(stopped.starts_with("Local AIs: 1 of 2 are ON (Qwen)."), "{stopped}");
+        assert!(stopped.ends_with("Not started because Turn Off was pressed: Gemma."), "{stopped}");
+    }
+
+    #[test]
+    fn turn_off_all_reports_each_model_and_the_answers_it_ended() {
+        assert_eq!(all_off_note(&[], 0), "Local AIs: every local AI on this computer was already off.");
+        let note = all_off_note(&[outcome("Qwen", "off", "Turned off; its server was stopped and its memory released.")], 1);
+        assert!(note.starts_with("Local AIs are OFF. 1 answer in progress was stopped.\n• Qwen: Turned off; its server was stopped"), "{note}");
+        assert!(all_off_note(&[outcome("Qwen", "off", "It was already off.")], 2).contains("2 answers in progress were stopped."));
+        assert!(!all_off_note(&[outcome("Qwen", "off", "It was already off.")], 0).contains("in progress"));
+    }
+
+    #[test]
+    fn turn_off_all_stops_a_turn_on_all_before_its_next_model_and_only_one_runs_at_a_time() {
+        let batch = Batch::begin().expect("no batch is running");
+        assert!(batch.current());
+        assert!(Batch::begin().is_none(), "a second Turn On All must wait for the first");
+        cancel_batch();
+        assert!(!batch.current());
+        drop(batch);
+        let next = Batch::begin().expect("the finished batch released its place");
+        assert!(next.current());
     }
 
     #[test]
@@ -1647,5 +2094,143 @@ mod tests {
         drop(answering);
         let (at_work, idle) = split_at_work(vec![vec!["power-test-qwen".to_string()]], &|id| crate::auto_power::global().is_busy(id));
         assert!(at_work.is_empty() && idle.len() == 1);
+    }
+}
+
+#[cfg(test)]
+mod all_off_tests {
+    use super::*;
+
+    #[test]
+    fn listeners_are_found_by_exact_port_in_any_language() {
+        let text = "  TCP    127.0.0.1:11434   0.0.0.0:0         LISTENING    12184\r\n  TCP    [::1]:11434       [::]:0            ABH\u{d6}REN      12185\r\n  TCP    127.0.0.1:11434   127.0.0.1:50000   ESTABLISHED  7\r\n  TCP    127.0.0.1:1143    0.0.0.0:0         LISTENING    8\r\n";
+        assert_eq!(parse_listeners(text, 11434), vec![12184, 12185]);
+        assert!(parse_listeners(text, 434).is_empty());
+    }
+
+    #[test]
+    fn only_known_model_servers_are_stopped() {
+        assert!(is_model_server("ollama.exe"));
+        assert!(is_model_server("/Applications/Ollama.app/Contents/Resources/ollama\n"));
+        assert!(is_model_server("llama-server"));
+        assert!(!is_model_server("ssh"));
+        assert!(!is_model_server("svchost.exe"));
+        assert!(!is_model_server(""));
+    }
+
+    #[test]
+    fn only_servers_on_this_computer_have_a_port_to_stop() {
+        assert_eq!(loopback_port("http://127.0.0.1:11434/v1"), Some(11434));
+        assert_eq!(loopback_port("http://localhost:8080"), Some(8080));
+        assert_eq!(loopback_port("http://[::1]:8080"), Some(8080));
+        assert_eq!(loopback_port("http://192.168.1.5:11434"), None);
+        assert_eq!(loopback_port("https://example.com"), None);
+    }
+
+    /// A server that its desktop app, or something else when `stubborn`, restarts after two empty
+    /// checks. Returns the result, the servers stopped and whether the app is still running.
+    fn stop_fake(app: bool, stubborn: bool, turned_on: bool) -> (Option<bool>, Vec<u32>, bool) {
+        use std::cell::{Cell, RefCell};
+        let running = Cell::new(Some(1u32));
+        let empty_checks = Cell::new(0);
+        let app = Cell::new(app);
+        let stopped = RefCell::new(Vec::new());
+        let result = stop_until_quiet(
+            || {
+                if running.get().is_none() {
+                    empty_checks.set(empty_checks.get() + 1);
+                    if empty_checks.get() > 2 && (app.get() || stubborn) {
+                        running.set(Some(stopped.borrow().len() as u32 + 1));
+                        empty_checks.set(0);
+                    }
+                }
+                running.get().into_iter().collect()
+            },
+            || false,
+            |pid| {
+                stopped.borrow_mut().push(pid);
+                running.set(None);
+            },
+            || app.set(false),
+            || turned_on && running.get() == Some(2),
+            Duration::ZERO,
+        );
+        (result, stopped.into_inner(), app.get())
+    }
+
+    #[test]
+    fn the_ollama_app_is_told_apart_from_its_server() {
+        assert!(is_ollama_app("ollama app.exe"));
+        assert!(is_ollama_app("Ollama"));
+        assert!(!is_ollama_app("ollama"));
+        assert!(!is_ollama_app("ollama.exe"));
+        assert!(!is_ollama_app("explorer.exe"));
+    }
+
+    #[test]
+    fn a_server_counts_as_stopped_only_once_it_stays_away() {
+        assert_eq!(stop_fake(false, false, false), (Some(true), vec![1], false));
+        assert_eq!(stop_fake(true, false, false), (Some(true), vec![1], false), "its desktop app is closed first, so it never restarts");
+        assert_eq!(stop_fake(false, true, false), (Some(false), vec![1, 2, 3], false), "never report a server that returns as off");
+    }
+
+    #[test]
+    fn a_server_that_is_still_starting_counts_as_running() {
+        use std::cell::{Cell, RefCell};
+        let running = Cell::new(Some(1u32));
+        let checks_left = Cell::new(0u32);
+        let stopped = RefCell::new(Vec::new());
+        let result = stop_until_quiet(
+            || running.get().into_iter().collect(),
+            || {
+                let left = checks_left.get();
+                if left == 0 {
+                    return false;
+                }
+                checks_left.set(left - 1);
+                if left == 1 {
+                    running.set(Some(2));
+                }
+                true
+            },
+            |pid| {
+                stopped.borrow_mut().push(pid);
+                running.set(None);
+                if pid == 1 {
+                    checks_left.set(40); // longer than three full rounds of checks
+                }
+            },
+            || {},
+            || false,
+            Duration::ZERO,
+        );
+        assert_eq!((result, stopped.into_inner()), (Some(true), vec![1, 2]));
+    }
+
+    #[test]
+    fn a_server_that_never_finishes_starting_is_not_reported_as_stopped() {
+        let stopped = std::cell::Cell::new(false);
+        let result = stop_until_quiet(
+            || if stopped.get() { vec![] } else { vec![1] },
+            || true,
+            |_| stopped.set(true),
+            || {},
+            || false,
+            Duration::ZERO,
+        );
+        assert_eq!(result, Some(false));
+    }
+
+    #[test]
+    fn a_server_turned_on_again_meanwhile_is_left_running() {
+        assert_eq!(stop_fake(false, true, true), (None, vec![1], false));
+    }
+
+    #[test]
+    fn the_desktop_app_is_left_open_while_an_ai_on_its_server_is_on() {
+        let touched = std::cell::Cell::new(false);
+        let result = stop_until_quiet(|| vec![1], || false, |_| touched.set(true), || touched.set(true), || true, Duration::ZERO);
+        assert_eq!(result, None);
+        assert!(!touched.get());
     }
 }

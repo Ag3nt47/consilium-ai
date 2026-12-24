@@ -170,7 +170,10 @@ fn antigravity_platform() -> Option<&'static str> {
 
 fn read_settings(path: &Path) -> Option<Value> {
     match std::fs::read(path) {
-        Ok(bytes) if bytes.len() <= 1024 * 1024 => serde_json::from_slice(&bytes).ok(),
+        // Windows PowerShell and Notepad can save the file with a byte-order mark.
+        Ok(bytes) if bytes.len() <= 1024 * 1024 => {
+            serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).ok()
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Value::Null),
         _ => None,
     }
@@ -254,16 +257,20 @@ fn may_exist(path: &Path) -> bool {
     }
 }
 
-fn claude_channel() -> Option<Channel> {
+/// Claude Code's release channel, or why Consilium leaves its updates alone.
+fn claude_channel() -> Result<Channel, &'static str> {
+    const MANAGED: &str = "an organization policy manages Claude Code";
+    const NO_FOLDER: &str = "Claude Code's settings folder could not be found";
     let managed = match std::env::consts::OS {
         "windows" => {
-            std::env::var_os("ProgramFiles").map(|base| Path::new(&base).join("ClaudeCode"))?
+            let base = std::env::var_os("ProgramFiles").ok_or(NO_FOLDER)?;
+            Path::new(&base).join("ClaudeCode")
         }
         "macos" => {
             if may_exist(Path::new(
                 "/Library/Managed Preferences/com.anthropic.claudecode.plist",
             )) {
-                return None;
+                return Err(MANAGED);
             }
             Path::new("/Library/Application Support/ClaudeCode").to_path_buf()
         }
@@ -273,15 +280,19 @@ fn claude_channel() -> Option<Channel> {
         || may_exist(&managed.join("managed-settings.d"))
         || claude_registry_policy()
     {
-        return None;
+        return Err(MANAGED);
     }
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+        .ok_or(NO_FOLDER)?;
     if !config.is_absolute() {
-        return None;
+        return Err(NO_FOLDER);
     }
-    claude_channel_from(&read_settings(&config.join("settings.json"))?)
+    let settings = read_settings(&config.join("settings.json"))
+        .ok_or("Claude Code's settings file could not be read")?;
+    claude_channel_from(&settings)
+        .ok_or("Claude Code's settings turn automatic updates off or name another channel")
 }
 
 fn channel(kind: Kind, path: &Path, installed: &str) -> Result<Option<Channel>, String> {
@@ -297,7 +308,7 @@ fn channel(kind: Kind, path: &Path, installed: &str) -> Result<Option<Channel>, 
             return Err("this Codex build is app-bundled, custom, or pre-release; its owner must update it".into())
         }
         Kind::ClaudeCode if stable_installed(installed) => {
-            claude_channel().ok_or("Claude Code's update channel is managed by its owner")?
+            claude_channel()?
         }
         Kind::ClaudeCode => {
             return Err("this Claude Code build is not on a supported release channel".into())
@@ -544,7 +555,7 @@ pub(crate) fn automatic_supported(kind: Kind, path: &Path) -> bool {
         Kind::ClaudeCode => {
             !disabled_by_env("DISABLE_AUTOUPDATER")
                 && !disabled_by_env("DISABLE_UPDATES")
-                && claude_channel().is_some()
+                && claude_channel().is_ok()
                 && (node_package(path, "@anthropic-ai/claude-code")
                     || home.as_ref().is_some_and(|home| {
                         let versions = home.join(".local/share/claude/versions");
@@ -574,6 +585,25 @@ pub(crate) fn automatic_supported(kind: Kind, path: &Path) -> bool {
         }
         Kind::XaiApi | Kind::DeepSeekApi | Kind::CustomApi => false,
     }
+}
+
+/// Why automatic maintenance leaves this installation alone, or `None` when it may update it.
+pub(crate) fn automatic_hold(kind: Kind, path: &Path) -> Option<&'static str> {
+    if automatic_supported(kind, path) {
+        return None;
+    }
+    Some(match kind {
+        Kind::ClaudeCode
+            if disabled_by_env("DISABLE_AUTOUPDATER") || disabled_by_env("DISABLE_UPDATES") =>
+        {
+            "an environment variable turns Claude Code's updates off"
+        }
+        Kind::ClaudeCode => claude_channel()
+            .err()
+            .unwrap_or("Consilium doesn't recognize how this program was installed"),
+        Kind::Codex if bundled_codex(path) => "the desktop app it came with updates it",
+        _ => "its own settings or the way it was installed rule out automatic updates",
+    })
 }
 
 fn disabled_by_env(name: &str) -> bool {
@@ -710,6 +740,31 @@ mod tests {
         assert!(claude_channel_from(&opted_out).is_none());
         let unknown = serde_json::json!({"autoUpdatesChannel": "custom"});
         assert!(claude_channel_from(&unknown).is_none());
+    }
+
+    #[test]
+    fn settings_saved_with_a_byte_order_mark_are_still_read() {
+        let file =
+            std::env::temp_dir().join(format!("consilium-settings-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"\xEF\xBB\xBF{\"autoUpdatesChannel\":\"stable\"}").unwrap();
+        assert_eq!(
+            read_settings(&file).unwrap()["autoUpdatesChannel"],
+            "stable"
+        );
+        std::fs::write(&file, b"{broken").unwrap();
+        assert!(read_settings(&file).is_none());
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn an_installation_left_alone_says_why() {
+        for (kind, path) in [
+            (Kind::ClaudeCode, "/opt/custom/claude"),
+            (Kind::Codex, "/opt/custom/codex"),
+            (Kind::Antigravity, "/opt/custom/agy"),
+        ] {
+            assert!(automatic_hold(kind, Path::new(path)).is_some_and(|why| !why.is_empty()));
+        }
     }
 
     #[test]

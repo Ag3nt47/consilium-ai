@@ -1,6 +1,6 @@
 [package]
 name = "consilium"
-version = "0.3.86"
+version = "0.3.90"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"
@@ -34,6 +34,7 @@ ring = "0.17"
 spake2 = "0.4"
 chacha20poly1305 = "0.11"
 if-addrs = "0.15"
+socket2 = "0.6"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

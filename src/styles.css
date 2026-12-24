@@ -1045,8 +1045,141 @@ code {
   flex-direction: column;
 }
 
+/* Chat keeps the left side and the workspace takes the larger share to its right. The panel is
+   earlier in the page than the chat, so the two are placed by order. */
 .conversation-shell.with-project-workspace > .chat-column {
   flex: 0 0 var(--workspace-chat-width, 38%);
+  order: -2;
+}
+
+.conversation-shell.with-project-workspace > .project-workspace-splitter {
+  order: -1;
+}
+
+/* The workspace arrives the way a notice does: it grows out from its own centre. */
+@media (prefers-reduced-motion: no-preference) {
+  .project-workspace:not([hidden]) {
+    animation: project-workspace-arrive 320ms cubic-bezier(.2, .9, .25, 1) both;
+    transform-origin: center;
+  }
+}
+
+@keyframes project-workspace-arrive {
+  from { opacity: 0; transform: scale(.94); }
+  to { opacity: 1; transform: none; }
+}
+
+.project-workspace-address-entry {
+  flex: 1 1 220px;
+  min-width: 120px;
+  max-width: 520px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+}
+
+.project-workspace-address-entry input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.project-workspace-address-entry input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.project-workspace-address-entry input[aria-invalid="true"] {
+  border-color: var(--danger, #f87171);
+}
+
+.project-workspace-address-entry small {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 2;
+  margin-top: 3px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--danger, #f87171);
+  white-space: nowrap;
+}
+
+.project-workspace-empty-box {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.project-workspace-empty-box b {
+  color: var(--text);
+  font: 650 15px/1.3 var(--brand-font);
+}
+
+.project-workspace-empty-box p {
+  max-width: 420px;
+  margin: 0;
+}
+
+.project-workspace-empty-box + .project-workspace-grid {
+  display: none;
+}
+
+.project-workspace-address-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.project-workspace-address-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.project-workspace-address-bar span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-workspace-address-frame {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  background: #fff;
+}
+
+.project-workspace-address-note,
+.project-workspace-needs-folder {
+  margin: 0;
+  padding: 4px 10px;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .project-workspace {
@@ -1619,6 +1752,30 @@ code {
   gap: 12px;
 }
 
+/* Off-screen messages are not laid out or painted. A conversation draws a hundred or more cards,
+   each with its own frame, shadow and (in some themes) blur, and the browser worked through
+   every one of them whenever the chat's layout changed: an arriving message, a line of typed
+   text wrapping, a step of the follow glide. With 129 cards drawn, one relayout of the chat took
+   23 to 36 ms and one restyle 76 to 96 ms, each more than a frame; with the off-screen cards
+   skipped they take 7 to 9 ms and 22 to 29 ms. Those stalls are what cut arrival animations
+   short and made the chat jump in long conversations.
+   A skipped card keeps the height card-height-memory.mjs recorded for it, so the scroll position
+   does not move; a card with no recorded height is always drawn. It must also not shrink: the
+   chat is a flex column taller than its box, and a card whose contents are skipped has no
+   minimum height of its own, so without flex-shrink: 0 every skipped card was squashed down to
+   its padding.
+   The card under the pointer, the one holding focus and the one arriving are never skipped: the
+   property clips a card's contents to its box (plus the margin below, which leaves room for its
+   shadow), and a menu or glow that belongs to the card in use must not be clipped. An engine
+   without overflow-clip-margin would cut the shadows off, so it keeps drawing every card. */
+@supports (content-visibility: auto) and (overflow-clip-margin: 1px) {
+  .messages > [data-reveal="message"][data-height-known="true"]:not([data-reveal-active="true"], [data-reveal-waiting="true"], :hover, :focus-within) {
+    content-visibility: auto;
+    overflow-clip-margin: 48px;
+    flex-shrink: 0;
+  }
+}
+
 .empty {
   margin: auto;
   max-width: 460px;
@@ -1843,6 +2000,12 @@ code {
 
 .task-ownership .task-pill b {
   font-style: normal;
+}
+
+/* A message that waits behind the one its AI is still answering. */
+.task-ownership .task-pill-queued {
+  border-style: dashed;
+  opacity: 0.78;
 }
 
 .task-claim {
@@ -3642,7 +3805,7 @@ button.attachment {
   transform: translateY(-3px);
   transition: none;
 }
-[data-effects="on"]:not([data-performance="eco"]) .chat-card-expansion {
+[data-effects="on"]:not([data-motion="still"]) .chat-card-expansion {
   transition: grid-template-rows 300ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease, transform 260ms ease;
 }
 .chat-card-expansion[data-open="true"] {
@@ -4755,15 +4918,19 @@ button.attachment {
   text-shadow: none !important;
 }
 
-/* Adaptive fail-forward mode: retain every control and message while dropping GPU-heavy polish.
-   The backend selects this only on constrained hardware or sustained high pressure. */
-[data-performance="eco"] *,
-[data-performance="eco"] *::before,
-[data-performance="eco"] *::after {
+/* Constrained hardware does not animate at all. This follows the computer, not the moment: a
+   build that fills the CPU on a healthy computer must not make cards appear without their
+   entrance, or cut one off half way. See performance-mode.mjs. */
+[data-motion="still"] *,
+[data-motion="still"] *::before,
+[data-motion="still"] *::after {
   animation: none !important;
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
 }
+
+/* Adaptive fail-forward mode: retain every control and message while dropping GPU-heavy polish.
+   The app enters it on constrained hardware, or after the load has stayed high for a while. */
 
 [data-performance="eco"] .fx-scanlines {
   display: none !important;
@@ -5911,6 +6078,20 @@ button.attachment {
    means a long council never squeezes the conversation list below its own share. */
 .sidebar .agents.many { flex: 1 1 0; }
 .agent-list.scrolls { max-height: none; }
+/* The council's two groups. Each divider is a labelled rule; the local one carries the switch
+   for every local AI at once. */
+.council-divider { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; margin-top: 2px; font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.council-divider::after { content: ""; flex: 1 1 12px; order: 1; height: 1px; background: var(--border); }
+.council-divider-label { font-weight: 600; white-space: nowrap; }
+.council-divider-status { letter-spacing: 0; text-transform: none; white-space: nowrap; }
+.council-divider-actions { display: inline-flex; gap: 4px; order: 2; }
+.council-power { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; background: transparent; font: inherit; font-size: 10.5px; font-weight: 600; line-height: 1.4; letter-spacing: 0; text-transform: none; white-space: nowrap; cursor: pointer; }
+.council-power-on { color: #2e9d4f; background: color-mix(in srgb, #2e9d4f 12%, transparent); }
+.council-power-on:hover:not(:disabled) { background: #2e9d4f; color: #fff; }
+.council-power-off { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.council-power-off:hover:not(:disabled) { background: var(--danger); color: #fff; }
+.council-power:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.council-power:disabled { opacity: 0.45; cursor: default; }
 .sidebar-foot { flex-shrink: 0; margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
 .sidebar-actions .btn { white-space: nowrap; }
 
@@ -6288,7 +6469,7 @@ button.attachment {
   transform: translateY(-3px);
   transition: none;
 }
-[data-effects="on"]:not([data-performance="eco"]) .request-tray-expansion {
+[data-effects="on"]:not([data-motion="still"]) .request-tray-expansion {
   transition: grid-template-rows 280ms cubic-bezier(.2, .8, .2, 1), opacity 170ms ease, transform 240ms ease;
 }
 .request-tray-expansion[data-open="true"] {
@@ -6340,7 +6521,12 @@ button.attachment {
 .btn.small.autorun-off { border-color: #d92d20; color: #f04438; }
 .btn.small.autorun-off:hover { background: rgba(217, 45, 32, 0.12); }
 .autorun-overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); }
-.autorun-dialog { max-width: 540px; margin: 16px; padding: 20px 22px; border-radius: 10px; background: #1f1f1f; color: #f5f5f5; border: 2px solid #d92d20; }
+.autorun-root { position: relative; display: flex; max-width: 540px; margin: 16px; }
+/* Asked from the composer's Auto-run button: the box sits with its right edge above the button's. */
+.autorun-overlay.from-button { align-items: flex-end; justify-content: flex-end; }
+.autorun-overlay.from-button > .autorun-root { width: min(540px, calc(100vw - 32px)); margin: 0 var(--autorun-right) var(--autorun-bottom) 16px; }
+.autorun-overlay.from-button .autorun-dialog { max-height: var(--autorun-room); overflow-y: auto; }
+.autorun-dialog { max-width: 540px; margin: 0; padding: 20px 22px; border-radius: 10px; background: #1f1f1f; color: #f5f5f5; border: 2px solid #d92d20; }
 .autorun-dialog h3 { margin: 0 0 10px; color: #f04438; }
 .autorun-buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
 /* The member name opens the same panel as hovering over its Council card. */
@@ -6522,11 +6708,15 @@ button.attachment {
 .collapsible-toolbar > .toolbar-handle { order: 1; }
 .collapsible-toolbar > .btn { transition: width 0.15s ease, max-width 0.15s ease, opacity 0.15s ease; }
 .collapsible-ask > .chip { white-space: nowrap; transition: max-width 0.15s ease, opacity 0.15s ease; }
+/* `has-on` is set where each strip is drawn, while one of its own buttons or chips is switched
+   on. It stands for `:has(> .btn.on)` and `:has(> .chip.on)`: with those two selectors the browser
+   worked out the style of the whole window again every time anything was added to or removed
+   from the chat, which cost more the longer the conversation and stalled its animations. */
 @media (hover: hover) {
-  .collapsible-toolbar:not(:hover):not(:focus-within):not(:has(> .btn.on)) > .btn {
+  .collapsible-toolbar:not(:hover):not(:focus-within):not(.has-on) > .btn {
     width: 0; min-width: 0; max-width: 0; padding: 0; border-width: 0; opacity: 0; overflow: hidden; flex: 0 0 0;
   }
-  .collapsible-ask:has(> .chip.on):not(:hover):not(:focus-within) > .chip:not(.on) {
+  .collapsible-ask.has-on:not(:hover):not(:focus-within) > .chip:not(.on) {
     max-width: 0; padding-inline: 0; border-width: 0; margin-right: -6px; opacity: 0; overflow: hidden;
   }
 }
@@ -7510,6 +7700,16 @@ button.attachment {
   left: 100%; bottom: 0; width: 8px; height: 1px; transform-origin: right;
   animation: chooser-link-side calc(var(--chooser-line-time) * 0.3) var(--chooser-line-ease) both;
 }
+/* The Auto-run warning opens the same way: out of a line that rises from its button. */
+[data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .autorun-dialog {
+  animation: chooser-line-up var(--chooser-line-time) var(--chooser-line-ease) backwards;
+}
+[data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .autorun-root.linked::before {
+  content: ""; position: absolute; pointer-events: none; background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+  right: calc(var(--autorun-link, 0px) + 1px); top: 100%; width: 1px; height: 8px; transform-origin: bottom;
+  animation: chooser-link-up calc(var(--chooser-line-time) * 0.3) var(--chooser-line-ease) both;
+}
 /* Netrunner snaps open in hard steps; Retro '84 glides like a neon tube warming up. */
 [data-theme="netrunner"] { --chooser-line-time: 260ms; --chooser-line-ease: steps(8, end); }
 [data-theme="retro84"] { --chooser-line-time: 380ms; --chooser-line-ease: cubic-bezier(0.3, 0.7, 0.2, 1); }
@@ -7522,7 +7722,9 @@ button.attachment {
 }
 @media (prefers-reduced-motion: reduce) {
   [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade) > .folder-panel,
-  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade)::before {
+  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) :is(.folder-root, .folder-cascade)::before,
+  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .autorun-dialog,
+  [data-effects="on"]:is([data-theme="netrunner"], [data-theme="retro84"]) .autorun-root.linked::before {
     animation: none;
   }
   .chat-card-expansion,
@@ -7542,6 +7744,14 @@ button.attachment {
   padding: 0.35rem 0.6rem;
   border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
   border-radius: 0.35rem;
+}
+
+/* A collapsed box shows that resting the mouse on it will open it. */
+@media (hover: hover) {
+  .command-disclosure:not([open]) > summary:hover {
+    border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+  }
 }
 
 .command-disclosure > summary:focus-visible {
@@ -7606,11 +7816,11 @@ button.attachment {
 .powershell-transfer-result[data-outcome="success"] { color: #4ade80; }
 .powershell-transfer-result[data-outcome="failed"] { color: var(--danger); }
 @media (prefers-reduced-motion: no-preference) {
-  [data-effects="on"]:not([data-performance="eco"]) .powershell-transfer[data-transfer-active="true"] > .powershell-transfer-line {
+  [data-effects="on"]:not([data-motion="still"]) .powershell-transfer[data-transfer-active="true"] > .powershell-transfer-line {
     animation: powershell-transfer-extend 440ms cubic-bezier(.22, .61, .36, 1) both,
       card-anchor-settle 180ms ease-out 440ms forwards;
   }
-  [data-effects="on"]:not([data-performance="eco"]) .powershell-transfer-expansion {
+  [data-effects="on"]:not([data-motion="still"]) .powershell-transfer-expansion {
     transition: grid-template-rows 360ms cubic-bezier(.25, .1, .25, 1), opacity 220ms ease-out;
   }
 }
@@ -7628,7 +7838,7 @@ button.attachment {
     overflow: clip;
     transition: none;
   }
-  [data-effects="on"]:not([data-performance="eco"]) .command-disclosure::details-content {
+  [data-effects="on"]:not([data-motion="still"]) .command-disclosure::details-content {
     transition: block-size 280ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease,
       content-visibility 280ms allow-discrete;
   }
@@ -7636,4 +7846,31 @@ button.attachment {
     block-size: auto;
     opacity: 1;
   }
+}
+
+/* A window an AI made asks to read live data (WindowBridge.tsx). It sits over the foot of
+   that window, so it is plain which window is asking. */
+.window-bridge-ask {
+  position: absolute;
+  z-index: 3;
+  inset: auto 8px 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel) 96%, transparent);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  font-size: 12px;
+}
+
+.window-bridge-ask > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.window-bridge-ask > button {
+  flex: none;
 }

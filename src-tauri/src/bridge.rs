@@ -366,9 +366,24 @@ pub fn format_outbound_notification(sender: &str, text: &str) -> String {
     }
 }
 
-/// Returns the standard path to `messaging.json` inside the application config directory.
+/// The chosen data folder, unless it is the normal one. Restarts set CONSILIUM_DATA to the normal
+/// folder too, so the variable being set does not by itself mean a separate profile.
+fn separate_profile(chosen: Option<PathBuf>, normal: Option<PathBuf>) -> Option<PathBuf> {
+    let chosen = chosen?;
+    let Some(normal) = normal else { return Some(chosen) };
+    let same = match (chosen.canonicalize(), normal.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => chosen == normal,
+    };
+    (!same).then_some(chosen)
+}
+
+/// Returns the standard path to `messaging.json` inside the application config directory. A separate
+/// profile keeps its own, so a trial copy never connects with the real messaging settings.
 pub fn config_path(base_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = base_dir {
+        dir.join("messaging.json")
+    } else if let Some(dir) = separate_profile(crate::data_override(), dirs::data_dir().map(|d| d.join(crate::IDENTIFIER))) {
         dir.join("messaging.json")
     } else {
         dirs::config_dir()
@@ -915,6 +930,19 @@ mod setup_tests {
             allowed_acis: vec![],
             auto_forward_decisions: true,
         }
+    }
+
+    #[test]
+    fn only_a_separate_profile_gets_its_own_messaging_settings() {
+        let root = std::env::temp_dir().join(format!("consilium-profile-{}", std::process::id()));
+        let (normal, trial) = (root.join("normal"), root.join("trial"));
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::create_dir_all(&trial).unwrap();
+        assert_eq!(separate_profile(None, Some(normal.clone())), None);
+        assert_eq!(separate_profile(Some(normal.clone()), Some(normal.clone())), None);
+        assert_eq!(separate_profile(Some(trial.join("..").join("normal")), Some(normal.clone())), None, "same folder, other spelling");
+        assert_eq!(separate_profile(Some(trial.clone()), Some(normal)), Some(trial));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

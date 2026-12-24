@@ -6,5 +6,7 @@ export const NETRUNNER_CONTENT_START_MS: number;
 export const NETRUNNER_REVEAL_ACTIVE_MS: number;
 export function netrunnerNestedWritingDelay(order: number): number;
 export function commonWritingPrefix(shown: string, text: string): string;
-export function nextCardWritingFrame(shown: string, text: string): string;
+export function nextCardWritingFrame(shown: string, text: string, steps?: number): string;
+export function writingStepsDue(dueAt: number, now: number, stepMs?: number): number;
+export function advanceCardWriting(shown: string, text: string, dueAt: number, now: number): { shown: string; dueAt: number };
 export function cardWritingFrames(text: string): string[];

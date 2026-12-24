@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1023,6 +1023,9 @@ struct Inner {
     wake_dial: Notify,
     stress_test_lock: Arc<tokio::sync::Mutex<()>>,
     discovery: Mutex<Option<Arc<discovery::Discovery>>>,
+    local_addresses: Mutex<LocalAddressCache>,
+    #[cfg(test)]
+    test_discovery_hints: Mutex<Option<Vec<String>>>,
 }
 
 /// Progress is separate from the network session. Filing a chat can touch the filesystem and the
@@ -1190,6 +1193,9 @@ impl Link {
             wake_dial: Notify::new(),
             stress_test_lock: Arc::new(tokio::sync::Mutex::new(())),
             discovery: Mutex::new(None),
+            local_addresses: Mutex::new(LocalAddressCache::default()),
+            #[cfg(test)]
+            test_discovery_hints: Mutex::new(None),
         })))
     }
 
@@ -1284,9 +1290,18 @@ impl Link {
                 let t = token.clone();
                 tokio::spawn(async move { me.listen(listener, t).await });
                 if !cfg!(test) {
+                    // An IPv6-only socket leaves the IPv4 listener in charge of IPv4 on every OS.
+                    let ipv6 = bind_ipv6_listener(self.0.port).ok();
                     let mut discovery = self.0.discovery.lock().unwrap();
                     if !token.is_cancelled() {
-                        *discovery = discovery::Discovery::publish(self.0.port).ok().map(Arc::new);
+                        let v6 = ipv6.is_some();
+                        *self.0.local_addresses.lock().unwrap() = LocalAddressCache {
+                            ipv6: v6, snapshot: None,
+                        };
+                        if let Some(listener) = ipv6 {
+                            tokio::spawn(self.clone().listen(listener, token.clone()));
+                        }
+                        *discovery = discovery::Discovery::publish(self.0.port, v6).ok().map(Arc::new);
                     }
                 }
             }
@@ -1322,6 +1337,7 @@ impl Link {
         if let Some(discovery) = self.0.discovery.lock().unwrap().take() {
             discovery.stop();
         }
+        *self.0.local_addresses.lock().unwrap() = LocalAddressCache::default();
         for state in self.0.peers.lock().unwrap().values_mut() {
             state.tx = None;
             state.session_cancel = None;
@@ -1333,6 +1349,12 @@ impl Link {
 
     /// Automatic alerts use service discovery. A manual scan also checks for older peers.
     pub async fn discover(&self, include_legacy: bool) -> Result<Vec<String>, String> {
+        #[cfg(test)]
+        if !include_legacy {
+            if let Some(hints) = self.0.test_discovery_hints.lock().unwrap().clone() {
+                return Ok(hints);
+            }
+        }
         let discovery = self.0.discovery.lock().unwrap().clone();
         let announced = async {
             match discovery {
@@ -1546,6 +1568,17 @@ impl Link {
         (snap, answers)
     }
 
+    /// Capture ID, generation and queue depth together without building a UI status report.
+    pub(crate) fn connected_sessions(&self) -> Vec<(String, u64, usize)> {
+        let cfg = self.0.cfg.lock().unwrap();
+        let states = self.0.peers.lock().unwrap();
+        cfg.peers.iter().filter_map(|p| {
+            let state = states.get(&p.node_id)?;
+            state.tx.as_ref()?;
+            Some((p.node_id.clone(), state.generation, state.outbox.len()))
+        }).collect()
+    }
+
     pub(crate) fn connected_peer_ids(&self) -> Vec<String> {
         let cfg = self.0.cfg.lock().unwrap();
         let states = self.0.peers.lock().unwrap();
@@ -1616,7 +1649,21 @@ impl Link {
         }).collect()
     }
 
+    // A short snapshot coalesces UI reads and concurrent heartbeat writers. A handshake,
+    // explicit refresh or interface change check always samples the current adapters.
+    fn local_addrs(&self, fresh: bool) -> Vec<String> {
+        let port = self.0.port;
+        let mut out = self.0.local_addresses.lock().unwrap()
+            .get(Instant::now(), fresh, |ipv6| sample_local_ip_addrs(port, ipv6));
+        if let Some(endpoint) = crate::bluetooth::local_endpoint().filter(|a| bluetooth_address(a).is_some()) {
+            out.insert(0, endpoint);
+            out.truncate(8);
+        }
+        out
+    }
+
     pub fn status(&self) -> LinkStatus {
+        let addrs = self.local_addrs(false);
         let cfg = self.0.cfg.lock().unwrap().clone();
         let peers = self.0.peers.lock().unwrap();
         let pending = self.0.pending.lock().unwrap();
@@ -1628,7 +1675,7 @@ impl Link {
             node_id: cfg.node_id.clone(),
             name: cfg.name.clone(),
             port: self.0.port,
-            addrs: local_addrs(self.0.port),
+            addrs,
             pairing_code_expires_ms: pending
                 .as_ref()
                 .filter(|p| p.expires_ms > now_ms())
@@ -1716,7 +1763,9 @@ impl Link {
         self.save(&cfg)?;
         let mut states = self.0.peers.lock().unwrap();
         if let Some(mut s) = states.remove(node_id) {
-            if let Some(session) = s.session_cancel.take() { session.cancel(); }
+            if let Some(session) = s.session_cancel.take() {
+                session.cancel();
+            }
             s.tx = None;
         }
         self.persist_outbox(&states)
@@ -1730,10 +1779,10 @@ impl Link {
         } else {
             let addr = with_port(address, PORT);
             let parsed = addr.parse::<SocketAddr>().map_err(|e| format!("invalid address: {e}"))?;
-            if !route_ip_allowed(parsed.ip()) {
+            if !route_socket_allowed(parsed) {
                 return Err("only local LAN, direct cable/Bluetooth, or Tailscale addresses are allowed".into());
             }
-            addr
+            parsed.to_string()
         };
         let mut cfg = self.0.cfg.lock().unwrap();
         let peer = cfg
@@ -1791,7 +1840,7 @@ impl Link {
                         "build": crate::build_id::Build::this(),
                         "council": ai.council,
                         "read": ai.read,
-                        "addrs": local_addrs(self.0.port),
+                        "addrs": self.local_addrs(true),
                     }),
                     &key,
                 );
@@ -2784,13 +2833,13 @@ impl Link {
                     return Err("stale hello".into());
                 }
                 let their_nonce = h.get("nonce").and_then(Value::as_str).unwrap_or_default().to_string();
-                self.learn_addrs(&peer.node_id, h, from);
+                self.learn_addrs(&peer, h, from, false);
                 let (me, _) = self.me();
                 let mine = random_hex(16);
                 let reply = self.hello(&me, &key, &their_nonce, &mine)?;
                 let line = seal(&me, &key, &reply)?;
                 w.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
-                self.session(peer, key, r, w, route, evidence, None, token).await;
+                self.session(peer, key, r, w, route, evidence, None, token, None).await;
                 Ok(())
             }
             _ => Err("unexpected first frame".into()),
@@ -2844,11 +2893,13 @@ impl Link {
             }
             write_wire(&mut w, &Wire::PairConfirm { mac: hex(&confirm(&shared, &my_id, &their_id, &mine, &theirs)) })
                 .await?;
+            let mut route = from;
+            route.set_port(their_port);
             Ok(Peer {
                 key: hex(&link_key(&shared, &my_id, &their_id)),
                 node_id: their_id.clone(),
                 name: clean_name(&their_name),
-                addrs: vec![SocketAddr::new(from.ip(), their_port).to_string()],
+                addrs: vec![route.to_string()],
             })
         };
         // The whole exchange is bounded, so a connection that stalls halfway can't hold the code.
@@ -2921,22 +2972,21 @@ impl Link {
             now_ms(),
             PacketKind::Heartbeat,
             self.0.seq.fetch_add(1, Ordering::SeqCst),
-            json!({ "hello": { "challenge": challenge, "nonce": nonce, "name": name, "addrs": local_addrs(self.0.port) } }),
+            json!({ "hello": { "challenge": challenge, "nonce": nonce, "name": name, "addrs": self.local_addrs(true) } }),
             key,
         )
     }
 
-    fn learn_addrs(&self, node_id: &str, hello: &Value, observed: Option<SocketAddr>) {
+    fn learn_addrs(&self, peer: &Peer, hello: &Value, observed: Option<SocketAddr>, authenticated_dial: bool) {
+        let node_id = &peer.node_id;
         // Only the link port and any port the user paired through, on private-LAN or Tailscale
         // addresses: a paired computer can't point this one at arbitrary hosts or services.
         let mut ports = vec![PORT, self.0.port];
-        if let Some(p) = self.0.cfg.lock().unwrap().peers.iter().find(|p| p.node_id == node_id) {
-            ports.extend(p.addrs.iter().filter_map(|a| a.parse::<SocketAddr>().ok()).map(|a| a.port()));
-        }
+        ports.extend(peer.addrs.iter().filter_map(|a| a.parse::<SocketAddr>().ok()).map(|a| a.port()));
         // Never learn this machine's own interface addresses as a route to the peer (#1666).
         let own: Vec<_> = if_addrs::get_if_addrs().unwrap_or_default().into_iter()
             .filter(|i| !i.is_loopback()).map(|i| i.ip()).collect();
-        let ok = |a: &SocketAddr| ports.contains(&a.port()) && route_ip_allowed(a.ip()) && !own.contains(&a.ip());
+        let ok = |a: &SocketAddr| ports.contains(&a.port()) && route_socket_allowed(*a) && !own.contains(&a.ip());
         let mut addrs: Vec<String> = hello
             .get("addrs")
             .and_then(Value::as_array)
@@ -2945,17 +2995,31 @@ impl Link {
                     .or_else(|| s.parse::<SocketAddr>().ok().filter(&ok).map(|address| address.to_string()))
             }).take(8).collect())
             .unwrap_or_default();
-        if let (Some(obs), Some(first)) = (observed, addrs.first().and_then(|a| a.parse::<SocketAddr>().ok())) {
-            let seen = SocketAddr::new(obs.ip(), first.port());
-            if ok(&seen) && !addrs.contains(&seen.to_string()) {
-                addrs.insert(0, seen.to_string());
+        // Scope IDs belong to the announcing host. Use only the scope observed on
+        // this end of an authenticated connection, or supplied by local discovery.
+        let listen_port = addrs.iter().find_map(|a| a.parse::<SocketAddr>().ok().map(|a| a.port()));
+        addrs.retain(|a| !matches!(a.parse::<SocketAddr>(), Ok(SocketAddr::V6(v6)) if ipv6_link_local(*v6.ip())));
+        if let Some(obs) = observed {
+            let candidate = if authenticated_dial && ok(&obs) {
+                Some(obs)
+            } else {
+                listen_port.map(|port| {
+                    let mut seen = obs;
+                    seen.set_port(port);
+                    seen
+                })
+            };
+            if let Some(seen) = candidate.filter(|address| ok(address)) {
+                if !addrs.contains(&seen.to_string()) {
+                    addrs.insert(0, seen.to_string());
+                }
             }
         }
         if addrs.is_empty() {
             return;
         }
         let mut cfg = self.0.cfg.lock().unwrap();
-        if let Some(p) = cfg.peers.iter_mut().find(|p| p.node_id == node_id) {
+        if let Some(p) = cfg.peers.iter_mut().find(|p| &p.node_id == node_id && p.key == peer.key) {
             for old in p.addrs.clone() {
                 if !addrs.contains(&old) && addrs.len() < 12 && !old.parse::<SocketAddr>().is_ok_and(|a| own.contains(&a.ip())) {
                     addrs.push(old);
@@ -2973,6 +3037,13 @@ impl Link {
         let mut backoff: HashMap<String, (Duration, u64)> = HashMap::new();
         let mut pending_dials: HashMap<String, oneshot::Receiver<()>> = HashMap::new();
         let mut next_radio_recovery = Instant::now();
+        let mut route_offsets = HashMap::new();
+        let mut discovered = Vec::new();
+        let mut discovery_generation = 0_u64;
+        let mut pending_discovery: Option<(u64, oneshot::Receiver<Vec<String>>)> = None;
+        let mut next_discovery = tokio::time::Instant::now();
+        let mut next_interface_check = next_discovery;
+        let mut previous_interfaces: Option<Vec<String>> = None;
         loop {
             tokio::select! {
                 _ = token.cancelled() => return,
@@ -2996,17 +3067,91 @@ impl Link {
             pending_dials.retain(|_, dial| {
                 matches!(dial.try_recv(), Err(oneshot::error::TryRecvError::Empty))
             });
+            let offline = disconnected_saved_peer;
+            let now = tokio::time::Instant::now();
+
+            let mut completed_discovery = None;
+            if let Some((generation, scan)) = &mut pending_discovery {
+                match scan.try_recv() {
+                    Ok(hints) => {
+                        completed_discovery = Some((*generation, hints));
+                        pending_discovery = None;
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        pending_discovery = None;
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                }
+            }
+
+            if offline {
+                // Recheck interfaces before consuming any completed scan.
+                if now >= next_interface_check || completed_discovery.is_some() {
+                    let mut interfaces = self.local_addrs(true);
+                    interfaces.sort_unstable();
+                    interfaces.dedup();
+                    if previous_interfaces.as_ref().is_some_and(|old| old != &interfaces) {
+                        discovery_generation = discovery_generation.wrapping_add(1);
+                        discovered.clear();
+                        backoff.clear();
+                        route_offsets.clear();
+                        next_discovery = now;
+                    }
+                    previous_interfaces = Some(interfaces);
+                    next_interface_check = now + Duration::from_secs(2);
+                }
+            } else {
+                if previous_interfaces.take().is_some() {
+                    discovery_generation = discovery_generation.wrapping_add(1);
+                }
+                discovered.clear();
+                next_discovery = now;
+                next_interface_check = now;
+            }
+
+            if let Some((generation, mut hints)) = completed_discovery {
+                hints.sort_unstable();
+                hints.dedup();
+                if offline && generation == discovery_generation && discovered != hints {
+                    // Keep the next batch position: flapping hints must not pin retries
+                    // to the first twelve saved routes.
+                    discovered = hints;
+                    backoff.clear();
+                }
+            }
+
+            if offline && pending_discovery.is_none() && now >= next_discovery {
+                next_discovery = now + Duration::from_secs(10);
+                let (send, receive) = oneshot::channel();
+                pending_discovery = Some((discovery_generation, receive));
+                let link = self.clone();
+                let cancel = token.clone();
+                tokio::spawn(async move {
+                    let hints = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        result = link.discover(false) => result.unwrap_or_default(),
+                    };
+                    let _ = send.send(hints);
+                    link.0.wake_dial.notify_one();
+                });
+            }
+
+            route_offsets.retain(|id, _| peers.iter().any(|peer| &peer.node_id == id));
             for peer in peers {
                 let now = now_ms();
-                let (connected, down_since) = {
+                let (connected, down_since, generation) = {
                     let mut states = self.0.peers.lock().unwrap();
                     let s = states.entry(peer.node_id.clone()).or_default();
                     if s.tx.is_none() && s.down_since_ms == 0 {
                         s.down_since_ms = now;
                     }
-                    (s.tx.is_some(), s.down_since_ms)
+                    (s.tx.is_some(), s.down_since_ms, s.generation)
                 };
-                if connected || peer.addrs.is_empty() || pending_dials.contains_key(&peer.node_id) {
+                if connected {
+                    route_offsets.remove(&peer.node_id);
+                    continue;
+                }
+                if pending_dials.contains_key(&peer.node_id) {
                     continue;
                 }
                 // Freshly dropped links immediately clear accumulated backoff for instant failover.
@@ -3022,14 +3167,21 @@ impl Link {
                 if now < next_at {
                     continue;
                 }
+                let addrs = reconnect_routes(
+                    &peer.addrs,
+                    &discovered,
+                    route_offsets.entry(peer.node_id.clone()).or_default(),
+                );
+                if addrs.is_empty() {
+                    continue;
+                }
                 backoff.insert(peer.node_id.clone(), ((delay * 2).min(RETRY_MAX), now + delay.as_millis() as u64));
                 let (pending, done) = oneshot::channel();
                 pending_dials.insert(peer.node_id.clone(), done);
                 let me2 = self.clone();
                 let t = token.clone();
                 tokio::spawn(async move {
-                    let addrs = peer.addrs.clone();
-                    let _ = me2.dial_on(peer, &addrs, None, t, Some(pending)).await;
+                    let _ = me2.dial_on(peer, &addrs, None, t, Some((generation, pending))).await;
                 });
             }
             // A working session resets that computer's back-off.
@@ -3083,7 +3235,7 @@ impl Link {
         addrs: &[String],
         source: Option<IpAddr>,
         token: CancellationToken,
-        pending: Option<oneshot::Sender<()>>,
+        pending: Option<(u64, oneshot::Sender<()>)>,
     ) -> Result<(), String> {
         let key = peer_key(&peer)?;
         let mut remaining: Vec<_> = addrs.iter().take(12).cloned().collect();
@@ -3103,9 +3255,8 @@ impl Link {
             };
             match reply {
                 Ok(reply) => {
-                    drop(pending);
-                    self.learn_addrs(&peer.node_id, &reply, route.parse().ok());
-                    self.session(peer, key, r, w, route, evidence, Some(rtt), token).await;
+                    self.learn_addrs(&peer, &reply, route.parse().ok(), true);
+                    self.session(peer, key, r, w, route, evidence, Some(rtt), token, pending).await;
                     return Ok(());
                 }
                 Err(error) => {
@@ -3208,6 +3359,7 @@ impl Link {
         evidence: RouteEvidence,
         rtt_ms: Option<u64>,
         token: CancellationToken,
+        pending: Option<(u64, oneshot::Sender<()>)>,
     ) {
         let (me, _) = self.me();
         let local_addr = evidence.local_addr();
@@ -3219,14 +3371,16 @@ impl Link {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let token = token.child_token();
         let generation = {
-            // Authentication and session publication are separate. A repair may have replaced
-            // the key while the old handshake was still completing.
+            // Unpair and publication take these locks in the same order. A slow automatic
+            // dial must never replace an established session or resurrect a removed peer.
             let cfg = self.0.cfg.lock().unwrap();
-            if !cfg.peers.iter().any(|saved| saved.node_id == peer.node_id && saved.key == peer.key) {
+            let mut states = self.0.peers.lock().unwrap();
+            if token.is_cancelled() || !cfg.peers.iter().any(|p| p.node_id == peer.node_id && p.key == peer.key) {
                 return;
             }
-            let mut states = self.0.peers.lock().unwrap();
-            if token.is_cancelled() {
+            if pending.as_ref().is_some_and(|(expected, _)| {
+                states.get(&peer.node_id).is_none_or(|s| s.tx.is_some() || s.generation != *expected)
+            }) {
                 return;
             }
             let s = states.entry(peer.node_id.clone()).or_default();
@@ -3263,6 +3417,7 @@ impl Link {
             s.in_flight.clear();
             s.window_moved_ms = now_ms();
             s.fill_window(&me, &key, &tx);
+            drop(pending);
             s.generation
         };
         let current = |link: &Link| {
@@ -3299,6 +3454,7 @@ impl Link {
         };
         tokio::pin!(writer);
         let mut beat = tokio::time::interval(HEARTBEAT);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = token.cancelled() => break,
@@ -3352,7 +3508,7 @@ impl Link {
                             "conversation_cleanup_v1": true,
                             "council": ai.council,
                             "read": ai.read,
-                            "addrs": local_addrs(self.0.port),
+                            "addrs": self.local_addrs(false),
                         }),
                         &key,
                     );
@@ -3408,7 +3564,9 @@ impl Link {
                         s.record_ai_report(&packet.payload);
                     }
                     if packet.payload.get("addrs").is_some() {
-                        self.learn_addrs(from, &packet.payload, None);
+                        if let Some(peer) = self.peer(from).filter(|p| peer_key(p).is_ok_and(|k| k == key)) {
+                            self.learn_addrs(&peer, &packet.payload, None, false);
+                        }
                         if let Some(state) = self.0.peers.lock().unwrap().get_mut(from) {
                             state.route_updates = state.route_updates.wrapping_add(1);
                         }
@@ -3508,7 +3666,13 @@ async fn connect_with_source(endpoint: &str, source: Option<IpAddr>) -> std::io:
         .find(|target| target.is_ipv4() == source.is_ipv4())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no endpoint in the selected address family"))?;
     let socket = if source.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-    socket.bind(SocketAddr::new(source, 0))?;
+    let bind = match (source, target) {
+        (IpAddr::V6(source), SocketAddr::V6(target)) if ipv6_link_local(source) => {
+            SocketAddrV6::new(source, 0, 0, target.scope_id()).into()
+        }
+        _ => SocketAddr::new(source, 0),
+    };
+    socket.bind(bind)?;
     socket.connect(target).await
 }
 
@@ -3563,6 +3727,7 @@ fn route_kind(addr: &str) -> &'static str {
     match addr.parse::<SocketAddr>().map(|socket| socket.ip().to_canonical()) {
         Ok(ip) if ip.is_loopback() => "Loopback",
         Ok(std::net::IpAddr::V4(ip)) if ip.is_link_local() => "Link-local",
+        Ok(std::net::IpAddr::V6(ip)) if ipv6_link_local(ip) => "Link-local",
         Ok(std::net::IpAddr::V4(ip)) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64 => "Shared address space",
         Ok(_) => "IP route",
         Err(_) => "Unclassified endpoint",
@@ -3911,6 +4076,8 @@ fn random_hex(bytes: usize) -> String {
 fn with_port(addr: &str, port: u16) -> String {
     if addr.parse::<SocketAddr>().is_ok() {
         addr.to_string()
+    } else if let Some((ip, scope)) = parse_scoped_ipv6_host(addr.trim_matches(|c| c == '[' || c == ']')) {
+        SocketAddrV6::new(ip, port, 0, scope).to_string()
     } else if addr.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{addr}]:{port}")
     } else if addr.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
@@ -3918,6 +4085,12 @@ fn with_port(addr: &str, port: u16) -> String {
     } else {
         format!("{addr}:{port}")
     }
+}
+
+fn parse_scoped_ipv6_host(host: &str) -> Option<(Ipv6Addr, u32)> {
+    let (ip, scope) = host.rsplit_once('%')?;
+    let scope = scope.parse::<u32>().ok().filter(|scope| *scope != 0)?;
+    Some((ip.parse().ok()?, scope))
 }
 
 /// Looks for the PeerLink greeting on directly attached private IPv4 networks.
@@ -3942,14 +4115,14 @@ async fn discover_lan(port: u16) -> Result<Vec<String>, String> {
             }
             let candidate = Ipv4Addr::from(candidate);
             if (candidate.is_private() || candidate.is_link_local()) && route_ip_allowed(candidate.into()) && !own.contains(&candidate.into()) {
-                candidates.push((address.ip, SocketAddrV4::new(candidate, port)));
+                candidates.push((SocketAddrV4::new(address.ip, 0).into(), SocketAddrV4::new(candidate, port).into()));
             }
         }
     }
     Ok(verify_discovery_candidates(candidates).await)
 }
 
-async fn verify_discovery_candidates(mut candidates: Vec<(std::net::Ipv4Addr, std::net::SocketAddrV4)>) -> Vec<String> {
+async fn verify_discovery_candidates(mut candidates: Vec<(SocketAddr, SocketAddr)>) -> Vec<String> {
     candidates.sort_unstable();
     candidates.dedup();
     let mut found = std::collections::BTreeSet::new();
@@ -3960,9 +4133,9 @@ async fn verify_discovery_candidates(mut candidates: Vec<(std::net::Ipv4Addr, st
             let Some((source, target)) = candidates.next() else { break };
             tasks.spawn(async move {
                 tokio::time::timeout(Duration::from_millis(350), async move {
-                    let socket = TcpSocket::new_v4().ok()?;
-                    socket.bind(SocketAddr::new(source.into(), 0)).ok()?;
-                    let stream = socket.connect(target.into()).await.ok()?;
+                    let socket = if source.is_ipv4() { TcpSocket::new_v4().ok()? } else { TcpSocket::new_v6().ok()? };
+                    socket.bind(source).ok()?;
+                    let stream = socket.connect(target).await.ok()?;
                     peerlink_greeting(stream).await.then_some(target)
                 }).await.ok().flatten()
             });
@@ -3986,24 +4159,132 @@ async fn peerlink_greeting(stream: TcpStream) -> bool {
         if nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// Reachable IPv4 addresses. Tests advertise only loopback, matching their listeners.
-fn local_addrs(port: u16) -> Vec<String> {
-    let mut out: Vec<String> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| i.is_loopback() == cfg!(test))
-        .filter_map(|i| match i.ip() {
-            ip @ std::net::IpAddr::V4(_) if route_ip_allowed(ip) => Some(SocketAddr::new(ip, port).to_string()),
-            _ => None,
-        })
-        .collect();
-    out.sort();
-    out.dedup();
-    if let Some(endpoint) = crate::bluetooth::local_endpoint().filter(|endpoint| bluetooth_address(endpoint).is_some()) {
-        out.insert(0, endpoint);
+/// Keep saved routes and temporary discovery hints in bounded, rotating dial batches.
+/// Only the authenticated connection path may persist a discovered address.
+fn reconnect_routes(known: &[String], hints: &[String], offset: &mut usize) -> Vec<String> {
+    let mut routes = Vec::new();
+    for route in known.iter().chain(hints) {
+        if !routes.contains(route) {
+            routes.push(route.clone());
+        }
     }
-    out.truncate(8);
+    if routes.is_empty() {
+        *offset = 0;
+        return routes;
+    }
+
+    let start = *offset % routes.len();
+    let end = (start + 12).min(routes.len());
+    *offset = end % routes.len();
+    routes.drain(start..end).collect()
+}
+
+fn local_ip_endpoint(ip: IpAddr, interface_index: Option<u32>, port: u16) -> Option<(bool, String)> {
+    if !route_ip_allowed(ip) {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(ip) => Some((false, SocketAddr::new(ip.into(), port).to_string())),
+        IpAddr::V6(ip) => {
+            let scope = if ipv6_link_local(ip) { interface_index.filter(|index| *index != 0)? } else { 0 };
+            Some((true, SocketAddrV6::new(ip, port, 0, scope).to_string()))
+        }
+    }
+}
+
+fn bounded_ip_endpoints(mut ipv4: Vec<String>, mut ipv6: Vec<String>, limit: usize) -> Vec<String> {
+    ipv4.sort_unstable();
+    ipv4.dedup();
+    ipv6.sort_unstable();
+    ipv6.dedup();
+    let mut out = Vec::with_capacity(limit.min(ipv4.len() + ipv6.len()));
+    let mut index = 0;
+    while out.len() < limit && (index < ipv4.len() || index < ipv6.len()) {
+        if let Some(endpoint) = ipv4.get(index) {
+            out.push(endpoint.clone());
+        }
+        if out.len() < limit {
+            if let Some(endpoint) = ipv6.get(index) {
+                out.push(endpoint.clone());
+            }
+        }
+        index += 1;
+    }
     out
+}
+
+fn bind_ipv6_listener(port: u16) -> std::io::Result<TcpListener> {
+    // A child process being started briefly holds a copy of every open socket, so a port this app
+    // has just closed can stay busy for some milliseconds. Giving up at once would leave the link
+    // without IPv6 until its next restart.
+    let mut tries = 0;
+    loop {
+        match try_bind_ipv6_listener(port) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 15 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn try_bind_ipv6_listener(port: u16) -> std::io::Result<TcpListener> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+    socket.set_only_v6(true)?;
+    // std's IPv4 listener already does this on Unix. Without it, a restart fails to rebind while an
+    // earlier session sits in TIME_WAIT. Windows gives the option a different, unsafe meaning.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    let host = if cfg!(test) { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
+    socket.bind(&SocketAddr::from((host, port)).into())?;
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
+#[derive(Default)]
+struct LocalAddressCache {
+    ipv6: bool,
+    snapshot: Option<(Instant, Vec<String>)>,
+}
+
+impl LocalAddressCache {
+    fn get(&mut self, now: Instant, fresh: bool, sample: impl FnOnce(bool) -> Vec<String>) -> Vec<String> {
+        if !fresh {
+            if let Some((at, addresses)) = &self.snapshot {
+                if now.saturating_duration_since(*at) < Duration::from_secs(1) {
+                    return addresses.clone();
+                }
+            }
+        }
+        let addresses = sample(self.ipv6);
+        self.snapshot = Some((now, addresses.clone()));
+        addresses
+    }
+}
+
+/// Tests bind only the IPv4 loopback listener unless a test explicitly binds IPv6.
+fn sample_local_ip_addrs(port: u16, ipv6_enabled: bool) -> Vec<String> {
+    if cfg!(test) {
+        return vec![SocketAddr::from(([127, 0, 0, 1], port)).to_string()];
+    }
+    enumerate_local_ip_addrs(port, ipv6_enabled)
+}
+
+fn enumerate_local_ip_addrs(port: u16, ipv6_enabled: bool) -> Vec<String> {
+    let mut ipv4 = Vec::new();
+    let mut ipv6 = Vec::new();
+    for interface in if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter(|i| !i.is_loopback()) {
+        if let Some((is_ipv6, endpoint)) = local_ip_endpoint(interface.ip(), interface.index, port) {
+            if !is_ipv6 {
+                ipv4.push(endpoint);
+            } else if ipv6_enabled {
+                ipv6.push(endpoint);
+            }
+        }
+    }
+    bounded_ip_endpoints(ipv4, ipv6, 8)
 }
 
 fn computer_name() -> String {
@@ -4128,8 +4409,8 @@ fn repair_partial_line(file: &mut std::fs::File) -> Result<(), String> {
     Ok(())
 }
 
-/// Private LAN (10/8, 172.16/12, 192.168/16), Tailscale/CGNAT (100.64/10), IPv6 unique-local,
-/// or loopback. Public, multicast and unspecified addresses are refused.
+/// Private LAN (10/8, 172.16/12, 192.168/16), direct-link, Tailscale/CGNAT (100.64/10),
+/// IPv6 unique-local, or loopback. Public, multicast and unspecified addresses are refused.
 fn route_ip_allowed(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -4138,8 +4419,17 @@ fn route_ip_allowed(ip: std::net::IpAddr) -> bool {
             // network gets with no router handing out addresses (not the cloud metadata address).
             v4.is_private() || v4.is_loopback() || (v4.is_link_local() && o[2..] != [169, 254]) || (o[0] == 100 && (o[1] & 0xc0) == 64)
         }
-        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || ipv6_link_local(v6) || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
+}
+
+fn ipv6_link_local(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xffc0 == 0xfe80
+}
+
+fn route_socket_allowed(address: SocketAddr) -> bool {
+    route_ip_allowed(address.ip())
+        && !matches!(address, SocketAddr::V6(address) if ipv6_link_local(*address.ip()) && address.scope_id() == 0)
 }
 
 #[cfg(test)]
@@ -4156,6 +4446,118 @@ mod ai_probe_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "opt-in measurement using this computer's real network interfaces"]
+    fn measure_local_address_sampling() {
+        // Four status readers and four writers per second, plus two handshakes.
+        // Simulate time to give both passes the same TTL boundaries, even on a busy PC.
+        for cached in [false, true, true, false] {
+            let mut cache = LocalAddressCache { ipv6: true, snapshot: None };
+            let start = Instant::now();
+            let mut scans = 0;
+            for i in 0..160 {
+                let now = start + Duration::from_millis(i * 125);
+                let handshake = i == 45 || i == 117;
+                std::hint::black_box(cache.get(now, !cached || handshake, |ipv6| {
+                    scans += 1;
+                    enumerate_local_ip_addrs(PORT, ipv6)
+                }));
+            }
+            println!("cached={cached} reads=160 scans={scans} elapsed_us={}", start.elapsed().as_micros());
+            assert_eq!(scans, if cached { 21 } else { 160 });
+        }
+    }
+
+    #[test]
+    fn cache_preserves_scope_and_refreshes_on_handshake_and_expiry() {
+        let mut cache = LocalAddressCache { ipv6: true, snapshot: None };
+        let now = Instant::now();
+        let first = vec!["[fe80::1%7]:8470".to_string()];
+        let next = vec!["[fe80::2%12]:8470".to_string()];
+        assert_eq!(cache.get(now, false, |ipv6| { assert!(ipv6); first.clone() }), first);
+        for ms in 1..500 {
+            assert_eq!(cache.get(now + Duration::from_millis(ms), false, |_| panic!("duplicate scan")), first);
+        }
+        let fresh = now + Duration::from_millis(500);
+        assert_eq!(cache.get(fresh, true, |_| next.clone()), next);
+        assert_eq!(cache.get(fresh + Duration::from_millis(999), false, |_| panic!("early scan")), next);
+        assert!(cache.get(fresh + Duration::from_secs(1), false, |_| vec![]).is_empty());
+    }
+
+    #[test]
+    fn learning_a_link_local_address_uses_only_the_receiving_interface_scope() {
+        let dir = std::env::temp_dir().join(format!("link-scope-{}", uuid::Uuid::new_v4()));
+        let (host, _) = node(&dir, "host");
+        let (remote, _) = node(&dir, "remote");
+        trust_memory_pair(&host, &remote);
+        let peer = host.peer(&remote.me().0).unwrap();
+        let hello = json!({"addrs": ["[fe80::abcd%12]:8470"]});
+        host.learn_addrs(&peer, &hello, None, false);
+        assert!(host.peer(&peer.node_id).unwrap().addrs.is_empty());
+        host.learn_addrs(&peer, &hello, Some("[fe80::abcd%7]:51234".parse().unwrap()), false);
+        assert_eq!(host.peer(&peer.node_id).unwrap().addrs, vec!["[fe80::abcd%7]:8470"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn late_reconnect_cannot_replace_a_new_session_or_undo_unpair() {
+        let dir = std::env::temp_dir().join(format!("link-late-{}", uuid::Uuid::new_v4()));
+        let (host, _) = node(&dir, "host");
+        let (remote, _) = node(&dir, "remote");
+        trust_memory_pair(&host, &remote);
+        let peer = host.peer(&remote.me().0).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let live = CancellationToken::new();
+        host.0.peers.lock().unwrap().insert(peer.node_id.clone(), PeerState {
+            tx: Some(tx), generation: 2, session_cancel: Some(live.clone()), ..PeerState::default()
+        });
+        for removed in [false, true] {
+            if removed {
+                host.unpair(&peer.node_id).unwrap();
+                assert!(live.is_cancelled());
+            }
+            let (stream, _other) = tokio::io::duplex(256);
+            let stream: LinkStream = Box::new(stream);
+            let (read, write) = tokio::io::split(stream);
+            let evidence = memory_evidence("020000000002", "020000000001");
+            let (pending, _done) = oneshot::channel();
+            tokio::time::timeout(Duration::from_secs(2), host.session(
+                peer.clone(), peer_key(&peer).unwrap(), BufReader::new(read), write, evidence.remote_endpoint(),
+                evidence, None, CancellationToken::new(), Some((1, pending)),
+            )).await.unwrap();
+            assert_eq!(host.session_generation(&peer.node_id), (!removed).then_some(2));
+            assert_eq!(live.is_cancelled(), removed);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconnect_route_batches_cover_saved_and_discovered_addresses() {
+        let known: Vec<String> = (0..15).map(|n| format!("saved-{n}")).collect();
+        let mut hints: Vec<String> = (0..32).map(|n| format!("hint-{n}")).collect();
+        hints.push(known[0].clone());
+
+        let mut offset = 0;
+        let first = super::reconnect_routes(&known, &hints, &mut offset);
+        assert_eq!(first.len(), 12);
+        assert_eq!(&first[..], &known[..12]);
+
+        let second = super::reconnect_routes(&known, &hints, &mut offset);
+        assert_eq!(&second[..3], &known[12..]);
+        assert_eq!(second[3], hints[0]);
+
+        let mut seen: std::collections::HashSet<_> = first.into_iter().collect();
+        seen.extend(second);
+        for _ in 0..2 {
+            let batch = super::reconnect_routes(&known, &hints, &mut offset);
+            assert!(batch.len() <= 12);
+            seen.extend(batch);
+        }
+        assert_eq!(seen.len(), 47);
+        assert_eq!(offset, 0);
+        assert!(known.iter().chain(&hints).all(|route| seen.contains(route)));
+    }
+
     use super::*;
 
     #[test]
@@ -4226,6 +4628,43 @@ mod tests {
             server.write_all(format!("{greeting}\n").as_bytes()).await.unwrap();
             assert_eq!(peerlink_greeting(client).await, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn ipv6_listener_rebinds_after_a_recently_closed_session() {
+        use tokio::io::AsyncReadExt;
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("IPv6 loopback unavailable");
+            return;
+        }
+        let listener = bind_ipv6_listener(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        // The listening side closes first, which leaves its port in TIME_WAIT.
+        drop(server);
+        assert_eq!(client.read(&mut [0_u8; 1]).await.unwrap(), 0);
+        drop(client);
+        drop(listener);
+        bind_ipv6_listener(address.port()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_verifies_ipv6_peerlink_greetings() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("IPv6 loopback unavailable");
+            return;
+        }
+        let listener = bind_ipv6_listener(0).unwrap();
+        let target = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let greeting = serde_json::to_string(&Wire::Challenge { nonce: "a".repeat(32) }).unwrap();
+            stream.write_all(format!("{greeting}\n").as_bytes()).await.unwrap();
+        });
+        let source = "[::1]:0".parse().unwrap();
+        assert_eq!(verify_discovery_candidates(vec![(source, target)]).await, vec![target.to_string()]);
+        server.await.unwrap();
     }
 
     #[test]
@@ -4824,7 +5263,7 @@ mod tests {
         client.authenticate_route(&peer, &key, &mut read, &mut write).await.unwrap();
         let sender = client.clone();
         let sending = tokio::spawn(async move {
-            sender.session(peer, key, read, write, evidence.remote_endpoint(), evidence, None, token).await;
+            sender.session(peer, key, read, write, evidence.remote_endpoint(), evidence, None, token, None).await;
         });
         (receiving, sending)
     }
@@ -5167,7 +5606,7 @@ mod tests {
             // An earlier assertion dropping the sender is teardown, not an
             // independent fixture panic or a reason to publish a session.
             if paused.await.is_ok() {
-                owner.session(peer, key, BufReader::new(read), write, route, evidence, None, startup_token).await;
+                owner.session(peer, key, BufReader::new(read), write, route, evidence, None, startup_token, None).await;
             }
         });
         let native_token = running.child_token();
@@ -5347,6 +5786,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn authenticated_discovery_restores_a_peer_with_a_stale_saved_route() {
+        check_rediscovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_ipv6_discovery_delivers_chat_after_ipv4_loss() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("IPv6 loopback unavailable");
+            return;
+        }
+        check_rediscovery(true).await;
+    }
+
+    async fn check_rediscovery(ipv6: bool) {
+        let dir = std::env::temp_dir().join(format!("link-discovery-{}", uuid::Uuid::new_v4()));
+        let (host, received) = node(&dir, "host");
+        let (joiner, _) = node(&dir, "joiner");
+        let (host_id, host_name) = host.me();
+        let (joiner_id, joiner_name) = joiner.me();
+        let direct = if ipv6 {
+            format!("[::1]:{}", host.0.port)
+        } else {
+            format!("127.0.0.1:{}", host.0.port)
+        };
+        let stale = format!("127.0.0.2:{}", host.0.port);
+        let shared = hex(&random_test_key());
+
+        host.remember(Peer {
+            node_id: joiner_id,
+            name: joiner_name,
+            key: shared.clone(),
+            addrs: Vec::new(),
+        }).unwrap();
+        joiner.remember(Peer {
+            node_id: host_id.clone(),
+            name: host_name,
+            key: shared,
+            addrs: vec![stale],
+        }).unwrap();
+
+        host.start();
+        if ipv6 {
+            let listener = bind_ipv6_listener(host.0.port).unwrap();
+            let token = host.0.running.lock().unwrap().clone().unwrap();
+            tokio::spawn(host.clone().listen(listener, token));
+        }
+        joiner.start();
+
+        let id = joiner.send(PacketKind::Chat, json!({"text": "queued during discovery"})).unwrap();
+        assert_eq!(joiner.status().peers[0].queued, 1);
+
+        *joiner.0.test_discovery_hints.lock().unwrap() = Some(vec![direct.clone()]);
+        joiner.0.wake_dial.notify_one();
+
+        assert!(wait_for(|| {
+            joiner.status().peers.first().is_some_and(|peer| {
+                peer.connected && peer.route.as_deref() == Some(direct.as_str()) && peer.queued == 0
+            }) && received.lock().unwrap().iter().any(|packet| packet.id == id)
+        }).await);
+
+        let saved: LinkConfig = serde_json::from_slice(
+            &std::fs::read(&joiner.0.cfg_path).unwrap()
+        ).unwrap();
+        assert!(saved.peers.iter().find(|peer| peer.node_id == host_id)
+            .unwrap().addrs.contains(&direct));
+        assert_eq!(received.lock().unwrap().iter().filter(|packet| packet.id == id).count(), 1);
+
+        joiner.stop();
+        host.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn two_active_route_losses_redial_without_restarting_peerlink() {
         let dir = std::env::temp_dir().join(format!("link-live-failover-{}", uuid::Uuid::new_v4()));
@@ -5452,7 +5964,7 @@ mod tests {
         let running = tokio::spawn(async move {
             local.session(
                 peer, session_key, BufReader::new(read), write, evidence.remote_endpoint(),
-                evidence, None, session_token,
+                evidence, None, session_token, None,
             ).await
         });
         // Prove that a write has started, then leave that direction blocked.
@@ -5605,16 +6117,45 @@ mod tests {
         }
         assert_eq!(with_port("192.168.1.5", PORT), "192.168.1.5:8470");
         assert_eq!(with_port("pc.local:9000", PORT), "pc.local:9000");
+        assert_eq!(with_port("fe80::1%7", PORT), "[fe80::1%7]:8470");
     }
 
     #[test]
     fn routes_are_limited_to_private_networks() {
-        for ok in ["192.168.1.5", "10.0.0.2", "172.20.1.1", "100.101.102.103", "127.0.0.1", "169.254.1.1", "fd7a:115c::1"] {
+        for ok in ["192.168.1.5", "10.0.0.2", "172.20.1.1", "100.101.102.103", "127.0.0.1", "169.254.1.1", "fd7a:115c::1", "fe80::1"] {
             assert!(route_ip_allowed(ok.parse().unwrap()), "{ok}");
         }
         for bad in ["8.8.8.8", "169.254.169.254", "100.128.0.1", "0.0.0.0", "224.0.0.1", "2001:db8::1"] {
             assert!(!route_ip_allowed(bad.parse().unwrap()), "{bad}");
         }
+        assert!(route_socket_allowed("[fe80::1%7]:8470".parse().unwrap()));
+        assert!(!route_socket_allowed("[fe80::1]:8470".parse().unwrap()));
+    }
+
+    #[test]
+    fn local_ipv6_advertisements_are_scoped_and_not_starved_by_ipv4() {
+        assert_eq!(
+            local_ip_endpoint("fe80::20".parse().unwrap(), Some(7), PORT),
+            Some((true, "[fe80::20%7]:8470".into())),
+        );
+        assert_eq!(local_ip_endpoint("fe80::20".parse().unwrap(), None, PORT), None);
+        assert_eq!(
+            local_ip_endpoint("fd7a:115c::20".parse().unwrap(), Some(7), PORT),
+            Some((true, "[fd7a:115c::20]:8470".into())),
+        );
+        assert_eq!(
+            bounded_ip_endpoints(
+                (1..=8).map(|n| format!("192.168.1.{n}:8470")).collect(),
+                vec!["[fd7a:115c::20]:8470".into(), "[fe80::20%7]:8470".into()],
+                8,
+            ),
+            vec![
+                "192.168.1.1:8470", "[fd7a:115c::20]:8470",
+                "192.168.1.2:8470", "[fe80::20%7]:8470",
+                "192.168.1.3:8470", "192.168.1.4:8470",
+                "192.168.1.5:8470", "192.168.1.6:8470",
+            ],
+        );
     }
 
     #[test]

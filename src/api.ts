@@ -4,7 +4,7 @@ import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { demoApi } from "./demo";
+import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
 export interface CatalogTool {
@@ -464,6 +464,14 @@ export interface LocalPowerReport {
   available_mb: number;
   short_by_mb: number | null;
   top_apps: string[];
+  detail: string;
+}
+
+/** One local AI's result when the council's Local AIs divider turns them all on or off. */
+export interface LocalPowerOutcome {
+  id: string;
+  name: string;
+  state: "on" | "off" | "starting";
   detail: string;
 }
 
@@ -1060,12 +1068,15 @@ const appApi = {
   projectTree: (workspace: string | null, path?: string) => invoke<ProjectEntry[]>("project_tree", { workspace, path }),
   projectWorkspacePreview: (id: string, path: string, expectedWorkspace: string) =>
     invoke<ProjectWorkspacePreview>("project_workspace_preview", { id, path, expectedWorkspace }),
+  /** Copies an open file, as it is on disk, to the place chosen in the system dialog. */
+  projectWorkspaceExport: (id: string, path: string, expectedWorkspace: string, destination: string) =>
+    invoke<void>("project_workspace_export", { id, path, expectedWorkspace, destination }),
   projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
     invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
   projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
     invoke<string>("project_workspace_stage_html_draft", { id, path, content, expectedRoot, previewToken }),
-  projectWorkspaceReleaseHtmlDraft: (previewToken: string, nonce: string) =>
-    invoke<void>("project_workspace_release_html_draft", { previewToken, nonce }),
+  projectWorkspaceReleaseHtmlDraft: (previewToken: string, draftId: string) =>
+    invoke<void>("project_workspace_release_html_draft", { previewToken, draftId }),
   projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
   projectWorkspaceModuleGuard: (name: string) =>
@@ -1196,6 +1207,12 @@ const appApi = {
     invoke<LocalPowerReport>("local_power_on", { id, force, conversation: conversation ?? null }),
   localPowerOff: (id: string, conversation?: string | null) =>
     invoke<LocalPowerReport>("local_power_off", { id, conversation: conversation ?? null }),
+  /** Turns on every local AI in the council on this computer, the favourite first; one that fails is skipped. */
+  localPowerAllOn: (conversation?: string | null) =>
+    invoke<LocalPowerOutcome[]>("local_power_all_on", { conversation: conversation ?? null }),
+  /** Ends the local AIs' answers, turns them all off and stops their model servers, even ones already running. */
+  localPowerAllOff: (conversation?: string | null) =>
+    invoke<LocalPowerOutcome[]>("local_power_all_off", { conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
   probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
@@ -1361,17 +1378,17 @@ export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Prom
 }
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(() => undefined);
+  if (!IN_APP) return Promise.resolve(onDemoEvent(fn));
   return listen<ChatEvent>("consilium://event", (msg) => fn(msg.payload));
 }
 
 export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(() => undefined);
+  if (!IN_APP) return Promise.resolve(onDemoTurn(fn));
   return listen<TurnState>("consilium://turn", (msg) => fn(msg.payload));
 }
 
 export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(() => undefined);
+  if (!IN_APP) return Promise.resolve(onDemoActivity(fn));
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
 }
 

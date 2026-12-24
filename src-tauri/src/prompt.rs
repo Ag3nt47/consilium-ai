@@ -32,7 +32,8 @@ const MAX_WORKSPACE_DIFF_BYTES: usize = 12_000;
 const MAX_WORKSPACE_STATUS_BYTES: usize = 8_000;
 const LOCAL_WORKSPACE_DIFF_BYTES: usize = 2_000;
 const LOCAL_WORKSPACE_STATUS_BYTES: usize = 1_200;
-const GIT_COMMAND_TIMEOUT: Duration = Duration::from_millis(1_500);
+// The tests check what Git reports, not how fast a busy CI machine starts it.
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 20_000 } else { 1_500 });
 const PEER_STATUS_BYTES: usize = 64 * 1024;
 const MAX_UNTRACKED_PREFLIGHT_FILES: usize = 4;
 const MAX_UNTRACKED_PREFLIGHT_BYTES: u64 = 256 * 1024;
@@ -767,8 +768,24 @@ validated content. Use SVG for pictures, diagrams, and offline maps; Markdown fo
 and dashboards; and `link` with one HTTPS URL for an external website or live map. A link stays an offline card until \
 the human explicitly clicks Load live to embed it in a sandboxed chat frame, or Open website to use their browser.";
 
+/// How to draw a live status box above the chat (see `src/status-boxes.mjs`).
+pub(crate) const STATUS_BOX_GUIDANCE: &str = "\n\nStatus boxes: to keep live state in the human's view (a build, a download, a countdown, \
+a checklist, a few numbers, a choice), emit one closed `status` fence containing exactly one JSON object: \
+{\"id\":\"short-name\",\"title\":\"...\",\"state\":\"running|done|failed\",\"blocks\":[...]}. Lay it out yourself from up to 8 blocks: \
+{\"type\":\"bar\",\"label\":\"...\",\"percent\":72,\"note\":\"...\"}, {\"type\":\"timer\",\"label\":\"...\",\"left\":\"10 min\"} (or \
+\"until\" with an ISO time, or \"since\" to count up), {\"type\":\"steps\",\"items\":[{\"text\":\"...\",\"state\":\"done|doing|todo|failed\"}]}, \
+{\"type\":\"stats\",\"items\":[{\"label\":\"...\",\"value\":\"...\"}]}, {\"type\":\"spark\",\"label\":\"...\",\"values\":[1,2,3]}, \
+{\"type\":\"text\",\"text\":\"...\"} and {\"type\":\"buttons\",\"items\":[{\"label\":\"...\",\"say\":\"...\"}]}, whose `say` text is put in \
+the human's message box for them to send. Consilium draws the box in the app's theme, centred above the chat. Send the same \
+id again in a later message to update it, with state done or failed to finish it, or {\"id\":\"...\",\"close\":true} to remove \
+it. Show only what you measured: leave out a percentage or a time you do not know.";
+
 /// How to show a project file beside the chat (see `project_workspace`).
-pub(crate) const PROJECT_WORKSPACE_GUIDANCE: &str = "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. Opening the same path updates or joins its existing pane. After changing a file with your normal tools, put `WORKSPACE: update <project-relative path>` on its own line so the live pane reloads and credits the change to you. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. The human can edit HTML and Markdown/book files in place. Saves use the loaded file hash and show both versions when a newer revision is detected before replacement. Images/SVG and text/code files remain read-only. Do not put these directives inside a code fence.";
+/// How a window an AI wrote reads live Consilium data and sends something back
+/// (src/window-bridge.mjs). Kept to the message shapes: the page itself is the AI's to design.
+pub(crate) const WINDOW_BRIDGE_GUIDANCE: &str = "\n\nLive data in a window you make: an HTML file you open in the Project Workspace can talk to Consilium from its script with `parent.postMessage({ consilium: 1, ... }, \"*\")` and `addEventListener(\"message\", ...)`. `{ watch: [\"tasks\", \"ais\", \"running\", \"computer\"] }` sends `{ consilium: 1, topic, data }` now and whenever one changes; `{ id, ask: \"tasks\" }` answers once. `tasks` is the shared task list, `ais` is who is working on what, `running` is commands, checks and builds with a percentage when one is known, `computer` is processor and memory use. `{ id, task: { op: \"add\" | \"take\" | \"done\" | \"reopen\" | \"block\" | \"hand\" | \"priority\", task: \"#12\", ... } }` changes the task list, and `{ say: \"text\" }` puts text in the human's message box without sending it; both work only while the human is using your window. The human is asked once to allow a window to read. A window is sandboxed: it has no network, and a `<form>` cannot submit there, so use a button's click. Use this for a task board, a dashboard or a control panel instead of writing numbers into the file by hand.";
+
+pub(crate) const PROJECT_WORKSPACE_GUIDANCE: &str = "\n\nProject Workspace: to show a real project file beside chat, put `WORKSPACE: open <project-relative path> [as <title>]` on its own line. Opening the same path updates or joins its existing pane. After changing a file with your normal tools, put `WORKSPACE: update <project-relative path>` on its own line so the live pane reloads and credits the change to you. Use `WORKSPACE: close <project-relative path>` to close the pane without deleting the file. The human can edit HTML and Markdown/book files in place. Saves use the loaded file hash and show both versions when a newer revision is detected before replacement. Images/SVG and text/code files remain read-only. The same panes also show things that are not project files, for the human to use: `WORKSPACE: open https://<address> [as <title>]` shows a web page and `WORKSPACE: open map <latitude>,<longitude>[,<zoom>] [as <title>]` shows a map; you cannot see or act inside those. To make a window of your own (a tool, a game, a 3D view, a chart), write it as one self-contained HTML file in the project, with no network requests, and open it; any AI can then change that file and post `WORKSPACE: update`. Do not put these directives inside a code fence.";
 
 /// What an AI is told about its place in a discussion of several rounds; empty for a single answer.
 pub(crate) fn discussion_round(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
@@ -937,8 +954,10 @@ masks the output of a preceding step (such as a delete).",
         );
     }
     s.push_str(MATERIALS_GUIDANCE);
+    s.push_str(STATUS_BOX_GUIDANCE);
     if ctx.workspace.is_some() {
         s.push_str(PROJECT_WORKSPACE_GUIDANCE);
+        s.push_str(WINDOW_BRIDGE_GUIDANCE);
     }
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(
@@ -947,6 +966,10 @@ commands (PowerShell, cmd, shell, git, npm, builds, tests) with your own tools a
 command box only for an administrator command that has not been denied, or when your own tools failed for a reason \
 other than a policy or access denial.",
         );
+    }
+    // A local AI gets this only with a task it owns (see RealHost::reserve_work).
+    if !agents::is_local_id(me) {
+        s.push_str(crate::tasks::handoff::GUIDANCE);
     }
     if ctx.workspace.is_some() && matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
         s.push_str(
@@ -980,7 +1003,9 @@ use D: for Cargo targets when C: is tight; offload releases to the Mac).",
             "\n\nFor multi-step work, use your CLI's native task plan (update_plan, TodoWrite, or equivalent) when available, \
 with clear task labels, and update it when each step \
 finishes. Consilium shows these completed steps and the current task in its live progress box. Keep the plan accurate; \
-never invent a percentage or post repeated progress messages to the conversation.",
+never invent a percentage or post repeated progress messages to the conversation. To show a long build, download or timer \
+in that box, put `PROGRESS: <name> | <percent>% | <time> left` on its own line of a message you are sending anyway, \
+leaving out what you have not measured, and later `PROGRESS: <name> | done` or `| failed`.",
         );
     }
     s.push_str(
@@ -1486,6 +1511,11 @@ fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, usize) 
     )
 }
 
+/// True when a reply is just "IDLE" (a local AI has no assigned work it can do).
+pub fn is_idle(text: &str) -> bool {
+    text.trim().trim_end_matches('.').eq_ignore_ascii_case("idle")
+}
+
 /// True when a reply is just "PASS" (nothing to add in a discussion round).
 pub fn is_pass(text: &str) -> bool {
     text.trim().trim_end_matches('.').eq_ignore_ascii_case("pass")
@@ -1817,12 +1847,15 @@ mod tests {
         assert!(s.contains("Put slow commands (compiles, downloads) in their own separate blocks"));
         assert!(s.contains("Generative materials:") && s.contains("one closed `material` fence"));
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
+        assert!(s.contains("Status boxes:") && s.contains("one closed `status` fence") && s.contains("leave out a percentage or a time you do not know"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
+        assert!(s.contains("Live data in a window you make:") && s.contains("parent.postMessage({ consilium: 1"));
         assert!(s.contains("WORKSPACE: close <project-relative path>")
             && s.contains("Saves use the loaded file hash")
             && s.contains("text/code files remain read-only"));
         assert!(s.contains("use your CLI's native task plan"));
         assert!(s.contains("never invent a percentage or post repeated progress messages"));
+        assert!(s.contains("`PROGRESS: <name> | <percent>% | <time> left` on its own line"));
         assert!(s.contains("On a linked computer's conversation"));
         assert!(s.contains("Use `sudo` lines") && s.contains("Start-Process -Verb RunAs"));
     }
@@ -1846,6 +1879,35 @@ mod tests {
         assert!(OFFLINE_UPDATE_GUIDANCE.contains("Never push directly to `main`"));
         assert!(OFFLINE_UPDATE_GUIDANCE.contains("GitHub CI and independent review still gate the merge"));
         assert!(OFFLINE_UPDATE_GUIDANCE.contains("does not grant you hidden filesystem or GitHub authority"));
+    }
+
+    #[test]
+    fn handoff_format_is_in_cloud_instructions_and_left_out_of_local_ones() {
+        let members = vec!["gpt".to_string(), "qwencoder".to_string()];
+        let ctx = |access, workspace| Context {
+            members: &members,
+            workspace,
+            access,
+            memory: None,
+            read_attachments: false,
+            project_notes: None,
+        };
+        let skill = include_str!("../../docs/local-skills/kit-task-handoff.md");
+        let cloud = system("gpt", 1, 1, &ctx(Access::Unrestricted, Some("/tmp/consilium")));
+        for field in [
+            "HANDOFF #", "Workspace:", "Branch:", "Changed files:",
+            "Completed work:", "Remaining steps:", "Next command:",
+            "Verification command:", "Expected result:", "Blocker:",
+            "END HANDOFF",
+        ] {
+            assert!(cloud.contains(field), "cloud prompt missing {field}");
+            assert!(skill.contains(field), "handoff skill missing {field}");
+        }
+        // A local AI gets the format only with a task it owns (RealHost::reserve_work).
+        for (access, workspace) in [(Access::Read, Some("/tmp/consilium")), (Access::Chat, None)] {
+            let local = crate::local_focus::system("qwencoder", 1, 1, &ctx(access, workspace), None, "windows", true);
+            assert!(!local.contains("HANDOFF #"));
+        }
     }
 
     #[test]

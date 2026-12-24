@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { BridgedFrame } from "./WindowBridge";
 import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
 import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, stageScopedWorkspaceDraft, workspacePreviewUrl } from "./project-workspace-actions.mjs";
+import WorkspaceAddressPane from "./WorkspaceAddressPane";
 import WorkspaceMermaid from "./WorkspaceMermaid";
 import WorkspaceModel from "./WorkspaceModel";
 import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
@@ -19,7 +22,10 @@ import {
   resolveWorkspacePane,
   saveWorkspaceLayout,
   visibleWorkspacePanes,
+  workspaceAddressFromEntry,
   workspaceOverflowPanes,
+  workspacePaneLabel,
+  workspaceTarget,
   type WorkspaceLayout,
   type WorkspacePane,
 } from "./workspace-state.mjs";
@@ -83,13 +89,13 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
 }
 
 function previewDocument(preview: ProjectWorkspacePreview, content = preview.content): string | null {
-  // The browser demo can render synthetic HTML passively, without a native project token.
-  // Desktop HTML always uses the isolated custom protocol, including unsaved drafts.
-  if (preview.kind !== "markdown" && (preview.kind !== "html" || IN_APP)) return null;
+  // HTML is never drawn from its text in the app: desktop HTML always uses the isolated custom
+  // protocol, including unsaved drafts. The browser demo runs its own synthetic windows.
+  if (preview.kind !== "markdown") return null;
   const material: MaterialDocument = {
     version: 1,
     title: preview.name,
-    format: preview.kind === "html" ? "html" : "markdown",
+    format: "markdown",
     content,
     height: 640,
     filename: preview.name,
@@ -416,17 +422,24 @@ function WorkspacePreview({
             </section>
           )}
           {showPreview && !hidden && preview.kind === "html" && IN_APP && (htmlPreviewUrl ? (
-            <iframe
+            <BridgedFrame
               key={`${preview.path}:${preview.kind}`}
+              windowKey={`${conversation}:${pane.path}`}
               name="consilium-project-workspace-preview"
               title={`Live HTML preview: ${preview.name}`}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
               src={htmlPreviewUrl}
             />
           ) : (
             <div className="project-workspace-state" role="status">{htmlDraftError || "Updating HTML preview…"}</div>
           ))}
+          {showPreview && !hidden && preview.kind === "html" && !IN_APP && (
+            <BridgedFrame
+              key={`${preview.path}:${preview.kind}`}
+              windowKey={`${conversation}:${pane.path}`}
+              title={`Demo window: ${preview.name}`}
+              srcDoc={renderedDraft}
+            />
+          )}
           {showPreview && liveDocument && (
             <iframe
               key={`${preview.path}:${preview.kind}`}
@@ -444,12 +457,11 @@ function WorkspacePreview({
     <div className="project-workspace-preview" data-kind={preview.kind}>
       {error && <div className="project-workspace-stale" role="status">Preview refresh failed: {error}</div>}
       {linked && preview.kind === "html" && protocolPreviewUrl && (
-        <iframe
+        <BridgedFrame
           key={preview.revision}
+          windowKey={`${conversation}:${pane.path}`}
           name="consilium-project-workspace-preview"
           title={`Live project preview: ${preview.name}`}
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
           src={protocolPreviewUrl}
         />
       )}
@@ -479,7 +491,7 @@ function PaneCard({
   update,
 }: {
   conversation: string;
-  root: string;
+  root: string | null;
   pane: WorkspacePane;
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
@@ -489,8 +501,11 @@ function PaneCard({
 }) {
   const selected = layout.selected === pane.path;
   const maximized = layout.maximized === pane.path;
+  const target = workspaceTarget(pane.path);
+  const label = pane.title || workspacePaneLabel(pane.path);
   const [sharing, setSharing] = useState(false);
   const [shareNotice, setShareNotice] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const resolve = useCallback((requested: string, resolved: string) => {
     update((current) => resolveWorkspacePane(current, requested, resolved));
   }, [update]);
@@ -500,6 +515,26 @@ function PaneCard({
   const saved = useCallback((path: string, revision: string, changedAt: number) => {
     update((current) => recordWorkspaceRevision(current, path, revision, "human", changedAt));
   }, [update]);
+  const exportCopy = async (from: string) => {
+    const name = pane.path.split(/[\\/]/).pop() || label;
+    const extension = /\.([^.]+)$/.exec(name)?.[1];
+    setExporting(true);
+    setShareNotice(null);
+    try {
+      const destination = await saveDialog({
+        title: `Export ${name}`,
+        defaultPath: name,
+        filters: extension ? [{ name: `${extension.toUpperCase()} file`, extensions: [extension] }] : undefined,
+      });
+      if (!destination) return;
+      await api.projectWorkspaceExport(conversation, pane.path, from, destination);
+      setShareNotice(`Exported ${destination.split(/[\\/]/).pop()}`);
+    } catch (reason) {
+      setShareNotice(String(reason));
+    } finally {
+      setExporting(false);
+    }
+  };
   return (
     <article
       hidden={hidden}
@@ -508,8 +543,8 @@ function PaneCard({
     >
       <header>
         <div className="project-workspace-pane-title" title={pane.path}>
-          <b>{pane.title || pane.path.split("/").pop()}</b>
-          <small>{pane.path}</small>
+          <b>{label}</b>
+          {target.kind === "file" && <small>{pane.path}</small>}
           {pane.lastActor && (
             <small className="project-workspace-change" title={pane.lastChangedAt ? new Date(pane.lastChangedAt).toLocaleString() : undefined}>
               Changed by {ownerName(pane.lastActor, agents)} {changeTime(pane.lastChangedAt)}
@@ -526,7 +561,16 @@ function PaneCard({
           {pane.owners.length > 1 && <em>shared</em>}
         </div>
         <div className="project-workspace-pane-actions">
-          {!pane.path.startsWith("@linked/") && (
+          {IN_APP && root && target.kind === "file" && (
+            <button type="button" className="link" disabled={exporting}
+              title="Save a copy of this file somewhere else. Unsaved edits are not included."
+              aria-label={`Export a copy of ${pane.path}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                void exportCopy(root);
+              }}>{exporting ? "Exporting…" : "Export"}</button>
+          )}
+          {root && target.kind === "file" && !pane.path.startsWith("@linked/") && (
             <button type="button" className="link" disabled={sharing}
               title="Share this bounded file bundle with linked computers"
               aria-label={`Share ${pane.path} with linked computers`}
@@ -556,16 +600,22 @@ function PaneCard({
             onClick={(event) => { event.stopPropagation(); update((current) => closeWorkspacePane(current, pane.path)); }}>×</button>
         </div>
       </header>
-      <WorkspacePreview
-        conversation={conversation}
-        root={root}
-        pane={pane}
-        eco={eco}
-        hidden={hidden}
-        onResolved={resolve}
-        onObserved={observe}
-        onSaved={saved}
-      />
+      {target.kind !== "file" ? (
+        <WorkspaceAddressPane target={target} title={label} hidden={hidden} />
+      ) : root ? (
+        <WorkspacePreview
+          conversation={conversation}
+          root={root}
+          pane={pane}
+          eco={eco}
+          hidden={hidden}
+          onResolved={resolve}
+          onObserved={observe}
+          onSaved={saved}
+        />
+      ) : (
+        <p className="project-workspace-needs-folder">This file needs the conversation's project folder. Choose one for this conversation to show it.</p>
+      )}
     </article>
   );
 }
@@ -581,7 +631,7 @@ export function ProjectWorkspacePanel({
   openFile,
 }: {
   conversation: string;
-  root: string;
+  root: string | null;
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
   eco: boolean;
@@ -592,16 +642,41 @@ export function ProjectWorkspacePanel({
   const visible = visibleWorkspacePanes(layout);
   const visiblePaths = new Set(visible.map((pane) => pane.path));
   const overflow = workspaceOverflowPanes(layout);
+  const [entry, setEntry] = useState("");
+  const [entryError, setEntryError] = useState(false);
+  const openEntry = () => {
+    const address = workspaceAddressFromEntry(entry);
+    setEntryError(!address);
+    if (!address) return;
+    update((current) => openWorkspacePane(current, address, "human"));
+    setEntry("");
+  };
   return (
     <section className="project-workspace" aria-label="Project Workspace" hidden={hidden}>
       <header className="project-workspace-head">
         <div>
           <strong>Project Workspace</strong>
-          <small title={root}>{root.split(/[\\/]/).filter(Boolean).pop()}</small>
+          {root && <small title={root}>{root.split(/[\\/]/).filter(Boolean).pop()}</small>}
         </div>
-        <span className="project-workspace-live"><i /> {eco ? "Eco live" : "Live"}</span>
-        <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>
-        <button type="button" className="btn small-btn" onClick={() => update((current) => ({ ...current, chatOnly: true }))}>
+        <form className="project-workspace-address-entry" onSubmit={(event) => { event.preventDefault(); openEntry(); }}>
+          <input
+            type="text"
+            value={entry}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            aria-label="Web address or map point to open"
+            aria-invalid={entryError}
+            placeholder="Web address, or map 48.85, 2.35"
+            onChange={(event) => { setEntry(event.target.value); setEntryError(false); }}
+          />
+          <button type="submit" className="btn small-btn" disabled={!entry.trim()}>Open</button>
+          {entryError && <small role="alert">Enter a secure web address (https) or map latitude, longitude.</small>}
+        </form>
+        {root && <span className="project-workspace-live"><i /> {eco ? "Eco live" : "Live"}</span>}
+        {root && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
+        <button type="button" className="btn small-btn"
+          onClick={() => update((current) => (current.panes.length ? { ...current, chatOnly: true } : { ...current, launcher: false }))}>
           Chat full width
         </button>
       </header>
@@ -610,9 +685,15 @@ export function ProjectWorkspacePanel({
           {overflow.map((pane) => (
             <button key={pane.path} type="button" role="tab" aria-selected={visible.some((item) => item.path === pane.path)}
               onClick={() => update((current) => ({ ...current, selected: pane.path, maximized: null }))}>
-              {pane.title || pane.path.split("/").pop()}
+              {pane.title || workspacePaneLabel(pane.path)}
             </button>
           ))}
+        </div>
+      )}
+      {layout.panes.length === 0 && (
+        <div className="project-workspace-empty-box">
+          <b>Nothing open yet</b>
+          <p>Type a web address or a map point above{root ? ", or open a project file" : ""}. AIs in this conversation can open things here too.</p>
         </div>
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`}>
