@@ -4,7 +4,8 @@
 
 - Local AIs are no longer told to ask you for permission. A command that needs approval already waits for it, and a decision they cannot make is handed to a cloud AI. Small models used to ask a question instead of doing the task.
 - Local AIs change a file by writing only the old and new lines. Consilium checks them against the file, puts back indentation the model dropped, and turns them into one ordinary command box, which still waits for Run, Auto-run or review as before. An edit that does not fit goes back to the model once with the reason. The files a request names are put into the local AI's prompt as they are now, so it no longer has to write a command to read them first.
-- A local AI's reply no longer opens with its own name tag, such as `[Phi]`, which small models copy from the transcript. A reply that opens with someone else's tag is left as it is, so it stays visible.
+- Consilium's own "running" box no longer appears over the chat. The list it showed is still kept, and the progress window in `docs/window-starters` shows it when you or an AI opens that window in the workspace. Status boxes an AI draws are not affected.
+- A local AI's reply no longer starts with its own name in brackets. Small models sometimes copy the chat's own labelling and open with `[Phi] …`; that tag is now removed, so the name is not shown twice. Anything else in brackets is left alone.
 - A third starter window, a progress view, sits beside the task board and the dashboard in `docs/window-starters`. Opened in the workspace it lists what is running, how far along each item is, about how long it has left and how long it has taken, with the times counting on between updates and a button that puts a question about an item in your message box. It is the replacement for the progress pill that was switched off in 0.3.89, made as a window an AI can change.
 
 ## 0.3.90

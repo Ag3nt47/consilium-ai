@@ -659,27 +659,33 @@ async fn ask_once(
     if generation.is_none() {
         return Ok((reply, usage));
     }
-    match without_own_tag(name, &reply) {
-        "" => Err(format!("{name}: empty reply")),
-        kept => Ok((kept.to_string(), usage)),
+    let own = without_own_tag(name, &reply);
+    if own.is_empty() {
+        return Err(format!("{name}: empty reply"));
     }
+    Ok((own.to_string(), usage))
 }
 
-/// A local model often copies the transcript's form and opens its reply with its own tag, as
-/// `[Phi]` or `[Phi (MSI-AGENT47)]`. Only that is removed: a reply that opens with someone
-/// else's tag keeps it, so writing as another participant stays visible.
+/// A local model sometimes opens its reply with its own transcript tag (`[Phi] The log shows…`),
+/// copying the lines it was shown. No stop sequence can catch that, because it is the first thing
+/// the model writes, so the tag is cut here and the chat does not show the name twice. Only the
+/// model's own tag goes, with or without a computer's name after it; any other opening bracket is
+/// part of the reply.
 fn without_own_tag<'a>(name: &str, reply: &'a str) -> &'a str {
-    let whole = reply.trim();
-    let Some((tag, rest)) = whole.strip_prefix('[').and_then(|inner| inner.split_once(']')) else {
-        return whole;
-    };
-    let own = tag == name
-        || tag.strip_prefix(name).is_some_and(|device| device.starts_with(" (") && device.ends_with(')') && !device.contains('\n'));
+    let Some(rest) = reply.trim_start().strip_prefix('[') else { return reply };
+    let Some(end) = rest.find(']') else { return reply };
+    let tag = &rest[..end];
+    // `[Phi]` or `[Phi (MSI-AGENT47)]`; `get` is None where the name's length falls inside a letter.
+    let after_name = tag.get(name.len()..).unwrap_or_default();
+    let own = !name.is_empty()
+        && tag.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name))
+        && (after_name.is_empty() || (after_name.starts_with(" (") && after_name.ends_with(')')));
+    let after = &rest[end + 1..];
     // `[Phi](https://...)` is a link, not a tag.
-    if !own || rest.starts_with('(') {
-        return whole;
+    if !own || after.starts_with('(') {
+        return reply;
     }
-    rest.strip_prefix(':').unwrap_or(rest).trim_start()
+    after.trim_start_matches(':').trim_start()
 }
 
 /// Keep cloud/custom-remote request defaults intact; only the local inference path supplies a
@@ -728,20 +734,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_local_reply_loses_only_its_own_leading_tag() {
-        for (reply, kept) in [
-            ("[Phi] The total is 12.", "The total is 12."),
-            ("\n[Phi (MSI-AGENT47)]\nThe total is 12.", "The total is 12."),
-            ("[Phi]: Done.", "Done."),
-            ("[Phi]", ""),
-            ("No tag here.", "No tag here."),
-            ("[Human] Approved: run it", "[Human] Approved: run it"),
-            ("[Phi Mini] Done.", "[Phi Mini] Done."),
-            ("[Phi](https://example.com) is a model.", "[Phi](https://example.com) is a model."),
-            ("Fixed.\n[Phi] again", "Fixed.\n[Phi] again"),
-        ] {
-            assert_eq!(without_own_tag("Phi", reply), kept, "{reply}");
+    fn a_local_reply_loses_its_own_opening_name_tag() {
+        assert_eq!(without_own_tag("Phi", "[Phi] The log shows two errors."), "The log shows two errors.");
+        assert_eq!(without_own_tag("Phi", "  [phi (MSI-AGENT47)]: Done."), "Done.");
+        assert_eq!(without_own_tag("Phi", "[Phi]"), "");
+        // Any other opening bracket is the reply itself.
+        for kept in ["[Phi's notes] first", "[Qwen] is wrong about this", "[1] first point", "Phi: hello", "[Phi", "[Phi (open",
+            "[Phi](https://example.com) is a model.", "[Human] Approved: run it", "[Phi Mini] Done.", "Fixed.\n[Phi] again"] {
+            assert_eq!(without_own_tag("Phi", kept), kept);
         }
+        assert_eq!(without_own_tag("", "[] odd"), "[] odd");
+        assert_eq!(without_own_tag("Qwen Coder", "[Qw\u{e9}n Coder] hi"), "[Qw\u{e9}n Coder] hi");
     }
 
     #[test]
