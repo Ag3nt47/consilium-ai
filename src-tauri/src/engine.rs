@@ -3350,7 +3350,12 @@ checking what it would remove (list the folder first), so everything else still 
                 },
                 None => None,
             };
-            let brief = focus.as_ref().map(crate::local_focus::Focus::brief).unwrap_or_default();
+            // The files the request names go in as they are now, so a small model can write the
+            // changed lines without first working out how to read them (see `local_edit`).
+            let brief = focus.as_ref().map(|focus| {
+                let files = ws_path.as_deref().map(|project| crate::local_edit::material(&focus.topic_as_written(), project, local_window));
+                format!("{}{}", files.unwrap_or_default(), focus.brief())
+            }).unwrap_or_default();
             let transcript = if local {
                 // The live status and the focus brief share the local context window, so budget for them too.
                 let budgeted = format!("{system}{live}{brief}");
@@ -3389,8 +3394,18 @@ checking what it would remove (list the folder first), so everything else still 
             .map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
             // A local model's reply that left the request goes back to it once, with the reason;
             // what it still gets wrong after that is held, never run.
+            let edit_box = |reply: &mut agents::AgentReply| {
+                let library = crate::skills::library_dir(&data);
+                match crate::local_edit::convert(&reply.text, ws_path.as_deref()?, &library, std::env::consts::OS)? {
+                    Ok(text) => {
+                        reply.text = text;
+                        None
+                    }
+                    Err(why) => Some(crate::local_focus::Drift::Misfit(why)),
+                }
+            };
             let reply = match (focus.as_ref(), reply) {
-                (Some(focus), Ok(first)) => match focus.review(&first.text) {
+                (Some(focus), Ok(mut first)) => match edit_box(&mut first).or_else(|| focus.review(&first.text)) {
                     Some(drift) => {
                         activity(agents::ActivitySignal {
                             kind: "thinking".into(),
@@ -3413,7 +3428,21 @@ checking what it would remove (list the folder first), so everything else still 
                             local_window,
                         )
                         .await;
-                        focus.settle(first, second)
+                        // Turned into a command box before `settle`, which holds what the mode and
+                        // the limits do not allow. An edit that still doesn't fit stays text.
+                        let mut misfit = None;
+                        let second = second.map(|mut second| {
+                            misfit = edit_box(&mut second);
+                            second
+                        });
+                        if second.is_err() {
+                            misfit = Some(drift);
+                        }
+                        let mut reply = focus.settle(first, second);
+                        if let (Ok(reply), Some(crate::local_focus::Drift::Misfit(why))) = (reply.as_mut(), misfit) {
+                            reply.text.push_str(&crate::local_edit::refused_note(&why));
+                        }
+                        reply
                     }
                     None => Ok(first),
                 },
@@ -3480,7 +3509,13 @@ checking what it would remove (list the folder first), so everything else still 
                                     chosen_model.as_deref(),
                                     local_window,
                                 )
-                                .await;
+                                .await
+                                .map(|mut second| {
+                                    if let Some(crate::local_focus::Drift::Misfit(why)) = edit_box(&mut second) {
+                                        second.text.push_str(&crate::local_edit::refused_note(&why));
+                                    }
+                                    second
+                                });
                                 // The fix the model answers with is posted under the note; with
                                 // no second answer, its report stands with "done" held back.
                                 focus.settle(first.clone(), second).map(|mut fixed| {
@@ -4195,6 +4230,45 @@ mod tests {
         assert_eq!(crate::store::requests_in(&reply.text), vec!["May I run `cargo test` for #4971?"]);
         let notes = engine.store.load(&conv).unwrap();
         assert_eq!(notes.iter().filter(|e| e.sender == council::CONSILIUM && e.text.contains("held 1 REQUEST(s)")).count(), 1);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_models_edit_is_checked_and_posted_as_a_command_box() {
+        let dir = std::env::temp_dir().join(format!("consilium-local-edit-turn-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/width.rs"), "struct Box {\n    width: u8,\n}\n").unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Width").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Change the width type in src/width.rs to usize").unwrap();
+        let good = "EDIT: src/width.rs\n<<<<<<< SEARCH\n    width: u8,\n=======\n    width: usize,\n>>>>>>> REPLACE";
+        let wrong = "EDIT: src/width.rs\n<<<<<<< SEARCH\n    height: u8,\n=======\n    height: usize,\n>>>>>>> REPLACE";
+        let boxes = |text: &str| crate::runcmd::fenced_blocks(text).iter().filter(|b| crate::runcmd::closed_native_shell_box(b)).count();
+
+        // The file is in the prompt, and the edit is posted as one command box, not run.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![good]).await;
+        assert!(prompts[0].1.contains("src/width.rs (the whole file)") && prompts[0].1.contains("    width: u8,"), "{}", prompts[0].1);
+        assert!(prompts[0].0.contains("<<<<<<< SEARCH"), "{}", prompts[0].0);
+        assert_eq!((prompts.len(), boxes(&reply.text)), (1, 1), "{}", reply.text);
+        assert!(reply.text.contains("edit-file") && !reply.text.contains("<<<<<<<"), "{}", reply.text);
+        assert!(std::fs::read_to_string(project.join("src/width.rs")).unwrap().contains("u8"));
+
+        // One that doesn't fit goes back once with the reason; a second miss is posted as text.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![wrong, good]).await;
+        assert!(prompts[1].1.contains("the old lines are not in `src/width.rs`"), "{}", prompts[1].1);
+        assert_eq!((prompts.len(), boxes(&reply.text)), (2, 1), "{}", reply.text);
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![wrong, wrong]).await;
+        assert_eq!((prompts.len(), boxes(&reply.text)), (2, 0), "{}", reply.text);
+        assert!(reply.text.contains("The EDIT above changed nothing"), "{}", reply.text);
+
+        // Plan mode holds an edit like any other change, also on the second try.
+        engine.config.set_local_mode(crate::local_focus::Mode::Plan).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "EditA", vec![good, good]).await;
+        assert_eq!((prompts.len(), boxes(&reply.text)), (2, 0), "{}", reply.text);
+        assert!(reply.text.contains("not run: this request is in plan mode"), "{}", reply.text);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

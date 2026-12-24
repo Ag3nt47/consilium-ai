@@ -6,7 +6,15 @@ Keywords: edit, change, replace, modify, fix, write file, create file, new file,
 Always: read the exact lines first (see `kit-find-code`), change one file per command box, then
 check with `git diff -- FILE`.
 
-## Replace exact text with the edit-file tool (first choice)
+## Write an EDIT (first choice for a local AI in Consilium)
+
+Your instructions show the format: the line `EDIT:` with the file's path, the old lines after
+SEARCH, the new lines before REPLACE. Write only that, with no command. Consilium finds the old
+lines in the file and posts the command that changes them.
+
+Copy the old lines exactly. One EDIT per message. For a new file, use a command box (below).
+
+## Replace exact text with the edit-file tool
 
 It comes with Consilium, needs no other program, and changes the file only when the text is
 found exactly once. The exact command for your computer, and what its answers mean, are in

@@ -680,10 +680,12 @@ fn without_own_tag<'a>(name: &str, reply: &'a str) -> &'a str {
     let own = !name.is_empty()
         && tag.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name))
         && (after_name.is_empty() || (after_name.starts_with(" (") && after_name.ends_with(')')));
-    if !own {
+    let after = &rest[end + 1..];
+    // `[Phi](https://...)` is a link, not a tag.
+    if !own || after.starts_with('(') {
         return reply;
     }
-    rest[end + 1..].trim_start_matches(':').trim_start()
+    after.trim_start_matches(':').trim_start()
 }
 
 /// Keep cloud/custom-remote request defaults intact; only the local inference path supplies a
@@ -737,7 +739,8 @@ mod tests {
         assert_eq!(without_own_tag("Phi", "  [phi (MSI-AGENT47)]: Done."), "Done.");
         assert_eq!(without_own_tag("Phi", "[Phi]"), "");
         // Any other opening bracket is the reply itself.
-        for kept in ["[Phi's notes] first", "[Qwen] is wrong about this", "[1] first point", "Phi: hello", "[Phi", "[Phi (open"] {
+        for kept in ["[Phi's notes] first", "[Qwen] is wrong about this", "[1] first point", "Phi: hello", "[Phi", "[Phi (open",
+            "[Phi](https://example.com) is a model.", "[Human] Approved: run it", "[Phi Mini] Done.", "Fixed.\n[Phi] again"] {
             assert_eq!(without_own_tag("Phi", kept), kept);
         }
         assert_eq!(without_own_tag("", "[] odd"), "[] odd");

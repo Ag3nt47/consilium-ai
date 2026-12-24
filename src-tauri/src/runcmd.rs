@@ -538,7 +538,7 @@ fn destroys_data(text: &str) -> bool {
 
 /// Whether a path names a file that usually holds keys or passwords. Templates that ship with a
 /// project (`.env.example`) and public keys do not.
-fn holds_keys(path: &str) -> bool {
+pub(crate) fn holds_keys(path: &str) -> bool {
     let path = path.trim_matches(['"', '\'']).replace('\\', "/");
     let name = path.rsplit('/').next().unwrap_or_default();
     if name.ends_with(".pub") || [".example", ".sample", ".template", ".dist", ".defaults"].iter().any(|end| name.ends_with(end)) {

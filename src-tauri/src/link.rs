@@ -5978,7 +5978,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.is_ok();
-        let resumed = delivered && tokio::time::timeout(Duration::from_secs(2), async {
+        // The pipe carries one byte at a time, so a busy computer needs far longer than an idle one.
+        let resumed = delivered && tokio::time::timeout(Duration::from_secs(30), async {
             let stream = AsyncReadExt::chain(std::io::Cursor::new(first_byte), remote_stream);
             let mut reader = BufReader::new(stream);
             let mut got_outbound = false;

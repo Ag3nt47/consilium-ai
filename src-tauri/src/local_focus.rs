@@ -158,6 +158,8 @@ pub enum Drift {
     Changing(String),
     /// In debug mode, it changes a file before anything has been seen to fail.
     Unreproduced(String),
+    /// Its EDIT (see `local_edit`) can't be applied to the file, for this reason.
+    Misfit(String),
 }
 
 impl Drift {
@@ -172,6 +174,7 @@ impl Drift {
             Drift::Rambling(_) => "It wrote a plan instead of working; asking for the first step",
             Drift::Echo => "It repeated its last message; asking for the next step",
             Drift::Changing(_) => "It tried to change something in plan mode; asking for the plan",
+            Drift::Misfit(_) => "Its edit did not fit the file; asking for it again",
             Drift::Unreproduced(_) => "It changed a file before reproducing the failure; asking for that first",
         }
     }
@@ -196,7 +199,7 @@ impl Drift {
             ),
             Drift::Looking(count) => (
                 format!("It only looks around again, and that makes {count} read-only commands for this request with nothing changed and nothing answered."),
-                "You have enough. Make the change in one command box, or give your answer in text. If something is truly missing, say exactly what in one sentence instead of running another command.".to_string(),
+                "You have enough. Make the change with one EDIT, or give your answer in text. If something is truly missing, say exactly what in one sentence instead of running another command.".to_string(),
             ),
             Drift::Asking(count) => (
                 if *count > 1 {
@@ -208,7 +211,7 @@ impl Drift {
             ),
             Drift::Rambling(words) => (
                 format!("It is about {words} words of plan and explanation, and it changes nothing."),
-                "Do the first step now: one command box, with at most two lines of text. If the request only asks for text, give that text and nothing around it. If the request needs something you cannot do here, write one line starting BEYOND: that says what it needs.".to_string(),
+                "Do the first step now: one EDIT or one command box, with at most two lines of text. If the request only asks for text, give that text and nothing around it. If the request needs something you cannot do here, write one line starting BEYOND: that says what it needs.".to_string(),
             ),
             Drift::Echo => (
                 "It says the same as a message you already sent for this request.".to_string(),
@@ -217,6 +220,10 @@ impl Drift {
             Drift::Changing(command) => (
                 format!("This request is in plan mode, which is read-only, and `{command}` changes, builds or runs something."),
                 "Post only commands that read. Then answer in text with the plan: the files to change, what changes in each, and the command that will show it works.".to_string(),
+            ),
+            Drift::Misfit(why) => (
+                format!("Its EDIT was not applied: {why}."),
+                "Nothing was changed. Correct that one thing and write the EDIT again.".to_string(),
             ),
             Drift::Unreproduced(command) => (
                 format!("This request is in debug mode and `{command}` changes a file before anything has been seen to fail."),
@@ -428,6 +435,11 @@ impl Focus {
         format!("{} {}", self.task, self.earlier.as_deref().unwrap_or_default()).to_lowercase()
     }
 
+    /// The same with its capitals, for finding the files it names.
+    pub fn topic_as_written(&self) -> String {
+        format!("{} {}", self.task, self.earlier.as_deref().unwrap_or_default())
+    }
+
     /// A local assignment naming an existing task should keep that board scope through automatic
     /// continuation. General backlog assignments still use the whole eligible backlog.
     pub fn explicit_task_numbers(&self) -> HashSet<u32> {
@@ -455,7 +467,7 @@ impl Focus {
     /// changed, built or tested something since the checks last passed, and now marks a task
     /// done or writes a report with no command in it.
     pub fn reports_finished(&self, reply: &str) -> bool {
-        if !self.can_act || !self.acted || self.checked_clean || self.mode == Mode::Plan || says_beyond(reply) {
+        if !self.can_act || !self.acted || self.checked_clean || self.mode == Mode::Plan || says_beyond(reply) || crate::local_edit::refused(reply) {
             return false;
         }
         let done = crate::tasks::task_lines(reply).iter().any(|op| matches!(op, crate::tasks::Op::Done { .. }));
@@ -637,7 +649,7 @@ be run until something has been seen to fail.",
             "\n- Decide small details yourself and say in one line what you chose. Don't ask for permission: a command that needs approval waits for it by itself.",
         );
         if self.can_act {
-            s.push_str("\n- One step per message: one command box, or the finished answer.");
+            s.push_str("\n- One step per message: one EDIT, one command box, or the finished answer.");
         }
         if self.continuing() {
             s.push_str("\n- If it needs something you cannot do here, don't keep trying: write one line starting BEYOND: that says what it needs, and go on to the next task.");
@@ -1731,11 +1743,13 @@ post one command alone in a ```{shell} box. It runs there {runs} and its output 
 A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
 - Read the exact file path when it is supplied (use {read}). Search narrowly only when the file cannot be found. Never survey the whole project.\n\
 - Wait for each command receipt. Never repeat a denied box or copy examples; reuse completed output. Rerun tests only after a change or new request.\n\
-- Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
+{edit}\
+- After a change, run the build or test that covers it. \
 Fix what fails before saying it is done.\n\
 - Verify the actual repository, current branch and worktree owner before switching or creating a branch. Commit only on your own branch for the real task; never switch another AI's dirty worktree. Leave pushing and merging to the human \
 or an AI with tools.\n\
-- Risky, Git-publishing, branch-switching, install and administrator commands wait for review."
+- Risky, Git-publishing, branch-switching, install and administrator commands wait for review.",
+                edit = crate::local_edit::GUIDANCE,
             ));
             if auto_run {
                 s.push_str(
