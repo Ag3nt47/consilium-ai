@@ -131,7 +131,7 @@ test("only the web pane may run a page with its own origin, and it can never tak
     assert.ok(!sandbox.includes(refused), refused);
   }
   assert.match(pane, /referrerPolicy="no-referrer"/);
-  assert.match(pane, /\{!hidden && \(\s*<iframe/, "a hidden pane's page is not kept running");
+  assert.match(pane, /\{!hidden && <WebPageView[^\n]*fallback=\{frame\} \/>\}/, "a hidden pane's page is not kept running");
 });
 
 test("AIs are told how to open a web page, a map and a window of their own, and what they cannot do", async () => {
@@ -145,4 +145,29 @@ test("AIs are told how to open a web page, a map and a window of their own, and 
   for (const example of ["https://example.com/a", "map 48.85,2.35", "map 48.85,2.35,14"]) {
     assert.ok(normalizeWorkspacePath(example), `${example} must open as the guidance says`);
   }
+});
+
+test("a web page's own view is drawn only where nothing of Consilium's is in front of it", async () => {
+  const { webPanePlace } = await import("../src/web-pane-place.mjs");
+  const window = { width: 1000, height: 700 };
+  const rect = { left: 400, top: 100, width: 500, height: 400 };
+  assert.deepEqual(webPanePlace(rect, window, () => true), { x: 400, y: 100, width: 500, height: 400, viewport: 1000 });
+  // A menu 80 px square anywhere over the pane hides the page.
+  for (const [left, top] of [[400, 100], [610, 250], [820, 420]]) {
+    const menu = (x, y) => x >= left && x <= left + 80 && y >= top && y <= top + 80;
+    assert.equal(webPanePlace(rect, window, (x, y) => !menu(x, y)), null, `${left},${top}`);
+  }
+  assert.equal(webPanePlace({ ...rect, top: 400 }, window, () => true), null, "partly below the window");
+  assert.equal(webPanePlace({ ...rect, left: -50 }, window, () => true), null, "partly off the side");
+  assert.equal(webPanePlace({ ...rect, width: 0 }, window, () => true), null, "chat at full width");
+});
+
+test("a pane says what happened to a download, and never at unreadable length", async () => {
+  const { webPaneNotice } = await import("../src/web-pane-place.mjs");
+  assert.equal(webPaneNotice("download", "a.zip"), "Downloading a.zip. Choose where to save it.");
+  assert.equal(webPaneNotice("saved", "/tmp/a.zip"), "Saved to /tmp/a.zip");
+  assert.match(webPaneNotice("download-cancelled", "a.zip"), /cancelled/);
+  assert.match(webPaneNotice("download-failed", "a.zip: the download did not finish"), /^Not downloaded/);
+  assert.match(webPaneNotice("blocked", "http://example.com/"), /blocked an address/);
+  assert.ok(webPaneNotice("blocked", `https://example.com/${"a".repeat(5000)}`).length < 300);
 });

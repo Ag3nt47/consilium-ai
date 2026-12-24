@@ -174,7 +174,7 @@ pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Ac
 
 #[cfg(target_os = "macos")]
 pub async fn perform(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     action: Action,
     requester: String,
 ) -> Result<String, String> {
@@ -240,7 +240,7 @@ pub use windows::perform;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub async fn perform(
-    _window: tauri::WebviewWindow,
+    _window: tauri::Window,
     _action: Action,
     _requester: String,
 ) -> Result<String, String> {

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  ACTION_PREFIX, CHANGE_ACTION, WIDGET_TYPES, actionEvent, actionLine, chartCsv, createActionRouter, indexWidgets,
+  ACTION_PREFIX, CHANGE_ACTION, WIDGET_TYPES, actionEvent, actionLine, cardRef, chartCsv, createActionRouter, indexWidgets,
+  isReplaced,
   isWidgetLanguage, parseWidget, readActionLine, widgetFallback, widgetText,
   tableCsv,
 } from "../src/genui.mjs";
@@ -18,7 +19,11 @@ const widget = (type, data, more) => {
   return parsed.widget;
 };
 const fence = (source) => "```widget\n" + source + "\n```";
-const message = (id, sender, text, ts = 1) => ({ id, sender, kind: "message", text, ts });
+const message = (id, sender, text, ts = 1, more = {}) => ({ id, sender, kind: "message", text, ts, ...more });
+const CLAUDE = { sender: "claude" };
+/** The card as it stands in message `id`. */
+const inMessage = (made, id = "e1") => cardRef({ id }, made);
+const none = () => ({ latest: new Map(), newest: new Map(), sent: new Map() });
 
 const GOOD = {
   chart: { kind: "line", unit: "ms", series: [{ name: "p50", points: [[1, 20], [2, 24], [3, 19]] }] },
@@ -116,16 +121,17 @@ test("a category chart keeps gaps and exports its numbers as CSV", () => {
 
 test("an action is typed, names its widget and version, and reads back from its line", () => {
   const gate = widget("approval", GOOD.approval);
-  assert.equal(actionEvent(gate, "delete_everything"), null, "a type sends only the actions it lists");
-  assert.equal(actionEvent(widget("chart", GOOD.chart), "approve_once"), null);
-  const event = actionEvent(gate, "approve_once");
-  assert.deepEqual({ ...event, key: undefined }, { widget_id: "w1", version: 1, action: "approve_once", payload: {}, key: undefined });
+  assert.equal(actionEvent(gate, inMessage(gate), "delete_everything"), null, "a type sends only the actions it lists");
+  assert.equal(actionEvent(widget("chart", GOOD.chart), inMessage(widget("chart", GOOD.chart)), "approve_once"), null);
+  const event = actionEvent(gate, inMessage(gate), "approve_once");
+  assert.deepEqual({ ...event, key: undefined }, { widget_id: "w1", version: 1, action: "approve_once", card: inMessage(gate), payload: {}, key: undefined });
   const line = actionLine(event);
   assert.ok(line.startsWith(`${ACTION_PREFIX} {`) && !line.includes("\n"));
-  assert.deepEqual(readActionLine(`Sure.\n${line}`), event);
+  assert.deepEqual(readActionLine(line), event);
+  assert.equal(readActionLine(`Sure.\n${line}`), null, "an action is the whole message or it is not one");
   // The same payload is the same action whatever order its keys were written in.
   const tree = widget("tree", GOOD.tree);
-  assert.equal(actionEvent(tree, "retry_task", { node: "a", why: "flaky" }).key, actionEvent(tree, "retry_task", { why: "flaky", node: "a" }).key);
+  assert.equal(actionEvent(tree, inMessage(tree), "retry_task", { node: "a", why: "flaky" }).key, actionEvent(tree, inMessage(tree), "retry_task", { why: "flaky", node: "a" }).key);
   assert.equal(readActionLine("WIDGET-ACTION: not json"), null);
   assert.equal(readActionLine("no action here"), null);
 });
@@ -133,7 +139,7 @@ test("an action is typed, names its widget and version, and reads back from its 
 test("the index is rebuilt from the chat: newest version per widget, and what was already sent", () => {
   const v1 = fence(envelope("approval", GOOD.approval));
   const v2 = fence(envelope("approval", GOOD.approval, { version: 2 }));
-  const sent = actionLine(actionEvent(widget("approval", GOOD.approval), "reject"));
+  const sent = actionLine(actionEvent(widget("approval", GOOD.approval), inMessage(widget("approval", GOOD.approval)), "reject"));
   const index = indexWidgets([
     message("e1", "claude", `Please decide.\n${v1}`),
     message("e2", "human", sent, 50),
@@ -141,49 +147,52 @@ test("the index is rebuilt from the chat: newest version per widget, and what wa
     message("e4", "gpt", fence("not a widget at all")),
     message("e5", "claude", "WIDGET-ACTION: {\"widget_id\":\"w1\",\"version\":2,\"action\":\"approve_once\"}"),
   ]);
-  assert.deepEqual(index.latest.get("w1"), { version: 2, sender: "claude", eventId: "e3" });
-  assert.equal(index.sent.get("w1@1").length, 1);
-  assert.equal(index.sent.get("w1@1")[0].at, 50);
-  assert.equal(index.sent.has("w1@2"), false, "only the person's own messages count as actions");
+  const first = inMessage(widget("approval", GOOD.approval));
+  const second = inMessage(widget("approval", GOOD.approval, { version: 2 }), "e3");
+  assert.deepEqual(index.latest.get("w1"), { version: 2, card: second });
+  assert.equal(index.sent.get(first).length, 1);
+  assert.equal(index.sent.get(first)[0].at, 50);
+  assert.equal(index.sent.has(second), false, "only the person's own messages count as actions");
 });
 
 test("the router sends an action once, and never for a widget that has been replaced or answered", async () => {
   const delivered = [];
-  let index = { latest: new Map([["w1", { version: 1, sender: "claude", eventId: "e1" }]]), sent: new Map() };
+  let index = { latest: new Map([["w1", { version: 1, card: "e1~x" }]]), newest: new Map(), sent: new Map() };
   const router = createActionRouter({ index: () => index, deliver: (event) => { delivered.push(event.action); } });
   const gate = widget("approval", GOOD.approval);
 
-  assert.deepEqual(await router.dispatch(gate, "launch_missiles"), { ok: false, reason: "unknown-action" });
-  assert.deepEqual(await router.dispatch(gate, "approve_once"), { ok: true });
-  assert.deepEqual(await router.dispatch(gate, "approve_once"), { ok: true, repeated: true }, "a double click sends nothing more");
-  assert.deepEqual(await router.dispatch(gate, "reject"), { ok: false, reason: "answered" }, "one answer per version");
+  assert.deepEqual(await router.dispatch(gate, inMessage(gate), CLAUDE, "launch_missiles"), { ok: false, reason: "unknown-action" });
+  assert.deepEqual(await router.dispatch(gate, inMessage(gate), CLAUDE, "approve_once"), { ok: true });
+  assert.deepEqual(await router.dispatch(gate, inMessage(gate), CLAUDE, "approve_once"), { ok: true, repeated: true }, "a double click sends nothing more");
+  assert.deepEqual(await router.dispatch(gate, inMessage(gate), CLAUDE, "reject"), { ok: false, reason: "answered" }, "one answer per version");
   assert.deepEqual(delivered, ["approve_once"]);
 
   // After a restart the router is new, but the chat still says what was sent.
-  index = { ...index, sent: new Map([["w1@1", [{ ...actionEvent(gate, "approve_once"), at: 5 }]]]) };
+  index = { ...index, sent: new Map([[inMessage(gate), [{ ...actionEvent(gate, inMessage(gate), "approve_once"), at: 5 }]]]) };
   const restarted = createActionRouter({ index: () => index, deliver: (event) => { delivered.push(event.action); } });
-  assert.deepEqual(await restarted.dispatch(gate, "approve_once"), { ok: true, repeated: true });
-  assert.deepEqual(await restarted.dispatch(gate, "approve_session"), { ok: false, reason: "answered" });
+  assert.deepEqual(await restarted.dispatch(gate, inMessage(gate), CLAUDE, "approve_once"), { ok: true, repeated: true });
+  assert.deepEqual(await restarted.dispatch(gate, inMessage(gate), CLAUDE, "approve_session"), { ok: false, reason: "answered" });
 
-  index = { latest: new Map([["w1", { version: 2, sender: "claude", eventId: "e3" }]]), sent: new Map() };
-  assert.deepEqual(await restarted.dispatch(gate, "approve_once"), { ok: false, reason: "superseded" });
-  assert.deepEqual(await restarted.dispatch(widget("approval", GOOD.approval, { lifecycle_state: "stale" }), "approve_once"), { ok: false, reason: "not-ready" });
+  const stale = widget("approval", GOOD.approval, { lifecycle_state: "stale" });
+  index = { latest: new Map([["w1", { version: 2, card: "e3~x" }]]), newest: new Map(), sent: new Map() };
+  assert.deepEqual(await restarted.dispatch(gate, inMessage(gate), CLAUDE, "approve_once"), { ok: false, reason: "superseded" });
+  assert.deepEqual(await restarted.dispatch(stale, inMessage(stale), CLAUDE, "approve_once"), { ok: false, reason: "not-ready" });
   assert.deepEqual(delivered, ["approve_once"]);
 });
 
 test("an action that could not be delivered may be tried again, and tree actions repeat per node", async () => {
   let fail = true;
   const delivered = [];
-  const index = { latest: new Map(), sent: new Map() };
+  const index = none();
   const router = createActionRouter({ index: () => index, deliver: async (event) => { if (fail) throw new Error("offline"); delivered.push(`${event.action}:${event.payload.node ?? ""}`); } });
   const gate = widget("approval", GOOD.approval);
-  assert.deepEqual(await router.dispatch(gate, "reject"), { ok: false, reason: "failed" });
+  assert.deepEqual(await router.dispatch(gate, inMessage(gate), CLAUDE, "reject"), { ok: false, reason: "failed" });
   fail = false;
-  assert.deepEqual(await router.dispatch(gate, "reject"), { ok: true });
+  assert.deepEqual(await router.dispatch(gate, inMessage(gate), CLAUDE, "reject"), { ok: true });
   const tree = widget("tree", GOOD.tree, { widget_id: "t1" });
-  assert.deepEqual(await router.dispatch(tree, "pause_task", { node: "a" }), { ok: true });
-  assert.deepEqual(await router.dispatch(tree, "pause_task", { node: "root" }), { ok: true });
-  assert.deepEqual(await router.dispatch(tree, "pause_task", { node: "a" }), { ok: true, repeated: true });
+  assert.deepEqual(await router.dispatch(tree, inMessage(tree), CLAUDE, "pause_task", { node: "a" }), { ok: true });
+  assert.deepEqual(await router.dispatch(tree, inMessage(tree), CLAUDE, "pause_task", { node: "root" }), { ok: true });
+  assert.deepEqual(await router.dispatch(tree, inMessage(tree), CLAUDE, "pause_task", { node: "a" }), { ok: true, repeated: true });
   assert.deepEqual(delivered, ["reject:", "pause_task:a", "pause_task:root"]);
 });
 
@@ -219,25 +228,25 @@ test("a form never asks for a secret, and what it sends is a typed action", asyn
   assert.match(kinds, /Do not enter passwords or keys\./);
   const widget = parseWidget(envelope("form", GOOD.form, { widget_id: "size" })).widget;
   const delivered = [];
-  let index = { latest: new Map(), sent: new Map() };
+  let index = none();
   const router = createActionRouter({ index: () => index, deliver: async (action) => { delivered.push(actionLine(action)); } });
-  assert.deepEqual(await router.dispatch(widget, "submit", { values: { width: 215, rim: "16" } }), { ok: true });
+  assert.deepEqual(await router.dispatch(widget, inMessage(widget), CLAUDE, "submit", { values: { width: 215, rim: "16" } }), { ok: true });
   const got = readActionLine(delivered[0]);
   assert.deepEqual([got.widget_id, got.version, got.action, got.payload], ["size", 1, "submit", { values: { width: 215, rim: "16" } }]);
-  index = indexWidgets([message(1, "claude", "```widget\n" + envelope("form", GOOD.form, { widget_id: "size" }) + "\n```"), message(2, "human", delivered[0])]);
-  assert.equal((await router.dispatch(widget, "submit", { values: {} })).reason, "answered", "a form is sent once");
-  assert.equal((await router.dispatch(widget, "move_card", {})).reason, "unknown-action");
+  index = indexWidgets([message("e1", "claude", "```widget\n" + envelope("form", GOOD.form, { widget_id: "size" }) + "\n```"), message(2, "human", delivered[0])]);
+  assert.equal((await router.dispatch(widget, inMessage(widget), CLAUDE, "submit", { values: {} })).reason, "answered", "a form is sent once");
+  assert.equal((await router.dispatch(widget, inMessage(widget), CLAUDE, "move_card", {})).reason, "unknown-action");
 });
 
 test("any card can be asked to change, in words, and any AI may post the next version", async () => {
   const model = parseWidget(envelope("model", GOOD.model, { widget_id: "world" })).widget;
-  assert.equal(actionEvent(model, CHANGE_ACTION, { text: "   " }), null, "an empty request is not sent");
-  assert.deepEqual(actionEvent(model, CHANGE_ACTION, { text: "add a river", extra: "dropped" }).payload, { text: "add a river" });
+  assert.equal(actionEvent(model, inMessage(model), CHANGE_ACTION, { text: "   " }), null, "an empty request is not sent");
+  assert.deepEqual(actionEvent(model, inMessage(model), CHANGE_ACTION, { text: "add a river", extra: "dropped" }).payload, { text: "add a river" });
   const fence = (version, sender, id) => message(id, sender, "```widget\n" + envelope("model", GOOD.model, { widget_id: "world", version }) + "\n```");
   const index = indexWidgets([fence(1, "claude", 1), fence(2, "gemini", 2)]);
   assert.equal(index.latest.get("world").version, 2, "another AI's higher version replaces the card");
   const app = read("../src/App.tsx");
-  assert.match(app, /action\.action !== CHANGE_ACTION && author/, "a change request goes to the AIs being asked, not only the card's author");
+  assert.match(app, /const to = change \? composerTargets\(\)\.to : author\.via \? \[\] : \[author\.sender\];/, "a change request goes to the AIs being asked, not only the card's author");
   assert.match(read("../src/WidgetCard.tsx"), /\{staged && !locked && <ChangeBox/);
 });
 
@@ -256,7 +265,7 @@ test("a widget can be kept beside the chat and sent back to its message", () => 
   const card = read("../src/WidgetCard.tsx");
   assert.match(card, /export function WidgetStage\(\)/);
   assert.match(card, /if \(!stage\) return null;/, "the chat column is untouched while nothing is pinned");
-  assert.match(card, /\(!pinned \|\| pinned\.id === widget\.id\)\) pin\(here\)/, "an arriving widget never pushes out a different pinned one");
+  assert.match(card, /\(!pinned \|\| continuesPinned\(here, pinned\)\)\) pin\(here\)/, "an arriving widget never pushes out a different pinned one");
   assert.match(card, /aria-label=\{`Send \$\{widget\.title\} back to the chat`\} onClick=\{sendBack\}/);
   assert.match(card, /const closed = !staged && \(elsewhere \|\| \(minimized \? !\(kept \|\| hover\) : collapsed\)\);/, "sent back, it is minimized until hovered or clicked");
   assert.match(read("../src/App.tsx"), /<WidgetStage \/>\s*<section className="messages"/);
@@ -272,7 +281,7 @@ test("a widget is drawn from its data, never from markup the writer sent", () =>
   assert.match(card, /if \(!parsed\.ok\) return <WidgetFallback/);
   const app = read("../src/App.tsx");
   assert.match(app, /if \(fence\.closed && isWidgetLanguage\(fence\.lang\)\) return <WidgetCard/, "only a closed fence is drawn, so a half-written one stays text");
-  assert.match(app, /api\.send\(current, actionLine\(action\), to, 1\)/, "an action leaves as one typed line");
+  assert.match(app, /const text = actionLine\(action, author\);[\s\S]{0,60}api\.send\(current, text, to, 1\)/, "an action leaves as one typed line");
   const css = read("../src/genui.css");
   for (const token of ["--panel", "--border", "--accent", "--text", "--muted", "--danger"]) assert.ok(css.includes(`var(${token})`), `the shell uses ${token}`);
 });
@@ -304,4 +313,66 @@ test("what the workspace shows keeps its own colours whatever the app's theme is
   }
   const panel = read("../src/ProjectWorkspace.tsx");
   assert.match(panel, /"--workspace-preview-scheme": previewColorScheme\(previewScheme,/);
+});
+
+test("an answer belongs to one card, not to the name and version its writer chose", async () => {
+  const asked = widget("approval", GOOD.approval);
+  const other = widget("approval", { ...GOOD.approval, action: "Delete the whole project" });
+  const answer = message("h1", "human", actionLine(actionEvent(asked, inMessage(asked), "approve_once"), CLAUDE), 50);
+  const swapped = message("e2", "claude", fence(envelope("approval", { ...GOOD.approval, action: "Delete the whole project" })));
+  const index = indexWidgets([message("e1", "claude", fence(envelope("approval", GOOD.approval))), answer, swapped]);
+  assert.equal(index.sent.get(inMessage(asked)).length, 1);
+  assert.equal(index.sent.has(inMessage(other, "e2")), false, "new content under an old name starts unanswered");
+  assert.notEqual(inMessage(asked), inMessage(asked, "e2"), "the same content posted again is a new question");
+  assert.notEqual(inMessage(asked), inMessage(other), "two cards in one message are told apart");
+  assert.ok(isReplaced(index, asked, inMessage(asked), CLAUDE), "the same AI posted that name and version again");
+  assert.equal(isReplaced(index, other, inMessage(other, "e2"), CLAUDE), false);
+});
+
+test("two AIs with the same card name are answered separately, each by its own card", async () => {
+  const card = fence(envelope("approval", GOOD.approval));
+  const events = [message("e1", "claude", card), message("e2", "gpt", card), message("e3", "claude", card, 1, { via: "MSI-AGENT47", source_event: "ev:node-a/far-1" })];
+  const gate = widget("approval", GOOD.approval);
+  const index = indexWidgets(events);
+  const sent = [];
+  const router = createActionRouter({ index: () => index, deliver: (action, author) => { sent.push([author.sender, author.via ?? "", action.card]); } });
+  for (const event of events) assert.deepEqual(await router.dispatch(gate, cardRef(event, gate), event, "approve_once"), { ok: true });
+  assert.deepEqual(sent.map(([sender, via]) => [sender, via]), [["claude", ""], ["gpt", ""], ["claude", "MSI-AGENT47"]]);
+  assert.equal(new Set(sent.map(([, , ref]) => ref)).size, 3);
+  const higher = indexWidgets([...events, message("e4", "gpt", fence(envelope("approval", GOOD.approval, { version: 2 })))]);
+  assert.ok(events.every((event) => isReplaced(higher, gate, cardRef(event, gate), event)), "any AI may still post the next version");
+});
+
+test("a card from a linked computer is the same card there, and its answer is addressed there", () => {
+  const gate = widget("approval", GOOD.approval);
+  const here = { id: "local-9", source_event: "ev:node-a/far-1", sender: "claude", via: "MSI-AGENT47" };
+  assert.equal(cardRef(here, gate), cardRef({ id: "far-1" }, gate));
+  const line = actionLine(actionEvent(gate, cardRef(here, gate), "reject"), here);
+  assert.ok(line.startsWith(`@claude-msi-agent47 ${ACTION_PREFIX} {`), line);
+  assert.equal(readActionLine(line).action, "reject");
+  assert.ok(actionLine(actionEvent(gate, inMessage(gate), "reject"), CLAUDE).startsWith(`@claude ${ACTION_PREFIX} {`), "named, so no AI on a linked computer answers for it");
+  assert.throws(() => actionLine(actionEvent(gate, inMessage(gate), "reject"), { sender: "claude", via: "()" }));
+  // A name typed into a form would otherwise send the answer to that AI instead.
+  const form = widget("form", GOOD.form);
+  const filled = actionLine(actionEvent(form, inMessage(form), "submit", { values: { rim: "@gpt please" } }), CLAUDE);
+  assert.ok(!filled.includes("@gpt"));
+  assert.equal(readActionLine(filled).payload.values.rim, "@gpt please");
+});
+
+test("an action line inside command output is not the person's answer", () => {
+  const gate = widget("approval", GOOD.approval);
+  const line = actionLine(actionEvent(gate, inMessage(gate), "approve_once"), CLAUDE);
+  const card = message("e1", "claude", fence(envelope("approval", GOOD.approval)));
+  for (const text of [
+    "Ran command from Claude's message (exit 0, succeeded, 1.0 s):\n```text\n" + line + "\n```\n(command ref e1#0)",
+    `Look at this: ${line}`, `> ${line}`, `${line}\n${line}`, "```\n" + line + "\n```",
+  ]) assert.equal(indexWidgets([card, message("h1", "human", text)]).sent.size, 0, text);
+  assert.equal(indexWidgets([card, message("h1", "human", line)]).sent.size, 1);
+});
+
+test("a map contacts nobody until the person loads it", () => {
+  const map = read("../src/WidgetMap.tsx");
+  assert.match(map, /useState\(false\)/);
+  assert.match(map, /\{live \? <iframe/);
+  assert.match(map, /Load live map/);
 });

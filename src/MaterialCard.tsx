@@ -11,6 +11,7 @@ import {
   parseMaterial,
   type MaterialDocument,
 } from "./materials.mjs";
+import { openInWorkspace } from "./workspace-open";
 
 function browserDownload(filename: string, mime: string, content: string) {
   const url = URL.createObjectURL(new Blob([content], { type: mime }));
@@ -28,6 +29,7 @@ function extension(filename: string): string {
 const LIVE_FRAME_SANDBOX = "allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts";
 const MATERIAL_PREVIEW_COLLAPSE_MS = 320;
 
+/** For the browser demo. In the app a live site opens as a workspace pane, in a web view of its own. */
 function LiveMaterialFrame({ material, className, title }: { material: MaterialDocument; className: string; title: string }) {
   return (
     <iframe
@@ -78,6 +80,15 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
     }
   }
 
+  function openLive() {
+    if (openInWorkspace(material.content, material.title)) {
+      setWindowOpen(false);
+      setNote("Opened in the workspace");
+    } else {
+      setNote("The workspace can't show this address. Use Open website.");
+    }
+  }
+
   async function copy() {
     try {
       await navigator.clipboard.writeText(source);
@@ -125,9 +136,10 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
               Open window
             </button>
             {isLink && <>
-              <button type="button" className="btn small-btn" data-chat-expands
-                data-chat-hint={inlineLive ? "Unload the live website from this preview." : "Load the live website in this preview."}
+              <button type="button" className="btn small-btn" data-chat-expands={IN_APP ? undefined : true}
+                data-chat-hint={IN_APP ? "Open the live website in the workspace beside the chat." : inlineLive ? "Unload the live website from this preview." : "Load the live website in this preview."}
                 onClick={() => {
+                  if (IN_APP) return openLive();
                   setInlineLive((loaded) => !loaded);
                   setPreviewMounted(true);
                   setPreview(true);
@@ -151,7 +163,7 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
         {note && <div className="material-note" role="status">{note}</div>}
         {isLink && <div className="material-link-summary">
           <span>{material.content}</span>
-          <small>External content stays offline until you choose Load live. Some sites may refuse to appear in a frame.</small>
+          <small>External content stays offline until you choose Load live{IN_APP ? ", which opens it in the workspace" : ""}.</small>
         </div>}
         <div className="chat-card-expansion" data-open={preview ? "true" : "false"} aria-hidden={!preview}>
           <div className="chat-card-expansion-inner" inert={!preview ? true : undefined}>
@@ -185,7 +197,7 @@ function MaterialActions({ material, source, reveal, order, writing }: { materia
               <header>
                 <span className="material-title">{material.title}</span>
                 <span className="material-format">{material.format}</span>
-                {isLink && <button type="button" className="btn small-btn" onClick={() => setWindowLive((loaded) => !loaded)}>
+                {isLink && <button type="button" className="btn small-btn" onClick={() => (IN_APP ? openLive() : setWindowLive((loaded) => !loaded))}>
                   {windowLive ? "Unload live" : "Load live"}
                 </button>}
                 <button type="button" className="btn small-btn" autoFocus onClick={() => {

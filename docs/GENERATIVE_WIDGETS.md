@@ -59,7 +59,8 @@ The limit is 128 KiB for one widget.
   `depth`: a plate, a bracket). You can turn and zoom it, and export it as STL or OBJ. The card
   loads no file and no address: the object is only what its parts say.
 - **map**: `latitude`, `longitude`, optionally `zoom` (1 to 19) and a `label`. The map is an
-  OpenStreetMap frame whose address is built from those numbers alone.
+  OpenStreetMap frame whose address is built from those numbers alone. It stays offline until you
+  choose **Load live map**, which opens it in the Project Workspace.
 - **table**: up to 12 `columns` and 300 `rows`, with an optional `caption`. Click a column to
   sort by it. Exports as CSV.
 - **kanban**: up to 8 `columns`, each with an `id`, a `title` and `cards` (`id`, `title`,
@@ -102,8 +103,16 @@ A click never changes anything by itself. It is delivered to the AI that drew th
 line in a message from you:
 
 ```
-WIDGET-ACTION: {"action":"approve_once","payload":{},"version":1,"widget_id":"deploy-gate"}
+@claude WIDGET-ACTION: {"action":"approve_once","card":"<message id>~<digest>","payload":{},"version":1,"widget_id":"deploy-gate"}
 ```
+
+`card` is the message the card is in and a digest of its contents. An answer counts for that card
+only: a different card under the same name and version starts unanswered, and two AIs that chose
+the same name each get their own answers. The line starts with the handle of the AI that posted
+the card (`@claude-msi-agent47` for one on a linked computer), so no other AI answers for it.
+
+The line counts as your click only when it is the whole message. The same text in a command's
+output, a quotation or an AI's message is ignored.
 
 | Type | Actions |
 | --- | --- |

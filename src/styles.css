@@ -1174,6 +1174,17 @@ code {
   background: #fff;
 }
 
+.project-workspace-web-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
 .project-workspace-address-note,
 .project-workspace-needs-folder {
   margin: 0;
@@ -7855,6 +7866,27 @@ button.attachment {
     opacity: 1;
   }
 }
+
+/* Windows full screen: the window controls slide in at the top edge (src/FullScreen.tsx). */
+.full-screen-controls {
+  position: fixed;
+  inset: 0 0 auto 0;
+  z-index: 10030;
+  display: flex;
+  align-items: stretch;
+  height: 36px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  transform: translateY(-100%);
+  visibility: hidden;
+}
+.full-screen-controls.shown { transform: none; visibility: visible; }
+.full-screen-controls span { flex: 1; align-self: center; padding: 0 14px; font-size: 12px; }
+.full-screen-controls button { width: 46px; border: 0; border-radius: 0; background: transparent; color: inherit; font-size: 14px; }
+.full-screen-controls button:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
+.full-screen-controls button.close:hover { background: #c42b1c; color: #fff; }
+@media (prefers-reduced-motion: no-preference) { .full-screen-controls { transition: transform 0.16s ease, visibility 0.16s; } }
 
 /* A window an AI made asks to read live data (WindowBridge.tsx). It sits over the foot of
    that window, so it is plain which window is asking. */
