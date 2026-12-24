@@ -1,16 +1,22 @@
-import { Component, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Component, Fragment, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, IN_APP } from "./api";
 import { CardReveal, nestedRevealStyle } from "./CardReveal";
+import { netrunnerNestedWritingDelay } from "./card-writing.mjs";
+import { CardWriting } from "./typed";
 import { clock } from "./fmt";
 import {
-  WIDGET_TYPES, chartCsv, createActionRouter, indexWidgets, parseWidget, readActionLine, widgetFallback, widgetText,
+  CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, indexWidgets, parseWidget, readActionLine, widgetFallback, widgetText,
   type ActionEvent, type ApprovalData, type ChartData, type DiagramData, type DiffData, type DispatchResult,
-  type SentAction, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
+  type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
+import type { ModelExports } from "./WidgetModel";
+import { FormWidget, KanbanWidget, MatrixWidget, PollWidget, StatsWidget, StepsWidget, TableWidget, TimelineWidget } from "./WidgetKinds";
 import "./genui.css";
 
 const WorkspaceMermaid = lazy(() => import("./WorkspaceMermaid"));
+const WidgetModel = lazy(() => import("./WidgetModel"));
+const WidgetMap = lazy(() => import("./WidgetMap"));
 
 // ---------------------------------------------------------------------------------------------
 // The hub: what the open conversation says about its widgets, and how an action leaves the app.
@@ -33,12 +39,33 @@ const router = createActionRouter({
   },
 });
 
+// The pinned view: one widget kept beside the chat, where new messages do not push it away.
+// A widget pins itself when it arrives. Its down arrow sends it back to its message, where it
+// then sits minimized until the pointer rests on it or a click keeps it open.
+interface Pinned { id: string; version: number; source: string; by: string; at: number }
+let pinned: Pinned | null = null;
+const sentBack = new Set<string>();
+const stageListeners = new Set<() => void>();
+const subscribeStage = (listener: () => void) => { stageListeners.add(listener); return () => { stageListeners.delete(listener); }; };
+const readStage = () => pinned;
+function pin(next: Pinned | null) {
+  if (next) sentBack.delete(`${next.id}@${next.version}`);
+  pinned = next;
+  for (const listener of stageListeners) listener();
+}
+function sendBack() {
+  if (pinned) sentBack.add(`${pinned.id}@${pinned.version}`);
+  pin(null);
+}
+
 /** Called once by the app: keeps the widget index in step with the chat and supplies the way out. */
 export function useWidgetHub(events: readonly { id: string; sender: string; kind: string; text: string; ts: number }[], deliver: Deliver) {
   const index = useMemo(() => indexWidgets(events), [events]);
   useEffect(() => {
     hubIndex = index;
     for (const listener of hubListeners) listener();
+    // A pinned widget belongs to the conversation it came from.
+    if (pinned && !index.latest.has(pinned.id)) pin(null);
   }, [index]);
   useEffect(() => {
     hubDeliver = deliver;
@@ -59,7 +86,7 @@ function useActions(widget: Widget, by: string) {
   const [note, setNote] = useState("");
   const send = async (action: string, payload?: Record<string, unknown>) => {
     const result = await router.dispatch(widget, action, payload);
-    setNote(result.ok ? (result.repeated ? "Already sent." : `Sent to ${by}.`) : REFUSED[result.reason]);
+    setNote(result.ok ? (result.repeated ? "Already sent." : action === CHANGE_ACTION ? "Sent to the AIs you are asking." : `Sent to ${by}.`) : REFUSED[result.reason]);
     return result.ok;
   };
   return { note, send };
@@ -197,7 +224,7 @@ function ChartWidget({ data, spoken, svgRef }: { data: ChartData; spoken: string
                 {data.kind === "area" && drawn.length > 1 && (
                   <path d={`${path} L${px(drawn[drawn.length - 1].x).toFixed(1)} ${py(Math.max(0, yLow))} L${px(drawn[0].x).toFixed(1)} ${py(Math.max(0, yLow))} Z`} fill={color} fillOpacity={0.16} stroke="none" />
                 )}
-                <path d={path} fill="none" stroke={color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
+                <path className="genui-line" pathLength={1} d={path} fill="none" stroke={color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
                 {drawn.length === 1 && <circle cx={px(drawn[0].x)} cy={py(drawn[0].y)} r={3.2} fill={color} />}
               </g>
             );
@@ -399,13 +426,40 @@ class DrawGuard extends Component<{ fallback: ReactNode; children: ReactNode }, 
 const BADGES: Record<Widget["state"], string> = { loading: "Loading", partial: "Still arriving", ready: "", stale: "Out of date", error: "Failed" };
 const THEME_NAMES: Record<ThemeOverride, string> = { app: "App theme", light: "Light", dark: "Dark" };
 
-function WidgetShell({ widget, source, by, at, reveal, order }: { widget: Widget; source: string; by: string; at: number; reveal: boolean; order: number }) {
+/** How long a card's content takes to fill in once its box is open. */
+const ARRIVAL_MS = 1500;
+
+/** How long the pointer rests on a minimized card before it opens, and how long after leaving it closes. */
+const HOVER_OPEN_MS = 280;
+const HOVER_CLOSE_MS = 380;
+
+function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }: { widget: Widget; source: string; by: string; at: number; reveal: boolean; writing: boolean; order: number; staged: boolean }) {
   const index = useSyncExternalStore(subscribeHub, readHub);
+  const stage = useSyncExternalStore(subscribeStage, readStage);
+  // Like a command box: the box opens first, then the title is typed and the content fills in
+  // piece by piece. It is only how the card arrives: every control works from the first frame.
+  const start = writing ? netrunnerNestedWritingDelay(order) : 0;
+  const [arriving, setArriving] = useState(reveal);
+  useEffect(() => { if (reveal) setArriving(true); }, [reveal]);
+  useEffect(() => {
+    if (!arriving) return;
+    const timer = window.setTimeout(() => setArriving(false), start + ARRIVAL_MS);
+    return () => window.clearTimeout(timer);
+  }, [arriving, start]);
   const [collapsed, setCollapsed] = useState(false);
+  const [kept, setKept] = useState(false);
+  const [hover, setHover] = useState(false);
+  const hoverTimer = useRef(0);
+  const rest = (on: boolean) => {
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(() => setHover(on), on ? HOVER_OPEN_MS : HOVER_CLOSE_MS);
+  };
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
   const [showSource, setShowSource] = useState(false);
   const [theme, setTheme] = useState<ThemeOverride>(widget.theme);
   const [saved, setSaved] = useState("");
   const svg = useRef<SVGSVGElement | null>(null);
+  const model = useRef<ModelExports | null>(null);
   const body = useId();
   const { note, send } = useActions(widget, by);
   const newest = index.latest.get(widget.id)?.version ?? widget.version;
@@ -414,24 +468,54 @@ function WidgetShell({ widget, source, by, at, reveal, order }: { widget: Widget
   const sent = index.sent.get(`${widget.id}@${widget.version}`) ?? [];
   const answer = sent.find((taken) => WIDGET_TYPES[widget.type].actions[taken.action]?.once);
   const locked = state !== "ready" && state !== "partial";
-  const visual = widget.type === "chart" || widget.type === "diagram";
+  const visual = widget.type === "chart" || widget.type === "diagram" || widget.type === "model";
+  const loading = <div className="genui-skeleton" aria-hidden="true"><i /><i /><i /></div>;
   const exportFile = (filename: string, kind: string, mime: string, content: string) => {
     saveText(filename, kind, mime, content).then(setSaved, () => setSaved("That could not be saved."));
   };
+  const here = { id: widget.id, version: widget.version, source, by, at };
+  // In its message, a widget that is pinned beside the chat is only a line saying so, and one
+  // sent back from there is minimized until the pointer rests on it or a click keeps it open.
+  const elsewhere = !staged && stage?.id === widget.id && stage.version === widget.version;
+  const minimized = !staged && sentBack.has(`${widget.id}@${widget.version}`);
+  const closed = !staged && (elsewhere || (minimized ? !(kept || hover) : collapsed));
+  useEffect(() => {
+    // An arriving widget takes the place beside the chat when it is free, or when it is a newer
+    // version of the one already there. It never pushes out a different widget you are looking at.
+    if (reveal && !staged && widget.state !== "error" && (!pinned || pinned.id === widget.id)) pin(here);
+    // Only the arrival pins: `here` is rebuilt on every draw.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reveal, staged]);
+  const Frame = staged ? Fragment : CardReveal;
 
   return (
     <div className="genui-card" data-genui-type={widget.type} data-genui-state={state} data-genui-theme={visual ? theme : undefined}
+      data-genui-arriving={arriving ? "true" : undefined} data-genui-minimized={minimized && closed ? "true" : undefined}
       role="group" aria-label={`${WIDGET_TYPES[widget.type].label}: ${widget.title}`}
-      data-reveal="module" data-reveal-nested="true" data-reveal-active={reveal ? "true" : undefined} style={nestedRevealStyle(order)}>
-      <CardReveal>
+      onMouseEnter={minimized ? () => rest(true) : undefined} onMouseLeave={minimized ? () => rest(false) : undefined}
+      {...(staged ? {} : { "data-reveal": "module", "data-reveal-nested": "true", "data-reveal-active": reveal ? "true" : undefined })}
+      style={{ ...nestedRevealStyle(order), "--genui-start": `${start}ms` } as CSSProperties}>
+      <Frame>
         <header className="genui-head">
-          <button type="button" className="genui-collapse" aria-expanded={!collapsed} aria-controls={body}
-            aria-label={collapsed ? `Expand ${widget.title}` : `Collapse ${widget.title}`} onClick={() => setCollapsed((now) => !now)}>{collapsed ? "▸" : "▾"}</button>
+          {!staged && !elsewhere && (
+            <button type="button" className="genui-collapse" aria-expanded={!closed} aria-controls={body}
+              aria-label={closed ? `Expand ${widget.title}` : `Collapse ${widget.title}`}
+              onClick={() => (minimized ? setKept((now) => !now) : setCollapsed((now) => !now))}>{closed ? "▸" : "▾"}</button>
+          )}
           <span className="genui-type">{WIDGET_TYPES[widget.type].label}</span>
-          <span className="genui-title">{widget.title}</span>
+          <span className="genui-title"><CardWriting text={widget.title} enabled={writing} delay={start} cursor /></span>
           {(replaced || BADGES[widget.state]) && <span className="genui-badge">{replaced ? `Replaced by v${newest}` : BADGES[widget.state]}</span>}
+          {elsewhere && <span className="genui-badge">Pinned beside the chat</span>}
+          {!staged && !elsewhere && (
+            <button type="button" className="genui-pin" data-chat-hint="Keep this beside the chat, where new messages do not push it away."
+              aria-label={`Pin ${widget.title} beside the chat`} onClick={() => pin(here)}>Pin</button>
+          )}
+          {staged && (
+            <button type="button" className="genui-pin genui-send-back" data-chat-hint="Send this back to its message and give the chat its full width again."
+              aria-label={`Send ${widget.title} back to the chat`} onClick={sendBack}>▾</button>
+          )}
         </header>
-        {!collapsed && (
+        {!closed && (
           <div className="genui-body" id={body}>
             {widget.state === "loading" && <div className="genui-skeleton" role="status" aria-label="Loading"><i /><i /><i /></div>}
             {widget.state === "error" && <div className="genui-error" role="alert">{widget.message}</div>}
@@ -439,6 +523,16 @@ function WidgetShell({ widget, source, by, at, reveal, order }: { widget: Widget
               <div className={visual ? "genui-canvas" : undefined}>
                 {widget.type === "chart" && <ChartWidget data={widget.data} spoken={widgetText(widget).join(". ")} svgRef={svg} />}
                 {widget.type === "diagram" && <DiagramWidget data={widget.data} />}
+                {widget.type === "model" && <Suspense fallback={loading}><WidgetModel data={widget.data} exports={model} /></Suspense>}
+                {widget.type === "map" && <Suspense fallback={loading}><WidgetMap data={widget.data} title={widget.title} /></Suspense>}
+                {widget.type === "table" && <TableWidget data={widget.data} />}
+                {widget.type === "kanban" && <KanbanWidget data={widget.data} sent={sent} locked={locked} send={send} />}
+                {widget.type === "timeline" && <TimelineWidget data={widget.data} />}
+                {widget.type === "matrix" && <MatrixWidget data={widget.data} />}
+                {widget.type === "stats" && <StatsWidget data={widget.data} />}
+                {widget.type === "poll" && <PollWidget data={widget.data} answer={answer} locked={locked} send={send} />}
+                {widget.type === "form" && <FormWidget data={widget.data} answer={answer} locked={locked} send={send} />}
+                {widget.type === "steps" && <StepsWidget data={widget.data} sent={sent} locked={locked} send={send} />}
                 {widget.type === "diff" && <DiffWidget data={widget.data} answer={answer} locked={locked} send={send} />}
                 {widget.type === "approval" && <ApprovalWidget data={widget.data} answer={answer} locked={locked} send={send} />}
                 {widget.type === "tree" && <TreeWidget data={widget.data} sent={sent} locked={locked} send={send} />}
@@ -454,8 +548,22 @@ function WidgetShell({ widget, source, by, at, reveal, order }: { widget: Widget
                     <button type="button" className="btn small-btn" onClick={() => svg.current && exportFile(`${fileStem(widget.title)}.svg`, "SVG image", "image/svg+xml;charset=utf-8", standaloneSvg(svg.current))}>Export SVG</button>
                   </>
                 )}
+                {widget.type === "model" && (["stl", "obj"] as const).map((format) => (
+                  <button key={format} type="button" className="btn small-btn"
+                    data-chat-hint={format === "stl" ? "Save the model as an STL file, for a 3D printer or a CAD program." : "Save the model as an OBJ file, for a 3D editor."}
+                    onClick={() => {
+                      if (!model.current) return setSaved("Scroll the model into view first.");
+                      model.current[format]().then((text) => exportFile(`${fileStem(widget.title)}.${format}`, `${format.toUpperCase()} model`, "model/" + format, text), () => setSaved("That could not be exported."));
+                    }}>Export {format.toUpperCase()}</button>
+                ))}
               </div>
             )}
+            {widget.type === "table" && widget.data && (
+              <div className="genui-actions">
+                <button type="button" className="btn small-btn" onClick={() => exportFile(`${fileStem(widget.title)}.csv`, "CSV data", "text/csv;charset=utf-8", tableCsv(widget.data as TableData))}>Export CSV</button>
+              </div>
+            )}
+            {staged && !locked && <ChangeBox title={widget.title} send={send} />}
             {(note || saved) && <div className="genui-note" role="status">{note || saved}</div>}
           </div>
         )}
@@ -464,8 +572,37 @@ function WidgetShell({ widget, source, by, at, reveal, order }: { widget: Widget
           <button type="button" className="genui-source-toggle" aria-expanded={showSource} onClick={() => setShowSource((now) => !now)}>{showSource ? "Hide source" : "Source"}</button>
         </footer>
         {showSource && <pre className="genui-source">{source}</pre>}
-      </CardReveal>
+      </Frame>
     </div>
+  );
+}
+
+/** Under a pinned card: say what should change, and the AIs you are asking post it again, changed. */
+function ChangeBox({ title, send }: { title: string; send: (action: string, payload?: Record<string, unknown>) => Promise<boolean> }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const ask = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    try { if (await send(CHANGE_ACTION, { text })) setText(""); } finally { setBusy(false); }
+  };
+  return (
+    <form className="genui-change-box" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
+      <input type="text" value={text} maxLength={2000} disabled={busy} aria-label={`Ask for a change to ${title}`}
+        placeholder="Ask for a change: add a river, make the tread deeper, move this to Done…" onChange={(event) => setText(event.target.value)} />
+      <button type="submit" className="btn small-btn" disabled={busy || !text.trim()}>Ask</button>
+    </form>
+  );
+}
+
+/** The pinned widget, beside the chat. It draws nothing while no widget is pinned. */
+export function WidgetStage() {
+  const stage = useSyncExternalStore(subscribeStage, readStage);
+  if (!stage) return null;
+  return (
+    <aside className="genui-stage" aria-label="Pinned widget">
+      <WidgetCard key={`${stage.id}@${stage.version}`} source={stage.source} by={stage.by} at={stage.at} reveal staged />
+    </aside>
   );
 }
 
@@ -474,13 +611,13 @@ function WidgetShell({ widget, source, by, at, reveal, order }: { widget: Widget
  * that does not, or whose drawing throws, is shown as plain text, so a bad widget never breaks
  * the chat.
  */
-export function WidgetCard({ source, by, at, reveal = false, order = 0 }: { source: string; by: string; at: number; reveal?: boolean; order?: number }) {
+export function WidgetCard({ source, by, at, reveal = false, writing = false, order = 0, staged = false }: { source: string; by: string; at: number; reveal?: boolean; writing?: boolean; order?: number; staged?: boolean }) {
   const parsed = useMemo(() => parseWidget(source), [source]);
   if (!parsed.ok) return <WidgetFallback source={source} error={parsed.error} reveal={reveal} order={order} />;
   const text = <WidgetFallback source={source} error="it could not be drawn on this computer." reveal={reveal} order={order} />;
   return (
     <DrawGuard fallback={text}>
-      <WidgetShell widget={parsed.widget} source={source} by={by} at={at} reveal={reveal} order={order} />
+      <WidgetShell widget={parsed.widget} source={source} by={by} at={at} reveal={reveal} writing={writing} order={order} staged={staged} />
     </DrawGuard>
   );
 }
@@ -489,5 +626,9 @@ export function WidgetCard({ source, by, at, reveal = false, order = 0 }: { sour
 export function WidgetActionLine({ text }: { text: string }) {
   const action = readActionLine(text);
   if (!action) return <>{text}</>;
+  // A request to change a card is your own words, so it is shown as them.
+  if (action.action === CHANGE_ACTION && typeof action.payload.text === "string") {
+    return <span className="genui-action-line" title={text}>↳ change {action.widget_id} v{action.version}: {action.payload.text}</span>;
+  }
   return <span className="genui-action-line" title={text}>↳ {action.action.replaceAll("_", " ")} · {action.widget_id} v{action.version}</span>;
 }

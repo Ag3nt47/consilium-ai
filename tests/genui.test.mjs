@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  ACTION_PREFIX, WIDGET_TYPES, actionEvent, actionLine, chartCsv, createActionRouter, indexWidgets,
+  ACTION_PREFIX, CHANGE_ACTION, WIDGET_TYPES, actionEvent, actionLine, chartCsv, createActionRouter, indexWidgets,
   isWidgetLanguage, parseWidget, readActionLine, widgetFallback, widgetText,
+  tableCsv,
 } from "../src/genui.mjs";
 import { PREVIEW_SCHEMES, nextPreviewScheme, previewColorScheme, readPreviewScheme } from "../src/preview-scheme.mjs";
 
@@ -25,6 +26,16 @@ const GOOD = {
   approval: { action: "Delete the build folder", risk: "high", command: "Remove-Item build -Recurse", rollback: "Rebuild takes 8 minutes" },
   tree: { nodes: [{ id: "root", label: "Release" }, { id: "a", parent: "root", label: "Build", owner: "Claude", status: "running" }] },
   diagram: { code: "graph TD; A-->B" },
+  model: { units: "mm", parts: [{ name: "Tire", shape: "lathe", profile: [[2, 0], [3, 0.5], [3, 1.5], [2, 2]], color: "#222222" }, { shape: "box", size: [1, 2, 3], position: [0, 1, 0], rotation: [0, 45, 0] }] },
+  map: { latitude: 27.8, longitude: -81.7, zoom: 6, label: "Florida" },
+  table: { columns: ["Endpoint", "p95 ms"], rows: [["/thumb", 61], ["/render", 480]] },
+  kanban: { columns: [{ id: "todo", title: "To do", cards: [{ id: "c1", title: "Fix the cache key", owner: "Claude" }] }, { id: "done", title: "Done", cards: [] }] },
+  timeline: { items: [{ id: "a", label: "Build", start: "2026-12-01", end: "2026-12-05", status: "running" }, { id: "b", label: "Ship", start: "2026-12-08", milestone: true }] },
+  matrix: { columns: ["Windows", "Mac"], rows: [{ label: "Rust core", cells: ["pass", { state: "fail", text: "2" }] }] },
+  stats: { items: [{ label: "CPU", value: 42, unit: "%", percent: 42, state: "ok" }, { label: "Failures", value: 3 }] },
+  poll: { question: "Which store?", options: [{ id: "mem", label: "In memory" }, { id: "redis", label: "Redis" }] },
+  form: { fields: [{ id: "width", label: "Width (mm)", kind: "number", value: 205, required: true }, { id: "rim", label: "Rim", kind: "select", options: ["15", "16"] }] },
+  steps: { steps: [{ id: "a", title: "Install", state: "done", command: "npm ci" }, { id: "b", title: "Build", state: "failed", output: "error TS2339" }] },
 };
 
 test("every registered type draws from a good payload and says itself in text", () => {
@@ -176,8 +187,86 @@ test("an action that could not be delivered may be tried again, and tree actions
   assert.deepEqual(delivered, ["reject:", "pause_task:a", "pause_task:root"]);
 });
 
-test("a widget is drawn from its data, never from markup the writer sent", () => {
+test("each new type refuses data it cannot draw, with a sentence that says why", () => {
+  const refused = (type, data) => { const parsed = parseWidget(envelope(type, data)); assert.equal(parsed.ok, false, `${type} ${JSON.stringify(data).slice(0, 60)}`); assert.ok(parsed.error.length > 10); };
+  refused("model", { parts: [] });
+  refused("model", { parts: [{ shape: "teapot" }] });
+  refused("model", { parts: [{ shape: "box", size: [1, 0, 3] }] });
+  refused("model", { parts: [{ shape: "lathe", profile: [[1, 0]] }] });
+  refused("model", { parts: Array.from({ length: 201 }, () => ({ shape: "sphere", radius: 1 })) });
+  refused("map", { latitude: 127.8, longitude: -81.7 });
+  refused("map", { latitude: "27.8", longitude: -81.7 });
+  refused("table", { columns: ["a", "b"], rows: [[1]] });
+  refused("table", { columns: [], rows: [] });
+  refused("kanban", { columns: [{ id: "todo", title: "To do", cards: [{ id: "c1", title: "A" }, { id: "c1", title: "B" }] }] });
+  refused("timeline", { items: [{ id: "a", label: "Build", start: "2026-12-05", end: "2026-12-01" }] });
+  refused("timeline", { items: [{ id: "a", label: "Build", start: "next week" }] });
+  refused("matrix", { columns: ["Windows"], rows: [{ label: "Rust", cells: ["green"] }] });
+  refused("stats", { items: [{ label: "CPU", value: 42, percent: 140 }] });
+  refused("poll", { question: "Which?", options: [] });
+  refused("form", { fields: [{ id: "size", label: "Size", kind: "select", options: ["only one"] }] });
+  refused("steps", { steps: [{ id: "a" }] });
+  const painted = parseWidget(envelope("model", { parts: [{ shape: "box", size: [1, 2, 3], color: "red; background: url(x)" }, { shape: "sphere", radius: 1, color: "#AABBCC" }] })).widget.data.parts;
+  assert.deepEqual(painted.map((part) => part.color), ["", "#aabbcc"], "a colour is six hex digits or it is dropped");
+});
+
+test("a form never asks for a secret, and what it sends is a typed action", async () => {
+  for (const field of [{ id: "pw", label: "Your password" }, { id: "key", label: "API key" }, { id: "token", label: "Anything" }, { id: "x", label: "GitHub token" }]) {
+    assert.equal(parseWidget(envelope("form", { fields: [field] })).ok, false, field.label);
+  }
+  const kinds = read("../src/WidgetKinds.tsx");
+  assert.doesNotMatch(kinds, /type="password"/);
+  assert.match(kinds, /Do not enter passwords or keys\./);
+  const widget = parseWidget(envelope("form", GOOD.form, { widget_id: "size" })).widget;
+  const delivered = [];
+  let index = { latest: new Map(), sent: new Map() };
+  const router = createActionRouter({ index: () => index, deliver: async (action) => { delivered.push(actionLine(action)); } });
+  assert.deepEqual(await router.dispatch(widget, "submit", { values: { width: 215, rim: "16" } }), { ok: true });
+  const got = readActionLine(delivered[0]);
+  assert.deepEqual([got.widget_id, got.version, got.action, got.payload], ["size", 1, "submit", { values: { width: 215, rim: "16" } }]);
+  index = indexWidgets([message(1, "claude", "```widget\n" + envelope("form", GOOD.form, { widget_id: "size" }) + "\n```"), message(2, "human", delivered[0])]);
+  assert.equal((await router.dispatch(widget, "submit", { values: {} })).reason, "answered", "a form is sent once");
+  assert.equal((await router.dispatch(widget, "move_card", {})).reason, "unknown-action");
+});
+
+test("any card can be asked to change, in words, and any AI may post the next version", async () => {
+  const model = parseWidget(envelope("model", GOOD.model, { widget_id: "world" })).widget;
+  assert.equal(actionEvent(model, CHANGE_ACTION, { text: "   " }), null, "an empty request is not sent");
+  assert.deepEqual(actionEvent(model, CHANGE_ACTION, { text: "add a river", extra: "dropped" }).payload, { text: "add a river" });
+  const fence = (version, sender, id) => message(id, sender, "```widget\n" + envelope("model", GOOD.model, { widget_id: "world", version }) + "\n```");
+  const index = indexWidgets([fence(1, "claude", 1), fence(2, "gemini", 2)]);
+  assert.equal(index.latest.get("world").version, 2, "another AI's higher version replaces the card");
+  const app = read("../src/App.tsx");
+  assert.match(app, /action\.action !== CHANGE_ACTION && author/, "a change request goes to the AIs being asked, not only the card's author");
+  assert.match(read("../src/WidgetCard.tsx"), /\{staged && !locked && <ChangeBox/);
+});
+
+test("a model is built from measured parts and a map from two numbers", () => {
+  const model = read("../src/WidgetModel.tsx");
+  assert.doesNotMatch(model, /Loader\b|fetch\(|\.load\(/, "a model card loads no file and no address");
+  assert.match(model, /STLExporter/);
+  const map = read("../src/WidgetMap.tsx");
+  assert.match(map, /src=\{workspaceMapEmbedUrl\(data\)\}/, "the map's address is built from the checked latitude and longitude only");
+  assert.match(map, /sandbox="allow-scripts allow-same-origin"/);
+  assert.match(map, /referrerPolicy="no-referrer"/);
+  assert.equal(tableCsv(parseWidget(envelope("table", { columns: ["a", "b"], rows: [["x,y", 2]] })).widget.data), 'a,b\n"x,y",2\n');
+});
+
+test("a widget can be kept beside the chat and sent back to its message", () => {
   const card = read("../src/WidgetCard.tsx");
+  assert.match(card, /export function WidgetStage\(\)/);
+  assert.match(card, /if \(!stage\) return null;/, "the chat column is untouched while nothing is pinned");
+  assert.match(card, /\(!pinned \|\| pinned\.id === widget\.id\)\) pin\(here\)/, "an arriving widget never pushes out a different pinned one");
+  assert.match(card, /aria-label=\{`Send \$\{widget\.title\} back to the chat`\} onClick=\{sendBack\}/);
+  assert.match(card, /const closed = !staged && \(elsewhere \|\| \(minimized \? !\(kept \|\| hover\) : collapsed\)\);/, "sent back, it is minimized until hovered or clicked");
+  assert.match(read("../src/App.tsx"), /<WidgetStage \/>\s*<section className="messages"/);
+  const css = read("../src/genui.css");
+  assert.match(css, /\.chat-column:has\(> \.genui-stage\) > \.messages \{[^}]*grid-column: 2;[^}]*zoom: 0\.8;/, "with a widget pinned, the chat is the smaller column on the right");
+  assert.doesNotMatch(css, /^\.chat-column\s*\{/m, "the chat column's own layout is left alone");
+});
+
+test("a widget is drawn from its data, never from markup the writer sent", () => {
+  const card = read("../src/WidgetCard.tsx") + read("../src/WidgetKinds.tsx");
   assert.doesNotMatch(card, /dangerouslySetInnerHTML|innerHTML\s*=|<iframe|new Function|\beval\(/, "the widget card builds every element itself");
   assert.match(card, /class DrawGuard extends Component/, "a widget whose drawing throws is replaced by its text");
   assert.match(card, /if \(!parsed\.ok\) return <WidgetFallback/);

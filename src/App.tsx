@@ -109,8 +109,8 @@ import { CiBadge, ProjectVersions } from "./projects";
 import { useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { StatusBoxCard, StatusDock } from "./StatusBox";
 import { isStatusLanguage } from "./status-boxes.mjs";
-import { ACTION_PREFIX, actionLine, isWidgetLanguage } from "./genui.mjs";
-import { WidgetActionLine, WidgetCard, useWidgetHub } from "./WidgetCard";
+import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetLanguage } from "./genui.mjs";
+import { WidgetActionLine, WidgetCard, WidgetStage, useWidgetHub } from "./WidgetCard";
 import { TaskBoardPanel } from "./tasks";
 import { WindowBridgeContext } from "./WindowBridge";
 import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
@@ -743,7 +743,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (fi !== undefined) {
           const fence = fences[fi];
           if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
-          if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} order={fi} />;
+          if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
@@ -4513,7 +4513,9 @@ export default function App() {
   // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line.
   useWidgetHub(events, (action, _widget, author) => {
     if (!current) throw new Error("No conversation is open.");
-    const to = author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
+    // An answer goes to the AI that asked. A change request goes to whoever you are asking in
+    // the message box, so any of them can take the card on.
+    const to = action.action !== CHANGE_ACTION && author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
     ownSendRef.current = true;
     return api.send(current, actionLine(action), to, 1).then(showSentMessage);
   });
@@ -6232,6 +6234,7 @@ export default function App() {
         <section className="chat-column" aria-label="Conversation and Explainability">
         <StatusDock events={events} nameOf={(sender) => senderName(sender, agents)}
           onSay={(text) => { draftBox.current?.set(text); draftBox.current?.focus(); }} />
+        <WidgetStage />
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (
             <div className="empty">

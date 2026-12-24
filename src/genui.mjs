@@ -91,14 +91,16 @@ function chartText(data) {
 }
 
 /** The chart's numbers as CSV: one row per x, one column per series. */
+const csvCell = (value) => (/[",\n]/.test(String(value)) ? `"${String(value).replaceAll('"', '""')}"` : String(value));
+const csv = (rows) => rows.map((row) => row.map(csvCell).join(",")).join("\n") + "\n";
+
 export function chartCsv(data) {
-  const cell = (value) => (/[",\n]/.test(String(value)) ? `"${String(value).replaceAll('"', '""')}"` : String(value));
   const xs = data.categories ? data.categories.map((_, index) => index) : [...new Set(data.series.flatMap((series) => series.points.map((point) => point.x)))].sort((a, b) => a - b);
   const rows = [[data.xLabel || "x", ...data.series.map((series) => series.name)]];
   for (const x of xs) {
     rows.push([data.categories ? data.categories[x] : x, ...data.series.map((series) => series.points.find((point) => point.x === x)?.y ?? "")]);
   }
-  return rows.map((row) => row.map(cell).join(",")).join("\n") + "\n";
+  return csv(rows);
 }
 
 const MAX_CHANGES = 40;
@@ -212,6 +214,219 @@ function diagram(data) {
   return { ok: true, data: { language, code, caption: line(data.caption, 240) } };
 }
 
+// A 3D object built from parametric parts, the way a simple CAD model is: solids placed and
+// turned in space. Y is up and rotations are in degrees. Nothing here is geometry yet: the card
+// (WidgetModel.tsx) turns each part into a mesh.
+const MAX_PARTS = 200;
+const size = (value, low = 1e-4, high = 1e4) => { const n = number(value); return n !== null && n >= low && n <= high ? n : null; };
+const triple = (value, fallback, check = (n) => (number(n) !== null && Math.abs(n) <= 1e5 ? n : null)) => {
+  if (value === undefined || value === null) return fallback;
+  if (!Array.isArray(value) || value.length !== 3) return null;
+  const out = value.map((n) => check(n));
+  return out.includes(null) ? null : out;
+};
+const pairs = (value, least, most, firstLow) => {
+  if (!Array.isArray(value) || value.length < least || value.length > most) return null;
+  const out = value.map((point) => (Array.isArray(point) && point.length === 2 ? [number(point[0]), number(point[1])] : [null, null]));
+  return out.some(([a, b]) => a === null || b === null || a < firstLow || Math.abs(a) > 1e4 || Math.abs(b) > 1e4) ? null : out;
+};
+const SHAPES = {
+  box: (raw) => { const dims = triple(raw.size, null, size); return dims && { size: dims }; },
+  sphere: (raw) => { const radius = size(raw.radius); return radius && { radius }; },
+  cylinder: (raw) => {
+    const radius = size(raw.radius), height = size(raw.height);
+    const top = raw.radius_top === undefined ? radius : size(raw.radius_top, 0);
+    return radius && height && top !== null && { radius, radiusTop: top, height };
+  },
+  cone: (raw) => { const radius = size(raw.radius), height = size(raw.height); return radius && height && { radius, height }; },
+  torus: (raw) => { const radius = size(raw.radius), tube = size(raw.tube); return radius && tube && { radius, tube }; },
+  capsule: (raw) => { const radius = size(raw.radius), height = size(raw.height); return radius && height && { radius, height }; },
+  // A profile of [radius, y] points turned around the Y axis: a tire, a vase, a wheel rim.
+  lathe: (raw) => { const profile = pairs(raw.profile, 2, 64, 0); return profile && { profile }; },
+  // A flat outline of [x, y] points pushed out to a depth: a bracket, a plate, a gear blank.
+  extrude: (raw) => { const outline = pairs(raw.outline, 3, 128, -1e4), depth = size(raw.depth); return outline && depth && { outline, depth }; },
+};
+
+function model(data) {
+  if (!Array.isArray(data.parts) || !data.parts.length) return bad("A model needs at least one part.");
+  if (data.parts.length > MAX_PARTS) return bad(`A model holds at most ${MAX_PARTS} parts.`);
+  const parts = [];
+  for (const raw of data.parts) {
+    if (!isObject(raw)) return bad("Each model part must be an object.");
+    const name = line(raw.name, 60) || `Part ${parts.length + 1}`;
+    if (!Object.hasOwn(SHAPES, raw.shape)) return bad(`Part "${name}" needs a shape: ${Object.keys(SHAPES).join(", ")}.`);
+    const dims = SHAPES[raw.shape](raw);
+    if (!dims) return bad(`Part "${name}" has a missing or out-of-range size for a ${raw.shape}.`);
+    const position = triple(raw.position, [0, 0, 0]);
+    const rotation = triple(raw.rotation, [0, 0, 0]);
+    if (!position || !rotation) return bad(`Part "${name}" needs position and rotation as three numbers each.`);
+    const color = typeof raw.color === "string" && /^#[0-9a-fA-F]{6}$/.test(raw.color) ? raw.color.toLowerCase() : "";
+    parts.push({ name, shape: raw.shape, ...dims, position, rotation, color });
+  }
+  return { ok: true, data: { units: line(data.units, 12), note: line(data.note, 240), parts } };
+}
+
+const modelText = (data) => [
+  ...(data.note ? [data.note] : []),
+  ...data.parts.map((part) => `${part.name}: ${part.shape} at ${part.position.join(", ")}${data.units ? ` ${data.units}` : ""}`),
+];
+
+function map(data) {
+  const latitude = number(data.latitude), longitude = number(data.longitude);
+  if (latitude === null || Math.abs(latitude) > 90) return bad("A map needs a latitude from -90 to 90.");
+  if (longitude === null || Math.abs(longitude) > 180) return bad("A map needs a longitude from -180 to 180.");
+  const zoom = data.zoom === undefined ? 6 : data.zoom;
+  if (!Number.isInteger(zoom) || zoom < 1 || zoom > 19) return bad("A map's zoom must be a whole number from 1 (the world) to 19 (a building).");
+  return { ok: true, data: { latitude, longitude, zoom, label: line(data.label, 120) } };
+}
+
+const mapText = (data) => [`${data.label || "Map"}: ${data.latitude}, ${data.longitude} (zoom ${data.zoom})`];
+
+// ---------------------------------------------------------------------------------------------
+// The everyday cards: a table, a board, a timeline, a grid of results, numbers, a vote, a form
+// and a run of steps. Each is plain data with tight limits.
+
+/** A list of objects that each carry their own short id. `build` returns the tidy item, or a sentence saying what is wrong. */
+function idList(value, most, what, build) {
+  if (!Array.isArray(value) || !value.length) return bad(`This card needs at least one ${what}.`);
+  if (value.length > most) return bad(`This card holds at most ${most} ${what}s.`);
+  const seen = new Set();
+  const list = [];
+  for (const raw of value) {
+    if (!isObject(raw)) return bad(`Each ${what} must be an object.`);
+    const id = line(raw.id, 64);
+    if (!ID.test(id) || seen.has(id)) return bad(`Each ${what} needs its own short id.`);
+    seen.add(id);
+    const made = build(raw, id);
+    if (typeof made === "string") return bad(made);
+    list.push(made);
+  }
+  return { ok: true, list };
+}
+const cell = (value) => (typeof value === "number" && Number.isFinite(value) ? value : line(value, 200));
+const names = (value, most) => (Array.isArray(value) && value.length && value.length <= most ? value.map((name) => line(name, 60)) : []);
+
+function table(data) {
+  const columns = names(data.columns, 12);
+  if (!columns.length || columns.includes("")) return bad("A table needs 1 to 12 named columns.");
+  if (!Array.isArray(data.rows) || data.rows.length > 300) return bad("A table needs its rows as a list, at most 300.");
+  if (data.rows.some((row) => !Array.isArray(row) || row.length !== columns.length)) return bad("Each table row needs one cell for each column.");
+  return { ok: true, data: { columns, rows: data.rows.map((row) => row.map(cell)), caption: line(data.caption, 240) } };
+}
+const tableText = (data) => [data.columns.join(" | "), ...data.rows.slice(0, 40).map((row) => row.join(" | ")), ...(data.rows.length > 40 ? [`… ${data.rows.length} rows`] : [])];
+export const tableCsv = (data) => csv([data.columns, ...data.rows]);
+
+function kanban(data) {
+  const cards = new Set();
+  const columns = idList(data.columns, 8, "board column", (raw, id) => {
+    const title = line(raw.title, 60);
+    if (!title) return `Column "${id}" needs a title.`;
+    const list = [];
+    for (const card of Array.isArray(raw.cards) ? raw.cards : []) {
+      const cardId = isObject(card) ? line(card.id, 64) : "";
+      const cardTitle = isObject(card) ? line(card.title, 160) : "";
+      if (!ID.test(cardId) || cards.has(cardId) || !cardTitle) return "Each card needs its own short id and a title.";
+      cards.add(cardId);
+      if (cards.size > 120) return "A board holds at most 120 cards.";
+      list.push({ id: cardId, title: cardTitle, owner: line(card.owner, 60), note: line(card.note, 200), tag: line(card.tag, 30) });
+    }
+    return { id, title, cards: list };
+  });
+  return columns.ok ? { ok: true, data: { columns: columns.list } } : columns;
+}
+const kanbanText = (data) => data.columns.flatMap((column) => [`${column.title} (${column.cards.length})`, ...column.cards.map((card) => `  - ${card.title}${card.owner ? ` · ${card.owner}` : ""}`)]);
+
+const day = (value) => (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) ? value : null);
+
+function timeline(data) {
+  const items = idList(data.items, 60, "timeline item", (raw, id) => {
+    const label = line(raw.label, 120);
+    const start = day(raw.start);
+    const end = day(raw.end ?? raw.start);
+    if (!label || !start || !end || end < start) return `Item "${id}" needs a label, and start and end dates written YYYY-MM-DD.`;
+    return { id, label, start, end, owner: line(raw.owner, 60), status: NODE_STATES.includes(raw.status) ? raw.status : "queued", milestone: raw.milestone === true };
+  });
+  return items.ok ? { ok: true, data: { items: items.list } } : items;
+}
+const timelineText = (data) => data.items.map((item) => `${item.label}: ${item.start}${item.end !== item.start ? ` to ${item.end}` : ""} [${item.status}]${item.owner ? ` · ${item.owner}` : ""}`);
+
+const CELL_STATES = ["pass", "fail", "warn", "skip", "running", "none"];
+
+function matrix(data) {
+  const columns = names(data.columns, 16);
+  if (!columns.length || columns.includes("")) return bad("A results grid needs 1 to 16 named columns.");
+  if (!Array.isArray(data.rows) || !data.rows.length || data.rows.length > 100) return bad("A results grid needs 1 to 100 rows.");
+  const rows = [];
+  for (const raw of data.rows) {
+    const label = isObject(raw) ? line(raw.label, 120) : "";
+    if (!label || !Array.isArray(raw.cells) || raw.cells.length !== columns.length) return bad("Each grid row needs a label and one cell for each column.");
+    const cells = raw.cells.map((value) => (isObject(value) ? { state: value.state, text: line(value.text, 80) } : { state: value, text: "" }));
+    if (cells.some((value) => !CELL_STATES.includes(value.state))) return bad(`A grid cell's state must be one of ${CELL_STATES.join(", ")}.`);
+    rows.push({ label, cells });
+  }
+  return { ok: true, data: { columns, rows } };
+}
+const matrixText = (data) => data.rows.map((row) => `${row.label}: ${row.cells.map((value, index) => `${data.columns[index]} ${value.state}`).join(", ")}`);
+
+const STAT_STATES = ["ok", "warn", "bad", "none"];
+
+function stats(data) {
+  if (!Array.isArray(data.items) || !data.items.length || data.items.length > 24) return bad("A numbers card needs 1 to 24 items.");
+  const items = [];
+  for (const raw of data.items) {
+    const label = isObject(raw) ? line(raw.label, 60) : "";
+    const value = isObject(raw) ? cell(raw.value) : "";
+    if (!label || value === "") return bad("Each number needs a label and a value.");
+    const percent = raw.percent === undefined ? null : number(raw.percent);
+    if (raw.percent !== undefined && (percent === null || percent < 0 || percent > 100)) return bad(`"${label}" has a percent outside 0 to 100.`);
+    items.push({ label, value, unit: line(raw.unit, 12), percent, state: STAT_STATES.includes(raw.state) ? raw.state : "none", note: line(raw.note, 120) });
+  }
+  return { ok: true, data: { items } };
+}
+const statsText = (data) => data.items.map((item) => `${item.label}: ${item.value}${item.unit}${item.percent !== null ? ` (${item.percent}%)` : ""}`);
+
+function poll(data) {
+  const question = line(data.question, 300);
+  if (!question) return bad("A vote needs its question.");
+  const options = idList(data.options, 12, "option", (raw, id) => {
+    const label = line(raw.label, 160);
+    return label ? { id, label, note: line(raw.note, 200) } : `Option "${id}" needs a label.`;
+  });
+  return options.ok ? { ok: true, data: { question, options: options.list, multiple: data.multiple === true } } : options;
+}
+const pollText = (data) => [data.question, ...data.options.map((option) => `- ${option.label}`)];
+
+const FIELD_KINDS = ["text", "textarea", "number", "select", "checkbox"];
+// A form goes into the chat as ordinary text, which is no place for a secret.
+const SECRET = /pass(word|phrase|code)|secret|api[ _-]?key|token|credential|\bpin\b|ssn|card number/i;
+
+function form(data) {
+  const fields = idList(data.fields, 16, "form field", (raw, id) => {
+    const label = line(raw.label, 120);
+    const kind = FIELD_KINDS.includes(raw.kind ?? "text") ? raw.kind ?? "text" : null;
+    if (!label || !kind) return `Field "${id}" needs a label and a kind: ${FIELD_KINDS.join(", ")}.`;
+    if (SECRET.test(`${id} ${label}`)) return "A form must not ask for a password, key or other secret.";
+    const options = kind === "select" ? names(raw.options, 30).filter(Boolean) : [];
+    if (kind === "select" && options.length < 2) return `Field "${id}" needs 2 to 30 options.`;
+    const value = kind === "checkbox" ? raw.value === true : kind === "number" ? number(raw.value) ?? "" : kind === "textarea" ? block(raw.value, 2000) : line(raw.value, 300);
+    return { id, label, kind, options, value: kind === "select" && !options.includes(value) ? options[0] : value, placeholder: line(raw.placeholder, 120), required: raw.required === true };
+  });
+  return fields.ok ? { ok: true, data: { intro: line(data.intro, 300), submit: line(data.submit_label, 40) || "Send", fields: fields.list } } : fields;
+}
+const formText = (data) => [...(data.intro ? [data.intro] : []), ...data.fields.map((field) => `${field.label}${field.required ? " (required)" : ""}: ${field.kind === "select" ? field.options.join(" / ") : field.kind}`)];
+
+const STEP_STATES = ["done", "doing", "todo", "failed", "skipped"];
+
+function steps(data) {
+  const list = idList(data.steps, 60, "step", (raw, id) => {
+    const title = line(raw.title, 160);
+    if (!title) return `Step "${id}" needs a title.`;
+    return { id, title, state: STEP_STATES.includes(raw.state) ? raw.state : "todo", command: block(raw.command, 2000), output: block(raw.output, 4000), seconds: number(raw.seconds) };
+  });
+  return list.ok ? { ok: true, data: { steps: list.list } } : list;
+}
+const stepsText = (data) => data.steps.map((step, index) => `${index + 1}. ${step.title} [${step.state}]${step.command ? ` — ${step.command.split("\n")[0]}` : ""}`);
+
 /**
  * What each type is. `actions` are the only events a widget of that type may send; an action
  * marked `once` answers the widget, so no second answer is taken for the same version.
@@ -222,6 +437,16 @@ export const WIDGET_TYPES = {
   approval: { label: "Approval", check: approval, text: approvalText, actions: { approve_once: { once: true }, approve_session: { once: true }, reject: { once: true } } },
   tree: { label: "Work tree", check: tree, text: treeText, actions: { pause_task: {}, resume_task: {}, retry_task: {} } },
   diagram: { label: "Diagram", check: diagram, text: (data) => data.code.split("\n"), actions: {} },
+  model: { label: "3D model", check: model, text: modelText, actions: {} },
+  map: { label: "Map", check: map, text: mapText, actions: {} },
+  table: { label: "Table", check: table, text: tableText, actions: {} },
+  kanban: { label: "Board", check: kanban, text: kanbanText, actions: { move_card: {} } },
+  timeline: { label: "Timeline", check: timeline, text: timelineText, actions: {} },
+  matrix: { label: "Results", check: matrix, text: matrixText, actions: {} },
+  stats: { label: "Numbers", check: stats, text: statsText, actions: {} },
+  poll: { label: "Vote", check: poll, text: pollText, actions: { vote: { once: true } } },
+  form: { label: "Form", check: form, text: formText, actions: { submit: { once: true } } },
+  steps: { label: "Steps", check: steps, text: stepsText, actions: { retry_step: {} } },
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -294,8 +519,20 @@ function stable(value) {
 }
 
 /** The typed event for one click, or null when that widget's type has no such action. */
+/**
+ * The one action every card takes: asking, in your own words, for it to be changed. Any AI you
+ * address may answer by posting the card again with a higher version, so a card (a model, a
+ * world, a board) is something you and the council work on together.
+ */
+export const CHANGE_ACTION = "request_change";
+
 export function actionEvent(widget, action, payload = {}) {
-  if (!Object.hasOwn(WIDGET_TYPES[widget.type]?.actions ?? {}, action) || !isObject(payload)) return null;
+  if (!isObject(payload)) return null;
+  if (action === CHANGE_ACTION) {
+    const text = block(payload.text, 2000).trim();
+    if (!text) return null;
+    payload = { text };
+  } else if (!Object.hasOwn(WIDGET_TYPES[widget.type]?.actions ?? {}, action)) return null;
   const body = stable(payload);
   if (body.length > 4000) return null;
   return { widget_id: widget.id, version: widget.version, action, payload: JSON.parse(body), key: `${widget.id}@${widget.version}:${action}:${body}` };

@@ -26,7 +26,7 @@ markup. Consilium checks the data and draws the card itself, in the app's theme.
 | Field | Meaning |
 | --- | --- |
 | `widget_id` | A short name. Posting it again with a higher `version` replaces the card. |
-| `type` | `chart`, `diff`, `approval`, `tree` or `diagram`. |
+| `type` | One of the types below. |
 | `version` | A whole number from 1. |
 | `title` | Shown in the card's header. |
 | `lifecycle_state` | `loading` (a skeleton, no data needed), `partial`, `ready`, `stale` or `error` (`data.message` says why). |
@@ -51,6 +51,50 @@ The limit is 128 KiB for one widget.
   (`queued`, `running`, `paused`, `blocked`, `failed`, `done`) and `note`. Running nodes offer
   Pause, paused ones Resume, failed and blocked ones Retry.
 - **diagram**: Mermaid source in `code`, with an optional `caption`.
+- **model**: a 3D object built from up to 200 `parts`. Each part has a `shape` and may have a
+  `name`, a `position` and a `rotation` (degrees) as `[x, y, z]` with Y up, and a `color`
+  (`#rrggbb`). Shapes: `box` (`size`), `sphere` (`radius`), `cylinder`, `cone` and `capsule`
+  (`radius`, `height`), `torus` (`radius`, `tube`), `lathe` (a `profile` of `[radius, y]` points
+  spun about the Y axis: a tire, a bottle) and `extrude` (an `outline` of `[x, y]` points with a
+  `depth`: a plate, a bracket). You can turn and zoom it, and export it as STL or OBJ. The card
+  loads no file and no address: the object is only what its parts say.
+- **map**: `latitude`, `longitude`, optionally `zoom` (1 to 19) and a `label`. The map is an
+  OpenStreetMap frame whose address is built from those numbers alone.
+- **table**: up to 12 `columns` and 300 `rows`, with an optional `caption`. Click a column to
+  sort by it. Exports as CSV.
+- **kanban**: up to 8 `columns`, each with an `id`, a `title` and `cards` (`id`, `title`,
+  optionally `owner`, `note`, `tag`). You can ask for a card to move to another column.
+- **timeline**: `items`, each with an `id`, a `label`, a `start` and optionally an `end`
+  (`YYYY-MM-DD`), an `owner`, a `status` and `milestone`.
+- **matrix**: a grid of results. `columns`, and `rows` with a `label` and one cell per column:
+  `pass`, `fail`, `warn`, `skip`, `running` or `none`, or `{ "state", "text" }`.
+- **stats**: up to 24 `items` with a `label` and a `value`, optionally a `unit`, a `percent`
+  (drawn as a meter), a `state` (`ok`, `warn`, `bad`) and a `note`.
+- **poll**: a `question` and up to 12 `options` (`id`, `label`, optional `note`); `multiple`
+  lets you pick more than one. Sent once.
+- **form**: up to 16 `fields` (`id`, `label`, `kind` of `text`, `textarea`, `number`, `select`
+  or `checkbox`, optionally `options`, `value`, `placeholder`, `required`). Sent once, as a chat
+  message, so a form whose field asks for a password, key or other secret is refused.
+- **steps**: `steps`, each with an `id`, a `title`, a `state` (`done`, `doing`, `todo`,
+  `failed`, `skipped`) and optionally the `command` that ran, its `output` and `seconds`.
+
+## Beside the chat
+
+A card that arrives is pinned beside the chat: it takes the larger share of the chat column and
+stays put, while the conversation continues in a narrower, smaller column to its right (above
+and below instead, when the workspace is open or the window is narrow). Its down arrow sends it
+back to its message and gives the chat its full width again. There it is minimized: resting the
+pointer on it opens it, and clicking its arrow keeps it open. **Pin** on any card puts it
+beside the chat again. A newer version of the pinned card replaces it there; a different card
+never pushes it out.
+
+Under a pinned card is a box to ask for a change in your own words ("add a river", "make the
+tread deeper"). It goes to the AIs you are asking in the message box, and any of them may answer
+by posting the card again with a higher version, including a card another AI made. That is how
+a model, a 3D scene or a board is built up by you and the council together.
+
+In the Netrunner theme a card arrives like a command box does: the box first, then its title
+typed out, then its contents filling in, with chart lines drawing themselves.
 
 ## Actions
 
@@ -66,6 +110,11 @@ WIDGET-ACTION: {"action":"approve_once","payload":{},"version":1,"widget_id":"de
 | approval | `approve_once`, `approve_session`, `reject` |
 | diff | `apply_changes` with `accepted` and `rejected` change ids |
 | tree | `pause_task`, `resume_task`, `retry_task` with a `node` id |
+| kanban | `move_card` with a `card` id and the column id in `to` |
+| poll | `vote` with the chosen `options` |
+| form | `submit` with the field `values` |
+| steps | `retry_step` with a `step` id |
+| every type | `request_change` with your own words in `text` |
 
 Consilium refuses an action the card's type does not list, an action on a card that a newer
 version has replaced, a second answer to an approval or a diff, and a repeat of an action already
