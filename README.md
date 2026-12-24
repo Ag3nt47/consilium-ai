@@ -3,8 +3,6 @@
 <h1 align="center">Consilium - Local-First Multi-Agent AI Mesh</h1>
 <p align="center"><i>A council of minds: the offline capable, peer-linked AI hive mind.</i></p>
 
-<p align="center"><img src="docs/media/council.png" width="860" alt="The Consilium council screen: the council list on the left with usage meters for each AI, the cloud AIs above and the local AI under its own Local AIs heading; a 3D summit marker drawn by Grok pinned beside the chat with Export STL and Export OBJ and a box to ask for a change; and the conversation on the right with a chart card, a map card and Grok's message"></p>
-
 <p align="center"><img src="docs/media/council-demo.gif" width="860" alt="A request arrives and Claude answers with a PowerShell command box; the pointer clicks Run, the box shows Running and the output comes back as the next message. Then cards arrive one by one and are pinned beside the chat: an area chart of a trail's climb, a bar chart of visitors, a scatter chart, a line chart, a map of the trailhead, a 3D summit marker that is turned with the pointer, and a table. A status box fills, a route map opens with Preview, a task board opens in the Project Workspace and fills from the live task list, and a request to publish waits for Approve or Deny"></p>
 
 *Consilium 0.3.91 in the default Netrunner theme, recorded from the built-in demo workspace. The conversation and its data are invented. To watch it arrive on your own screen, see [Screenshots and walkthrough](#screenshots-and-walkthrough).*
@@ -35,6 +33,10 @@ Consilium is free and open source. Download free local AI models such as Qwen or
 - **Local AIs that stay on the task.** They are no longer told to ask you for permission, a reply ends where it starts writing someone else's line, a reply no longer opens with the model's own name in brackets, a numbered assignment is kept through automatic rounds, and a request that names no task, command or file is held.
 - **Linked computers.** Start and Stop for a linked AI name the exact computer. A read-only list of a linked computer's processes, with a reviewed Stop. Optional voice packs can be shared between paired computers. Wi-Fi and Bluetooth radio recovery.
 - **Speed and upkeep.** Long conversations stay smooth: message cards that are off screen are not drawn (Windows for now). Animations stay on while the computer is busy. AI command-line tools are checked for updates at startup, before any AI answers. `consilium task-audit` reports duplicate tasks.
+
+<p align="center"><img src="docs/media/council.png" width="860" alt="The Consilium council screen: the council list on the left with usage meters for each AI, the cloud AIs above and the local AI under its own Local AIs heading; a 3D summit marker drawn by Grok pinned beside the chat with Export STL and Export OBJ and a box to ask for a change; and the conversation on the right with a chart card, a map card and Grok's message"></p>
+
+A 3D model card pinned beside the chat, with the conversation continuing in a narrower column.
 
 | A command waiting for your click | A chart card pinned beside the chat |
 | --- | --- |
