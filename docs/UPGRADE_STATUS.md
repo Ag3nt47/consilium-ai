@@ -359,6 +359,7 @@ above, none has been tried on an installed build with a real model. Open rows ar
 
 | Item | Status | Notes |
 |---|---|---|
+| Research jobs and routines | 🟡 | 0.3.92: `research.mjs` and `ResearchMenu.tsx`. A tree of the council's AIs, a form (topic, project, what to hand back, how often) and routines kept on this computer, sent once a day or once a start, at most six per start, skipped when the AI or conversation is gone. Driven in a browser on the demo across restarts, pause and delete. Not yet run in the installed app or answered by a real AI. A first step toward the night-shift row in Document 1. |
 | Search every conversation | 🟡 | 0.3.92: `search.rs` (every word, any order, any case; titles; deleted messages and notes left out; 2.5 s limit) and `ConversationSearch.tsx` (sidebar button, Ctrl+Shift+F, command palette, opens at the message). Backend tested on real stores in the unit tests; the panel was driven in a browser on the demo. Not yet used in the installed app. |
 | Linked computers: first-share packet over the frame limit | 🟡 | 0.3.92: `HISTORY_BYTES` counted raw text against 1.5 MB while a peer frame is 1 MiB. Now counted as sent and kept under the frame. Unit test signs the packet; not yet run between two computers. |
 | Linked computers: a reply holding a secret stayed "out of sync" | 🟡 | 0.3.92: `reply_with_trigger` remembers the stored (masked) text, which is what the owner echoes. Unit test only. |

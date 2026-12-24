@@ -1,0 +1,86 @@
+/* The Research button: the task board's tree, opened above the message box. */
+.research-menu {
+  position: relative;
+  display: inline-flex;
+}
+.research-pop {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  width: min(340px, calc(100vw - 40px));
+  max-height: min(60vh, 460px);
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel-raised, var(--panel));
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45);
+  text-align: left;
+}
+.research-pop.align-right {
+  left: auto;
+  right: 0;
+}
+.research-pop .task-list {
+  max-height: none;
+  overflow: visible;
+  margin-top: 6px;
+}
+.research-pop .task-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.research-pop .task-meta {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.research-note {
+  margin: 6px 0 0;
+  color: var(--request);
+  font-size: 11px;
+}
+.research-delete {
+  color: var(--request);
+}
+.research-form {
+  width: min(520px, 94vw);
+}
+.research-form select {
+  width: 100%;
+}
+.research-when {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 8px 0 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.research-when legend {
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.research-when label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+[data-theme="netrunner"] .research-pop {
+  border-radius: 0;
+}
+.research-form select {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel) 90%, black);
+  color: var(--text);
+  font: inherit;
+}

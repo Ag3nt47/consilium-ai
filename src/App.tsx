@@ -99,6 +99,7 @@ import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
 import { ConversationSearch } from "./ConversationSearch";
+import { ResearchMenu } from "./ResearchMenu";
 import { messageElementId } from "./conversation-search.mjs";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { ToolsSettings } from "./tools";
@@ -6456,6 +6457,17 @@ export default function App() {
                 Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
               </button>
             )}
+            <ResearchMenu
+              agents={agents}
+              conversations={conversations}
+              current={current}
+              workspace={meta?.workspace ?? null}
+              ready={agents.length > 0 && conversations.length > 0}
+              send={(conversation, text, agent) => {
+                if (conversation === currentRef.current) ownSendRef.current = true;
+                return api.send(conversation, text, [agent], 1).then(showSentMessage);
+              }}
+            />
             <button
               ref={featureRequestTrigger}
               type="button"

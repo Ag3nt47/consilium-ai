@@ -1,0 +1,366 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { AgentInfo, Conversation } from "./api";
+import {
+  FORMATS, MAX_TOPIC, SCHEDULES, blockedReason, dueRoutines, lastRunWords, loadRoutines, localDay, markRun,
+  normalizeJob, researchMessage, saveRoutines, upsertRoutine, type ResearchJob,
+} from "./research.mjs";
+import "./research.css";
+
+/** One id for this run of the app, so an "every start" routine is sent once per start. */
+const START_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+/** The app settles first: AIs are probed and conversations loaded before anything is sent. */
+const START_DELAY_MS = 8000;
+const BETWEEN_MS = 4000;
+const RECHECK_MS = 30 * 60 * 1000;
+
+const storage = () => {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+};
+
+interface Form {
+  id: string;
+  agent: string;
+  topic: string;
+  project: string;
+  format: string;
+  schedule: string;
+  conversation: string;
+  editing: boolean;
+}
+
+/**
+ * The Research button: a tree of the connected AIs, a form for the details of a job, and the
+ * routines kept on this computer. Jobs are sent as ordinary messages (`send`), so the AI's work
+ * is in the chat and goes through the usual approvals.
+ */
+export function ResearchMenu({ agents, conversations, current, workspace, ready, send }: {
+  agents: AgentInfo[];
+  conversations: Conversation[];
+  current: string | null;
+  workspace: string | null;
+  /** The council and the conversation list are loaded. */
+  ready: boolean;
+  send: (conversation: string, text: string, agent: string) => Promise<unknown>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [routines, setRoutines] = useState<ResearchJob[]>(() => loadRoutines(storage()));
+  const [form, setForm] = useState<Form | null>(null);
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  // The tree opens over the button, on whichever side has the room.
+  const [alignRight, setAlignRight] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const live = useRef({ agents, conversations, routines, send });
+  live.current = { agents, conversations, routines, send };
+  const members = agents.filter((agent) => agent.member);
+  const nameOf = (id: string) => agents.find((agent) => agent.id === id)?.name ?? id;
+  const titleOf = (id: string) => conversations.find((c) => c.id === id)?.title ?? "a deleted conversation";
+  const today = localDay();
+
+  const keep = useCallback((next: ResearchJob[]) => {
+    setRoutines(next);
+    live.current.routines = next;
+    if (!saveRoutines(storage(), next)) setNote("The routines could not be saved on this computer.");
+  }, []);
+
+  /** Sends one routine now and records that it ran. A failed send is left to be tried again. */
+  const run = useCallback(async (routine: ResearchJob) => {
+    await live.current.send(routine.conversation, researchMessage(routine, { routine: true }), routine.agent);
+    keep(markRun(live.current.routines, routine.id, { today: localDay(), startId: START_ID, now: Date.now() }));
+  }, [keep]);
+
+  // Routines that are due are sent by themselves: a little after the app starts, and checked
+  // again now and then so a daily one still runs when the app is left open overnight.
+  useEffect(() => {
+    if (!ready) return;
+    let stopped = false;
+    let sending = false;
+    const sendDue = async () => {
+      if (sending) return;
+      sending = true;
+      try {
+        const due = dueRoutines(live.current.routines, {
+          today: localDay(), startId: START_ID, agents: live.current.agents, conversations: live.current.conversations,
+        });
+        for (const routine of due) {
+          if (stopped) return;
+          try {
+            await run(routine);
+          } catch (failure) {
+            setNote(`A routine for ${routine.agent} could not be sent: ${String(failure)}`);
+          }
+          await new Promise((done) => window.setTimeout(done, BETWEEN_MS));
+        }
+      } finally {
+        sending = false;
+      }
+    };
+    const first = window.setTimeout(() => void sendDue(), START_DELAY_MS);
+    const again = window.setInterval(() => void sendDue(), RECHECK_MS);
+    return () => {
+      stopped = true;
+      window.clearTimeout(first);
+      window.clearInterval(again);
+    };
+  }, [ready, run]);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !form) setOpen(false);
+    };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open, form]);
+
+  const begin = (agent: string, routine?: ResearchJob) => {
+    setError("");
+    setForm({
+      id: routine?.id ?? "",
+      agent,
+      topic: routine?.topic ?? "",
+      project: routine?.project ?? workspace ?? "",
+      format: routine?.format ?? "summary",
+      schedule: routine?.schedule ?? "once",
+      conversation: routine?.conversation ?? current ?? "",
+      editing: Boolean(routine),
+    });
+  };
+
+  const submit = async () => {
+    if (!form || busy) return;
+    const kept = routines.find((r) => r.id === form.id);
+    const made = normalizeJob({
+      ...kept,
+      ...form,
+      id: form.id || (form.schedule === "once" ? "" : crypto.randomUUID()),
+    });
+    if (!made.job) {
+      setError(made.error ?? "This job cannot be sent.");
+      return;
+    }
+    const job = made.job;
+    setBusy(true);
+    try {
+      if (job.schedule === "once") {
+        await send(job.conversation, researchMessage(job), job.agent);
+        if (kept) keep(routines.filter((r) => r.id !== kept.id));
+      } else {
+        const next = upsertRoutine(routines, job);
+        if (!next.routines) {
+          setError(next.error ?? "The routine could not be kept.");
+          return;
+        }
+        keep(next.routines);
+        // A new routine starts now; an edited one keeps its own timing.
+        if (!form.editing) await run(job);
+      }
+      setForm(null);
+      setOpen(false);
+    } catch (failure) {
+      setError(`It could not be sent: ${String(failure)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const agentName = form ? nameOf(form.agent) : "";
+  const schedule = SCHEDULES.find((s) => s.id === form?.schedule);
+  return (
+    <div className="research-menu" ref={rootRef}>
+      <button
+        type="button"
+        className="btn small research-button"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title="Give one AI a research job: once, every day, or every time Consilium starts"
+        onClick={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          setAlignRight(rect.left + 352 > window.innerWidth && rect.right - 352 >= 0);
+          setOpen((shown) => !shown);
+        }}
+      >
+        <span aria-hidden="true">⌕</span> Research{routines.length ? ` · ${routines.length}` : ""}
+      </button>
+      {open && (
+        <div className={`research-pop ${alignRight ? "align-right" : ""}`} role="dialog" aria-label="Research jobs">
+          <div className="task-pop-head">
+            <b>Research</b>
+            <span>{routines.length ? `${routines.length} routine${routines.length === 1 ? "" : "s"} on this computer` : "no routines yet"}</span>
+          </div>
+          {note && <p className="research-note" role="status">{note}</p>}
+          <ul className="task-list">
+            <li className="task-item">
+              <details className="task-tree-item" open>
+                <summary className="task-tree-summary" title="Choose the AI that does the job">
+                  <span className="task-tree-state" aria-hidden="true">＋</span>
+                  <span className="task-text">
+                    <span className="task-title">New job</span>
+                    <span className="task-meta">Choose an AI, then fill in the details</span>
+                  </span>
+                  <span className="task-tree-chevron" aria-hidden="true">›</span>
+                </summary>
+                <div className="task-tree-children" role="group" aria-label="Connected AIs">
+                  {members.length === 0 && <span className="task-meta">No AI is in the council yet.</span>}
+                  {members.map((agent) => (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      className="task-tree-action"
+                      disabled={agent.available === false || !current}
+                      title={agent.available === false ? `${agent.name} is not available on this computer` : !current ? "Open a conversation first" : `Give ${agent.name} a research job`}
+                      onClick={() => begin(agent.id)}
+                    >
+                      <span aria-hidden="true">{agent.local_model ? "◇" : "◆"}</span>
+                      {agent.name}{agent.local_model ? " · local" : ""}{agent.available === false ? " · not available" : ""}
+                    </button>
+                  ))}
+                </div>
+              </details>
+            </li>
+            {routines.map((routine) => {
+              const blocked = blockedReason(routine, agents, conversations);
+              const how = SCHEDULES.find((s) => s.id === routine.schedule)?.label ?? routine.schedule;
+              return (
+                <li key={routine.id} className={`task-item ${blocked ? "blocked" : routine.enabled ? "doing" : ""}`}>
+                  <details className="task-tree-item">
+                    <summary className="task-tree-summary" title={routine.topic}>
+                      <span className="task-tree-state" aria-hidden="true">{blocked ? "!" : routine.enabled ? "●" : "○"}</span>
+                      <span className="task-text">
+                        <span className="task-title">{routine.topic.split("\n")[0]}</span>
+                        <span className="task-meta">
+                          {nameOf(routine.agent)} · {how.toLowerCase()} · {blocked || (routine.enabled ? lastRunWords(routine, today) : "paused")}
+                        </span>
+                      </span>
+                      <span className="task-tree-chevron" aria-hidden="true">›</span>
+                    </summary>
+                    <div className="task-tree-children" role="group" aria-label="Actions for this routine">
+                      <span className="task-meta">Answers go to “{titleOf(routine.conversation)}”.</span>
+                      <button
+                        type="button"
+                        className="task-tree-action"
+                        disabled={Boolean(blocked) || busy}
+                        onClick={() => {
+                          setBusy(true);
+                          setNote("");
+                          run(routine)
+                            .then(() => setOpen(false))
+                            .catch((failure) => setNote(`It could not be sent: ${String(failure)}`))
+                            .finally(() => setBusy(false));
+                        }}
+                      >
+                        <span aria-hidden="true">▶</span> Send now
+                      </button>
+                      <button
+                        type="button"
+                        className="task-tree-action"
+                        onClick={() => keep(routines.map((r) => (r.id === routine.id ? { ...r, enabled: !r.enabled } : r)))}
+                      >
+                        <span aria-hidden="true">{routine.enabled ? "❚❚" : "▶"}</span> {routine.enabled ? "Pause" : "Resume"}
+                      </button>
+                      <button type="button" className="task-tree-action" onClick={() => begin(routine.agent, routine)}>
+                        <span aria-hidden="true">✎</span> Change the details
+                      </button>
+                      <button type="button" className="task-tree-action research-delete" onClick={() => keep(routines.filter((r) => r.id !== routine.id))}>
+                        <span aria-hidden="true">✕</span> Delete
+                      </button>
+                    </div>
+                  </details>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+      {form && (
+        <div className="modal-backdrop feature-request-backdrop" onClick={() => !busy && setForm(null)}>
+          <form
+            className="modal feature-request-modal research-form"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="research-form-title"
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !busy) setForm(null);
+            }}
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit();
+            }}
+          >
+            <h2 id="research-form-title">Research job for {agentName}</h2>
+            <p className="muted small">
+              {agentName} first says what it understood and what it is adjusting, then carries the job out in “{titleOf(form.conversation)}”.
+            </p>
+            <label className="feature-request-field">
+              <span>What should {agentName} find out?</span>
+              <textarea
+                autoFocus
+                rows={5}
+                maxLength={MAX_TOPIC}
+                value={form.topic}
+                disabled={busy}
+                onChange={(event) => setForm({ ...form, topic: event.target.value })}
+                placeholder="Example: Check this project's dependencies for known security flaws and say which to update first."
+              />
+            </label>
+            <label className="feature-request-field">
+              <span>Project folder (optional)</span>
+              <input
+                value={form.project}
+                maxLength={400}
+                disabled={busy}
+                onChange={(event) => setForm({ ...form, project: event.target.value })}
+                placeholder="The folder or project this is about"
+              />
+            </label>
+            <label className="feature-request-field">
+              <span>Hand back</span>
+              <select value={form.format} disabled={busy} onChange={(event) => setForm({ ...form, format: event.target.value })}>
+                {FORMATS.map((format) => <option key={format.id} value={format.id}>{format.label}</option>)}
+              </select>
+            </label>
+            <fieldset className="research-when" disabled={busy}>
+              <legend>How often</legend>
+              {SCHEDULES.map((choice) => (
+                <label key={choice.id}>
+                  <input
+                    type="radio"
+                    name="research-schedule"
+                    value={choice.id}
+                    checked={form.schedule === choice.id}
+                    onChange={() => setForm({ ...form, schedule: choice.id })}
+                  />
+                  {choice.label}
+                </label>
+              ))}
+            </fieldset>
+            <p className="muted small">
+              {schedule?.note}
+              {form.schedule !== "once" && ` Each time it uses some of ${agentName}'s allowance. It is kept on this computer only, and you can pause or delete it from the Research button.`}
+            </p>
+            {error && <p className="error small" role="alert">{error}</p>}
+            <div className="row end">
+              <button type="button" className="btn ghost" disabled={busy} onClick={() => setForm(null)}>Cancel</button>
+              <button type="submit" className="btn primary" disabled={busy || !form.topic.trim()}>
+                {form.editing ? "Save" : form.schedule === "once" ? `Send to ${agentName}` : "Save and send now"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
