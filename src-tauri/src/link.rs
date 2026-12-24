@@ -2992,7 +2992,7 @@ impl Link {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).filter_map(|s| {
                 bluetooth_address(s).map(|address| format!("rfcomm://{address}"))
-                    .or_else(|| s.parse::<SocketAddr>().ok().filter(&ok).map(|address| address.to_string()))
+                    .or_else(|| s.parse::<SocketAddr>().ok().filter(ok).map(|address| address.to_string()))
             }).take(8).collect())
             .unwrap_or_default();
         // Scope IDs belong to the announcing host. Use only the scope observed on
