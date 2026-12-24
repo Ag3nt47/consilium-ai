@@ -1,0 +1,38 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "ab-1",
+  "windows": [
+    {
+      "id": "ab",
+      "component": "split_diff",
+      "title": "Plan A against plan B",
+      "payload": {
+        "left_label": "A",
+        "right_label": "B",
+        "rows": [
+          {
+            "key": "cost",
+            "label": "Monthly cost",
+            "left": 120,
+            "right": 95,
+            "change": "changed"
+          },
+          {
+            "key": "regions",
+            "label": "Regions",
+            "left": "2",
+            "right": "3",
+            "change": "changed"
+          },
+          {
+            "key": "sla",
+            "label": "SLA",
+            "left": "99.9%",
+            "right": "99.9%",
+            "change": "same"
+          }
+        ]
+      }
+    }
+  ]
+}

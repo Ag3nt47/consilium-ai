@@ -1,0 +1,7 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_9042",
+  "phase": "TRIAGE",
+  "ttl_seconds": 60,
+  "hypothesis": "Latency is up three times on the edge gateway. Checking recent deploys."
+}

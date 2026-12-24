@@ -1,0 +1,6 @@
+{
+  "type": "ERROR",
+  "code": "not_owner",
+  "message": "Another provider opened this storyline.",
+  "storyline_id": "story_9042"
+}

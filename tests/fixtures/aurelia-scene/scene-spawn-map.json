@@ -1,0 +1,54 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "outage-7",
+  "phase": "COMPARE",
+  "ttl_seconds": null,
+  "windows": [
+    {
+      "id": "sites",
+      "component": "map_pin",
+      "title": "Affected sites",
+      "severity": "critical",
+      "payload": {
+        "region": "Front Range",
+        "pins": [
+          {
+            "id": "den",
+            "label": "Denver POP",
+            "lat": 39.7392,
+            "lon": -104.9903,
+            "radius_km": 40,
+            "severity": "critical"
+          },
+          {
+            "id": "cos",
+            "label": "Colorado Springs POP",
+            "lat": 38.8339,
+            "lon": -104.8214,
+            "severity": "warning"
+          }
+        ]
+      }
+    },
+    {
+      "id": "shot",
+      "component": "image_canvas",
+      "title": "Status board",
+      "payload": {
+        "alt": "Status board with the Denver row marked red",
+        "image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAeCAIAAADlxgqWAAAARklEQVR42mMQEJMbVIhh1EGjDhruDjqh4UZnNOqgUQfR2EGj2Z6QgzTcouiMRh003Bw0mqhH09Cog0Zz2WiUjTpoNJdRiACwp0SaEJoElAAAAABJRU5ErkJggg==",
+        "regions": [
+          {
+            "id": "den",
+            "label": "Denver row",
+            "x": 0.1,
+            "y": 0.2,
+            "w": 0.8,
+            "h": 0.15,
+            "severity": "critical"
+          }
+        ]
+      }
+    }
+  ]
+}

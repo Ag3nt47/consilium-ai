@@ -1,0 +1,56 @@
+/* The chat's chip for an Aurelia scene (SceneChip.tsx). Aurelia draws the scene; this only
+   says where it went and lists what it holds. Colours come from the app's theme. */
+
+.scene-chip {
+  margin: 8px 0;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-left-width: 3px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 92%, black);
+  color: var(--text);
+  font-size: 13px;
+  overflow: hidden;
+}
+.scene-chip[data-tone="off"] { border-color: var(--border); }
+.scene-chip[data-tone="bad"] { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); }
+.scene-chip[data-tone="done"] { border-color: color-mix(in srgb, var(--muted) 60%, var(--border)); }
+[data-theme="netrunner"] .scene-chip { border-radius: 0; }
+[data-theme="glass"] .scene-chip { background: color-mix(in srgb, var(--panel) 62%, transparent); backdrop-filter: blur(14px); }
+
+.scene-chip-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 10px; }
+.scene-chip-line { display: flex; align-items: center; gap: 10px; padding: 6px 10px; }
+.scene-chip-mark {
+  flex: none; padding: 1px 7px; border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); border-radius: 999px;
+  color: var(--accent); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
+}
+.scene-chip[data-tone="off"] .scene-chip-mark, .scene-chip[data-tone="done"] .scene-chip-mark { border-color: var(--border); color: var(--muted); }
+.scene-chip[data-tone="bad"] .scene-chip-mark { border-color: var(--danger); color: var(--danger); }
+.scene-chip-title { font-weight: 600; }
+.scene-chip-status { flex: 1 1 180px; min-width: 0; color: var(--muted); font-size: 12px; }
+.scene-chip[data-tone="on"] .scene-chip-status { color: var(--accent); }
+.scene-chip[data-tone="bad"] .scene-chip-status { color: var(--danger); }
+.scene-chip-button {
+  flex: none; padding: 2px 9px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
+}
+.scene-chip-button:hover { border-color: var(--accent); color: var(--accent); }
+.scene-chip-note { margin: 0; padding: 0 10px 7px; color: var(--text); }
+.scene-chip-links { margin: 0; padding: 5px 10px 7px; border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); color: var(--muted); font-size: 12px; }
+.scene-chip-raw { margin: 0; padding: 8px 10px; max-height: 220px; overflow: auto; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.scene-chip-windows, .scene-chip-rows { margin: 0; padding: 0; list-style: none; }
+.scene-chip-windows > li { border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
+.scene-chip-windows > li[data-closed] { opacity: 0.55; }
+.scene-chip-windows summary { display: flex; align-items: baseline; gap: 8px; padding: 5px 10px; cursor: pointer; list-style: none; }
+.scene-chip-windows summary::-webkit-details-marker { display: none; }
+.scene-chip-windows summary::before { content: "▸"; flex: none; width: 10px; color: var(--muted); font-size: 10px; }
+.scene-chip-windows details[open] > summary::before { content: "▾"; }
+.scene-chip-windows summary[data-severity="warning"] .scene-chip-window { color: var(--task-priority, var(--accent)); }
+.scene-chip-windows summary[data-severity="critical"] .scene-chip-window { color: var(--danger); }
+.scene-chip-kind { color: var(--muted); font-size: 11px; }
+.scene-chip-focus { margin-left: auto; padding: 0 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); font-size: 11px; }
+.scene-chip-rows { padding: 0 10px 6px 28px; }
+.scene-chip-rows > li { padding: 1px 6px; border-radius: 4px; color: var(--text); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.scene-chip-windows summary:hover, .scene-chip-rows > li:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.scene-chip-windows [data-lit] { background: var(--accent-soft); color: var(--accent); }
+
+.scene-action-line { color: var(--muted); font-size: 12px; }

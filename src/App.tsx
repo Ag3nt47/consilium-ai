@@ -111,6 +111,8 @@ import { StatusBoxCard, StatusDock } from "./StatusBox";
 import { isStatusLanguage } from "./status-boxes.mjs";
 import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetLanguage } from "./genui.mjs";
 import { WidgetActionLine, WidgetCard, WidgetStage, useWidgetHub } from "./WidgetCard";
+import { SCENE_ACTION_PREFIX, isSceneLanguage } from "./scene.mjs";
+import { SceneActionLine, SceneChip, useAureliaScenes } from "./SceneChip";
 import { TaskBoardPanel } from "./tasks";
 import { WindowBridgeContext } from "./WindowBridge";
 import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
@@ -744,6 +746,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           const fence = fences[fi];
           if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
           if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isSceneLanguage(fence.lang)) return <SceneChip key={i} source={fence.code} conversation={event.conversation} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
@@ -780,6 +783,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         }
         if (inside.has(i)) return null;
         if (event.sender === "human" && line.includes(ACTION_PREFIX)) return <div key={i}><WidgetActionLine text={line} /></div>;
+        if (event.sender === "human" && line.includes(SCENE_ACTION_PREFIX)) return <div key={i}><SceneActionLine text={line} /></div>;
         if (/^\s*\(command ref [^\s#)]+#\d+\)\s*$/.test(line)) return null;
         const add = /^\s*ADD_AI:\s*(.*)$/i.exec(line);
         if (add && add[1].trim()) {
@@ -4530,6 +4534,13 @@ export default function App() {
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
+  // A `scene` fence goes to the Aurelia HUD (SceneChip.tsx). A choice made there comes back to
+  // the AI that drew the scene, in the conversation it belongs to, as one typed line.
+  useAureliaScenes(events, current, voice, (conversation, line, author) => {
+    const to = agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
+    if (conversation === currentRef.current) ownSendRef.current = true;
+    return api.send(conversation, line, to, 1).then(showSentMessage);
+  });
   const playbackSpectrum = usePlaybackSpectrum(voice, current);
   const dictation = useLocalDictation(voice && canListen);
   voiceRef.current = voice;

@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  MAX_STORYLINE_ID, SCENE_ACTION_PREFIX, actionFromAurelia, describeScene, fromWire, indexScenes, isSceneLanguage,
+  parseScene, pendingScenes, readSceneActionLine, sceneActionLine, sceneText, toWire, wireStoryline,
+} from "../src/scene.mjs";
+import schema from "../src/aurelia-scene-schema.mjs";
+
+const FIXTURES = new URL("./fixtures/aurelia-scene/", import.meta.url);
+const text = (name) => readFileSync(new URL(name, FIXTURES), "utf8");
+const load = (name) => JSON.parse(text(name));
+const manifest = load("manifest.json");
+const fence = (value, lang = "scene") => "```" + lang + "\n" + (typeof value === "string" ? value : JSON.stringify(value)) + "\n```";
+const message = (id, sender, body, ts = 1000) => ({ id, sender, kind: "message", text: body, ts });
+
+test("the check agrees with Aurelia's own fixtures", () => {
+  let checked = 0;
+  for (const entry of manifest) {
+    if (entry.schema !== "scene.schema.json") continue;
+    const raw = load(entry.file);
+    const parsed = parseScene(text(entry.file));
+    // What only Aurelia sends is refused here whatever its shape.
+    const ours = ["SCENE_SPAWN", "SYNC_FOCUS", "SCENE_RESOLVE"].includes(raw.type);
+    assert.equal(parsed.ok, entry.valid && ours, `${entry.file}: ${parsed.ok ? "passed" : parsed.error}`);
+    checked += 1;
+  }
+  assert.ok(checked >= 18);
+});
+
+test("a refusal says what is wrong in a sentence", () => {
+  const why = (name) => parseScene(text(`invalid/${name}.json`)).error;
+  assert.match(why("styled-payload"), /is not part of a scene\. A scene says what things mean, never how they look\./);
+  assert.match(why("unknown-component"), /component must be one of: chart_diff, split_diff/);
+  assert.match(why("remote-image"), /image is not written the way Aurelia expects/);
+  assert.match(why("action-with-command"), /actions\[0\]\.\w+ is not part of a scene/);
+  assert.match(why("focus-without-key"), /is missing "focus_key"/);
+  assert.equal(parseScene("").error, "The scene block is empty.");
+  assert.match(parseScene("{not json").error, /^The scene is not valid JSON/);
+  assert.match(parseScene(text("user-action.json")).error, /^Only Aurelia sends USER_ACTION/);
+  assert.match(parseScene('{"type":"<b>"}').error, /^A scene message needs a "type"/);
+  assert.match(parseScene("[]").error, /empty/);
+  assert.match(parseScene(JSON.stringify(Array(9).fill(load("sync-focus.json")))).error, /at most 8/);
+  const long = { ...load("scene-resolve.json"), storyline_id: "s".repeat(MAX_STORYLINE_ID + 1) };
+  assert.match(parseScene(JSON.stringify(long)).error, /storyline_id is longer/);
+});
+
+test("one fence may carry a few messages, and the writer cannot name its own provider", () => {
+  const parsed = parseScene(JSON.stringify([{ ...load("scene-spawn-minimal.json"), provider: "aurelia" }, load("sync-focus.json")]));
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(parsed.messages.map((item) => item.type), ["SCENE_SPAWN", "SYNC_FOCUS"]);
+  assert.equal("provider" in parsed.messages[0], false);
+});
+
+test("the copied contract is Aurelia's, whole", () => {
+  assert.equal(schema.$id, "https://aurelia.local/wire/scene/v1/scene.schema.json");
+  assert.equal(schema.oneOf.length, 5);
+  assert.equal(isSceneLanguage("Scene"), true);
+  assert.equal(isSceneLanguage("aurelia-scene"), true);
+  assert.equal(isSceneLanguage("widget"), false);
+});
+
+test("a storyline is named for its conversation on the bus", () => {
+  const a = wireStoryline("conversation-a", "story-1");
+  const b = wireStoryline("conversation-b", "story-1");
+  assert.notEqual(a, b);
+  assert.match(a, /^c[0-9a-f]{8}\.story-1$/);
+  assert.ok(wireStoryline("x", "s".repeat(MAX_STORYLINE_ID)).length <= 64);
+  assert.equal(fromWire(a, "conversation-a"), "story-1");
+  assert.equal(fromWire(a, "conversation-b"), null);
+  assert.equal(fromWire(undefined, "conversation-a"), null);
+  const sent = toWire(load("sync-focus.json"), "conversation-a");
+  assert.equal(sent.storyline_id, wireStoryline("conversation-a", "story_9042"));
+  assert.equal(parseScene(JSON.stringify(sent)).ok, true, "the marked name is still a valid id");
+  // While Consilium reads the reply aloud itself, Aurelia is asked to caption and not speak.
+  const quiet = toWire(load("scene-spawn-minimal.json"), "conversation-a", { captionsOnly: true });
+  assert.deepEqual(quiet.briefing, { voice: "off" });
+  assert.equal(parseScene(JSON.stringify(quiet)).ok, true);
+  const told = toWire(load("scene-spawn.json"), "conversation-a", { captionsOnly: true });
+  assert.equal(told.briefing.voice, "off");
+  assert.equal(told.briefing.beats.length, 4);
+  assert.equal("briefing" in toWire(load("sync-focus.json"), "conversation-a", { captionsOnly: true }), false);
+  const original = load("scene-spawn.json");
+  toWire(original, "conversation-a", { captionsOnly: true });
+  assert.equal(original.briefing.voice, "auto", "the original is left alone");
+});
+
+test("a scene is described in words, one line for each element a link can name", () => {
+  const scene = describeScene(load("scene-spawn.json"));
+  assert.equal(scene.title, "Latency spike on the edge gateway");
+  assert.deepEqual(scene.windows.map((window) => [window.id, window.kind, window.rows.length]),
+    [["win_metric", "chart", 4], ["win_events", "timeline", 2], ["win_commit", "card", 4], ["win_actions", "choices", 3]]);
+  assert.deepEqual(scene.windows[0].rows[2], { key: "09:10", name: "09:10", text: "09:10: Live 48 ms, Prev 7d 13 ms" });
+  assert.equal(scene.windows[1].rows[0].text, "09:10 Deploy v2.4.1 (commit_8a3f)");
+  assert.equal(scene.links[0].text, "Latency Delta: 09:10 ↔ Related Events: Deploy v2.4.1 (causal suspect)");
+  assert.equal(scene.links[1].text, "Related Events: Deploy v2.4.1 ↔ Suspect change (same entity)");
+  assert.equal(scene.beats.length, 4);
+  const plain = sceneText([load("scene-spawn.json"), load("scene-resolve.json")]);
+  assert.match(plain, /^Latency spike on the edge gateway\n/);
+  assert.match(plain, /\nLatency Delta \(chart, warning\)\n {2}09:00: Live 13 ms, Prev 7d 12 ms\n/);
+  assert.match(plain, /\nLinked:\n {2}Latency Delta: 09:10/);
+  assert.match(plain, /\n {2}Choice: Propose rollback\n/);
+  assert.match(plain, /\nResolved: Spike traced to Deploy v2\.4\.1/);
+  assert.doesNotMatch(plain, /[{}]|"type"/, "no JSON reaches the reader");
+  for (const name of ["scene-spawn-map.json", "scene-spawn-minimal.json", "scene-spawn-triage.json", "scene-spawn-loose-ends.json"]) {
+    assert.ok(sceneText([load(name)]).length > 10, name);
+    assert.doesNotMatch(sceneText([load(name)]), /base64|undefined|\[object/, name);
+  }
+});
+
+test("the conversation's record of its storylines", () => {
+  const events = [
+    message("e1", "claude", `Looking.\n${fence(load("scene-spawn-triage.json"))}`),
+    message("e2", "claude", `Here it is.\n${fence(load("scene-spawn.json"))}\nSee the chart.`),
+    message("e3", "human", "thanks"),
+    message("e4", "gpt", fence(load("scene-spawn-minimal.json"))),
+    message("e5", "gpt", fence(load("invalid/styled-payload.json"))),
+    message("e6", "gpt", "```scene\n{\"type\":\"SCENE_SPAWN\""),
+  ];
+  const stories = indexScenes(events);
+  assert.deepEqual([...stories.keys()], ["story_9042", "ab-1"]);
+  const story = stories.get("story_9042");
+  assert.equal(story.author, "claude");
+  assert.equal(story.title, "Latency spike on the edge gateway");
+  assert.deepEqual([...story.windows.keys()], ["win_metric", "win_events", "win_commit", "win_actions"]);
+  assert.equal(story.resolved, null);
+  const ended = indexScenes([...events, message("e7", "claude", fence(load("scene-resolve.json")))]);
+  assert.equal(ended.get("story_9042").resolved, "Spike traced to Deploy v2.4.1 — rolled back");
+  // It comes back: a new storyline under the old name.
+  const again = indexScenes([...events, message("e7", "claude", fence(load("scene-resolve.json"))), message("e8", "gpt", fence(load("scene-spawn-triage.json")))]);
+  assert.equal(again.get("story_9042").resolved, null);
+  assert.equal(again.get("story_9042").windows.size, 0);
+  assert.equal(again.get("story_9042").author, "gpt");
+});
+
+test("only a new message is sent to Aurelia by itself, and only once", () => {
+  const events = [
+    message("old", "claude", fence(load("scene-spawn-minimal.json")), 1_000),
+    message("new", "claude", `${fence(load("scene-spawn.json"))}\ntext\n${fence(load("sync-focus.json"))}\n${fence({ a: 1 }, "widget")}`, 500_000),
+    message("bad", "claude", fence(load("invalid/styled-payload.json")), 500_000),
+    { id: "sys", sender: "system", kind: "system", text: fence(load("scene-spawn.json")), ts: 500_000 },
+  ];
+  const sent = new Set();
+  const due = pendingScenes(events, { now: 510_000, sent });
+  assert.deepEqual(due.map((item) => [item.key, item.author, item.messages[0].type]), [["new#0", "claude", "SCENE_SPAWN"], ["new#1", "claude", "SYNC_FOCUS"]]);
+  due.forEach((item) => sent.add(item.key));
+  assert.deepEqual(pendingScenes(events, { now: 510_000, sent }), []);
+  assert.deepEqual(pendingScenes(events, { now: 900_000, sent: new Set() }), []);
+});
+
+test("a click in Aurelia becomes one line for the AI that sent the scene", () => {
+  const stories = indexScenes([message("e1", "claude", fence(load("scene-spawn.json")))]);
+  const wire = { ...load("user-action.json"), storyline_id: wireStoryline("conv-1", "story_9042") };
+  const action = actionFromAurelia(wire, "conv-1", stories);
+  assert.equal(action.author, "claude");
+  assert.equal(action.line, `${SCENE_ACTION_PREFIX} {"action_id":"rollback","label":"Propose rollback","storyline_id":"story_9042","window":"win_actions"}`);
+  assert.deepEqual(readSceneActionLine(action.line), { storyline_id: "story_9042", window: "win_actions", action_id: "rollback", label: "Propose rollback" });
+  assert.equal(readSceneActionLine("SCENE-ACTION: nope"), null);
+  assert.equal(readSceneActionLine("hello"), null);
+  assert.equal(readSceneActionLine(sceneActionLine({ storyline_id: "a", window: "b", action_id: "c" })).label, "");
+  // Not this conversation's storyline, not a deck, not a choice in it: nothing is said.
+  assert.equal(actionFromAurelia(wire, "conv-2", stories), null);
+  assert.equal(actionFromAurelia({ ...wire, source_window: "win_metric", action_id: "09:10" }, "conv-1", stories), null);
+  assert.equal(actionFromAurelia({ ...wire, action_id: "format-disk" }, "conv-1", stories), null);
+  assert.equal(actionFromAurelia({ ...wire, storyline_id: wireStoryline("conv-1", "other") }, "conv-1", stories), null);
+});
+
+test("the example in the documentation is a scene Aurelia would accept the shape of", () => {
+  const doc = readFileSync(new URL("../docs/AURELIA_SCENES.md", import.meta.url), "utf8");
+  const parsed = parseScene(doc.split("```scene\n")[1].split("\n```")[0]);
+  assert.equal(parsed.ok, true, parsed.error);
+  assert.equal(describeScene(parsed.messages[0]).links[0].text, "Latency: 09:10 ↔ Related events: Deploy v2.4.1 (causal suspect)");
+});

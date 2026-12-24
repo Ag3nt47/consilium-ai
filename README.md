@@ -234,11 +234,13 @@ Progress against the planning documents, from `node scripts/upgrade-progress.mjs
 | 4. App improvements | 0% (0/9) | 67% (6/9) |
 | 5. Offline AI development | 0% (0/6) | 83% (5/6) |
 | 6. Fourth update | 0% (0/5) | 40% (2/5) |
-| 7. Aurelia | 38% (3/8) | 50% (4/8) |
+| 7. Aurelia | 33% (3/9) | 56% (5/9) |
 
 ### Aurelia
 
 Aurelia is the appointment heads-up display that Consilium is being taught to serve. Its Windows prototype has a reticle, semantic hover, an OCR fallback and an appointment workflow. Consilium's side is a provider that returns only approved Calendar, Map and Contact cards. It is in draft pull request [#585](https://github.com/Ag3nt47/consilium-ai/pull/585) and passed its standalone Windows appointment exchange tests; it is not in a release yet. Live Council hand-off, disconnect checks and macOS acceptance remain. The ledger's Document 7 has each part's status.
+
+While Aurelia is running on the same computer, an AI can also write a `scene`: a few linked windows that Aurelia opens beside what you are looking at and tells you in order. Aurelia draws it; Consilium checks the scene, hands it over and shows a chip in the chat ([how it works](docs/AURELIA_SCENES.md)). This has been tested against Aurelia's real bus and its HUD drawn without a display, not yet in the installed app on a desktop.
 
 ### Split inference over Ethernet
 

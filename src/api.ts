@@ -958,6 +958,8 @@ export function buildCompare(b: Build, mine: Build): "newer" | "older" | "same" 
 }
 
 const appApi = {
+  /** Where Aurelia's scene bus is and its token, or null when Aurelia is not running here. */
+  aureliaSceneBus: () => invoke<{ url: string; token: string } | null>("aurelia_scene_bus"),
   agents: () => invoke<AgentInfo[]>("agents_status"),
   /** null while the startup inbox replay runs; afterwards the conversations it added to. */
   inboxReplayResult: () => invoke<string[] | null>("inbox_replay_result"),

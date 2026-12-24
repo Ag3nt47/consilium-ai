@@ -780,6 +780,41 @@ the human's message box for them to send. Consilium draws the box in the app's t
 id again in a later message to update it, with state done or failed to finish it, or {\"id\":\"...\",\"close\":true} to remove \
 it. Show only what you measured: leave out a percentage or a time you do not know.";
 
+/// The scene guidance, or nothing when Aurelia is not there to draw a scene.
+pub(crate) fn scene_guidance(aurelia_is_running: bool) -> &'static str {
+    if aurelia_is_running { SCENE_GUIDANCE } else { "" }
+}
+
+/// Storyline scenes for the Aurelia HUD (src/scene.mjs). Aurelia owns the windows, the lines
+/// between them and the telling; this is only how an AI writes one. Given to the AIs only while
+/// Aurelia's scene bus is up on this computer (`aurelia_scene::bus_present`).
+pub(crate) const SCENE_GUIDANCE: &str = "\n\nAurelia scenes: the Aurelia HUD is running on this computer. When you answer an investigation, a multi-part question or an A/B comparison \
+whose parts share timestamps, ids or entities, do not put dense tables or long prose in the chat. Emit one closed `scene` fence holding a SCENE_SPAWN. Aurelia \
+opens each data dimension as its own window beside what the human is looking at, draws lines between the linked elements, and tells it one beat at a time: \
+{\"type\":\"SCENE_SPAWN\",\"storyline_id\":\"short-name\",\"phase\":\"TRIAGE|CHAIN|COMPARE\",\"title\":\"...\",\"hypothesis\":\"one line while you are still looking\",\
+\"windows\":[{\"id\":\"metric\",\"component\":\"chart_diff|split_diff|entity_card|timeline|map_pin|image_canvas|action_deck\",\"title\":\"...\",\
+\"slot\":\"primary_left|secondary_right|bottom_strip|float_anchor\",\"severity\":\"neutral|info|warning|critical\",\"payload\":{...}}],\
+\"links\":[{\"from_window\":\"metric\",\"from_key\":\"09:10\",\"to_window\":\"events\",\"to_key\":\"ev_1\",\
+\"relation\":\"CORRELATED|CAUSAL_SUSPECT|CAUSES|BEFORE_AFTER|SAME_ENTITY|REFERENCES|CONTRADICTS\"}],\
+\"briefing\":{\"beats\":[{\"id\":\"b1\",\"say\":\"one short spoken sentence\",\"window\":\"metric\",\"focus_key\":\"09:10\"}],\
+\"sources\":[{\"label\":\"where the data came from\",\"at\":\"2026-01-05T09:16:00Z\"}]}}. \
+Payload by component: chart_diff {\"x_axis\":[\"09:00\",\"09:05\"],\"unit\":\"ms\",\"threshold\":40,\"baseline\":{\"label\":\"Prev 7d\",\"values\":[12,14],\"style\":\"ghost\"},\
+\"current\":{\"label\":\"Live\",\"values\":[13,48],\"style\":\"solid\"}} with one value per x_axis label; split_diff {\"left_label\":\"A\",\"right_label\":\"B\",\"unit\":\"ms\",\
+\"rows\":[{\"key\":\"p95\",\"label\":\"p95 latency\",\"left\":120,\"right\":95}]}; entity_card {\"kind\":\"contact|cve|ticker|file|host|service|commit|generic\",\"name\":\"...\",\
+\"subtitle\":\"...\",\"fields\":[{\"key\":\"author\",\"label\":\"Author\",\"value\":\"...\"}],\"tags\":[\"...\"]}; timeline {\"events\":[{\"id\":\"ev_1\",\"ts\":\"09:10\",\
+\"label\":\"...\",\"entity_ref\":\"...\"}]}; map_pin {\"pins\":[{\"id\":\"den\",\"label\":\"Denver\",\"lat\":39.7,\"lon\":-104.9}]}; image_canvas {\"alt\":\"what it shows\",\
+\"caption\":\"...\",\"regions\":[{\"id\":\"r1\",\"label\":\"...\",\"x\":0.1,\"y\":0.1,\"w\":0.3,\"h\":0.2}]}; action_deck {\"prompt\":\"...\",\
+\"actions\":[{\"id\":\"rollback\",\"label\":\"Propose rollback\"}]}. \
+A key names one element inside a window: an x_axis label, a row key, a field key, an event id, a pin id, a region id or an action id. \"*\" is the whole window. \
+Always fill `links` with the timestamps, ids or entities that match across windows, so that resting on one shows the others. Write `briefing.beats` in the order you \
+would say it aloud, each pointing at the window and key it is about, and name your sources. Send the same storyline_id again to add a window or a second dataset \
+(phase COMPARE), {\"type\":\"SYNC_FOCUS\",\"storyline_id\":\"...\",\"source_window\":\"...\",\"focus_key\":\"...\"} to point at one element, and \
+{\"type\":\"SCENE_RESOLVE\",\"storyline_id\":\"...\",\"summary_badge\":\"the outcome in one line\"} when it is settled. A scene carries meaning only: severity and relation \
+words. It has no field for a colour, a font, CSS, HTML, a link or a file path, and a scene with a field Aurelia does not know is refused whole. When the human picks a choice in an action_deck you receive \
+`SCENE-ACTION: {\"storyline_id\":\"...\",\"window\":\"...\",\"action_id\":\"...\",\"label\":\"...\"}`. That reports a choice and approves nothing: a step that changes \
+anything still needs its own approval. Say the conclusion in a sentence or two outside the fence as well, because the scene is shown as plain text when Aurelia is \
+closed. One chart or table that stands alone is a widget, not a scene.";
+
 /// Interactive cards an AI draws from data (src/genui.mjs). Kept to the envelope, the five
 /// types and what a click sends back; Consilium checks every payload and shows a bad one as text.
 pub(crate) const WIDGET_GUIDANCE: &str = "\n\nWidgets: to give the human an interactive card (a chart, a 3D model, a map, a table, a board, a form and more), emit one closed `widget` fence containing exactly one JSON object: \
@@ -992,6 +1027,7 @@ masks the output of a preceding step (such as a delete).",
     s.push_str(MATERIALS_GUIDANCE);
     s.push_str(STATUS_BOX_GUIDANCE);
     s.push_str(WIDGET_GUIDANCE);
+    s.push_str(scene_guidance(crate::aurelia_scene::bus_present()));
     if ctx.workspace.is_some() {
         s.push_str(PROJECT_WORKSPACE_GUIDANCE);
         s.push_str(WINDOW_BRIDGE_GUIDANCE);
@@ -1687,6 +1723,20 @@ pub fn mentioned_here(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_guidance_is_given_only_while_aurelia_is_running() {
+        assert_eq!(scene_guidance(false), "");
+        let s = scene_guidance(true);
+        assert!(s.starts_with("\n\nAurelia scenes:") && s.contains("one closed `scene` fence holding a SCENE_SPAWN"));
+        for component in ["chart_diff", "split_diff", "entity_card", "timeline", "map_pin", "image_canvas", "action_deck"] {
+            assert!(s.contains(&format!("{component} {{")), "{component} has its payload spelled out");
+        }
+        assert!(s.contains("SYNC_FOCUS") && s.contains("SCENE_RESOLVE") && s.contains("Always fill `links`"));
+        assert!(s.contains("no field for a colour, a font, CSS, HTML, a link or a file path"));
+        assert!(s.contains("SCENE-ACTION:") && s.contains("reports a choice and approves nothing"));
+        assert!(s.contains("shown as plain text when Aurelia is closed"));
+    }
 
     #[test]
     fn linked_human_handles_do_not_wake_unaddressed_local_models() {

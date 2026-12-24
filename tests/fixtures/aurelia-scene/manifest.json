@@ -1,0 +1,175 @@
+[
+  {
+    "file": "scene-spawn.json",
+    "schema": "scene.schema.json",
+    "case": "a linked storyline with a briefing",
+    "valid": true,
+    "accepted": {
+      "windows": 4,
+      "links": 2,
+      "beats": 4
+    }
+  },
+  {
+    "file": "scene-spawn-triage.json",
+    "schema": "scene.schema.json",
+    "case": "a one-line hypothesis before any window",
+    "valid": true,
+    "accepted": {
+      "windows": 0,
+      "links": 0,
+      "beats": 0
+    }
+  },
+  {
+    "file": "scene-spawn-minimal.json",
+    "schema": "scene.schema.json",
+    "case": "one A/B window with every default",
+    "valid": true,
+    "accepted": {
+      "windows": 1,
+      "links": 0,
+      "beats": 0
+    }
+  },
+  {
+    "file": "scene-spawn-captions-only.json",
+    "schema": "scene.schema.json",
+    "case": "voice off with no beats: the HUD writes the telling and captions it",
+    "valid": true,
+    "accepted": {
+      "windows": 1,
+      "links": 0,
+      "beats": 0
+    }
+  },
+  {
+    "file": "scene-spawn-map.json",
+    "schema": "scene.schema.json",
+    "case": "pins and an embedded image that never expire",
+    "valid": true,
+    "accepted": {
+      "windows": 2,
+      "links": 0,
+      "beats": 0
+    }
+  },
+  {
+    "file": "scene-spawn-loose-ends.json",
+    "schema": "scene.schema.json",
+    "case": "links and beats that point nowhere are dropped, the scene is kept",
+    "valid": true,
+    "accepted": {
+      "windows": 4,
+      "links": 2,
+      "beats": 6,
+      "dropped": 5
+    }
+  },
+  {
+    "file": "sync-focus.json",
+    "schema": "scene.schema.json",
+    "case": "a focused point",
+    "valid": true
+  },
+  {
+    "file": "scene-resolve.json",
+    "schema": "scene.schema.json",
+    "case": "a storyline folded into its summary",
+    "valid": true
+  },
+  {
+    "file": "user-action.json",
+    "schema": "scene.schema.json",
+    "case": "a click reported as data",
+    "valid": true
+  },
+  {
+    "file": "window-closed.json",
+    "schema": "scene.schema.json",
+    "case": "a window the person closed",
+    "valid": true
+  },
+  {
+    "file": "bus-hello.json",
+    "schema": "bus.schema.json",
+    "case": "a provider's greeting",
+    "valid": true
+  },
+  {
+    "file": "bus-welcome.json",
+    "schema": "bus.schema.json",
+    "case": "the bus's answer",
+    "valid": true
+  },
+  {
+    "file": "bus-error.json",
+    "schema": "bus.schema.json",
+    "case": "a refusal",
+    "valid": true
+  },
+  {
+    "file": "invalid/styled-payload.json",
+    "schema": "scene.schema.json",
+    "case": "a colour in a payload",
+    "valid": false
+  },
+  {
+    "file": "invalid/unknown-component.json",
+    "schema": "scene.schema.json",
+    "case": "a component that does not exist",
+    "valid": false
+  },
+  {
+    "file": "invalid/control-character.json",
+    "schema": "scene.schema.json",
+    "case": "a control character in a title",
+    "valid": false
+  },
+  {
+    "file": "invalid/action-with-command.json",
+    "schema": "scene.schema.json",
+    "case": "an action that carries a command",
+    "valid": false
+  },
+  {
+    "file": "invalid/remote-image.json",
+    "schema": "scene.schema.json",
+    "case": "an image given as an address",
+    "valid": false
+  },
+  {
+    "file": "invalid/focus-without-key.json",
+    "schema": "scene.schema.json",
+    "case": "a focus with no key",
+    "valid": false
+  },
+  {
+    "file": "invalid/duplicate-window.json",
+    "schema": "scene.schema.json",
+    "case": "two windows with one id",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/trace-length.json",
+    "schema": "scene.schema.json",
+    "case": "a trace shorter than its axis",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/duplicate-key.json",
+    "schema": "scene.schema.json",
+    "case": "two events with one id",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/nothing-to-show.json",
+    "schema": "scene.schema.json",
+    "case": "no window and no hypothesis",
+    "valid": true,
+    "accepted": null
+  }
+]

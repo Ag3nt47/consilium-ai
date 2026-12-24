@@ -1,0 +1,39 @@
+export type SceneMessage =
+  | { type: "SCENE_SPAWN"; storyline_id: string; title?: string; hypothesis?: string; phase?: string; windows?: unknown[]; links?: unknown[]; briefing?: Record<string, unknown>; [key: string]: unknown }
+  | { type: "SYNC_FOCUS"; storyline_id: string; source_window: string; focus_key: string; active?: boolean; lock?: boolean }
+  | { type: "SCENE_RESOLVE"; storyline_id: string; summary_badge?: string; collapse_mode?: string; resolved_by?: string };
+
+export type ParsedScene = { ok: true; messages: SceneMessage[] } | { ok: false; error: string };
+
+export interface SceneRow { key: string; name: string; text: string }
+export interface SceneWindow { id: string; title: string; component: string; kind: string; severity: string; rows: SceneRow[] }
+export interface SceneLinkText { from: { window: string; key: string }; to: { window: string; key: string }; relation: string; text: string }
+export interface SceneDescription {
+  storyline: string; title: string; phase: string; hypothesis: string;
+  windows: SceneWindow[]; links: SceneLinkText[]; beats: string[]; sources: string[];
+}
+export interface Storyline {
+  id: string; title: string; windows: Map<string, SceneWindow>; resolved: string | null;
+  author: string; eventId: string; at: number;
+}
+export type SceneEvent = { id: string; sender: string; kind: string; text: string; ts: number };
+
+export const SCENE_PROTOCOL: string;
+export const SCENE_LANGUAGES: Set<string>;
+export const SCENE_ACTION_PREFIX: string;
+export const MAX_SCENE_BYTES: number;
+export const MAX_MESSAGES: number;
+export const MAX_STORYLINE_ID: number;
+export const FRESH_MS: number;
+export function isSceneLanguage(language: unknown): boolean;
+export function parseScene(source: string): ParsedScene;
+export function wireStoryline(conversation: string, storylineId: string): string;
+export function toWire<T extends SceneMessage>(message: T, conversation: string, options?: { captionsOnly?: boolean }): T;
+export function fromWire(wireId: unknown, conversation: string): string | null;
+export function describeScene(spawn: SceneMessage): SceneDescription;
+export function sceneText(messages: readonly SceneMessage[]): string;
+export function indexScenes(events: readonly SceneEvent[]): Map<string, Storyline>;
+export function pendingScenes(events: readonly SceneEvent[], options: { now: number; sent: { has(key: string): boolean }; freshMs?: number }): { key: string; author: string; messages: SceneMessage[] }[];
+export function sceneActionLine(action: { storyline_id: string; window: string; action_id: string; label?: string }): string;
+export function readSceneActionLine(text: string): { storyline_id: string; window: string; action_id: string; label: string } | null;
+export function actionFromAurelia(message: Record<string, unknown>, conversation: string, stories: Map<string, Storyline>): { author: string; line: string } | null;

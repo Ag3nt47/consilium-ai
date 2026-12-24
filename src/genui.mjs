@@ -554,7 +554,7 @@ export function readActionLine(text) {
   return { widget_id: raw.widget_id, version: raw.version, action: raw.action, payload, key: `${raw.widget_id}@${raw.version}:${raw.action}:${stable(payload)}` };
 }
 
-function closedFences(text) {
+export function closedFences(text) {
   const found = [];
   let open = null;
   for (const row of text.split("\n")) {

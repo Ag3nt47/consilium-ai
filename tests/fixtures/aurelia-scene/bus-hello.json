@@ -1,0 +1,7 @@
+{
+  "type": "HELLO",
+  "protocol": "aurelia.scene/1",
+  "role": "provider",
+  "client_id": "consilium",
+  "token": "synthetic-fixture-token-0000000000000000000"
+}

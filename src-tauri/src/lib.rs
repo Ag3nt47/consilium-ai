@@ -8,6 +8,7 @@ mod agent_updates;
 mod cli_updates;
 mod apiagent;
 mod attach;
+mod aurelia_scene;
 mod autocontinue;
 mod completion_audit;
 mod computer_control;
@@ -2049,6 +2050,13 @@ async fn run_edited_command(
     run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true).await.map(Some)
 }
 
+/// Where Aurelia's scene bus is and the token to greet it with, when Aurelia is running on
+/// this computer (aurelia_scene.rs). The window connects to it to hand over `scene` fences.
+#[tauri::command]
+fn aurelia_scene_bus() -> Option<aurelia_scene::SceneBus> {
+    aurelia_scene::read_bus()
+}
+
 /// Which command boxes are running on this computer now (`{event_id}#{index}`), whether a Run
 /// click or auto-run started them.
 #[tauri::command]
@@ -3340,6 +3348,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            aurelia_scene_bus,
             inbox_replay_result,
             transcription_status,
             transcription_install_model,

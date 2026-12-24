@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- AIs can put a multi-part answer on the Aurelia HUD. While Aurelia is running on the same computer, an AI answering an investigation or an A/B comparison can write a `scene`: a few linked windows (a chart against its baseline, a timeline, an entity card, a comparison table, a map, an image, a row of choices) that Aurelia opens beside what you are looking at, joins with leader lines and tells you one beat at a time. Aurelia draws all of it. In the chat Consilium shows a chip that says where the scene went and lists what it holds; resting the pointer on a line there lights that element on the HUD, and the other way round. A choice you pick on the HUD is sent to the AI that drew the scene as one line, and approves nothing by itself. When Aurelia is not running the scene reads as plain text in the chat. See `docs/AURELIA_SCENES.md`.
+
 ## 0.3.91
 
 - AIs can draw interactive cards in the chat from data: a chart (hover readout, series you can switch off, CSV and SVG export), proposed changes you accept or reject one by one, an approval with its risk and how to undo it, a tree of work with Pause, Resume and Retry, and a Mermaid diagram. Consilium checks each card and draws it in the app's theme; a card that fails its checks is shown as plain text. A click is sent to the AI that drew the card as one typed line, at most once, and never to a card a newer version has replaced. An approval card answers the AI only: a command still follows your Auto-run setting. See `docs/GENERATIVE_WIDGETS.md`.
