@@ -347,6 +347,9 @@ pub struct PeerResourceReport {
     /// Local classification is independent of the optional provider model name.
     local_review_agents: Vec<String>,
     voice_capabilities: Vec<crate::voice_packs::VoiceProfile>,
+    /// Bounded mesh radio capability and recovery state reported by this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    radio_capabilities: Option<crate::radio_recovery::MeshRadioCapabilities>,
 }
 
 /// Why an incoming message was turned away.
@@ -1751,6 +1754,10 @@ impl Sync {
                 .filter_map(|value| serde_json::from_value(value.clone()).ok())
                 .filter(crate::peer_voice::valid_profile)
                 .filter(|voice| seen_voice_ids.insert(voice.id.clone())).take(64).collect();
+            let radio_capabilities = packet.payload.get("radio_capabilities")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<crate::radio_recovery::MeshRadioCapabilities>(value).ok())
+                .and_then(crate::radio_recovery::validate_peer_capabilities);
             r.insert(packet.node_id.clone(), PeerResourceReport {
                 resources: res,
                 supports_request_id: correlation.is_some(),
@@ -1758,6 +1765,7 @@ impl Sync {
                 model_capabilities,
                 local_review_agents,
                 voice_capabilities,
+                radio_capabilities,
             });
         }
         Ok(None)
@@ -2210,6 +2218,7 @@ impl Sync {
             "model_capabilities": crate::customai::local_model_capabilities(),
             "local_review_agents": crate::agents::all().into_iter().filter(|agent| crate::agents::is_local(agent)).map(|agent| agent.id).collect::<Vec<_>>(),
             "voice_capabilities": crate::voice_packs::local_voice_capabilities(),
+            "radio_capabilities": crate::radio_recovery::cached_capabilities(),
             "to": [],
             "text": serialized,
         });
@@ -2238,6 +2247,12 @@ impl Sync {
     fn peer_voice_capabilities(&self) -> HashMap<String, Vec<crate::voice_packs::VoiceProfile>> {
         self.resources.lock().unwrap().iter()
             .map(|(node, report)| (node.clone(), report.voice_capabilities.clone())).collect()
+    }
+
+    fn peer_radio_capabilities(&self) -> HashMap<String, crate::radio_recovery::MeshRadioCapabilities> {
+        self.resources.lock().unwrap().iter()
+            .filter_map(|(node, report)| report.radio_capabilities.clone().map(|caps| (node.clone(), caps)))
+            .collect()
     }
 
     /// Records that event `id` is being sent; false if it already was.
@@ -4030,6 +4045,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
         let mut review_positions = HashMap::<(String, String), usize>::new();
         let mut advertised_models = Vec::new();
         let mut advertised_voices = Vec::new();
+        let mut advertised_radios: Option<crate::radio_recovery::MeshRadioCapabilities> = None;
         let mut models_advertised_at = std::time::Instant::now();
         loop {
             if let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) {
@@ -4142,14 +4158,20 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     let _ = s.poll_board_sync(link);
                     let models = crate::customai::local_model_capabilities();
                     let voices = crate::voice_packs::local_voice_capabilities();
+                    let radios = crate::radio_recovery::cached_capabilities();
+                    let radios_changed = !connected.is_empty()
+                        && advertised_radios
+                            .as_ref()
+                            .is_some_and(|prev| crate::radio_recovery::capabilities_changed(&radios, prev));
                     if (!connected.is_empty() && voices != advertised_voices)
+                        || radios_changed
                         || model_capabilities_need_advertisement(
                         &connected,
                         &resource_peers,
                         &models,
                         &advertised_models,
                         models_advertised_at.elapsed(),
-                    ) {
+                    ) || radios_changed {
                         let data = crate::data_dir();
                         let sent = connected.iter().all(|node| {
                             s.send_resources(data.as_deref(), Some(node), None).is_ok()
@@ -4158,6 +4180,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                             resource_peers = connected;
                             advertised_models = models;
                             advertised_voices = voices;
+                            advertised_radios = Some(radios);
                             models_advertised_at = std::time::Instant::now();
                         }
                     }
@@ -4741,6 +4764,10 @@ pub fn peer_model_capabilities() -> HashMap<String, Vec<crate::customai::ModelCa
 
 pub(crate) fn peer_voice_capabilities() -> HashMap<String, Vec<crate::voice_packs::VoiceProfile>> {
     SYNC.get().map(|sync| sync.peer_voice_capabilities()).unwrap_or_default()
+}
+
+pub fn peer_radio_capabilities() -> HashMap<String, crate::radio_recovery::MeshRadioCapabilities> {
+    SYNC.get().map(|sync| sync.peer_radio_capabilities()).unwrap_or_default()
 }
 
 fn model_capabilities_need_advertisement(
@@ -7202,6 +7229,9 @@ mod tests {
             tools: vec!["cargo".into(), "git".into(), "ggml-rpc-server".into()],
             updated_at: 100000,
         };
+        let local_radios = crate::radio_recovery::cached_capabilities();
+        let mut invalid_radios = local_radios.clone();
+        invalid_radios.os = "bad os!".into();
         let packet = packet(
             "node-windows",
             "res1",
@@ -7219,6 +7249,7 @@ mod tests {
                     { "id": "piper/lessac", "name": "Lessac", "lang": "en-US" },
                     { "id": "bad id", "name": "Unusable", "lang": "en" }
                 ],
+                "radio_capabilities": local_radios,
                 "text": serde_json::to_string(&sample).unwrap(),
             }),
         );
@@ -7228,6 +7259,7 @@ mod tests {
         second.id = "res2".into();
         second.node_id = "node-second".into();
         second.payload["resource_request_id"] = serde_json::json!("memory-request-1");
+        second.payload["radio_capabilities"] = serde_json::to_value(&invalid_radios).unwrap();
         b.file(&second, "MSI-AGENT47").unwrap();
         let recorded = b.peer_resources();
         assert_eq!(recorded.len(), 2);
@@ -7240,6 +7272,9 @@ mod tests {
         assert_eq!(b.peer_voice_capabilities()["node-windows"], vec![crate::voice_packs::VoiceProfile {
             id: "piper/lessac".into(), name: "Lessac".into(), lang: "en-US".into(),
         }]);
+        let radios = b.peer_radio_capabilities();
+        assert_eq!(radios.get("node-windows"), Some(&local_radios));
+        assert!(!radios.contains_key("node-second"));
         second.id = "resources-no-voices".into();
         second.payload["voice_capabilities"] = serde_json::json!([]);
         b.file(&second, "MSI-AGENT47").unwrap();

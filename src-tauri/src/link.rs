@@ -595,6 +595,9 @@ pub struct PeerView {
     pub handshake: Vec<AiHandshake>,
     /// All known candidate routes (wired Ethernet, Wi-Fi, direct cable) for failover.
     pub addrs: Vec<String>,
+    /// Bounded radio recovery capability snapshot reported by this peer over PeerSync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio_capabilities: Option<crate::radio_recovery::MeshRadioCapabilities>,
 }
 
 /// The handshake between this computer (named `me`) and the linked computer `node_id` (named
@@ -642,6 +645,8 @@ pub struct LinkStatus {
     /// The build this computer runs, and what it is doing to match the others (see `follow`).
     pub build: crate::build_id::Build,
     pub follow: crate::follow::Status,
+    /// Local mesh radio recovery capabilities and retry-budget state.
+    pub radio_capabilities: crate::radio_recovery::MeshRadioCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1220,6 +1225,7 @@ impl Link {
         } else {
             self.stop();
         }
+        crate::radio_recovery::coordinator().reset_budget();
         Ok(())
     }
 
@@ -1668,9 +1674,11 @@ impl Link {
         let peers = self.0.peers.lock().unwrap();
         let pending = self.0.pending.lock().unwrap();
         let delivery = self.delivery_health(now_ms());
+        let peer_radios = crate::peer_sync::peer_radio_capabilities();
         LinkStatus {
             build: crate::build_id::Build::this(),
             follow: crate::follow::status(),
+            radio_capabilities: crate::radio_recovery::cached_capabilities(),
             enabled: cfg.enabled,
             node_id: cfg.node_id.clone(),
             name: cfg.name.clone(),
@@ -1703,6 +1711,7 @@ impl Link {
                         build: s.and_then(|s| s.build.clone()),
                         handshake: handshake(&p.node_id, &p.name, &cfg.name, s.filter(|s| s.tx.is_some())),
                         addrs: p.addrs.clone(),
+                        radio_capabilities: peer_radios.get(&p.node_id).cloned(),
                     }
                 })
                 .collect(),
@@ -3200,6 +3209,13 @@ impl Link {
         }
         let peers = self.0.cfg.lock().unwrap().peers.clone();
         if !has_disconnected_saved_peer(&peers, &self.0.peers.lock().unwrap()) { return; }
+        let coordinator = crate::radio_recovery::coordinator();
+        if !matches!(
+            coordinator.try_begin(Instant::now(), now_ms(), true),
+            crate::radio_recovery::AttemptGate::Allowed
+        ) {
+            return;
+        }
         *last_attempt = Some(Instant::now());
         let attempt = authorized.child_token();
         let _cancel_on_exit = attempt.clone().drop_guard();
@@ -3215,16 +3231,32 @@ impl Link {
         let (wifi, bluetooth) = tokio::join!(wifi, bluetooth);
         *last_attempt = Some(Instant::now());
         if authorized.is_cancelled() {
+            coordinator.finish(crate::radio_recovery::RecoveryOutcome::Cancelled, None);
             return;
         }
         let wifi = wifi.unwrap_or_else(|error| Err(format!("Automatic Wi-Fi recovery worker failed: {error}")));
-        for error in [wifi.as_ref().err(), bluetooth.as_ref().err()].into_iter().flatten() {
+        let errors: Vec<String> = [wifi.as_ref().err(), bluetooth.as_ref().err()]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        for error in &errors {
             eprintln!("peer link radio recovery: {error}");
         }
-        if wifi.unwrap_or(false) || bluetooth.unwrap_or(false) {
+        let changed = wifi.as_ref().is_ok_and(|changed| *changed)
+            || bluetooth.as_ref().is_ok_and(|changed| *changed);
+        if changed {
+            coordinator.finish(crate::radio_recovery::RecoveryOutcome::Recovered, None);
             // Radio state alone is not success. Wake the ordinary route dialler;
             // only its authenticated handshake is allowed to publish connected.
             self.0.wake_dial.notify_waiters();
+        } else if !errors.is_empty() {
+            coordinator.finish(
+                crate::radio_recovery::RecoveryOutcome::Failed,
+                Some(&errors.join("; ")),
+            );
+        } else {
+            coordinator.finish(crate::radio_recovery::RecoveryOutcome::AlreadyOn, None);
         }
     }
 
@@ -3420,6 +3452,7 @@ impl Link {
             drop(pending);
             s.generation
         };
+        crate::radio_recovery::coordinator().record_mesh_connected();
         let current = |link: &Link| {
             link.0.peers.lock().unwrap().get(&peer.node_id).is_some_and(|s| s.generation == generation && s.tx.is_some())
         };

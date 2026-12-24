@@ -772,6 +772,34 @@ export const demoApi = {
     };
   },
   linkDiscoverLan: async () => [],
+  meshRadioCapabilities: async () => ({
+    os: "macos",
+    wifi: {
+      kind: "wifi" as const,
+      power_state: "on" as const,
+      auto_recovery: "automatic" as const,
+      enabled_in_app: true,
+      detail: "Wi-Fi connected (88%); automatic recovery ready.",
+    },
+    bluetooth: {
+      kind: "bluetooth" as const,
+      power_state: "on" as const,
+      auto_recovery: "automatic" as const,
+      enabled_in_app: true,
+      detail: "Bluetooth is ready for a paired Windows computer.",
+    },
+    recovery: {
+      attempts_in_window: 0,
+      max_attempts: 3,
+      cooldown_secs: 30,
+      cooldown_remaining_ms: 0,
+      capped: false,
+      last_attempt_ms: null,
+      last_outcome: "idle" as const,
+      last_error: null,
+    },
+    updated_at: Date.now(),
+  }),
   linkStatus: async () => ({
     enabled: true,
     node_id: "demo-node-mac",

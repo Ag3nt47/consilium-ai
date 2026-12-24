@@ -94,6 +94,18 @@ fn fresh<T: Clone>(cache: &Mutex<Cached<T>>) -> Option<T> {
     (at.elapsed() < *ttl).then(|| status.clone())
 }
 
+pub fn cached_sample() -> Option<WifiStatus> {
+    let mut status = fresh(&WIFI_CACHE)?;
+    status.ethernet = fresh(&ETHERNET_CACHE).flatten();
+    if !status.connected {
+        status.recovery_detail = RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    }
+    Some(status)
+}
+
+pub fn auto_recovery_supported() -> bool {
+    cfg!(any(target_os = "macos", windows, target_os = "linux"))
+}
 pub fn sample() -> WifiStatus {
     let mut status = sample_with(&WIFI_CACHE, &WIFI_PROBING, || {
         let (status, cost) = probe();

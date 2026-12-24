@@ -667,6 +667,37 @@ export interface WifiStatus {
   recovery_detail?: string;
 }
 
+export type RadioPowerState = "on" | "off" | "unavailable" | "unknown";
+export type RecoverySupport = "automatic" | "manual_only" | "unsupported";
+export type RecoveryOutcome = "idle" | "recovered" | "already_on" | "failed" | "capped" | "cancelled";
+
+export type RadioCapability = {
+  kind: "wifi" | "bluetooth";
+  power_state: RadioPowerState;
+  auto_recovery: RecoverySupport;
+  enabled_in_app: boolean;
+  detail: string;
+};
+
+export type RecoverySnapshot = {
+  attempts_in_window: number;
+  max_attempts: number;
+  cooldown_secs: number;
+  cooldown_remaining_ms: number;
+  capped: boolean;
+  last_attempt_ms: number | null;
+  last_outcome: RecoveryOutcome;
+  last_error?: string | null;
+};
+
+export type MeshRadioCapabilities = {
+  os: string;
+  wifi: RadioCapability;
+  bluetooth: RadioCapability;
+  recovery: RecoverySnapshot;
+  updated_at: number;
+};
+
 /** Authenticated capacity report from one linked computer. */
 export type PeerResourceReport = {
   computer?: string;
@@ -684,6 +715,7 @@ export type PeerResourceReport = {
   supports_request_id?: boolean;
   request_id?: string | null;
   model_capabilities?: { agent: string; model: string; runner: string }[];
+  radio_capabilities?: MeshRadioCapabilities | null;
 };
 
 export interface TokenUsage {
@@ -766,6 +798,8 @@ export type LinkPeer = {
   handshake?: AiHandshake[];
   /** Known candidate routes (wired Ethernet, Wi-Fi, direct cable) for failover. */
   addrs: string[];
+  /** Mesh radio capability and recovery state reported by this peer. */
+  radio_capabilities?: MeshRadioCapabilities | null;
 };
 
 /** Last host-confirmed result of a linked per-chat switch, or null while pending. */
@@ -879,6 +913,8 @@ export type LinkStatus = {
   /** The build this computer runs, and what it is doing to match the newest linked computer. */
   build?: Build;
   follow?: FollowStatus;
+  /** Local mesh radio recovery capabilities and retry-budget state. */
+  radio_capabilities?: MeshRadioCapabilities | null;
 };
 
 /** The communication stress test with one linked computer (src-tauri/src/link.rs). */
@@ -998,6 +1034,7 @@ const appApi = {
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */
   linkDiscoverLan: (includeLegacy = true) => invoke<string[]>("link_discover_lan", { includeLegacy }),
   linkStatus: () => invoke<LinkStatus>("link_status"),
+  meshRadioCapabilities: () => invoke<MeshRadioCapabilities>("mesh_radio_capabilities"),
   conversationSyncStatus: () => invoke<Record<string, ConversationSyncStatus>>("get_conversation_sync_status"),
   bluetoothStatus: () => invoke<BluetoothStatus>("bluetooth_status"),
   bluetoothSetEnabled: (enabled: boolean) => invoke<BluetoothStatus>("bluetooth_set_enabled", { enabled }),
