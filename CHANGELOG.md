@@ -6,6 +6,7 @@
 - A file downloaded from a web page in the workspace asks where to save it every time (Windows and macOS). A page can download one file at a time and must wait a few seconds after you cancel. Files reach a page only through the system's file picker, so one dragged onto it is refused.
 - Windows has full screen: press F11 or the Full screen button. It covers the title bar and the taskbar. Move the pointer to the top edge for minimise, leave full screen and close, or to the bottom edge for the taskbar.
 - Local AIs are no longer told to ask you for permission. A command that needs approval already waits for it, and a decision they cannot make is handed to a cloud AI. Small models used to ask a question instead of doing the task.
+- A third starter window, a progress view, sits beside the task board and the dashboard in `docs/window-starters`. Opened in the workspace it lists what is running, how far along each item is, about how long it has left and how long it has taken, with the times counting on between updates and a button that puts a question about an item in your message box. It is the replacement for the progress pill that was switched off in 0.3.89, made as a window an AI can change.
 
 ## 0.3.90
 
