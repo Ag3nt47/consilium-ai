@@ -528,6 +528,8 @@ pub(crate) fn waiting_boxes_where(
     mut eligible: impl FnMut(&Event, &[crate::runcmd::Block], &crate::runcmd::Block) -> bool,
 ) -> Vec<(String, usize)> {
     let mut out = Vec::new();
+    // Built for the first box that needs it, then shared: most calls find no box at all.
+    let mut handled: Option<crate::runcmd::Handled> = None;
     for (idx, e) in events.iter().enumerate().skip(from) {
         if e.kind != "message" || e.sender == "human" || e.sender == CONSILIUM || e.via.is_some() {
             continue;
@@ -540,7 +542,11 @@ pub(crate) fn waiting_boxes_where(
         }
         let blocks = crate::runcmd::fenced_blocks(&e.text);
         for (i, b) in blocks.iter().enumerate() {
-            if b.closed && eligible(e, &blocks, b) && crate::runcmd::check(b).is_ok() && !crate::runcmd::handled(events, &e.id, i) {
+            if b.closed
+                && eligible(e, &blocks, b)
+                && crate::runcmd::check(b).is_ok()
+                && !handled.get_or_insert_with(|| crate::runcmd::Handled::of(events)).has(&e.id, i)
+            {
                 out.push((e.id.clone(), i));
             }
         }

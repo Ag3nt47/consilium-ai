@@ -5183,6 +5183,18 @@ button.attachment {
   .material-head { align-items: flex-start; flex-wrap: wrap; }
   .material-actions { width: 100%; margin-left: 0; }
 }
+/* The chat column is narrow whenever a card is pinned or the workspace is open, whatever the
+   window's width, so these rows fold by the room they have and their buttons never break a word. */
+.material-head { flex-wrap: wrap; }
+.material-title { flex: 1 1 10ch; }
+.material-actions { flex-wrap: wrap; justify-content: flex-end; }
+.command-head { flex-wrap: wrap; }
+.command-actions { flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+.request-actions { max-width: 100%; }
+.request-response { flex-wrap: wrap; max-width: 100%; }
+.request-response input { flex: 1 1 120px; width: auto; min-width: 0; max-width: 240px; }
+:is(.material-actions, .command-actions, .request-actions) button { flex: none; white-space: nowrap; }
+.workspace-line-badge { white-space: nowrap; }
 [data-theme="netrunner"] .material-card { border-radius: 0; box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 18%, transparent); }
 
 /* Multi-Computer Link & Peer Sync (Mac & Windows) */

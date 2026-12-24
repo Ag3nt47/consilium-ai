@@ -7,6 +7,9 @@ export const OS: "mac" | "windows" | "linux" = /Mac|iPhone|iPad/i.test(ua) ? "ma
 export const paletteKey = OS === "mac" ? "⌘K" : "Ctrl+K";
 export const paletteKeyWords = OS === "mac" ? "Cmd+K" : "Ctrl+K";
 
+/** The shortcut that searches every conversation. */
+export const searchKeyWords = OS === "mac" ? "Shift+Cmd+F" : "Ctrl+Shift+F";
+
 /** The window setup steps open in. */
 export const terminalName = OS === "windows" ? "PowerShell" : "Terminal";
 

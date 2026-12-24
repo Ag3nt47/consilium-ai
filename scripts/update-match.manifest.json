@@ -52,7 +52,7 @@
       "reason": "RFCOMM pairing initiator control is shown on Windows."
     },
     "src/platform.ts": {
-      "maxMatches": 7,
+      "maxMatches": 8,
       "reason": "Host OS detection and platform-native shortcut/terminal/dictation labels."
     },
     "src/updates.ts": {

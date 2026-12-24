@@ -11,6 +11,7 @@
 // one message, turn or activity update on request.
 // Nothing here touches the network or real conversations.
 import type { AgentActivity, AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import { searchLoaded } from "./conversation-search.mjs";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -695,6 +696,8 @@ export const demoApi = {
   },
   usage: async () => Object.fromEntries(activeAgents.flatMap((a) => (a.usage ? [[a.id, a.usage]] : []))),
   list: async () => listedConversations(),
+  searchConversations: async (query: string) =>
+    searchLoaded(listedConversations(), (id) => (id === listedConversations()[0]?.id ? loadedEvents : []), query),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),
   load: async () => loadedEvents,
   tokenUsage: async () => ({

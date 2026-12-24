@@ -22,6 +22,7 @@ mod cloud_review;
 pub mod bridge;
 pub mod cli;
 pub mod escalation;
+mod file_cache;
 mod config;
 mod conversation_cleanup;
 mod customai;
@@ -84,6 +85,7 @@ mod reaper;
 mod restart;
 mod repo;
 mod runcmd;
+mod search;
 mod redact;
 mod resume;
 mod rulebooks;
@@ -869,6 +871,13 @@ async fn token_usage_report(
 async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<ConversationMeta>, String> {
     let engine = state.engine.clone();
     ui_request::blocking(move || Ok(engine.store.list())).await
+}
+
+/// Messages on this computer that hold every word of `query`, grouped by conversation.
+#[tauri::command]
+async fn search_conversations(state: State<'_, AppState>, query: String) -> Result<search::SearchOutcome, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(search::search(&engine.store, &query))).await
 }
 
 #[tauri::command]
@@ -3415,6 +3424,7 @@ pub fn run() {
             voice_packs::voice_pack_decline,
             voice_packs::voice_pack_set_options,
             list_conversations,
+            search_conversations,
             new_conversation,
             load_conversation,
             token_usage_report,

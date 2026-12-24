@@ -9,8 +9,15 @@ use std::sync::Mutex;
 const FILE: &str = "switched-off.json";
 static WRITE: Mutex<()> = Mutex::new(());
 
+/// The switches are asked about for every council member on every request; see `file_cache`.
+static CACHE: crate::file_cache::FileCache<BTreeMap<String, Vec<String>>> = crate::file_cache::FileCache::new();
+
+fn read(path: &Path) -> BTreeMap<String, Vec<String>> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
 fn load(dir: &Path) -> BTreeMap<String, Vec<String>> {
-    std::fs::read(dir.join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    CACHE.get(&dir.join(FILE), read)
 }
 
 /// The legacy chat-wide switches shared during initial history sync. Host-specific overrides
@@ -61,13 +68,15 @@ fn entry(all: &mut BTreeMap<String, Vec<String>>, key: &str, agent: &str, presen
 
 fn update(dir: &Path, conversation: &str, change: impl FnOnce(&mut BTreeMap<String, Vec<String>>)) -> Result<Vec<String>, String> {
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load(dir);
+    let path = dir.join(FILE);
+    // Read from the disk, not from memory: this value is written back.
+    let mut all = read(&path);
     change(&mut all);
     let now = effective_off(&all, conversation);
-    let path = dir.join(FILE);
     let tmp = dir.join(format!("{FILE}.tmp"));
     std::fs::write(&tmp, serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     crate::store::replace_file(&tmp, &path).map_err(|e| e.to_string())?;
+    CACHE.forget(&path);
     Ok(now)
 }
 

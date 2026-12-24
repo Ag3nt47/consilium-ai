@@ -35,6 +35,7 @@ All files and release notes are on the [releases page](https://github.com/Ag3nt4
 ### A council that shares the work
 
 - **Any mix of AIs.** Connect provider command-line tools, any OpenAI-compatible endpoint, and local servers such as Ollama or LM Studio.
+- **Search everything.** One search covers every conversation on the computer and opens a result at the message.
 - **One task board.** The council divides a job into tasks that span conversations, survive restarts and merge edits made offline on linked computers.
 - **Separate worktrees.** For software projects, each AI can work in its own Git worktree, and you review its changes before merging.
 - **Usage in view.** The council list shows each AI's state and remaining usage, with cloud AIs above local ones.
@@ -72,6 +73,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **The best model for each computer.** **Local AIs** ranks every installed Ollama model for that computer's memory, processor and graphics card, and marks the favourite with a gold star. **Practice run** gives it one small real task before you trust it.
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
+
+### New in 0.3.92
+
+Search across every conversation (Ctrl+Shift+F, or Shift+Cmd+F on a Mac), four fixes for linked computers, less disk reading on every request, a local AI no longer held on its next task for reading, and buttons that no longer squeeze beside a pinned card. Details are in the [changelog](CHANGELOG.md).
 
 ### New in 0.3.85 to 0.3.91
 

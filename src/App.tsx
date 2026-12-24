@@ -24,7 +24,7 @@ import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-stat
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { councilFocus, followCouncilFocus } from "./council-focus.mjs";
 import { taskOwnership } from "./task-ownership.mjs";
-import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
+import { OS, dictationHint, paletteKey, paletteKeyWords, searchKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -98,6 +98,8 @@ import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
+import { ConversationSearch } from "./ConversationSearch";
+import { messageElementId } from "./conversation-search.mjs";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
@@ -2370,7 +2372,7 @@ const TranscriptRow = memo(function TranscriptRow({
     <Fragment>
     <RevealOnArrival arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
       {(active, waiting) => e.kind === "message" ? (
-        <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
+        <article key={e.id} id={messageElementId(e.id)} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
           data-reveal="message" data-reveal-active={active ? "true" : undefined}
           data-reveal-waiting={waiting ? "true" : undefined}
           data-reveal-speaker={e.sender === "human" ? "human" : e.sender === "consilium" ? "system" : "ai"}>
@@ -2662,6 +2664,7 @@ export default function App() {
   const [budgetWarning, setBudgetWarning] = useState<{ id: string; text: string; message: string } | null>(null);
   const budgetCheck = useRef(false);
   const [showPalette, setShowPalette] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
   const [speakingName, setSpeakingName] = useState<string | null>(null);
@@ -3856,8 +3859,13 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
+        setShowPalette(false);
+        setShowSearch((shown) => !shown);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowSearch(false);
         setShowPalette((prev) => {
           if (!prev) {
             setPaletteQuery("");
@@ -4991,6 +4999,39 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowStart]);
 
+  // A search result the human opened. The message may be in another conversation that is still
+  // loading, or in the part of this one that is not drawn, so the jump waits for it to be on the
+  // page and gives up quietly after a few seconds.
+  const [searchJump, setSearchJump] = useState<{ conversation: string; event: string; until: number } | null>(null);
+  function openSearchResult(conversation: string, event: string | null) {
+    if (conversation !== current) setCurrent(conversation);
+    setSearchJump(event ? { conversation, event, until: Date.now() + 6000 } : null);
+  }
+  useEffect(() => {
+    if (!searchJump) return;
+    if (Date.now() > searchJump.until) {
+      setSearchJump(null);
+      return;
+    }
+    if (current !== searchJump.conversation) return;
+    const at = events.findIndex((e) => e.id === searchJump.event);
+    if (at < 0) return;
+    const start = startForIndex(windowStart, at);
+    followRef.current = false;
+    if (start !== windowStart) {
+      setWindowStart(start);
+      return;
+    }
+    const el = document.getElementById(messageElementId(searchJump.event));
+    if (!el) return;
+    setSearchJump(null);
+    el.scrollIntoView({ behavior: "auto", block: "center" });
+    el.classList.remove("search-flash");
+    void el.offsetWidth;
+    el.classList.add("search-flash");
+    window.setTimeout(() => el.classList.remove("search-flash"), 1600);
+  }, [searchJump, current, events, windowStart]);
+
   function focusTray(index: number) {
     const n = pendingItems.length;
     if (!n) return;
@@ -5456,6 +5497,7 @@ export default function App() {
 
   const paletteCommands = useMemo(() => [
     { id: "new-conv", name: "New Conversation", hint: "Start a fresh topic", run: () => { newConversation(); } },
+    { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
     { id: "branches", name: "AI Branches & Worktrees", hint: "Review, merge or discard isolated copies made by Full-capacity AIs", run: () => setBranchesOpen(true) },
     { id: "repo", name: "Inspect a GitHub repo", hint: "Sandboxed clone and report: languages, licence, build files, risks", run: () => setRepoOpen(true) },
@@ -5583,6 +5625,14 @@ export default function App() {
         </div>
         <button title="Start a new, empty conversation with the council" className="btn primary wide" onClick={newConversation}>
           + New conversation
+        </button>
+        <button
+          type="button"
+          className="btn wide search-conversations"
+          title={`Find a message in any conversation (${searchKeyWords})`}
+          onClick={() => setShowSearch(true)}
+        >
+          Search conversations
         </button>
         <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
@@ -7843,6 +7893,9 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {showSearch && (
+        <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />
       )}
       {showPalette && (
         <div className="palette-backdrop" onClick={() => setShowPalette(false)}>

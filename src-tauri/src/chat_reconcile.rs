@@ -8,6 +8,18 @@ const PAGE_EVENTS: usize = 32;
 const PAGE_BYTES: usize = 512 * 1024;
 const ATTACHMENT_VERSION: u32 = 1;
 const RECEIPT_LIFETIME: Duration = Duration::from_secs(90);
+
+/// How long a verified receipt counts as "in sync" on a computer sharing `conversations`.
+///
+/// An owner checks `CATCH_UP` conversations with each linked computer every `CATCH_UP_EVERY`, so
+/// one conversation is checked again only after a whole turn of the list. With the fixed 90
+/// seconds, anyone with more than 60 conversations saw each of them fall "out of sync" between
+/// turns though nothing differed. A receipt now lasts one turn and two checks more. A change to
+/// the conversation still ends it at once (`epoch`), as does a new connection (`session`).
+fn receipt_lifetime(conversations: usize) -> Duration {
+    let turns = conversations.div_ceil(CATCH_UP).max(1);
+    RECEIPT_LIFETIME.max(CATCH_UP_EVERY.saturating_mul(u32::try_from(turns).unwrap_or(u32::MAX).saturating_add(2)))
+}
 /// Deletions carried in one probe or request (the newest ones when there are more).
 const MAX_RETRACTED: usize = 256;
 static NOTIFIER: OnceLock<Box<dyn Fn() + Send + std::marker::Sync>> = OnceLock::new();
@@ -101,6 +113,8 @@ pub(super) struct Reconciliation {
     pub(super) receiving: Mutex<()>,
     /// Each peer starts a new transport session at the newest chat, independently of other peers.
     rotations: Mutex<HashMap<String, (u64, usize)>>,
+    /// Conversations in the list this computer last checked in turn (see `receipt_lifetime`).
+    listed: std::sync::atomic::AtomicUsize,
     /// The newest verified owner chat learned from each peer in its current transport session.
     focus_heads: Mutex<HashMap<String, FocusHead>>,
     offsets: Mutex<HashMap<(String, u64), u64>>,
@@ -371,6 +385,9 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
         if !mirrors.contains(local) { nodes.retain(|node| peers.contains_key(node)); }
     }
     let receipts = sync.reconciliation.progress.lock().unwrap().clone();
+    // The list being checked in turn is this computer's own conversations, or a linked
+    // computer's, of which this one sees those shared with it. The longer of the two is used.
+    let lifetime = receipt_lifetime(shared.len().max(sync.reconciliation.listed.load(std::sync::atomic::Ordering::Relaxed)));
     let unsent = sync.mirrors.lock().unwrap().chat_unsent.clone();
     let pending_events = sync.mirrors.lock().unwrap().chat_pending.clone();
     let uncertain_events = sync.mirrors.lock().unwrap().chat_uncertain.clone();
@@ -385,7 +402,7 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
             && !pending_replies.iter().any(|(conversation, _)| conversation == &local)
             && nodes.iter().all(|node| {
             let Some(receipt) = receipts.get(&(local.clone(), node.clone())) else { return false };
-            receipt.verified && receipt.at.elapsed() <= RECEIPT_LIFETIME
+            receipt.verified && receipt.at.elapsed() <= lifetime
                 && receipt.epoch == sync.reconciliation.epoch(&local)
                 && link.session_generation(node) == Some(receipt.session)
                 && peers.get(node).is_some_and(|peer| peer.queued == 0)
@@ -806,6 +823,7 @@ fn poll_sessions(sync: &Sync, link: &crate::link::Link, sessions: Vec<(String, u
     if connected.is_empty() { return; }
     retry_failed(sync, link, &connected);
     let conversations: Vec<_> = sync.store.list().into_iter().filter(|meta| !sync.is_mirror(&meta.id)).collect();
+    sync.reconciliation.listed.store(conversations.len(), std::sync::atomic::Ordering::Relaxed);
     if conversations.is_empty() {
         let mut rotations = sync.reconciliation.rotations.lock().unwrap();
         for (node, session) in connected {
@@ -2295,6 +2313,45 @@ mod tests {
         repair(&owner, &mirror, &conversation);
         assert_eq!(mirror.store.load(&local).unwrap().len(), 3);
         assert_eq!(owner.store.load(&conversation).unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_receipt_outlasts_one_turn_of_the_list_however_long_the_list_is() {
+        let every = CATCH_UP_EVERY;
+        let batch = CATCH_UP;
+        for conversations in [0, 1, batch, 3 * batch, 3 * batch + 1, 200, 1000, 50_000] {
+            let turn = every * conversations.div_ceil(batch).max(1) as u32;
+            assert!(receipt_lifetime(conversations) > turn, "{conversations} conversations");
+        }
+        // A short list keeps the lifetime it always had.
+        assert_eq!(receipt_lifetime(1), RECEIPT_LIFETIME);
+        assert_eq!(receipt_lifetime(batch), RECEIPT_LIFETIME);
+        // The fixed lifetime was already too short one conversation past three batches.
+        assert!(RECEIPT_LIFETIME <= every * (3 * batch + 1).div_ceil(batch) as u32);
+        assert_eq!(receipt_lifetime(usize::MAX), every.saturating_mul(u32::MAX));
+    }
+
+    #[test]
+    fn a_reply_holding_a_secret_settles_like_any_other() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let typed = "use password=hunter2hunter2 for staging";
+        let (reply, payload) = mirror.reply(&local, typed, &[]).unwrap();
+        assert_ne!(reply.text, typed, "the store masks the secret");
+        assert_eq!(payload["text"], typed, "the owner is sent what was typed and masks it itself");
+        // What is remembered is what the owner will send back.
+        assert_eq!(mirror.sent.lock().unwrap().as_slice(), [(local.clone(), reply.text.trim().to_string())]);
+        let accepted = owner.store.append_imported(&conversation, "human", "message", vec![], typed,
+            Some("PC".into()), Some(format!("ev:mirror-node/{}", reply.id))).unwrap();
+        assert_eq!(accepted.text, reply.text, "both computers mask it the same way");
+        let echo = owner.outgoing(&accepted).unwrap();
+        // The live echo arrives first here, the order that left the reply waiting for good.
+        assert!(mirror.file(&packet("owner-node", echo), "Mac").unwrap().is_none());
+        assert!(!mirror.sent.lock().unwrap().iter().any(|(id, _)| id == &local), "nothing is left waiting for its echo");
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
+import type { SearchOutcome } from "./conversation-search.mjs";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
 export interface CatalogTool {
@@ -968,6 +969,8 @@ const appApi = {
   /** Remaining plan usage per council member id; members that don't report it are absent. */
   usage: () => invoke<Record<string, UsageStatus>>("agents_usage"),
   list: () => invoke<Conversation[]>("list_conversations"),
+  /** Messages on this computer that hold every word of the query, grouped by conversation. */
+  searchConversations: (query: string) => invoke<SearchOutcome>("search_conversations", { query }),
   create: () => invoke<Conversation>("new_conversation"),
   load: (id: string) => invoke<ChatEvent[]>("load_conversation", { id }),
   /** Token totals for one conversation and across all conversations since local midnight. */

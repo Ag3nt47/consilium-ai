@@ -344,8 +344,24 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     // Those of them that are Consilium's own checks.
     let mut checks: HashSet<String> = HashSet::new();
     let mut own_references = HashSet::new();
+    // Tasks this AI has closed since the request, so closing one twice counts once.
+    let mut closed: HashSet<String> = HashSet::new();
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
+        // A closed task ends that piece of work, and the next one gets its own share of looking.
+        // Without this, a model that read its way to an answer was held on its very next task,
+        // until the human wrote again. Only a task not closed before counts, so writing the
+        // same line again buys nothing, and what was already read still counts as read (`seen`).
+        let closes_one = crate::tasks::task_lines(&e.text).into_iter().any(|op| match op {
+            crate::tasks::Op::Done { task } | crate::tasks::Op::Block { task, .. } | crate::tasks::Op::Hand { task, .. } => {
+                closed.insert(task.trim().to_lowercase())
+            }
+            _ => false,
+        });
+        if closes_one {
+            focus.looks = 0;
+            focus.recent.clear();
+        }
         // What was handed over is no longer this model's to count.
         if says_beyond(&e.text) {
             failing.clear();
@@ -2197,6 +2213,42 @@ mod tests {
         edited = worked(TASK, &["cat src/pager.rs"]);
         edited.push(ev("h2", "human", "Look at that file once more, I just changed it by hand"));
         assert_eq!(focus(&edited, "qwen", true).unwrap().review(&boxed("cat src/pager.rs")), None);
+    }
+
+    #[test]
+    fn closing_a_task_starts_the_count_of_looks_again_once() {
+        let commands = ["git status --short", "ls src", "cat src/pager.rs", "cat src/lib.rs", "cat src/main.rs", "ls tests"];
+        let next = boxed("cat docs/paging.md");
+        let mut events = worked(TASK, &commands);
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // An answer in words alone does not: look, talk, look would have no end.
+        events.push(ev("a-talk", "qwen", "Still reading; the bound looks wrong somewhere."));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Taking a task does not either: a task can be taken again and again.
+        events.push(ev("a-take", "qwen", "TASK: take #4"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Closing one does, and the next task has its own six.
+        events.push(ev("a-done", "qwen", "The bound on line 44 is one short.\nTASK: done #4"));
+        let f = focus(&events, "qwen", true).unwrap();
+        assert_eq!(f.looks, 0);
+        assert_eq!(f.review(&next), None);
+        assert!(f.review(&boxed("cat src/pager.rs")).is_some(), "what was read before the task closed is still a repeat");
+        // The same line again buys nothing.
+        let more = ["cat a.md", "cat b.md", "cat c.md", "cat d.md", "cat e.md", "cat f.md"];
+        for (n, command) in more.iter().enumerate() {
+            let id = format!("b{n}");
+            events.push(ev(&id, "qwen", &boxed(command)));
+            events.push(ev(&format!("r{n}"), "human", &format!("Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\nok\n```\n{}", runcmd::reference(&id, 0))));
+        }
+        assert_eq!(focus(&events, "qwen", true).unwrap().looks, 6);
+        events.push(ev("a-again", "qwen", "TASK: done #4"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // A line inside a code block is an example, not a closed task.
+        events.push(ev("a-fenced", "qwen", "```text\nTASK: done #5\n```"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Handing a different task on closes it for this AI.
+        events.push(ev("a-hand", "qwen", "TASK: hand #5 to @claude"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), None);
     }
 
     #[test]

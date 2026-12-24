@@ -481,6 +481,12 @@ impl Store {
         self.dir.join(format!("{id}.jsonl"))
     }
 
+    /// A conversation's message log as written, for a cheap look before it is parsed (`search`).
+    pub(crate) fn raw_log(&self, id: &str) -> Option<String> {
+        Self::check(id).ok()?;
+        fs::read_to_string(self.log_path(id)).ok()
+    }
+
     fn meta_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
     }

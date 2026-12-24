@@ -62,8 +62,10 @@ const MAX_TEXT: usize = 64_000;
 const MINUTE_MS: u64 = 60_000;
 /// Most earlier messages sent when a conversation is first shared with linked computers.
 const HISTORY_LIMIT: usize = 200;
-/// Largest total text in one history packet, well under the link's 3 MB line limit.
-const HISTORY_BYTES: usize = 1_500_000;
+/// Largest earlier messages in one history packet, as they are written on the wire. The packet
+/// travels in one peer frame, so this stays under that limit with room for the packet's own
+/// fields. The rest of a long conversation follows page by page (`chat_reconcile`).
+const HISTORY_BYTES: usize = crate::peer_protocol::MAX_FRAME_BYTES - 96 * 1024;
 /// Turns another computer's AIs may start here by addressing AIs here by handle, per human message.
 const MENTION_TURNS: u32 = 3;
 /// How many of this computer's most recent conversations are sent to a newly linked computer.
@@ -986,6 +988,16 @@ impl Sync {
 
     fn reply_with_trigger(&self, mirror: &str, text: &str, targets: &[String], trigger: Option<&str>) -> Result<(Event, Value), String> {
         let (owner, conversation) = self.origin(mirror).ok_or("this isn't another computer's conversation")?;
+        // The owning computer takes at most `MAX_TEXT` characters from a linked one. A longer
+        // message used to be kept here, shown as sent, dropped there without a word and sent
+        // again on every retry. Say so before anything is stored. A command's receipt
+        // (`trigger`) is of work already done and is always kept.
+        if trigger.is_none() && text.chars().count() > MAX_TEXT {
+            return Err(format!(
+                "This message is too long for a conversation kept on another computer ({} characters; {MAX_TEXT} is the most). Send it in parts, or attach it as a file on that computer.",
+                text.chars().count()
+            ));
+        }
         let event = self.store.append_imported_with_trigger(
             mirror, "human", "message", targets.to_vec(), text, None, None, trigger.map(str::to_string), None,
         )?;
@@ -996,7 +1008,9 @@ impl Sync {
             self.retain_failed_chat(&event);
         }
         self.reconciliation.changed(mirror);
-        self.sent.lock().unwrap().push((mirror.to_string(), text.to_string()));
+        // As stored, not as typed: the store masks secrets, and the owner's copy comes back masked
+        // the same way. The typed text never matched it, and the chat stayed "out of sync".
+        self.sent.lock().unwrap().push((mirror.to_string(), event.text.trim().to_string()));
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
         self.first_time(&event.id);
         let payload = serde_json::to_value(Shared {
@@ -3220,17 +3234,20 @@ impl Sync {
             canonical_source_of(event, &node).map(|source| (event.id.as_str(), source))
         }).collect();
         let mut earlier: Vec<Earlier> = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         for ev in events.iter().rev().filter(|ev| ev.kind == "message" && Some(ev.id.as_str()) != except && !ev.text.trim().is_empty()) {
-            bytes += ev.text.len();
-            if earlier.len() >= HISTORY_LIMIT || bytes > HISTORY_BYTES {
-                break;
-            }
-            earlier.push(Earlier {
+            let item = Earlier {
                 id: ev.id.clone(), sender: ev.sender.clone(), to: ev.to.clone(), text: ev.text.clone(), via: ev.via.clone(),
                 source_event: sources.get(ev.id.as_str()).cloned(),
                 routing: ChatRouting::outgoing(ev, |trigger| sources.get(trigger).cloned()),
-            });
+            };
+            // Counted as sent: a line break or a quote is two bytes on the wire, and each
+            // message carries its ids and routing as well as its text.
+            bytes = bytes.saturating_add(serde_json::to_vec(&item).map_or(usize::MAX, |json| json.len() + 1));
+            if earlier.len() >= HISTORY_LIMIT || bytes > HISTORY_BYTES {
+                break;
+            }
+            earlier.push(item);
         }
         if earlier.is_empty() {
             return None;
@@ -5878,6 +5895,58 @@ mod tests {
         waiter.join().unwrap();
         assert!(!inbox_replay_running());
         assert!(inbox_replay_result().is_some(), "completion is recorded for a late window");
+    }
+
+    #[test]
+    fn a_reply_too_long_for_the_owner_is_refused_where_it_is_typed() {
+        let root = std::env::temp_dir().join(format!("peer-sync-long-reply-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *a.me.lock().unwrap() = "node-a".into();
+        *b.me.lock().unwrap() = "node-b".into();
+        let conv = a.store.create("Plans").unwrap();
+        let ask = a.store.append(&conv.id, "claude", "message", vec![], "Paste the log.").unwrap();
+        let mirror = b.file(&packet("node-a", "p1", a.outgoing(&ask).unwrap()), "MacBook").unwrap().unwrap();
+
+        let long = "x".repeat(MAX_TEXT + 1);
+        let refused = b.reply(&mirror.conversation, &long, &[]).expect_err("a message the owner would drop is refused");
+        assert!(refused.contains("too long") && refused.contains(&MAX_TEXT.to_string()), "{refused}");
+        // Nothing is stored, shown as sent, or left to be retried.
+        assert_eq!(b.store.load(&mirror.conversation).unwrap().len(), 1);
+        assert!(b.mirrors.lock().unwrap().chat_pending.get(&mirror.conversation).is_none_or(HashSet::is_empty));
+        assert!(b.sent.lock().unwrap().is_empty());
+
+        // The longest message the owner takes is still sent, and the owner does take it.
+        let most = "y".repeat(MAX_TEXT);
+        let (_, payload) = b.reply(&mirror.conversation, &most, &[]).unwrap();
+        let store = a.store.clone();
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
+        }));
+        let taken = a.file(&packet("node-b", "r1", payload), "PC").unwrap().expect("the owner takes the longest allowed reply");
+        assert_eq!(taken.text.chars().count(), MAX_TEXT);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_history_packet_of_long_messages_fits_one_peer_frame() {
+        let root = std::env::temp_dir().join(format!("peer-history-frame-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("a");
+        let a = Sync::new(Arc::new(Store::new(dir.join("c")).unwrap()), &dir);
+        let conv = a.store.create("Long answers").unwrap();
+        // About 6 kB each, full of line breaks and quotes, which are two bytes each on the wire.
+        let text = "a \"quoted\" line of an answer\n".repeat(220);
+        for _ in 0..HISTORY_LIMIT {
+            a.store.append(&conv.id, "claude", "message", vec![], &text).unwrap();
+        }
+        let packets = a.catch_up(&["node-b".to_string()]);
+        assert_eq!(packets.len(), 1);
+        let sent = packets[0]["history"].as_array().unwrap().len();
+        assert!(sent > 100 && sent < HISTORY_LIMIT, "as many of the newest messages as fit: {sent}");
+        let frame = crate::peer_protocol::PeerPacket::signed("node-a", 1, crate::peer_protocol::PacketKind::Chat, 1, packets[0].clone(), &[7; 32]);
+        assert!(frame.is_ok(), "the packet is accepted as one peer frame: {:?}", frame.err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

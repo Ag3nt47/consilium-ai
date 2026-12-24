@@ -128,6 +128,51 @@ pub fn handled(events: &[Event], event_id: &str, index: usize) -> bool {
     )
 }
 
+/// `handled` for many boxes of one conversation: the conversation is read once, not once per box.
+/// A conversation with hundreds of command boxes otherwise reads every message for each of them.
+pub struct Handled<'a> {
+    events: &'a [Event],
+    /// Reference lines found in the human's messages.
+    references: std::collections::HashSet<&'a str>,
+    /// Consilium's unknown-outcome notes, whole.
+    unknown: std::collections::HashSet<&'a str>,
+    denied: std::collections::HashSet<(String, usize)>,
+}
+
+impl<'a> Handled<'a> {
+    pub fn of(events: &'a [Event]) -> Self {
+        const OPEN: &str = "(command ref ";
+        let mut references = std::collections::HashSet::new();
+        let mut unknown = std::collections::HashSet::new();
+        for e in events {
+            if e.sender == "human" && e.kind == "message" {
+                let mut rest = e.text.as_str();
+                while let Some(at) = rest.find(OPEN) {
+                    let from = &rest[at..];
+                    if let Some(end) = from.find(')') {
+                        references.insert(&from[..=end]);
+                    }
+                    rest = &from[OPEN.len()..];
+                }
+            } else if e.sender == crate::council::CONSILIUM && e.kind == "system" && e.text.starts_with(UNKNOWN_OUTCOME) {
+                unknown.insert(e.text.as_str());
+            }
+        }
+        Self { events, references, unknown, denied: crate::cloud_review::denied_commands(events) }
+    }
+
+    /// The same answer as `handled(events, event_id, index)`.
+    pub fn has(&self, event_id: &str, index: usize) -> bool {
+        // A reference is cut at its closing bracket; an id holding one is looked up the long way.
+        if event_id.contains(')') {
+            return handled(self.events, event_id, index);
+        }
+        self.references.contains(reference(event_id, index).as_str())
+            || self.unknown.contains(unknown_outcome_note(event_id, index).as_str())
+            || self.denied.iter().any(|(id, i)| id == event_id && *i == index)
+    }
+}
+
 /// Marks a box Consilium found started earlier with no saved result. Its receipt is kept, so it
 /// still can't run again; it counts as handled and is shown as "outcome unknown", never as ran.
 pub const UNKNOWN_OUTCOME: &str = "This command was started earlier, but its result wasn't saved, so it won't run again (outcome unknown).";
