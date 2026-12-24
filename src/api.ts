@@ -1075,8 +1075,8 @@ const appApi = {
     invoke<ProjectWorkspaceSaveResult>("project_workspace_save", { id, path, content, baseRevision, expectedRoot }),
   projectWorkspaceStageHtmlDraft: (id: string, path: string, content: string, expectedRoot: string, previewToken: string) =>
     invoke<string>("project_workspace_stage_html_draft", { id, path, content, expectedRoot, previewToken }),
-  projectWorkspaceReleaseHtmlDraft: (previewToken: string, nonce: string) =>
-    invoke<void>("project_workspace_release_html_draft", { previewToken, nonce }),
+  projectWorkspaceReleaseHtmlDraft: (previewToken: string, draftId: string) =>
+    invoke<void>("project_workspace_release_html_draft", { previewToken, draftId }),
   projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
   projectWorkspaceModuleGuard: (name: string) =>
