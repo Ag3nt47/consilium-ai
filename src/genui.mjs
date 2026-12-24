@@ -19,6 +19,10 @@
 // widget exists or the same action was already sent (`createActionRouter`), and what is delivered
 // is one `WIDGET-ACTION:` line to the AI that drew the widget (`actionLine`). An AI updates a
 // widget by posting the same `widget_id` again with a higher `version`.
+//
+// The writer chooses `widget_id` and `version`, so neither can say which card was answered. An
+// action also names the card itself (`cardRef`): the message it is in and a digest of its
+// contents. An answer therefore never counts for another card, whoever posts it.
 
 export const WIDGET_LANGUAGES = new Set(["widget", "genui"]);
 export const MAX_WIDGET_BYTES = 128 * 1024;
@@ -429,7 +433,7 @@ const stepsText = (data) => data.steps.map((step, index) => `${index + 1}. ${ste
 
 /**
  * What each type is. `actions` are the only events a widget of that type may send; an action
- * marked `once` answers the widget, so no second answer is taken for the same version.
+ * marked `once` answers the widget, so no second answer is taken for the same card.
  */
 export const WIDGET_TYPES = {
   chart: { label: "Chart", check: chart, text: chartText, actions: {} },
@@ -471,7 +475,7 @@ export function parseWidget(source) {
   if (!run) return bad("`source_run_id` is missing: name the task or run this widget came from.");
   if (!isObject(raw.data)) return bad("`data` must be an object.");
   if (raw.theme_override !== undefined && !THEME_OVERRIDES.includes(raw.theme_override)) return bad(`\`theme_override\` must be one of ${THEME_OVERRIDES.join(", ")}.`);
-  const widget = { id, type, version: raw.version, title, state: raw.lifecycle_state, run, theme: raw.theme_override ?? "app", data: null, message: "" };
+  const widget = { id, type, version: raw.version, title, state: raw.lifecycle_state, run, theme: raw.theme_override ?? "app", data: null, message: "", digest: digest(stable(raw)) };
   // A widget that is still loading, or that reports its own failure, has no finished data yet.
   if (widget.state === "loading") return { ok: true, widget };
   if (widget.state === "error") return { ok: true, widget: { ...widget, message: line(raw.data.message, 400) || "The AI reported that this widget failed." } };
@@ -518,7 +522,31 @@ function stable(value) {
   return JSON.stringify(value ?? null);
 }
 
-/** The typed event for one click, or null when that widget's type has no such action. */
+/** A short fingerprint of a widget's contents (cyrb53). It tells the cards of one message apart. */
+function digest(text) {
+  let a = 0xdeadbeef;
+  let b = 0x41c6ce57;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    a = Math.imul(a ^ code, 2654435761);
+    b = Math.imul(b ^ code, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+
+const CARD = /^[A-Za-z0-9._-]{1,128}~[a-z0-9]{1,12}$/;
+
+/**
+ * Which card this is: the message it was posted in and what it says. A linked computer keeps its
+ * own id for a copied message, so the id is the one the message has where it was written.
+ */
+export function cardRef(event, widget) {
+  const origin = event.source_event ? event.source_event.slice(event.source_event.lastIndexOf("/") + 1) : event.id;
+  return `${origin}~${widget.digest}`;
+}
+
 /**
  * The one action every card takes: asking, in your own words, for it to be changed. Any AI you
  * address may answer by posting the card again with a higher version, so a card (a model, a
@@ -526,8 +554,9 @@ function stable(value) {
  */
 export const CHANGE_ACTION = "request_change";
 
-export function actionEvent(widget, action, payload = {}) {
-  if (!isObject(payload)) return null;
+/** The typed event for one click on `card`, or null when that widget's type has no such action. */
+export function actionEvent(widget, card, action, payload = {}) {
+  if (!isObject(payload) || !CARD.test(card)) return null;
   if (action === CHANGE_ACTION) {
     const text = block(payload.text, 2000).trim();
     if (!text) return null;
@@ -535,23 +564,43 @@ export function actionEvent(widget, action, payload = {}) {
   } else if (!Object.hasOwn(WIDGET_TYPES[widget.type]?.actions ?? {}, action)) return null;
   const body = stable(payload);
   if (body.length > 4000) return null;
-  return { widget_id: widget.id, version: widget.version, action, payload: JSON.parse(body), key: `${widget.id}@${widget.version}:${action}:${body}` };
+  return { widget_id: widget.id, version: widget.version, card, action, payload: JSON.parse(body), key: `${card}:${action}:${body}` };
 }
 
-/** The one line an action is delivered as. */
-export function actionLine(event) {
-  return `${ACTION_PREFIX} ${stable({ widget_id: event.widget_id, version: event.version, action: event.action, payload: event.payload })}`;
+/** How an AI is addressed, here or on a linked computer; the same rule as `handle` in prompt.rs. */
+function handleOf({ sender, via }) {
+  if (!via) return `@${sender}`;
+  const slug = via.toLowerCase().replace(/[^\p{Alphabetic}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
+  return slug ? `@${sender}-${slug}` : null;
 }
 
-/** Reads an action line back, or null when the line is not one. */
+/**
+ * The message an action is delivered as: one line, after the handle of the AI it is for. Without a
+ * handle, the AIs on a linked computer would take the answer as addressed to them too. An @ in an answer's own values is escaped, because a name written
+ * there would otherwise take the message to a different AI.
+ */
+export function actionLine(event, author) {
+  const body = stable({ widget_id: event.widget_id, version: event.version, card: event.card, action: event.action, payload: event.payload });
+  if (event.action === CHANGE_ACTION) return `${ACTION_PREFIX} ${body}`;
+  const to = author ? handleOf(author) : "";
+  if (to === null) throw new Error("That computer has no name to address.");
+  return `${to ? `${to} ` : ""}${ACTION_PREFIX} ${body.replaceAll("@", "\\u0040")}`;
+}
+
+/**
+ * Reads an action back from a message, or null when the message is anything else. The action has
+ * to be the whole message: the same line inside a command's output, a quotation or a pasted file
+ * was not clicked by anyone.
+ */
 export function readActionLine(text) {
-  const at = typeof text === "string" ? text.indexOf(ACTION_PREFIX) : -1;
-  if (at < 0) return null;
+  const whole = typeof text === "string" ? /^(?:@\S+ )?WIDGET-ACTION: (\{.*\})$/.exec(text.trim()) : null;
+  if (!whole) return null;
   let raw;
-  try { raw = JSON.parse(text.slice(at + ACTION_PREFIX.length).split("\n")[0]); } catch { return null; }
+  try { raw = JSON.parse(whole[1]); } catch { return null; }
   if (!isObject(raw) || !ID.test(line(raw.widget_id, 80)) || !Number.isInteger(raw.version) || typeof raw.action !== "string") return null;
+  if (typeof raw.card !== "string" || !CARD.test(raw.card)) return null;
   const payload = isObject(raw.payload) ? raw.payload : {};
-  return { widget_id: raw.widget_id, version: raw.version, action: raw.action, payload, key: `${raw.widget_id}@${raw.version}:${raw.action}:${stable(payload)}` };
+  return { widget_id: raw.widget_id, version: raw.version, card: raw.card, action: raw.action, payload, key: `${raw.card}:${raw.action}:${stable(payload)}` };
 }
 
 function closedFences(text) {
@@ -573,23 +622,20 @@ function closedFences(text) {
 }
 
 /**
- * What the conversation says about its widgets: the newest version of each one and who drew it,
- * and the actions the person has already sent. It is rebuilt from the messages, so it survives
- * a restart and is the same on every linked computer.
+ * What the conversation says about its widgets: the newest version of each one, the newest card
+ * each AI posted under one name and version, and the actions the person has already sent, by
+ * card. It is rebuilt from the messages, so it survives a restart and is the same on every
+ * linked computer.
  */
 export function indexWidgets(events) {
   const latest = new Map();
+  const newest = new Map();
   const sent = new Map();
   for (const event of events.slice(-NEWEST_EVENTS)) {
     if (event.kind !== "message" || typeof event.text !== "string") continue;
     if (event.sender === "human") {
-      if (!event.text.includes(ACTION_PREFIX)) continue;
-      for (const row of event.text.split("\n")) {
-        const action = readActionLine(row);
-        if (!action) continue;
-        const key = `${action.widget_id}@${action.version}`;
-        sent.set(key, [...(sent.get(key) ?? []), { ...action, at: event.ts }]);
-      }
+      const action = readActionLine(event.text);
+      if (action) sent.set(action.card, [...(sent.get(action.card) ?? []), { ...action, at: event.ts }]);
       continue;
     }
     if (!event.text.includes("```")) continue;
@@ -597,18 +643,30 @@ export function indexWidgets(events) {
       if (!isWidgetLanguage(fence.lang)) continue;
       const parsed = parseWidget(fence.code);
       if (!parsed.ok) continue;
-      const known = latest.get(parsed.widget.id);
-      if (!known || parsed.widget.version >= known.version) latest.set(parsed.widget.id, { version: parsed.widget.version, sender: event.sender, eventId: event.id });
+      const { id, version } = parsed.widget;
+      const card = cardRef(event, parsed.widget);
+      if (version >= (latest.get(id)?.version ?? 0)) latest.set(id, { version, card });
+      newest.set(sameName(parsed.widget, event), card);
     }
   }
-  return { latest, sent };
+  return { latest, newest, sent };
+}
+
+const sameName = (widget, author) => JSON.stringify([widget.id, widget.version, author.sender, author.via ?? ""]);
+
+/**
+ * Whether a newer card stands in for this one: a higher version from any AI, or the same version
+ * posted again by the same AI. Two AIs that chose the same name and version have two cards.
+ */
+export function isReplaced(index, widget, card, author) {
+  return (index.latest.get(widget.id)?.version ?? 0) > widget.version || (index.newest.get(sameName(widget, author)) ?? card) !== card;
 }
 
 /**
  * Decides whether an action may go out, and sends it at most once.
  *
  * - `index()` is the newest `indexWidgets` result.
- * - `deliver(event, widget)` sends it and may return a promise.
+ * - `deliver(event, author)` sends it to the AI that drew the card and may return a promise.
  *
  * `dispatch` answers `{ ok: true }`, `{ ok: true, repeated: true }` for an action already sent,
  * or `{ ok: false, reason }` with reason `unknown-action`, `not-ready`, `superseded`, `answered`
@@ -617,21 +675,21 @@ export function indexWidgets(events) {
 export function createActionRouter({ index, deliver }) {
   const pending = new Set();
   return {
-    async dispatch(widget, action, payload) {
-      const event = actionEvent(widget, action, payload);
+    async dispatch(widget, card, author, action, payload) {
+      const event = actionEvent(widget, card, action, payload);
       if (!event) return { ok: false, reason: "unknown-action" };
       if (widget.state !== "ready" && widget.state !== "partial") return { ok: false, reason: "not-ready" };
-      const { latest, sent } = index();
-      if ((latest.get(widget.id)?.version ?? widget.version) > widget.version) return { ok: false, reason: "superseded" };
-      const earlier = sent.get(`${widget.id}@${widget.version}`) ?? [];
+      const now = index();
+      if (isReplaced(now, widget, card, author)) return { ok: false, reason: "superseded" };
+      const earlier = now.sent.get(card) ?? [];
       if (earlier.some((taken) => taken.key === event.key) || pending.has(event.key)) return { ok: true, repeated: true };
       const once = (name) => WIDGET_TYPES[widget.type].actions[name]?.once;
-      const answering = `${widget.id}@${widget.version}:answer`;
+      const answering = `${card}:answer`;
       if (once(action) && (earlier.some((taken) => once(taken.action)) || pending.has(answering))) return { ok: false, reason: "answered" };
       pending.add(event.key);
       if (once(action)) pending.add(answering);
       try {
-        await deliver(event, widget);
+        await deliver(event, author);
         return { ok: true };
       } catch {
         // Nothing was sent, so the person may try again.
