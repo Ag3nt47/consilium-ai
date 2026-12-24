@@ -2471,8 +2471,8 @@ async fn project_workspace_stage_html_draft(
 }
 
 #[tauri::command]
-fn project_workspace_release_html_draft(preview_token: String, nonce: String) {
-    project_workspace::release_html_draft(&preview_token, &nonce);
+fn project_workspace_release_html_draft(preview_token: String, draft_id: String) {
+    project_workspace::release_html_draft(&preview_token, &draft_id);
 }
 
 /// GitHub checks for the projects the update menu's chooser is showing, for their status dots.

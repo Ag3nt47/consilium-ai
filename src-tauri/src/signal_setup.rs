@@ -918,7 +918,12 @@ mod tests {
         let first = try_daemon_lock(&path).unwrap().unwrap();
         assert!(try_daemon_lock(&path).unwrap().is_none());
         drop(first);
-        assert!(try_daemon_lock(&path).unwrap().is_some());
+        // On Unix, a program another test is starting holds a copy of the lock until it has loaded.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while try_daemon_lock(&path).unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the released lock can be taken again");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::fs::remove_file(path.with_extension("daemon.lock")).unwrap();
     }
 
