@@ -1740,8 +1740,8 @@ needs. Consilium passes it to a cloud AI, and you go on with the next task.
             let runs = if auto_run { "by itself when eligible, because Auto-run is on," } else { "when the human clicks Run" };
             s.push_str(&format!(
                 "\n\nWORKING ON THE PROJECT\nYou have no tools of your own. To read, change, build or test anything in {workspace}, \
-post one command alone in a ```{shell} box. It runs there {runs} and its output comes back to you as the next message. \
-A box runs exactly as written, so never put a placeholder in one; use ```text for anything that must not run.\n\
+post one command alone in a ```{shell} box. Fence lines stand alone; no prose or placeholders inside. \
+Copy an exact authorized command unchanged. It runs there {runs} and returns its receipt. Use ```text for anything that must not run.\n\
 - Read the exact file path when it is supplied (use {read}). Search narrowly only when the file cannot be found. Never survey the whole project.\n\
 - Wait for each command receipt. Never repeat a denied box or copy examples; reuse completed output. Rerun tests only after a change or new request.\n\
 - Then make the change with a targeted edit, check it with `git diff`, and run the build or test that covers it. \
@@ -1758,8 +1758,8 @@ lines come back to you: fix the code, never the check.",
             }
         }
         None => s.push_str(&format!(
-            "\n\nYou have no tools here and see only this conversation. When a command has to be run, put it alone in a \
-```{shell} box: the human can run it and its output comes back to you. Otherwise answer in text, and say what you would check \
+            "\n\nYou have no tools here and see only this conversation. For a command, use a ```{shell} box with fence lines \
+on their own and only the command inside. Copy an exact authorized command unchanged; the human can run it and return its receipt. Otherwise answer in text, say what you would check \
 rather than guessing."
         )),
     }
@@ -2471,6 +2471,7 @@ Shall I proceed with these changes?",
         let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
         assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
         assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n with the actual file and line range"));
+        assert!(s.contains("Fence lines stand alone; no prose or placeholders inside.") && s.contains("Copy an exact authorized command unchanged."));
         assert!(!s.contains("fix-login") && !s.contains("path/to/file"));
         assert!(s.contains("never switch another AI's dirty worktree"));
         assert!(s.contains("Build with npm run build.") && s.contains("The human prefers small commits"));
@@ -2487,6 +2488,7 @@ Shall I proceed with these changes?",
         let about = |task: &str| system("qwen", 1, 1, &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
         let diagram = about("Draw me a diagram of how the pager fits together");
         assert!(diagram.contains("Generative materials") && diagram.contains("```powershell box") && diagram.contains("clicks Run"));
+        assert!(diagram.contains("Copy an exact authorized command unchanged."));
         assert!(about("Prepare the offline update for Consilium").contains("npm run update:offline"));
         assert!(about("Show me a preview of docs/index.html beside the chat").contains("WORKSPACE: open"));
         assert!(about("From now on remember that we deploy on Fridays").contains("REMEMBER:"));
@@ -2494,6 +2496,7 @@ Shall I proceed with these changes?",
         let chat = Context { workspace: None, ..ctx };
         let s = system("qwen", 2, 3, &chat, None, "linux", false);
         assert!(s.contains("You have no tools here") && !s.contains("WORKING ON THE PROJECT"));
+        assert!(s.contains("only the command inside") && s.contains("Copy an exact authorized command unchanged"));
         assert!(s.contains("This is round 2 of 3"));
     }
     /// The request, then each command as a message from `qwen` with a report that it passed or

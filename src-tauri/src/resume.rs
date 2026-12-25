@@ -129,13 +129,14 @@ impl Pending {
         pending
     }
 
-    /// A Stop can be durable even when retiring the pending turn failed. A target still
+    /// A stopped or foreign receipt may still appear in an older pending turn. A target
     /// needed by another queued request keeps its place in the turn.
-    pub(crate) fn prune_stopped_peer_receipts(&mut self, stopped: &HashSet<String>) {
+    pub(crate) fn prune_receipt_dispatches(&mut self, stopped: &HashSet<String>, passive: &HashSet<String>) {
         let mut emptied = HashSet::new();
         self.dispatches.retain(|agent, queue| {
             let before = queue.len();
-            queue.retain(|dispatch| !dispatch.is_peer_receipt() || !stopped.contains(&dispatch.id));
+            queue.retain(|dispatch| !passive.contains(&dispatch.id)
+                && (!dispatch.is_peer_receipt() || !stopped.contains(&dispatch.id)));
             if before != 0 && queue.is_empty() {
                 emptied.insert(agent.clone());
                 return false;

@@ -9,7 +9,7 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 - Verify the actual project, branch and file. Read supplied paths directly; search narrowly only if missing. Never copy examples or peers' commands.
 - Check worktree ownership. Checkout or switch only your reviewed task branch.
 - Use at most one executable shell command box per reply. Wait for its receipt. A Denied receipt closes that command: do not run or post it again. Reuse successful results; rerun checks only after a change or new request.
-- Only shell commands in shell boxes. Consilium directives go outside fences. Mark completion only with verified evidence.
+- Open and close your OS-tagged shell fence on separate lines; no prose inside. Copy an exact authorized command unchanged. Consilium directives go outside fences. Finish only with verified evidence.
 - Never ask for permission or approval. Post the command; Consilium holds it for review when it needs one.
 - BEYOND: name the task and blocker once. Stop after a verified result.
 
