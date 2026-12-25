@@ -973,7 +973,8 @@ fn status_receipt(engine: &Arc<Engine>) -> String {
         engine.is_available(id)
     });
     let hive = crate::link_handle().and_then(|link| crate::signal_hive::receipt_line(&link.hive_snapshot()));
-    receipt_text(&board, &usage, &members, hive.as_deref(), |id| {
+    let waiting = crate::approvals::waiting(engine, crate::store::now_ms());
+    let text = receipt_text(&board, &usage, &members, hive.as_deref(), |id| {
         let agent = crate::agents::by_id(id)?;
         if crate::agents::is_local(agent) {
             // A model must be on here. A peer's advertised capability is not a power status.
@@ -981,7 +982,18 @@ fn status_receipt(engine: &Arc<Engine>) -> String {
         } else {
             Some(ReceiptAi::Provider(agent.name))
         }
-    })
+    });
+    text + &waiting_line(&waiting)
+}
+
+/// How much waits for the person, and in how many chats. Numbers only: titles and commands stay
+/// on the computer, and what can be answered from the phone is unchanged.
+fn waiting_line(waiting: &crate::approvals::Waiting) -> String {
+    match (waiting.total, waiting.groups.len()) {
+        (0, _) => String::new(),
+        (total, 1) => format!("\nWaiting for you: {total}, in one conversation."),
+        (total, chats) => format!("\nWaiting for you: {total}, in {chats} conversations."),
+    }
 }
 
 enum ReceiptAi {

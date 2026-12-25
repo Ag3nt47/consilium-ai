@@ -1,3 +1,4 @@
+import type { WaitingApprovals } from "./approval-inbox.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
@@ -1087,6 +1088,8 @@ const appApi = {
   linkSend: (payload: unknown) => invoke<string>("link_send", { payload }),
   linkLanNotes: () => invoke<LanNote[]>("link_lan_notes"),
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
+  /** Everything waiting for the person, in every conversation on this computer. */
+  waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
   /** Opens the native window picker for a stored action. Approval is made in the picker. */
   runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),

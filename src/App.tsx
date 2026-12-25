@@ -76,6 +76,8 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
+import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
+import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
 import { GuidesSwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
@@ -2707,6 +2709,8 @@ export default function App() {
   const budgetCheck = useRef(false);
   const [showPalette, setShowPalette] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
+  const [showInbox, setShowInbox] = useState(false);
+  const inbox = useWaitingApprovals();
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
   const [speakingName, setSpeakingName] = useState<string | null>(null);
@@ -4699,6 +4703,22 @@ export default function App() {
     }
   }
 
+  // An answer from the inbox, for any conversation. It goes through the command the item's own card
+  // uses, so the back end reads the stored message again and refuses what was already answered.
+  function decideWaiting(conversation: string, item: WaitingItem, approved: boolean): Promise<unknown> {
+    const { to, useLocalFallback } = answerTargets(item, members.map((member) => member.id));
+    if (item.kind === "request") {
+      return api.send(conversation, decisionText(item.text, approved), to, 1, false, [], useLocalFallback, requestKey(item.event, item.index));
+    }
+    if (item.kind === "tool") {
+      return approved ? api.runMcpCall(conversation, item.event, item.index) : api.denyMcpCall(conversation, item.event, item.index);
+    }
+    if (item.kind !== "command") return Promise.reject(new Error("Open its conversation to review window control."));
+    return approved
+      ? api.runCommand(conversation, item.event, item.index)
+      : api.send(conversation, deniedText(senderName(item.sender, agents), item.event, item.index), members.some((m) => m.id === item.sender) ? [item.sender] : [], 1);
+  }
+
   // A custom response resolves the request just like Approve/Deny, while preserving the exact
   // question and response in the append-only conversation history.
   async function respondToRequest(key: string, request: string, requester: string, response: string) {
@@ -5541,6 +5561,7 @@ export default function App() {
 
   const paletteCommands = useMemo(() => [
     { id: "new-conv", name: "New Conversation", hint: "Start a fresh topic", run: () => { newConversation(); } },
+    { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
     { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
     { id: "branches", name: "AI Branches & Worktrees", hint: "Review, merge or discard isolated copies made by Full-capacity AIs", run: () => setBranchesOpen(true) },
@@ -5678,6 +5699,7 @@ export default function App() {
         >
           Search conversations
         </button>
+        <ApprovalInboxButton total={inbox.waiting?.total ?? 0} onOpen={() => { inbox.refresh(); setShowInbox(true); }} />
         <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
           type="button"
@@ -7990,6 +8012,10 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {showInbox && (
+        <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}
+          onShow={(conversation, event) => { setShowInbox(false); openSearchResult(conversation, event); }} onClose={() => setShowInbox(false)} />
       )}
       {showSearch && (
         <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />

@@ -1552,8 +1552,13 @@ pub struct CallView {
 
 pub(crate) fn call_state(engine: &Engine, conversation: &str, event_id: &str, index: usize) -> Result<CallView, String> {
     let events = engine.store.load(conversation)?;
+    call_state_in(engine, conversation, &events, event_id, index)
+}
+
+/// `call_state` for a conversation that is already read.
+pub(crate) fn call_state_in(engine: &Engine, conversation: &str, events: &[Event], event_id: &str, index: usize) -> Result<CallView, String> {
     let mut view = CallView { status: "closed", server: String::new(), tool: String::new(), arguments: String::new(), description: String::new(), problem: None };
-    let block = match source(&events, event_id, index) {
+    let block = match source(events, event_id, index) {
         Ok((_, block)) => block,
         Err(why) => {
             view.problem = Some(why);
@@ -1573,7 +1578,7 @@ pub(crate) fn call_state(engine: &Engine, conversation: &str, event_id: &str, in
     view.arguments = shown_arguments(&call.arguments);
     let key = format!("{event_id}#{index}");
     let check = || manager.as_ref().map_or_else(|| Err("MCP servers are not set up in this window".to_owned()), |manager| manager.check(&call));
-    (view.status, view.problem) = match decided(&events, event_id, index) {
+    (view.status, view.problem) = match decided(events, event_id, index) {
         Some(true) => ("ran", None),
         Some(false) => ("denied", None),
         None if is_running(&key) => ("running", None),

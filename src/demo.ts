@@ -14,6 +14,8 @@
 import type { AgentActivity, AgentDraft, AgentInfo, ChatEvent, Conversation, Council, LocalWorkLogView, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallStatus, McpCallView, McpDraft, McpServer, McpView } from "./mcp.mjs";
+import type { WaitingItem } from "./approval-inbox.mjs";
+import { fencedBlocks, shellName } from "./commands.ts";
 import { searchLoaded } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
 import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
@@ -502,6 +504,8 @@ function deliverScripted(event: ChatEvent): ChatEvent {
   demoLive.turn(answers ? { agent: answers } : { state: "idle" });
   return event;
 }
+/** Messages said while the demo plays, for the parts that read the whole conversation. */
+const liveSaid: ChatEvent[] = [];
 const demoLive = {
   conversation: ACTIVE_CONV,
   /** Deliver one invented message (or note) as if it had just arrived. */
@@ -520,6 +524,7 @@ const demoLive = {
       seen: [],
       usage: null,
     };
+    liveSaid.push(event);
     liveListeners.event.forEach((listener) => listener(event));
     return event;
   },
@@ -1036,6 +1041,24 @@ export const demoApi = {
   pauseMeaningIndex: async (paused: boolean) => { demoMeaning.paused = paused; },
   deleteMeaningIndex: async () => { Object.assign(demoMeaning, { on: false, indexed: 0 }); },
   searchByMeaning: async (query: string) => demoSearchByMeaning(query),
+  waitingApprovals: async () => {
+    const said = [...loadedEvents, ...liveSaid];
+    const answered = said.filter((event) => event.sender === "human").map((event) => event.text);
+    const items: WaitingItem[] = said.filter((event) => event.sender !== "human" && event.kind === "message").flatMap((event) => {
+      const base = { event: event.id, sender: event.sender, ts: event.ts, risk: null, linked: false };
+      const requests = event.text.split("\n").flatMap((line, index) => {
+        const text = /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim();
+        return text && !answered.some((answer) => /^(Approved|Denied|Response to request): /.test(answer) && answer.includes(text))
+          ? [{ ...base, kind: "request" as const, index, text, label: "" }] : [];
+      });
+      const commands = fencedBlocks(event.text).flatMap((fence, index) =>
+        shellName(fence.lang) && !answered.some((answer) => answer.includes(`${event.id}#${index}`))
+          ? [{ ...base, kind: "command" as const, index, text: fence.code, label: fence.lang }] : []);
+      return [...requests, ...commands];
+    });
+    const chat = listedConversations()[0];
+    return { groups: items.length && chat ? [{ conversation: chat.id, title: chat.title, auto_run: false, items }] : [], total: items.length, unread: 0 };
+  },
   searchConversations: async (query: string) =>
     searchLoaded(listedConversations(), (id) => (id === listedConversations()[0]?.id ? loadedEvents : []), query),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),

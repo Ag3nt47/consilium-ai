@@ -4,6 +4,7 @@
 
 mod agents;
 mod app_harness;
+mod approvals;
 mod agent_roster;
 mod agent_updates;
 mod cli_updates;
@@ -1010,6 +1011,13 @@ async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<Conversati
 async fn search_conversations(state: State<'_, AppState>, query: String) -> Result<search::SearchOutcome, String> {
     let engine = state.engine.clone();
     ui_request::blocking(move || Ok(search::search(&engine.store, &query))).await
+}
+
+/// Everything that waits for the person, in every conversation on this computer.
+#[tauri::command]
+async fn waiting_approvals(state: State<'_, AppState>) -> Result<approvals::Waiting, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(approvals::waiting(&engine, store::now_ms()))).await
 }
 
 #[tauri::command]
@@ -3574,6 +3582,7 @@ pub fn run() {
             voice_packs::voice_pack_set_options,
             list_conversations,
             search_conversations,
+            waiting_approvals,
             new_conversation,
             load_conversation,
             token_usage_report,
