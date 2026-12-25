@@ -104,6 +104,7 @@ import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHoo
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
+import { addBelow, createDeliver, putBack } from "./deliver.mjs";
 import { OPEN_DIALOG, UNSAVED_EDIT, mayInterrupt, type HeldWork } from "./may-interrupt.mjs";
 import { installHoverTips } from "./tooltip";
 import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
@@ -2573,6 +2574,8 @@ const DraftBox = memo(
   ),
 );
 
+const NO_CHAT_TO_ATTACH = "Couldn't attach: open a conversation first.";
+
 function folderName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
@@ -2640,6 +2643,8 @@ export default function App() {
   const draftBox = useRef<DraftHandle>(null);
   const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft).trim());
   const setDraft = useCallback((text: string) => draftBox.current?.set(text), []);
+  /** Text a card or a window offers for the message box: it never replaces what is there. */
+  const offerDraft = useCallback((text: string) => setDraft(addBelow(draftBox.current?.get() ?? "", text)), [setDraft]);
   // The reply arrow on a message: addresses its sender (an AI on this computer) and quotes it in
   // the prompt box, keeping whatever was already typed below the quote.
   const replyTo = useCallback((e: ChatEvent) => {
@@ -2685,6 +2690,9 @@ export default function App() {
   };
   const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
   const [error, setError] = useState<string | null>(null);
+  // Everything the window sends goes through this one: a second click joins the first, a failure
+  // puts back what was taken, and it is shown (deliver.mjs).
+  const [deliver] = useState(() => createDeliver(setError));
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
   const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
   const [showRuleBooks, setShowRuleBooks] = useState(!IN_APP && demoRuleBooks);
@@ -2980,7 +2988,7 @@ export default function App() {
     return {
       draft: draftBox.current?.get() ?? "",
       attachments: pending.length,
-      sending: false,
+      sending: deliver.sending(),
       unsavedEdits: document.querySelectorAll(UNSAVED_EDIT).length,
       dialogOpen: Boolean(document.querySelector(OPEN_DIALOG)),
       editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
@@ -3132,10 +3140,10 @@ export default function App() {
       await api.tasksApply(conversation, op);
     },
     say: (text) => {
-      draftBox.current?.set(text);
+      offerDraft(text);
       draftBox.current?.focus();
     },
-  }), []);
+  }), [offerDraft]);
   const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
     && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
   useEffect(() => {
@@ -4341,26 +4349,30 @@ export default function App() {
       }
       return;
     }
-    // Enter used to do nothing at all when no conversation was open (for example when the list
-    // failed to load at startup). Open the newest one, or start one, and send there instead.
-    let id = current;
-    if (!id) {
-      try {
-        const list = await refreshList();
-        id = (list[0] ?? (await api.create())).id;
-        setCurrent(id);
-      } catch (e) {
-        setError(`Couldn't send: no conversation is open, and opening one failed (${e}). Your message is still in the box.`);
-        return;
-      }
-    }
     setError(null);
+    // Taken before anything is waited for, so a second Enter finds an empty box.
     const files = pending;
     setDraft("");
     setPending([]);
+    let id = current;
+    // Attachments stay with the conversation they were made in.
+    const filesFit = () => !files.length || id === currentRef.current;
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
-    try {
+    await deliver(async () => {
+      // Enter used to do nothing at all when no conversation was open (for example when the list
+      // failed to load at startup). Open the newest one, or start one, and send there instead.
+      // A message sent while that is under way waits for the same conversation.
+      id ??= await deliver.once("open-chat", async () => {
+        try {
+          const list = await refreshList();
+          const opened = (list[0] ?? (await api.create())).id;
+          setCurrent(opened);
+          return opened;
+        } catch (e) {
+          throw new Error(`Couldn't send: no conversation is open, and opening one failed (${e}). Your message is still in the box.`);
+        }
+      });
       const { to, useLocalFallback } = composerTargets();
       ownSendRef.current = true;
       const message = await api.send(
@@ -4368,14 +4380,15 @@ export default function App() {
       );
       showSentMessage(message);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
-    } catch (e) {
-      ownSendRef.current = false;
-      setDraft(text);
-      setPending(files);
-      setError(String(e));
-    } finally {
-      window.clearTimeout(slow);
-    }
+    }, {
+      back: () => {
+        ownSendRef.current = false;
+        setDraft(putBack(draftBox.current?.get() ?? "", text));
+        if (filesFit()) setPending((since) => [...files, ...since]);
+      },
+      failed: (why) => filesFit() ? why : `${why.replace(/[.\s]+$/, "")}. Your message is back in the box. Its files belong to the other conversation: attach them again there.`,
+    });
+    window.clearTimeout(slow);
   }
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
@@ -4396,34 +4409,30 @@ export default function App() {
     if (!current || !members.length || requestingStatus) return;
     setRequestingStatus(true);
     setError(null);
-    try {
+    return deliver(async () => {
       await api.send(
         current,
         "Status request: Each AI, report only your own work now. Include what is done, what is in progress, any blocker, uncommitted changes, and your next step. Be concise and do not duplicate another AI's report.",
         members.map((member) => member.id),
         1,
       );
-    } catch (e) {
-      setError(`Couldn't request status: ${e}`);
-    } finally {
-      setRequestingStatus(false);
-    }
+    }, { key: "status-request", failed: (why) => `Couldn't request status: ${why}` }).finally(() => setRequestingStatus(false));
   }
 
   // Request Update: install what's already built, or else ask the council to find, build and stage the next one.
   // Every linked computer is asked to update too, first, since installing here quits the app.
   async function requestUpdate() {
     if (updating || requestingUpdate) return;
-    const peers = await api.requestPeerUpdate().catch((e) => {
-      setError(`Couldn't ask the linked computers to update: ${e}`);
-      return 0;
-    });
-    if (staged) return updateNow();
-    if (stagedUi) return applyUi();
-    if (!current || !members.length) return;
     setRequestingUpdate(true);
     setError(null);
-    try {
+    return deliver(async () => {
+      const peers = await api.requestPeerUpdate().catch((e) => {
+        setError(`Couldn't ask the linked computers to update: ${e}`);
+        return 0;
+      });
+      if (staged) return updateNow();
+      if (stagedUi) return applyUi();
+      if (!current || !members.length) return;
       await api.send(
         current,
         (peers
@@ -4435,11 +4444,7 @@ export default function App() {
         members.map((member) => member.id),
         1,
       );
-    } catch (e) {
-      setError(`Couldn't request an update: ${e}`);
-    } finally {
-      setRequestingUpdate(false);
-    }
+    }, { key: "update-request", failed: (why) => `Couldn't request an update: ${why}` }).finally(() => setRequestingUpdate(false));
   }
 
   // The update button's hover menu: focus on chosen projects, or review every GitHub project.
@@ -4483,7 +4488,8 @@ export default function App() {
 
   async function attachPaths(paths: string[]) {
     const conversation = current;
-    if (!conversation || !paths.length) return;
+    if (!paths.length) return;
+    if (!conversation) return setError(NO_CHAT_TO_ATTACH);
     const result = await attachPathBatch(
       paths,
       (path) => api.attachFiles(conversation, [path]),
@@ -4498,7 +4504,11 @@ export default function App() {
   }
 
   async function attachPicked() {
-    attachPaths(await api.pickFiles());
+    try {
+      await attachPaths(await api.pickFiles());
+    } catch (e) {
+      setError(`Couldn't attach files: ${e}`);
+    }
   }
 
   // Pasted files (a screenshot, say) are attached; pasted text goes into the message as usual.
@@ -4526,7 +4536,7 @@ export default function App() {
   attachPastedRef.current = attachPasted;
 
   async function attachPasted(files: File[]) {
-    if (!current) return;
+    if (!current) return setError(NO_CHAT_TO_ATTACH);
     for (const f of files) {
       try {
         const data = Array.from(new Uint8Array(await f.arrayBuffer()));
@@ -5180,9 +5190,11 @@ export default function App() {
   }
 
   async function newConversation() {
-    const c = await api.create();
-    await refreshList();
-    setCurrent(c.id);
+    return deliver(async () => {
+      const c = await api.create();
+      await refreshList();
+      setCurrent(c.id);
+    }, { key: "new-chat", failed: (why) => `Couldn't open a new conversation. ${why}` });
   }
 
   async function exportCurrent() {
@@ -5258,10 +5270,7 @@ export default function App() {
       const removed = await api.removeAll(operationId);
       const peerCount = deleteAllPlan.peers.length;
       const summary = `${removed} conversation${removed === 1 ? "" : "s"} deleted`;
-      await newConversation().catch((e) => {
-        setError(`Couldn't open a new conversation. ${e}`);
-        void refreshList().catch(() => undefined);
-      });
+      if (!(await newConversation()).ok) void refreshList().catch(() => undefined);
       resetDeleteAll();
       setToast(peerCount ? `${summary} here. Deletion requested on ${peerCount} linked computer${peerCount === 1 ? "" : "s"}.` : summary);
       setTimeout(() => setToast(null), 2500);
@@ -5568,8 +5577,10 @@ export default function App() {
 
   async function clearFolder() {
     if (!current) return;
-    await api.setWorkspace(current, null);
-    refreshList();
+    return deliver(async () => {
+      await api.setWorkspace(current, null);
+      await refreshList();
+    }, { key: "clear-folder", failed: (why) => `Couldn't remove the folder: ${why}` });
   }
 
   async function setupAgent(a: AgentInfo, action?: "install" | "signin" | "update") {
@@ -6301,7 +6312,7 @@ export default function App() {
           <RepoDrawer
             onClose={() => setRepoOpen(false)}
             onAsk={(text) => {
-              setDraft(text);
+              offerDraft(text);
               setRepoOpen(false);
             }}
           />
@@ -6397,7 +6408,7 @@ export default function App() {
         )}
         <section className="chat-column" aria-label="Conversation and Explainability">
         <StatusDock events={events} nameOf={(sender) => senderName(sender, agents)}
-          onSay={(text) => { draftBox.current?.set(text); draftBox.current?.focus(); }} />
+          onSay={(text) => { offerDraft(text); draftBox.current?.focus(); }} />
         <WidgetStage />
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (
