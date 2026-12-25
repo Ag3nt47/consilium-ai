@@ -2628,7 +2628,7 @@ mod tests {
         let spare = local("rankfixturespare");
         let mut host = fake(move |id, _, events| match id {
             "gpt" => Err("quota exceeded".into()),
-            id if id == preferred.id => Err("connection refused".into()),
+            id if id == preferred.id => Err(format!("Local: {}", crate::apiagent::UNREACHABLE)),
             id if id == fallback.id => {
                 assert!(events.iter().any(|event| event.sender == "human" && event.text == "hello"));
                 Ok("Continued on the next local model".into())
@@ -2930,7 +2930,7 @@ mod tests {
         let top = power_fixture("powerfixtureunranked");
         let mut host = powered_fake(|id, _, _| match id {
             "gpt" => Err("quota exceeded".into()),
-            _ => Err("connection refused".into()),
+            _ => Err(format!("Local: {}", crate::apiagent::UNREACHABLE)),
         }, &[top], &[top]);
         host.local_priority.clear();
         let host = Arc::new(host);
