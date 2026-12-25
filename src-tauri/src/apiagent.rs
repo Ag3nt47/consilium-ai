@@ -697,31 +697,30 @@ async fn ask_once(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<(String, Option<TokenUsage>), String> {
-    let body = request_body(name, model, system, prompt, generation);
+    let mut body = request_body(name, model, system, prompt, generation);
+    // Only a turn that shows its answer as it is written asks for it in pieces (`draft`).
+    let live = crate::draft::wanted() && !crate::api_stream::refused(provider.base_url);
+    if live {
+        crate::api_stream::ask_for_pieces(&mut body);
+        crate::draft::begin(name, crate::local_reply::shell_of(system).is_some());
+    }
     // What the local work log keeps about this request; nothing is noted outside a logged turn.
     let logged = generation.is_some() && crate::local_work_log::recording();
     if logged {
         crate::local_work_log::sent(system.chars().count() + prompt.chars().count());
     }
-    let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key)
-        .json(&body)
-        .timeout(timeout)
-        .send();
-    let resp = tokio::select! {
-        r = request => r.map_err(|e| {
-            // The error's own words do not say it was the time limit, so the log is told here.
-            if e.is_timeout() {
-                crate::local_work_log::timed_out();
-            }
-            format!("{name}: {}", e.without_url())
-        })?,
-        _ = cancel.cancelled() => return Err("stopped".into()),
-    };
-    let status = resp.status();
-    let text = tokio::select! {
-        t = resp.text() => t.unwrap_or_default(),
-        _ = cancel.cancelled() => return Err("stopped".into()),
-    };
+    let mut answer = post(name, provider, key, &body, cancel, timeout).await?;
+    if live && answer.pieces_unwelcome(|error| context_retry_window(error, Some(OLLAMA_DEFAULT_WINDOW)).is_some()) {
+        // Some servers refuse the request itself when asked for pieces. The plain request is the
+        // one Consilium has always sent, so its outcome is the one that counts.
+        crate::api_stream::ask_for_the_whole(&mut body);
+        let plain = post(name, provider, key, &body, cancel, timeout).await?;
+        if plain.status.is_success() {
+            crate::api_stream::note_refusal(provider.base_url);
+        }
+        answer = plain;
+    }
+    let crate::api_stream::Answer { status, body: text, .. } = answer;
     if !status.is_success() {
         return Err(http_error(name, status, &text));
     }
@@ -741,6 +740,46 @@ async fn ask_once(
     Ok((own.to_string(), usage))
 }
 
+/// One request, for the tests of `api_stream`, without looking up a key or a model.
+#[cfg(test)]
+pub(crate) async fn ask_for_test(
+    name: &str, provider: &Provider, key: &str, model: &str, system: &str, prompt: &str, cancel: &CancellationToken,
+) -> Result<(String, Option<TokenUsage>, String), String> {
+    let generation = provider.local.then(|| LocalGeneration::new(model, Some(4096)));
+    let (text, usage) = ask_once(name, provider, key, model, system, prompt, generation, cancel, Duration::from_secs(120)).await?;
+    Ok((text, usage, model.to_string()))
+}
+
+/// Sends one request and reads its whole answer, showing it as it arrives when it comes in pieces.
+async fn post(
+    name: &str,
+    provider: &Provider,
+    key: &str,
+    body: &serde_json::Value,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Result<crate::api_stream::Answer, String> {
+    let failed = |e: reqwest::Error| {
+        // The error's own words do not say it was the time limit, so the log is told here.
+        if e.is_timeout() {
+            crate::local_work_log::timed_out();
+        }
+        format!("{name}: {}", e.without_url())
+    };
+    let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key).json(body).timeout(timeout).send();
+    let resp = tokio::select! {
+        r = request => r.map_err(failed)?,
+        _ = cancel.cancelled() => return Err("stopped".into()),
+    };
+    tokio::select! {
+        answer = crate::api_stream::read(resp) => answer.map_err(|e| match e {
+            crate::api_stream::Broken::Connection(e) => failed(e),
+            crate::api_stream::Broken::Said(why) => format!("{name}: {why}"),
+        }),
+        _ = cancel.cancelled() => Err("stopped".into()),
+    }
+}
+
 /// A reply in the shape these instructions asked for, as the text the rest of the app reads.
 fn in_words(name: &str, system: &str, reply: String) -> String {
     match crate::local_reply::shell_of(system) {
@@ -754,7 +793,7 @@ fn in_words(name: &str, system: &str, reply: String) -> String {
 /// the model writes, so the tag is cut here and the chat does not show the name twice. Only the
 /// model's own tag goes, with or without a computer's name after it; any other opening bracket is
 /// part of the reply.
-fn without_own_tag<'a>(name: &str, reply: &'a str) -> &'a str {
+pub(crate) fn without_own_tag<'a>(name: &str, reply: &'a str) -> &'a str {
     let Some(rest) = reply.trim_start().strip_prefix('[') else { return reply };
     let Some(end) = rest.find(']') else { return reply };
     let tag = &rest[..end];

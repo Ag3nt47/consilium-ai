@@ -76,6 +76,7 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
+import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
 import { MeaningSearchSettings } from "./MeaningSearch";
 import { ScorecardButton } from "./Scorecard";
@@ -6392,6 +6393,7 @@ export default function App() {
               decide={rowDecide} respondToRequest={rowRespond} replyTo={replyTo} deleteMessage={rowDelete}
               bringIn={rowBringIn} setError={setError} />
           ))}
+          {current && <LiveDrafts key={current} conversation={current} agents={agents} colorOf={participantColor} />}
           {awayFromLatest && (
             <div className="jump-latest-wrap">
               <button type="button" className="jump-latest" onClick={scrollToLatest} title="Jump to the newest message" aria-label="Jump to the newest message">
@@ -6916,6 +6918,11 @@ export default function App() {
               />
               Show persona and advanced chat controls
             </label>
+            <LiveRepliesSwitch
+              on={council?.live_replies ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, live_replies: on } : c))}
+              onError={setError}
+            />
             <label className="toggle">
               <input
                 type="checkbox"

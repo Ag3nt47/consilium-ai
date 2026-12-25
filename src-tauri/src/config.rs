@@ -104,6 +104,10 @@ pub struct Council {
     /// computer.
     #[serde(default = "yes")]
     pub local_work_log: bool,
+    /// Show each AI's answer in the window while it is written (see `draft`). On by default; off,
+    /// every AI is asked exactly as before there were drafts.
+    #[serde(default = "yes")]
+    pub live_replies: bool,
     /// Ask a local model's server to hold its replies to a fixed shape (see `local_reply`). Off
     /// by default: it has not been measured whether a given model works better with it.
     #[serde(default)]
@@ -167,6 +171,7 @@ impl Default for Council {
             local_mode: crate::local_focus::Mode::Code,
             handover_log: false,
             local_work_log: true,
+            live_replies: true,
             local_shaped_replies: false,
             meaning_search: false,
             meaning_server: String::new(),
@@ -439,6 +444,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.local_work_log = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_live_replies(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.live_replies = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

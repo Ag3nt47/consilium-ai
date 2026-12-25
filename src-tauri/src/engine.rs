@@ -72,6 +72,15 @@ pub struct AgentActivity {
     pub updated_at: u64,
 }
 
+/// What one AI has written so far of the answer it is working on (see `draft`). Only for this
+/// computer's window: never recorded, synced or acted on. An empty text takes it away.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct AgentDraft {
+    pub conversation: String,
+    pub agent: String,
+    pub text: String,
+}
+
 impl TurnState {
     pub fn idle(conversation: &str) -> Self {
         TurnState { conversation: conversation.into(), state: "idle".into(), agent: None, agents: vec![], round: 0, rounds: 0 }
@@ -84,6 +93,7 @@ pub trait Ui: Send + Sync + 'static {
     fn event(&self, e: &Event);
     fn turn(&self, t: TurnState);
     fn activity(&self, activity: &AgentActivity);
+    fn draft(&self, _draft: &AgentDraft) {}
     fn specialist_voice(&self, _result: &crate::agent_roster::SpecialistVoiceResult) {}
     /// The one network-wide task board changed, regardless of which conversation caused it.
     fn task_board_changed(&self) {}
@@ -3361,6 +3371,14 @@ checking what it would remove (list the folder first), so everything else still 
                 updated_at: store::now_ms(),
             });
         });
+        // A review is read by Consilium, not by a person, so it is not shown while it is written.
+        let draft: Option<crate::draft::Sink> = (settings.live_replies && !reviewing).then(|| {
+            let (ui, conversation, agent) = (self.ui.clone(), self.conversation.clone(), agent.id.to_string());
+            let sink: crate::draft::Sink = Arc::new(move |text| {
+                ui.draft(&AgentDraft { conversation: conversation.clone(), agent: agent.clone(), text });
+            });
+            sink
+        });
         let workload_host = self.clone();
         let title = self.store.meta(conv).ok().map(|m| m.title).unwrap_or_default();
         let label = if title.trim().is_empty() { agent.name.to_string() } else { format!("{} in {}", agent.name, title.trim()) };
@@ -3451,7 +3469,7 @@ checking what it would remove (list the folder first), so everything else still 
             // A cloud AI's turn is timed for the scorecard, when the person has that log on. A
             // local model's turn is timed by its work log instead.
             let cloud_turn = (!local && settings.cloud_turn_log).then(crate::cloud_turn_log::Clock::start);
-            let reply = work_log.ask(system_chars + transcript.chars().count(), agents::run_with_files_observed(
+            let reply = work_log.ask(system_chars + transcript.chars().count(), crate::draft::shown(draft.clone(), agents::run_with_files_observed(
                 agent,
                 access,
                 ws_path.as_deref(),
@@ -3463,7 +3481,7 @@ checking what it would remove (list the folder first), so everything else still 
                 elevated_commands.clone(),
                 chosen_model.as_deref(),
                 local_window,
-            ))
+            )))
             .await
             .map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
             // Stopped here, so what Consilium does with the reply afterwards is not counted as
@@ -3482,7 +3500,7 @@ checking what it would remove (list the folder first), so everything else still 
                             progress: None,
                         });
                         let again = format!("{transcript}{}", drift.correction());
-                        let second = work_log.ask(system_chars + again.chars().count(), agents::run_with_files_observed(
+                        let second = work_log.ask(system_chars + again.chars().count(), crate::draft::shown(draft.clone(), agents::run_with_files_observed(
                             agent,
                             access,
                             ws_path.as_deref(),
@@ -3494,7 +3512,7 @@ checking what it would remove (list the folder first), so everything else still 
                             elevated_commands.clone(),
                             chosen_model.as_deref(),
                             local_window,
-                        ))
+                        )))
                         .await;
                         let settled = focus.settle(first, second);
                         work_log.settled(&settled);
@@ -3554,7 +3572,7 @@ checking what it would remove (list the folder first), so everything else still 
                                     "{transcript}{}",
                                     crate::work_check::correction(&check, &evidence, times + 1 >= crate::local_focus::RETRY_CAP)
                                 );
-                                let second = work_log.ask(system_chars + again.chars().count(), agents::run_with_files_observed(
+                                let second = work_log.ask(system_chars + again.chars().count(), crate::draft::shown(draft.clone(), agents::run_with_files_observed(
                                     agent,
                                     access,
                                     ws_path.as_deref(),
@@ -3566,7 +3584,7 @@ checking what it would remove (list the folder first), so everything else still 
                                     elevated_commands,
                                     chosen_model.as_deref(),
                                     local_window,
-                                ))
+                                )))
                                 .await;
                                 let settled = focus.settle(first.clone(), second);
                                 work_log.settled(&settled);
@@ -4317,6 +4335,56 @@ mod tests {
         // A model that thinks first is asked for plain text.
         let (_, prompts) = ask_named_local_model(&engine, &conv, "ShapeE", "deepseek-r1", vec![PLAIN]).await;
         assert_eq!(shape(&prompts[0].0), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A draft goes to the window while the answer is written, and nowhere else: not into the
+    /// conversation, and a command half written in it is nothing anyone could run. With the switch
+    /// off the request is the one always sent.
+    #[tokio::test]
+    async fn an_answer_is_shown_while_it_is_written_and_only_the_finished_one_counts() {
+        use crate::api_stream::tests::{assert_grew, piece, reply, server, PIECES, STOP};
+        #[derive(Default)]
+        struct Drafts(Mutex<Vec<AgentDraft>>);
+        impl Ui for Drafts {
+            fn event(&self, _: &Event) {}
+            fn turn(&self, _: TurnState) {}
+            fn activity(&self, _: &AgentActivity) {}
+            fn draft(&self, draft: &AgentDraft) { self.0.lock().unwrap().push(draft.clone()); }
+        }
+        let dir = std::env::temp_dir().join(format!("consilium-draft-{}", uuid::Uuid::new_v4()));
+        let ui = Arc::new(Drafts::default());
+        let engine = Engine::open(&dir, ui.clone(), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Pager").unwrap().id;
+        engine.store.append(&conv, "human", "message", vec![], "Why is the last page missing?").unwrap();
+        let parts = || vec![reply("200 OK", PIECES, &[&piece("The count is "), &piece("rounded down "), &piece("too early."), STOP])];
+        let ask = |base: &str, name: &str| {
+            let agent = crate::customai::test_agent(crate::customai::CustomAi {
+                id: name.to_lowercase(), name: name.into(), base_url: base.into(), model: "qwen-test".into(),
+                local: true, host: None, launcher: None,
+            });
+            let host = RealHost::new(&engine, &Pending::new(&conv, vec![agent.id.into()], 1));
+            let events = engine.store.load(&conv).unwrap();
+            async move {
+                tokio::time::timeout(Duration::from_secs(180), council::Host::ask(&host, agent, 1, 1, events, CancellationToken::new()))
+                    .await.expect("the model answers").unwrap().reply.unwrap().text
+            }
+        };
+        let before = engine.store.load(&conv).unwrap().len();
+        let (base, sent) = server(parts()).await;
+        assert_eq!(ask(base, "DraftOn").await, "The count is rounded down too early.");
+        assert_eq!(sent.await.unwrap()[0]["stream"], true);
+        let drafts = std::mem::take(&mut *ui.0.lock().unwrap());
+        assert!(drafts.iter().all(|draft| draft.conversation == conv && draft.agent == "drafton"));
+        assert_grew(&drafts.into_iter().map(|draft| draft.text).collect::<Vec<_>>(), "The count is rounded down too early.");
+        assert_eq!(engine.store.load(&conv).unwrap().len(), before, "a draft is never recorded");
+
+        engine.config.set_live_replies(false).unwrap();
+        let whole = serde_json::json!({ "choices": [{ "message": { "content": "Rounded down." } }] }).to_string();
+        let (base, sent) = server(vec![reply("200 OK", "application/json", &[&whole])]).await;
+        assert_eq!(ask(base, "DraftOff").await, "Rounded down.");
+        assert_eq!(sent.await.unwrap()[0]["stream"], false);
+        assert!(ui.0.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

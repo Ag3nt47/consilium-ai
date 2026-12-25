@@ -144,6 +144,13 @@ pub fn to_text(reply: &str, shell: &str, ends: &[String]) -> String {
     }
 }
 
+/// The answer in a reply that is still being written, for a live draft (`draft`). None until it
+/// has begun, and when the reply is not in the shape.
+pub fn answer_so_far(reply: &str) -> Option<String> {
+    let text = reply.trim_start();
+    cut_off_answer(text.strip_prefix("```json").or_else(|| text.strip_prefix("```")).unwrap_or(text).trim_start())
+}
+
 /// The JSON inside a reply that is one ```json box, as a server that ignores the schema sends it.
 fn unfenced(reply: &str) -> &str {
     let text = reply.trim();

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.99
+
+- Live replies: an answer is shown while it is being written, marked "writing…", and its finished message takes its place (**Show answers while they are being written**, in Settings → Appearance; on unless turned off). See [docs/LIVE_REPLIES.md](docs/LIVE_REPLIES.md).
+  - Claude Code, Antigravity, chat-API AIs and local models show the answer as it grows, Codex shows each finished passage, and Gemini CLI still shows its answer at the end.
+  - A draft can only be looked at: no command, card, tool call or request in it can be used before the message is finished. It is never saved, synced, exported or given to an AI.
+  - Hidden reasoning is left out and secrets are masked. The last word waits until it is complete, so part of a key is never shown.
+  - A server that refuses to answer in pieces, and a Claude Code too old for it, are asked again in the ordinary way. An answer that breaks off is an error, never a short answer.
+
 ## 0.3.98
 
 - Less work on every message in a long conversation:

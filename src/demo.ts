@@ -9,9 +9,9 @@
 // `meaning=1` has Search by meaning switched on with a model, `meaning=none` without one.
 // `stream=400` then delivers an invented message every 400 ms, as a busy council would, to check
 // arrivals, following and the working indicators under load; `window.__consiliumDemo` delivers
-// one message, turn or activity update on request.
+// one message, turn, activity update or draft on request.
 // Nothing here touches the network or real conversations.
-import type { AgentActivity, AgentInfo, ChatEvent, Conversation, Council, LocalWorkLogView, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentActivity, AgentDraft, AgentInfo, ChatEvent, Conversation, Council, LocalWorkLogView, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallStatus, McpCallView, McpDraft, McpServer, McpView } from "./mcp.mjs";
 import { searchLoaded } from "./conversation-search.mjs";
@@ -480,6 +480,7 @@ const liveListeners = {
   event: new Set<(event: ChatEvent) => void>(),
   turn: new Set<(turn: TurnState) => void>(),
   activity: new Set<(activity: AgentActivity) => void>(),
+  draft: new Set<(draft: AgentDraft) => void>(),
 };
 function subscribeLive<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void) {
   listeners.add(listener);
@@ -537,10 +538,15 @@ const demoLive = {
     const next: AgentActivity = { conversation: ACTIVE_CONV, agent, kind, label, detail, started_at: now, updated_at: now };
     liveListeners.activity.forEach((listener) => listener(next));
   },
+  /** What one AI has written so far, as the engine sends it; empty takes it away. */
+  draft(agent: string, text: string) {
+    liveListeners.draft.forEach((listener) => listener({ conversation: ACTIVE_CONV, agent, text }));
+  },
 };
 export const onDemoEvent = (listener: (event: ChatEvent) => void) => subscribeLive(liveListeners.event, listener);
 export const onDemoTurn = (listener: (turn: TurnState) => void) => subscribeLive(liveListeners.turn, listener);
 export const onDemoActivity = (listener: (activity: AgentActivity) => void) => subscribeLive(liveListeners.activity, listener);
+export const onDemoDraft = (listener: (draft: AgentDraft) => void) => subscribeLive(liveListeners.draft, listener);
 const demoStream = Math.max(0, Math.min(60_000, Math.floor(Number(params.get("stream") ?? 0)) || 0));
 if (typeof window !== "undefined" && !(IN_SHELL && !DEMO_TOUR)) {
   (window as unknown as { __consiliumDemo: typeof demoLive }).__consiliumDemo = demoLive;
@@ -1063,7 +1069,7 @@ export const demoApi = {
   send: async (_id?: string, text?: string) => (text ? demoLive.say("human", text) : state.events[0]),
   stop: async () => true,
   running: async () => (activeState.thinking ? [ACTIVE_CONV] : []),
-  liveTurn: async (id: string) => (demoTurn && id === demoTurn.conversation ? { turn: demoTurn, activities: [] } : null),
+  liveTurn: async (id: string) => (demoTurn && id === demoTurn.conversation ? { turn: demoTurn, activities: [], drafts: [] } : null),
   setup: async () => "Demo",
   setApiKey: async () => undefined,
   addCustomAi: async (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, ""),
@@ -1183,6 +1189,7 @@ export const demoApi = {
   setLocalMode: async () => undefined,
   setHandoverLog: async () => undefined,
   setLocalWorkLog: async (on: boolean) => { demoLocalWorkLogOn = on; },
+  setLiveReplies: async (_on: boolean) => {},
   setLocalShapedReplies: async (_on: boolean) => {},
   localWorkLog: async (): Promise<LocalWorkLogView> => {
     demoLocalWork ??= demoLocalWorkTurns();
