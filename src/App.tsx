@@ -7342,10 +7342,13 @@ export default function App() {
             </p>
             <div className="section-label">Demo</div>
             <p className="muted small">
-              Watch Consilium build a 3D T. rex for a video game, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.
+              Watch Consilium build a 3D T. rex for a video game, or make a short anime film, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.
             </p>
             <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "")}>
               ▶ Play the demo
+            </button>{" "}
+            <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "", "anime")}>
+              ▶ Play the anime demo
             </button>
             <div className="section-label">Updates</div>
             <label className="toggle">
