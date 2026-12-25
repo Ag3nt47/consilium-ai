@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.98
+
+- Less work on every message in a long conversation:
+  - Finding the requests that wait for you cut every message into lines again each time anything arrived. Each message's lines are now kept beside it. With 5,000 long messages that step went from 56 ms to 2.5 ms for each arriving message, and with 20,000 from 269 ms to 17 ms.
+  - While an AI worked, Consilium read and parsed the conversation's whole log every 400 ms to see whether another window or computer had added to it. It now reads only the lines added since its last look. A log that was cut, rewritten or replaced is read whole, and a line caught half written is read again from its start. With 5,000 long messages (13 MB) one look went from 11.6 ms to under 0.03 ms, and with 20,000 from 75 ms to under 0.03 ms.
+  - Both are held to the answers of the plain versions over random histories.
+  - Measured and left alone, because the gain would not be noticed: opening a conversation (about 40 ms before the window gets it, at 5,000 long messages) and saving the state of linked computers (11 ms for each message filed, after 20,000 of them).
+- Local AIs can be held to a fixed reply shape (**Hold local AIs to a fixed reply shape**, in Settings; **off by default, experimental**). The server that runs the model is asked to accept only a reply made of an answer, at most one command and any task changes, so nothing has to be guessed from loose text. What you see is an ordinary message. A command still waits for the same approval, and a reply cut off half way never offers one. A server that refuses the shape, and a model that thinks aloud first, get plain text as before. See [docs/LOCAL_SHAPED_REPLIES.md](docs/LOCAL_SHAPED_REPLIES.md).
+- Search by meaning (in Settings; **off by default, experimental**). With an embedding model on your own computer, the search panel adds a second group, "Similar in meaning", under the word matches, which stay as they were. See [docs/SEARCH_BY_MEANING.md](docs/SEARCH_BY_MEANING.md).
+  - Text goes only to an address of this computer: any other address, a redirect, and a model Ollama passes on to its cloud are refused, and no proxy is used. Secrets are masked first.
+  - The index holds numbers and no words, stays on this computer, takes at most 64 MiB, and is never synced, exported or given to an AI. Deleted messages leave it, also with the switch off, and **Delete the index** removes it.
+  - Indexing works in small batches and gives way while a local AI is answering. Consilium downloads no model: the panel says what to install.
+- Not checked: neither of the two experimental features has been used with a real local model, only with scripted servers, so whether they help is still an open question. That is why they are off.
+
 ## 0.3.97
 
 - A scorecard for the council (**usage** beside Council → **Scorecard**). For each AI, over today, 7 days or 30 days, in this project or everywhere: turns answered and failed, typical and slow-end time to answer, tokens, tasks finished of those it took, tasks handed on, blocked or reopened, command boxes run, failed and denied, and for a local model its speed, corrections and hand-overs. See [docs/SCORECARD.md](docs/SCORECARD.md).

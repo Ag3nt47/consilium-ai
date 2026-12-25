@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.3.98
+
+Long conversations do much less work for each new message and while an AI is answering. And two experiments for local AIs, both off until you turn them on in Settings: a **fixed reply shape** ([docs/LOCAL_SHAPED_REPLIES.md](docs/LOCAL_SHAPED_REPLIES.md)), so a local AI's answer, command and task changes arrive in fields instead of loose text, and **search by meaning** ([docs/SEARCH_BY_MEANING.md](docs/SEARCH_BY_MEANING.md)), which finds messages by topic with a model on your own computer. The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.3.97
 
 A **scorecard** ([docs/SCORECARD.md](docs/SCORECARD.md)) under **usage**: what each AI in the council did on this computer (turns, time to answer, tokens, tasks finished of those taken, failed and denied commands), with every figure showing how many it rests on and "too few to say" where it rests on too few. It never changes who a message goes to. The list is in [CHANGELOG.md](CHANGELOG.md).
