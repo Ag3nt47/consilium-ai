@@ -1,7 +1,7 @@
 # Guides on demand
 
 Every request to an AI starts with instructions: who is in the conversation, what it may do, what
-needs approval, and how to use Consilium's features (cards, 3D models, status boxes, files,
+needs approval, and how to use Consilium's features (cards, 3D models, films, status boxes, files,
 windows, window control, HUD scenes, the tool catalogue). The features took more than half of it,
 and most requests use none of them.
 

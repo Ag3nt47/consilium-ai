@@ -78,7 +78,12 @@ The limit is 128 KiB for one widget.
 - **dashboard**: a grid of up to 12 other cards of the same conversation, each named by its
   `widget_id`. It holds no card data of its own. See [A dashboard of cards](#a-dashboard-of-cards).
 
-That is sixteen types: fifteen that hold data, and the dashboard, which arranges them.
+- **film**: up to 40 `shots`, each a set, the characters in it, a camera, and what is said and
+  heard. The characters and sets are model cards of the same conversation. You can play it, step
+  through it, see it as a storyboard, and save it as one video with sound. See
+  [The film card](#the-film-card).
+
+That is seventeen types: fifteen that hold data, the dashboard, which arranges cards, and the film, which is made of model cards.
 
 ## The model card
 
@@ -127,7 +132,9 @@ reads is a picture you pick yourself with **Skin image**, described below.
 | `color` | `#rrggbb`. Anything else is dropped, and the part takes a colour from a fixed list. |
 | `pattern` | `stripes`, `spots` or `checker`: a simple picture drawn in `color2` over `color`. Or `hide`, `scales` or `noise`: a grown surface, where `color` is shaded towards `color2` in soft blotches and fine relief catches the light. `hide` and `scales` are both scaled skin; a `hide` is also darker along the back and paler underneath, which follows the back and the underside of a loft. `noise` is the grain of sand, rock or bark. On a `lathe` or a `cone`, `hide` and `noise` are laid flat as seen from above, so ground turned on a lathe shows no rings. `color2` is `#rrggbb`, and a dark colour when left out. `pattern_scale` (0.1 to 50, and 4 when left out) is how many times a simple picture repeats across the surface; on a grown surface it is how fine the relief is. |
 | `roughness`, `metalness` | Each 0 to 1: from glossy to matte, and from plain to metal. |
-| `scenery` | `true` marks the part as the world around the model: a rock, a tree. It is drawn. It is left out of the triangle count, of the framing of the view and of saved files. A `lathe` marked as scenery (the ground, a hill) takes shadows and casts none. |
+| `glow`, `opacity` | `glow: true` is a part that shines by itself: a lamp, a star. `opacity` (0.02 to 1) lets light through: glass, a beam. |
+| `face` | A drawn face on the front (+Z) of this part, usually a head. See [The anime look and faces](#the-anime-look-and-faces). |
+| `scenery` | `true` marks the part as the world around the model: a rock, a tree. It is drawn. It is left out of the triangle count, of the framing of the view and of saved files. A `lathe` marked as scenery (the ground, a hill) takes shadows and casts none. A model that is all scenery is a set, and is counted and saved as itself. |
 
 Shapes: `box` (`size` as `[width, height, depth]`), `sphere` (`radius`), `cylinder` (`radius`,
 `height`, and optionally `radius_top`), `cone` and `capsule` (`radius`, `height`), `torus`
@@ -135,7 +142,9 @@ Shapes: `box` (`size` as `[width, height, depth]`), `sphere` (`radius`), `cylind
 a tire, a bottle), `extrude` (an `outline` of 3 to 128 `[x, y]` points with a `depth`: a plate,
 a bracket) and `loft` (a `path` of 2 to 24 points joined by one smooth skin with rounded ends:
 a body, a neck, a tail). A loft point is `[x, y, z, radius]` for a round section, or
-`[x, y, z, wide, tall]` for an oval one.
+`[x, y, z, wide, tall]` for an oval one. `side` (`[x, y, z]`) says which way an oval loft is
+wide, for a lock of hair or a ribbon. `level: true` keeps every section flat, one above the
+other: a head, a coat, a cliff.
 
 ### The whole model
 
@@ -146,9 +155,22 @@ a body, a neck, a tail). A loft point is `[x, y, z, radius]` for a round section
 | `detail` | `low`, `medium` or `high` (the default): how many flat faces a round solid is made of. |
 | `shading` | `smooth` (the default) or `flat`, which shows each face. |
 | `ground` | `true` draws a grid under the model. |
-| `style` | `realistic` (the default) or `cartoon`: flat bands of light and a dark outline. The card's Cartoon button switches between them whichever was sent. |
-| `scene` | The world around the model. `sky` is two colours, `[top, horizon]`; it also lights the model and shows in what is glossy. `sun` is `[x, y, z]`, the direction from the model to the sun. `shadows` are cast unless it is `false`. `water` is `{ "level", "color" }`: a flat sea at that height. `haze` (0 to 1) fades the distance into the horizon colour, or into the colour the card is drawn on when there is no sky. `light` (0.2 to 3, and 1 when left out) is how bright it is. |
+| `style` | `realistic` (the default), `cartoon` (flat bands of light and a dark outline) or `anime` (see below). The card's Cartoon button, called Anime on an anime model, switches the drawn look on and off. |
+| `scene` | The world around the model. `sky` is two colours, `[top, horizon]`; it also lights the model and shows in what is glossy. `sun` is `[x, y, z]`, the direction from the model to the sun. `shadows` are cast unless it is `false`. `water` is `{ "level", "color" }`: a flat sea at that height. `haze` (0 to 1) fades the distance into the horizon colour, or into the colour the card is drawn on when there is no sky. `light` (0.2 to 3, and 1 when left out) is how bright it is. `sun_color` and `shade` are the colours of what the sun reaches and what it does not. `stars` (0 to 1) fills the sky with them, and `disc: false` hides the sun itself. |
 | `camera` | `{ "from", "to" }`, each `[x, y, z]`: where the model is first seen from, and the point looked at. Without it the view is framed on the model. |
+
+### The anime look and faces
+
+`style: "anime"` draws a model with one hard edge between light and shade, thin ink lines of
+one width on screen, and a gloss only where the light falls. `sun_color` and `shade` in the
+scene set the two tones of everything, so a lamp-lit room and a storm can be the same set.
+
+A part with a `face` has eyes, brows and a mouth drawn on its front, the side at +Z:
+`{ "eyes", "glint", "brows", "lines", "blush" }` are colours, `shape` is `round`, `soft`, `sharp`
+or `bead`, `freckles` is `true` or `false`, and `size`, `gap`, `height`, `mouth` and `brow` place
+and size the features. A face can be `neutral`, `gentle`, `happy`, `joy`, `sad`, `crying`,
+`worried`, `afraid`, `surprised`, `determined`, `angry`, `awe` or `calm`. It blinks by itself. A
+model has at most 4 faces.
 
 ### Animations
 
@@ -156,10 +178,11 @@ A model has up to 12 `animations`. Each has an `id`, optionally a `name`, a `dur
 to 30 seconds, and `loop` (it repeats unless `loop` is `false`).
 
 Its `tracks` (up to 80) say what moves, one track for each part. A track names a `part` by its
-id and gives `rotation` keys, `position` keys, or both. A key is `[seconds, x, y, z]`. A track
+id and gives `rotation` keys, `position` keys, `scale` keys, or several of them. A key is `[seconds, x, y, z]`. A track
 holds up to 40 keys of each kind, in order of time and inside the duration. While the animation
 plays, the keys take the place of the part's own `rotation` or `position`, and the part moves
-evenly from one key to the next. A part that hangs from a moving part moves with it.
+evenly from one key to the next, or softly out of one and into the next when the animation
+has `ease: true`. A part that hangs from a moving part moves with it.
 
 Its `events` (up to 24) play sounds: `{ "at", "sound" }` plays the sound with that id that many
 seconds into the animation, and again each time a looping animation comes round.
@@ -183,8 +206,9 @@ play together. A sound lasts at most 8 seconds.
 | `vibrato` | `{ "rate", "depth" }`: the pitch wavers `rate` times a second by `depth` hertz. Not for `noise`. |
 
 `music` is one loop: a `tempo` from 40 to 240 beats a minute, optionally a `name`, a `volume`
-and the loop's length in `beats`, and 1 to 6 `tracks`. A loop lasts at most two minutes. A track
-has a `wave` (`sine`, `square`, `sawtooth` or `triangle`), optionally a `volume`, and up to 256
+and the loop's length in `beats`, and 1 to 6 `tracks`. `echo` (0 to 1) puts it in a room. A loop lasts at most two minutes. A track
+has a `wave` (`sine`, `square`, `sawtooth` or `triangle`), optionally a `volume`, an `attack` and a `release` in seconds, and `pluck: true` to die away
+like a struck string, and up to 256
 `notes`, each `[beat, note, beats]`: when it starts, which note, and how long it is held. A note
 is written `E2`, `F#3` or `Bb1`, or as a MIDI number from 0 to 127. A drum track has the wave
 `kick`, `snare` or `hat`, and its notes are only the beats the drum is hit on.
@@ -195,6 +219,7 @@ Drag to turn the model and scroll to zoom. Under it:
 
 - one button for each animation, **Rest** (the model as it was built), **Play**/**Pause** and
   **Speed** (0.25× to 2×). The first animation plays when the card is drawn;
+- one button for each expression, when a part has a face;
 - **Wireframe** (the triangles the model is made of), **Cartoon** and **Turn** (the model turns
   slowly);
 - **Sound**, which plays each animation's sounds as it moves, and **Music**, when the model has
@@ -245,6 +270,70 @@ computer draws. It is then a WebM file. Otherwise the card is recorded live whil
 animations play, which is only as smooth as the computer can draw at that size; the file is
 then WebM or MP4, whichever the engine records.
 
+## The film card
+
+A film is an ordered list of `shots`. The people and places in them are ordinary model cards of
+the same conversation, named by `widget_id`, so a character is designed, checked and changed as a
+card of its own and the film always shows its newest version. Like every other card it is data:
+nothing in it is code, a file or an address.
+
+````
+```widget
+{"widget_id":"short","type":"film","version":1,"title":"Hello","lifecycle_state":"ready",
+ "source_run_id":"task-9",
+ "data":{"style":"anime",
+  "cast":[{"id":"mia","widget":"mia-model","name":"Mia","color":"#ffc95a","voice":300},
+          {"id":"beach","widget":"beach-model"}],
+  "shots":[{"id":"s1","title":"She arrives","seconds":4,"set":"beach",
+    "actors":[{"who":"mia","at":[[0,0,0,-4],[2,0,0,0]],
+      "acts":[{"play":"walk","face":"happy"},{"at":2,"play":"stand","face":"awe","look":[0,0.4]}]}],
+    "camera":{"from":[[0,1,1,4],[4,0.6,1,3]],"to":[0,1,0],"zoom":35},"cut":"dissolve",
+    "say":[{"at":2.2,"who":"mia","text":"Oh. Look at that."}],
+    "effects":[{"kind":"sparkles","at":2}],"sounds":[{"at":2,"sound":"chime"}]}],
+  "sounds":[{"id":"chime","layers":[{"wave":"sine","from":880,"to":880,"length":0.8}]}]}}
+```
+````
+
+| Field | Meaning |
+| --- | --- |
+| `cast` | Up to 12 members: an `id`, the `widget` it is drawn from, and optionally a `name`, a `color` for its name in the subtitles, and a `voice`, a pitch from 60 to 1,200 hertz. |
+| `shots` | Up to 40, each 0.3 to 30 `seconds` long, and 180 seconds in all. |
+| `sketch` | `true` draws the whole film as a pencil sketch, to judge the shots and the timing first. |
+| `style` | `anime` (the default), `cartoon` or `realistic`, for everyone in it. |
+| `twos` | `false` moves the characters thirty times a second. Otherwise they are redrawn fifteen times a second, as in much hand-drawn animation, while the camera stays smooth. |
+| `glow` | 0 to 1: how much bright things bloom. |
+| `sounds`, `music` | Written as a model's. The music may be one piece as long as the film. |
+
+In a shot:
+
+| Field | Meaning |
+| --- | --- |
+| `set` | The cast member it is set in. `scene` changes that set's surroundings for this shot only, and `light` its brightness. |
+| `actors` | Up to 8. `who`, `at` (where it stands), `turn` and `tilt` in degrees, `size`, and `glow` (0 to 2: how brightly its glowing parts shine). `on` as `{ "who", "part" }` puts it in another actor's hand. |
+| `acts` | Up to 16 for each actor, in order: from second `at` it plays the animation `play` of its model, has the expression `face` and looks towards `look` (`[right, up]`, each -1 to 1). |
+| `camera` | `from` and `to` as positions, `zoom` (5 to 120 degrees, small is close), `roll` and `shake`. |
+| `cut` | How the shot begins: `cut`, `dissolve`, `black`, `white` or `wipe`, over `cut_seconds`. |
+| `say` | Up to 8 lines: `text`, `who`, when, how long, and `as` a `subtitle`, `bubble`, `title` or `caption`. The speaker's mouth follows the vowels of the words. |
+| `effects` | Up to 8: `speed`, `focus`, `impact`, `flash`, `petals`, `snow`, `rain`, `sparkles` or `fade`. |
+| `sounds` | Up to 16: which sound, when, and how loud. |
+
+Whatever can move takes keys in place of one value: `[[seconds, …], …]`, in order and counted
+from the start of the shot. That is an actor's `at`, `turn`, `size` and `glow`, the camera's
+`from`, `to`, `zoom` and `roll`, and the shot's `light`.
+
+A character with a `voice` murmurs its lines: a tone at that pitch with the vowels of the words,
+made by Consilium. It is not speech, and no voice is recorded or imitated.
+
+Under the picture: the shots as a strip, **Play** and a time line, **Storyboard** (a still of
+every shot, with its note), **Sketch**, **Words** and **Sound**. **Export video** saves the whole
+film as it is shown at that moment, sketch or finished, with or without words, as one video with
+its sound at 720p, 1080p or 4K. **Export frame** saves the moment you stopped at as a PNG. How
+a video is made is described under [Saving a model](#saving-a-model); the 90-second limit there
+is for a model's animations, not for a film.
+
+A cast member whose card is missing, broken or not a model is left out of the picture, and the
+card says which one and why. A film needs one graphics context, however many cards are in it.
+
 ## A dashboard of cards
 
 A dashboard is a layout. Each of its `items` names another card in the same conversation by
@@ -289,9 +378,9 @@ What a cell shows:
 - **A sentence, when there is nothing to draw.** No card of that name is in the newest 400
   messages; or the card was written and did not pass its check (the reason is given); or it is a
   dashboard. Only that cell is affected. When the card arrives or is corrected, the cell fills in.
-- **One 3D model at a time.** Each model view is a WebGL context, and a browser allows only a
+- **One 3D card at a time.** Each model or film view is a WebGL context, and a browser allows only a
   few. A dashboard draws the first model it names, and only while that cell is in view, as every
-  model card does. Any other model's cell has a **Draw this one** button, which moves the view
+  model card does; a film counts as one. Any other such cell has a **Draw this one** button, which moves the view
   to it.
 
 **The cards still appear in the chat as themselves.** A dashboard does not hide or move them:

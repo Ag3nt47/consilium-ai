@@ -1,6 +1,9 @@
-# The demo
+# The demos
 
-Consilium has a demo that plays by itself. It shows one job from start to finish: a council of
+Consilium has two demos that play by themselves: a T. rex for a video game, described first, and
+[a short anime film](#the-anime-demo).
+
+The first shows one job from start to finish: a council of
 six AIs builds a 3D T. rex for a video game, from a blockout in boxes to a model that walks,
 roars and has sound, and then the files a game engine opens. It takes a little over three
 minutes.
@@ -69,9 +72,29 @@ These are written in advance, in `src/demo-trex-script.ts` and `src/demo.ts`:
 `tests/demo-tour.test.mjs` holds the demo to this. Every card in the script must pass the check,
 and every button the demo presses must be one the model card has at that point.
 
+## The anime demo
+
+Press **Play the anime demo** beside the other button, or open
+<http://127.0.0.1:1420/?demo=anime> (and `&auto=1`, as above; `&whole=0` with it leaves out the
+finished film, for a recording that uses the exported file there). It takes about four and a half
+minutes, the last 86 seconds of which are the film.
+
+One prompt asks for a short anime film from nothing. The council plans ten steps and takes them in
+front of you: the story and its beats, three characters, two sets and a boat, a storyboard in
+pencil, an animatic, the acting, the look, the sound and music, an edit check, one change you ask
+for, and the file. The film is one `film` card posted five times and then edited once with a
+`widget-edit`, which changes a single line. See
+[the film card](GENERATIVE_WIDGETS.md#the-film-card).
+
+What is scripted and what is the app itself is the same as above: the sixteen messages, the
+captions, the meters and the timing are written in advance (`src/demo-anime-script.ts`); the
+cards (`src/demo-anime.ts`), their buttons, the film's picture, murmurs, effects and music, and the
+files are the app's own. The story, the characters and the cards were written for this demo by an
+AI working on Consilium's code, not by the six AIs named in it.
+
 ## What it does not touch
 
-This applies to the demo inside the app. In a browser there is no app to touch.
+This applies to a demo inside the app. In a browser there is no app to touch.
 
 - **Your conversations, settings and AIs.** While the demo page is open, everything the screen
   asks of the app through its `api` object is answered from built-in sample data, and the screen
@@ -89,7 +112,7 @@ box, so it can put them back afterwards.
 
 ## Limits
 
-- Playing the demo inside the installed desktop app has not been tested on a real desktop yet.
+- Playing a demo inside the installed desktop app has not been tested on a real desktop yet.
   It has been played and recorded in a browser only.
 - Your open conversation and unsent message are noted before the demo starts and put back when
   it closes, however long it played. The note is kept for this run of the app only: if you quit
