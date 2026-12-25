@@ -5,7 +5,7 @@ import {
   FAIRNESS, MIN_SAMPLES, MIN_TAIL_SAMPLES, TOO_FEW, WINDOWS, commandsCell, compact, enough, localCell, percentile, plausibleRange,
   scoreRow, scoreRows, shareWords, suggestion, summaryLines, summaryText, tasksCell, timeCell, tokensCell, turnsCell, windowOf,
   windowStart,
-} from "../src/scorecard.mjs";
+} from "../src/scorecard-figures.mjs";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
@@ -309,7 +309,7 @@ test("the timing log is on by default, has its switch in the scorecard, and stay
   }
   // In the window's code, only the scorecard's own files and the two that carry its type know of it.
   const front = readdirSync(new URL("../src/", import.meta.url), { recursive: true }).map(String).filter((name) => /\.(tsx?|mjs)$/.test(name) && !name.endsWith(".d.mts"));
-  const readers = front.filter((name) => /scorecard\.mjs|api\.scorecard\(/.test(read(`src/${name.replaceAll("\\", "/")}`))).map((name) => name.replaceAll("\\", "/")).sort();
+  const readers = front.filter((name) => /scorecard-figures\.mjs|api\.scorecard\(/.test(read(`src/${name.replaceAll("\\", "/")}`))).map((name) => name.replaceAll("\\", "/")).sort();
   assert.deepEqual(readers, ["Scorecard.tsx", "api.ts", "demo.ts"]);
 });
 
@@ -319,4 +319,17 @@ test("a line of the timing log holds these fields and no others", () => {
   assert.deepEqual(fields, ["id", "ts", "conversation", "agent", "model", "review", "duration_ms", "ended"]);
   const endings = recorder.match(/pub enum Ended \{([\s\S]*?)\n\}/)[1].match(/^\s+[A-Z]\w+,/gm).map((line) => line.trim().replace(",", ""));
   assert.deepEqual(endings, ["Answered", "Stopped", "OutOfUsage", "Error"]);
+});
+
+test("no two files in src differ only by the case of their name", () => {
+  // Windows and macOS find a file whatever the case of its name. `./Scorecard` beside
+  // a `scorecard.mjs` therefore opened the wrong one there, and the build failed on those two
+  // systems while passing on Linux.
+  const seen = new Map();
+  for (const name of readdirSync(new URL("../src/", import.meta.url))) {
+    const stem = name.slice(0, name.indexOf(".") === -1 ? name.length : name.indexOf("."));
+    const key = stem.toLowerCase();
+    if (!seen.has(key)) seen.set(key, stem);
+    assert.equal(seen.get(key), stem, `${name} clashes with ${seen.get(key)} on Windows and macOS`);
+  }
 });

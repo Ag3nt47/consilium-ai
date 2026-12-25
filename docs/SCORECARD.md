@@ -47,7 +47,7 @@ rests on.
 | Local work log (local AIs) | Typical speed in tokens a second; turns in which Consilium sent the reply back or held part of it; hand-overs to a cloud AI; turns whose finished work failed the project's check. | `logs/local-work.jsonl` | 5 turns with a speed, 5 turns |
 
 Below the minimum a figure reads **too few to say**, with the counts beside it ("1 of 4 finished;
-5 tasks needed"). The minimums are `MIN_SAMPLES` and `MIN_TAIL_SAMPLES` in `src/scorecard.mjs`.
+5 tasks needed"). The minimums are `MIN_SAMPLES` and `MIN_TAIL_SAMPLES` in `src/scorecard-figures.mjs`.
 
 The **window** is Today, 7 days or 30 days, in whole days of this computer's time: 7 days is
 today and the six days before it. **Counted from** is the open conversation's project (every

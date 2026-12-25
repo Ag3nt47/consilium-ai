@@ -8,7 +8,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
 import type { SearchOutcome } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
-import type { ScorecardReport } from "./scorecard.mjs";
+import type { ScorecardReport } from "./scorecard-figures.mjs";
 import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallView, McpDraft, McpView } from "./mcp.mjs";
 

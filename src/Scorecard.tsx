@@ -5,8 +5,8 @@ import { wrappedFocusIndex } from "./feature-request.mjs";
 import {
   FAIRNESS, MIN_SAMPLES, MIN_TAIL_SAMPLES, TOO_FEW, WINDOWS, commandsCell, localCell, scoreRows, suggestion, summaryText, tasksCell,
   timeCell, tokensCell, turnsCell, windowStart, type ScoreCell, type ScorecardReport, type ScorecardWindowId,
-} from "./scorecard.mjs";
-import "./scorecard.css";
+} from "./scorecard-figures.mjs";
+import "./scorecard-panel.css";
 
 type Scope = "project" | "all";
 
