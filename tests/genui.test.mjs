@@ -580,6 +580,14 @@ test("a widget can be kept beside the chat and sent back to its message", () => 
   const css = read("../src/genui.css");
   assert.match(css, /\.chat-column:has\(> \.genui-stage\) > \.messages \{[^}]*grid-column: 2;[^}]*zoom: 0\.8;/, "with a widget pinned, the chat is the smaller column on the right");
   assert.doesNotMatch(css, /^\.chat-column\s*\{/m, "the chat column's own layout is left alone");
+  // A rule for every child of the column made the browser restyle the whole conversation on each
+  // message. The column's children are named, and each one the app draws there is in the list.
+  assert.doesNotMatch(css, /\.chat-column:has\([^)]*\) > \*/, "no rule for every child of the chat column");
+  const named = /\.chat-column:has\(> \.genui-stage\) > :is\(([^)]*)\) \{ grid-column: 1 \/ -1; \}/.exec(css)?.[1].split(",").map((name) => name.trim());
+  assert.deepEqual(named, [".status-dock", ".thinking-slot", ".composer"]);
+  const column = /<section className="chat-column"[\s\S]*?\n        <\/footer>\n        <\/section>/.exec(read("../src/App.tsx"))?.[0] ?? "";
+  const children = [...column.matchAll(/\n        <(\w+)([^\n]*)/g)].map((found) => /className=\{?[`"]([\w-]+)/.exec(found[2])?.[1] ?? found[1]);
+  assert.deepEqual(children, ["StatusDock", "WidgetStage", "messages", "thinking-slot", "composer"], "a new child of the chat column needs a place in the pinned layout");
 });
 
 test("a widget is drawn from its data, never from markup the writer sent", () => {

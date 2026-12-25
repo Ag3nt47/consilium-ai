@@ -13,8 +13,7 @@ export interface ModelExports {
   video(size: VideoSize, progress: (done: number, of: number) => void): Promise<{ blob: Blob; extension: string }>;
 }
 
-export const VIDEO_SIZES = { "720p": [1280, 720], "1080p": [1920, 1080], "4K": [3840, 2160] } as const;
-export type VideoSize = keyof typeof VIDEO_SIZES;
+import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 
 const FALLBACK_COLORS = [0x38d7e8, 0x7ee081, 0xf2b84b, 0xb69cff, 0xf27ea9, 0x5fb0ff, 0xc9d36b, 0xf28b6b];
 const SPEEDS = [0.25, 0.5, 1, 2];
@@ -282,8 +281,53 @@ interface Rig {
  * the card is on screen, so a long chat with many models never holds more than a few graphics
  * contexts, and it is drawn again only while something moves.
  */
-export default function WidgetModel({ data, exports, saveFile }: {
+/**
+ * Surfaces already grown, by their look and their place among a model's looks. Growing one is a
+ * second or so of work, and a scene is built again whenever its card scrolls back into view or
+ * a newer version takes its place: the pictures are the same each time, so they are kept.
+ */
+const GROWN = new Map<string, { colour: HTMLCanvasElement; relief: HTMLCanvasElement }>();
+function keptSurface(key: string, grow: () => { colour: HTMLCanvasElement; relief: HTMLCanvasElement }) {
+  const kept = GROWN.get(key);
+  if (kept) {
+    // Asked for again: it becomes the newest, so the ones dropped are the ones longest unused.
+    GROWN.delete(key);
+    GROWN.set(key, kept);
+    return kept;
+  }
+  const made = grow();
+  GROWN.set(key, made);
+  if (GROWN.size > 24) GROWN.delete(GROWN.keys().next().value as string);
+  return made;
+}
+
+/**
+ * The colour a card is drawn on, for a video's background and for haze with no sky. The page gives
+ * it in whatever notation the theme used, so a dot of it is painted and read back as plain red,
+ * green and blue; a see-through colour is laid over the dark default.
+ */
+function paperOf(element: Element) {
+  const dot = document.createElement("canvas");
+  dot.width = dot.height = 1;
+  const pen = dot.getContext("2d", { willReadFrequently: true });
+  if (!pen) return "#0e141b";
+  pen.fillStyle = "#0e141b";
+  pen.fillRect(0, 0, 1, 1);
+  pen.fillStyle = getComputedStyle(element.closest(".genui-canvas") ?? element).backgroundColor;
+  pen.fillRect(0, 0, 1, 1);
+  const [red, green, blue] = pen.getImageData(0, 0, 1, 1).data;
+  return `rgb(${red}, ${green}, ${blue})`;
+}
+
+const VIDEO_STOPPED = "The video was stopped: the card was closed or replaced before it finished.";
+
+/** What the person left switched on for a pinned card, by its id, for as long as the app is open. */
+const listening = new Map<string, { sound: boolean; music: boolean }>();
+
+export default function WidgetModel({ data, remember, exports, saveFile }: {
   data: ModelData;
+  /** A pinned card's id: its Sound and Music switches are kept when a newer version takes its place. */
+  remember?: string;
   exports: MutableRefObject<ModelExports | null>;
   /** Saves a file the card made: a download in a browser, a save dialog in the app. */
   saveFile: (filename: string, kind: string, blob: Blob) => void;
@@ -291,6 +335,8 @@ export default function WidgetModel({ data, exports, saveFile }: {
   const host = useRef<HTMLDivElement>(null);
   const rig = useRef<Rig | null>(null);
   const [visible, setVisible] = useState(false);
+  const inView = useRef(false);
+  const filmingNow = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [triangles, setTriangles] = useState(0);
   const [clip, setClip] = useState<string | null>(data.animations[0]?.id ?? null);
@@ -299,8 +345,9 @@ export default function WidgetModel({ data, exports, saveFile }: {
   const [wireframe, setWireframe] = useState(false);
   const [turning, setTurning] = useState(false);
   const [cartoon, setCartoon] = useState(data.style === "cartoon");
-  const [sound, setSound] = useState(false);
-  const [music, setMusic] = useState(false);
+  const [sound, setSound] = useState(() => (remember ? listening.get(remember)?.sound ?? false : false));
+  const [music, setMusic] = useState(() => (remember ? listening.get(remember)?.music ?? false : false));
+  useEffect(() => { if (remember) listening.set(remember, { sound, music }); }, [remember, sound, music]);
   const [saved, setSaved] = useState("");
   // What the buttons say, for a scene that is built after they were pressed.
   // A picture the person chose to wrap over the model. It is kept in memory for this card only:
@@ -331,7 +378,10 @@ export default function WidgetModel({ data, exports, saveFile }: {
   useEffect(() => {
     const element = host.current;
     if (!element) return;
-    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting), { rootMargin: "200px" });
+    const observer = new IntersectionObserver(([entry]) => {
+      inView.current = entry.isIntersecting;
+      if (entry.isIntersecting || !filmingNow.current) setVisible(entry.isIntersecting);
+    }, { rootMargin: "200px" });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
@@ -367,7 +417,9 @@ export default function WidgetModel({ data, exports, saveFile }: {
         }
         const controls = new OrbitControls(camera, renderer.domElement);
         controls.autoRotateSpeed = 1.6;
-        cleanups.push(() => controls.dispose(), () => renderer.dispose(), () => element.replaceChildren());
+        // A browser engine keeps only so many 3D drawings alive and drops the oldest past that, which
+        // could be the pinned card: a scene taken down gives its place back at once.
+        cleanups.push(() => controls.dispose(), () => { key.shadow.map?.dispose(); renderer.forceContextLoss(); renderer.dispose(); }, () => element.replaceChildren());
 
         // Each part is a joint (where it sits and turns) holding its solid. A part with a parent
         // hangs from the parent's joint, so turning a thigh carries the shin and the foot.
@@ -425,7 +477,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
           if (part.pattern === "hide" || part.pattern === "noise" || part.pattern === "scales") {
             // Colour is laid once around the part; the relief repeats, so it stays fine.
             const key = `${part.pattern}|${base}|${part.color2}|${part.shape === "loft"}`;
-            const grown = surfaces.get(key) ?? grownSurface(part, base, surfaces.size);
+            const grown = surfaces.get(key) ?? keptSurface(`${key}|${surfaces.size}`, () => grownSurface(part, base, surfaces.size));
             surfaces.set(key, grown);
             const colour = new THREE.CanvasTexture(grown.colour), relief = new THREE.CanvasTexture(grown.relief);
             colour.colorSpace = THREE.SRGBColorSpace;
@@ -552,6 +604,9 @@ export default function WidgetModel({ data, exports, saveFile }: {
             cleanups.push(() => lit.dispose(), () => baker.dispose());
             cleanups.push(() => dome.dispose(), () => paint.dispose(), () => disc.geometry.dispose(), () => (disc.material as { dispose(): void }).dispose());
             if (world.haze > 0) scene.fog = new THREE.Fog(world.sky[1], radius * (10 - 7 * world.haze), far * (1.1 - 0.6 * world.haze));
+          } else if (world.haze > 0) {
+            // No sky to fade into: the distance fades into the colour the card is drawn on.
+            scene.fog = new THREE.Fog(new THREE.Color(paperOf(element)), radius * (10 - 7 * world.haze), far * (1.1 - 0.6 * world.haze));
           }
           if (world.water) {
             sea = new THREE.CanvasTexture(rippleCanvas());
@@ -768,6 +823,9 @@ export default function WidgetModel({ data, exports, saveFile }: {
         rig.current.setWireframe(now.wireframe);
         rig.current.setTurning(now.turning);
         rig.current.setCartoon(now.cartoon);
+        // Switches left on by the version this card replaced: sound was already started by a click then.
+        if (now.sound) rig.current.setSound(true);
+        if (now.music && data.music) rig.current.setMusic(true);
         play(now.clip);
         if (action && now.paused) (action as { paused: boolean }).paused = true;
 
@@ -790,8 +848,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
           capturing = on;
           if (on) {
             // A video has no page behind it, so without a sky it gets the colour the card is drawn on.
-            const paper = getComputedStyle(element.closest(".genui-canvas") ?? element).backgroundColor;
-            if (!world?.sky) scene.background = new THREE.Color(paper === "transparent" || /,\s*0\s*\)$/.test(paper) ? "#0e141b" : paper);
+            if (!world?.sky) scene.background = new THREE.Color(paperOf(element));
             renderer.setPixelRatio(1);
             renderer.setSize(VIDEO_SIZES[size][0], VIDEO_SIZES[size][1], false);
             camera.aspect = VIDEO_SIZES[size][0] / VIDEO_SIZES[size][1];
@@ -802,7 +859,11 @@ export default function WidgetModel({ data, exports, saveFile }: {
           scene.background = null;
           if (key.castShadow) { key.shadow.mapSize.set(2048, 2048); key.shadow.map?.dispose(); key.shadow.map = null; }
           renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-          if (!disposed) { resize(); play(wanted.current.clip); }
+          if (!disposed) {
+            resize();
+            play(wanted.current.clip);
+            if (action && wanted.current.paused) (action as { paused: boolean }).paused = true;
+          }
         };
 
         // The careful way, where the browser engine can encode by itself: each frame is drawn and
@@ -849,6 +910,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
               while (pictures.encodeQueueSize > 2) await new Promise((resolve) => window.setTimeout(resolve, 4));
               if (index % 5 === 0) { progress(index, frames); await new Promise((resolve) => window.setTimeout(resolve, 0)); }
             }
+            if (disposed) throw new Error(VIDEO_STOPPED);
             await pictures.flush();
             if (withSound) {
               const board = new OfflineAudioContext(2, Math.ceil(48_000 * total), 48_000);
@@ -885,7 +947,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
             mixer.timeScale = wasSpeed;
             offline = false;
             filming(size, false);
-            wake();
+            if (!disposed) wake();
           }
           return { blob: new Blob([target.buffer], { type: "video/webm" }), extension: "webm" };
         };
@@ -920,6 +982,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
               play(piece.clip?.id ?? null);
               await new Promise<void>((resolve) => window.setTimeout(resolve, piece.seconds * 1000));
             }
+            if (disposed) throw new Error(VIDEO_STOPPED);
           } finally {
             mixer.timeScale = speedWas;
             live.master.disconnect(tap);
@@ -935,13 +998,22 @@ export default function WidgetModel({ data, exports, saveFile }: {
           const [width, height] = VIDEO_SIZES[size];
           const able = typeof VideoEncoder !== "undefined" && typeof AudioEncoder !== "undefined"
             && (await VideoEncoder.isConfigSupported({ codec: size === "4K" ? "vp09.00.51.08" : "vp09.00.41.08", width, height }).catch(() => ({ supported: false }))).supported;
-          return able ? renderVideo(size, progress) : recordVideo(size, progress);
+          // The scene is kept while a video is made, even if its card scrolls out of sight.
+          filmingNow.current = true;
+          try {
+            return await (able ? renderVideo(size, progress) : recordVideo(size, progress));
+          } finally {
+            filmingNow.current = false;
+            if (!inView.current) setVisible(false);
+          }
         };
 
         // A file holds the model itself, at rest and in its plain surfaces: not the world around
         // it, not the cartoon line, and not wherever an animation had reached.
         const still = async <T,>(make: () => T | Promise<T>): Promise<T> => {
           const was = action;
+          // Stopping every animation also rewinds and unpauses the one playing: both are put back after.
+          const at = was ? { time: was.time, paused: was.paused } : null;
           mixer.stopAllAction();
           const apart: { object: InstanceType<typeof THREE.Object3D>; parent: InstanceType<typeof THREE.Object3D> }[] = [];
           group.traverse((object) => { if (object.userData.skip && object.parent) apart.push({ object, parent: object.parent }); });
@@ -951,7 +1023,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
           try { return await make(); } finally {
             for (const { object, parent } of apart) parent.add(object);
             rig.current?.setCartoon(wanted.current.cartoon);
-            if (was) { was.play(); wake(); }
+            if (was && at) { was.play(); was.time = at.time; was.paused = at.paused; wake(); }
           }
         };
         exports.current = {

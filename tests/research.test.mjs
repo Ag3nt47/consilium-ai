@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import {
   FORMATS, MAX_AGENTS, MAX_AT_START, MAX_ROUTINES, MAX_RUNS, MAX_TOPIC, RESEARCH_KEY, SCHEDULES, ableAgents, blockedReason, clock,
@@ -168,4 +169,16 @@ test("each run is remembered so its answer can be opened, newest first and bound
   const storage = store();
   saveRoutines(storage, [{ ...list[0], runs: [...list[0].runs.slice(0, 2), { at: "x", event: "e" }, { at: 3 }, null] }]);
   assert.deepEqual(loadRoutines(storage)[0].runs.map((run) => run.event), [`e${MAX_RUNS + 3}`, `e${MAX_RUNS + 2}`]);
+});
+
+test("the Research menu's scheduler is safe across reloads, retries and edits", () => {
+  const menu = readFileSync(new URL("../src/ResearchMenu.tsx", import.meta.url), "utf8");
+  // The window reloads after a screen-only update and after the demo: that is not the app starting.
+  assert.match(menu, /sessionStorage\.getItem\("consilium\.research-start"\)/);
+  assert.match(menu, /sessionStorage\.setItem\("consilium\.research-start", fresh\)/);
+  // A round sends each routine as it now is, and one being sent is not sent again beside itself.
+  assert.match(menu, /const routine = live\.current\.routines\.find\(\(r\) => r\.id === listed\.id\);\s*if \(!routine\?\.enabled \|\| blockedReason\(/);
+  assert.match(menu, /if \(going\.current\.has\(routine\.id\)\) return;/);
+  // A new routine is already kept when its first send fails, so the form then edits it.
+  assert.match(menu, /setForm\(\{ \.\.\.form, id: job\.id, editing: true \}\);\s*await run\(job\);/);
 });

@@ -10,8 +10,9 @@
 // arrivals, following and the working indicators under load; `window.__consiliumDemo` delivers
 // one message, turn or activity update on request.
 // Nothing here touches the network or real conversations.
-import type { AgentActivity, AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { AgentActivity, AgentInfo, ChatEvent, Conversation, Council, LocalWorkLogView, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 import { searchLoaded } from "./conversation-search.mjs";
+import type { LocalWorkTurn } from "./local-work-log.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { TREX_PROMPT, TREX_TASKS, TREX_TITLE, trexScript } from "./demo-trex-script.ts";
 
@@ -633,6 +634,66 @@ function demoRuleBook(name: string, text: string): RuleBook {
   };
 }
 
+// The local work log: a few invented turns, so the Local AIs window has something to show
+// without a model. They cover each way a turn ends and each kind of figure the window draws.
+let demoLocalWorkLogOn = true;
+function demoLocalWorkTurns(): LocalWorkTurn[] {
+  const minutesAgo = (minutes: number) => Date.now() - minutes * 60_000;
+  const turn = (id: number, minutes: number, over: Partial<LocalWorkTurn>): LocalWorkTurn => ({
+    id: `demo-work-${id}`, ts: minutesAgo(minutes), conversation: "demo-1", agent: "Qwen Coder", model: "qwen2.5-coder:7b",
+    computer: "studio", mode: "code", asked: "", request_chars: 11_200, request_cut: false, window_tokens: 8192,
+    prompt_tokens: 3_150, reply_tokens: 96, requests: 1, duration_ms: 6_400, first_token_ms: null, tokens_per_second: 15,
+    speed_from: "wall_clock", thinking: null, thinking_chars: 0, command_boxes: 1, boxes_posted: 1, corrections: [], retries: 0,
+    steps: [], handover: null, replied: "", outcome: "answered", error: null, ...over,
+  });
+  const llama = { agent: "Llama 3", model: "llama3.1:8b", computer: "Computer B" };
+  const reasoner = { agent: "DeepSeek R1", model: "deepseek-r1:8b", window_tokens: 16_384 };
+  return [
+    turn(1, 3, { asked: "Fix the off-by-one error in src/pager.rs so the last page is shown", replied: "```bash\ngrep -n page_count src/pager.rs\n```" }),
+    turn(2, 9, {
+      ...reasoner, asked: "/debug The pager test fails on the last page. Find out why.", mode: "debug", request_chars: 14_800, prompt_tokens: 4_210,
+      reply_tokens: 412, duration_ms: 19_300, tokens_per_second: 21.3,
+      thinking: "The request is in debug mode, so nothing should change before the failure is seen.\nThe failing test is named in the request: the pager's last page. Run only that test and read what it prints, then look at the loop bound it points to.",
+      thinking_chars: 236, replied: "```bash\ncargo test pager::last_page -- --nocapture\n```",
+    }),
+    turn(3, 21, {
+      asked: "Add a --json flag to the export command", requests: 2, duration_ms: 15_900, reply_tokens: 171, tokens_per_second: 10.8,
+      corrections: ["survey"], steps: ["Sent back: It started reading the whole project; narrowing it"], replied: "```bash\ngrep -n \"fn export\" src/cli.rs\n```",
+    }),
+    turn(4, 34, { ...llama, asked: "Summarize what changed in the last three commits", command_boxes: 0, boxes_posted: 0, reply_tokens: 188, duration_ms: 9_700, tokens_per_second: 19.4, replied: "Three commits: the pager fix, a new --json flag for export, and a README note about the flag." }),
+    turn(5, 47, {
+      asked: "Download the fonts listed in assets/fonts.txt", command_boxes: 0, boxes_posted: 0, reply_tokens: 38, duration_ms: 3_100, tokens_per_second: 12.3,
+      steps: ["Handed over to claude: needs the internet to download the font files"], handover: { to: "claude", reason: "needs the internet to download the font files" },
+      replied: "BEYOND: needs the internet to download the font files", outcome: "handed_over",
+    }),
+    turn(6, 58, {
+      asked: "Make the settings page pass the type check", requests: 2, duration_ms: 31_200, reply_tokens: 356, tokens_per_second: 11.4, corrections: ["check_failed"],
+      steps: ["Consilium's check failed, 1 so far for this request: npx tsc --noEmit"], replied: "[Consilium check] `npx tsc --noEmit` failed",
+    }),
+    turn(7, 72, {
+      ...llama, asked: "Explain how the task board decides who answers next", prompt_tokens: null, reply_tokens: null, tokens_per_second: null, speed_from: null,
+      duration_ms: 900_000, command_boxes: 0, boxes_posted: 0, outcome: "timed_out", error: "The paired model host timed out.",
+    }),
+    turn(8, 95, {
+      asked: "Rename the config loader and update every caller", requests: 2, retries: 1, request_chars: 23_900, request_cut: true, prompt_tokens: null, reply_tokens: null,
+      tokens_per_second: null, speed_from: null, duration_ms: 4_800, command_boxes: 0, boxes_posted: 0, outcome: "error",
+      steps: ["Asked again: Qwen Coder: request failed (HTTP 500 Internal Server Error): model requires more system memory than is available"],
+      error: "Qwen Coder: request failed (HTTP 500 Internal Server Error): model requires more system memory than is available",
+    }),
+    turn(9, 130, {
+      ...reasoner, asked: "Plan the move from the old pager to the new one", mode: "plan", prompt_tokens: null, reply_tokens: null, tokens_per_second: null, speed_from: null,
+      duration_ms: 41_000, command_boxes: 0, boxes_posted: 0, outcome: "stopped",
+    }),
+    turn(10, 160, {
+      asked: "Why is the build slow?", requests: 2, duration_ms: 12_600, reply_tokens: 143, tokens_per_second: 11.3, command_boxes: 3, boxes_posted: 0,
+      corrections: ["looking", "held"],
+      steps: ["Sent back: It kept looking around; asking it to act", "[Consilium focus] 3 commands above were not run: this request has had 6 read-only commands and nothing has been changed or answered."],
+      replied: "```text\nls target\n```",
+    }),
+  ];
+}
+let demoLocalWork: LocalWorkTurn[] | null = null;
+
 function demoCouncil(): Council {
   return {
     members: isBuild ? ALL : ["gpt", "claude"],
@@ -858,6 +919,13 @@ export const demoApi = {
   setProjectMemory: async () => undefined,
   setLocalMode: async () => undefined,
   setHandoverLog: async () => undefined,
+  setLocalWorkLog: async (on: boolean) => { demoLocalWorkLogOn = on; },
+  localWorkLog: async (): Promise<LocalWorkLogView> => {
+    demoLocalWork ??= demoLocalWorkTurns();
+    return { on: demoLocalWorkLogOn, kept: demoLocalWork.length, entries: demoLocalWork, detailed: 100 };
+  },
+  clearLocalWorkLog: async () => { demoLocalWork = []; },
+  openLocalWorkLogFolder: async () => { throw new Error("The log's folder opens in the app, not the demo"); },
   agentBranches: async () => [],
   mergeAgentBranch: async () => "0000000",
   discardAgentBranch: async () => undefined,

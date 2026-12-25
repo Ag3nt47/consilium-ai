@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, Process, ProcessStatus, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Pid, Process, ProcessStatus, ProcessesToUpdate, RefreshKind, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemPressure {
@@ -395,7 +395,12 @@ pub fn parallel_agent_limit() -> usize {
             return value.clamp(1, 8);
         }
     }
-    let Ok(host) = System::new_all() else { return 1 };
+    // Only the core count and the memory size are wanted. Reading everything also reads every
+    // process with its command line, a fifth of a second at startup on a busy computer.
+    let wanted = RefreshKind::nothing()
+        .with_cpu(CpuRefreshKind::nothing())
+        .with_memory(MemoryRefreshKind::nothing().with_ram());
+    let Ok(host) = System::new_with_specifics(wanted) else { return 1 };
     capacity(host.cpus().len().max(1), host.total_memory() / (1024 * 1024)).1
 }
 
@@ -432,6 +437,21 @@ fn from_parts(percent: u8, cpu_percent: u8, memory_percent: u8, cores: usize, to
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_light_read_of_cores_and_memory_matches_the_full_one() {
+        // The startup limit is worked out from a read that leaves processes alone. It must see
+        // the same computer as the full read it replaced.
+        let wanted = RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing())
+            .with_memory(MemoryRefreshKind::nothing().with_ram());
+        let (light, full) = (System::new_with_specifics(wanted).unwrap(), System::new_all().unwrap());
+        assert!(!light.cpus().is_empty());
+        assert_eq!(light.cpus().len(), full.cpus().len());
+        assert_eq!(light.total_memory(), full.total_memory());
+        assert!(light.total_memory() > 0);
+    }
+
     use std::collections::HashSet;
 
     #[test]

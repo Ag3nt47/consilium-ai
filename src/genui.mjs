@@ -817,15 +817,32 @@ export function indexWidgets(events) {
       continue;
     }
     if (!event.text.includes("```")) continue;
-    for (const fence of closedFences(event.text)) {
-      if (!isWidgetLanguage(fence.lang)) continue;
-      const parsed = parseWidget(fence.code);
-      if (!parsed.ok) continue;
-      const known = latest.get(parsed.widget.id);
-      if (!known || parsed.widget.version >= known.version) latest.set(parsed.widget.id, { version: parsed.widget.version, sender: event.sender, eventId: event.id });
+    for (const drawn of widgetsIn(event)) {
+      const known = latest.get(drawn.id);
+      if (!known || drawn.version >= known.version) latest.set(drawn.id, { version: drawn.version, sender: event.sender, eventId: event.id });
     }
   }
   return { latest, sent };
+}
+
+/**
+ * The cards one message draws, read once. The index is rebuilt for every event that arrives, and
+ * checking a large card again each time cost milliseconds per event in a conversation with many.
+ * A message is never changed after it is written, so what it draws is kept beside it, for as
+ * long as the message itself is.
+ */
+const DRAWN = new WeakMap();
+function widgetsIn(event) {
+  const kept = DRAWN.get(event);
+  if (kept && kept.text === event.text) return kept.drawn;
+  const drawn = [];
+  for (const fence of closedFences(event.text)) {
+    if (!isWidgetLanguage(fence.lang)) continue;
+    const parsed = parseWidget(fence.code);
+    if (parsed.ok) drawn.push({ id: parsed.widget.id, version: parsed.widget.version });
+  }
+  DRAWN.set(event, { text: event.text, drawn });
+  return drawn;
 }
 
 /**

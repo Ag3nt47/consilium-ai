@@ -338,6 +338,44 @@ pub fn strip_think(text: &str) -> String {
     out
 }
 
+/// The text inside each `<think>…</think>` block of `text`, which `strip_think` drops; an
+/// unclosed one runs to the end.
+fn think_blocks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("<think>") {
+        let inside = &rest[i + "<think>".len()..];
+        let (thought, after) = match inside.find("</think>") {
+            Some(j) => (&inside[..j], &inside[j + "</think>".len()..]),
+            None => (inside, ""),
+        };
+        if !thought.trim().is_empty() {
+            out.push(thought.trim().to_string());
+        }
+        rest = after;
+    }
+    out
+}
+
+/// The reasoning a chat-completions reply carries beside its answer, for the local work log
+/// only: the council is never shown it. A server gives it one of three ways: a
+/// `reasoning_content` field on the message (llama.cpp, LM Studio), a `reasoning` field
+/// (Ollama), or `<think>…</think>` inside the answer itself. None when the reply has none.
+pub fn thinking_of(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = &v["choices"][0]["message"];
+    let mut parts: Vec<String> = Vec::new();
+    for field in ["reasoning_content", "reasoning"] {
+        let text = message[field].as_str().unwrap_or_default().trim();
+        // A server that fills both fields says the same thing twice.
+        if !text.is_empty() && !parts.iter().any(|known| known == text) {
+            parts.push(text.to_string());
+        }
+    }
+    parts.extend(think_blocks(message["content"].as_str().unwrap_or_default()));
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
 /// Pulls the reply text and token counts out of a chat-completions response body.
 pub fn parse_reply(body: &str) -> Result<(String, Option<TokenUsage>), String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|_| "unreadable reply".to_string())?;
@@ -395,6 +433,7 @@ pub(crate) async fn run_here(
         // The server refused the prompt as oversized: fit to its named or probed window and ask
         // once more with a deliberately denser token estimate.
         Err(e) if provider.local && !cancel.is_cancelled() && context_retry_window(&e, reported_window).is_some() => {
+            crate::local_work_log::retried("the server refused the request as larger than its window");
             let ctx = context_retry_window(&e, reported_window).unwrap_or(OLLAMA_DEFAULT_WINDOW);
             let generation = LocalGeneration::new(&model, Some(ctx));
             // The refusal also says how many tokens this prompt really was: measure the ratio,
@@ -413,6 +452,7 @@ pub(crate) async fn run_here(
             if is_unreachable(&e) && (crate::localpower::is_powered_off(agent) || !start_local_ollama(provider.base_url).await) {
                 return Err(e);
             }
+            crate::local_work_log::retried(e.lines().next().unwrap_or_default());
             let enhanced = if e.ends_with("empty reply") {
                 format!("NOTE FROM CONSILIUM: your last answer to this came back empty (or only hidden reasoning). Reply in plain text now.\n\n{system}")
             } else {
@@ -639,12 +679,23 @@ async fn ask_once(
     timeout: Duration,
 ) -> Result<(String, Option<TokenUsage>), String> {
     let body = request_body(name, model, system, prompt, generation);
+    // What the local work log keeps about this request; nothing is noted outside a logged turn.
+    let logged = generation.is_some() && crate::local_work_log::recording();
+    if logged {
+        crate::local_work_log::sent(system.chars().count() + prompt.chars().count());
+    }
     let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key)
         .json(&body)
         .timeout(timeout)
         .send();
     let resp = tokio::select! {
-        r = request => r.map_err(|e| format!("{name}: {}", e.without_url()))?,
+        r = request => r.map_err(|e| {
+            // The error's own words do not say it was the time limit, so the log is told here.
+            if e.is_timeout() {
+                crate::local_work_log::timed_out();
+            }
+            format!("{name}: {}", e.without_url())
+        })?,
         _ = cancel.cancelled() => return Err("stopped".into()),
     };
     let status = resp.status();
@@ -654,6 +705,10 @@ async fn ask_once(
     };
     if !status.is_success() {
         return Err(http_error(name, status, &text));
+    }
+    // Before the reasoning is stripped below, and also when the answer was nothing but reasoning.
+    if logged {
+        crate::local_work_log::thought(thinking_of(&text));
     }
     let (reply, usage) = parse_reply(&text).map_err(|e| format!("{name}: {e}"))?;
     if generation.is_none() {
@@ -793,6 +848,25 @@ mod tests {
         assert_eq!(parse_reply(only).unwrap_err(), "empty reply");
         assert!(is_unreachable("Qwen: error sending request: tcp connect error: connection refused"));
         assert!(!is_unreachable("Qwen: HTTP 500"));
+    }
+
+    #[test]
+    fn the_reasoning_dropped_from_a_reply_can_be_read_for_the_work_log() {
+        let body = |message: serde_json::Value| serde_json::json!({ "choices": [{ "message": message }] }).to_string();
+        // Inside the answer, as many times as the model wrote it, and when it was never closed.
+        assert_eq!(thinking_of(&body(serde_json::json!({ "content": "<think>plan it</think>\nThe answer." }))).as_deref(), Some("plan it"));
+        assert_eq!(thinking_of(&body(serde_json::json!({ "content": "a<think> x </think>b<think>y</think>c" }))).as_deref(), Some("x\n\ny"));
+        assert_eq!(thinking_of(&body(serde_json::json!({ "content": "ok <think>never closed" }))).as_deref(), Some("never closed"));
+        // Beside the answer, under either field name; the same text in both counts once.
+        assert_eq!(thinking_of(&body(serde_json::json!({ "content": "Done.", "reasoning_content": "check the file" }))).as_deref(), Some("check the file"));
+        assert_eq!(thinking_of(&body(serde_json::json!({ "content": "Done.", "reasoning": " check the file\n" }))).as_deref(), Some("check the file"));
+        assert_eq!(thinking_of(&body(serde_json::json!({ "content": "<think>then this</think>Done.", "reasoning": "first this", "reasoning_content": "first this" }))).as_deref(), Some("first this\n\nthen this"));
+        // A reply with none says none, and what the council sees is unchanged either way.
+        for none in [body(serde_json::json!({ "content": "Done." })), body(serde_json::json!({ "content": "<think>  </think>Done.", "reasoning": null })), "not json".to_string()] {
+            assert_eq!(thinking_of(&none), None, "{none}");
+        }
+        let both = body(serde_json::json!({ "content": "<think>hidden</think>Visible answer", "reasoning_content": "also hidden" }));
+        assert_eq!(parse_reply(&both).unwrap().0, "Visible answer");
     }
 
     #[test]

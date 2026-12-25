@@ -941,6 +941,34 @@ impl Sync {
         event.sender == "human" && event.kind == "message" && event.text.chars().count() > MAX_TEXT
     }
 
+    /// Whether `theirs`, from `sender`, is what the owning computer keeps of `mine`, an AI's
+    /// answer written on this computer. The owner files at most `MAX_TEXT` characters of one and
+    /// ends it with a note (`take_contribution`, `capped`), so its copy of a longer answer never
+    /// equals the whole answer kept here. Comparing the two as they stand left the answer waiting
+    /// for good, sent again on every check, and stopped that conversation's checks at it.
+    fn cut_by_owner(mine: &Event, sender: &str, theirs: &str) -> bool {
+        mine.sender != "human" && mine.sender == sender && mine.kind == "message"
+            && mine.via.is_none() && mine.source_event.is_none()
+            && mine.text.chars().count() > MAX_TEXT
+            && reconcile::fingerprint(sender, theirs) == reconcile::fingerprint(sender, &capped(mine.text.clone()))
+    }
+
+    /// Whether a message of `text` from `node`, the computer that keeps its conversation, is left
+    /// out of this copy until that computer's next check brings it whole (`chat_reconcile`).
+    /// Filed cut, as it used to be, the copy never matched the owner's message again: the
+    /// conversation stayed "out of sync", its checks stopped at that message, and a card in it
+    /// lost its end and was shown as text. It is left out only when a check is known to bring it:
+    /// that computer has checked a conversation with this one before, and one page of a check
+    /// can carry the message. Otherwise it is filed cut as before, which is better than not at all.
+    /// A person's own message is always filed at once, cut if it must be: it is what the AIs on
+    /// this computer are woken by, and a check does not wake them.
+    fn left_for_check(mirrors: &Mirrors, node: &str, sender: &str, text: &str) -> bool {
+        let checked = format!("{node}/");
+        sender != "human" && text.chars().count() > MAX_TEXT && capped(text.to_string()) != text
+            && reconcile::page_carries(text)
+            && mirrors.chat_cursors.keys().any(|conversation| conversation.starts_with(&checked))
+    }
+
     /// Stops waiting for the owner to confirm a reply it can never take, and returns whether one
     /// was waiting. A version before 0.3.92 stored and queued such a reply; it was then sent
     /// again on every check and kept its conversation "out of sync" for good. The message stays
@@ -3639,6 +3667,17 @@ impl Sync {
                 return Ok(None);
             }
         }
+        // Too long to file whole from a live packet: nothing is filed, and nothing is recorded as
+        // seen, so the owner's next check adds the whole message (`left_for_check`). Until then
+        // this copy is behind and says so. One with files is filed cut as before: a check that
+        // could not send its files again would never bring it.
+        if shared.attachments.is_empty() && shared.attachments_omitted == 0
+            && Self::left_for_check(&m, &packet.node_id, &shared.sender, &shared.text)
+        {
+            drop(m);
+            self.reconciliation.changed(&local);
+            return Ok(None);
+        }
         let via = shown_via(&shared.sender, &shared.via, computer);
         let mut text = shared.text.clone();
         if shared.attachments_omitted > 0 {
@@ -3710,7 +3749,12 @@ impl Sync {
         let _receiving = self.reconciliation.receiving.lock().unwrap();
         let mut sources = HashMap::new();
         let mut legacy = HashSet::new();
+        // Long messages written here, by the identity the owner files them under (`cut_by_owner`).
+        let mut long = HashMap::new();
         for event in self.store.load_including_retracted(local)? {
+            if event.text.len() > MAX_TEXT && event.via.is_none() && event.source_event.is_none() {
+                long.insert(format!("ev:{me}/{}", event.id), event.clone());
+            }
             if let Some(source) = event.source_event {
                 sources.insert(source, event.id);
             } else {
@@ -3718,9 +3762,13 @@ impl Sync {
             }
         }
         let mut last = None;
+        // Whether a message was left for the owner's next check to bring whole (`left_for_check`).
+        let mut behind = false;
         for item in earlier.into_iter().take(HISTORY_LIMIT) {
             let seen = format!("ev:{node}/{}", item.id);
             let source = item.source_event.filter(|source| source_parts(source).is_some()).unwrap_or_else(|| seen.clone());
+            let left = item.text.chars().count() > MAX_TEXT
+                && Self::left_for_check(&self.mirrors.lock().unwrap(), node, &item.sender, &item.text);
             let text = capped(item.text);
             if !peer_sender(&item.sender) || {
                 let mirrors = self.mirrors.lock().unwrap();
@@ -3733,6 +3781,17 @@ impl Sync {
                 continue;
             }
             if legacy.contains(&(item.sender.clone(), crate::redact::scrub(&text))) {
+                continue;
+            }
+            // The owner's cut copy of an AI's answer written here. The answer is already in this
+            // copy, whole. It used to be refused as a changed message, and the messages after it
+            // in the packet were never filed. The owner's next check settles it (`chat_reconcile`).
+            if long.get(&source).is_some_and(|mine| Self::cut_by_owner(mine, &item.sender, &text)) {
+                continue;
+            }
+            // Not filed cut and not recorded as seen: the messages after it are still filed.
+            if left {
+                behind = true;
                 continue;
             }
             let via = shown_via(&item.sender, &item.via, computer);
@@ -3753,6 +3812,11 @@ impl Sync {
             mirrors.filed.insert(source);
         }
         self.save(&self.mirrors.lock().unwrap())?;
+        // This copy is behind until that check, and says so.
+        if behind {
+            drop(_receiving);
+            self.reconciliation.changed(local);
+        }
         Ok(last)
     }
 
@@ -6287,6 +6351,39 @@ mod tests {
         let unverified = ChatRouting { trigger: None, signal_group: Some("fixture-agent-group".into()) };
         assert!(unverified.signal_group_in("human", Some("Signal"), "ev:owner-node/source", "another-node").is_none());
         assert!(unverified.signal_group_in("human", None, "ev:owner-node/source", "owner-node").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn earlier_messages_holding_the_owners_cut_copy_of_a_long_answer_are_still_filed() {
+        let root = std::env::temp_dir().join(format!("peer-cut-history-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, mirror_dir) = (root.join("owner"), root.join("mirror"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("c")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+
+        let conversation = owner.store.create("Long answers").unwrap().id;
+        let ask = owner.store.append(&conversation, "human", "message", vec![], "Write it all out").unwrap();
+        let first = mirror.file(&packet("owner-node", "ask", owner.outgoing(&ask).unwrap()), "Owner").unwrap().unwrap();
+        let local = first.conversation;
+        // An AI here answers at length, and the owner keeps the answer cut.
+        let long = format!("All of it\n{}", "x".repeat(MAX_TEXT + 1000));
+        let answer = mirror.store.append(&local, "claude", "message", vec![], &long).unwrap();
+        let kept = owner.file(&packet("mirror-node", "answer", mirror.outgoing(&answer).unwrap()), "Mirror")
+            .unwrap().unwrap();
+        assert!(kept.text.contains("cut short"));
+        owner.store.append(&conversation, "human", "message", vec![], "Missed while away").unwrap();
+
+        // The owner sends its earlier messages before its first check has settled the answer:
+        // within 30 seconds of a new conversation, or when a third computer is linked.
+        let history = owner.catch_up(&["mirror-node".to_string()]);
+        assert_eq!(history.len(), 1);
+        mirror.file(&packet("owner-node", "history", history[0].clone()), "Owner")
+            .expect("the owner's cut copy of this computer's own answer is not an error");
+        let texts: Vec<_> = mirror.store.load(&local).unwrap().into_iter().map(|event| event.text).collect();
+        assert_eq!(texts, ["Write it all out", answer.text.as_str(), "Missed while away"],
+            "the answer is kept whole, once, and the message after it arrives");
         let _ = std::fs::remove_dir_all(root);
     }
 

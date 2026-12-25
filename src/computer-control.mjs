@@ -61,7 +61,7 @@ export function pendingComputerControls(events, handled, afterSeq) {
   if (afterSeq === null) return [];
   const out = [];
   for (const event of events) {
-    if (event.seq <= afterSeq || !isLocalControlRequest(event)) continue;
+    if (event.seq <= afterSeq || !isLocalControlRequest(event) || !event.text.includes("```")) continue;
     let index = 0;
     const lines = event.text.split("\n");
     let open = null;

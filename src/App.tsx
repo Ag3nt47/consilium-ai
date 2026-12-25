@@ -74,6 +74,7 @@ import {
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
+import { LocalWorkLogSwitch } from "./LocalWorkLog";
 import { RuleBooks } from "./RuleBooks";
 import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, startsInterrupt, voiceOn } from "./voice";
@@ -7090,6 +7091,11 @@ export default function App() {
               AI's next reply are saved to <code>logs/handovers.jsonl</code> in Consilium's data folder, with keys and tokens masked.
               Nothing is uploaded. <code>scripts/curate-handovers.mjs</code> turns the log into training pairs for you to review.
             </p>
+            <LocalWorkLogSwitch
+              on={council?.local_work_log ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_work_log: on } : c))}
+              onError={setError}
+            />
             <div className="section-label">Rule books</div>
             <p className="muted small">
               The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with

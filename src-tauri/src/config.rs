@@ -99,6 +99,11 @@ pub struct Council {
     /// `handover_log`). Off unless the person turns it on.
     #[serde(default)]
     pub handover_log: bool,
+    /// Keep a line for every turn a local AI takes, to see why it did well or badly (see
+    /// `local_work_log`). On by default, including for existing installs; the log stays on this
+    /// computer.
+    #[serde(default = "yes")]
+    pub local_work_log: bool,
 }
 
 impl Council {
@@ -143,6 +148,7 @@ impl Default for Council {
             project_memory: true,
             local_mode: crate::local_focus::Mode::Code,
             handover_log: false,
+            local_work_log: true,
         }
     }
 }
@@ -401,6 +407,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.handover_log = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_work_log(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_work_log = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

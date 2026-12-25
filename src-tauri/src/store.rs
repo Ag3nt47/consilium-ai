@@ -967,7 +967,10 @@ impl Store {
         Self::check(id)?;
         let mut report = TokenUsageReport::default();
         add_usage(&mut report.conversation, self.load(id)?.into_iter());
-        for conversation in self.list() {
+        // A conversation's `updated` is the time of its newest message, so one last touched
+        // before today holds nothing from today and is not read at all. Reading every
+        // conversation in full each time the panel refreshed grew with all the history kept.
+        for conversation in self.list().into_iter().filter(|c| c.updated >= day_start) {
             let events = self
                 .load(&conversation.id)?
                 .into_iter()
@@ -2138,6 +2141,29 @@ mod tests {
         assert_eq!(e2.seq, 2);
         assert_eq!(events[1].requests, vec!["pick a name".to_string()]);
         assert_eq!(s.meta(&c.id).unwrap().title, "Plan the app");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn todays_usage_counts_only_conversations_touched_today() {
+        let (s, dir) = temp_store();
+        let (old, new) = (s.create("old").unwrap(), s.create("new").unwrap());
+        let usage = TokenUsage { input_tokens: 10, output_tokens: 5, total_tokens: 15, ..TokenUsage::default() };
+        let before = s.append_with_usage(&old.id, "gpt", "message", vec![], "a", Some(usage)).unwrap();
+        let today = s.append_with_usage(&new.id, "claude", "message", vec![], "b", Some(usage)).unwrap();
+
+        // The day begins at the newer message: the older conversation is left unread.
+        let day_start = today.ts.max(before.ts + 1);
+        let report = s.token_usage_report(&old.id, day_start).unwrap();
+        assert_eq!(report.conversation["gpt"].total_tokens, 15, "the open conversation is always whole");
+        if today.ts >= day_start {
+            assert_eq!(report.today["claude"].total_tokens, 15);
+        }
+        assert!(!report.today.contains_key("gpt"), "nothing from before today is counted");
+        // A message written exactly as the day begins belongs to today.
+        let all = s.token_usage_report(&old.id, before.ts).unwrap();
+        assert_eq!(all.today["gpt"].total_tokens, 15);
+        assert_eq!(all.today["claude"].total_tokens, 15);
         fs::remove_dir_all(dir).unwrap();
     }
 

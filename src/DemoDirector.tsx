@@ -39,10 +39,12 @@ export function DemoDirector() {
   const [ring, setRing] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   const alive = useRef(true);
   const started = useRef(false);
+  // After the tour the person may look around: Escape then closes whatever they opened, not the demo.
+  const looking = useRef(false);
 
   useEffect(() => {
     alive.current = true;
-    const leave = (event: KeyboardEvent) => { if (event.key === "Escape" && IN_SHELL) closeDemo(); };
+    const leave = (event: KeyboardEvent) => { if (event.key === "Escape" && IN_SHELL && !looking.current && !event.defaultPrevented) closeDemo(); };
     window.addEventListener("keydown", leave);
     return () => { alive.current = false; window.removeEventListener("keydown", leave); };
   }, []);
@@ -153,7 +155,7 @@ export function DemoDirector() {
       {phase === "outro" && (
         <Card card={TREX_OUTRO} closing={false}>
           {!AUTO && <button type="button" className="demo-card-go" onClick={() => window.location.reload()}>↻ Play it again</button>}
-          {!AUTO && <button type="button" onClick={() => setPhase("playing")}>Look around</button>}
+          {!AUTO && <button type="button" onClick={() => { looking.current = true; setPhase("playing"); }}>Look around</button>}
           {IN_SHELL && <button type="button" onClick={closeDemo}>Back to Consilium</button>}
         </Card>
       )}

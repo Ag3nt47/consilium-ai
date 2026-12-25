@@ -11,7 +11,8 @@ import {
   type ActionEvent, type ApprovalData, type ChartData, type DiagramData, type DiffData, type DispatchResult, type ModelData,
   type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
-import { VIDEO_SIZES, type ModelExports, type VideoSize } from "./WidgetModel";
+import type { ModelExports } from "./WidgetModel";
+import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 import { FormWidget, KanbanWidget, MatrixWidget, PollWidget, StatsWidget, StepsWidget, TableWidget, TimelineWidget } from "./WidgetKinds";
 import "./genui.css";
 
@@ -488,11 +489,26 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
   const locked = state !== "ready" && state !== "partial";
   const visual = widget.type === "chart" || widget.type === "diagram" || widget.type === "model";
   const loading = <div className="genui-skeleton" aria-hidden="true"><i /><i /><i /></div>;
+  // The app says why it refused a file (a name with the wrong ending, a folder it may not write to).
+  const notSaved = (reason: unknown) => (typeof reason === "string" && reason ? `That could not be saved: ${reason}` : "That could not be saved.");
   const exportFile = (filename: string, kind: string, mime: string, content: string) => {
-    saveText(filename, kind, mime, content).then(setSaved, () => setSaved("That could not be saved."));
+    saveText(filename, kind, mime, content).then(setSaved, (reason) => setSaved(notSaved(reason)));
   };
   const exportBytes = (filename: string, kind: string, blob: Blob) => {
-    saveBlob(filename, kind, blob).then(setSaved, () => setSaved("That could not be saved."));
+    saveBlob(filename, kind, blob).then(setSaved, (reason) => setSaved(notSaved(reason)));
+  };
+  // A video takes minutes to make. One whose save was cancelled or refused is kept, so pressing
+  // the button again saves it and does not make it a second time.
+  const madeVideo = useRef<{ name: string; blob: Blob; size: VideoSize } | null>(null);
+  const saveVideo = (video: { name: string; blob: Blob; size: VideoSize }) => {
+    madeVideo.current = video;
+    saveBlob(video.name, "Video", video.blob).then(
+      (note) => {
+        if (note) madeVideo.current = null;
+        setSaved(note || "The video is made but not saved. Press Export video again to choose where it goes.");
+      },
+      (reason) => setSaved(`${notSaved(reason)} The video is kept: press Export video again to save it.`),
+    );
   };
   const [recording, setRecording] = useState(false);
   const [videoSize, setVideoSize] = useState<VideoSize>("1080p");
@@ -546,7 +562,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
               <div className={visual ? "genui-canvas" : undefined}>
                 {widget.type === "chart" && <ChartWidget data={widget.data} spoken={widgetText(widget).join(". ")} svgRef={svg} />}
                 {widget.type === "diagram" && <DiagramWidget data={widget.data} />}
-                {widget.type === "model" && <Suspense fallback={loading}><WidgetModel data={widget.data} exports={model} saveFile={exportBytes} /></Suspense>}
+                {widget.type === "model" && <Suspense fallback={loading}><WidgetModel data={widget.data} remember={staged ? widget.id : undefined} exports={model} saveFile={exportBytes} /></Suspense>}
                 {widget.type === "map" && <Suspense fallback={loading}><WidgetMap data={widget.data} title={widget.title} /></Suspense>}
                 {widget.type === "table" && <TableWidget data={widget.data} />}
                 {widget.type === "kanban" && <KanbanWidget data={widget.data} sent={sent} locked={locked} send={send} />}
@@ -588,11 +604,12 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
                   <button type="button" className="btn small-btn" disabled={recording}
                     data-chat-hint="Make a video of every animation in turn, with its sounds and the music."
                     onClick={() => {
+                      if (madeVideo.current?.size === videoSize) return saveVideo(madeVideo.current);
                       if (!model.current) return setSaved("Scroll the model into view first.");
                       setRecording(true);
                       setSaved("Making the video: every animation in turn…");
                       model.current.video(videoSize, (done, of) => setSaved(`Making the video: ${Math.round((100 * done) / Math.max(1, of))}%`)).then(
-                        ({ blob, extension }) => exportBytes(`${fileStem(widget.title)}.${extension}`, "Video", blob),
+                        ({ blob, extension }) => saveVideo({ name: `${fileStem(widget.title)}.${extension}`, blob, size: videoSize }),
                         (reason) => setSaved(reason instanceof Error ? reason.message : "That could not be recorded."),
                       ).finally(() => setRecording(false));
                     }}>{recording ? "Making video…" : "Export video"}</button>
