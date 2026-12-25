@@ -56,10 +56,9 @@ in as it is:
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/a/folder"]
     },
     "tracker": {
-      "command": "/usr/local/bin/tracker-mcp",
+      "command": "tracker-mcp",
       "args": ["--read-only"],
-      "env": { "TRACKER_TOKEN": "paste-the-token-here" },
-      "cwd": "/path/to/start/it/in"
+      "env": { "TRACKER_TOKEN": "paste-the-token-here" }
     }
   }
 }
@@ -73,7 +72,7 @@ in as it is:
 | `command` | The program to start, alone: a name found on your search path (on Windows also with `.exe`, `.cmd` or `.bat`), or the whole path of a program. Never a command line: it is not handed to a shell. |
 | `args` | Its arguments, each as its own piece of text. Optional. |
 | `env` | Environment variables for the program. Optional. Values may be keys. |
-| `cwd` | The folder to start it in, as a whole path. Optional. |
+| `cwd` | The folder to start it in, as a whole path for this computer (`C:\\Users\\you\\tracker` on Windows, `/Users/you/tracker` on macOS, `/home/you/tracker` on Linux). Optional, and left out of the example so that the example is accepted on all three. |
 
 Keys Consilium does not use, such as `autoApprove`, `alwaysAllow` or `disabled`, are left in the
 file and **do nothing here**. Settings names them under the server so that nobody relies on one.

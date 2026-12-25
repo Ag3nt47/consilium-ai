@@ -164,7 +164,9 @@ fn the_documented_example_is_a_file_consilium_accepts() {
     assert_eq!(listed.iter().map(|listed| listed.name.as_str()).collect::<Vec<_>>(), ["files", "tracker"]);
     assert!(listed.iter().all(|listed| matches!(listed.entry, Entry::Usable(_)) && listed.ignored.is_empty()));
     let Entry::Usable(tracker) = &listed[1].entry else { panic!() };
-    assert_eq!((tracker.env.len(), tracker.cwd.as_deref()), (1, Some("/path/to/start/it/in")));
+    // The example names no folder: a whole path on one system is not one on another, and the
+    // example has to be a file every system accepts.
+    assert_eq!((tracker.env.len(), tracker.cwd.as_deref()), (1, None));
     assert!(include_str!("../../docs/MCP.md").replace("\r\n", "\n").contains(&format!("```json\n{}\n```", example.replace("\r\n", "\n").trim())));
 }
 
