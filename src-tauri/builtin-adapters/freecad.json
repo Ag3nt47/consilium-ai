@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "id": "freecad",
+  "name": "FreeCAD",
+  "door": "scripting",
+  "find": {
+    "windows": {
+      "names": ["FreeCADCmd"],
+      "locations": [
+        "%ProgramFiles%\\FreeCAD *\\bin\\freecadcmd.exe",
+        "%LocalAppData%\\Programs\\FreeCAD *\\bin\\freecadcmd.exe"
+      ]
+    },
+    "macos": {
+      "names": ["freecadcmd", "FreeCADCmd"],
+      "locations": [
+        "/Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd",
+        "/Applications/FreeCAD.app/Contents/Resources/bin/FreeCADCmd",
+        "~/Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd"
+      ]
+    },
+    "linux": {
+      "names": ["freecadcmd", "FreeCADCmd", "freecadcmd-daily"],
+      "locations": ["/snap/bin/freecad.cmd"]
+    }
+  },
+  "version": { "args": ["--version"] },
+  "can": ["build parametric parts", "export STEP, STL and other CAD files", "measure and check shapes"],
+  "hand_over": {
+    "args": ["{script}"],
+    "script": "{script} is a Python file that uses FreeCAD and Part, with no __main__ check: FreeCAD imports it"
+  },
+  "result": "The files the script writes and what it prints, in the command output.",
+  "cautions": [
+    "FreeCAD ends with exit code 0 even when the script fails, unless the script calls sys.exit(1).",
+    "A script that fails is run a second time by FreeCAD, so it should be safe to repeat.",
+    "There is no window, so FreeCADGui, views and pictures of the part are not available.",
+    "A script can save over a project it opens: work on a copy."
+  ]
+}

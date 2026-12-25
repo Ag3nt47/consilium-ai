@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "gimp",
+  "name": "GIMP",
+  "door": "scripting",
+  "find": {
+    "windows": {
+      "names": ["gimp-console"],
+      "locations": [
+        "%ProgramFiles%\\GIMP 3\\bin\\gimp-console-*.exe",
+        "%LocalAppData%\\Programs\\GIMP 3\\bin\\gimp-console-*.exe",
+        "%ProgramFiles%\\GIMP 2\\bin\\gimp-console-*.exe",
+        "%LocalAppData%\\Programs\\GIMP 2\\bin\\gimp-console-*.exe"
+      ]
+    },
+    "macos": {
+      "names": ["gimp-console"],
+      "locations": [
+        "/Applications/GIMP.app/Contents/MacOS/gimp-console*",
+        "/Applications/GIMP-2.10.app/Contents/MacOS/gimp-console*",
+        "/Applications/GIMP.app/Contents/MacOS/gimp"
+      ]
+    },
+    "linux": {
+      "names": ["gimp-console", "gimp-console-3.0", "gimp-console-2.10"],
+      "locations": [
+        "/snap/bin/gimp",
+        "/var/lib/flatpak/exports/bin/org.gimp.GIMP",
+        "~/.local/share/flatpak/exports/bin/org.gimp.GIMP"
+      ]
+    }
+  },
+  "version": { "args": ["--version"] },
+  "can": ["edit, layer and filter pictures", "read and write XCF, PNG, JPEG and more"],
+  "hand_over": {
+    "args": ["-i", "-b", "-"],
+    "script": "Script-Fu on standard input, its last line (gimp-quit 0): add < {script}; in PowerShell, pipe Get-Content {script} into it instead"
+  },
+  "result": "The files the script writes, in the folder the command runs in, and what it prints, in the command output.",
+  "cautions": [
+    "A script whose last line is not (gimp-quit 0) never ends.",
+    "GIMP ends with exit code 0 even when a line failed: look for Error in the output and check the files.",
+    "GIMP 2.10 and 3 name some procedures and arguments differently: write the script for the version found.",
+    "A script can save over a picture it opens: work on a copy."
+  ]
+}

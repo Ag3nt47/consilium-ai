@@ -39,7 +39,7 @@ fn strings(values: &[&str]) -> Vec<String> {
 }
 
 /// The example in docs/APP_HARNESS.md, which is also the copy-ready file in examples/.
-const EXAMPLE: &str = include_str!("../../examples/app-harness/inkscape.json");
+const EXAMPLE: &str = include_str!("../../examples/app-harness/graphviz.json");
 
 /// The example with one change made to it, as text.
 fn example_with(change: impl FnOnce(&mut serde_json::Value)) -> String {
@@ -69,21 +69,33 @@ fn one(known: Known, os: &str, dirs: &[PathBuf], roots: &Roots, ask: Ask) -> Ent
 fn every_built_in_adapter_passes_the_check_a_persons_own_file_gets() {
     for (id, file, _) in BUILT_IN {
         let adapter = parse(file.as_bytes(), id).unwrap_or_else(|error| panic!("{id}: {error}"));
-        // Each app can be looked for on all three systems.
+        // Each app can be looked for on every system it exists for.
         for os in ["windows", "macos", "linux"] {
             let place = adapter.find.on(os);
-            assert!(!place.names.is_empty() || !place.locations.is_empty(), "{id} has no way to be found on {os}");
+            let exists = !matches!((*id, os), ("after-effects", "linux") | ("autocad", "linux" | "macos"));
+            assert_eq!(!place.names.is_empty() || !place.locations.is_empty(), exists, "{id} on {os}");
         }
+        // Windows has a disk tool of its own called convert, which must never be taken for ImageMagick's.
+        assert!(!adapter.find.windows.names.iter().any(|name| name == "convert"), "{id}");
         assert!(!adapter.cautions.is_empty(), "{id} says what to know before approving");
     }
     let ids: Vec<String> = built_in().into_iter().map(|known| known.adapter.id).collect();
-    assert_eq!(ids, ["blender", "ffmpeg", "godot", "unreal", "unity", "davinci-resolve", "obs"]);
-    // Only the two that could be tried say so; the rest are marked as not run.
-    let tried: Vec<Tried> = built_in().into_iter().map(|known| known.tried).collect();
-    assert_eq!(tried, [Tried::ScriptOnly, Tried::Ran, Tried::NotRun, Tried::NotRun, Tried::NotRun, Tried::NotRun, Tried::NotRun]);
-    // The one adapter with an argument written from memory says which.
+    assert_eq!(
+        ids,
+        [
+            "blender", "ffmpeg", "godot", "unreal", "unity", "davinci-resolve", "obs", "freecad", "openscad", "imagemagick", "inkscape", "gimp", "mlt",
+            "krita", "libreoffice", "after-effects", "autocad"
+        ]
+    );
+    // Only the ones that could be tried say so; the rest are marked as not run.
+    let tried = |how: Tried| built_in().into_iter().filter(|known| known.tried == how).map(|known| known.adapter.id).collect::<Vec<_>>();
+    assert_eq!(tried(Tried::ScriptOnly), ["blender"]);
+    assert_eq!(tried(Tried::NotRun), ["godot", "unreal", "unity", "davinci-resolve", "obs", "after-effects", "autocad"]);
+    assert_eq!(tried(Tried::Ran), ["ffmpeg", "freecad", "openscad", "imagemagick", "inkscape", "gimp", "mlt", "krita", "libreoffice"]);
+    // The adapters with an argument written from memory say which.
     let unverified: Vec<String> = built_in().into_iter().filter(|known| known.adapter.unverified.is_some()).map(|known| known.adapter.id).collect();
-    assert_eq!(unverified, ["davinci-resolve"]);
+    assert_eq!(unverified, ["davinci-resolve", "autocad"]);
+    assert!(known("autocad").adapter.unverified.unwrap().contains("/i and /s"));
     assert!(known("davinci-resolve").adapter.unverified.unwrap().contains("-l py3"));
 }
 
@@ -99,6 +111,19 @@ fn the_built_in_command_forms_are_the_documented_ones() {
         "Unity -batchmode -quit -projectPath {input} -executeMethod ConsiliumHarness.Run -logFile {output}"
     );
     assert_eq!(form("davinci-resolve", "fuscript").unwrap(), "fuscript -l py3 {script}");
+    assert_eq!(form("freecad", "freecadcmd").unwrap(), "freecadcmd {script}");
+    assert_eq!(form("openscad", "openscad").unwrap(), "openscad -o {output} {script}");
+    assert_eq!(form("imagemagick", "magick").unwrap(), "magick {input} {output}");
+    assert_eq!(form("inkscape", "inkscape").unwrap(), "inkscape {input} --export-filename={output}");
+    assert_eq!(form("gimp", "gimp-console").unwrap(), "gimp-console -i -b -");
+    assert_eq!(form("mlt", "melt").unwrap(), "melt {input} -consumer avformat:{output}");
+    assert_eq!(form("krita", "krita").unwrap(), "krita {input} --export --export-filename {output}");
+    assert_eq!(form("libreoffice", "soffice").unwrap(), "soffice --headless --convert-to pdf --outdir {output} {input}");
+    assert_eq!(form("after-effects", "aerender").unwrap(), "aerender -project {input}");
+    assert_eq!(form("autocad", "accoreconsole").unwrap(), "accoreconsole /i {input} /s {script}");
+    // An app that does not exist for a system is still shown there by its own program's name.
+    assert_eq!(usual_name(&known("after-effects").adapter, "linux"), "aerender");
+    assert_eq!(usual_name(&known("autocad").adapter, "macos"), "accoreconsole.exe");
     // OBS is described only: there is nothing to run.
     assert_eq!(form("obs", "obs"), None);
     assert_eq!(known("obs").adapter.door, Door::RemoteControl);
@@ -112,7 +137,12 @@ fn the_built_in_command_forms_are_the_documented_ones() {
     assert_eq!(asks("blender"), ["--version"]);
     assert_eq!(asks("ffmpeg"), ["-version"]);
     assert_eq!(asks("godot"), ["--version"]);
-    for id in ["unreal", "unity", "davinci-resolve", "obs"] {
+    for id in ["freecad", "inkscape", "gimp", "mlt"] {
+        assert_eq!(asks(id), ["--version"], "{id}");
+    }
+    assert_eq!(asks("imagemagick"), ["-version"]);
+    // OpenSCAD answers where a version is not read; the others can be slow, need a display or a licence.
+    for id in ["unreal", "unity", "davinci-resolve", "obs", "openscad", "krita", "libreoffice", "after-effects", "autocad"] {
         assert!(asks(id).is_empty(), "{id} is never started to ask its version");
     }
 }
@@ -207,22 +237,82 @@ fn well_known_places_are_looked_in_by_each_systems_rules() {
 }
 
 #[test]
+fn the_creative_apps_are_found_where_their_installers_put_them() {
+    let folder = temp();
+    let roots = Roots { local_app_data: Some(folder.0.join("local")), ..sealed(&folder) };
+    let put = |parts: &[&str]| {
+        let path = parts.iter().fold(folder.0.clone(), |path, part| path.join(part));
+        program(&path);
+        path
+    };
+    let never = |_: &Path, _: &[String]| -> Option<String> { panic!("this app is never started to ask its version") };
+    // Windows: the version in the folder's name, or in the program's own for GIMP.
+    let freecad = put(&["pf", "FreeCAD 1.0", "bin", "freecadcmd.exe"]);
+    let entry = one(known("freecad"), "windows", &[], &roots, &no_answer);
+    assert_eq!((entry.found.as_deref(), entry.version.as_deref()), (freecad.to_str(), Some("1.0")));
+    let magick = put(&["pf", "ImageMagick-7.1.1-Q16-HDRI", "magick.exe"]);
+    let entry = one(known("imagemagick"), "windows", &[], &roots, &no_answer);
+    assert_eq!((entry.found.as_deref(), entry.version.as_deref()), (magick.to_str(), Some("7.1.1")));
+    put(&["pf", "GIMP 2", "bin", "gimp-console-2.10.exe"]);
+    let gimp = put(&["local", "Programs", "GIMP 3", "bin", "gimp-console-3.0.exe"]);
+    put(&["local", "Programs", "GIMP 3", "bin", "gimp-console-3.exe"]);
+    let entry = one(known("gimp"), "windows", &[], &roots, &no_answer);
+    assert_eq!((entry.found.as_deref(), entry.version.as_deref()), (gimp.to_str(), Some("3.0")));
+    // The console program is the one named: the other opens as a window program and is not waited for.
+    put(&["pf", "Inkscape", "bin", "inkscape.exe"]);
+    assert_eq!(one(known("inkscape"), "windows", &[], &roots, &no_answer).found, None);
+    let inkscape = put(&["pf", "Inkscape", "bin", "inkscape.com"]);
+    assert_eq!(one(known("inkscape"), "windows", &[], &roots, &no_answer).found.as_deref(), inkscape.to_str());
+    // A year is a version when it is a folder's name.
+    for year in ["2023", "2025"] {
+        put(&["pf", "Adobe", &format!("Adobe After Effects {year}"), "Support Files", "aerender.exe"]);
+        put(&["pf", "Autodesk", &format!("AutoCAD {year}"), "accoreconsole.exe"]);
+    }
+    for id in ["after-effects", "autocad"] {
+        let entry = one(known(id), "windows", &[], &roots, &never);
+        assert_eq!((entry.version.as_deref(), entry.version_from), (Some("2025"), Some(VersionFrom::Folder)), "{id}");
+        assert_eq!(one(known(id), "linux", &[], &roots, &never).found, None, "{id}");
+    }
+    assert_eq!(folder_version("LT 2025"), None);
+    // Windows' own convert, on the search path of every Windows computer, is not ImageMagick.
+    let system = put(&["system32", "convert.exe"]);
+    let dirs = [system.parent().unwrap().to_path_buf()];
+    let bare = Roots { program_files: None, ..sealed(&folder) };
+    assert_eq!(one(known("imagemagick"), "windows", &dirs, &bare, &never).found, None);
+    // Elsewhere version 6 of ImageMagick is found by that name, and version 7 first.
+    let old = put(&["bin", "convert"]);
+    let dirs = [old.parent().unwrap().to_path_buf()];
+    assert_eq!(one(known("imagemagick"), "linux", &dirs, &bare, &no_answer).command.unwrap(), format!("{} {{input}} {{output}}", old.display()));
+    let new = put(&["bin", "magick"]);
+    assert_eq!(one(known("imagemagick"), "linux", &dirs, &bare, &no_answer).found.as_deref(), new.to_str());
+    // macOS.
+    let scad = put(&["disk", "Applications", "OpenSCAD-2021.01.app", "Contents", "MacOS", "OpenSCAD"]);
+    let entry = one(known("openscad"), "macos", &[], &roots, &never);
+    assert_eq!((entry.found.as_deref(), entry.version.as_deref()), (scad.to_str(), Some("2021.01")));
+    let melt = put(&["disk", "Applications", "Shotcut.app", "Contents", "MacOS", "melt"]);
+    assert_eq!(one(known("mlt"), "macos", &[], &roots, &no_answer).found.as_deref(), melt.to_str());
+    let aerender = put(&["disk", "Applications", "Adobe After Effects 2024", "aerender"]);
+    let entry = one(known("after-effects"), "macos", &[], &roots, &never);
+    assert_eq!((entry.found.as_deref(), entry.version.as_deref()), (aerender.to_str(), Some("2024")));
+}
+
+#[test]
 fn a_persons_own_adapter_is_found_but_its_program_is_never_started() {
     let folder = temp();
     let bin = folder.0.join("bin");
-    program(&bin.join("inkscape"));
-    let adapter = parse(EXAMPLE.as_bytes(), "inkscape").unwrap();
-    assert_eq!(adapter.version.args, ["--version"], "the file says how its version is asked");
+    program(&bin.join("dot"));
+    let adapter = parse(EXAMPLE.as_bytes(), "graphviz").unwrap();
+    assert_eq!(adapter.version.args, ["-V"], "the file says how its version is asked");
     let entry = one(own(adapter), "linux", std::slice::from_ref(&bin), &sealed(&folder), &|_, _| {
         panic!("a program named by an adapter file must not be started")
     });
-    assert_eq!(entry.found.as_deref(), bin.join("inkscape").to_str());
+    assert_eq!(entry.found.as_deref(), bin.join("dot").to_str());
     assert_eq!((entry.version, entry.source, entry.tried), (None, Source::Own, Tried::NotRun));
-    assert_eq!(entry.command.unwrap(), format!("{} {{input}} --export-filename={{output}}", bin.join("inkscape").display()));
+    assert_eq!(entry.command.unwrap(), format!("{} -Tsvg {{input}} -o {{output}}", bin.join("dot").display()));
     // A program whose path could not be shown safely in a command form counts as not there.
     let odd = folder.0.join("odd $HOME");
-    program(&odd.join("inkscape"));
-    let adapter = parse(EXAMPLE.as_bytes(), "inkscape").unwrap();
+    program(&odd.join("dot"));
+    let adapter = parse(EXAMPLE.as_bytes(), "graphviz").unwrap();
     assert_eq!(one(own(adapter), "linux", std::slice::from_ref(&odd), &sealed(&folder), &no_answer).found, None);
 }
 
@@ -236,6 +326,12 @@ fn versions_are_read_from_what_the_apps_print() {
         ("4.3.stable.official.77dcf97d8\n", "4.3"),
         ("4.2.1.stable.official.b09f793f5", "4.2.1"),
         ("\n  OBS Studio - 30.2.3 (linux)", "30.2.3"),
+        ("FreeCAD 1.0.2 Revision: 39319 (Git)\n", "1.0.2"),
+        ("Version: ImageMagick 6.9.12-98 Q16 x86_64 18038 https://legacy.imagemagick.org", "6.9.12"),
+        ("Version: ImageMagick 7.1.2-31 Q16-HDRI x86_64 8309dc92a:20260903 https://imagemagick.org", "7.1.2"),
+        ("Inkscape 1.2.2 (b0a8486541, 2022-12-01)", "1.2.2"),
+        ("GNU Image Manipulation Program version 2.10.36", "2.10.36"),
+        ("melt 7.22.0\nCopyright (C) 2002-2022 Meltytech, LLC", "7.22.0"),
         // A folder name, as a `*` in a location gives it.
         ("UE_5.4", "5.4"),
         ("2022.3.45f1", "2022.3.45f1"),
@@ -295,7 +391,7 @@ fn a_good_adapter_file_is_accepted_and_each_kind_of_bad_one_is_refused_with_its_
     let dir = &folder.0;
     use serde_json::json;
     // The good one, exactly as the documentation gives it.
-    fs::write(dir.join("inkscape.json"), EXAMPLE).unwrap();
+    fs::write(dir.join("graphviz.json"), EXAMPLE).unwrap();
     let bad: Vec<(&str, String, &str)> = vec![
         ("not-json", "{ this is not json".into(), "not a valid adapter"),
         ("not-an-object", "[1, 2, 3]".into(), "not a valid adapter"),
@@ -345,7 +441,7 @@ fn a_good_adapter_file_is_accepted_and_each_kind_of_bad_one_is_refused_with_its_
     // Files that are not adapters are not read at all.
     fs::write(dir.join("notes.txt"), "not an adapter").unwrap();
     let (adapters, refused) = read_own(dir);
-    assert_eq!(adapters.iter().map(|adapter| adapter.id.as_str()).collect::<Vec<_>>(), ["inkscape"]);
+    assert_eq!(adapters.iter().map(|adapter| adapter.id.as_str()).collect::<Vec<_>>(), ["graphviz"]);
     for (name, _, reason) in &bad {
         let file = format!("{name}.json");
         let found = refused.iter().find(|refused| refused.file == file).unwrap_or_else(|| panic!("{file} was not refused"));
@@ -357,13 +453,13 @@ fn a_good_adapter_file_is_accepted_and_each_kind_of_bad_one_is_refused_with_its_
     // A refused file is listed for the person and is nowhere in what an AI is told, even when
     // its program is on this computer.
     let bin = dir.join("bin");
-    for name in ["inkscape", "ffmpeg"] {
+    for name in ["dot", "ffmpeg"] {
         program(&bin.join(name));
     }
     let view = look(dir, &Host { os: "linux", dirs: std::slice::from_ref(&bin), roots: &sealed(&folder) }, &no_answer);
     assert_eq!(view.refused, refused);
     assert_eq!(view.adapters.len(), BUILT_IN.len() + 1);
-    assert!(view.guidance.contains("- Inkscape (command line, the person's own adapter)") && view.guidance.contains("- ffmpeg (command line)"));
+    assert!(view.guidance.contains("- Graphviz (command line, the person's own adapter)") && view.guidance.contains("- ffmpeg (command line)"));
     for (name, _, _) in &bad {
         assert!(!view.guidance.contains(name), "{name} reached the guidance");
     }
@@ -483,6 +579,71 @@ fn nothing_is_said_when_no_app_is_found() {
     assert_eq!(guidance_about("render the scene in blender with ffmpeg"), "");
 }
 
+/// Every built-in app `os` can have, found in the first place its installer uses.
+fn usual_places(os: &str) -> Vec<Entry> {
+    let mut all = Vec::new();
+    for known in built_in() {
+        let place = known.adapter.find.on(os).clone();
+        let program = match (place.names.first(), place.locations.first()) {
+            (Some(name), _) if os == "linux" => format!("/usr/bin/{name}"),
+            (_, Some(location)) => location.replace("%ProgramFiles%", r"C:\Program Files").replace("%LocalAppData%", r"D:\Local").replace("~/", "/opt/home/"),
+            (Some(name), None) => format!("/usr/local/bin/{name}"),
+            (None, None) => continue,
+        };
+        let version = if known.adapter.id == "unity" { "2022.3.45f1" } else { "7.1.2" };
+        let program = program.replace('*', version);
+        all.push(Entry {
+            id: known.adapter.id.clone(),
+            name: known.adapter.name.clone(),
+            door: known.adapter.door,
+            source: known.source,
+            found: Some(program.clone()),
+            version: Some(version.into()),
+            version_from: Some(VersionFrom::Asked),
+            can: known.adapter.can.clone(),
+            command: command_form(&program, &known.adapter.hand_over.args),
+            script: known.adapter.hand_over.script.clone(),
+            result: known.adapter.result.clone(),
+            cautions: known.adapter.cautions.clone(),
+            unverified: known.adapter.unverified.clone(),
+            tried: known.tried,
+        });
+    }
+    all
+}
+
+#[test]
+fn many_apps_are_each_told_by_their_command_form_before_any_gets_its_details() {
+    let entries = usual_places("linux");
+    // Ten apps: the details of the first ones never cost a later one its command form.
+    let ten: Vec<&Entry> = entries.iter().filter(|entry| entry.source == Source::BuiltIn && entry.tried != Tried::NotRun).collect();
+    assert_eq!(ten.len(), 10);
+    let text = guidance_text(&ten, "linux");
+    assert!(text.chars().count() <= MAX_GUIDANCE_CHARS, "{} characters", text.chars().count());
+    for entry in &ten {
+        assert!(text.contains(&format!("`{}`", entry.command.as_deref().unwrap())), "{}:\n{text}", entry.name);
+    }
+    assert!(!text.contains("listed under App harness"), "{text}");
+    // Ten apps cost no more than the details may: their bare lines fit below that.
+    assert!(text.chars().count() <= GUIDANCE_DETAIL_CHARS, "{} characters", text.chars().count());
+    assert!(text.contains("\n- LibreOffice 7.1.2: `/usr/bin/soffice --headless --convert-to pdf --outdir {output} {input}`"), "{text}");
+    // The same text for the same apps, so a prompt that repeats it can be kept by a provider.
+    assert_eq!(guidance_text(&ten, "linux"), text);
+    // The shortest line keeps what cannot be left out.
+    let line = |id: &str| guidance_line(entries.iter().find(|entry| entry.id == id).unwrap(), Detail::Bare);
+    assert_eq!(line("gimp"), "\n- GIMP 7.1.2: `/usr/bin/gimp-console -i -b -`");
+    assert_eq!(line("blender"), "\n- Blender 7.1.2 (untested): `/usr/bin/blender --background --python-exit-code 1 --python {script}`");
+    assert_eq!(line("obs"), "\n- OBS Studio 7.1.2 (untested): remote control, no command form");
+    let mut own = entries.iter().find(|entry| entry.id == "krita").unwrap().clone();
+    own.source = Source::Own;
+    assert!(guidance_line(&own, Detail::Bare).starts_with("\n- Krita 7.1.2 (own adapter): `"));
+    // The closing note names what it can and counts the rest.
+    let all: Vec<&Entry> = entries.iter().collect();
+    assert_eq!(guidance_rest(&all[..2]), "\n- and Blender, ffmpeg, listed under App harness in Settings.");
+    let rest = guidance_rest(&all);
+    assert!(rest.starts_with("\n- and Blender, ffmpeg, Godot, ") && rest.ends_with(" more, listed under App harness in Settings."), "{rest}");
+}
+
 #[test]
 fn what_the_ais_are_told_never_passes_its_cap() {
     // Every built-in app found, in long paths, and as many of the person's own adapters as are
@@ -516,7 +677,7 @@ fn what_the_ais_are_told_never_passes_its_cap() {
         a["hand_over"]["script"] = serde_json::json!("s".repeat(200));
         a["hand_over"]["args"] = serde_json::json!(["{input}", "a".repeat(120), "b".repeat(120), "c".repeat(120), "{output}"]);
     });
-    let longest = parse(longest.as_bytes(), "inkscape").unwrap();
+    let longest = parse(longest.as_bytes(), "graphviz").unwrap();
     for n in 0..MAX_OWN {
         let program = format!("/opt/{}/app-{n}", "d".repeat(MAX_LOCATION_CHARS - 20));
         all.push(Entry {
@@ -541,12 +702,24 @@ fn what_the_ais_are_told_never_passes_its_cap() {
         let text = guidance_text(&every, os);
         assert!(text.chars().count() <= MAX_GUIDANCE_CHARS, "{} characters on {os}", text.chars().count());
         // What does not fit is counted, and the rule is still the last thing said.
-        assert!(text.contains(" more, listed under App harness in Settings."), "{text}");
+        assert!(text.contains(", listed under App harness in Settings."), "{text}");
         assert!(text.starts_with(GUIDANCE_HEAD) && text.contains(GUIDANCE_RULE));
         assert!(text.contains("- Blender 2022.3.45f1"));
     }
     // The cap itself is pinned: raising it is a decision about every prompt, not a side effect.
-    assert_eq!(MAX_GUIDANCE_CHARS, 2_000);
+    assert_eq!((MAX_GUIDANCE_CHARS, GUIDANCE_DETAIL_CHARS), (2_000, 1_600));
+    // Every built-in app in its usual place: each is told, by its command form or by its name.
+    for os in ["windows", "macos", "linux"] {
+        let entries = usual_places(os);
+        let text = guidance_text(&entries.iter().collect::<Vec<_>>(), os);
+        assert!(text.chars().count() <= MAX_GUIDANCE_CHARS, "{} characters on {os}", text.chars().count());
+        for entry in &entries {
+            assert!(text.contains(&format!("- {}", entry.name)) || text.contains(&format!("{}, ", entry.name)), "{} on {os}:\n{text}", entry.name);
+        }
+        // An app whose form was not proven says so in its shortest line too.
+        assert!(text.contains("- Unity 2022.3.45f1 (untested): `"), "{text}");
+        assert!(text.contains("- DaVinci Resolve 7.1.2 (scripting, untested, unverified arguments: check its help first)") || text.contains("- DaVinci Resolve 7.1.2 (unverified): `"), "{text}");
+    }
     // The person's adapters alone, each as long as one may be: most are only counted.
     let huge: Vec<&Entry> = all.iter().filter(|entry| entry.source == Source::Own).collect();
     let text = guidance_text(&huge, "linux");
@@ -578,6 +751,17 @@ fn only_an_ai_that_can_work_in_a_project_folder_is_told() {
     let named: Vec<&str> = about(&view, "convert the clip with ffmpeg").into_iter().map(|entry| entry.id.as_str()).collect();
     assert_eq!(named, ["ffmpeg"]);
     assert!(about(&view, "fix the pager test").is_empty());
+}
+
+/// Not a check: prints what an AI is told with every built-in app installed.
+#[test]
+#[ignore = "prints the text for every app; run by hand"]
+fn prints_what_every_app_costs() {
+    for os in ["linux", "macos", "windows"] {
+        let entries = usual_places(os);
+        let text = guidance_text(&entries.iter().collect::<Vec<_>>(), os);
+        println!("--- {os}: {} apps, {} characters ---{text}\n", entries.len(), text.chars().count());
+    }
 }
 
 /// Not a check: prints what the harness finds on the computer running it, and what an AI here

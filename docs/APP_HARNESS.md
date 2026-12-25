@@ -1,7 +1,9 @@
 # App harness
 
-The app harness lets the AIs in a conversation drive creative and game software on your computer:
-Blender, ffmpeg, Godot, Unreal Engine, Unity, DaVinci Resolve, OBS, and any app you describe
+The app harness lets the AIs in a conversation drive creative, engineering and game software on
+your computer, in the background wherever the app has a way to do that: Blender, ffmpeg, Godot, Unreal Engine, Unity,
+DaVinci Resolve, FreeCAD, OpenSCAD, ImageMagick, Inkscape, GIMP, MLT (Kdenlive and Shotcut
+projects), Krita, LibreOffice, After Effects renders, AutoCAD scripts, and any app you describe
 yourself.
 
 There is one engine in Consilium and one small **adapter** for each app. An adapter is data, not
@@ -23,9 +25,10 @@ adapter file, not changing Consilium.
 - It **looks** for each app: program names on the search path and whole paths in the places the
   app's installer uses. Only whether a file is there is checked.
 - It **asks a built-in app its version** (`blender --version`, `ffmpeg -version`,
-  `godot --version`), with a four-second limit. The names and arguments of those are compiled into
-  Consilium. Unreal Engine, Unity, DaVinci Resolve and OBS are never started: their version is read
-  from the install folder's name when it has one, and is otherwise shown as not known.
+  `godot --version`, and FreeCAD, ImageMagick, Inkscape, GIMP and MLT the same way), with a
+  four-second limit. The names and arguments of those are compiled into Consilium. The other
+  built-in apps are never started: their version is read from the install folder's name when it has
+  one, and is otherwise shown as not known.
 - It **never starts a program that one of your own adapter files names**, not even to ask its
   version. A file dropped into a folder must not be a way to run a program without an approval.
 - It **tells the AIs** which apps were found, with the exact command form for each.
@@ -65,6 +68,16 @@ stand for paths the AI fills in.
 | Unity | scripting | `Unity -batchmode -quit -projectPath {input} -executeMethod ConsiliumHarness.Run -logFile {output}` | from the folder name (`2022.3.45f1`) | Not run. |
 | DaVinci Resolve | scripting | `fuscript -l py3 {script}` | not known | Not run, and **unverified**: see below. |
 | OBS Studio | remote control | none (obs-websocket on `ws://127.0.0.1:4455`) | not known | Not run. Described only. |
+| FreeCAD | scripting | `freecadcmd {script}` | asked with `--version` | Run: a bracket saved as a project, STEP and STL (1.0.2 on Linux). |
+| OpenSCAD | scripting | `openscad -o {output} {script}` | from the folder name when it has one | Run: a bracket to STL, 3MF and PNG (2021.01 on Linux). |
+| ImageMagick | command line | `magick {input} {output}` | asked with `-version` | Run: pictures layered, resized and converted (7.1.2 as `magick` and 6.9.12 as `convert`, on Linux). |
+| Inkscape | command line | `inkscape {input} --export-filename={output}` | asked with `--version` | Run: SVG to PNG, PDF, EPS and EMF (1.2.2 on Linux). |
+| GIMP | scripting | `gimp-console -i -b -` with the script on standard input | asked with `--version` | Run: a picture made and saved as XCF, PNG and JPEG (2.10.36 on Linux). GIMP 3 was not run. |
+| MLT | command line | `melt {input} -consumer avformat:{output}` | asked with `--version` | Run: a two-second MP4 with sound (7.22.0 on Linux). |
+| Krita | command line | `krita {input} --export --export-filename {output}` | not known | Run: PNG to KRA and back, and to JPEG (5.2.2 on Linux). |
+| LibreOffice | command line | `soffice --headless --convert-to pdf --outdir {output} {input}` | not known | Run: a document, a sheet and a drawing to PDF, DOCX, XLSX and PNG (24.2.7 on Linux). |
+| After Effects | command line | `aerender -project {input}` | from the folder name (`2025`) | Not run. Windows and macOS only. |
+| AutoCAD | scripting | `accoreconsole /i {input} /s {script}` | from the folder name (`2025`) | Not run, and **unverified**: see below. Windows only. |
 
 Notes on each:
 
@@ -91,10 +104,63 @@ Notes on each:
   Settings). Its password is yours: a script reads it from a place you choose, never from the
   conversation.
 
-Only Blender's script side and ffmpeg could be tried where these adapters were written. The
-install locations for Windows and macOS, and for Unreal Engine, Unity, DaVinci Resolve, Godot and
-OBS on every system, come from each app's documentation and were not checked on a real install.
-If an app of yours is installed somewhere else, add your own adapter for it with a different id.
+- **FreeCAD**: `{script}` is a Python file that uses `FreeCAD` and `Part`. FreeCAD imports it, so a
+  `__name__ == "__main__"` check skips the work. When a script fails, FreeCAD runs it a second time
+  and still ends with exit code 0, unless the script catches the error and calls `sys.exit(1)`.
+  [`freecad-bracket.py`](../examples/app-harness/freecad-bracket.py) shows this.
+- **OpenSCAD**: `{script}` is a `.scad` file. `-D name=value` before `-o` changes a size without
+  editing the file. On Linux with no display, 2021.01 crashes when it draws a PNG; STL and 3MF work.
+  Its version is not asked: it prints it on its error output, which Consilium does not read. Example:
+  [`openscad-bracket.scad`](../examples/app-harness/openscad-bracket.scad).
+- **ImageMagick**: what to do goes between the two paths, as in
+  `magick photo.png logo.png -gravity center -composite out.png`. Version 7 is one program,
+  `magick`. Version 6, still common on Linux, calls the same thing `convert`, and Consilium uses that
+  name on Linux and macOS when there is no `magick`. On Windows `convert` is a disk tool that belongs
+  to Windows, so there only `magick` is looked for.
+- **Inkscape**: these are version 1 arguments. `--actions=` goes between the two paths to change the
+  drawing first. Inkscape ends with exit code 0 even when it wrote nothing. On Windows the adapter
+  names `inkscape.com`, which a terminal waits for; it does not wait for `inkscape.exe`.
+- **GIMP**: the script is Script-Fu, read from standard input: `gimp-console -i -b - < script.scm`,
+  or `Get-Content script.scm | & "…gimp-console-3.0.exe" -i -b -` in PowerShell. Its last line must be
+  `(gimp-quit 0)`, or GIMP waits until the command box stops it. A line that fails is only reported
+  in the output. GIMP 2.10 and 3 name some procedures and arguments differently, so a script is
+  written for one of them; the example
+  [`gimp-poster.scm`](../examples/app-harness/gimp-poster.scm) is for 2.10.
+- **MLT**: `melt` is the program that Kdenlive and Shotcut render with, and both install a copy.
+  `{input}` is an MLT XML file, a project of theirs, or a clip. Without `-consumer` it opens a window.
+  It ends with exit code 0 when it cannot read `{input}`. Only an MLT XML file was run, not a saved
+  Kdenlive or Shotcut project. Example:
+  [`melt-title.mlt`](../examples/app-harness/melt-title.mlt).
+- **Krita**: exports a painting that exists; nothing is painted. No window opens, but on Linux Krita
+  does not start without a display.
+- **LibreOffice**: `{output}` is a folder, and `pdf` can be another ending. It ends with exit code 0
+  even when nothing was converted.
+- **After Effects**: `aerender` is the renderer Adobe ships beside the app, and it opens no window. It
+  renders a project's render queue as it was saved. To render one composition, add `-comp`, its name,
+  `-output` and a path. It does not make or change a project.
+- **AutoCAD**: `accoreconsole` is AutoCAD's own program with no window, on Windows only. `{script}` is
+  a `.scr` file of commands. Its arguments are written from memory and were not checked against an
+  AutoCAD install, so this adapter is marked `unverified` too.
+
+The apps marked as run were run on Linux, and FreeCAD, OpenSCAD, ImageMagick 6, Inkscape, GIMP, MLT,
+Krita and LibreOffice were watched on a display while they ran: none showed a window. The install
+locations for Windows and macOS, and for Unreal Engine, Unity, DaVinci Resolve, Godot and OBS on
+every system, come from each app's documentation or from memory and were not checked on a real
+install. If an app of yours is installed somewhere else, add your own adapter for it with a
+different id.
+
+### Apps that only work with their window open
+
+There is no adapter for these, because none could do what an adapter promises:
+
+| App | Why | What to use instead |
+| --- | --- | --- |
+| Photoshop | Its scripts and actions run inside the open app. | ImageMagick or GIMP. Krita opens many PSD files. |
+| Illustrator | Its scripts run inside the open app. | Inkscape, with SVG or PDF files. |
+| Premiere Pro | Its scripts and exports run inside the open app or Media Encoder. | ffmpeg, or MLT with a Kdenlive or Shotcut project. |
+
+An AI can still write a script for one of them. You then run it yourself, from the app's own Scripts
+menu.
 
 ## Your own adapters
 
@@ -112,49 +178,52 @@ file; restarting is not needed.
 
 ### A complete example
 
-This is [`examples/app-harness/inkscape.json`](../examples/app-harness/inkscape.json), saved as
-`inkscape.json`:
+This is [`examples/app-harness/graphviz.json`](../examples/app-harness/graphviz.json), saved as
+`graphviz.json`:
 
 ```json
 {
   "schema_version": 1,
-  "id": "inkscape",
-  "name": "Inkscape",
+  "id": "graphviz",
+  "name": "Graphviz",
   "door": "command-line",
   "find": {
     "windows": {
-      "names": ["inkscape"],
-      "locations": ["%ProgramFiles%\\Inkscape\\bin\\inkscape.exe"]
+      "names": ["dot"],
+      "locations": ["%ProgramFiles%\\Graphviz\\bin\\dot.exe"]
     },
     "macos": {
-      "names": ["inkscape"],
-      "locations": ["/Applications/Inkscape.app/Contents/MacOS/inkscape"]
+      "names": ["dot"],
+      "locations": ["/opt/homebrew/bin/dot", "/usr/local/bin/dot"]
     },
     "linux": {
-      "names": ["inkscape"],
-      "locations": ["/var/lib/flatpak/exports/bin/org.inkscape.Inkscape"]
+      "names": ["dot"],
+      "locations": ["/usr/bin/dot"]
     }
   },
-  "version": { "args": ["--version"] },
+  "version": { "args": ["-V"] },
   "can": [
-    "turn an SVG drawing into a PNG or PDF",
-    "convert between vector formats"
+    "draw a diagram from a text description",
+    "lay out boxes and arrows by itself"
   ],
   "hand_over": {
-    "args": ["{input}", "--export-filename={output}"],
-    "script": "there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format"
+    "args": ["-Tsvg", "{input}", "-o", "{output}"],
+    "script": "{input} is a .dot text file and {output} the drawing; -Tpng or -Tpdf in place of -Tsvg picks another format"
   },
-  "result": "The file named as {output}. Warnings are in the command output.",
+  "result": "The file named as {output}. Mistakes in the text are in the command output with their line number.",
   "cautions": [
-    "An export replaces a file that already has the output's name.",
-    "A drawing with thousands of shapes can take a minute or more."
+    "A drawing replaces a file that already has the output's name.",
+    "A diagram with thousands of boxes can take minutes."
   ]
 }
 ```
 
-With Inkscape installed, the AIs are told its command form as
-`/usr/bin/inkscape {input} --export-filename={output}` (with the path found on your computer), and
-that it is your own adapter.
+With Graphviz installed, the AIs are told its command form as
+`/usr/bin/dot -Tsvg {input} -o {output}` (with the path found on your computer), and that it is
+your own adapter.
+
+An adapter of yours that has the id of a built-in one is refused. If you saved `inkscape.json` from
+an earlier version of this page, delete it: Inkscape is built in now.
 
 ### Fields
 
@@ -205,7 +274,7 @@ A location is the whole path to the program, written the way its system writes p
   `%ProgramFiles(x86)%\` or `%LocalAppData%\`, with `\` between folders (written `\\` in JSON). No
   other variable is filled in.
 
-One `*` is allowed, for the part of a folder name that changes with the version, as in
+One `*` is allowed, for the part of a folder or file name that changes with the version, as in
 `%ProgramFiles%\\Blender Foundation\\Blender *\\blender.exe`. When several folders fit, the newest
 version with the program in it is the one found, and what the `*` stood for is shown as the
 version. `.` and `..` are not allowed, nor are quotes, `` ` ``, `$`, `;`, `|`, `&`, `<` or `>`.
@@ -232,7 +301,11 @@ An AI is told about the apps only when at least one was found, and only when it 
 folder to write a script into and a way to change files there (its own tools, or command boxes
 that run in that folder). A local model with a short prompt is told about an app when the request
 names it. The text is never longer than 2,000 characters; with three apps it stays under 1,200.
-Apps that do not fit are counted in a closing note and stay listed in Settings.
+Every app gets its name and command form first, on a line such as
+``- FreeCAD 1.0.2: `/usr/bin/freecadcmd {script}` ``. Details (what the placeholders stand for, what
+the app can do, its first caution) are then added in the order of the table above, until the text is
+1,600 characters long. Apps that do not fit in the 2,000 are named in a closing note and stay listed
+in Settings.
 
 For a computer with only ffmpeg it reads:
 
@@ -242,7 +315,8 @@ Apps on this computer you can drive:
 To drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 10 minutes. An app not listed is not installed.
 ```
 
-Each app's line carries its marks: `untested` for a command form that was not run when the adapter
+Each app's full line carries its marks: `untested` for a command form that was not run when the adapter
 was written, `command line untested` for Blender, `unverified arguments: check its help first`
-for an adapter marked `unverified`, and `the person's own adapter` for one of yours. Settings shows
-the exact text under **What the AIs are told**.
+for an adapter marked `unverified`, and `the person's own adapter` for one of yours. A short line
+says `untested`, `unverified` or `own adapter`. Settings shows the exact text under **What the AIs
+are told**.
