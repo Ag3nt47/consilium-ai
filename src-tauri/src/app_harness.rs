@@ -1,6 +1,6 @@
 //! The app harness: one way for the AIs to drive creative and game software on this computer
-//! (Blender, ffmpeg, Godot, Unreal Engine, Unity, DaVinci Resolve, OBS and whatever the person
-//! adds).
+//! (Blender, ffmpeg, Godot, Unreal Engine, FreeCAD, GIMP, Inkscape and others, and whatever the
+//! person adds).
 //!
 //! Each app has a small adapter, and an adapter is data and nothing else. It answers the same
 //! five questions for every app: is it installed and which version, what can it do, how is it
@@ -59,11 +59,16 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 /// What is kept of a version answer. The version is on its first lines.
 const VERSION_OUTPUT_BYTES: usize = 4 * 1024;
 /// The most the AIs are ever told about apps, whatever is installed and whatever the adapters
-/// say. Apps that do not fit are counted in a closing note and stay listed in Settings.
+/// say. Apps that do not fit are named or counted in a closing note and stay listed in Settings.
 pub(crate) const MAX_GUIDANCE_CHARS: usize = 2_000;
+/// Where the details stop. Names and command forms may use the rest of the cap, so a computer
+/// with many apps costs every prompt little more than one with a few.
+const GUIDANCE_DETAIL_CHARS: usize = 1_600;
 /// What an app can do, as one line names it. The whole list is in Settings.
 const GUIDANCE_CAN_CHARS: usize = 110;
 const GUIDANCE_CAUTION_CHARS: usize = 120;
+/// The names of the apps that did not fit, in the closing note.
+const GUIDANCE_REST_CHARS: usize = 120;
 
 /// The doors into an app, most dependable first. Screen control is not one of them here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,9 +238,9 @@ pub struct View {
     pub guidance: String,
 }
 
-/// The adapters that ship inside Consilium: `(id, file, how far it was tried)`. Blender's
-/// script side and ffmpeg were run when these were written; the rest are from each app's
-/// documentation and say so wherever they are shown.
+/// The adapters that ship inside Consilium: `(id, file, how far it was tried)`. The ones marked
+/// `Ran` were run on Linux when they were written; the rest are from each app's documentation
+/// and say so wherever they are shown.
 const BUILT_IN: &[(&str, &str, Tried)] = &[
     ("blender", include_str!("../builtin-adapters/blender.json"), Tried::ScriptOnly),
     ("ffmpeg", include_str!("../builtin-adapters/ffmpeg.json"), Tried::Ran),
@@ -244,6 +249,16 @@ const BUILT_IN: &[(&str, &str, Tried)] = &[
     ("unity", include_str!("../builtin-adapters/unity.json"), Tried::NotRun),
     ("davinci-resolve", include_str!("../builtin-adapters/davinci-resolve.json"), Tried::NotRun),
     ("obs", include_str!("../builtin-adapters/obs.json"), Tried::NotRun),
+    ("freecad", include_str!("../builtin-adapters/freecad.json"), Tried::Ran),
+    ("openscad", include_str!("../builtin-adapters/openscad.json"), Tried::Ran),
+    ("imagemagick", include_str!("../builtin-adapters/imagemagick.json"), Tried::Ran),
+    ("inkscape", include_str!("../builtin-adapters/inkscape.json"), Tried::Ran),
+    ("gimp", include_str!("../builtin-adapters/gimp.json"), Tried::Ran),
+    ("mlt", include_str!("../builtin-adapters/mlt.json"), Tried::Ran),
+    ("krita", include_str!("../builtin-adapters/krita.json"), Tried::Ran),
+    ("libreoffice", include_str!("../builtin-adapters/libreoffice.json"), Tried::Ran),
+    ("after-effects", include_str!("../builtin-adapters/after-effects.json"), Tried::NotRun),
+    ("autocad", include_str!("../builtin-adapters/autocad.json"), Tried::NotRun),
 ];
 
 struct Known {
@@ -630,6 +645,14 @@ pub(crate) fn version_in(text: &str) -> Option<String> {
     number.find(&head).map(|found| found.as_str().to_owned())
 }
 
+/// The version the part of an install folder's name that a `*` stood for gives. Some apps name
+/// the folder after a year or one number alone (`Adobe After Effects 2024`), which is a version
+/// there and would not be one in a program's answer.
+fn folder_version(middle: &str) -> Option<String> {
+    let number = (1..=4).contains(&middle.len()) && middle.bytes().all(|byte| byte.is_ascii_digit());
+    if number { Some(middle.to_owned()) } else { version_in(middle) }
+}
+
 /// The numbers in a name, for putting installed versions in order (`Blender 4.10` after `4.2`).
 fn numbers(text: &str) -> Vec<u64> {
     text.split(|c: char| !c.is_ascii_digit()).filter_map(|run| run.parse().ok()).collect()
@@ -681,7 +704,7 @@ fn locate(location: &str, host: &Host) -> Option<Found> {
             // A location has one `*` at most, so everything after it is plain folder names.
             return fits.into_iter().take(MAX_STAR_TRIES).find_map(|(name, middle)| {
                 let path = segments[index + 1..].iter().fold(current.join(name), |path, next| path.join(next));
-                (path.is_file() && showable(&path)).then(|| Found { path, folder_version: version_in(&middle) })
+                (path.is_file() && showable(&path)).then(|| Found { path, folder_version: folder_version(&middle) })
             });
         }
         current.push(segment);
@@ -725,18 +748,17 @@ fn command_form(program: &str, args: &[String]) -> Option<String> {
     Some(format!("{} {}", quoted(program), args.join(" ")))
 }
 
-/// The program's usual name, for showing the command form of an app that was not found.
+/// The program's usual name, for showing the command form of an app that was not found. An app
+/// that does not exist for `os` is shown by the name it has on a system it does exist for.
 fn usual_name(adapter: &Adapter, os: &str) -> String {
-    let place = adapter.find.on(os);
-    place
-        .names
-        .first()
-        .cloned()
-        .or_else(|| {
+    let name = |place: &Where| {
+        place.names.first().cloned().or_else(|| {
             let last = place.locations.first()?.rsplit(['/', '\\']).next()?;
             (!last.contains('*')).then(|| last.to_owned())
         })
-        .unwrap_or_else(|| adapter.id.clone())
+    };
+    let find = &adapter.find;
+    [find.on(os), &find.macos, &find.linux, &find.windows].into_iter().find_map(name).unwrap_or_else(|| adapter.id.clone())
 }
 
 type Ask<'a> = &'a (dyn Fn(&Path, &[String]) -> Option<String> + Sync);
@@ -809,9 +831,32 @@ fn clipped(text: &str, max: usize) -> String {
     format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(start, _)| start).trim_end_matches(['.', ',', ';', ':']))
 }
 
-/// One found app as a line. The short form keeps what cannot be left out: the name, the
-/// version, how it is reached and the command form.
-fn guidance_line(entry: &Entry, full: bool) -> String {
+/// How much one app's line says, least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    /// The name, the version, a mark when the command form is not proven, and the command form.
+    Bare,
+    /// How it is reached and what the placeholders stand for as well.
+    Short,
+    /// What it can do and the first caution as well.
+    Full,
+}
+
+/// One found app as a line.
+fn guidance_line(entry: &Entry, detail: Detail) -> String {
+    let full = detail == Detail::Full;
+    let version = entry.version.as_deref().map(|version| format!(" {version}")).unwrap_or_default();
+    if detail == Detail::Bare {
+        let mark = match (entry.source, entry.unverified.is_some(), entry.tried) {
+            (Source::Own, false, _) => " (own adapter)",
+            (Source::Own, true, _) => " (own adapter, unverified)",
+            (_, true, _) => " (unverified)",
+            (_, _, Tried::Ran) => "",
+            _ => " (untested)",
+        };
+        let form = entry.command.as_deref().map_or_else(|| format!("{}, no command form", entry.door.words()), |command| format!("`{command}`"));
+        return format!("\n- {}{version}{mark}: {form}", entry.name);
+    }
     let mut marks = vec![entry.door.words()];
     match (entry.source, entry.tried) {
         (Source::Own, _) => marks.push("the person's own adapter"),
@@ -822,7 +867,6 @@ fn guidance_line(entry: &Entry, full: bool) -> String {
     if entry.unverified.is_some() {
         marks.push("unverified arguments: check its help first");
     }
-    let version = entry.version.as_deref().map(|version| format!(" {version}")).unwrap_or_default();
     let mut line = format!("\n- {}{version} ({})", entry.name, marks.join(", "));
     if full {
         let mut can = String::new();
@@ -854,42 +898,58 @@ fn guidance_line(entry: &Entry, full: bool) -> String {
     line
 }
 
+/// The closing note for the apps whose lines did not fit: their names, as many as are short
+/// enough, and a count of the rest.
+fn guidance_rest(rest: &[&Entry]) -> String {
+    let mut names = String::new();
+    let mut left = rest.len();
+    for entry in rest {
+        if names.chars().count() + entry.name.chars().count() + 2 > GUIDANCE_REST_CHARS {
+            break;
+        }
+        names.push_str(&format!("{}, ", entry.name));
+        left -= 1;
+    }
+    let count = if left > 0 { format!("{left} more, ") } else { String::new() };
+    format!("\n- and {names}{count}listed under App harness in Settings.")
+}
+
 /// What an AI is told about the apps in `entries` that were found: each with its version, what
 /// it can do and its exact command form, then the rule for using one. Nothing at all when none
-/// was found. Never longer than `MAX_GUIDANCE_CHARS`: an app whose line does not fit is given
-/// its short form, and after that it is counted in a closing note.
+/// was found. Never longer than `MAX_GUIDANCE_CHARS`: every app gets its name and command form
+/// first, then details are added in the adapters' order up to `GUIDANCE_DETAIL_CHARS`. Apps whose bare
+/// lines do not fit are named or counted in a closing note.
 pub(crate) fn guidance_text(entries: &[&Entry], os: &str) -> String {
     let found: Vec<&Entry> = entries.iter().copied().filter(|entry| entry.found.is_some()).collect();
     if found.is_empty() {
         return String::new();
     }
-    let more = |left: usize| format!("\n- and {left} more, listed under App harness in Settings.");
     let quoted_path = os == "windows" && found.iter().any(|entry| entry.command.as_deref().is_some_and(|command| command.starts_with('"')));
     let rule = format!("{GUIDANCE_RULE}{}", if quoted_path { GUIDANCE_POWERSHELL } else { "" });
     let count = |text: &str| text.chars().count();
-    // Room is kept for the closing note until the last app is in.
     let room = MAX_GUIDANCE_CHARS - count(GUIDANCE_HEAD) - count(&rule);
-    let mut lines = String::new();
-    let mut left_out = 0;
-    for (index, entry) in found.iter().enumerate() {
-        // The last app needs no room kept after it; every earlier one keeps room for the note.
-        let reserve = if index + 1 < found.len() { count(&more(found.len())) } else { 0 };
-        let used = count(&lines) + reserve;
-        let line = [guidance_line(entry, true), guidance_line(entry, false)].into_iter().find(|line| used + count(line) <= room);
-        match line.filter(|_| left_out == 0) {
-            Some(line) => lines.push_str(&line),
-            // Once one app is left out the rest are too, so the list stays in the adapters' order.
-            None => left_out += 1,
+    let mut lines: Vec<String> = found.iter().map(|entry| guidance_line(entry, Detail::Bare)).collect();
+    let mut used: usize = lines.iter().map(|line| count(line)).sum();
+    let mut note = String::new();
+    // The last apps in the adapters' order are the ones that give way.
+    while used + count(&note) > room {
+        let Some(line) = lines.pop() else { break };
+        used -= count(&line);
+        note = guidance_rest(&found[lines.len()..]);
+    }
+    used += count(&note);
+    let detailed = GUIDANCE_DETAIL_CHARS - count(GUIDANCE_HEAD) - count(&rule);
+    for detail in [Detail::Short, Detail::Full] {
+        for (line, entry) in lines.iter_mut().zip(&found) {
+            let longer = guidance_line(entry, detail);
+            let after = used - count(line) + count(&longer);
+            if after <= detailed {
+                used = after;
+                *line = longer;
+            }
         }
     }
-    if left_out == found.len() {
-        // Not one line fits, which only an adapter written to be huge can cause: say where to look.
-        return format!("{GUIDANCE_HEAD}{}{rule}", more(left_out));
-    }
-    if left_out > 0 {
-        lines.push_str(&more(left_out));
-    }
-    format!("{GUIDANCE_HEAD}{lines}{rule}")
+    format!("{GUIDANCE_HEAD}{}{note}{rule}", lines.concat())
 }
 
 /// Whether an AI with this access and project folder is told about the apps. It needs a project

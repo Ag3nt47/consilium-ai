@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A test clip for the MLT adapter: two seconds, blue fading to orange, with a quiet tone.
+
+       melt melt-title.mlt -consumer avformat:harness_title.mp4
+
+     A project saved by Kdenlive or Shotcut is the same kind of file. -->
+<mlt>
+  <profile description="640x360 at 25 frames a second" width="640" height="360" progressive="1"
+           sample_aspect_num="1" sample_aspect_den="1" display_aspect_num="16" display_aspect_den="9"
+           frame_rate_num="25" frame_rate_den="1" colorspace="709"/>
+  <producer id="blue" in="0" out="49">
+    <property name="mlt_service">color</property>
+    <property name="resource">#204080</property>
+  </producer>
+  <producer id="orange" in="0" out="49">
+    <property name="mlt_service">color</property>
+    <property name="resource">#e08020</property>
+  </producer>
+  <producer id="hum" in="0" out="49">
+    <property name="mlt_service">tone</property>
+    <property name="frequency">440</property>
+    <property name="level">-20</property>
+  </producer>
+  <tractor id="clip" in="0" out="49">
+    <track producer="blue"/>
+    <track producer="orange"/>
+    <track producer="hum"/>
+    <transition in="0" out="49">
+      <property name="mlt_service">luma</property>
+      <property name="a_track">0</property>
+      <property name="b_track">1</property>
+    </transition>
+    <transition in="0" out="49">
+      <property name="mlt_service">mix</property>
+      <property name="a_track">0</property>
+      <property name="b_track">2</property>
+      <property name="start">1</property>
+    </transition>
+  </tractor>
+</mlt>

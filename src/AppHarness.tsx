@@ -78,8 +78,8 @@ export default function AppHarness() {
     <details className="small app-harness">
       <summary>App harness</summary>
       <p className="muted small">
-        Apps the AIs can drive on this computer, such as Blender, ffmpeg, Godot, Unreal Engine, Unity and DaVinci Resolve. Each has
-        an adapter: a small description of how to find the app, what it can do, the command that hands it a script, how the result
+        Apps the AIs can drive on this computer, such as Blender, ffmpeg, Unreal Engine, FreeCAD, GIMP and Inkscape. Each has an
+        adapter: a small description of how to find the app, what it can do, the command that hands it a script, how the result
         comes back and what to know before approving. An adapter runs nothing by itself. An AI writes its script to a file in the
         project folder and puts the command in a command box, which you approve like any other. Consilium only looks for the apps,
         and asks a built-in app its version; it never starts a program that one of your own adapter files names.

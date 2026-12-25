@@ -846,7 +846,7 @@ function demoHarness(): HarnessView {
   const rule = "\nTo drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 10 minutes. An app not listed is not installed.";
   const blender = "/Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 1 --python {script}";
   const ffmpeg = "/opt/homebrew/bin/ffmpeg -hide_banner -nostdin -n -i {input} {output}";
-  const inkscape = "/Applications/Inkscape.app/Contents/MacOS/inkscape {input} --export-filename={output}";
+  const graphviz = "/opt/homebrew/bin/dot -Tsvg {input} -o {output}";
   return {
     folder: "~/Library/Application Support/io.github.ag3nt47.consilium/app-harness",
     scanned_at: Date.now() - 4 * 60_000,
@@ -905,12 +905,20 @@ function demoHarness(): HarnessView {
         unverified: null, tried: "not-run",
       },
       {
-        id: "inkscape", name: "Inkscape", door: "command-line", source: "own",
-        found: "/Applications/Inkscape.app/Contents/MacOS/inkscape", version: null, version_from: null,
-        can: ["turn an SVG drawing into a PNG or PDF", "convert between vector formats"],
-        command: inkscape, script: "there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format",
-        result: "The file named as {output}. Warnings are in the command output.",
-        cautions: ["An export replaces a file that already has the output's name.", "A drawing with thousands of shapes can take a minute or more."],
+        id: "freecad", name: "FreeCAD", door: "scripting", source: "built-in", found: null, version: null, version_from: null,
+        can: ["build parametric parts", "export STEP, STL and other CAD files", "measure and check shapes"],
+        command: "freecadcmd {script}", script: "{script} is a Python file that uses FreeCAD and Part, with no __main__ check: FreeCAD imports it",
+        result: "The files the script writes and what it prints, in the command output.",
+        cautions: ["FreeCAD ends with exit code 0 even when the script fails, unless the script calls sys.exit(1)."],
+        unverified: null, tried: "ran",
+      },
+      {
+        id: "graphviz", name: "Graphviz", door: "command-line", source: "own",
+        found: "/opt/homebrew/bin/dot", version: null, version_from: null,
+        can: ["draw a diagram from a text description", "lay out boxes and arrows by itself"],
+        command: graphviz, script: "{input} is a .dot text file and {output} the drawing; -Tpng or -Tpdf in place of -Tsvg picks another format",
+        result: "The file named as {output}. Mistakes in the text are in the command output with their line number.",
+        cautions: ["A drawing replaces a file that already has the output's name.", "A diagram with thousands of boxes can take minutes."],
         unverified: null, tried: "not-run",
       },
     ],
@@ -919,7 +927,7 @@ function demoHarness(): HarnessView {
       "\n\nApps on this computer you can drive:",
       `\n- Blender 4.2.1 (scripting, command line untested): import and export models; build scenes; render stills and animation. \`${blender}\`; {script} is a Python file that uses bpy. Caution: A render can take minutes and use the whole graphics card.`,
       `\n- ffmpeg 7.1 (command line): convert and compress media; cut, join and resize; pull out frames or sound. \`${ffmpeg}\`; no script: an option goes before the path it applies to. Caution: A long encode can use every processor core.`,
-      `\n- Inkscape (command line, the person's own adapter): turn an SVG drawing into a PNG or PDF; convert between vector formats. \`${inkscape}\`; there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format. Caution: An export replaces a file that already has the output's name.`,
+      `\n- Graphviz (command line, the person's own adapter): draw a diagram from a text description; lay out boxes and arrows by itself. \`${graphviz}\`; {input} is a .dot text file and {output} the drawing; -Tpng or -Tpdf in place of -Tsvg picks another format. Caution: A drawing replaces a file that already has the output's name.`,
       rule,
     ].join(""),
   };
