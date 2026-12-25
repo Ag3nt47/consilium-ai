@@ -87,16 +87,8 @@ impl BridgeConfig {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("cannot serialize messaging config: {e}"))?;
-        std::fs::write(path, json)
-            .map_err(|e| format!("cannot write messaging config {}: {e}", path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            let _ = std::fs::set_permissions(path, perms);
-        }
-        Ok(())
+        crate::link::write_private(path, json.as_bytes())
+            .map_err(|e| format!("cannot write messaging config {}: {e}", path.display()))
     }
 
     /// Validates that the endpoint is strictly bound to local loopback (or local unix socket).

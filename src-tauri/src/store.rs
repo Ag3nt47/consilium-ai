@@ -507,7 +507,7 @@ impl Store {
     /// A conversation's message log as written, for a cheap look before it is parsed (`search`).
     pub(crate) fn raw_log(&self, id: &str) -> Option<String> {
         Self::check(id).ok()?;
-        fs::read_to_string(self.log_path(id)).ok()
+        crate::saved::log_text(&self.log_path(id)).ok()
     }
 
     /// Where a conversation's message log is kept, to notice when it changes (`file_cache`).
@@ -883,7 +883,7 @@ impl Store {
     /// A peer recovery must not infer absence from an unreadable matching record.
     pub(crate) fn has_peer_source(&self, id: &str, source: &str) -> Result<bool, String> {
         Self::check(id)?;
-        let data = match fs::read_to_string(self.log_path(id)) {
+        let data = match crate::saved::log_text(&self.log_path(id)) {
             Ok(data) => data,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(format!("Could not read the conversation log: {error}")),
@@ -977,7 +977,8 @@ impl Store {
         if event.sender != "human" || event.kind != "message" {
             return Err("Only your own messages can be deleted.".into());
         }
-        let mut retracted = self.retracted(id);
+        // An unreadable list is not an empty one: saving over it would bring back every message in it.
+        let mut retracted = self.retracted_checked(id)?;
         retracted.insert(event.id.clone());
         let bytes = serde_json::to_vec(&retracted).map_err(|error| error.to_string())?;
         write_atomic(&self.retracted_path(id), &bytes).map_err(|error| error.to_string())?;
@@ -1395,11 +1396,6 @@ impl Store {
         if !self.conversation_exists(id) {
             return Err("no such conversation".into());
         }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.log_path(id))
-            .map_err(|e| e.to_string())?;
         // Another process may have appended since this one last looked, so the last sequence
         // number is read under the lock, from the file itself.
         let last = last_seq(&self.log_path(id));
@@ -1424,11 +1420,8 @@ impl Store {
             trigger: context.trigger,
             signal_group: context.signal_group,
         };
-        let mut line = serde_json::to_string(&event).map_err(|e| e.to_string())?;
-        line.push('\n');
-        f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_data().map_err(|e| e.to_string())?;
-        drop(f);
+        let line = serde_json::to_vec(&event).map_err(|e| e.to_string())?;
+        crate::saved::append_line(&self.log_path(id), &line).map_err(|e| format!("The message could not be saved: {e}"))?;
         if let Ok(mut meta) = self.meta_locked(id) {
             meta.updated = meta.updated.max(event.ts);
             if meta.title == "New conversation" && sender == "human" {
@@ -1476,34 +1469,32 @@ fn read_events(path: &Path) -> Vec<Event> {
 }
 
 /// Every entry of the log at `path`, and the mark of where its whole lines end. A log that
-/// cannot be read, or is not all text, has no entries and no mark.
+/// cannot be read has no entries and no mark; a damaged line costs only itself.
 fn read_marked(path: &Path) -> (Vec<Event>, Option<LogMark>) {
-    let Ok(data) = fs::read_to_string(path) else { return (vec![], None) };
+    let Ok(data) = fs::read(path) else { return (vec![], None) };
     let events = events_in(&data);
-    let end = complete_len(data.as_bytes());
+    let end = complete_len(&data);
     let mark = LogMark {
         end: end as u64,
         newest: events.iter().map(|event| event.seq).max().unwrap_or(0),
-        before: data.as_bytes()[end.saturating_sub(MARK_GUARD)..end].to_vec(),
+        before: data[end.saturating_sub(MARK_GUARD)..end].to_vec(),
     };
     (events, Some(mark))
 }
 
 /// The entries in the lines added to the log at `path` since `mark`, and the mark after them.
 /// None when the log is not the marked one with lines added, and so has to be read whole:
-/// it is shorter than the mark, the bytes before the mark are not the ones kept, or what was
-/// added is not text. That last case is left to the whole read, which then reads nothing, as
-/// it does when a character at the end of the log is only half written.
+/// it is shorter than the mark, or the bytes before the mark are not the ones kept.
 fn read_added(path: &Path, mark: &LogMark) -> Option<(Vec<Event>, Option<LogMark>)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(mark.end - mark.before.len() as u64)).ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
-    let added = std::str::from_utf8(bytes.strip_prefix(mark.before.as_slice())?).ok()?;
+    let added = bytes.strip_prefix(mark.before.as_slice())?;
     let events = events_in(added);
     // Only whole lines move the mark. A line still being written is read again next time.
-    let whole = complete_len(added.as_bytes());
+    let whole = complete_len(added);
     let read = mark.before.len() + whole;
     let next = LogMark {
         end: mark.end + whole as u64,
@@ -1513,9 +1504,10 @@ fn read_added(path: &Path, mark: &LogMark) -> Option<(Vec<Event>, Option<LogMark
     Some((events, Some(next)))
 }
 
-fn events_in(data: &str) -> Vec<Event> {
-    complete_event_lines(data)
-        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+fn events_in(data: &[u8]) -> Vec<Event> {
+    data[..complete_len(data)]
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Event>(line).ok())
         .collect()
 }
 

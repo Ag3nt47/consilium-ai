@@ -1371,7 +1371,8 @@ impl Engine {
         let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let events = self.store.load(conv).unwrap_or_default();
         let events = crate::autocontinue::local_events(&events, members);
-        let mut whole = crate::tasks::load(self.store.dir(), conv);
+        // Nothing is asked about a board that cannot be read; the next turn looks again.
+        let Ok(mut whole) = crate::tasks::load_checked(self.store.dir()) else { return false };
         crate::tasks::localize(&mut whole, &prompt::here_slug(), None);
         if !crate::completion_audit::due(&events, &whole, crate::peer_sync::is_mirror(conv)) {
             return false;

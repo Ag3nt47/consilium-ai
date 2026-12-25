@@ -196,9 +196,9 @@ fn settings() -> Settings {
 
 fn change_settings(change: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let _guard = SETTINGS.lock().map_err(|_| "Voice settings unavailable.")?;
-    let mut prefs = settings();
-    change(&mut prefs);
     let path = settings_path()?;
+    let mut prefs = crate::saved::read_to_change(&path)?;
+    change(&mut prefs);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Create voice settings folder: {e}"))?;

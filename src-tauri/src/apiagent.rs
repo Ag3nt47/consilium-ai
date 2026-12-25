@@ -74,10 +74,12 @@ pub fn init(path: PathBuf) {
 }
 
 fn load() -> HashMap<String, Entry> {
-    PATH.get()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    PATH.get().map(|path| crate::saved::read_to_show(path)).unwrap_or_default()
+}
+
+/// The keys as saved, for a change that is written back: an unreadable file is not an empty one.
+fn load_to_change() -> Result<HashMap<String, Entry>, String> {
+    crate::saved::read_to_change(PATH.get().ok_or("key storage isn't ready")?)
 }
 
 fn save(all: &HashMap<String, Entry>) -> Result<(), String> {
@@ -85,22 +87,7 @@ fn save(all: &HashMap<String, Entry>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_string_pretty(all).map_err(|e| e.to_string())?;
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    crate::link::write_private(path, &serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?)
 }
 
 fn key(agent: &str, provider: &Provider) -> Option<String> {
@@ -132,7 +119,7 @@ pub fn set_key(agent: &str, value: &str) -> Result<(), String> {
         return Err("that doesn't look like an API key".into());
     }
     let _g = LOCK.lock().unwrap();
-    let mut all = load();
+    let mut all = load_to_change()?;
     if value.is_empty() {
         all.remove(agent);
     } else {
@@ -158,7 +145,7 @@ pub(crate) fn set_voice_key(engine: &str, key: &str) -> Result<(), String> {
 
 pub(crate) fn set_azure_speech_config(config: Option<(String, String)>) -> Result<(), String> {
     let _guard = LOCK.lock().unwrap();
-    let mut all = load();
+    let mut all = load_to_change()?;
     match config {
         Some((region, key)) => {
             all.insert(AZURE_SPEECH.to_string(), Entry { key, region: Some(region), ..Entry::default() });
@@ -172,7 +159,7 @@ pub(crate) fn set_azure_speech_config(config: Option<(String, String)>) -> Resul
 
 fn remember_model(agent: &str, model: &str) {
     let _g = LOCK.lock().unwrap();
-    let mut all = load();
+    let Ok(mut all) = load_to_change() else { return };
     // A key from the environment has no entry; don't create one holding an empty key.
     if let Some(e) = all.get_mut(agent) {
         if e.model.as_deref() != Some(model) {

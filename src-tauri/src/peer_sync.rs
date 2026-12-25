@@ -281,6 +281,8 @@ pub struct Sync {
     /// Last durable `mirrors.json` bytes. Reconciliation revisits unchanged checkpoints often;
     /// comparing in memory prevents a full rewrite (and Defender scan) for those no-op saves.
     mirror_snapshot: Mutex<Vec<u8>>,
+    /// Why the mirrors could not be read. Until then nothing is filed or saved (`read_mirrors`).
+    unreadable: Option<String>,
     mirrors: Mutex<Mirrors>,
     /// Identity reads serve synchronous UI requests and must not wait for history filing,
     /// attachment work or durable writes performed under `mirrors`.
@@ -741,12 +743,12 @@ type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
         let path = link_dir.join("mirrors.json");
-        let (mirrors, mirror_snapshot) = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(mirrors) => (mirrors, bytes),
-                Err(_) => (Mirrors::default(), Vec::new()),
-            },
-            Err(_) => (Mirrors::default(), Vec::new()),
+        let (mirrors, mirror_snapshot, unreadable) = match read_mirrors(&path) {
+            Ok((mirrors, bytes)) => (mirrors, bytes, None),
+            Err(why) => {
+                crate::saved::problem(&path, &why);
+                (Mirrors::default(), Vec::new(), Some(why))
+            }
         };
         let mirror_origins = mirrors.map.iter().map(|(key, local)| {
             // Even an unreadable legacy origin remains a mirror/tombstone, just as map.values()
@@ -759,6 +761,7 @@ impl Sync {
             lan_notes: crate::lan_notes::Inbox::open(link_dir),
             path,
             mirror_snapshot: Mutex::new(mirror_snapshot),
+            unreadable,
             mirrors: Mutex::new(mirrors),
             mirror_origins: RwLock::new(mirror_origins),
             recent: Mutex::new((HashSet::new(), VecDeque::new())),
@@ -3441,6 +3444,7 @@ impl Sync {
     /// Files a received chat packet in its mirror conversation. Returns the new event, if any.
     /// `computer` is the sending computer's name.
     pub fn file(&self, packet: &PeerPacket, computer: &str) -> Result<Option<Event>, String> {
+        if let Some(why) = &self.unreadable { return Err(why.clone()); }
         if packet.kind != PacketKind::Chat {
             return Ok(None);
         }
@@ -3880,14 +3884,31 @@ impl Sync {
         Ok(false)
     }
     fn save(&self, m: &Mirrors) -> Result<(), String> {
+        if let Some(why) = &self.unreadable { return Err(why.clone()); }
         let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
         let mut snapshot = self.mirror_snapshot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if *snapshot == bytes { return Ok(()); }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-        crate::store::replace_file(&tmp, &self.path).map_err(|e| e.to_string())?;
+        crate::store::write_atomic(&self.path, &bytes).map_err(|e| e.to_string())?;
         *snapshot = bytes;
         Ok(())
+    }
+}
+
+/// The record of which conversation here belongs to which one on a linked computer. Starting it
+/// anew would file every shared conversation a second time, so when it cannot be read nothing is
+/// filed or saved, and the person is told why.
+fn read_mirrors(path: &Path) -> Result<(Mirrors, Vec<u8>), String> {
+    let mut tries = 0;
+    loop {
+        let failed = |why: &str| format!("Sync with linked computers is paused: {} {why} It was left as it is. Restart Consilium to try again.", path.display());
+        match std::fs::read(path) {
+            Ok(bytes) => return serde_json::from_slice(&bytes).map(|mirrors| (mirrors, bytes))
+                .map_err(|_| failed("is damaged, or was saved by a later version.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Mirrors::default(), Vec::new())),
+            // Another program can hold the file for a moment, a virus scanner for one.
+            Err(_) if tries < 10 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(50)); }
+            Err(error) => return Err(failed(&format!("could not be read ({}).", error.kind()))),
+        }
     }
 }
 
@@ -4814,6 +4835,13 @@ pub fn receive(packet: &PeerPacket) -> Result<Option<Event>, String> {
     let Some((sync, link)) = SYNC.get().zip(crate::link_handle()) else { return Ok(None) };
     wait_for_replay();
     let result = file_received(sync, link, packet);
+    if let Err(error) = &result {
+        eprintln!("[consilium] not filed ({}): {error}", packet.id);
+        // Told once in a run and without the reason, which can quote what was sent.
+        if packet.kind == PacketKind::Chat && !is_pair_bound_control(packet) && sync.unreadable.is_none() {
+            crate::saved::problem(&sync.path, "A message from a linked computer could not be added to its conversation. It is kept, and tried again when Consilium next starts.");
+        }
+    }
     // Retry failed durable cleanup and review revocation writes. Invalid/stale controls are
     // terminal; ordinary chat and renewable review intents keep their existing replay behavior.
     if crate::conversation_cleanup::is_control(packet) || (packet.kind == PacketKind::Chat
@@ -5005,6 +5033,18 @@ mod tests {
         assert!(workspace_relative("folder/notes.md").is_some());
     }
 
+    /// Makes every save of `path` fail, on any system, until the returned function is called: a
+    /// file cannot take a folder's place.
+    fn block_saving(path: &Path) -> impl FnOnce() + use<> {
+        let (path, held) = (path.to_path_buf(), path.with_extension("held"));
+        std::fs::rename(&path, &held).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        move || {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&held, &path).unwrap();
+        }
+    }
+
     #[test]
     fn unchanged_mirror_state_does_not_rewrite_its_snapshot() {
         let root = std::env::temp_dir().join(format!("peer-mirror-save-cache-{}", uuid::Uuid::new_v4()));
@@ -5014,8 +5054,7 @@ mod tests {
             mirrors.filed.insert("first".into());
             sync.save(&mirrors).unwrap();
         }
-        let blocker = sync.path.with_extension("json.tmp");
-        std::fs::create_dir(&blocker).unwrap();
+        let blocked = block_saving(&sync.path);
         {
             let mirrors = sync.mirrors.lock().unwrap();
             sync.save(&mirrors).expect("an unchanged snapshot must not touch the filesystem");
@@ -5025,7 +5064,7 @@ mod tests {
             mirrors.filed.insert("second".into());
             assert!(sync.save(&mirrors).is_err(), "a changed snapshot still performs a durable write");
         }
-        std::fs::remove_dir(&blocker).unwrap();
+        blocked();
         {
             let mirrors = sync.mirrors.lock().unwrap();
             sync.save(&mirrors).unwrap();
@@ -6981,11 +7020,10 @@ mod tests {
         let revoke = owner.owner_review_revoke_packet(&conv, "node-source", now + 1).unwrap();
         let revoke_packet = packet("node-owner", "revoke", revoke.clone());
         assert!(is_pair_bound_control(&revoke_packet));
-        let fault = origin.path.with_extension("json.tmp");
-        std::fs::create_dir(&fault).unwrap();
+        let fault = block_saving(&origin.path);
         assert!(origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke.clone()).unwrap(), "fixture-pair").is_err());
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty(), "a failed write must not restore live authority");
-        std::fs::remove_dir(&fault).unwrap();
+        fault();
         origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke).unwrap(), "fixture-pair").unwrap();
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
         let reopened = Sync::new(origin.store.clone(), &source_dir);

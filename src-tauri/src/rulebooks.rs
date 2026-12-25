@@ -188,7 +188,11 @@ fn file(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn load_state(dir: &Path) -> State {
-    std::fs::read_to_string(dir.join(STATE_FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    crate::saved::read_to_show(&dir.join(STATE_FILE))
+}
+
+fn state_to_change(dir: &Path) -> Result<State, String> {
+    crate::saved::read_to_change(&dir.join(STATE_FILE))
 }
 
 fn save_state(dir: &Path, state: &State) -> Result<(), String> {
@@ -202,7 +206,7 @@ fn write(dir: &Path, name: &str, text: &str) -> Result<(), String> {
 
 fn seed(dir: &Path) {
     let _guard = lock();
-    let mut state = load_state(dir);
+    let Ok(mut state) = state_to_change(dir) else { return };
     // A previous preview may have an explicit Qwen reliability opt-out. Preserve it on the
     // first generic seed without deleting or overwriting any older custom rule-book file.
     let mut changed = !file(dir, LOCAL_RELIABILITY).is_file()
@@ -411,7 +415,7 @@ pub fn save(dir: &Path, name: &str, text: &str, by: &str) -> Result<Book, String
         return Err(format!("A rule book can be at most {MAX_TEXT_CHARS} characters. Split it into two."));
     }
     let _guard = lock();
-    let mut state = load_state(dir);
+    let mut state = state_to_change(dir)?;
     let existing = names_on_disk(dir);
     if !existing.iter().any(|existing| existing == name) && existing.len() >= MAX_BOOKS {
         return Err(format!("There are already {MAX_BOOKS} rule books. Delete one first."));
@@ -428,7 +432,7 @@ pub fn save(dir: &Path, name: &str, text: &str, by: &str) -> Result<Book, String
 pub fn restore(dir: &Path, name: &str) -> Result<Book, String> {
     let text = shipped(name).ok_or_else(|| format!("{name} did not ship with Consilium, so there is nothing to restore."))?;
     let _guard = lock();
-    let mut state = load_state(dir);
+    let mut state = state_to_change(dir)?;
     write(dir, name, text)?;
     state.shipped.insert(name.to_string(), digest(text));
     state.seen.insert(name.to_string(), digest(text));
@@ -447,7 +451,7 @@ pub fn delete(dir: &Path, name: &str) -> Result<(), String> {
     }
     let _guard = lock();
     std::fs::remove_file(file(dir, name)).map_err(|_| format!("There is no rule book named {name}."))?;
-    let mut state = load_state(dir);
+    let mut state = state_to_change(dir)?;
     state.off.remove(name);
     state.seen.remove(name);
     state.changed_by.remove(name);
@@ -462,7 +466,7 @@ pub fn set_on(dir: &Path, name: &str, on: bool) -> Result<(), String> {
         return Err(format!("There is no rule book named {name}."));
     }
     let _guard = lock();
-    let mut state = load_state(dir);
+    let mut state = state_to_change(dir)?;
     if on {
         state.off.remove(name);
     } else {
@@ -473,14 +477,14 @@ pub fn set_on(dir: &Path, name: &str, on: bool) -> Result<(), String> {
 
 pub fn set_audience(dir: &Path, audience: Audience) -> Result<(), String> {
     let _guard = lock();
-    let mut state = load_state(dir);
+    let mut state = state_to_change(dir)?;
     state.audience = audience;
     save_state(dir, &state)
 }
 
 pub fn set_depth(dir: &Path, depth: Depth) -> Result<(), String> {
     let _guard = lock();
-    let mut state = load_state(dir);
+    let mut state = state_to_change(dir)?;
     state.depth = depth;
     save_state(dir, &state)
 }
@@ -490,7 +494,7 @@ pub fn set_depth(dir: &Path, depth: Depth) -> Result<(), String> {
 /// reported once.
 pub fn changed_on_disk(dir: &Path) -> Vec<String> {
     let _guard = lock();
-    let mut state = load_state(dir);
+    let Ok(mut state) = state_to_change(dir) else { return Vec::new() };
     let mut changed = Vec::new();
     let names = names_on_disk(dir);
     for name in &names {
@@ -515,7 +519,7 @@ pub fn changed_on_disk(dir: &Path) -> Vec<String> {
 
 fn note_changed_by(dir: &Path, names: &[String], by: &str) {
     let _guard = lock();
-    let mut state = load_state(dir);
+    let Ok(mut state) = state_to_change(dir) else { return };
     for name in names.iter().filter(|name| !name.ends_with(" (removed)")) {
         state.changed_by.insert(name.clone(), by.to_string());
     }

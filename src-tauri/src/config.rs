@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::saved::Fault;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
@@ -195,29 +197,42 @@ impl Default for Council {
 pub struct Config {
     path: PathBuf,
     council: Mutex<Council>,
+    /// Why the last look at the file gave nothing. The settings in memory are then not the saved ones.
+    fault: Mutex<Option<Fault>>,
 }
 
 impl Config {
     pub fn load(path: PathBuf) -> Self {
-        let council = Self::read(&path).unwrap_or_default();
-        Config { path, council: Mutex::new(council) }
+        let config = Config { path, council: Mutex::default(), fault: Mutex::default() };
+        drop(config.current());
+        config
     }
 
-    fn read(path: &std::path::Path) -> Option<Council> {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Council>(&s).ok()).map(|mut c| {
+    fn read(path: &std::path::Path) -> Result<Option<Council>, Fault> {
+        Ok(crate::saved::read_json::<Council>(path)?.map(|mut c| {
             c.members.retain(|m| crate::agents::by_id(m).is_some());
             c.members.dedup();
             c
-        })
+        }))
     }
 
     /// The settings as saved, re-read each time, so a change made in the app shows up in the
     /// terminal command and the other way round. (Kept in memory too, for when the file can't be read.)
     fn current(&self) -> std::sync::MutexGuard<'_, Council> {
         let mut c = self.council.lock().unwrap();
-        if let Some(saved) = Self::read(&self.path) {
-            *c = saved;
-        }
+        let mut last = self.fault.lock().unwrap();
+        *last = match Self::read(&self.path) {
+            Ok(saved) => {
+                if let Some(saved) = saved { *c = saved; }
+                // A file that was set aside stays reported; one that was only busy is over.
+                if matches!(*last, Some(Fault::Unavailable(_))) { crate::saved::settled(&self.path); }
+                None
+            }
+            Err(fault) => {
+                crate::saved::problem(&self.path, &format!("{} Consilium goes on with the settings it last read, or its defaults.", fault.of(&self.path)));
+                Some(fault)
+            }
+        };
         c
     }
 
@@ -344,6 +359,12 @@ impl Config {
     }
 
     fn save(&self, c: &Council) -> Result<(), String> {
+        // `c` was made from what `current` last read, which may not be what is in the file.
+        match *self.fault.lock().unwrap() {
+            Some(Fault::NotUnderstood) => crate::saved::keep_aside(&self.path)?,
+            Some(fault) => return Err(fault.of(&self.path)),
+            None => {}
+        }
         let data = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
         crate::store::write_atomic(&self.path, &data).map_err(|e| e.to_string())
     }

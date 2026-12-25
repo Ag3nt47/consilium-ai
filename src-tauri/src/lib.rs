@@ -108,6 +108,7 @@ mod repo;
 mod runcmd;
 mod search;
 mod mission;
+mod saved;
 mod redact;
 mod restore;
 mod resume;
@@ -2824,7 +2825,7 @@ fn messaging_config() -> Result<bridge::SetupView, String> {
 #[tauri::command]
 fn messaging_save(change: bridge::SetupChange) -> Result<bridge::SetupView, String> {
     let path = bridge::config_path(None);
-    let current = bridge::BridgeConfig::load(&path).unwrap_or_default();
+    let current: bridge::BridgeConfig = saved::read_to_change(&path)?;
     let next = bridge::apply_change(&current, change)?;
     next.save(&path)?;
     Ok(bridge::view(&next, &path))

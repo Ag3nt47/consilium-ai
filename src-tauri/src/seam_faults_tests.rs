@@ -140,14 +140,62 @@ fn s9_deleting_a_message_never_brings_back_another() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// S11: the AIs a person stopped, when the list of them cannot be read.
+/// S11: the AIs a person stopped, when the list of them cannot be read. Another can still be
+/// stopped, and the old list is not lost.
 #[test]
-fn s11_an_unreadable_list_of_stopped_ais_is_not_rewritten() {
+fn s11_an_unreadable_list_of_stopped_ais_is_kept() {
     let dir = temp("switched");
     let path = dir.join("switched-off.json");
     std::fs::write(&path, b"{\"chat\":[\"gpt\"").unwrap();
-    assert!(crate::switched::set(&dir, "chat", "claude", false).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), b"{\"chat\":[\"gpt\"");
+    assert_eq!(crate::switched::set(&dir, "chat", "claude", false).unwrap(), ["claude"]);
+    assert_eq!(std::fs::read(dir.join("switched-off.json.unreadable")).unwrap(), b"{\"chat\":[\"gpt\"");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// S4: settings that cannot be read for a moment. Nothing replaces them, and they are back after.
+#[test]
+fn s4_busy_settings_are_not_replaced() {
+    let dir = temp("busy-settings");
+    let path = dir.join("council.json");
+    std::fs::write(&path, br#"{"members":["gpt"],"default_access":"own"}"#).unwrap();
+    let config = crate::config::Config::load(path.clone());
+    let held = dir.join("held");
+    std::fs::rename(&path, &held).unwrap();
+    std::fs::create_dir(&path).unwrap(); // cannot be read as a file on any system
+    assert!(config.set_default_access(crate::config::Access::Chat).is_err());
+    assert_eq!(config.get().default_access, crate::config::Access::Own, "goes on with what it last read");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&held, &path).unwrap();
+    assert_eq!(config.get().default_access, crate::config::Access::Own);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// S3: which conversation belongs to which is not started anew, and nothing is filed twice.
+#[test]
+fn s3_unreadable_mirrors_pause_sync_and_are_kept() {
+    let dir = temp("mirrors");
+    let path = dir.join("mirrors.json");
+    std::fs::write(&path, b"{\"map\":{\"node/").unwrap();
+    let sync = crate::peer_sync::Sync::new(std::sync::Arc::new(Store::new(dir.join("chats")).unwrap()), &dir);
+    let packet = crate::peer_protocol::PeerPacket::signed("mac-host", 1_800_000_000_000, crate::peer_protocol::PacketKind::Chat, 1, json!({"text": "hello"}), &[7u8; 32]).unwrap();
+    let refused = sync.file(&packet, "Mac").unwrap_err();
+    assert!(refused.contains("paused"), "{refused}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"{\"map\":{\"node/");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// S14: a board that cannot be read is not a board without tasks.
+#[test]
+fn s14_an_unreadable_board_is_an_error_where_it_decides() {
+    let dir = temp("board");
+    let store = Store::new(dir.clone()).unwrap();
+    crate::tasks::load(store.dir(), "");
+    let made = files(&dir);
+    for file in made.iter().filter(|file| file.extension().is_some_and(|kind| kind == "json")) {
+        std::fs::write(file, b"{\"tasks\":[{\"id\"").unwrap();
+    }
+    std::fs::write(crate::tasks::path(store.dir(), ""), b"{\"tasks\":[{\"id\"").unwrap();
+    assert!(crate::tasks::load_checked(store.dir()).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
