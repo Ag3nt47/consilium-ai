@@ -37,7 +37,7 @@ This document establishes the canonical operating rules for AI assistants (Gemin
 2. **Repository Configuration Integrity**:
    - Never alter repository-level git configuration flags (e.g., `git config core.bare true`).
    - Clean up completed worktrees with `git worktree remove` once their branch is merged or pushed.
-   - `npm run clean:long-run` does this for every finished worktree at once: it removes only worktrees with no uncommitted or untracked files whose commits are all on the default branch and that were unused for a day, and it keeps their branches. Run `npm run health` first to see what has built up. Commit or push work you want kept; an unmerged or uncommitted worktree is never removed.
+   - `npm run clean:long-run` does this for every finished worktree at once: it removes only worktrees with no uncommitted or untracked files, and no ignored ones that a build would not make again (such as `.env`), whose commits are all on the default branch and that were unused for a day, and it keeps their branches. Run `npm run health` first to see what has built up. Commit or push work you want kept; an unmerged or uncommitted worktree is never removed.
    - Delete a worktree's `src-tauri/target` when you finish building in it. Four forgotten build caches once held 14 GB and left the Mac with 5 GB free.
 
 ---
