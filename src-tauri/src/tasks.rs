@@ -312,6 +312,47 @@ pub(crate) fn retain_numbered_ops(ops: &mut Vec<Op>, scope: &HashSet<u32>) -> us
     before - ops.len()
 }
 
+/// Local models pick up only light work by themselves. A task the human named by number, or one
+/// the model already owns, is exempt. Effort changes and handing normal work to a local AI are held too,
+/// since either would get around the limit.
+pub(crate) fn retain_light_ops(ops: &mut Vec<Op>, board: &Board, who: &str, named: &HashSet<u32>) -> usize {
+    retain_light_ops_with(ops, board, who, named, is_local_owner)
+}
+
+/// Includes local AIs on linked computers, whose names carry a computer suffix.
+fn is_local_owner(id: &str) -> bool {
+    match crate::agents::by_id(id) {
+        Some(agent) => crate::agents::is_local(agent),
+        None => split_remote(id).is_some_and(|(agent, _)| crate::agents::is_local_id(agent)),
+    }
+}
+
+fn retain_light_ops_with(
+    ops: &mut Vec<Op>, board: &Board, who: &str, named: &HashSet<u32>, local_owner: impl Fn(&str) -> bool,
+) -> usize {
+    let before = ops.len();
+    let task = |reference: &str| board.find(reference).map(|index| &board.tasks[index]);
+    let assigned = |task: &Task| named.contains(&task.id) || task.owner.as_deref() == Some(who);
+    let is_self = |name: &str| name.trim().trim_start_matches('@').to_lowercase() == who;
+    let is_local = |name: &str| {
+        let id = name.trim().trim_start_matches('@').to_lowercase();
+        id == who || local_owner(&id)
+    };
+    ops.retain(|op| match op {
+        Op::Add { owner, .. } => owner.as_deref().is_none_or(|owner| !is_local(owner)),
+        // Blocking or finishing an unowned task also makes the sender its owner.
+        Op::Take { task: reference } | Op::Done { task: reference } | Op::Block { task: reference, .. } => task(reference).is_some_and(|t| t.effort == Effort::Light || assigned(t)),
+        Op::Hand { task: reference, to } => {
+            !is_local(to) || task(reference).is_some_and(|t| {
+                t.effort == Effort::Light || named.contains(&t.id) || (is_self(to) && assigned(t))
+            })
+        }
+        Op::Effort { task: reference, .. } => task(reference).is_some_and(|t| named.contains(&t.id)),
+        _ => true,
+    });
+    before - ops.len()
+}
+
 pub fn path(conversations: &Path, _conversation: &str) -> PathBuf {
     conversations.join(NETWORK_BOARD_FILE)
 }
@@ -2287,6 +2328,60 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_models_take_only_light_owned_or_named_tasks() {
+        let mut board = Board::default();
+        for (title, owner) in [
+            ("Tidy the changelog", None),
+            ("Rewrite the scheduler", None),
+            ("Measure startup memory", Some("qwen".to_string())),
+            ("Port the audio driver", None),
+        ] {
+            board.apply("human", &Op::Add { title: title.into(), owner, priority: Priority::Normal }, 1).unwrap();
+        }
+        assert_eq!(board.tasks.len(), 4);
+        board.tasks[0].effort = Effort::Light;
+        let ids: Vec<u32> = board.tasks.iter().map(|t| t.id).collect();
+        let named = HashSet::from([ids[3]]);
+        let held = |op: Op| retain_light_ops(&mut vec![op], &board, "qwen", &named) == 1;
+        let take = |id: u32| Op::Take { task: format!("#{id}") };
+        let hand = |id: u32, to: &str| Op::Hand { task: format!("#{id}"), to: to.into() };
+        let light = |id: u32| Op::Effort { task: format!("#{id}"), effort: Effort::Light };
+
+        assert!(!held(take(ids[0])), "light");
+        assert!(held(take(ids[1])), "not light");
+        assert!(!held(take(ids[2])), "already theirs");
+        assert!(!held(take(ids[3])), "named by the human");
+        assert!(held(Op::Take { task: "Invent a brand new subsystem".into() }), "new title");
+        assert!(held(hand(ids[1], "@Qwen")), "handed to itself");
+        assert!(!held(hand(ids[1], "claude")), "handed to someone else");
+        assert!(held(light(ids[1])), "relabelled as light");
+        assert!(!held(light(ids[3])), "effort of a named task");
+        let block = |task: String| Op::Block { task, note: None };
+        let done = |task: String| Op::Done { task };
+        let add = |owner: Option<&str>| Op::Add {
+            title: "Another new subsystem".into(), owner: owner.map(str::to_string), priority: Priority::Normal,
+        };
+        assert!(!held(block(format!("#{}", ids[2]))), "blocks its own task");
+        assert!(!held(done(format!("#{}", ids[2]))), "finishes its own task");
+        assert!(held(done(format!("#{}", ids[1]))), "finishes an unowned normal task");
+        assert!(held(block("Invent a blocked subsystem".into())), "blocked new title");
+        assert!(held(done("Invent a finished subsystem".into())), "finished new title");
+        assert!(held(add(Some("qwen"))), "adds a task for itself");
+        assert!(!held(add(None)), "adds an unowned task");
+        let held_with_lite = |op: Op| {
+            retain_light_ops_with(&mut vec![op], &board, "qwen", &named, |id: &str| id == "qwen-lite") == 1
+        };
+        assert!(held_with_lite(hand(ids[1], "@Qwen-Lite")), "hands a normal task to a local AI");
+        assert!(held_with_lite(hand(ids[2], "qwen-lite")), "hands its own normal task to a local AI");
+        assert!(!held_with_lite(hand(ids[0], "qwen-lite")), "hands a light task to a local AI");
+        assert!(!held_with_lite(hand(ids[3], "qwen-lite")), "hands a named task to a local AI");
+        assert!(held_with_lite(add(Some("@Qwen-Lite"))), "adds a task for a local AI");
+        assert!(!held_with_lite(add(Some("claude"))), "adds a task for a cloud AI");
+        let mut claim = vec![block(format!("#{}", ids[1])), take(ids[1])];
+        assert_eq!(retain_light_ops(&mut claim, &board, "qwen", &named), 2, "blocks, then takes");
+    }
 
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!(
