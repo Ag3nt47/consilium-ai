@@ -35,6 +35,7 @@ export function sceneText(messages: readonly SceneMessage[]): string;
 export function indexScenes(events: readonly SceneEvent[]): Map<string, Storyline>;
 export function pendingScenes(events: readonly SceneEvent[], options: { now: number; sent: { has(key: string): boolean }; freshMs?: number }): { key: string; author: string; messages: SceneMessage[] }[];
 export function sceneActionLine(action: { storyline_id: string; window: string; action_id: string; label?: string }): string;
+export function deliverChoice(known: { chosen: string; unsent: string }, label: string, send: () => unknown): Promise<boolean>;
 export function readSceneActionLine(text: string): { storyline_id: string; window: string; action_id: string; label: string } | null;
 export const MAX_ACTION_PAYLOAD_CHARS: number;
 /** A value in an answer's payload: text, a number, true or false. */

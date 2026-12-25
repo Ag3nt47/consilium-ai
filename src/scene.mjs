@@ -413,6 +413,23 @@ export function sceneActionLine({ storyline_id, window, action_id, label }) {
   return `${SCENE_ACTION_PREFIX} ${stable({ storyline_id, window, action_id, ...(label ? { label } : {}) })}`;
 }
 
+/**
+ * Sends one choice and keeps the chip's words true: the choice shows as made while `send` runs
+ * and after it, and a failed one says so instead. True when it was sent.
+ */
+export async function deliverChoice(known, label, send) {
+  known.chosen = label;
+  known.unsent = "";
+  try {
+    await send();
+    return true;
+  } catch (error) {
+    known.chosen = "";
+    known.unsent = `Your choice ${label} was not sent: ${error instanceof Error ? error.message : String(error)}. Choose again in Aurelia.`;
+    return false;
+  }
+}
+
 /** Reads a `SCENE-ACTION:` line back, or null when the line is not one. */
 export function readSceneActionLine(text) {
   const at = typeof text === "string" ? text.indexOf(SCENE_ACTION_PREFIX) : -1;

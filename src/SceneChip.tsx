@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { api, IN_APP } from "./api";
 import { createSceneLink, type SceneLink, type SceneLinkStatus, type SceneSocket } from "./aurelia-link.mjs";
 import {
-  actionFromAurelia, describeScene, fromWire, indexScenes, parseScene, pendingScenes, readSceneActionLine, sceneText, toWire, wireStoryline,
+  actionFromAurelia, deliverChoice, describeScene, fromWire, indexScenes, parseScene, pendingScenes, readSceneActionLine, sceneText, toWire, wireStoryline,
   type SceneEvent, type SceneMessage, type Storyline,
 } from "./scene.mjs";
 import "./scene-chip.css";
@@ -28,6 +28,8 @@ interface Feedback {
   focus: { window: string; key: string } | null;
   closed: string[];
   chosen: string;
+  /** Why the last choice did not reach the AI. */
+  unsent: string;
   ended: { summary: string; by: string } | null;
   refused: string;
 }
@@ -57,7 +59,7 @@ function changed() {
 function noted(wireId: string): Feedback {
   let known = feedback.get(wireId);
   if (!known) {
-    known = { sentAt: 0, focus: null, closed: [], chosen: "", ended: null, refused: "" };
+    known = { sentAt: 0, focus: null, closed: [], chosen: "", unsent: "", ended: null, refused: "" };
     feedback.set(wireId, known);
     // Only the storylines of this sitting are remembered.
     if (feedback.size > 200) feedback.delete(feedback.keys().next().value as string);
@@ -96,8 +98,9 @@ function fromAurelia(frame: Record<string, unknown>) {
     const once = `${wireId}:${text(frame.source_window)}`;
     if (owner && action && hubDeliver && !answered.has(once)) {
       answered.add(once);
-      known.chosen = readSceneActionLine(action.line)?.label || text(frame.action_id);
-      Promise.resolve().then(() => hubDeliver?.(owner.conversation, action.line, action.author)).catch(() => { answered.delete(once); });
+      const send = hubDeliver;
+      void deliverChoice(known, readSceneActionLine(action.line)?.label || text(frame.action_id), () => send(owner.conversation, action.line, action.author))
+        .then((sent) => { if (!sent) { answered.delete(once); changed(); } });
     }
   }
   changed();
@@ -131,7 +134,7 @@ function hand(messages: readonly SceneMessage[], conversation: string, stories: 
     const known = noted(wire.storyline_id);
     known.sentAt = Date.now();
     known.refused = "";
-    if (message.type === "SCENE_SPAWN") { known.ended = null; known.closed = []; known.chosen = ""; answered.forEach((key) => { if (key.startsWith(`${wire.storyline_id}:`)) answered.delete(key); }); }
+    if (message.type === "SCENE_SPAWN") { known.ended = null; known.closed = []; known.chosen = ""; known.unsent = ""; answered.forEach((key) => { if (key.startsWith(`${wire.storyline_id}:`)) answered.delete(key); }); }
     owners.set(wire.storyline_id, { conversation, stories });
     lastSent = wire.storyline_id;
   }
@@ -188,6 +191,7 @@ export function useAureliaScenes(events: readonly SceneEvent[], conversation: st
 
 function statusLine(known: Feedback | undefined, resolvedHere: string | null): { tone: "on" | "off" | "bad" | "done"; words: string } {
   if (known?.refused) return { tone: "bad", words: `Aurelia did not show this: ${known.refused}` };
+  if (known?.unsent) return { tone: "bad", words: known.unsent };
   if (known?.ended) return { tone: "done", words: known.ended.by === "ttl" ? "Folded away in Aurelia after going unanswered" : known.ended.summary ? `Resolved in Aurelia: ${known.ended.summary}` : "Closed in Aurelia" };
   if (resolvedHere) return { tone: "done", words: `Resolved: ${resolvedHere}` };
   if (linkStatus.state === "refused") return { tone: "bad", words: linkStatus.reason };
