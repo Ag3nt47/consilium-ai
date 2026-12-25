@@ -129,7 +129,7 @@ import { SCENE_ACTION_PREFIX, isSceneLanguage } from "./scene.mjs";
 import { SceneActionLine, SceneChip, useAureliaScenes } from "./SceneChip";
 import { TaskBoardPanel } from "./tasks";
 import { WindowBridgeContext } from "./WindowBridge";
-import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
+import { addToDraft, aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
 import { estimate as estimateProgress, liveProgress } from "./live-progress.mjs";
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
@@ -2636,6 +2636,13 @@ export default function App() {
   const draftBox = useRef<DraftHandle>(null);
   const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft).trim());
   const setDraft = useCallback((text: string) => draftBox.current?.set(text), []);
+  // Text from a window or a status box joins what the person is typing; it never replaces it.
+  const sayInDraft = useRef((text: string) => {
+    const box = draftBox.current;
+    if (!box) return;
+    box.set(addToDraft(box.get(), text));
+    box.focus();
+  });
   // The reply arrow on a message: addresses its sender (an AI on this computer) and quotes it in
   // the prompt box, keeping whatever was already typed below the quote.
   const replyTo = useCallback((e: ChatEvent) => {
@@ -3111,10 +3118,7 @@ export default function App() {
       if (!conversation) throw new Error("No conversation is open.");
       await api.tasksApply(conversation, op);
     },
-    say: (text) => {
-      draftBox.current?.set(text);
-      draftBox.current?.focus();
-    },
+    say: (text) => sayInDraft.current(text),
   }), []);
   const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
     && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
@@ -6367,7 +6371,7 @@ export default function App() {
         )}
         <section className="chat-column" aria-label="Conversation and Explainability">
         <StatusDock events={events} nameOf={(sender) => senderName(sender, agents)}
-          onSay={(text) => { draftBox.current?.set(text); draftBox.current?.focus(); }} />
+          onSay={sayInDraft.current} />
         <WidgetStage />
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (

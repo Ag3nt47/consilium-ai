@@ -45,6 +45,14 @@ export function tasksForWindow(board: TaskBoard | null | undefined, nameOf?: (id
 export function aisForWindow(agents: readonly AgentInfo[], activities?: Record<string, AgentActivity>, conversation?: string | null): WindowAi[];
 export function runningForWindow(items: readonly LiveItem[], at: number, estimate?: (item: LiveItem, at: number) => { percent: number | null; remainingMs: number | null }): WindowRunning[];
 export function computerForWindow(pressure: SystemPressure | null | undefined): WindowComputer | null;
+export interface WindowLine {
+  connect(port: MessagePort, address: string): void;
+  send(message: Record<string, unknown>): void;
+  close(): void;
+}
+export function addToDraft(draft: string, said: string): string;
+export function fromOpenAddress(reported: unknown, address: string | undefined): boolean;
+export function createWindowLine(options: { onMessage: (data: unknown) => void; onAway: () => void }): WindowLine;
 export function createWindowBridge(options: {
   send: (message: Record<string, unknown>) => void;
   sources: BridgeSources;

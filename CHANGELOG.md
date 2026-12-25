@@ -156,6 +156,8 @@
 - Consilium's own "running" box no longer appears over the chat. The list it showed is still kept, and the progress window in `docs/window-starters` shows it when you or an AI opens that window in the workspace. Status boxes an AI draws are not affected.
 - A local AI's reply no longer starts with its own name in brackets. Small models sometimes copy the chat's own labelling and open with `[Phi] …`; that tag is now removed, so the name is not shown twice. Anything else in brackets is left alone.
 - A third starter window, a progress view, sits beside the task board and the dashboard in `docs/window-starters`. Opened in the workspace it lists what is running, how far along each item is, about how long it has left and how long it has taken, with the times counting on between updates and a button that puts a question about an item in your message box. It is the replacement for the progress pill that was switched off in 0.3.89, made as a window an AI can change.
+- On macOS and Linux, a project page open in the workspace can no longer leave for a web address, so a window you allowed to read live data cannot carry it away. Windows already blocked this. On every system, a page that opens in the same window afterwards has to be allowed again before it can read anything.
+- Text that a workspace window or a status box puts in your message box is added below what you have already typed. It used to replace it.
 
 ## 0.3.90
 
