@@ -25,6 +25,17 @@ pub struct Point {
     /// The person's own commit and branch at that moment.
     pub head: Option<String>,
     pub branch: Option<String>,
+    /// How the text files ended their lines, where Git converts them. None where it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endings: Option<Endings>,
+}
+
+/// Git keeps converted text with LF, so what a file had on disk is noted beside the point: most
+/// files of a project agree, and only the others are named.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Endings {
+    pub crlf: bool,
+    pub others: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,6 +130,60 @@ fn ref_name(name: &str) -> String {
     format!("refs/consilium/{safe}")
 }
 
+/// Which files Git keeps with LF have CRLF on disk and which LF. Reading them all takes time, so
+/// it is done only where the settings make Git convert.
+fn endings(repo: &Path, index: &Path) -> Result<Option<Endings>, String> {
+    let converts = git(repo, &["config", "--get", "core.autocrlf"]).is_ok_and(|value| !matches!(value.to_ascii_lowercase().as_str(), "" | "false" | "no" | "off" | "0"));
+    if !converts && !repo.join(".gitattributes").exists() {
+        return Ok(None);
+    }
+    let raw = git_with(repo, Some(index), None, &["ls-files", "--eol", "-z"])?;
+    let (mut crlf, mut lf) = (BTreeSet::new(), BTreeSet::new());
+    for line in paths(&raw) {
+        let Some((about, path)) = line.split_once('\t') else { continue };
+        match about.split_whitespace().take(2).collect::<Vec<_>>()[..] {
+            ["i/lf", "w/crlf"] => crlf.insert(path.to_owned()),
+            ["i/lf", "w/lf"] => lf.insert(path.to_owned()),
+            _ => false,
+        };
+    }
+    let mostly = crlf.len() > lf.len();
+    Ok(Some(Endings { crlf: mostly, others: if mostly { lf } else { crlf } }))
+}
+
+/// Gives a file that Git just wrote the line endings it had. A file with both kinds, which Git
+/// does not remember, keeps the ones Git gave it.
+fn restore_endings(repo: &Path, index: &Path, endings: &Endings, restored: &BTreeSet<&str>) -> Result<(), String> {
+    let raw = git_with(repo, Some(index), None, &["ls-files", "--eol", "-z"])?;
+    for line in paths(&raw) {
+        let Some((about, path)) = line.split_once('\t') else { continue };
+        if !restored.contains(path) {
+            continue;
+        }
+        let had_crlf = endings.crlf != endings.others.contains(path);
+        let has_crlf = match about.split_whitespace().take(2).collect::<Vec<_>>()[..] {
+            ["i/lf", "w/crlf"] => true,
+            ["i/lf", "w/lf"] => false,
+            _ => continue,
+        };
+        if had_crlf == has_crlf {
+            continue;
+        }
+        let file = repo.join(path);
+        let now = std::fs::read(&file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
+        let mut then = Vec::with_capacity(now.len());
+        for (at, byte) in now.iter().enumerate() {
+            match byte {
+                b'\r' if !had_crlf && now.get(at + 1) == Some(&b'\n') => {}
+                b'\n' if had_crlf => then.extend(b"\r\n"),
+                _ => then.push(*byte),
+            }
+        }
+        std::fs::write(&file, then).map_err(|e| format!("couldn't write {}: {e}", file.display()))?;
+    }
+    Ok(())
+}
+
 fn take_one(repo: &Path, name: &str) -> Result<Point, String> {
     let new = paths(&git_with(repo, None, None, &["ls-files", "--others", "--exclude-standard", "-z"])?);
     let size: u64 = new.iter().filter_map(|path| std::fs::symlink_metadata(repo.join(path)).ok()).map(|file| file.len()).sum();
@@ -127,6 +192,7 @@ fn take_one(repo: &Path, name: &str) -> Result<Point, String> {
     }
     let index = Index::new(repo)?;
     git_with(repo, Some(&index.0), None, &["add", "--all", "--", "."])?;
+    let endings = endings(repo, &index.0)?;
     let tree = String::from_utf8_lossy(&git_with(repo, Some(&index.0), None, &["write-tree"])?).trim().to_string();
     let head = git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().filter(|head| !head.is_empty());
     let mut args = vec!["commit-tree", &tree, "-m", "Consilium restore point"];
@@ -136,7 +202,7 @@ fn take_one(repo: &Path, name: &str) -> Result<Point, String> {
     let commit = git(repo, &args)?;
     git(repo, &["update-ref", &ref_name(name), &commit])?;
     let branch = git(repo, &["symbolic-ref", "--short", "--quiet", "HEAD"]).ok().filter(|branch| !branch.is_empty());
-    Ok(Point { repo: repo.to_path_buf(), commit, head, branch })
+    Ok(Point { repo: repo.to_path_buf(), commit, head, branch, endings })
 }
 
 /// Saves what every repository of the project holds now, under `name`.
@@ -246,6 +312,9 @@ fn put_back(repo: &Path, from: &Point, to: &Point, now: &Point) -> Result<(Vec<S
         let mut list = old.join("\0").into_bytes();
         list.push(0);
         git_with(repo, Some(&index.0), Some(&list), &["checkout-index", "--force", "-z", "--stdin"])?;
+        if let Some(endings) = &from.endings {
+            restore_endings(repo, &index.0, endings, &old.iter().copied().collect())?;
+        }
     }
     Ok((go.into_iter().map(|(path, _)| path).collect(), kept.into_iter().map(|(path, _)| path).collect()))
 }

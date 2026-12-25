@@ -41,9 +41,11 @@ impl Bench {
     /// A mission as `start_mission` leaves it, with no council to answer.
     fn start(&self, done_when: &[&str]) -> Mission {
         let id = uuid::Uuid::new_v4().to_string();
-        let folder = self.project.0.to_string_lossy().into_owned();
+        // The folder as the conversation holds it: resolved, which on macOS and Windows reads
+        // differently from the temporary folder's own name.
+        let folder = self.engine.store.meta(&self.conv).unwrap().workspace.unwrap();
         let mission = Mission {
-            before: restore::take(&self.project.0, &point_name(&id, "before")).unwrap(),
+            before: restore::take(std::path::Path::new(&folder), &point_name(&id, "before")).unwrap(),
             id, goal: "Publish the site".into(), done_when: done_when.iter().map(|text| text.to_string()).collect(), state: State::Working,
             started: crate::store::now_ms(), started_seq: self.engine.store.last_seq(&self.conv), workspace: Some(folder), no_undo: None,
             reviewed: 0, tries: 0, ended: None, after: vec![], report: None, undone: None,

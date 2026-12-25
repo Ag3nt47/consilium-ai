@@ -77,7 +77,7 @@ Small local models wander. Consilium keeps them on the request and checks their 
 
 ### New in 0.4.0
 
-**Missions** ([docs/MISSIONS.md](docs/MISSIONS.md)): give the council one job and what must be true at the end, and leave it. "Done" counts only with a proof Consilium finds itself, you get one report of what is proved and what is not, and one click puts a Git project's files back. **Waiting for you** ([docs/APPROVAL_INBOX.md](docs/APPROVAL_INBOX.md)) lists everything that needs your answer, from every conversation. Cloud AIs get less than half the instructions with an ordinary request, and the app harness knows ten more apps. The list is in [CHANGELOG.md](CHANGELOG.md).
+**Missions** ([docs/MISSIONS.md](docs/MISSIONS.md)): give the council one job and what must be true at the end, and leave it. "Done" counts only with a proof Consilium finds itself, you get one report of what is proved and what is not, and one click puts a Git project's files back. **Waiting for you** ([docs/APPROVAL_INBOX.md](docs/APPROVAL_INBOX.md)) lists everything that needs your answer, from every conversation. Cloud AIs get less than half the instructions with an ordinary request and a shorter copy of a long conversation, from which they can ask for more. The app harness knows ten more apps, and AIs without tools of their own can use a browser ([docs/MCP.md](docs/MCP.md)). The list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### New in 0.3.99
 

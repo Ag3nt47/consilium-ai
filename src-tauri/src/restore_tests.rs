@@ -139,3 +139,22 @@ fn a_file_that_became_a_folder_goes_back_to_a_file() {
     undo(at, &before, &after, "u").unwrap();
     assert_eq!(read(at.join("old.txt")).as_deref(), Some("old\n"));
 }
+
+/// Windows checks text out with CRLF (`core.autocrlf`), while editors and AIs often write LF.
+#[test]
+fn line_endings_come_back_as_they_were_where_git_converts_them() {
+    let folder = project();
+    let at = &folder.0;
+    git(at, &["config", "core.autocrlf", "true"]).unwrap();
+    let raw = |path: &str| std::fs::read_to_string(at.join(path)).unwrap();
+    write(&at.join("windows.txt"), "one\r\ntwo\r\n");
+    let before = take(at, "b").unwrap();
+    for path in ["old.txt", "windows.txt", "src/app.txt"] {
+        write(&at.join(path), "by the job\r\n");
+    }
+    std::fs::remove_file(at.join("notes/new file.txt")).unwrap();
+    let after = take(at, "a").unwrap();
+    undo(at, &before, &after, "u").unwrap();
+    assert_eq!((raw("old.txt"), raw("windows.txt")), ("old\n".into(), "one\r\ntwo\r\n".into()));
+    assert_eq!((raw("src/app.txt"), raw("notes/new file.txt")), ("one\ntwo, not saved to Git\n".into(), "never added\n".into()));
+}

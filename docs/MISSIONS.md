@@ -34,6 +34,9 @@ It covers everything that changed in the folder during the mission, whoever chan
 edited a file yourself while the AIs worked, that edit goes back too. The files as they were just
 before the undo stay in the repository under `refs/consilium/mission-<id>-undone`.
 
+Files get back the line endings they had, also where Git converts them (common on Windows). The one
+exception is a file that mixed both kinds: it comes back with one.
+
 There is no undo for a folder that is not a Git repository, or that holds more than 500 MB of files
 Git does not know yet. The panel says so and gives the reason.
 

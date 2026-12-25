@@ -7395,7 +7395,9 @@ mod tests {
             if approved && !app.busy(&conv) && !app.rechecking.lock().unwrap().contains_key(&conv) {
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "busy GUI wake did not finish after turn release");
+            // One pause of AUTO_RUN_DELAY_SECS is always waited through here, and two when a slow
+            // machine ends the turn between two looks, so ten seconds were too few.
+            assert!(started.elapsed() < Duration::from_secs(60), "busy GUI wake did not finish after turn release");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
