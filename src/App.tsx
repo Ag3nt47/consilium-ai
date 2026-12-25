@@ -104,6 +104,7 @@ import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHoo
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
+import { OPEN_DIALOG, UNSAVED_EDIT, mayInterrupt, type HeldWork } from "./may-interrupt.mjs";
 import { installHoverTips } from "./tooltip";
 import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
 import { composerRoundCount, composerTargetIds, isFullCouncilSelection } from "./composer-routing.mjs";
@@ -2971,19 +2972,29 @@ export default function App() {
   // moment, with no dialog open and nothing half-typed outside the draft. The open conversation
   // and the draft come back after the reload.
   const lastActivity = useRef(Date.now());
-  const autoApply = useRef<() => void>(() => undefined);
-  autoApply.current = () => {
+  /** What the person would lose or be pulled away from right now (may-interrupt.mjs). */
+  const heldWork = useRef(() => ({}) as Required<HeldWork>);
+  heldWork.current = () => {
     const active = document.activeElement as HTMLElement | null;
     const editable = active && (active.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
+    return {
+      draft: draftBox.current?.get() ?? "",
+      attachments: pending.length,
+      sending: false,
+      unsavedEdits: document.querySelectorAll(UNSAVED_EDIT).length,
+      dialogOpen: Boolean(document.querySelector(OPEN_DIALOG)),
+      editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
+      capturing: voiceRef.current || Boolean(heard) || speakingAgent !== null,
+    };
+  };
+  const autoApply = useRef<() => void>(() => undefined);
+  autoApply.current = () => {
     const ready = readyToApply({
+      ...heldWork.current(),
       enabled: prefs.autoApplyUi,
       staged: Boolean(stagedUi) && !staged,
       updating,
-      dialogOpen: Boolean(document.querySelector('[aria-modal="true"]')),
-      editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
       reading: !followRef.current,
-      attachments: pending.length,
-      capturing: voiceRef.current || Boolean(heard) || speakingAgent !== null,
       idleMs: Date.now() - lastActivity.current,
     });
     if (!ready || autoApplySkipped.current === (stagedUi?.version ?? "")) return;
@@ -3554,11 +3565,16 @@ export default function App() {
     });
     const un4 = onReconnectFocus(async (focus) => {
       const list = await refreshList().catch(() => [] as Conversation[]);
-      if (disposed || !list.some((conversation) => conversation.id === focus.conversation)) return;
-      if (currentRef.current !== focus.conversation) {
-        setCurrent(focus.conversation);
-        setToast("Reconnected and opened the newest synced chat.");
+      const newest = list.find((conversation) => conversation.id === focus.conversation);
+      if (disposed || !newest || currentRef.current === newest.id) return;
+      // Opening another chat drops its attachments and unsaved workspace edits, so with anything
+      // in hand the person is told and stays where they are.
+      if (!mayInterrupt(heldWork.current())) {
+        showReconnectToast(`Reconnected. The newest synced chat is “${newest.title}”.`, 6500);
+        return;
       }
+      setCurrent(newest.id);
+      showReconnectToast("Reconnected and opened the newest synced chat.", 3500);
     });
     const lastReconnectSeen = new Map<string, number>();
     const showReconnectToast = (message: string, delay: number) => {
@@ -5182,16 +5198,19 @@ export default function App() {
   }
 
   // Deleting asks first in an in-app dialog (confirm() isn't reliably shown in the app window).
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // It keeps the conversation it was opened for: another one may open behind it.
+  const [confirmDelete, setConfirmDelete] = useState<{ id: string; title: string } | null>(null);
   function deleteCurrent() {
-    if (current && meta) setConfirmDelete(true);
+    if (current && meta) setConfirmDelete({ id: current, title: meta.title });
   }
   async function deleteConfirmed() {
-    setConfirmDelete(false);
-    if (!current || !meta) return;
+    if (!confirmDelete) return;
+    const { id } = confirmDelete;
+    setConfirmDelete(null);
     try {
-      await api.remove(current);
+      await api.remove(id);
       const list = await refreshList();
+      if (currentRef.current !== id) return;
       if (list.length) setCurrent(list[0].id);
       else newConversation();
     } catch (e) {
@@ -7713,23 +7732,23 @@ export default function App() {
           </div>
         </div>
       )}
-      {confirmDelete && meta && (
-        <div className="modal-backdrop" onClick={() => setConfirmDelete(false)}>
+      {confirmDelete && (
+        <div className="modal-backdrop" onClick={() => setConfirmDelete(null)}>
           <div
             className="modal confirm-modal"
             role="alertdialog"
             aria-labelledby="confirm-delete-title"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setConfirmDelete(false);
+              if (e.key === "Escape") setConfirmDelete(null);
             }}
           >
             <h2 id="confirm-delete-title">Delete this conversation?</h2>
             <p>
-              <strong>{meta.title}</strong> and all of its messages will be deleted permanently. This can't be undone.
+              <strong>{confirmDelete.title}</strong> and all of its messages will be deleted permanently. This can't be undone.
             </p>
             <div className="confirm-actions">
-              <button className="btn" autoFocus onClick={() => setConfirmDelete(false)} title="Keep the conversation">
+              <button className="btn" autoFocus onClick={() => setConfirmDelete(null)} title="Keep the conversation">
                 Cancel
               </button>
               <button className="btn danger" onClick={deleteConfirmed} title="Delete the conversation permanently">
