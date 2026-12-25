@@ -11,7 +11,7 @@
   - "Finished" means marked done on the task board, which an AI reports itself. The panel says that too.
   - Checked: counting from records written by the app's own writers, the timing log through the real request path with a scripted server, the wording and arithmetic, and the panel in a browser on sample data. On a sample of 150 conversations and 289 MB it opened in 0.56 seconds, and 0.06 when nothing had changed. Not checked: real conversations, or the installed app.
 - Aurelia now knows the dashboard card by name. It has no window on the HUD, and both apps give the same reason: it arranges other cards and holds no data of its own, and each of its cards can be shown on the HUD by itself. Before, Consilium called it a card the HUD did not know. Nothing a person sees changes: a dashboard never offered **Show on HUD**.
-- A release run of 0.3.96 failed once on a macOS runner in a linked-computers test that this release did not touch: it allowed 2 seconds for steps that cross a one-byte test pipe. The same files had passed that job minutes earlier. The limits are now 30 seconds; what the test checks is unchanged.
+- A release run of 0.3.96 failed once on a macOS runner in a linked-computers test that this release did not touch: it allowed 2 seconds for steps that cross a one-byte test pipe. The same files had passed that job minutes earlier. The limits are now 30 seconds; what the test checks is unchanged. A second test with the same weakness, in the MCP tools, allowed a follow-up call 400 milliseconds and failed once on the same kind of runner; it now asks again until the server answers.
 
 ## 0.3.96
 
