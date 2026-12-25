@@ -15,6 +15,7 @@ use crate::store::Event;
 pub enum Guide {
     Cards,
     Models,
+    Film,
     Status,
     Files,
     Windows,
@@ -37,7 +38,7 @@ struct Entry {
     marks: &'static [&'static str],
 }
 
-const ENTRIES: [Entry; 8] = [
+const ENTRIES: [Entry; 9] = [
     Entry {
         guide: Guide::Cards,
         name: "cards",
@@ -55,6 +56,14 @@ const ENTRIES: [Entry; 8] = [
             "rigged", "printable"],
         phrases: &["3-d", "game asset", "game character", "three-dimensional"],
         marks: &["\"type\":\"model\"", "\"type\": \"model\""],
+    },
+    Entry {
+        guide: Guide::Film,
+        name: "film",
+        offers: "a film cut from shots of 3D characters and sets: storyboard, dialogue, faces, sound, exported as one video",
+        words: &["film", "movie", "anime", "storyboard", "animatic", "cutscene", "trailer"],
+        phrases: &["animated short", "short animation"],
+        marks: &["\"type\":\"film\"", "\"type\": \"film\""],
     },
     Entry {
         guide: Guide::Status,
@@ -108,6 +117,15 @@ const ENTRIES: [Entry; 8] = [
     },
 ];
 
+/// What a guide builds on: a 3D model is a card, and a film is made of 3D models.
+fn needs(guide: Guide) -> &'static [Guide] {
+    match guide {
+        Guide::Models => &[Guide::Cards],
+        Guide::Film => &[Guide::Models, Guide::Cards],
+        _ => &[],
+    }
+}
+
 /// The guides one AI is given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guides(Vec<Guide>);
@@ -138,9 +156,12 @@ impl Guides {
                 }
             }
         }
-        // A 3D model is a card.
-        if found.has(Guide::Models) && !found.has(Guide::Cards) {
-            found.0.push(Guide::Cards);
+        for guide in found.0.clone() {
+            for part_of in needs(guide) {
+                if !found.has(*part_of) {
+                    found.0.push(*part_of);
+                }
+            }
         }
         found
     }
@@ -153,7 +174,7 @@ impl Guides {
     pub fn with_asked_for(&self, reply: &str) -> Option<Self> {
         let mut more = self.clone();
         for guide in asked_for(reply) {
-            for needed in [Some(guide), (guide == Guide::Models).then_some(Guide::Cards)].into_iter().flatten() {
+            for needed in [guide].iter().chain(needs(guide)).copied() {
                 if !more.has(needed) {
                     more.0.push(needed);
                 }
@@ -222,6 +243,7 @@ pub(crate) mod tests {
         assert_eq!(for_request("Chart the last ten builds"), ["cards"]);
         assert_eq!(for_request("Make a 3D T. rex for a video game"), ["cards", "3d", "windows"]);
         assert_eq!(for_request("Animate the logo in Blender"), ["cards", "3d", "files"]);
+        assert_eq!(for_request("Make a short anime about a lighthouse"), ["cards", "3d", "film"], "a film is made of 3D models, which are cards");
         assert_eq!(for_request("Two polls, please"), ["cards"]);
         assert_eq!(for_request("Install ripgrep"), ["tools"]);
     }
@@ -246,6 +268,7 @@ pub(crate) mod tests {
         }
         let both = none.with_asked_for("I'll draw it.\n`GUIDE: 3d, status`").unwrap();
         assert!(both.has(Guide::Models) && both.has(Guide::Cards) && both.has(Guide::Status));
+        assert!(none.with_asked_for("GUIDE: film").unwrap().has(Guide::Models));
         assert_eq!(both.with_asked_for("GUIDE: 3d"), None, "it has that one, so it is not asked again");
         assert_eq!(none.with_asked_for("See the GUIDE: cards are explained there"), None);
         assert_eq!(none.with_asked_for("GUIDE: nothing-like-this"), None);

@@ -838,7 +838,7 @@ closed. One chart or table that stands alone is a widget, not a scene.";
 /// data and what a click sends back; Consilium checks every payload and shows a bad one as text.
 /// It is sent with every request, so a new field costs every AI its length: keep it short.
 pub(crate) const WIDGET_GUIDANCE: &str = "\n\nWidgets: to give the human an interactive card (a chart, a 3D model, a map, a table, a board, a form and more), emit one closed `widget` fence containing exactly one JSON object: \
-{\"widget_id\":\"short-name\",\"type\":\"chart|diff|approval|tree|diagram|model|map|table|kanban|timeline|matrix|stats|poll|form|steps|dashboard\",\"version\":1,\"title\":\"...\",\
+{\"widget_id\":\"short-name\",\"type\":\"chart|diff|approval|tree|diagram|model|map|table|kanban|timeline|matrix|stats|poll|form|steps|dashboard|film\",\"version\":1,\"title\":\"...\",\
 \"lifecycle_state\":\"loading|partial|ready|stale|error\",\"source_run_id\":\"the task or run this came from\",\"data\":{...}}. \
 Data by type: chart {\"kind\":\"line|area|bar|scatter\",\"unit\":\"ms\",\"x_label\":\"...\",\"y_label\":\"...\",\"series\":[{\"name\":\"...\",\
 \"points\":[[x,y]]}]} or with \"categories\":[\"Mon\"] and \"values\":[3] per series; diff {\"subject\":\"file\",\"changes\":[{\"id\":\"c1\",\
@@ -872,7 +872,7 @@ table {\"columns\":[\"...\"],\"rows\":[[\"cell\",1]],\"caption\":\"...\"}; kanba
 \"required\":true}]} (never ask for a password, key or other secret in a form: it is refused); steps {\"steps\":[{\"id\":\"s1\",\
 \"title\":\"...\",\"state\":\"done|doing|todo|failed|skipped\",\"command\":\"...\",\"output\":\"...\"}]}. To show several cards together, post each as itself, then a dashboard \
 {\"columns\":2,\"items\":[{\"widget\":\"another-widget_id\",\"span\":2,\"height\":\"short|medium|tall\"}],\"note\":\"...\"}: up to 4 columns and 12 cards, \
-never another dashboard, and an edit to a card shows there too. A card that arrives is kept beside the \
+never another dashboard, and an edit to a card shows there too. film: see Films below. A card that arrives is kept beside the \
 chat until the human sends it back, so prefer updating one card to posting many. Consilium draws the card in the app's theme and shows a payload that fails its checks as plain \
 text. To update a card, post the same widget_id with a higher version; the older card is then marked replaced and takes no more \
 answers. The human's click reaches you as a line `WIDGET-ACTION: {\"widget_id\":\"...\",\"version\":1,\"action\":\"...\",\"payload\":{...}}` \
@@ -890,6 +890,21 @@ posted. An approval card is your question to the human, not permission to skip a
 loading with empty data while you work, and error with {\"message\":\"...\"} when it failed. For a visual no type covers, use a \
 material or a window in the Project Workspace.";
 
+/// How to make a film (src/genui.mjs `film`, src/film-stage.ts) and the faces and light of the
+/// anime look. Sent only when a conversation is about one, or an AI asks: see `guides`.
+pub(crate) const FILM_GUIDANCE: &str = "\n\nFilms: a `film` card cuts shots together and exports them as one video with sound. First post each character and each set as a `model` card of its own, \
+then the film, whose data names them: {\"style\":\"anime|cartoon\",\"sketch\":false,\"cast\":[{\"id\":\"mia\",\"widget\":\"the model's widget_id\",\"name\":\"Mia\",\"color\":\"#ffc95a\",\"voice\":300}],\
+\"shots\":[{\"id\":\"s1\",\"title\":\"...\",\"note\":\"...\",\"seconds\":4,\"set\":\"beach\",\"actors\":[{\"who\":\"mia\",\"at\":[0,0,0],\"turn\":0,\"acts\":[{\"at\":0,\"play\":\"walk\",\"face\":\"happy\",\"look\":[0,0.2]}]}],\
+\"camera\":{\"from\":[0,1,3],\"to\":[0,1,0],\"zoom\":35,\"roll\":0,\"shake\":0},\"cut\":\"cut|dissolve|black|white|wipe\",\"say\":[{\"at\":1,\"seconds\":2,\"who\":\"mia\",\"text\":\"...\",\"as\":\"subtitle|bubble|title|caption\"}],\
+\"effects\":[{\"kind\":\"speed|focus|impact|flash|petals|snow|rain|sparkles|fade\",\"at\":0,\"seconds\":1,\"amount\":0.5}],\"sounds\":[{\"at\":0,\"sound\":\"step\"}]}],\"sounds\":[],\"music\":{}} with sounds and music \
+written as a model's; the music may be one piece as long as the film. Up to 12 in the cast, 40 shots of 0.3 to 30 seconds and 180 seconds in all; per shot 8 actors, 16 acts each, 8 lines, 8 effects and 16 sounds. \
+Whatever moves takes keys in place of one value, times counted from the shot's start: \"at\" [[0,x,y,z],[2,x,y,z]], \"turn\", \"size\" and \"glow\" (how brightly glowing parts shine) [[0,1],[2,0]], and the camera's four. \
+\"play\" is an animation id of that model; \"on\":{\"who\":\"mia\",\"part\":\"hand\"} puts one actor in another's hand. A shot may change its set's \"scene\" and \"light\". \"voice\" is a pitch in Hz: \
+a wordless murmur made by Consilium, not speech. An anime model has \"style\":\"anime\" and faces +Z; its head part takes \"face\":{\"eyes\":\"#1f8f86\",\"glint\":\"#7df0c4\",\"brows\":\"#93392c\",\"blush\":\"#ff8f86\",\"shape\":\"round|soft|sharp|bead\",\
+\"size\":1,\"gap\":0.42,\"height\":0.4,\"mouth\":0.5}, drawn on its front with the moods neutral, gentle, happy, joy, sad, crying, worried, afraid, surprised, determined, angry, awe and calm; it blinks, and its mouth moves while it speaks. \
+Parts may add \"glow\":true and \"opacity\"; a loft \"level\":true (slices that stay flat: a head) or \"side\":[1,0,0] (which way it is wide: a lock of hair); a scene \"sun_color\", \"shade\", \"stars\" and \"disc\":false; an animation \"ease\":true. \
+Work in stages on the same cards: story and characters, then the film with \"sketch\":true to judge shots and timing, then movement, light, sound. Hold the camera close enough to read a face, and keep characters, names and designs your own.";
+
 /// Whether a feature is there at all for this AI.
 fn offered(guide: Guide, ctx: &Context) -> bool {
     match guide {
@@ -897,18 +912,19 @@ fn offered(guide: Guide, ctx: &Context) -> bool {
         Guide::Windows => ctx.workspace.is_some(),
         Guide::Control => crate::computer_control::AVAILABLE,
         Guide::Tools => terminal_capability(std::env::consts::OS, ctx.access).is_some(),
-        Guide::Cards | Guide::Models | Guide::Status | Guide::Files => true,
+        Guide::Cards | Guide::Models | Guide::Film | Guide::Status | Guide::Files => true,
     }
 }
 
-/// One feature explained in full. `models` says whether the cards include 3D models.
-fn guide_text(guide: Guide, models: bool) -> String {
+/// One feature explained in full, as part of all that `given` holds.
+fn guide_text(guide: Guide, given: &Guides) -> String {
     match guide {
         Guide::Files => MATERIALS_GUIDANCE.into(),
         Guide::Status => STATUS_BOX_GUIDANCE.into(),
-        Guide::Cards => widget_guidance(models),
+        Guide::Cards => widget_guidance(given.has(Guide::Models), given.has(Guide::Film)),
         // Part of the cards.
         Guide::Models => String::new(),
+        Guide::Film => FILM_GUIDANCE.into(),
         Guide::Scenes => scene_guidance(true).into(),
         Guide::Windows => format!("{PROJECT_WORKSPACE_GUIDANCE}{WINDOW_BRIDGE_GUIDANCE}"),
         Guide::Control => computer_control_guidance(),
@@ -921,16 +937,22 @@ fn guide_text(guide: Guide, models: bool) -> String {
 pub fn guides_added(before: &Guides, now: &Guides) -> String {
     let new = |guide| now.has(guide) && !before.has(guide);
     let mut added = String::from("\n\nThe instructions you asked for with GUIDE:");
-    for guide in [Guide::Files, Guide::Status, Guide::Cards, Guide::Scenes, Guide::Windows, Guide::Control, Guide::Tools] {
+    for guide in [Guide::Files, Guide::Status, Guide::Cards, Guide::Film, Guide::Scenes, Guide::Windows, Guide::Control, Guide::Tools] {
         if new(guide) || guide == Guide::Cards && new(Guide::Models) {
-            added.push_str(&guide_text(guide, now.has(Guide::Models)));
+            added.push_str(&guide_text(guide, now));
         }
     }
     added
 }
 
-/// The card guidance, with the long part about 3D models only when it is wanted.
-fn widget_guidance(models: bool) -> String {
+/// The card guidance, with the long part about 3D models only when it is wanted, and where to
+/// read about films when that guide is not given.
+fn widget_guidance(models: bool, film: bool) -> String {
+    let guidance = without_models(models);
+    if film { guidance } else { guidance.replacen("film: see Films below. ", "film: reply `GUIDE: film` for how to write one. ", 1) }
+}
+
+fn without_models(models: bool) -> String {
     const FROM: &str = "model (a 3D object built from";
     const TO: &str = "map {\"latitude\"";
     let (Some(from), Some(to), false) = (WIDGET_GUIDANCE.find(FROM), WIDGET_GUIDANCE.find(TO), models) else {
@@ -1123,9 +1145,9 @@ masks the output of a preceding step (such as a delete).",
     // The creative and game apps found on this computer, right after the command box rules they
     // depend on. Nothing when none is installed or this AI has no project folder to work in.
     s.push_str(&crate::app_harness::guidance_for(ctx.workspace.is_some(), ctx.access));
-    for guide in [Guide::Files, Guide::Status, Guide::Cards, Guide::Scenes, Guide::Windows] {
+    for guide in [Guide::Files, Guide::Status, Guide::Cards, Guide::Film, Guide::Scenes, Guide::Windows] {
         if guides.has(guide) && offered(guide, ctx) {
-            s.push_str(&guide_text(guide, guides.has(Guide::Models)));
+            s.push_str(&guide_text(guide, guides));
         }
     }
     s.push_str(&guides.index(|guide| offered(guide, ctx)));
@@ -2126,7 +2148,10 @@ mod tests {
             assert!(plain.contains("GUIDE: <name>") && !full.contains("GUIDE:"));
             let cards = system_with("claude", 1, 1, &ctx, &said("Chart the last ten builds"));
             assert!(cards.contains("`widget` fence") && cards.contains("GUIDE: 3d") && !cards.contains("lathe"));
-            assert!(system_with("claude", 1, 1, &ctx, &said("Make a 3D horse")).contains("lathe"));
+            let horse = system_with("claude", 1, 1, &ctx, &said("Make a 3D horse"));
+            assert!(horse.contains("lathe") && horse.contains("GUIDE: film") && !horse.contains("Films: a `film` card"));
+            let film = system_with("claude", 1, 1, &ctx, &said("Make a short anime about a lighthouse"));
+            assert!(film.contains("lathe") && film.contains("Films: a `film` card") && film.contains("see Films below") && !film.contains("GUIDE: film"));
         }
     }
 
