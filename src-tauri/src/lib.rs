@@ -55,6 +55,10 @@ mod mcp;
 mod mcp_client;
 mod guides;
 mod handover_log;
+#[cfg(test)]
+mod hot_path_cost_tests;
+#[cfg(test)]
+mod seam_faults_tests;
 mod local_reply;
 mod local_work_log;
 mod cloud_turn_log;
