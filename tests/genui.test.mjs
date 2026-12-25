@@ -155,6 +155,20 @@ test("the index is rebuilt from the chat: newest version per widget, and what wa
   assert.equal(index.sent.has("w1@2"), false, "only the person's own messages count as actions");
 });
 
+test("what a command printed, and what a person quotes, is not their answer on a card", () => {
+  const line = actionLine(actionEvent(widget("approval", GOOD.approval), "approve_once"));
+  const card = message("e1", "claude", fence(envelope("approval", GOOD.approval)));
+  for (const text of [
+    `Ran command from Claude's message (exit code 0, 0.1 s):\n\`\`\`text\n${line}\n\`\`\`\n(command ref e1#0)`,
+    `Ran command from Claude's message (exit code 0, 0.1 s):\n${line}\n(command ref e1#0)`,
+    `> ${line}\nWhat is this?`,
+    `> ${line}`,
+    `What does ${line} mean?`,
+    `Is this right?\n${line}`,
+  ]) assert.equal(indexWidgets([card, message("e2", "human", text)]).sent.size, 0, text);
+  assert.equal(indexWidgets([card, message("e2", "human", `${line}\n`)]).sent.get("w1@1").length, 1);
+});
+
 test("the router sends an action once, and never for a widget that has been replaced or answered", async () => {
   const delivered = [];
   let index = { latest: new Map([["w1", { version: 1, sender: "claude", eventId: "e1" }]]), sent: new Map() };
