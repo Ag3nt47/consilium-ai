@@ -113,8 +113,8 @@ import { CiBadge, ProjectVersions } from "./projects";
 import { useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { StatusBoxCard, StatusDock } from "./StatusBox";
 import { isStatusLanguage } from "./status-boxes.mjs";
-import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetLanguage } from "./genui.mjs";
-import { WidgetActionLine, WidgetCard, WidgetStage, useWidgetHub } from "./WidgetCard";
+import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetEditLanguage, isWidgetLanguage } from "./genui.mjs";
+import { WidgetActionLine, WidgetCard, WidgetEditCard, WidgetStage, useWidgetHub } from "./WidgetCard";
 import { SCENE_ACTION_PREFIX, isSceneLanguage } from "./scene.mjs";
 import { SceneActionLine, SceneChip, useAureliaScenes } from "./SceneChip";
 import { TaskBoardPanel } from "./tasks";
@@ -147,6 +147,7 @@ const WINDOW_CONTROL = (OS === "mac" || OS === "windows") && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
+const AppHarness = lazy(() => import("./AppHarness"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 const AgentRoster = lazy(() => import("./AgentRoster"));
 
@@ -754,6 +755,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           const fence = fences[fi];
           if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
           if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isWidgetEditLanguage(fence.lang)) return <WidgetEditCard key={i} source={fence.code} eventId={event.id} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
           if (fence.closed && isSceneLanguage(fence.lang)) return <SceneChip key={i} source={fence.code} conversation={event.conversation} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
@@ -4528,14 +4530,16 @@ export default function App() {
   // Attachments belong to the conversation they were made in.
   useEffect(() => setPending([]), [current]);
 
-  // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line.
-  useWidgetHub(events, (action, _widget, author) => {
-    if (!current) throw new Error("No conversation is open.");
+  // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line. So does
+  // an answer given in the widget's window on the Aurelia HUD, which may belong to a
+  // conversation that is not the one open: `conversation` then says which.
+  useWidgetHub(events, (action, _widget, author, conversation = current ?? undefined) => {
+    if (!conversation) throw new Error("No conversation is open.");
     // An answer goes to the AI that asked. A change request goes to whoever you are asking in
     // the message box, so any of them can take the card on.
     const to = action.action !== CHANGE_ACTION && author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
-    ownSendRef.current = true;
-    return api.send(current, actionLine(action), to, 1).then(showSentMessage);
+    if (conversation === currentRef.current) ownSendRef.current = true;
+    return api.send(conversation, actionLine(action), to, 1).then(showSentMessage);
   });
 
   // A spoken message is sent as soon as the human pauses.
@@ -7187,6 +7191,7 @@ export default function App() {
               <OfflineSkills copyText={copyText} />
               <EnvironmentAudit key={current ?? ""} conversation={current ?? undefined} />
               <NetworkDisplays />
+              <AppHarness />
             </Suspense>
             <ToolsSettings
               ais={members.map((a) => ({ id: a.id, name: a.name }))}

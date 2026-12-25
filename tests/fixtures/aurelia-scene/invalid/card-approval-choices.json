@@ -1,0 +1,21 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "approval",
+      "title": "A card",
+      "payload": {
+        "action": "Delete the build folder",
+        "risk": "high",
+        "choices": [
+          {
+            "id": "yes",
+            "label": "Yes, and do not ask again"
+          }
+        ]
+      }
+    }
+  ]
+}

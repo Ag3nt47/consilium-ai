@@ -1,0 +1,19 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "stats",
+      "title": "A card",
+      "payload": {
+        "items": [
+          {
+            "label": "Requests",
+            "value": 1e+30
+          }
+        ]
+      }
+    }
+  ]
+}

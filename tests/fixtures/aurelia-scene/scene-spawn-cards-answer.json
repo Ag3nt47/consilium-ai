@@ -1,0 +1,180 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_cache_change",
+  "phase": "COMPARE",
+  "ttl_seconds": 900,
+  "title": "A change that needs your say",
+  "anchor": {
+    "mode": "screen",
+    "screen_coords": [
+      960,
+      500
+    ]
+  },
+  "windows": [
+    {
+      "id": "card_edits",
+      "component": "diff",
+      "title": "Proposed edits",
+      "slot": "primary_left",
+      "severity": "info",
+      "version": 3,
+      "payload": {
+        "subject": "config/cache.toml",
+        "changes": [
+          {
+            "id": "ttl",
+            "heading": "Longer cache lifetime",
+            "before": "ttl_seconds = 60",
+            "after": "ttl_seconds = 300",
+            "note": "fewer cold reads"
+          },
+          {
+            "id": "store",
+            "heading": "Move the store",
+            "before": "store = \"memory\"\nmax_entries = 5000",
+            "after": "store = \"disk\"\npath = \"var/cache\"\nmax_entries = 50000"
+          },
+          {
+            "id": "warm",
+            "heading": "Warm on start",
+            "before": "",
+            "after": "[warm]\nkeys = [\"catalog\", \"prices\"]"
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_ask",
+      "component": "approval",
+      "title": "Restart the cache service",
+      "slot": "secondary_right",
+      "severity": "warning",
+      "version": 3,
+      "payload": {
+        "action": "Restart the cache service on staging so the new settings are read.",
+        "risk": "medium",
+        "command": "systemctl restart cache.service",
+        "details": [
+          "Requests are served from the origin for about ten seconds.",
+          "No data is lost: the store is rebuilt on start."
+        ],
+        "blast_radius": "staging only",
+        "rollback": "Restore config/cache.toml from the last commit and restart again."
+      }
+    },
+    {
+      "id": "card_store",
+      "component": "poll",
+      "title": "Cache store",
+      "slot": "float_anchor",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "question": "Which store should production use once staging has run for a week?",
+        "multiple": false,
+        "options": [
+          {
+            "id": "disk",
+            "label": "Disk",
+            "note": "survives a restart, slower first read"
+          },
+          {
+            "id": "memory",
+            "label": "Memory",
+            "note": "fastest, lost on restart"
+          },
+          {
+            "id": "both",
+            "label": "Memory in front of disk"
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_window",
+      "component": "form",
+      "title": "Maintenance window",
+      "slot": "bottom_strip",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "intro": "When may the restart happen?",
+        "submit_label": "Send window",
+        "fields": [
+          {
+            "id": "day",
+            "label": "Day",
+            "kind": "select",
+            "options": [
+              "Today",
+              "Tomorrow",
+              "Next Monday"
+            ],
+            "value": "Tomorrow",
+            "required": true
+          },
+          {
+            "id": "hour",
+            "label": "Hour (24 h)",
+            "kind": "number",
+            "value": 22,
+            "required": true
+          },
+          {
+            "id": "notify",
+            "label": "Tell the on-call channel first",
+            "kind": "checkbox",
+            "value": true
+          },
+          {
+            "id": "reason",
+            "label": "Note for the log",
+            "kind": "textarea",
+            "placeholder": "Why now, in a sentence"
+          }
+        ]
+      }
+    }
+  ],
+  "links": [
+    {
+      "from_window": "card_edits",
+      "from_key": "store",
+      "to_window": "card_store",
+      "to_key": "disk",
+      "relation": "SAME_ENTITY"
+    },
+    {
+      "from_window": "card_edits",
+      "from_key": "ttl",
+      "to_window": "card_ask",
+      "to_key": "*",
+      "relation": "CAUSES"
+    },
+    {
+      "from_window": "card_window",
+      "from_key": "day",
+      "to_window": "card_ask",
+      "to_key": "approve_once",
+      "relation": "BEFORE_AFTER"
+    }
+  ],
+  "briefing": {
+    "headline": "Three edits and one restart are waiting for you.",
+    "voice": "off",
+    "beats": [
+      {
+        "id": "b1",
+        "say": "Three edits to the cache settings are proposed. Each can be accepted or rejected.",
+        "window": "card_edits",
+        "focus_key": "store"
+      },
+      {
+        "id": "b2",
+        "say": "Applying them needs a restart on staging. Answering here only reports your answer.",
+        "window": "card_ask"
+      }
+    ]
+  }
+}

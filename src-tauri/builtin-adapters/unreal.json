@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "unreal",
+  "name": "Unreal Engine",
+  "door": "scripting",
+  "find": {
+    "windows": {
+      "names": ["UnrealEditor-Cmd"],
+      "locations": ["%ProgramFiles%\\Epic Games\\UE_*\\Engine\\Binaries\\Win64\\UnrealEditor-Cmd.exe"]
+    },
+    "macos": {
+      "names": ["UnrealEditor-Cmd"],
+      "locations": ["/Users/Shared/Epic Games/UE_*/Engine/Binaries/Mac/UnrealEditor-Cmd"]
+    },
+    "linux": {
+      "names": ["UnrealEditor-Cmd"],
+      "locations": ["~/UnrealEngine/Engine/Binaries/Linux/UnrealEditor-Cmd"]
+    }
+  },
+  "version": { "args": [] },
+  "can": [
+    "import assets into a project",
+    "change assets and levels with editor Python",
+    "start builds and renders"
+  ],
+  "hand_over": {
+    "args": ["{input}", "-run=pythonscript", "-script={script}"],
+    "script": "{input} is the project's .uproject file and {script} a Python file that uses the unreal module"
+  },
+  "result": "The editor's log in the command output and in the project's Saved/Logs folder, and whatever the script writes or changes in the project.",
+  "cautions": [
+    "Opening a project can take minutes and work the processor and graphics card hard.",
+    "The project needs the Python Editor Script Plugin switched on.",
+    "The script runs with no editor window, so calls that need an open level can fail; -ExecutePythonScript= in place of the last two arguments runs it in the full editor.",
+    "A script can change or delete assets: keep the project under version control."
+  ]
+}

@@ -1,0 +1,1869 @@
+{
+  "about": "What Aurelia's scene_from_card (aurelia/spatial/cards.py) makes of each card in aurelia-scene/consilium-cards.json, in order. Written by scripts/aurelia-card-scenes.mjs; do not edit by hand.",
+  "cards": [
+    {
+      "id": "good-chart",
+      "type": "chart",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-chart",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-chart",
+            "component": "chart",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "kind": "line",
+              "categories": null,
+              "x_label": "",
+              "y_label": "",
+              "unit": "ms",
+              "series": [
+                {
+                  "name": "p50",
+                  "points": [
+                    [
+                      1,
+                      20
+                    ],
+                    [
+                      2,
+                      24
+                    ],
+                    [
+                      3,
+                      19
+                    ]
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-diff",
+      "type": "diff",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-diff",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-diff",
+            "component": "diff",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "subject": "README.md",
+              "changes": [
+                {
+                  "id": "c1",
+                  "heading": "Intro",
+                  "before": "old line",
+                  "after": "new line",
+                  "note": ""
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-approval",
+      "type": "approval",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-approval",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-approval",
+            "component": "approval",
+            "title": "A widget",
+            "severity": "critical",
+            "version": 1,
+            "payload": {
+              "action": "Delete the build folder",
+              "risk": "high",
+              "command": "Remove-Item build -Recurse",
+              "details": [],
+              "blast_radius": "",
+              "rollback": "Rebuild takes 8 minutes"
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-tree",
+      "type": "tree",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-tree",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-tree",
+            "component": "tree",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "nodes": [
+                {
+                  "id": "root",
+                  "label": "Release",
+                  "parent": null,
+                  "owner": "",
+                  "status": "queued",
+                  "note": ""
+                },
+                {
+                  "id": "a",
+                  "label": "Build",
+                  "parent": "root",
+                  "owner": "Ada",
+                  "status": "running",
+                  "note": ""
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-diagram",
+      "type": "diagram",
+      "state": "ready",
+      "error": "A diagram card is Mermaid source, and the HUD has no web engine to draw Mermaid with."
+    },
+    {
+      "id": "good-model",
+      "type": "model",
+      "state": "ready",
+      "error": "A 3D model card is not carried yet: the HUD has no view for one."
+    },
+    {
+      "id": "good-map",
+      "type": "map",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-map",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-map",
+            "component": "map_pin",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "pins": [
+                {
+                  "id": "place",
+                  "label": "Florida",
+                  "lat": 27.8,
+                  "lon": -81.7
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-table",
+      "type": "table",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-table",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-table",
+            "component": "table",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "columns": [
+                "Endpoint",
+                "p95 ms"
+              ],
+              "rows": [
+                [
+                  "/thumb",
+                  61
+                ],
+                [
+                  "/render",
+                  480
+                ]
+              ],
+              "caption": ""
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-kanban",
+      "type": "kanban",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-kanban",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-kanban",
+            "component": "kanban",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "columns": [
+                {
+                  "id": "todo",
+                  "title": "To do",
+                  "cards": [
+                    {
+                      "id": "c1",
+                      "title": "Fix the cache key",
+                      "owner": "Ada",
+                      "note": "",
+                      "tag": ""
+                    }
+                  ]
+                },
+                {
+                  "id": "done",
+                  "title": "Done",
+                  "cards": []
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-timeline",
+      "type": "timeline",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-timeline",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-timeline",
+            "component": "schedule",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "items": [
+                {
+                  "id": "a",
+                  "label": "Build",
+                  "start": "2026-12-01",
+                  "end": "2026-12-05",
+                  "owner": "",
+                  "status": "running",
+                  "milestone": false
+                },
+                {
+                  "id": "b",
+                  "label": "Ship",
+                  "start": "2026-12-08",
+                  "end": "2026-12-08",
+                  "owner": "",
+                  "status": "queued",
+                  "milestone": true
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-matrix",
+      "type": "matrix",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-matrix",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-matrix",
+            "component": "matrix",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "columns": [
+                "Windows",
+                "Mac"
+              ],
+              "rows": [
+                {
+                  "label": "Rust core",
+                  "cells": [
+                    {
+                      "state": "pass",
+                      "text": ""
+                    },
+                    {
+                      "state": "fail",
+                      "text": "2"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-stats",
+      "type": "stats",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-stats",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-stats",
+            "component": "stats",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "items": [
+                {
+                  "label": "CPU",
+                  "value": 42,
+                  "unit": "%",
+                  "percent": 42,
+                  "state": "ok",
+                  "note": ""
+                },
+                {
+                  "label": "Failures",
+                  "value": 3,
+                  "unit": "",
+                  "percent": null,
+                  "state": "none",
+                  "note": ""
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-poll",
+      "type": "poll",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-poll",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-poll",
+            "component": "poll",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "question": "Which store?",
+              "options": [
+                {
+                  "id": "mem",
+                  "label": "In memory",
+                  "note": ""
+                },
+                {
+                  "id": "redis",
+                  "label": "Redis",
+                  "note": ""
+                }
+              ],
+              "multiple": false
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-form",
+      "type": "form",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-form",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-form",
+            "component": "form",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "intro": "",
+              "submit_label": "Send",
+              "fields": [
+                {
+                  "id": "width",
+                  "label": "Width (mm)",
+                  "kind": "number",
+                  "options": [],
+                  "value": 205,
+                  "placeholder": "",
+                  "required": true
+                },
+                {
+                  "id": "rim",
+                  "label": "Rim",
+                  "kind": "select",
+                  "options": [
+                    "15",
+                    "16"
+                  ],
+                  "value": "15",
+                  "placeholder": "",
+                  "required": false
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "good-steps",
+      "type": "steps",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.good-steps",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "good-steps",
+            "component": "steps",
+            "title": "A widget",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "steps": [
+                {
+                  "id": "a",
+                  "title": "Install",
+                  "state": "done",
+                  "command": "npm ci",
+                  "output": "",
+                  "seconds": null
+                },
+                {
+                  "id": "b",
+                  "title": "Build",
+                  "state": "failed",
+                  "command": "",
+                  "output": "error TS2339",
+                  "seconds": null
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "deploy-gate",
+      "type": "approval",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.deploy-gate",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "deploy-gate",
+            "component": "approval",
+            "title": "Deploy to staging",
+            "severity": "warning",
+            "version": 1,
+            "payload": {
+              "action": "Push build 0.3.91 to the staging server",
+              "risk": "medium",
+              "command": "",
+              "details": [],
+              "blast_radius": "",
+              "rollback": ""
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-5034"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "leg",
+      "type": "model",
+      "state": "ready",
+      "error": "A 3D model card is not carried yet: the HUD has no view for one."
+    },
+    {
+      "id": "climb",
+      "type": "chart",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.climb",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "climb",
+            "component": "chart",
+            "title": "Ridgeline Loop: the climb",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "kind": "area",
+              "categories": null,
+              "x_label": "Distance (km)",
+              "y_label": "Height",
+              "unit": "m",
+              "series": [
+                {
+                  "name": "Height above sea level",
+                  "points": [
+                    [
+                      0,
+                      1180
+                    ],
+                    [
+                      0.3,
+                      1200
+                    ],
+                    [
+                      0.6,
+                      1234
+                    ],
+                    [
+                      0.9,
+                      1274
+                    ],
+                    [
+                      1.2,
+                      1316
+                    ],
+                    [
+                      1.5,
+                      1359
+                    ],
+                    [
+                      1.8,
+                      1405
+                    ],
+                    [
+                      2.1,
+                      1453
+                    ],
+                    [
+                      2.4,
+                      1506
+                    ],
+                    [
+                      2.7,
+                      1562
+                    ],
+                    [
+                      3,
+                      1619
+                    ],
+                    [
+                      3.3,
+                      1672
+                    ],
+                    [
+                      3.6,
+                      1717
+                    ],
+                    [
+                      3.9,
+                      1754
+                    ],
+                    [
+                      4.2,
+                      1783
+                    ],
+                    [
+                      4.5,
+                      1810
+                    ],
+                    [
+                      4.8,
+                      1836
+                    ],
+                    [
+                      5.1,
+                      1865
+                    ],
+                    [
+                      5.4,
+                      1894
+                    ],
+                    [
+                      5.7,
+                      1919
+                    ],
+                    [
+                      6,
+                      1934
+                    ],
+                    [
+                      6.3,
+                      1937
+                    ],
+                    [
+                      6.6,
+                      1927
+                    ],
+                    [
+                      6.9,
+                      1908
+                    ],
+                    [
+                      7.2,
+                      1884
+                    ],
+                    [
+                      7.5,
+                      1861
+                    ],
+                    [
+                      7.8,
+                      1839
+                    ],
+                    [
+                      8.1,
+                      1818
+                    ],
+                    [
+                      8.4,
+                      1793
+                    ],
+                    [
+                      8.7,
+                      1760
+                    ],
+                    [
+                      9,
+                      1718
+                    ],
+                    [
+                      9.3,
+                      1667
+                    ],
+                    [
+                      9.6,
+                      1612
+                    ],
+                    [
+                      9.9,
+                      1556
+                    ],
+                    [
+                      10.2,
+                      1503
+                    ],
+                    [
+                      10.5,
+                      1455
+                    ],
+                    [
+                      10.8,
+                      1409
+                    ],
+                    [
+                      11.1,
+                      1363
+                    ],
+                    [
+                      11.4,
+                      1318
+                    ],
+                    [
+                      11.7,
+                      1274
+                    ],
+                    [
+                      12,
+                      1233
+                    ],
+                    [
+                      12.3,
+                      1200
+                    ],
+                    [
+                      12.6,
+                      1180
+                    ]
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "ridgeline"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "visitors",
+      "type": "chart",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.visitors",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "visitors",
+            "component": "chart",
+            "title": "Hikers through the gate each month",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "kind": "bar",
+              "categories": [
+                "Jan",
+                "Feb",
+                "Mar",
+                "Apr",
+                "May",
+                "Jun",
+                "Jul",
+                "Aug",
+                "Sep",
+                "Oct",
+                "Nov",
+                "Dec"
+              ],
+              "x_label": "",
+              "y_label": "",
+              "unit": "",
+              "series": [
+                {
+                  "name": "2025",
+                  "values": [
+                    210,
+                    260,
+                    480,
+                    910,
+                    1620,
+                    2380,
+                    3140,
+                    3020,
+                    1890,
+                    1040,
+                    390,
+                    240
+                  ]
+                },
+                {
+                  "name": "2026",
+                  "values": [
+                    240,
+                    310,
+                    560,
+                    1080,
+                    1840,
+                    2710,
+                    3520,
+                    3390,
+                    2160,
+                    1180,
+                    450,
+                    null
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "ridgeline"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pace",
+      "type": "chart",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.pace",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "pace",
+            "component": "chart",
+            "title": "Pace against slope",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "kind": "scatter",
+              "categories": null,
+              "x_label": "Slope (%)",
+              "y_label": "Pace",
+              "unit": "min/km",
+              "series": [
+                {
+                  "name": "Morning hikes",
+                  "points": [
+                    [
+                      -13,
+                      13.6
+                    ],
+                    [
+                      -12,
+                      14.2
+                    ],
+                    [
+                      -11,
+                      12
+                    ],
+                    [
+                      -10,
+                      10.6
+                    ],
+                    [
+                      -9,
+                      12
+                    ],
+                    [
+                      -8,
+                      12
+                    ],
+                    [
+                      -7,
+                      9.8
+                    ],
+                    [
+                      -6,
+                      9.6
+                    ],
+                    [
+                      -5,
+                      11.4
+                    ],
+                    [
+                      -4,
+                      10.7
+                    ],
+                    [
+                      -3,
+                      8.9
+                    ],
+                    [
+                      -2,
+                      10
+                    ],
+                    [
+                      -1,
+                      11.6
+                    ],
+                    [
+                      0,
+                      10.4
+                    ],
+                    [
+                      1,
+                      9.5
+                    ],
+                    [
+                      2,
+                      11.5
+                    ],
+                    [
+                      3,
+                      12.6
+                    ],
+                    [
+                      4,
+                      11.2
+                    ],
+                    [
+                      5,
+                      11.5
+                    ],
+                    [
+                      6,
+                      14.1
+                    ],
+                    [
+                      7,
+                      14.4
+                    ],
+                    [
+                      8,
+                      13.3
+                    ],
+                    [
+                      9,
+                      14.9
+                    ],
+                    [
+                      10,
+                      17.5
+                    ],
+                    [
+                      11,
+                      17.2
+                    ],
+                    [
+                      12,
+                      16.9
+                    ],
+                    [
+                      13,
+                      19.6
+                    ],
+                    [
+                      14,
+                      21.7
+                    ]
+                  ]
+                },
+                {
+                  "name": "Afternoon hikes",
+                  "points": [
+                    [
+                      -12.5,
+                      14.4
+                    ],
+                    [
+                      -11.5,
+                      11.9
+                    ],
+                    [
+                      -10.5,
+                      11
+                    ],
+                    [
+                      -9.5,
+                      12.5
+                    ],
+                    [
+                      -8.5,
+                      11.9
+                    ],
+                    [
+                      -7.5,
+                      9.7
+                    ],
+                    [
+                      -6.5,
+                      10.1
+                    ],
+                    [
+                      -5.5,
+                      11.6
+                    ],
+                    [
+                      -4.5,
+                      10.4
+                    ],
+                    [
+                      -3.5,
+                      8.9
+                    ],
+                    [
+                      -2.5,
+                      10.4
+                    ],
+                    [
+                      -1.5,
+                      11.5
+                    ],
+                    [
+                      -0.5,
+                      9.9
+                    ],
+                    [
+                      0.5,
+                      9.5
+                    ],
+                    [
+                      1.5,
+                      11.7
+                    ],
+                    [
+                      2.5,
+                      12.2
+                    ],
+                    [
+                      3.5,
+                      10.7
+                    ],
+                    [
+                      4.5,
+                      11.6
+                    ],
+                    [
+                      5.5,
+                      14
+                    ],
+                    [
+                      6.5,
+                      13.7
+                    ],
+                    [
+                      7.5,
+                      12.8
+                    ],
+                    [
+                      8.5,
+                      14.9
+                    ],
+                    [
+                      9.5,
+                      17
+                    ],
+                    [
+                      10.5,
+                      16.3
+                    ],
+                    [
+                      11.5,
+                      16.5
+                    ],
+                    [
+                      12.5,
+                      19.4
+                    ],
+                    [
+                      13.5,
+                      20.9
+                    ],
+                    [
+                      14.5,
+                      20.1
+                    ]
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "ridgeline"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "forecast",
+      "type": "chart",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.forecast",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "forecast",
+            "component": "chart",
+            "title": "Opening day: temperature by hour",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "kind": "line",
+              "categories": [
+                "06:00",
+                "08:00",
+                "10:00",
+                "12:00",
+                "14:00",
+                "16:00",
+                "18:00",
+                "20:00"
+              ],
+              "x_label": "",
+              "y_label": "",
+              "unit": "°C",
+              "series": [
+                {
+                  "name": "Trailhead",
+                  "values": [
+                    7,
+                    10,
+                    15,
+                    19,
+                    21,
+                    20,
+                    16,
+                    12
+                  ]
+                },
+                {
+                  "name": "Summit",
+                  "values": [
+                    0,
+                    2,
+                    6,
+                    9,
+                    11,
+                    10,
+                    7,
+                    3
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "ridgeline"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "trailhead",
+      "type": "map",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.trailhead",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "trailhead",
+            "component": "map_pin",
+            "title": "Where the loop starts",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "pins": [
+                {
+                  "id": "place",
+                  "label": "Trailhead",
+                  "lat": 46.6242,
+                  "lon": 8.0414
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "ridgeline"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "waypoints",
+      "type": "table",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.waypoints",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "waypoints",
+            "component": "table",
+            "title": "Waypoints",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "columns": [
+                "Waypoint",
+                "km",
+                "Height (m)",
+                "Note"
+              ],
+              "rows": [
+                [
+                  "Trailhead",
+                  0,
+                  1180,
+                  "Car park, water tap, map board"
+                ],
+                [
+                  "Fern Gully",
+                  2.4,
+                  1410,
+                  "Shade and a stream crossing"
+                ],
+                [
+                  "The Saddle",
+                  4.6,
+                  1705,
+                  "First view of the summit"
+                ],
+                [
+                  "Summit",
+                  6.3,
+                  1922,
+                  "Exposed: turn back in high wind"
+                ],
+                [
+                  "Lookout",
+                  8.1,
+                  1640,
+                  "Bench facing Mirror Tarn"
+                ],
+                [
+                  "Mill Bridge",
+                  10.4,
+                  1265,
+                  "Last water before the car park"
+                ]
+              ],
+              "caption": "Click a column to sort by it."
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "ridgeline"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "trex-plan",
+      "type": "steps",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.trex-plan",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "trex-plan",
+            "component": "steps",
+            "title": "T. rex: the plan",
+            "severity": "info",
+            "version": 2,
+            "payload": {
+              "steps": [
+                {
+                  "id": "concept",
+                  "title": "Concept: size, stance, what it must do",
+                  "state": "done",
+                  "command": "",
+                  "output": "",
+                  "seconds": null
+                },
+                {
+                  "id": "blockout",
+                  "title": "3D blockout: boxes for size and stance",
+                  "state": "done",
+                  "command": "",
+                  "output": "",
+                  "seconds": null
+                },
+                {
+                  "id": "sculpt",
+                  "title": "Sculpt and polygons: smooth solids, jointed",
+                  "state": "doing",
+                  "command": "",
+                  "output": "",
+                  "seconds": null
+                },
+                {
+                  "id": "move",
+                  "title": "Movement: seven animations",
+                  "state": "todo",
+                  "command": "",
+                  "output": "",
+                  "seconds": null
+                },
+                {
+                  "id": "paint",
+                  "title": "Hide, and a tropical island around it",
+                  "state": "todo",
+                  "command": "",
+                  "output": "",
+                  "seconds": null
+                },
+                {
+                  "id": "sound",
+                  "title": "Sound effects and music",
+                  "state": "todo",
+                  "command": "",
+                  "output": "",
+                  "seconds": null
+                },
+                {
+                  "id": "code",
+                  "title": "Game code that drives it",
+                  "state": "todo",
+                  "command": "",
+                  "output": "",
+                  "seconds": null
+                },
+                {
+                  "id": "files",
+                  "title": "Files for the engine, checked",
+                  "state": "todo",
+                  "command": "",
+                  "output": "",
+                  "seconds": null
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "trex"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "trex-concept",
+      "type": "stats",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.trex-concept",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "trex-concept",
+            "component": "stats",
+            "title": "T. rex: concept",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "items": [
+                {
+                  "label": "Length, nose to tail",
+                  "value": 12.3,
+                  "unit": "m",
+                  "percent": null,
+                  "state": "none",
+                  "note": ""
+                },
+                {
+                  "label": "Hip height",
+                  "value": 3.6,
+                  "unit": "m",
+                  "percent": null,
+                  "state": "none",
+                  "note": ""
+                },
+                {
+                  "label": "Skull",
+                  "value": 1.5,
+                  "unit": "m",
+                  "percent": null,
+                  "state": "none",
+                  "note": ""
+                },
+                {
+                  "label": "Joints that move",
+                  "value": 27,
+                  "unit": "",
+                  "percent": null,
+                  "state": "none",
+                  "note": ""
+                },
+                {
+                  "label": "Movements",
+                  "value": 7,
+                  "unit": "",
+                  "percent": null,
+                  "state": "none",
+                  "note": "idle, walk, run, sneak, attack, roar, eat"
+                },
+                {
+                  "label": "Walk",
+                  "value": 1.6,
+                  "unit": "s",
+                  "percent": null,
+                  "state": "none",
+                  "note": "one stride of both legs"
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "trex"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "trex-files",
+      "type": "table",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.trex-files",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "trex-files",
+            "component": "table",
+            "title": "T. rex: files",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "columns": [
+                "Button",
+                "File",
+                "Holds",
+                "Opens in"
+              ],
+              "rows": [
+                [
+                  "Export glTF",
+                  "t-rex.gltf",
+                  "Model, joints, hide, 7 animations",
+                  "Blender, Unreal, Unity, three.js"
+                ],
+                [
+                  "Export OBJ",
+                  "t-rex.obj",
+                  "Model at rest",
+                  "Any 3D editor"
+                ],
+                [
+                  "Export STL",
+                  "t-rex.stl",
+                  "Model at rest, one solid",
+                  "3D printing, CAD"
+                ],
+                [
+                  "Save WAV",
+                  "roar.wav and five more",
+                  "Each sound, and the music loop",
+                  "Any engine or editor"
+                ],
+                [
+                  "Export video",
+                  "t-rex.webm",
+                  "Every animation with sound, up to 4K",
+                  "Any player"
+                ]
+              ],
+              "caption": "The island is scenery, so it stays out of the model files."
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "trex"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "still-loading",
+      "type": "table",
+      "state": "loading",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.still-loading",
+        "phase": "TRIAGE",
+        "hypothesis": "Benchmarks: loading.",
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "gave-up",
+      "type": "chart",
+      "state": "error",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.gave-up",
+        "hypothesis": "Benchmarks: The benchmark run timed out.",
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "full-approval",
+      "type": "approval",
+      "state": "stale",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.full-approval",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "full-approval",
+            "component": "approval",
+            "title": "Rotate the staging certificate",
+            "severity": "neutral",
+            "version": 3,
+            "payload": {
+              "action": "Replace the TLS certificate on the staging gateway",
+              "risk": "low",
+              "command": "certctl rotate --env staging\ncertctl verify --env staging",
+              "details": [
+                "The old certificate expires in 6 days",
+                "Clients reconnect within a second"
+              ],
+              "blast_radius": "Staging only",
+              "rollback": "Re-issue the previous certificate"
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "full-form",
+      "type": "form",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.full-form",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "full-form",
+            "component": "form",
+            "title": "Tyre order",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "intro": "Sizes for the spare.",
+              "submit_label": "Order",
+              "fields": [
+                {
+                  "id": "name",
+                  "label": "Name on the order",
+                  "kind": "text",
+                  "options": [],
+                  "value": "",
+                  "placeholder": "As on the invoice",
+                  "required": true
+                },
+                {
+                  "id": "notes",
+                  "label": "Notes",
+                  "kind": "textarea",
+                  "options": [],
+                  "value": "Leave at the gate.\nCall first.",
+                  "placeholder": "",
+                  "required": false
+                },
+                {
+                  "id": "width",
+                  "label": "Width (mm)",
+                  "kind": "number",
+                  "options": [],
+                  "value": 205,
+                  "placeholder": "",
+                  "required": false
+                },
+                {
+                  "id": "rim",
+                  "label": "Rim",
+                  "kind": "select",
+                  "options": [
+                    "15",
+                    "16",
+                    "17"
+                  ],
+                  "value": "16",
+                  "placeholder": "",
+                  "required": false
+                },
+                {
+                  "id": "fitted",
+                  "label": "Fit it for me",
+                  "kind": "checkbox",
+                  "options": [],
+                  "value": true,
+                  "placeholder": "",
+                  "required": false
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "full-poll",
+      "type": "poll",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.full-poll",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "full-poll",
+            "component": "poll",
+            "title": "Cache store",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "question": "Which stores should we benchmark?",
+              "options": [
+                {
+                  "id": "mem",
+                  "label": "In memory",
+                  "note": "fastest, lost on restart"
+                },
+                {
+                  "id": "redis",
+                  "label": "Redis",
+                  "note": ""
+                },
+                {
+                  "id": "disk",
+                  "label": "On disk",
+                  "note": ""
+                }
+              ],
+              "multiple": true
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "full-diff",
+      "type": "diff",
+      "state": "ready",
+      "scene": {
+        "type": "SCENE_SPAWN",
+        "storyline_id": "card.full-diff",
+        "ttl_seconds": null,
+        "windows": [
+          {
+            "id": "full-diff",
+            "component": "diff",
+            "title": "Proposed edits",
+            "severity": "info",
+            "version": 1,
+            "payload": {
+              "subject": "config/gateway.toml",
+              "changes": [
+                {
+                  "id": "pool",
+                  "heading": "Connection pool",
+                  "before": "pool_size = 8",
+                  "after": "pool_size = 64",
+                  "note": "back to the value before v2.4.1"
+                },
+                {
+                  "id": "timeout",
+                  "heading": "Timeout",
+                  "before": "",
+                  "after": "timeout_ms = 2500\nretry = 2",
+                  "note": ""
+                },
+                {
+                  "id": "legacy",
+                  "heading": "",
+                  "before": "legacy_mode = true",
+                  "after": "",
+                  "note": ""
+                }
+              ]
+            }
+          }
+        ],
+        "briefing": {
+          "sources": [
+            {
+              "label": "task-1"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

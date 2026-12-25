@@ -1785,6 +1785,10 @@ rather than guessing."
     if prompt::may_prepare_offline_update(true, ctx) && about(&["update", "upgrade", "offline"]) {
         s.push_str(prompt::OFFLINE_UPDATE_GUIDANCE);
     }
+    if ctx.workspace.is_some() {
+        // An installed app (Blender, ffmpeg, ...) the request names: how to hand it a script.
+        s.push_str(&crate::app_harness::guidance_about(&topic));
+    }
     if about(&["remember", "from now on", "always ", "never ", "prefer"]) {
         s.push_str(
             "\n\nTo save one fact every participant should know in later conversations, put it on its own line starting \

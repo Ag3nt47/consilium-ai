@@ -1,0 +1,35 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "kanban",
+      "title": "A card",
+      "payload": {
+        "columns": [
+          {
+            "id": "todo",
+            "title": "To do",
+            "cards": [
+              {
+                "id": "x",
+                "title": "One"
+              }
+            ]
+          },
+          {
+            "id": "done",
+            "title": "Done",
+            "cards": [
+              {
+                "id": "x",
+                "title": "Two"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

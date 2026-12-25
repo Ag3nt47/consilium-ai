@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "davinci-resolve",
+  "name": "DaVinci Resolve",
+  "door": "scripting",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": ["%ProgramFiles%\\Blackmagic Design\\DaVinci Resolve\\fuscript.exe"]
+    },
+    "macos": {
+      "names": [],
+      "locations": ["/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fuscript"]
+    },
+    "linux": {
+      "names": [],
+      "locations": ["/opt/resolve/libs/Fusion/fuscript"]
+    }
+  },
+  "version": { "args": [] },
+  "can": [
+    "read and build timelines in the open project",
+    "bring media into the media pool",
+    "queue and start renders"
+  ],
+  "hand_over": {
+    "args": ["-l", "py3", "{script}"],
+    "script": "{script} is a Python 3 file that uses the Resolve scripting API"
+  },
+  "result": "What the script prints, in the command output. Renders go where the project's render settings say.",
+  "cautions": [
+    "Resolve must already be running with a project open: the script drives that copy.",
+    "The free edition may refuse scripts from outside Resolve; DaVinci Resolve Studio allows them once external scripting is set to Local in its preferences.",
+    "A render can take a long time and use the whole graphics card."
+  ],
+  "unverified": "The language argument of fuscript (-l py3) is written from memory and was not checked against a Resolve install. If it is refused, run the script with Python 3 after setting RESOLVE_SCRIPT_API, RESOLVE_SCRIPT_LIB and PYTHONPATH as Resolve's scripting README says."
+}

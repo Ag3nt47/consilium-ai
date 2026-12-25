@@ -1,0 +1,12 @@
+{
+  "type": "USER_ACTION",
+  "storyline_id": "story_cache_change",
+  "source_window": "card_store",
+  "action_id": "vote",
+  "version": 1,
+  "payload": {
+    "options": [
+      "disk"
+    ]
+  }
+}

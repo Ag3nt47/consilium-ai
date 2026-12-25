@@ -241,6 +241,47 @@ computer draws. It is then a WebM file. Otherwise the card is recorded live whil
 animations play, which is only as smooth as the computer can draw at that size; the file is
 then WebM or MP4, whichever the engine records.
 
+## Changing a card without writing it out again
+
+A large card is expensive to send twice: a 3D model can be tens of thousands of characters, and
+changing one colour used to mean posting all of it again. An AI can post a `widget-edit` fence
+instead. It names the card, gives the next version, and says only what is different:
+
+````
+```widget-edit
+{
+  "widget_id": "trex",
+  "version": 7,
+  "remove": ["data.parts[id=horn]"],
+  "set": {
+    "title": "T. rex, green",
+    "data.parts[id=tail].color": "#5d7a3a",
+    "data.parts[+]": { "id": "spike", "parent": "tail", "shape": "cone", "radius": 0.2, "height": 0.6 }
+  }
+}
+```
+````
+
+- A path starts at `title`, `lifecycle_state`, `theme_override`, `source_run_id` or `data`, and
+  goes on by keys (`data.columns`), places in a list (`[2]`), list items by their `id`
+  (`[id=tail]`), and a final `[+]` to add at the end of a list. A card's `widget_id` and `type`
+  are what it is and cannot be edited.
+- Removals are applied first, in the order written, then each `set`. At most 64 changes in one
+  edit; past that, write the card out.
+- The edit changes the newest earlier version of that card in the conversation, by any AI. The
+  version it gives must be higher.
+- What the edit makes is then a card like any other: it goes through the same check, whole, so
+  an edit can do nothing a card written out could not. The **Source** under the card shows the
+  whole card the edit made.
+- An edit that cannot be applied is shown as text with the reason: the card it names is not in
+  the newest 400 messages, a path leads nowhere, or the result is not a valid card. It makes no
+  version, so the next edit still changes the last good one.
+
+Measured in a test: recolouring one part of a 120-part model is an edit of under a fiftieth of
+the model's size. Checked in a browser: an edit posted into a conversation replaced the pinned
+card with the new version, and a bad one was shown as text with its reason. Not checked: an AI
+writing one unprompted.
+
 ## Beside the chat
 
 A card that arrives is pinned beside the chat: it takes the larger share of the chat column and
@@ -253,7 +294,7 @@ never pushes it out.
 
 Under a pinned card is a box to ask for a change in your own words ("add a river", "make the
 tread deeper"). It goes to the AIs you are asking in the message box, and any of them may answer
-by posting the card again with a higher version, including a card another AI made. That is how
+by posting the card again with a higher version, or a `widget-edit` naming only what changed, including for a card another AI made. That is how
 a model, a 3D scene or a board is built up by you and the council together.
 
 In the Netrunner theme a card arrives like a command box does: the box first, then its title
@@ -283,6 +324,31 @@ Consilium refuses an action the card's type does not list, an action on a card t
 version has replaced, a second answer to an approval or a diff, and a repeat of an action already
 sent. What was sent is read back from the conversation, so this holds after a restart and on a
 linked computer.
+
+## On the Aurelia HUD
+
+While Aurelia is running on this computer, a card has a **Show on HUD** button, in its message
+and when it is pinned. It opens the card as a window on the Aurelia HUD. Aurelia draws it;
+Consilium sends what the card means and draws nothing there. Nothing changes in how an AI
+writes a card, and no card goes to the HUD by itself.
+
+- **What goes:** chart, table, stats, steps, kanban, tree, matrix, poll, form, diff and
+  approval as windows of the same name, a timeline as Aurelia's `schedule`, and a map as one
+  pin. **What does not:** a diagram and a model (the HUD has nothing to draw them with), a card
+  that is still loading or that failed, and a light or dark choice made on the card.
+- **A newer version** of a card on the HUD, written out or made by a `widget-edit`, changes
+  the window where it stands, until the window is closed there or folds away.
+- **What comes back:** a vote, a filled form, a reviewed diff and an approval's answer. Each is
+  sent as the same `WIDGET-ACTION:` line a click on the card here sends, after the same checks,
+  so everything under **Actions** holds for it: a replaced version takes no answer, an
+  approval or a diff is answered once, and a form that asks for a secret never exists as a
+  card. An approval answered on the HUD approves and runs nothing; it is your reply to the AI.
+  The other actions are given on the card in the chat.
+- **Not verified:** inside the installed app with Aurelia on a real desktop. It was run
+  against Aurelia's real HUD drawn without a display.
+
+The details, the limits and what Aurelia may refuse are in `docs/AURELIA_SCENES.md`, under
+**Cards on the HUD**.
 
 ## Theme
 

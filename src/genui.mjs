@@ -33,6 +33,12 @@ export function isWidgetLanguage(language) {
   return WIDGET_LANGUAGES.has(String(language ?? "").toLowerCase());
 }
 
+/** A fence that changes a widget already in the conversation by naming only what is different. */
+export const WIDGET_EDIT_LANGUAGES = new Set(["widget-edit"]);
+export function isWidgetEditLanguage(language) {
+  return WIDGET_EDIT_LANGUAGES.has(String(language ?? "").toLowerCase());
+}
+
 const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const line = (value, limit) => (typeof value === "string" || typeof value === "number"
   ? String(value).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, limit) : "");
@@ -705,6 +711,142 @@ export function parseWidget(source) {
   return { ok: true, widget: { ...widget, data: checked.data } };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Editing a widget without writing it out again.
+//
+// A large widget (a 3D model is tens of thousands of characters) used to be sent whole to change
+// one colour. An edit names the widget, gives the next version and says only what is different:
+//
+//   { "widget_id": "trex", "version": 7,
+//     "remove": ["data.parts[id=horn]"],
+//     "set": { "title": "T. rex, green", "data.parts[id=tail].color": "#5d7a3a", "data.parts[+]": { ... } } }
+//
+// The edit is applied to the newest earlier version of that widget, and the result is then a
+// widget like any other: it goes through `parseWidget` whole, so an edit can do nothing a widget
+// written out could not.
+
+const MAX_EDIT_OPS = 64;
+/** What an edit may reach. A widget's id and type are what it is, and are never edited. */
+const EDIT_ROOTS = new Set(["title", "lifecycle_state", "theme_override", "source_run_id", "data"]);
+const EDIT_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,63}/;
+const EDIT_STEP = /^\[(\+|\d{1,6}|id=[A-Za-z0-9][A-Za-z0-9._:-]{0,79})\]/;
+/** Names that reach an object's own machinery instead of its data. */
+const NOT_A_KEY = new Set(["__proto__", "prototype", "constructor"]);
+
+/** `data.parts[id=tail].color` as its steps: keys, places in a list, list items by their `id`. */
+function editPath(path) {
+  if (typeof path !== "string" || path.length > 400) return null;
+  const steps = [];
+  let rest = path;
+  while (rest) {
+    const key = EDIT_KEY.exec(rest)?.[0];
+    if (!key || NOT_A_KEY.has(key)) return null;
+    steps.push({ key });
+    rest = rest.slice(key.length);
+    for (let found = EDIT_STEP.exec(rest); found; found = EDIT_STEP.exec(rest)) {
+      const inner = found[1];
+      steps.push(inner === "+" ? { append: true } : inner.startsWith("id=") ? { id: inner.slice(3) } : { index: Number(inner) });
+      rest = rest.slice(found[0].length);
+    }
+    if (!rest) break;
+    if (rest[0] !== "." || rest.length === 1) return null;
+    rest = rest.slice(1);
+  }
+  if (!steps.length || steps.length > 16 || !EDIT_ROOTS.has(steps[0].key)) return null;
+  // "Add to the end" only makes sense as the last step.
+  return steps.slice(0, -1).some((step) => step.append) ? null : steps;
+}
+
+/** Where one step leads from `holder`, or `undefined` when there is nothing there. */
+function editStep(holder, step) {
+  if (step.key !== undefined) return isObject(holder) && Object.hasOwn(holder, step.key) ? holder[step.key] : undefined;
+  if (!Array.isArray(holder)) return undefined;
+  if (step.index !== undefined) return holder[step.index];
+  if (step.id !== undefined) return holder.find((item) => isObject(item) && String(item.id) === step.id);
+  return undefined;
+}
+
+function editOne(raw, path, change) {
+  const steps = editPath(path);
+  if (!steps) return `\`${String(path).slice(0, 80)}\` is not a path this edit may use.`;
+  let holder = raw;
+  for (const step of steps.slice(0, -1)) {
+    holder = editStep(holder, step);
+    if (holder === undefined || holder === null || typeof holder !== "object") return `\`${path}\` leads nowhere in the earlier version.`;
+  }
+  const last = steps[steps.length - 1];
+  const missing = `\`${path}\` is not in the earlier version.`;
+  if (last.key !== undefined) {
+    if (!isObject(holder)) return missing;
+    if (change.remove) {
+      if (!Object.hasOwn(holder, last.key)) return missing;
+      // The widget's own top-level fields are part of every widget and cannot be taken away.
+      if (holder === raw) return `\`${path}\` cannot be removed.`;
+      delete holder[last.key];
+    } else {
+      holder[last.key] = change.value;
+    }
+    return "";
+  }
+  if (!Array.isArray(holder)) return missing;
+  if (last.append) {
+    if (change.remove) return `\`${path}\` cannot be removed.`;
+    holder.push(change.value);
+    return "";
+  }
+  const at = last.index !== undefined ? last.index : holder.findIndex((item) => isObject(item) && String(item.id) === last.id);
+  if (at < 0 || at >= holder.length) return missing;
+  if (change.remove) holder.splice(at, 1);
+  else holder[at] = change.value;
+  return "";
+}
+
+/** Reads an edit far enough to know which widget and version it makes. */
+export function readWidgetEdit(source) {
+  if (typeof source !== "string" || !source.trim()) return bad("The edit is empty.");
+  if (new TextEncoder().encode(source).byteLength > MAX_WIDGET_BYTES) return bad("The edit is larger than 128 KiB.");
+  let raw;
+  try { raw = JSON.parse(source); } catch { return bad("The edit is not one valid JSON object."); }
+  if (!isObject(raw)) return bad("The edit is not one JSON object.");
+  const id = line(raw.widget_id, 80);
+  if (!ID.test(id)) return bad("`widget_id` must name the widget this edit changes.");
+  if (!Number.isInteger(raw.version) || raw.version < 2 || raw.version > 1_000_000) return bad("`version` must be the next whole number after the version being changed.");
+  const remove = raw.remove ?? [];
+  const set = raw.set ?? {};
+  if (!Array.isArray(remove) || !isObject(set)) return bad("`remove` must be a list of paths and `set` an object of paths and values.");
+  const count = remove.length + Object.keys(set).length;
+  if (!count) return bad("The edit changes nothing: give `set`, `remove` or both.");
+  if (count > MAX_EDIT_OPS) return bad(`An edit may make at most ${MAX_EDIT_OPS} changes. Write the widget out again for more.`);
+  return { ok: true, edit: { id, version: raw.version, remove, set } };
+}
+
+/**
+ * Applies an edit to the source of the version before it. Returns the source of the new
+ * version, which is then read by `parseWidget` like a widget that was written out.
+ */
+export function applyWidgetEdit(baseSource, editSource) {
+  const read = readWidgetEdit(editSource);
+  if (!read.ok) return read;
+  const { edit } = read;
+  let raw;
+  try { raw = JSON.parse(baseSource); } catch { raw = null; }
+  if (!isObject(raw) || line(raw.widget_id, 80) !== edit.id) return bad("The version this edit changes could not be read.");
+  if (!Number.isInteger(raw.version) || raw.version >= edit.version) return bad(`This edit makes version ${edit.version}, which is not newer than the one it changes.`);
+  // Removals first, in the order written, so "take this out and add that" reads naturally.
+  for (const path of edit.remove) {
+    const failed = editOne(raw, path, { remove: true });
+    if (failed) return bad(failed);
+  }
+  for (const [path, value] of Object.entries(edit.set)) {
+    const failed = editOne(raw, path, { value });
+    if (failed) return bad(failed);
+  }
+  raw.version = edit.version;
+  const source = JSON.stringify(raw);
+  if (new TextEncoder().encode(source).byteLength > MAX_WIDGET_BYTES) return bad("The edited widget is larger than 128 KiB.");
+  return { ok: true, source, id: edit.id, version: edit.version };
+}
+
 /**
  * Tier 3: what to show as plain text when a widget fence cannot be drawn. It keeps whatever can
  * still be read (a title, the data as its type would say it) and falls back to the source.
@@ -804,6 +946,9 @@ export function closedFences(text) {
 export function indexWidgets(events) {
   const latest = new Map();
   const sent = new Map();
+  // The whole source of each version, written out or made by an edit, and why an edit failed.
+  const sources = new Map();
+  const failed = new Map();
   for (const event of events.slice(-NEWEST_EVENTS)) {
     if (event.kind !== "message" || typeof event.text !== "string") continue;
     if (event.sender === "human") {
@@ -818,12 +963,27 @@ export function indexWidgets(events) {
     }
     if (!event.text.includes("```")) continue;
     for (const drawn of widgetsIn(event)) {
-      const known = latest.get(drawn.id);
-      if (!known || drawn.version >= known.version) latest.set(drawn.id, { version: drawn.version, sender: event.sender, eventId: event.id });
+      let made = drawn;
+      if (drawn.edit) {
+        made = editedWidget(event, drawn, latest, sources);
+        if (!made.ok) {
+          failed.set(editKey(event.id, drawn.id, drawn.version), made.error);
+          continue;
+        }
+        sources.set(`${made.id}@${made.version}`, made.source);
+        sources.set(editKey(event.id, made.id, made.version), made.source);
+      } else {
+        sources.set(`${drawn.id}@${drawn.version}`, drawn.source);
+      }
+      const known = latest.get(made.id);
+      if (!known || made.version >= known.version) latest.set(made.id, { version: made.version, sender: event.sender, eventId: event.id });
     }
   }
-  return { latest, sent };
+  return { latest, sent, sources, failed };
 }
+
+/** Where the index keeps what one edit in one message made, or why it could not be made. */
+export const editKey = (eventId, widgetId, version) => `${eventId}:${widgetId}@${version}`;
 
 /**
  * The cards one message draws, read once. The index is rebuilt for every event that arrives, and
@@ -836,13 +996,41 @@ function widgetsIn(event) {
   const kept = DRAWN.get(event);
   if (kept && kept.text === event.text) return kept.drawn;
   const drawn = [];
-  for (const fence of closedFences(event.text)) {
-    if (!isWidgetLanguage(fence.lang)) continue;
-    const parsed = parseWidget(fence.code);
-    if (parsed.ok) drawn.push({ id: parsed.widget.id, version: parsed.widget.version });
+  for (const [fence, found] of closedFences(event.text).entries()) {
+    if (isWidgetEditLanguage(found.lang)) {
+      const read = readWidgetEdit(found.code);
+      drawn.push(read.ok ? { edit: true, fence, id: read.edit.id, version: read.edit.version, source: found.code }
+        : { edit: true, fence, id: "", version: 0, source: found.code, error: read.error });
+      continue;
+    }
+    if (!isWidgetLanguage(found.lang)) continue;
+    const parsed = parseWidget(found.code);
+    if (parsed.ok) drawn.push({ fence, id: parsed.widget.id, version: parsed.widget.version, source: found.code });
   }
   DRAWN.set(event, { text: event.text, drawn });
   return drawn;
+}
+
+/**
+ * The widget an edit makes: the newest earlier version of the one it names, changed, and then
+ * checked whole. Kept beside the message for as long as the version it changed is the same text.
+ */
+const EDITED = new WeakMap();
+function editedWidget(event, drawn, latest, sources) {
+  if (drawn.error) return bad(drawn.error);
+  const before = latest.get(drawn.id);
+  const base = before ? sources.get(`${drawn.id}@${before.version}`) : undefined;
+  if (base === undefined) return bad(`This edit changes \`${drawn.id}\`, which is not in the newest messages of this conversation. Write the widget out whole.`);
+  const kept = EDITED.get(event)?.get(drawn.fence);
+  if (kept && kept.base === base) return kept.made;
+  let made = applyWidgetEdit(base, drawn.source);
+  if (made.ok) {
+    const parsed = parseWidget(made.source);
+    if (!parsed.ok) made = bad(`After this edit the widget is not valid: ${parsed.error}`);
+  }
+  if (!EDITED.has(event)) EDITED.set(event, new Map());
+  EDITED.get(event).set(drawn.fence, { base, made });
+  return made;
 }
 
 /**

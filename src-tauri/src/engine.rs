@@ -3149,6 +3149,8 @@ impl council::Host for RealHost {
         if agents::is_api(agents::effective_kind(agent)) && !focused {
             if let Some(w) = workspace.as_deref() {
                 system.push_str(&prompt::command_box_coding(w, std::env::consts::OS, !crate::peer_sync::is_mirror(conv) && crate::auto_run::is_on(self.store.dir(), conv)));
+                // The apps on this computer are driven through the same command boxes.
+                system.push_str(&crate::app_harness::guidance());
             }
         }
         // The project's memory files: an extract sized to the AI, and how to add to them.

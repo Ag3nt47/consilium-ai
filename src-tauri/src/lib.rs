@@ -3,6 +3,7 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod app_harness;
 mod agent_roster;
 mod agent_updates;
 mod cli_updates;
@@ -3146,6 +3147,8 @@ pub fn run() {
                 tauri::async_runtime::spawn(task);
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
+            // Which creative and game apps are installed, looked up once in the background.
+            app_harness::warm(&data);
             if let Err(error) = process_policy::initialize(&data) {
                 eprintln!("Executable policy unavailable: {error}");
             }
@@ -3586,6 +3589,9 @@ pub fn run() {
             module_packages::install_module_package,
             module_packages::remove_module,
             local_tool_inventory,
+            app_harness::app_harness_list,
+            app_harness::app_harness_refresh,
+            app_harness::app_harness_open_folder,
             network_displays_list,
             network_display_add,
             network_display_remove,

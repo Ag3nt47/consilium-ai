@@ -8,6 +8,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
 import type { SearchOutcome } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
+import type { HarnessView } from "./app-harness.mjs";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
 export interface CatalogTool {
@@ -1167,6 +1168,12 @@ const appApi = {
   forgetApproval: (grant: string) => invoke<Council>("forget_approval", { grant }),
   /** Settings → Tools: not-bundled tools the AIs know about, with install state and pinned commands. */
   toolCatalog: () => invoke<CatalogTool[]>("tool_catalog"),
+  /** Settings → Tools → App harness: every app adapter with what was last found on this computer. */
+  appHarness: () => invoke<HarnessView>("app_harness_list"),
+  /** Reads the adapters folder and looks for every app again. */
+  refreshAppHarness: () => invoke<HarnessView>("app_harness_refresh"),
+  /** Opens the folder the person's own adapters go in, in the system's file manager. */
+  openAppHarnessFolder: () => invoke<void>("app_harness_open_folder"),
   /** Optional local workflows shown by the Modules button. */
   modulesCatalog: () => invoke<ModuleCatalog>("modules_catalog"),
   pickModulePackage: async (): Promise<string | null> => {

@@ -96,6 +96,10 @@ export interface SentAction extends ActionEvent { at: number }
 export interface WidgetIndex {
   latest: Map<string, { version: number; sender: string; eventId: string }>;
   sent: Map<string, SentAction[]>;
+  /** The whole source of each version by `id@version`, and of each edit by `editKey`. */
+  sources: Map<string, string>;
+  /** Why an edit could not be applied, by `editKey`. */
+  failed: Map<string, string>;
 }
 export type DispatchResult =
   | { ok: true; repeated?: true }
@@ -108,6 +112,11 @@ export const THEME_OVERRIDES: readonly ThemeOverride[];
 export const ACTION_PREFIX: string;
 export const WIDGET_TYPES: Record<WidgetType, { label: string; actions: Record<string, { once?: boolean }> }>;
 export function isWidgetLanguage(language: unknown): boolean;
+export const WIDGET_EDIT_LANGUAGES: Set<string>;
+export function isWidgetEditLanguage(language: unknown): boolean;
+export function editKey(eventId: string, widgetId: string, version: number): string;
+export function readWidgetEdit(source: string): { ok: true; edit: { id: string; version: number; remove: unknown[]; set: Record<string, unknown> } } | { ok: false; error: string };
+export function applyWidgetEdit(baseSource: string, editSource: string): { ok: true; source: string; id: string; version: number } | { ok: false; error: string };
 export function parseWidget(source: string): { ok: true; widget: Widget } | { ok: false; error: string };
 export function widgetFallback(source: string, error: string): { title: string; reason: string; lines: string[] };
 export function widgetText(widget: Widget): string[];

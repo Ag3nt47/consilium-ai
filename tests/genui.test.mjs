@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   ACTION_PREFIX, CHANGE_ACTION, WIDGET_TYPES, actionEvent, actionLine, chartCsv, closedFences, createActionRouter, indexWidgets,
-  isWidgetLanguage, noteNumber, parseWidget, readActionLine, widgetFallback, widgetText,
+  applyWidgetEdit, editKey, isWidgetEditLanguage, isWidgetLanguage, noteNumber, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
   tableCsv,
 } from "../src/genui.mjs";
 import { PREVIEW_SCHEMES, nextPreviewScheme, previewColorScheme, readPreviewScheme } from "../src/preview-scheme.mjs";
@@ -517,7 +517,11 @@ test("the AI guidance gives the model's fields and limits as the checks have the
   // The patterns an AI is told of are the ones the checks accept, in the same order.
   const patterns = read("../src/genui.mjs").match(/const PATTERNS = \[([^\]]*)\]/)[1].match(/[a-z]+/g).filter((name) => name !== "none");
   assert.ok(guidance.includes(`"pattern":"${patterns.join("|")}"`), "the guidance's patterns are the checks' patterns");
-  assert.ok(guidance.length <= 5600, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
+  // An edit costs about 450 characters here and saves writing a whole card out again for each change.
+  assert.ok(guidance.length <= 6050, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
+  assert.ok(guidance.includes('emit a closed `widget-edit` fence, {"widget_id":"...","version":next,"remove":["data.parts[id=horn]"],"set":{"title":"...","data.parts[id=tail].color":"#5d7a3a","data.parts[+]":{...}}}'));
+  assert.ok(guidance.includes("at most 64 changes"), "the limit an AI is told is the one the check has");
+  assert.match(read("../src/genui.mjs"), /const MAX_EDIT_OPS = 64;/);
   assert.ok(!/skin image/i.test(guidance), "a skin image is the person's to choose: no AI is told of it");
   // The example in the guidance is a fragment: with the thigh its shin hangs from, it draws.
   const example = guidance.match(/model \(a 3D object[^{]*(\{"units".*?\}\]\}\}) where box/)[1].replace('"name":"...","shape":"box|sphere|cylinder|cone|capsule|torus|lathe|extrude|loft","position":[x,y,z],"rotation":[x,y,z],"color":"#rrggbb"', '"shape":"sphere","radius":1');
@@ -597,7 +601,8 @@ test("a widget is drawn from its data, never from markup the writer sent", () =>
   assert.match(card, /if \(!parsed\.ok\) return <WidgetFallback/);
   const app = read("../src/App.tsx");
   assert.match(app, /if \(fence\.closed && isWidgetLanguage\(fence\.lang\)\) return <WidgetCard/, "only a closed fence is drawn, so a half-written one stays text");
-  assert.match(app, /api\.send\(current, actionLine\(action\), to, 1\)/, "an action leaves as one typed line");
+  // `conversation` is the card's own: the open one, or the one an answer on the Aurelia HUD is for.
+  assert.match(app, /api\.send\(conversation, actionLine\(action\), to, 1\)/, "an action leaves as one typed line");
   const css = read("../src/genui.css");
   for (const token of ["--panel", "--border", "--accent", "--text", "--muted", "--danger"]) assert.ok(css.includes(`var(${token})`), `the shell uses ${token}`);
 });
@@ -658,4 +663,122 @@ test("the demo's document says what the demo's code does", () => {
   assert.ok(document.includes("No AI is asked anything"));
   assert.ok(document.includes("put back when") && read("../src/demo-guard.mjs").includes("takeDemoReturn") && read("../src/App.tsx").includes("playDemo(currentRef.current, draftBox.current?.get() ?? \"\")"), "the demo returns to the conversation and unsent message it started from");
   assert.ok(read("../src/App.tsx").includes("{!(IN_SHELL && demoTour) && <MemoryInspector"), "the memory panel, which asks the app directly, is left out while the demo plays in the app");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Editing a widget without writing it out again.
+
+const editFence = (edit) => "```widget-edit\n" + JSON.stringify(edit) + "\n```";
+const KANBAN = { columns: [
+  { id: "todo", title: "To do", cards: [{ id: "c1", title: "Fix the cache key", owner: "Claude" }, { id: "c2", title: "Write the test", owner: "GPT" }] },
+  { id: "done", title: "Done", cards: [] },
+] };
+
+test("an edit names only what is different and makes the next version", () => {
+  assert.ok(isWidgetEditLanguage("widget-edit") && isWidgetEditLanguage("Widget-Edit"));
+  assert.ok(!isWidgetEditLanguage("widget") && !isWidgetLanguage("widget-edit"));
+  const made = applyWidgetEdit(envelope("kanban", KANBAN), JSON.stringify({
+    widget_id: "w1", version: 2,
+    remove: ["data.columns[id=todo].cards[id=c1]"],
+    set: {
+      title: "Board, after the fix",
+      "data.columns[id=done].cards[+]": { id: "c1", title: "Fix the cache key", owner: "Claude" },
+      "data.columns[0].cards[id=c2].owner": "Gemini",
+      "data.columns[1].title": "Finished",
+    },
+  }));
+  assert.ok(made.ok, made.error);
+  assert.deepEqual([made.id, made.version], ["w1", 2]);
+  const parsed = parseWidget(made.source);
+  assert.ok(parsed.ok, parsed.error);
+  assert.equal(parsed.widget.title, "Board, after the fix");
+  assert.equal(parsed.widget.version, 2);
+  const [todo, done] = parsed.widget.data.columns;
+  assert.deepEqual(todo.cards.map((card) => [card.id, card.owner]), [["c2", "Gemini"]]);
+  assert.deepEqual(done.cards.map((card) => card.id), ["c1"]);
+  assert.equal(done.title, "Finished");
+});
+
+test("an edit can reach a widget's data and its title, and nothing else", () => {
+  const base = envelope("table", GOOD.table);
+  const refused = (edit, why) => {
+    const made = applyWidgetEdit(base, JSON.stringify({ widget_id: "w1", version: 2, ...edit }));
+    assert.equal(made.ok, false, JSON.stringify(edit));
+    if (why) assert.match(made.error, why);
+  };
+  // What a widget is cannot be edited, and an object's own machinery is never a key.
+  for (const path of ["widget_id", "type", "version", "data.__proto__.polluted", "data.constructor.prototype.x", "__proto__", "data..rows", "data.rows[", "data.rows[x]", "data.rows[+].x", ".data", "data.", "", "data.rows[-1]"]) {
+    refused({ set: { [path]: 1 } }, /is not a path this edit may use/);
+  }
+  assert.equal({}.polluted, undefined);
+  refused({ set: { "data.rows[9]": ["a", 1] } }, /is not in the earlier version/);
+  refused({ set: { "data.nothing.here": 1 } }, /leads nowhere/);
+  refused({ remove: ["data.rows[id=missing]"] }, /is not in the earlier version/);
+  refused({ remove: ["title"] }, /cannot be removed/);
+  refused({}, /changes nothing/);
+  refused({ set: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`data.k${i}`, i])) }, /at most 64/);
+  refused({ remove: "data.rows[0]" }, /`remove` must be a list/);
+  // The version must move forward, from the widget the edit names.
+  assert.match(applyWidgetEdit(base, JSON.stringify({ widget_id: "w1", version: 1, set: { title: "x" } })).error, /next whole number/);
+  assert.match(applyWidgetEdit(envelope("table", GOOD.table, { version: 5 }), JSON.stringify({ widget_id: "w1", version: 3, set: { title: "x" } })).error, /not newer/);
+  assert.match(applyWidgetEdit(base, JSON.stringify({ widget_id: "other", version: 2, set: { title: "x" } })).error, /could not be read/);
+  assert.match(readWidgetEdit("not json").error, /not one valid JSON object/);
+  assert.match(readWidgetEdit("").error, /empty/);
+});
+
+test("an edited widget is checked whole, like one that was written out", () => {
+  // The edit itself is well formed; what it makes is not a valid table, so nothing is drawn from it.
+  const index = indexWidgets([
+    message("e1", "claude", fence(envelope("table", GOOD.table))),
+    message("e2", "claude", editFence({ widget_id: "w1", version: 2, set: { "data.columns": "not a list" } })),
+    message("e3", "claude", editFence({ widget_id: "w1", version: 2, set: { "data.rows[+]": ["/upload", 95] } })),
+  ]);
+  assert.match(index.failed.get(editKey("e2", "w1", 2)), /After this edit the widget is not valid/);
+  assert.equal(index.sources.has(editKey("e2", "w1", 2)), false);
+  // The failed edit made no version, so the next edit still changes version 1.
+  const made = parseWidget(index.sources.get(editKey("e3", "w1", 2)));
+  assert.ok(made.ok, made.error);
+  assert.deepEqual(made.widget.data.rows.map((row) => row[0]), ["/thumb", "/render", "/upload"]);
+  assert.deepEqual(index.latest.get("w1"), { version: 2, sender: "claude", eventId: "e3" });
+});
+
+test("edits build on each other, and one without its widget says so", () => {
+  const events = [
+    message("e1", "claude", fence(envelope("kanban", KANBAN))),
+    message("e2", "gpt", `Moved it.\n${editFence({ widget_id: "w1", version: 2, remove: ["data.columns[id=todo].cards[id=c1]"] })}`),
+    message("e3", "claude", editFence({ widget_id: "w1", version: 3, set: { "data.columns[id=todo].cards[id=c2].title": "Write two tests" } })),
+    message("e4", "claude", editFence({ widget_id: "ghost", version: 2, set: { title: "x" } })),
+    message("e5", "human", editFence({ widget_id: "w1", version: 4, set: { title: "typed by a person" } })),
+  ];
+  const index = indexWidgets(events);
+  const third = parseWidget(index.sources.get("w1@3"));
+  assert.ok(third.ok, third.error);
+  assert.deepEqual(third.widget.data.columns[0].cards.map((card) => card.title), ["Write two tests"], "the second edit changed what the first one made");
+  assert.equal(index.sources.get(editKey("e3", "w1", 3)), index.sources.get("w1@3"));
+  assert.deepEqual(index.latest.get("w1"), { version: 3, sender: "claude", eventId: "e3" }, "a person's message draws no widget");
+  assert.match(index.failed.get(editKey("e4", "ghost", 2)), /not in the newest messages of this conversation/);
+  // Built again for the next event, the same edits give the same sources without being redone.
+  const again = indexWidgets([...events, message("e6", "claude", "Done.")]);
+  assert.equal(again.sources.get("w1@3"), index.sources.get("w1@3"));
+});
+
+test("an edit of a large model is a fraction of the model", () => {
+  const parts = Array.from({ length: 120 }, (_, i) => ({ id: `p${i}`, name: `Part ${i}`, shape: "box", size: [1, 2, 3], position: [i, 0, 0], color: "#445566" }));
+  const base = envelope("model", { units: "mm", parts });
+  const edit = JSON.stringify({ widget_id: "w1", version: 2, set: { "data.parts[id=p77].color": "#aa3311" } });
+  const made = applyWidgetEdit(base, edit);
+  assert.ok(made.ok, made.error);
+  const parsed = parseWidget(made.source);
+  assert.ok(parsed.ok, parsed.error);
+  assert.equal(parsed.widget.data.parts[77].color, "#aa3311");
+  assert.equal(parsed.widget.data.parts[76].color, "#445566");
+  assert.ok(edit.length * 50 < base.length, `${edit.length} characters against ${base.length}`);
+});
+
+test("the chat draws an edit through the same card as a widget written out", () => {
+  const app = read("../src/App.tsx");
+  assert.match(app, /if \(fence\.closed && isWidgetEditLanguage\(fence\.lang\)\) return <WidgetEditCard key=\{i\} source=\{fence\.code\} eventId=\{event\.id\}/);
+  const card = read("../src/WidgetCard.tsx");
+  assert.match(card, /const made = index\.sources\.get\(key\);/);
+  assert.match(card, /return <WidgetCard source=\{made\} by=\{by\}/, "what the edit made goes through parseWidget in WidgetCard");
 });

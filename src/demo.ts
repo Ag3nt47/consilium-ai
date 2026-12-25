@@ -11,6 +11,7 @@
 // one message, turn or activity update on request.
 // Nothing here touches the network or real conversations.
 import type { AgentActivity, AgentInfo, ChatEvent, Conversation, Council, LocalWorkLogView, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
+import type { HarnessView } from "./app-harness.mjs";
 import { searchLoaded } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
@@ -704,6 +705,90 @@ function demoCouncil(): Council {
   };
 }
 
+/** The App harness list as a Mac with Blender, ffmpeg and one adapter of the person's own would show it. */
+function demoHarness(): HarnessView {
+  const rule = "\nTo drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 10 minutes. An app not listed is not installed.";
+  const blender = "/Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 1 --python {script}";
+  const ffmpeg = "/opt/homebrew/bin/ffmpeg -hide_banner -nostdin -n -i {input} {output}";
+  const inkscape = "/Applications/Inkscape.app/Contents/MacOS/inkscape {input} --export-filename={output}";
+  return {
+    folder: "~/Library/Application Support/io.github.ag3nt47.consilium/app-harness",
+    scanned_at: Date.now() - 4 * 60_000,
+    adapters: [
+      {
+        id: "blender", name: "Blender", door: "scripting", source: "built-in",
+        found: "/Applications/Blender.app/Contents/MacOS/Blender", version: "4.2.1", version_from: "asked",
+        can: ["import and export models", "build scenes", "render stills and animation"],
+        command: blender, script: "{script} is a Python file that uses bpy",
+        result: "The files the script writes (a render, an export) and Blender's own log in the command output. A Python error ends the run with exit code 1.",
+        cautions: ["A render can take minutes and use the whole graphics card.", "A script can save over a .blend file it opens: work on a copy.", "Add-ons the person installed load too; a script may need to switch one on."],
+        unverified: null, tried: "script-only",
+      },
+      {
+        id: "ffmpeg", name: "ffmpeg", door: "command-line", source: "built-in",
+        found: "/opt/homebrew/bin/ffmpeg", version: "7.1", version_from: "asked",
+        can: ["convert and compress media", "cut, join and resize", "pull out frames or sound"],
+        command: ffmpeg, script: "no script: an option goes before the path it applies to",
+        result: "The output file. Progress and errors are in the command output, and ffprobe, installed beside ffmpeg, reads back a file's length, size and streams.",
+        cautions: ["A long encode can use every processor core.", "With -n ffmpeg never replaces an output file: it says the file already exists and still ends with exit code 0, so read its last lines. Use a new name, or -y only if the person agrees to replace it."],
+        unverified: null, tried: "ran",
+      },
+      {
+        id: "godot", name: "Godot", door: "command-line", source: "built-in", found: null, version: null, version_from: null,
+        can: ["run GDScript with no window", "import assets", "export a build"],
+        command: "godot --headless --script {script}", script: "{script} is a GDScript file that extends SceneTree",
+        result: "What the script prints, in the command output, and the files it writes.",
+        cautions: ["A script that never calls quit() never ends.", "These are Godot 4 arguments; Godot 3 has no --headless.", "To work inside a project, put --path and the project folder before --script."],
+        unverified: null, tried: "not-run",
+      },
+      {
+        id: "unreal", name: "Unreal Engine", door: "scripting", source: "built-in", found: null, version: null, version_from: null,
+        can: ["import assets into a project", "change assets and levels with editor Python", "start builds and renders"],
+        command: "UnrealEditor-Cmd {input} -run=pythonscript -script={script}",
+        script: "{input} is the project's .uproject file and {script} a Python file that uses the unreal module",
+        result: "The editor's log in the command output and in the project's Saved/Logs folder, and whatever the script writes or changes in the project.",
+        cautions: ["Opening a project can take minutes and work the processor and graphics card hard.", "The project needs the Python Editor Script Plugin switched on."],
+        unverified: null, tried: "not-run",
+      },
+      {
+        id: "davinci-resolve", name: "DaVinci Resolve", door: "scripting", source: "built-in", found: null, version: null, version_from: null,
+        can: ["read and build timelines in the open project", "bring media into the media pool", "queue and start renders"],
+        command: "fuscript -l py3 {script}", script: "{script} is a Python 3 file that uses the Resolve scripting API",
+        result: "What the script prints, in the command output. Renders go where the project's render settings say.",
+        cautions: ["Resolve must already be running with a project open: the script drives that copy."],
+        unverified: "The language argument of fuscript (-l py3) is written from memory and was not checked against a Resolve install. If it is refused, run the script with Python 3 after setting RESOLVE_SCRIPT_API, RESOLVE_SCRIPT_LIB and PYTHONPATH as Resolve's scripting README says.",
+        tried: "not-run",
+      },
+      {
+        id: "obs", name: "OBS Studio", door: "remote-control", source: "built-in", found: null, version: null, version_from: null,
+        can: ["switch scenes", "start and stop recording or streaming", "read what is live"],
+        command: null,
+        script: "there is no command form: OBS answers on obs-websocket (ws://127.0.0.1:4455) once the person switches it on under Tools, WebSocket Server Settings",
+        result: "A reply to each request on the same connection. Recordings go where OBS's own settings say.",
+        cautions: ["OBS must be running with its WebSocket server switched on; it is off until the person turns it on."],
+        unverified: null, tried: "not-run",
+      },
+      {
+        id: "inkscape", name: "Inkscape", door: "command-line", source: "own",
+        found: "/Applications/Inkscape.app/Contents/MacOS/inkscape", version: null, version_from: null,
+        can: ["turn an SVG drawing into a PNG or PDF", "convert between vector formats"],
+        command: inkscape, script: "there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format",
+        result: "The file named as {output}. Warnings are in the command output.",
+        cautions: ["An export replaces a file that already has the output's name.", "A drawing with thousands of shapes can take a minute or more."],
+        unverified: null, tried: "not-run",
+      },
+    ],
+    refused: [{ file: "old-renderer.json", reason: "`{project}` is not a placeholder; only {script}, {input} and {output} are" }],
+    guidance: [
+      "\n\nApps on this computer you can drive:",
+      `\n- Blender 4.2.1 (scripting, command line untested): import and export models; build scenes; render stills and animation. \`${blender}\`; {script} is a Python file that uses bpy. Caution: A render can take minutes and use the whole graphics card.`,
+      `\n- ffmpeg 7.1 (command line): convert and compress media; cut, join and resize; pull out frames or sound. \`${ffmpeg}\`; no script: an option goes before the path it applies to. Caution: A long encode can use every processor core.`,
+      `\n- Inkscape (command line, the person's own adapter): turn an SVG drawing into a PNG or PDF; convert between vector formats. \`${inkscape}\`; there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format. Caution: An export replaces a file that already has the output's name.`,
+      rule,
+    ].join(""),
+  };
+}
+
 export const demoApi = {
   modulesCatalog: async () => ({
     directory: "~/Library/Application Support/io.github.ag3nt47.consilium/modules",
@@ -971,6 +1056,9 @@ export const demoApi = {
   },
   saveApproval: async () => ({ ...demoCouncilForApprovals }),
   forgetApproval: async () => ({ ...demoCouncilForApprovals }),
+  appHarness: async (): Promise<HarnessView> => demoHarness(),
+  refreshAppHarness: async (): Promise<HarnessView> => demoHarness(),
+  openAppHarnessFolder: async () => { throw new Error("The adapters folder opens in the app, not the demo"); },
   toolCatalog: async () => [
     { name: "AnonRouter", source: "https://anonrouter.ai", about: "privacy router for AI model APIs", installed: null, detectable: false, install_command: "pip3 install --user anonrouter-confidential==0.1.3.post1" },
     { name: "REA (Reverse Engineer Anything)", source: "https://github.com/morluto/rea", about: "reverse-engineering MCP server", installed: "/usr/local/bin/rea", detectable: true, install_command: "npm install --global --ignore-scripts rea-agents@6.9.0" },

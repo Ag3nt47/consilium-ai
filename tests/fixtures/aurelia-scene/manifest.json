@@ -67,6 +67,72 @@
     }
   },
   {
+    "file": "scene-spawn-cards.json",
+    "schema": "scene.schema.json",
+    "case": "cards linked to each other, with beats that point into them",
+    "valid": true,
+    "accepted": {
+      "windows": 4,
+      "links": 4,
+      "beats": 4
+    }
+  },
+  {
+    "file": "scene-spawn-cards-update.json",
+    "schema": "scene.schema.json",
+    "case": "a newer version of two open cards",
+    "valid": true,
+    "accepted": {
+      "windows": 2,
+      "links": 0,
+      "beats": 0
+    }
+  },
+  {
+    "file": "scene-spawn-cards-answer.json",
+    "schema": "scene.schema.json",
+    "case": "cards that ask: a review, an approval, a vote and a form",
+    "valid": true,
+    "accepted": {
+      "windows": 4,
+      "links": 3,
+      "beats": 2
+    }
+  },
+  {
+    "file": "scene-spawn-cards-plan.json",
+    "schema": "scene.schema.json",
+    "case": "a board, a task tree, a grid of checks and a schedule",
+    "valid": true,
+    "accepted": {
+      "windows": 4,
+      "links": 4,
+      "beats": 0
+    }
+  },
+  {
+    "file": "scene-spawn-from-consilium.json",
+    "schema": "scene.schema.json",
+    "case": "Consilium's cards as its checker emits them, through the bridge",
+    "valid": true,
+    "accepted": {
+      "windows": 7,
+      "links": 0,
+      "beats": 0
+    }
+  },
+  {
+    "file": "scene-spawn-from-consilium-more.json",
+    "schema": "scene.schema.json",
+    "case": "the rest of Consilium's cards, through the bridge",
+    "valid": true,
+    "accepted": {
+      "windows": 6,
+      "links": 0,
+      "beats": 0
+    }
+  },
+  {
     "file": "sync-focus.json",
     "schema": "scene.schema.json",
     "case": "a focused point",
@@ -82,6 +148,30 @@
     "file": "user-action.json",
     "schema": "scene.schema.json",
     "case": "a click reported as data",
+    "valid": true
+  },
+  {
+    "file": "user-action-vote.json",
+    "schema": "scene.schema.json",
+    "case": "a vote: the options picked",
+    "valid": true
+  },
+  {
+    "file": "user-action-form.json",
+    "schema": "scene.schema.json",
+    "case": "a form: what was entered in each field",
+    "valid": true
+  },
+  {
+    "file": "user-action-review.json",
+    "schema": "scene.schema.json",
+    "case": "a review: which changes were accepted and which rejected",
+    "valid": true
+  },
+  {
+    "file": "user-action-approval.json",
+    "schema": "scene.schema.json",
+    "case": "an approval's answer, tied to the version that was shown",
     "valid": true
   },
   {
@@ -145,6 +235,54 @@
     "valid": false
   },
   {
+    "file": "invalid/card-colour.json",
+    "schema": "scene.schema.json",
+    "case": "a colour on a chart's series",
+    "valid": false
+  },
+  {
+    "file": "invalid/card-approval-choices.json",
+    "schema": "scene.schema.json",
+    "case": "an approval that words its own choices",
+    "valid": false
+  },
+  {
+    "file": "invalid/card-form-password.json",
+    "schema": "scene.schema.json",
+    "case": "a form field typed as a password",
+    "valid": false
+  },
+  {
+    "file": "invalid/card-number-size.json",
+    "schema": "scene.schema.json",
+    "case": "a number too large to draw",
+    "valid": false
+  },
+  {
+    "file": "invalid/card-date.json",
+    "schema": "scene.schema.json",
+    "case": "a day that is not on the calendar",
+    "valid": false
+  },
+  {
+    "file": "invalid/card-table-markup.json",
+    "schema": "scene.schema.json",
+    "case": "a table cell that is an object",
+    "valid": false
+  },
+  {
+    "file": "invalid/user-action-nested.json",
+    "schema": "scene.schema.json",
+    "case": "an answer that nests data two levels deep",
+    "valid": false
+  },
+  {
+    "file": "invalid/user-action-many.json",
+    "schema": "scene.schema.json",
+    "case": "an answer with more than eight named values",
+    "valid": false
+  },
+  {
     "file": "invalid/duplicate-window.json",
     "schema": "scene.schema.json",
     "case": "two windows with one id",
@@ -169,6 +307,55 @@
     "file": "invalid/nothing-to-show.json",
     "schema": "scene.schema.json",
     "case": "no window and no hypothesis",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/card-form-secret.json",
+    "schema": "scene.schema.json",
+    "case": "a form that asks for a secret",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/card-chart-values.json",
+    "schema": "scene.schema.json",
+    "case": "a series shorter than the chart's categories",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/card-table-row.json",
+    "schema": "scene.schema.json",
+    "case": "a table row with a cell missing",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/card-tree-loop.json",
+    "schema": "scene.schema.json",
+    "case": "tasks that are each other's parent",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/card-duplicate-id.json",
+    "schema": "scene.schema.json",
+    "case": "two cards on a board with one id",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/card-diff-empty.json",
+    "schema": "scene.schema.json",
+    "case": "a change with neither a before nor an after",
+    "valid": true,
+    "accepted": null
+  },
+  {
+    "file": "invalid/card-schedule-order.json",
+    "schema": "scene.schema.json",
+    "case": "an item that ends before it starts",
     "valid": true,
     "accepted": null
   }

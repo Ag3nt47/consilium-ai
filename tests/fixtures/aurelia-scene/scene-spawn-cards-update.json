@@ -1,0 +1,88 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_release_24",
+  "phase": "CHAIN",
+  "ttl_seconds": 600,
+  "windows": [
+    {
+      "id": "card_pipeline",
+      "component": "steps",
+      "title": "Pipeline",
+      "slot": "bottom_strip",
+      "severity": "info",
+      "version": 2,
+      "payload": {
+        "steps": [
+          {
+            "id": "build",
+            "title": "Build the release candidate",
+            "state": "done",
+            "command": "make release RC=4",
+            "seconds": 198
+          },
+          {
+            "id": "unit",
+            "title": "Unit tests",
+            "state": "done",
+            "seconds": 95.1
+          },
+          {
+            "id": "integration",
+            "title": "Integration tests",
+            "state": "done",
+            "command": "make integration SUITE=all",
+            "seconds": 301.2
+          },
+          {
+            "id": "stage",
+            "title": "Deploy to staging",
+            "state": "doing",
+            "command": "make deploy ENV=staging"
+          },
+          {
+            "id": "smoke",
+            "title": "Smoke test on staging",
+            "state": "todo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_numbers",
+      "component": "stats",
+      "title": "The build in numbers",
+      "slot": "float_anchor",
+      "severity": "info",
+      "version": 2,
+      "payload": {
+        "items": [
+          {
+            "label": "Tests passed",
+            "value": "1,291",
+            "state": "ok",
+            "note": "of 1,291"
+          },
+          {
+            "label": "Failed",
+            "value": 0,
+            "state": "ok",
+            "note": "was 7"
+          },
+          {
+            "label": "Coverage",
+            "value": 86,
+            "unit": "%",
+            "percent": 86,
+            "state": "ok"
+          },
+          {
+            "label": "Build time",
+            "value": "13 min",
+            "state": "ok",
+            "note": "1 min faster"
+          }
+        ]
+      }
+    }
+  ]
+}

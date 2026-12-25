@@ -36,4 +36,14 @@ export function indexScenes(events: readonly SceneEvent[]): Map<string, Storylin
 export function pendingScenes(events: readonly SceneEvent[], options: { now: number; sent: { has(key: string): boolean }; freshMs?: number }): { key: string; author: string; messages: SceneMessage[] }[];
 export function sceneActionLine(action: { storyline_id: string; window: string; action_id: string; label?: string }): string;
 export function readSceneActionLine(text: string): { storyline_id: string; window: string; action_id: string; label: string } | null;
+export const MAX_ACTION_PAYLOAD_CHARS: number;
+/** A value in an answer's payload: text, a number, true or false. */
+export type ActionScalar = string | number | boolean;
+export interface UserAction {
+  storyline_id: string; source_window: string; action_id: string;
+  /** The window's version when the person answered; null when the window had none. */
+  version: number | null;
+  payload: Record<string, ActionScalar | string[] | Record<string, ActionScalar>> | null;
+}
+export function readUserAction(message: unknown): UserAction | null;
 export function actionFromAurelia(message: Record<string, unknown>, conversation: string, stories: Map<string, Storyline>): { author: string; line: string } | null;

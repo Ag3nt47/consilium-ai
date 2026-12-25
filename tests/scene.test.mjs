@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  MAX_STORYLINE_ID, SCENE_ACTION_PREFIX, actionFromAurelia, describeScene, fromWire, indexScenes, isSceneLanguage,
-  parseScene, pendingScenes, readSceneActionLine, sceneActionLine, sceneText, toWire, wireStoryline,
+  MAX_ACTION_PAYLOAD_CHARS, MAX_STORYLINE_ID, SCENE_ACTION_PREFIX, actionFromAurelia, describeScene, fromWire, indexScenes,
+  isSceneLanguage, parseScene, pendingScenes, readSceneActionLine, readUserAction, sceneActionLine, sceneText, toWire, wireStoryline,
 } from "../src/scene.mjs";
 import schema from "../src/aurelia-scene-schema.mjs";
 
@@ -163,6 +163,92 @@ test("a click in Aurelia becomes one line for the AI that sent the scene", () =>
   assert.equal(actionFromAurelia({ ...wire, source_window: "win_metric", action_id: "09:10" }, "conv-1", stories), null);
   assert.equal(actionFromAurelia({ ...wire, action_id: "format-disk" }, "conv-1", stories), null);
   assert.equal(actionFromAurelia({ ...wire, storyline_id: wireStoryline("conv-1", "other") }, "conv-1", stories), null);
+});
+
+test("a day and a time are checked against the calendar and the clock, as Aurelia checks them", () => {
+  const plan = (start, end) => parseScene(JSON.stringify({ type: "SCENE_SPAWN", storyline_id: "s", windows: [{ id: "w", component: "schedule", title: "Plan", payload: { items: [{ id: "a", label: "Build", start, ...(end ? { end } : {}) }] } }] }));
+  assert.equal(plan("2026-02-28", "2026-03-01").ok, true);
+  assert.equal(plan("2024-02-29").ok, true);
+  assert.equal(plan("2026-02-29").error, "windows[0].payload.items[0].start is not a day on the calendar, written YYYY-MM-DD.");
+  assert.equal(plan("2026-13-01").ok, false);
+  assert.equal(plan("2026-04-31").ok, false);
+  assert.equal(plan("2026-04-30", "2026-00-10").error, "windows[0].payload.items[0].end is not a day on the calendar, written YYYY-MM-DD.");
+  const read = (at) => parseScene(JSON.stringify({ type: "SCENE_SPAWN", storyline_id: "s", hypothesis: "Read at a time.", briefing: { sources: [{ label: "metrics", at }] } }));
+  for (const at of ["2026-05-01T09:10:00Z", "2026-05-01t09:10:00.250+02:00", "2026-05-01 09:10:00-0530", "2026-12-31T23:59:60Z"]) assert.equal(read(at).ok, true, at);
+  for (const at of ["2026-05-01", "2026-05-01T09:10:00", "2026-02-30T09:10:00Z", "2026-05-01T24:00:00Z", "2026-05-01T09:60:00Z", "2026-05-01T09:10:60Z", "yesterday"]) {
+    assert.equal(read(at).error, "briefing.sources[0].at is not a date and time with its zone.", at);
+  }
+});
+
+test("an answer from Aurelia is read whole or not at all", () => {
+  // Aurelia's own examples of an answer, good and bad, are told apart the way Aurelia does.
+  let checked = 0;
+  for (const entry of manifest) {
+    const raw = load(entry.file);
+    if (raw.type !== "USER_ACTION") continue;
+    assert.equal(readUserAction(raw) !== null, entry.valid, entry.file);
+    checked += 1;
+  }
+  assert.equal(checked, 7);
+  assert.deepEqual(readUserAction(load("user-action.json")), { storyline_id: "story_9042", source_window: "win_actions", action_id: "rollback", version: null, payload: null });
+  assert.deepEqual(readUserAction(load("user-action-form.json")), {
+    storyline_id: "story_cache_change", source_window: "card_window", action_id: "submit", version: 1,
+    payload: { values: { day: "Tomorrow", hour: 22, notify: true, reason: "Quiet hour.\nNobody is deploying." } },
+  });
+  assert.deepEqual(readUserAction(load("user-action-approval.json")).payload, null);
+
+  const answer = { type: "USER_ACTION", storyline_id: "s", source_window: "w", action_id: "vote" };
+  assert.notEqual(readUserAction({ ...answer, version: 1 }), null);
+  assert.notEqual(readUserAction({ ...answer, version: 1_000_000 }), null);
+  for (const version of [0, -1, 1.5, 1_000_001, "2", null, true]) assert.equal(readUserAction({ ...answer, version }), null, `version ${version}`);
+  // A field the contract does not have, or one missing, or another kind of message.
+  assert.equal(readUserAction({ ...answer, run: "rm -rf" }), null);
+  assert.equal(readUserAction({ ...answer, provider: "aurelia" }), null);
+  assert.equal(readUserAction({ type: "USER_ACTION", storyline_id: "s", action_id: "vote" }), null);
+  assert.equal(readUserAction({ ...answer, type: "WINDOW_CLOSED" }), null);
+  assert.equal(readUserAction({ ...answer, action_id: "has spaces" }), null);
+  for (const other of [null, undefined, "USER_ACTION", 7, [answer]]) assert.equal(readUserAction(other), null);
+  // What goes with an answer: up to eight named values, each a plain value, a list of names,
+  // or one flat set of plain values.
+  const withPayload = (payload) => readUserAction({ ...answer, payload });
+  assert.deepEqual(withPayload({ options: ["a", "b"] }).payload, { options: ["a", "b"] });
+  assert.deepEqual(withPayload({}).payload, {});
+  assert.equal(withPayload([]), null);
+  assert.equal(withPayload("mem"), null);
+  assert.equal(withPayload(null), null);
+  assert.equal(withPayload({ "bad key": 1 }), null);
+  assert.equal(withPayload({ options: ["has spaces"] }), null);
+  assert.equal(withPayload({ options: [1] }), null);
+  assert.equal(withPayload({ options: Array.from({ length: 65 }, (_, at) => `o${at}`) }), null);
+  assert.equal(withPayload({ values: { a: { b: 1 } } }), null);
+  assert.equal(withPayload({ values: { a: ["x"] } }), null);
+  assert.equal(withPayload({ values: { a: null } }), null);
+  assert.equal(withPayload({ values: Object.fromEntries(Array.from({ length: 33 }, (_, at) => [`f${at}`, at])) }), null);
+  assert.equal(withPayload({ note: "x".repeat(2001) }), null);
+  assert.equal(withPayload({ note: "bell\u0007" }), null);
+  assert.equal(withPayload({ count: 1e19 }), null);
+  // Each value may be within its own bound and the whole still too much to pass on.
+  const big = { values: { a: "x".repeat(1990), b: "y".repeat(1990) } };
+  assert.equal(JSON.stringify(big).length > MAX_ACTION_PAYLOAD_CHARS, true);
+  assert.equal(withPayload(big), null);
+  const fits = { values: { a: "x".repeat(1990), b: "y".repeat(1900) } };
+  assert.equal(JSON.stringify(fits).length <= MAX_ACTION_PAYLOAD_CHARS, true);
+  assert.deepEqual(withPayload(fits).payload, fits);
+  // What is read is a copy: changing the message afterwards changes nothing that was read.
+  const sent = { ...answer, payload: { options: ["a"] } };
+  const read = readUserAction(sent);
+  sent.payload.options.push("b");
+  assert.deepEqual(read.payload, { options: ["a"] });
+});
+
+test("a deck's click may name its version, and carries nothing else", () => {
+  const stories = indexScenes([message("e1", "claude", fence(load("scene-spawn.json")))]);
+  const wire = { ...load("user-action.json"), storyline_id: wireStoryline("conv-1", "story_9042") };
+  assert.equal(actionFromAurelia({ ...wire, version: 2 }, "conv-1", stories).line, actionFromAurelia(wire, "conv-1", stories).line);
+  assert.equal(actionFromAurelia({ ...wire, payload: { options: ["rollback"] } }, "conv-1", stories), null);
+  assert.equal(actionFromAurelia({ ...wire, payload: {} }, "conv-1", stories), null);
+  assert.equal(actionFromAurelia({ ...wire, version: 0 }, "conv-1", stories), null);
+  assert.equal(actionFromAurelia({ ...wire, extra: true }, "conv-1", stories), null);
 });
 
 test("the example in the documentation is a scene Aurelia would accept the shape of", () => {

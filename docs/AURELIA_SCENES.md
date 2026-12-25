@@ -16,6 +16,7 @@ feature:
 | Hand the scene to Aurelia's bus on this computer | Host a bus, or reach any other computer |
 | Show a chip in the chat: where the scene went, and what it holds as text | Turn a scene into a widget card. Widgets (`docs/GENERATIVE_WIDGETS.md`) stay a separate thing in the chat |
 | Pass the pointer both ways, and report a choice made on the HUD to the AI that drew the scene | Approve or run anything because of a click |
+| Send one of its own cards to the HUD when you ask, as a scene of one window (see **Cards on the HUD**) | Draw the card there. Aurelia draws it with its own component, in its own theme |
 
 ![The chat chip for a scene that Aurelia is showing. Its status reads "Shown in Aurelia · you chose Propose rollback", the windows are listed by title, and under it the choice appears as a line in the chat.](images/aurelia-scene-chip.png)
 
@@ -51,7 +52,9 @@ Aurelia's bus says it is up; otherwise the guidance is left out of their instruc
 ````
 
 - **Components:** `chart_diff`, `split_diff`, `entity_card`, `timeline`, `map_pin`,
-  `image_canvas`, `action_deck`.
+  `image_canvas`, `action_deck`. The contract also holds the twelve components that carry
+  Consilium's cards (see **Cards on the HUD**). The AIs are not told to write those in a scene:
+  an AI draws a card as a `widget`, and you decide whether it goes to the HUD.
 - **Links** tie one named element (a chart tick, a row, an event, a pin) to another in a
   different window. They are what makes resting on one show the others.
 - **Briefing** is the order to tell it in. Without one Aurelia writes its own.
@@ -97,6 +100,82 @@ Consilium's usual approval. A deck is answered once.
 **One voice at a time.** While Consilium is reading replies aloud in a conversation, its scenes
 ask Aurelia to caption the briefing and not speak it.
 
+## Cards on the HUD
+
+A card an AI drew in the chat (`docs/GENERATIVE_WIDGETS.md`) can be opened as a window on the
+HUD. That is your choice, card by card: **Show on HUD** on the card, in its message or pinned
+beside the chat. The AIs are told nothing new and write cards as they always did.
+
+The button is there only while Aurelia's bus has greeted Consilium and the card is of a kind
+Aurelia has a window for. If Aurelia is not running there is no button, and nothing is kept to
+send later.
+
+**What goes.** One card is one storyline of one window. The translation is Aurelia's
+(`scene_from_card` in its `aurelia/spatial/cards.py`); `src/card-scene.mjs` is the same few
+lines in JavaScript and is held to the Python's output card by card.
+
+| Card | Window on the HUD | What changes on the way |
+|---|---|---|
+| `chart`, `table`, `stats`, `steps`, `kanban`, `tree`, `matrix`, `poll`, `diff` | the component of the same name | A chart's series are written per category (`values`) or as `[x, y]` `points`, as an AI writes them |
+| `form` | `form` | The button's words go as `submit_label` |
+| `approval` | `approval` | `risk` also sets the window's severity: low `info`, medium `warning`, high `critical` |
+| `timeline` | `schedule` | Aurelia already had a `timeline` of another kind |
+| `map` | `map_pin` | One pin at the card's place, named by its `label` or else its title. `zoom` is not carried |
+| `diagram` | not carried | The HUD has no web engine to draw Mermaid with |
+| `model` | not carried | The HUD has no view for a 3D model |
+
+- The card's id is the window's id, its title the window's title, and its `version` the
+  window's `version`. The task it came from (`source_run_id`) is named as the scene's source.
+- A card marked out of date goes with the severity `neutral`. A light or dark choice made on
+  the card does not go: Aurelia draws every window in its own theme.
+- A card that is still loading or that failed has no window, so it has no button. If a later
+  version of a card on the HUD is one of those, it is not sent and the window keeps what it
+  shows; the card in the chat says so.
+- The storyline is named `card.` and the card's id (a long id is cut and given a short
+  fingerprint), and for its conversation like every other storyline.
+- Aurelia checks the card again when it arrives and is stricter in a few places (a number
+  beyond ±1e18, a day that is not on the calendar). A card it refuses stays in the chat and
+  says why: **Aurelia did not show this: …**
+
+**A newer version changes the card where it stands.** While a card is on the HUD, a newer
+version that arrives in its conversation, written out whole or made by a `widget-edit`, is
+sent to the same storyline and window, and Aurelia redraws the window in place. This lasts
+until the window goes: you close it on the HUD, Aurelia folds it away, Aurelia quits, or
+Consilium does. Nothing is remembered across a restart of Consilium.
+
+**An answer on the HUD is the card's own answer.** Aurelia reports it, Consilium reads it
+against the card that was sent, and it leaves by the path a click on the card in the chat
+takes: the same checks, then the same line to the AI that drew the card, shown as your own
+message. The AI cannot tell which surface you used.
+
+| Card | Answer on the HUD | Line the AI gets |
+|---|---|---|
+| `poll` | the options picked | `WIDGET-ACTION: {"action":"vote","payload":{"options":[…]},…}` |
+| `form` | what was entered | `WIDGET-ACTION: {"action":"submit","payload":{"values":{…}},…}` |
+| `diff` | each change accepted or rejected | `WIDGET-ACTION: {"action":"apply_changes","payload":{"accepted":[…],"rejected":[…]},…}` |
+| `approval` | approve once, approve for the session, or reject | `WIDGET-ACTION: {"action":"approve_once","payload":{},…}` |
+
+- **An approval answered on the HUD approves and runs nothing**, exactly as on the card in the
+  chat. It is your reply to the AI that asked. A command the AI then runs still follows your
+  Auto-run setting, and Consilium's own approval of a command is not touched by it.
+- **A replaced version takes no answer.** If a newer version of the card is in the chat, an
+  answer given in the older one on the HUD is refused as it is in the chat, and so is a second
+  answer to a card already answered. The card in the chat says what was not sent.
+- **A form keeps its rules.** A form that asks for a password, key or other secret is refused
+  as a card, so it never reaches the HUD. An answer must hold a value for every field and for
+  nothing else, each of its field's kind, within the lengths the form in the chat allows (300
+  characters for a line, 2,000 for a block), with every required field filled; the whole
+  answer is at most 4,000 characters, as in the chat.
+- **Anything else is refused whole.** A report must be a `USER_ACTION` within the contract's
+  bounds: only its six fields; a `version` from 1 to 1,000,000; a `payload` of at most 8 named
+  values, each a text of at most 2,000 characters, a number, true or false, a list of at most
+  64 ids, or one flat set of at most 32 such plain values; at most 4,000 characters as compact
+  JSON. It must name the storyline, the window and the version of a card Consilium sent, an
+  answer that kind of card gives on the HUD, and ids the card holds. A report that fails any
+  of this sends nothing, and nothing in it is trimmed into shape.
+- The other things a card can ask for (move a board card, pause or retry a task, retry a
+  step, ask for a change in your own words) are given on the card in the chat.
+
 ## How it connects
 
 1. When Aurelia starts its scene bus it writes `scene-bus.json` into its own data folder
@@ -116,9 +195,12 @@ none of this is active and a scene reads as text.
 | File | Job |
 |---|---|
 | `src/aurelia-scene-schema.mjs` | Aurelia's schema, copied unchanged |
-| `src/scene.mjs` | Check a fence, name storylines, say a scene in words, read a choice |
+| `src/scene.mjs` | Check a fence, name storylines, say a scene in words, read a choice or an answer |
 | `src/aurelia-link.mjs` | The connection to the bus |
 | `src/SceneChip.tsx` | The chip, and the one place the app meets the link |
+| `src/card-scene.mjs` | A card as a scene of one window, and an answer on the HUD as the card's action |
+| `src/card-hud.mjs` | Which cards are on the HUD: updates in place, answers, and when a card has gone |
+| `src/WidgetCard.tsx` | The **Show on HUD** button, and the card's own way out for an answer |
 | `src-tauri/src/aurelia_scene.rs` | Find and read the bus file |
 | `src-tauri/src/prompt.rs` (`SCENE_GUIDANCE`) | What the AIs are told |
 
@@ -130,9 +212,21 @@ npm test
 ```
 
 That re-copies the schema and its fixtures. `tests/scene.test.mjs` checks Consilium's reading
-of every fixture against the outcome Aurelia's manifest says it must have.
-`tests/aurelia-live.test.mjs` runs the link against Aurelia's real bus when `AURELIA_REPO` and
-`AURELIA_PYTHON` are set.
+of every fixture against the outcome Aurelia's manifest says it must have. The schema is never
+edited here: if it uses a rule the small reader in `src/scene.mjs` does not know, the reader
+is taught the rule.
+
+When the cards or their translation changed, also write down again what Aurelia's Python makes
+of each of its example cards, and change `src/card-scene.mjs` until it says the same:
+
+```sh
+AURELIA_PYTHON=python3 node scripts/aurelia-card-scenes.mjs ../Aurelia-HUD---Augmentation-Engine
+node --test tests/card-scene.test.mjs
+```
+
+`tests/aurelia-live.test.mjs` runs when `AURELIA_REPO` and `AURELIA_PYTHON` are set: the link
+against Aurelia's real bus, and Consilium's cards on Aurelia's real HUD drawn without a display
+(shown, updated in place, answered by clicks in the HUD's windows, closed).
 
 ## Limits
 
@@ -146,6 +240,19 @@ of every fixture against the outcome Aurelia's manifest says it must have.
   conversation is the one open.
 - **Only choices are reported to the AI.** Closing a window or acknowledging a storyline
   updates the chip and sends no message, so it does not spend a turn.
+- **A card stays on the HUD until you close it.** Its scene asks Aurelia not to fold it away
+  (`ttl_seconds: null`), where an AI's own storyline folds after five minutes unanswered. This
+  needs Aurelia's bus from 2026-12-25 or later: an older one forgot any storyline at its time
+  whatever the HUD still showed, and then dropped an answer given in it without a word.
+- **Six storylines are open on the HUD at once.** Each card is one. Aurelia holds a seventh in
+  its dock and does not open its window; Consilium still says the card is on the HUD.
+- **A card on the HUD is updated while its conversation is the open one.** A newer version
+  that arrives while you are in another conversation is sent when you come back. An answer on
+  the HUD is delivered to the card's conversation whichever one is open.
+- **`card.` names.** An AI-written scene called `card.` and a card's id, in the same
+  conversation, would share that card's storyline.
+- **The pointer is not passed for a card.** Resting on a row of a card on the HUD lights
+  nothing in the chat, and the other way round.
 
 ## Not yet verified
 
@@ -155,3 +262,10 @@ of every fixture against the outcome Aurelia's manifest says it must have.
 - The macOS and Linux app origin (`tauri://localhost`) against the bus. It is on Aurelia's
   allowed list; only `http://tauri.localhost` was exercised.
 - An AI writing a scene from the guidance in a live conversation.
+- Cards on the HUD inside the installed app. The checks so far: the translation against
+  Aurelia's Python for its 32 example cards; six kinds of card (chart, table, vote, form, diff,
+  approval) through the real link and bus to the real HUD drawn without a display, updated in
+  place and answered by clicks in the HUD's own windows; and the button, the update and the
+  answer once in a browser at the app's Windows origin against that HUD. Not seen: how a card
+  looks on a real screen, and an answer for a card whose conversation is not the open one
+  inside the installed app.

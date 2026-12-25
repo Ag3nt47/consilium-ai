@@ -1,0 +1,248 @@
+# App harness
+
+The app harness lets the AIs in a conversation drive creative and game software on your computer:
+Blender, ffmpeg, Godot, Unreal Engine, Unity, DaVinci Resolve, OBS, and any app you describe
+yourself.
+
+There is one engine in Consilium and one small **adapter** for each app. An adapter is data, not
+code. Every adapter answers the same five questions:
+
+1. Is the app installed, and which version?
+2. What can it do (import, render, export, build)?
+3. How is it handed a script or a file?
+4. How does the result come back (a file, a picture, a log)?
+5. What should you know before approving?
+
+The AIs then work the same way against every app: an AI writes a script to a file in the project
+folder, shows it, and puts the command in a command box. You approve it like any other command,
+the app runs it, and the output comes back into the conversation. Adding an app means adding an
+adapter file, not changing Consilium.
+
+## What Consilium does, and what it never does
+
+- It **looks** for each app: program names on the search path and whole paths in the places the
+  app's installer uses. Only whether a file is there is checked.
+- It **asks a built-in app its version** (`blender --version`, `ffmpeg -version`,
+  `godot --version`), with a four-second limit. The names and arguments of those are compiled into
+  Consilium. Unreal Engine, Unity, DaVinci Resolve and OBS are never started: their version is read
+  from the install folder's name when it has one, and is otherwise shown as not known.
+- It **never starts a program that one of your own adapter files names**, not even to ask its
+  version. A file dropped into a folder must not be a way to run a program without an approval.
+- It **tells the AIs** which apps were found, with the exact command form for each.
+- It **shows you** the same list in Settings → Tools and terminal → App harness.
+- It **runs no script and no app to do work**. That only happens in a command box, under the
+  approvals, Auto-run rules and administrator rules you already have.
+- It **installs nothing**. An app that is not installed is not mentioned to the AIs. Installing one
+  stays the separate install request (`REQUEST:` with `INSTALL_COMMAND_JSON`) described in the
+  tool list.
+
+Consilium looks once when it starts and again when you press **Refresh**. It does not look on
+every message.
+
+## The doors
+
+An adapter says which door it uses. They are listed here from the most dependable to the least:
+
+| Door | `door` value | Meaning |
+| --- | --- | --- |
+| The app's own scripting | `scripting` | The app runs a script in its own scripting language (Blender Python, Unreal Python, Unity batch mode, Resolve scripting). |
+| Its command line | `command-line` | The app does one job from a command and ends (ffmpeg, Godot with no window). |
+| A remote-control interface | `remote-control` | The running app listens for requests (obs-websocket). Described only: Consilium has no command form for it. |
+
+Screen control (clicking through an app's windows) is not part of the harness.
+
+## Built-in adapters
+
+These ship inside Consilium, in `src-tauri/builtin-adapters/`. `{script}`, `{input}` and `{output}`
+stand for paths the AI fills in.
+
+| App | Door | Command form | Version | Tried when written |
+| --- | --- | --- | --- | --- |
+| Blender | scripting | `blender --background --python-exit-code 1 --python {script}` | asked with `--version` | The script side was run with Blender's Python module (bpy 5.3.1). The `blender` command line itself was not run. |
+| ffmpeg | command line | `ffmpeg -hide_banner -nostdin -n -i {input} {output}` | asked with `-version` | Run on a real job (ffmpeg 6.1.1 on Linux). |
+| Godot | command line | `godot --headless --script {script}` | asked with `--version` | Not run. Godot 4 arguments. |
+| Unreal Engine | scripting | `UnrealEditor-Cmd {input} -run=pythonscript -script={script}` | from the folder name (`UE_5.4`) | Not run. |
+| Unity | scripting | `Unity -batchmode -quit -projectPath {input} -executeMethod ConsiliumHarness.Run -logFile {output}` | from the folder name (`2022.3.45f1`) | Not run. |
+| DaVinci Resolve | scripting | `fuscript -l py3 {script}` | not known | Not run, and **unverified**: see below. |
+| OBS Studio | remote control | none (obs-websocket on `ws://127.0.0.1:4455`) | not known | Not run. Described only. |
+
+Notes on each:
+
+- **Blender**: `{script}` is a Python file that uses `bpy`. `--python-exit-code 1` makes a Python
+  error end the run with exit code 1. A working example is
+  [`examples/app-harness/blender-scene.py`](../examples/app-harness/blender-scene.py): it makes a
+  cube, exports it as glTF and renders one small PNG.
+- **ffmpeg**: there is no script. An option goes before the path it applies to. `-nostdin` is
+  there because a command box has no terminal to type into. `-n` never replaces an output file
+  that exists; ffmpeg 6.1.1 then says the file already exists and still ends with exit code 0, so
+  the last lines of its output have to be read.
+- **Godot**: `{script}` is a GDScript file that extends `SceneTree` and calls `quit()`. To work
+  inside a project, `--path` and the project folder go before `--script`.
+- **Unreal Engine**: `{input}` is the project's `.uproject` file. The project needs the Python
+  Editor Script Plugin switched on. The script runs with no editor window.
+- **Unity**: `{input}` is the project folder and `{output}` the log file. The script is a C# file
+  saved in the project as `Assets/Editor/ConsiliumHarness.cs` with a `public static void Run()`.
+- **DaVinci Resolve**: found by its script host, `fuscript`. Resolve must already be running with a
+  project open. The language argument (`-l py3`) is written from memory and was not checked
+  against a Resolve install, so this adapter is marked `unverified` and says so wherever it is
+  shown. If the argument is refused, run the script with Python 3 after setting
+  `RESOLVE_SCRIPT_API`, `RESOLVE_SCRIPT_LIB` and `PYTHONPATH` as Resolve's scripting README says.
+- **OBS Studio**: the WebSocket server is off until you turn it on in OBS (Tools → WebSocket Server
+  Settings). Its password is yours: a script reads it from a place you choose, never from the
+  conversation.
+
+Only Blender's script side and ffmpeg could be tried where these adapters were written. The
+install locations for Windows and macOS, and for Unreal Engine, Unity, DaVinci Resolve, Godot and
+OBS on every system, come from each app's documentation and were not checked on a real install.
+If an app of yours is installed somewhere else, add your own adapter for it with a different id.
+
+## Your own adapters
+
+Put one JSON file for each app in the `app-harness` folder inside Consilium's data folder:
+
+| Platform | Adapters folder |
+| --- | --- |
+| Windows | `%APPDATA%\io.github.ag3nt47.consilium\app-harness` |
+| macOS | `~/Library/Application Support/io.github.ag3nt47.consilium/app-harness` |
+| Linux | `${XDG_DATA_HOME:-~/.local/share}/io.github.ag3nt47.consilium/app-harness` |
+
+**Open the adapters folder** in Settings opens it (and makes it if it is not there). The file's
+name must be the adapter's `id` followed by `.json`. Press **Refresh** after adding or changing a
+file; restarting is not needed.
+
+### A complete example
+
+This is [`examples/app-harness/inkscape.json`](../examples/app-harness/inkscape.json), saved as
+`inkscape.json`:
+
+```json
+{
+  "schema_version": 1,
+  "id": "inkscape",
+  "name": "Inkscape",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["inkscape"],
+      "locations": ["%ProgramFiles%\\Inkscape\\bin\\inkscape.exe"]
+    },
+    "macos": {
+      "names": ["inkscape"],
+      "locations": ["/Applications/Inkscape.app/Contents/MacOS/inkscape"]
+    },
+    "linux": {
+      "names": ["inkscape"],
+      "locations": ["/var/lib/flatpak/exports/bin/org.inkscape.Inkscape"]
+    }
+  },
+  "version": { "args": ["--version"] },
+  "can": [
+    "turn an SVG drawing into a PNG or PDF",
+    "convert between vector formats"
+  ],
+  "hand_over": {
+    "args": ["{input}", "--export-filename={output}"],
+    "script": "there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format"
+  },
+  "result": "The file named as {output}. Warnings are in the command output.",
+  "cautions": [
+    "An export replaces a file that already has the output's name.",
+    "A drawing with thousands of shapes can take a minute or more."
+  ]
+}
+```
+
+With Inkscape installed, the AIs are told its command form as
+`/usr/bin/inkscape {input} --export-filename={output}` (with the path found on your computer), and
+that it is your own adapter.
+
+### Fields
+
+Every field below is checked. A field that is not in this table is refused, so a misspelt field is
+never silently dropped.
+
+| Field | Required | Rules |
+| --- | --- | --- |
+| `schema_version` | yes | `1`. |
+| `id` | yes | Lowercase letters, digits and interior hyphens, up to 32 characters. The same as the file name without `.json`. Not the id of a built-in adapter. |
+| `name` | yes | The app's name, up to 40 characters. |
+| `door` | yes | `scripting`, `command-line` or `remote-control`. |
+| `find` | yes | Where to look, for `windows`, `macos` and `linux`. At least one system needs a name or a location. |
+| `find.<system>.names` | no | Up to 6 program names to look up on the search path. A bare file name of letters, digits and `. _ + -`: never a path, never a command. On Windows `.exe`, `.cmd` and `.bat` are added for you. |
+| `find.<system>.locations` | no | Up to 8 whole paths to the program, each up to 260 characters. See below. |
+| `version.args` | no | Up to 4 arguments that make the program print its version. No placeholders. For your own adapters this is shown to you and never run. |
+| `can` | yes | 1 to 8 short phrases, each up to 80 characters. |
+| `hand_over.args` | yes | The arguments that follow the program, one list entry for each argument: up to 24, each up to 120 characters, 400 in all. Empty for `remote-control`, and only for it. |
+| `hand_over.script` | yes | What the script is and what each placeholder stands for, up to 200 characters. |
+| `result` | yes | How the result comes back, up to 240 characters. |
+| `cautions` | no | Up to 6 things to know before approving, each up to 200 characters. |
+| `unverified` | no | Leave it out when the command form is certain. Otherwise say which part is not, up to 300 characters; it is shown wherever the adapter is shown. |
+
+All text must be plain printable text on one line: no control characters, no line breaks and no
+invisible characters that hide or reorder text.
+
+### The command form
+
+`hand_over.args` is a list, never one string, so an argument is always one argument. The fixed
+text of an argument may hold only letters, digits and `- _ = . , : / + @ [ ]`: no spaces, quotes or
+shell marks. Three placeholders stand for paths, and nothing else in braces is accepted:
+
+| Placeholder | Stands for |
+| --- | --- |
+| `{script}` | The script file the AI wrote. |
+| `{input}` | A file or folder the app reads (a video, a drawing, a project). |
+| `{output}` | The file the app writes. |
+
+A placeholder can be a whole argument (`{script}`) or part of one (`-script={script}`).
+
+### Locations
+
+A location is the whole path to the program, written the way its system writes paths:
+
+- **macOS and Linux**: starts with `/` or with `~/` for your home folder, with `/` between
+  folders.
+- **Windows**: starts with a drive such as `C:\`, or with `%ProgramFiles%\`,
+  `%ProgramFiles(x86)%\` or `%LocalAppData%\`, with `\` between folders (written `\\` in JSON). No
+  other variable is filled in.
+
+One `*` is allowed, for the part of a folder name that changes with the version, as in
+`%ProgramFiles%\\Blender Foundation\\Blender *\\blender.exe`. When several folders fit, the newest
+version with the program in it is the one found, and what the `*` stood for is shown as the
+version. `.` and `..` are not allowed, nor are quotes, `` ` ``, `$`, `;`, `|`, `&`, `<` or `>`.
+
+### When a file is refused
+
+A file that breaks a rule is listed under **Refused adapter files** with the reason, and is never
+shown to an AI. The other adapters are not affected. A file is refused when it:
+
+- is not a regular file, is larger than 16 KiB, or is not UTF-8 text;
+- is not valid JSON, lacks a required field, or has a field that is not in the table;
+- has a `schema_version` other than `1`, an `id` that differs from the file name, or the id of a
+  built-in adapter;
+- has text that is too long, empty, or not plain printable text;
+- names a program that is not a bare file name, or a location that breaks the rules above;
+- uses a placeholder other than `{script}`, `{input}` and `{output}`, or an argument with a
+  character outside the allowed set;
+- is a `remote-control` adapter with arguments, or any other adapter with none;
+- is the 33rd or a later adapter: 32 of your own are read.
+
+## What the AIs are told
+
+An AI is told about the apps only when at least one was found, and only when it has a project
+folder to write a script into and a way to change files there (its own tools, or command boxes
+that run in that folder). A local model with a short prompt is told about an app when the request
+names it. The text is never longer than 2,000 characters; with three apps it stays under 1,200.
+Apps that do not fit are counted in a closing note and stay listed in Settings.
+
+For a computer with only ffmpeg it reads:
+
+```text
+Apps on this computer you can drive:
+- ffmpeg 6.1.1 (command line): convert and compress media; cut, join and resize; pull out frames or sound. `/usr/local/bin/ffmpeg -hide_banner -nostdin -n -i {input} {output}`; no script: an option goes before the path it applies to. Caution: A long encode can use every processor core.
+To drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 10 minutes. An app not listed is not installed.
+```
+
+Each app's line carries its marks: `untested` for a command form that was not run when the adapter
+was written, `command line untested` for Blender, `unverified arguments: check its help first`
+for an adapter marked `unverified`, and `the person's own adapter` for one of yours. Settings shows
+the exact text under **What the AIs are told**.

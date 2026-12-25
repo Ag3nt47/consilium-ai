@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.3.95
+
+An **app harness** ([docs/APP_HARNESS.md](docs/APP_HARNESS.md)): the AIs can drive Blender, ffmpeg, Godot, Unreal Engine, Unity and DaVinci Resolve on your computer the same way, one small adapter file per app, with every script still run in a command box you approve. Only ffmpeg and Blender's Python side have been run so far. With [Aurelia](docs/AURELIA_SCENES.md) running, **Show on HUD** opens a card as a window on the HUD, where it updates in place and your answer comes back as the card's own. And **card edits**: an AI changes a card by saying only what is different, so recolouring one part of a large 3D model no longer means sending the whole model again. The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.3.94
 
 A work log for local AIs (**Local AIs → Work log**): one line per turn a local model takes, with its speed, its thinking where the model gives any, what was sent back or handed over and how it ended, kept on this computer only. And a fix and speed release: twelve defects found by reviewing the newest code (video export, the 3D card, Research routines, the demo), long AI answers between linked computers no longer leave a chat out of sync, and less work while a conversation runs, each change measured. The list is in [CHANGELOG.md](CHANGELOG.md).
