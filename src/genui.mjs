@@ -217,7 +217,7 @@ function diagram(data) {
 // A 3D object built from parametric parts, the way a simple CAD model is: solids placed and
 // turned in space. Y is up and rotations are in degrees. Nothing here is geometry yet: the card
 // (WidgetModel.tsx) turns each part into a mesh.
-const MAX_PARTS = 200;
+const MAX_PARTS = 400;
 const size = (value, low = 1e-4, high = 1e4) => { const n = number(value); return n !== null && n >= low && n <= high ? n : null; };
 const triple = (value, fallback, check = (n) => (number(n) !== null && Math.abs(n) <= 1e5 ? n : null)) => {
   if (value === undefined || value === null) return fallback;
@@ -245,12 +245,194 @@ const SHAPES = {
   lathe: (raw) => { const profile = pairs(raw.profile, 2, 64, 0); return profile && { profile }; },
   // A flat outline of [x, y] points pushed out to a depth: a bracket, a plate, a gear blank.
   extrude: (raw) => { const outline = pairs(raw.outline, 3, 128, -1e4), depth = size(raw.depth); return outline && depth && { outline, depth }; },
+  // A smooth limb or body: a path of [x, y, z, radius] points (a fifth number makes the section
+  // an oval: its height radius), joined by a rounded skin. A torso, a neck, a tail, a leg.
+  loft: (raw) => {
+    if (!Array.isArray(raw.path) || raw.path.length < 2 || raw.path.length > 24) return null;
+    const path = [];
+    for (const point of raw.path) {
+      if (!Array.isArray(point) || (point.length !== 4 && point.length !== 5)) return null;
+      const [x, y, z] = point.slice(0, 3).map((n) => (number(n) !== null && Math.abs(n) <= 1e5 ? n : null));
+      const wide = size(point[3]), tall = point.length === 5 ? size(point[4]) : wide;
+      if (x === null || y === null || z === null || !wide || !tall) return null;
+      path.push([x, y, z, wide, tall]);
+    }
+    return { path };
+  },
 };
+
+/** The world around a model: a sky, a sun that casts shadows, a sea, a haze. Every part of it is a number or a colour. */
+function surroundings(value) {
+  if (!isObject(value)) return null;
+  const sky = Array.isArray(value.sky) && value.sky.length === 2 && hex(value.sky[0]) && hex(value.sky[1]) ? [hex(value.sky[0]), hex(value.sky[1])] : null;
+  const sun = triple(value.sun, null);
+  const water = isObject(value.water) && number(value.water.level) !== null && Math.abs(value.water.level) <= 1e5
+    ? { level: value.water.level, color: hex(value.water.color) || "#1d7fa6" } : null;
+  return {
+    sky, sun: sun && sun.some((n) => n !== 0) ? sun : null, shadows: value.shadows !== false, water,
+    haze: within(value.haze, 0, 1, 0), light: within(value.light, 0.2, 3, 1),
+  };
+}
+
+/** Where the model is first seen from. */
+function viewpoint(value) {
+  if (!isObject(value)) return null;
+  const from = triple(value.from, null), to = triple(value.to, null);
+  return from && to && from.some((n, i) => n !== to[i]) ? { from, to } : null;
+}
+
+const DETAILS = ["low", "medium", "high"];
+const PATTERNS = ["none", "stripes", "spots", "scales", "checker", "hide", "noise"];
+const MAX_CLIPS = 12;
+const MAX_TRACKS = 80;
+const MAX_KEYS = 40;
+const MAX_SOUNDS = 16;
+const MAX_LAYERS = 4;
+const MAX_NOTES = 256;
+const WAVES = ["sine", "square", "sawtooth", "triangle", "noise"];
+const DRUMS = ["kick", "snare", "hat"];
+const FILTERS = ["lowpass", "highpass", "bandpass"];
+const hex = (value) => (typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value) ? value.toLowerCase() : "");
+const within = (value, low, high, fallback) => { const n = number(value); return n === null ? fallback : Math.min(high, Math.max(low, n)); };
+
+/** Keys of `[seconds, x, y, z]`, in order of time and inside the clip. */
+function keys(value, duration) {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || !value.length || value.length > MAX_KEYS) return "bad";
+  const out = [];
+  for (const key of value) {
+    if (!Array.isArray(key) || key.length !== 4 || key.some((n) => number(n) === null || Math.abs(n) > 1e5)) return "bad";
+    if (key[0] < 0 || key[0] > duration + 1e-6 || (out.length && key[0] <= out[out.length - 1][0])) return "bad";
+    out.push(key.slice());
+  }
+  return out;
+}
+
+/** Named movements: for each part that moves, where it is turned to (degrees) or placed at given seconds. */
+function animations(value, ids, sounds) {
+  if (value === undefined || value === null) return { ok: true, list: [] };
+  if (!Array.isArray(value) || value.length > MAX_CLIPS) return bad(`A model holds at most ${MAX_CLIPS} animations.`);
+  const seen = new Set();
+  const list = [];
+  for (const raw of value) {
+    if (!isObject(raw)) return bad("Each animation must be an object.");
+    const id = line(raw.id, 64);
+    if (!ID.test(id) || seen.has(id)) return bad("Each animation needs its own short id.");
+    seen.add(id);
+    const duration = size(raw.duration, 0.1, 30);
+    if (!duration) return bad(`Animation "${id}" needs a duration from 0.1 to 30 seconds.`);
+    if (!Array.isArray(raw.tracks) || !raw.tracks.length || raw.tracks.length > MAX_TRACKS) return bad(`Animation "${id}" needs 1 to ${MAX_TRACKS} tracks.`);
+    const tracks = [];
+    const moved = new Set();
+    for (const track of raw.tracks) {
+      const part = isObject(track) ? line(track.part, 64) : "";
+      if (!ids.has(part)) return bad(`Animation "${id}" moves a part that is not in the model: "${part}".`);
+      if (moved.has(part)) return bad(`Animation "${id}" has two tracks for "${part}".`);
+      moved.add(part);
+      const rotation = keys(track.rotation, duration), position = keys(track.position, duration);
+      if (rotation === "bad" || position === "bad" || (!rotation && !position)) {
+        return bad(`In animation "${id}", "${part}" needs rotation or position keys, each [seconds, x, y, z], in order and within the duration (at most ${MAX_KEYS}).`);
+      }
+      tracks.push({ part, rotation, position });
+    }
+    const events = [];
+    if (Array.isArray(raw.events) && raw.events.length > 24) return bad(`Animation "${id}" has too many sound events: 24 is the most.`);
+    for (const event of Array.isArray(raw.events) ? raw.events : []) {
+      const at = isObject(event) ? number(event.at) : null;
+      const sound = isObject(event) ? line(event.sound, 64) : "";
+      if (at === null || at < 0 || at > duration || !sounds.has(sound)) return bad(`Animation "${id}" has an event that needs a time within it and a sound from the model's sounds.`);
+      events.push({ at, sound });
+    }
+    list.push({ id, name: line(raw.name, 40) || id, duration, loop: raw.loop !== false, tracks, events });
+  }
+  return { ok: true, list };
+}
+
+/**
+ * Sound effects, each described and never loaded: up to four layers of a wave or noise whose pitch
+ * slides from one frequency to another, with a fade in and out, and optionally a filter that
+ * sweeps and a vibrato.
+ */
+function soundEffects(value) {
+  if (value === undefined || value === null) return { ok: true, list: [] };
+  if (!Array.isArray(value) || value.length > MAX_SOUNDS) return bad(`A model holds at most ${MAX_SOUNDS} sounds.`);
+  const seen = new Set();
+  const list = [];
+  for (const raw of value) {
+    if (!isObject(raw)) return bad("Each sound must be an object.");
+    const id = line(raw.id, 64);
+    if (!ID.test(id) || seen.has(id)) return bad("Each sound needs its own short id.");
+    seen.add(id);
+    if (!Array.isArray(raw.layers) || !raw.layers.length || raw.layers.length > MAX_LAYERS) return bad(`Sound "${id}" needs 1 to ${MAX_LAYERS} layers.`);
+    const layers = [];
+    for (const layer of raw.layers) {
+      if (!isObject(layer) || !WAVES.includes(layer.wave)) return bad(`Each layer of sound "${id}" needs a wave: ${WAVES.join(", ")}.`);
+      const length = size(layer.length, 0.02, 6);
+      if (!length) return bad(`Each layer of sound "${id}" needs a length from 0.02 to 6 seconds.`);
+      const from = within(layer.from, 20, 12_000, 220);
+      const filter = isObject(layer.filter) && FILTERS.includes(layer.filter.type)
+        ? { type: layer.filter.type, from: within(layer.filter.from, 20, 16_000, 1200), to: within(layer.filter.to ?? layer.filter.from, 20, 16_000, 1200) } : null;
+      const vibrato = isObject(layer.vibrato) ? { rate: within(layer.vibrato.rate, 0.1, 60, 6), depth: within(layer.vibrato.depth, 0, 2000, 10) } : null;
+      layers.push({
+        wave: layer.wave, from, to: within(layer.to ?? layer.from, 20, 12_000, from), start: within(layer.start, 0, 6, 0), length,
+        volume: within(layer.volume, 0, 1, 0.5), attack: within(layer.attack, 0, 3, 0.01), release: within(layer.release, 0, 5, Math.min(0.2, length / 2)), filter, vibrato,
+      });
+    }
+    const duration = Math.max(...layers.map((layer) => layer.start + layer.length));
+    if (duration > 8) return bad(`Sound "${id}" is longer than 8 seconds.`);
+    list.push({ id, name: line(raw.name, 40) || id, duration, layers });
+  }
+  return { ok: true, list };
+}
+
+const NOTE = /^([A-Ga-g])([#b]?)(-?\d)$/;
+const SEMITONE = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
+/** "A4" or a MIDI number, as a MIDI number; null when it is neither. */
+export function noteNumber(value) {
+  if (typeof value === "number") return Number.isInteger(value) && value >= 0 && value <= 127 ? value : null;
+  const found = typeof value === "string" ? NOTE.exec(value.trim()) : null;
+  if (!found) return null;
+  const midi = 12 * (Number(found[3]) + 1) + SEMITONE[found[1].toLowerCase()] + (found[2] === "#" ? 1 : found[2] === "b" ? -1 : 0);
+  return midi >= 0 && midi <= 127 ? midi : null;
+}
+
+/** A loop of music: a tempo and up to six tracks of notes, each `[beat, note, beats]`. A drum track's notes need only the beat. */
+function music(value) {
+  if (value === undefined || value === null) return { ok: true, music: null };
+  if (!isObject(value)) return bad("A model's music must be an object.");
+  const tempo = size(value.tempo, 40, 240);
+  if (!tempo) return bad("Music needs a tempo from 40 to 240 beats a minute.");
+  if (!Array.isArray(value.tracks) || !value.tracks.length || value.tracks.length > 6) return bad("Music needs 1 to 6 tracks.");
+  const tracks = [];
+  let end = 0;
+  for (const raw of value.tracks) {
+    const wave = isObject(raw) && (WAVES.includes(raw.wave) || DRUMS.includes(raw.wave)) ? raw.wave : null;
+    if (!wave || wave === "noise") return bad(`Each music track needs a wave: ${[...WAVES.filter((name) => name !== "noise"), ...DRUMS].join(", ")}.`);
+    if (!Array.isArray(raw.notes) || !raw.notes.length || raw.notes.length > MAX_NOTES) return bad(`Each music track needs 1 to ${MAX_NOTES} notes.`);
+    const drum = DRUMS.includes(wave);
+    const notes = [];
+    for (const note of raw.notes) {
+      const beat = number(Array.isArray(note) ? note[0] : note);
+      const midi = drum ? 0 : Array.isArray(note) ? noteNumber(note[1]) : null;
+      const beats = drum ? 0.25 : Array.isArray(note) ? size(note[2] ?? 1, 0.05, 64) : null;
+      if (beat === null || beat < 0 || beat >= 1024 || midi === null || !beats) {
+        return bad(drum ? "A drum track's notes are beats, each a number from 0." : "Each note is [beat, note, beats], with the note like \"E2\" or \"F#3\".");
+      }
+      notes.push({ beat, midi, beats });
+      end = Math.max(end, beat + beats);
+    }
+    tracks.push({ wave, volume: within(raw.volume, 0, 1, 0.4), notes });
+  }
+  const beats = size(value.beats, 1, 1024) ?? Math.max(1, Math.ceil(end));
+  if ((beats * 60) / tempo > 120) return bad("One loop of music lasts at most two minutes.");
+  return { ok: true, music: { name: line(value.name, 60), tempo, beats, volume: within(value.volume, 0, 1, 0.5), tracks } };
+}
 
 function model(data) {
   if (!Array.isArray(data.parts) || !data.parts.length) return bad("A model needs at least one part.");
   if (data.parts.length > MAX_PARTS) return bad(`A model holds at most ${MAX_PARTS} parts.`);
   const parts = [];
+  const ids = new Set();
   for (const raw of data.parts) {
     if (!isObject(raw)) return bad("Each model part must be an object.");
     const name = line(raw.name, 60) || `Part ${parts.length + 1}`;
@@ -259,16 +441,58 @@ function model(data) {
     if (!dims) return bad(`Part "${name}" has a missing or out-of-range size for a ${raw.shape}.`);
     const position = triple(raw.position, [0, 0, 0]);
     const rotation = triple(raw.rotation, [0, 0, 0]);
-    if (!position || !rotation) return bad(`Part "${name}" needs position and rotation as three numbers each.`);
-    const color = typeof raw.color === "string" && /^#[0-9a-fA-F]{6}$/.test(raw.color) ? raw.color.toLowerCase() : "";
-    parts.push({ name, shape: raw.shape, ...dims, position, rotation, color });
+    // `offset` moves the solid away from the part's own point, which is where it turns: a leg's
+    // point is its hip, and its solid hangs below.
+    const offset = triple(raw.offset, [0, 0, 0]);
+    const scale = triple(raw.scale, [1, 1, 1], (n) => size(n, 0.01, 100));
+    if (!position || !rotation || !offset) return bad(`Part "${name}" needs position, rotation and offset as three numbers each.`);
+    if (!scale) return bad(`Part "${name}" needs its scale as three numbers from 0.01 to 100.`);
+    // A part with no id of its own gets "part-" and its place in the list, so it can still be told apart.
+    const id = raw.id === undefined ? `part-${parts.length + 1}` : line(raw.id, 64);
+    if (!ID.test(id) || ids.has(id)) return bad(`Part "${name}" needs an id of its own.`);
+    ids.add(id);
+    const parent = raw.parent === undefined || raw.parent === null ? null : line(raw.parent, 64);
+    const pattern = PATTERNS.includes(raw.pattern) ? raw.pattern : "none";
+    parts.push({
+      // Scenery is the world around the model: it is drawn, and left out of the files a model is saved as.
+      id, name, parent, scenery: raw.scenery === true, shape: raw.shape, ...dims, position, rotation, offset, scale, color: hex(raw.color),
+      color2: hex(raw.color2), pattern, patternScale: within(raw.pattern_scale, 0.1, 50, 4),
+      roughness: within(raw.roughness, 0, 1, 0.6), metalness: within(raw.metalness, 0, 1, 0.08),
+    });
   }
-  return { ok: true, data: { units: line(data.units, 12), note: line(data.note, 240), parts } };
+  // A part hangs from its parent and moves with it. No part may be its own ancestor.
+  const byId = new Map(parts.map((part) => [part.id, part]));
+  for (const part of parts) {
+    if (part.parent !== null && !byId.has(part.parent)) return bad(`Part "${part.name}" hangs from a part that is not in the model: "${part.parent}".`);
+    let depth = 0;
+    for (let up = part; up.parent !== null; up = byId.get(up.parent)) {
+      depth += 1;
+      if (depth > 24 || up.parent === part.id) return bad(`Part "${part.name}" hangs from itself, or its chain of parents is longer than 24.`);
+    }
+  }
+  const sounds = soundEffects(data.sounds);
+  if (!sounds.ok) return sounds;
+  const clips = animations(data.animations, ids, new Set(sounds.list.map((sound) => sound.id)));
+  if (!clips.ok) return clips;
+  const song = music(data.music);
+  if (!song.ok) return song;
+  return {
+    ok: true,
+    data: {
+      units: line(data.units, 12), note: line(data.note, 240), parts,
+      detail: DETAILS.includes(data.detail) ? data.detail : "high", shading: data.shading === "flat" ? "flat" : "smooth", ground: data.ground === true,
+      style: data.style === "cartoon" ? "cartoon" : "realistic", scene: surroundings(data.scene), camera: viewpoint(data.camera),
+      animations: clips.list, sounds: sounds.list, music: song.music,
+    },
+  };
 }
 
 const modelText = (data) => [
   ...(data.note ? [data.note] : []),
-  ...data.parts.map((part) => `${part.name}: ${part.shape} at ${part.position.join(", ")}${data.units ? ` ${data.units}` : ""}`),
+  ...data.parts.map((part) => `${part.name}: ${part.shape} at ${part.position.join(", ")}${data.units ? ` ${data.units}` : ""}${part.parent ? ` (on ${part.parent})` : ""}`),
+  ...data.animations.map((clip) => `Animation ${clip.name}: ${clip.duration} s${clip.loop ? ", loops" : ""}, moves ${clip.tracks.length} part${clip.tracks.length === 1 ? "" : "s"}`),
+  ...data.sounds.map((sound) => `Sound ${sound.name}: ${Math.round(sound.duration * 100) / 100} s`),
+  ...(data.music ? [`Music${data.music.name ? ` ${data.music.name}` : ""}: ${data.music.tempo} beats a minute, ${data.music.tracks.length} track${data.music.tracks.length === 1 ? "" : "s"}`] : []),
 ];
 
 function map(data) {

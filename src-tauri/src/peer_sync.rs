@@ -126,6 +126,8 @@ struct Mirrors {
     /// the owner; unlike the live echo hint, these receipts survive app restart.
     #[serde(default)]
     chat_pending: HashMap<String, HashSet<String>>,
+    /// Local mirror events with nothing left to deliver: the owner has them, or can never take
+    /// them (`give_up_pending_chat`).
     #[serde(default)]
     chat_confirmed: HashSet<String>,
     /// One-to-one migration receipts for imports predating source event identities.
@@ -928,6 +930,40 @@ impl Sync {
         if let Some(events) = mirrors.chat_unsent.get_mut(local) { events.remove(id); }
         let mut sent = self.sent.lock().unwrap();
         if let Some(index) = sent.iter().position(|(conversation, body)| conversation == local && body == text.trim()) {
+            sent.remove(index);
+        }
+        Ok(true)
+    }
+
+    /// Whether the owning computer can never take `event`. It drops a human reply longer than
+    /// `MAX_TEXT` without a word (`take_reply`), so no copy ever comes back to settle it.
+    fn undeliverable(event: &Event) -> bool {
+        event.sender == "human" && event.kind == "message" && event.text.chars().count() > MAX_TEXT
+    }
+
+    /// Stops waiting for the owner to confirm a reply it can never take, and returns whether one
+    /// was waiting. A version before 0.3.92 stored and queued such a reply; it was then sent
+    /// again on every check and kept its conversation "out of sync" for good. The message stays
+    /// in this copy. It is filed with the confirmed ones, which is what keeps a restart or the
+    /// window showing it again from queuing it once more (`recover_local_pending`,
+    /// `outgoing_prepared`).
+    fn give_up_pending_chat(&self, event: &Event) -> Result<bool, String> {
+        let local = &event.conversation;
+        let mut mirrors = self.mirrors.lock().unwrap();
+        let pending = mirrors.chat_pending.get_mut(local).is_some_and(|events| events.remove(&event.id));
+        let unsent = mirrors.chat_unsent.get_mut(local).is_some_and(|events| events.remove(&event.id));
+        if !pending && !unsent { return Ok(false); }
+        let filed = mirrors.chat_confirmed.insert(event.id.clone());
+        if let Err(error) = self.save(&mirrors) {
+            // Not saved, so still waiting: the next check tries again, and the human is told once.
+            if filed { mirrors.chat_confirmed.remove(&event.id); }
+            if pending { mirrors.chat_pending.entry(local.clone()).or_default().insert(event.id.clone()); }
+            if unsent { mirrors.chat_unsent.entry(local.clone()).or_default().insert(event.id.clone()); }
+            return Err(error);
+        }
+        drop(mirrors);
+        let mut sent = self.sent.lock().unwrap();
+        if let Some(index) = sent.iter().position(|(conversation, body)| conversation == local && body == event.text.trim()) {
             sent.remove(index);
         }
         Ok(true)

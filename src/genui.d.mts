@@ -17,7 +17,30 @@ export interface TreeNode { id: string; label: string; parent: string | null; ow
 export interface TreeData { nodes: TreeNode[] }
 export interface DiagramData { language: "mermaid"; code: string; caption: string }
 
-interface PartBase { name: string; position: [number, number, number]; rotation: [number, number, number]; color: string }
+type Triple = [number, number, number];
+interface PartBase {
+  id: string; name: string; parent: string | null; scenery: boolean; position: Triple; rotation: Triple; offset: Triple; scale: Triple; color: string;
+  color2: string; pattern: "none" | "stripes" | "spots" | "scales" | "checker" | "hide" | "noise"; patternScale: number; roughness: number; metalness: number;
+}
+/** Keys of `[seconds, x, y, z]`. */
+export type ModelKeys = [number, number, number, number][];
+export interface ModelClip {
+  id: string; name: string; duration: number; loop: boolean;
+  tracks: { part: string; rotation: ModelKeys | null; position: ModelKeys | null }[];
+  events: { at: number; sound: string }[];
+}
+export type SoundWave = "sine" | "square" | "sawtooth" | "triangle" | "noise";
+export interface SoundLayer {
+  wave: SoundWave; from: number; to: number; start: number; length: number; volume: number; attack: number; release: number;
+  filter: { type: "lowpass" | "highpass" | "bandpass"; from: number; to: number } | null;
+  vibrato: { rate: number; depth: number } | null;
+}
+export interface ModelSound { id: string; name: string; duration: number; layers: SoundLayer[] }
+export interface ModelMusic {
+  name: string; tempo: number; beats: number; volume: number;
+  tracks: { wave: Exclude<SoundWave, "noise"> | "kick" | "snare" | "hat"; volume: number; notes: { beat: number; midi: number; beats: number }[] }[];
+}
+export function noteNumber(value: unknown): number | null;
 export type ModelPart = PartBase & (
   | { shape: "box"; size: [number, number, number] }
   | { shape: "sphere"; radius: number }
@@ -27,8 +50,16 @@ export type ModelPart = PartBase & (
   | { shape: "torus"; radius: number; tube: number }
   | { shape: "lathe"; profile: [number, number][] }
   | { shape: "extrude"; outline: [number, number][]; depth: number }
+  | { shape: "loft"; path: [number, number, number, number, number][] }
 );
-export interface ModelData { units: string; note: string; parts: ModelPart[] }
+export interface ModelData {
+  units: string; note: string; parts: ModelPart[];
+  detail: "low" | "medium" | "high"; shading: "smooth" | "flat"; ground: boolean;
+  style: "realistic" | "cartoon";
+  scene: { sky: [string, string] | null; sun: Triple | null; shadows: boolean; water: { level: number; color: string } | null; haze: number; light: number } | null;
+  camera: { from: Triple; to: Triple } | null;
+  animations: ModelClip[]; sounds: ModelSound[]; music: ModelMusic | null;
+}
 export interface MapData { latitude: number; longitude: number; zoom: number; label: string }
 
 export interface TableData { columns: string[]; rows: (string | number)[][]; caption: string }

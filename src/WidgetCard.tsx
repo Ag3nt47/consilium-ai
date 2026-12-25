@@ -1,16 +1,17 @@
 import { Component, Fragment, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, IN_APP } from "./api";
+import { saveBytes, saveTextFile } from "./api";
+import { IN_SHELL } from "./demo-guard.mjs";
 import { CardReveal, nestedRevealStyle } from "./CardReveal";
 import { netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { CardWriting } from "./typed";
 import { clock } from "./fmt";
 import {
   CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, indexWidgets, parseWidget, readActionLine, widgetFallback, widgetText,
-  type ActionEvent, type ApprovalData, type ChartData, type DiagramData, type DiffData, type DispatchResult,
+  type ActionEvent, type ApprovalData, type ChartData, type DiagramData, type DiffData, type DispatchResult, type ModelData,
   type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
-import type { ModelExports } from "./WidgetModel";
+import { VIDEO_SIZES, type ModelExports, type VideoSize } from "./WidgetModel";
 import { FormWidget, KanbanWidget, MatrixWidget, PollWidget, StatsWidget, StepsWidget, TableWidget, TimelineWidget } from "./WidgetKinds";
 import "./genui.css";
 
@@ -95,9 +96,12 @@ function useActions(widget: Widget, by: string) {
 // ---------------------------------------------------------------------------------------------
 // Saving what a widget made.
 
-async function saveText(filename: string, kind: string, mime: string, content: string): Promise<string> {
-  if (!IN_APP) {
-    const url = URL.createObjectURL(new Blob([content], { type: mime }));
+const TEXT_KINDS = /\.(svg|html|md|json|txt)$/i;
+
+/** Saves what a widget made (a model, a table, a sound, a video) to a place the person chooses. */
+async function saveBlob(filename: string, kind: string, blob: Blob): Promise<string> {
+  if (!IN_SHELL) {
+    const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = filename;
@@ -105,11 +109,19 @@ async function saveText(filename: string, kind: string, mime: string, content: s
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
     return `Downloaded ${filename}`;
   }
-  const path = await saveDialog({ title: `Export ${filename}`, defaultPath: filename, filters: [{ name: kind, extensions: [filename.split(".").pop() ?? "txt"] }] });
+  const path = await saveDialog({ title: `Export ${filename}`, defaultPath: filename, filters: [{ name: kind, extensions: [filename.split(".").pop() ?? "bin"] }] });
   if (!path) return "";
-  await api.saveMaterial(path, content);
+  // Sent to the app in pieces of base64, so a long video never becomes one enormous string.
+  // A drawing saved as SVG goes the way the app saves text, which checks it as text.
+  if (TEXT_KINDS.test(filename)) { await saveTextFile(path, await blob.text()); return `Saved ${filename}`; }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const pieces: string[] = [];
+  for (let at = 0; at < bytes.length; at += 0x6000) pieces.push(btoa(String.fromCharCode(...bytes.subarray(at, at + 0x6000))));
+  await saveBytes(path, pieces);
   return `Saved ${filename}`;
 }
+
+const saveText = (filename: string, kind: string, mime: string, content: string) => saveBlob(filename, kind, new Blob([content], { type: mime }));
 
 const fileStem = (title: string) => title.normalize("NFKD").replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^[-_.]+|[-_.]+$/g, "").slice(0, 60) || "consilium-widget";
 
@@ -128,6 +140,12 @@ function standaloneSvg(svg: SVGSVGElement): string {
   copy.style.background = getComputedStyle(svg.closest(".genui-canvas") ?? svg).backgroundColor;
   return new XMLSerializer().serializeToString(copy);
 }
+
+const MODEL_FORMATS = {
+  stl: { name: "STL", mime: "model/stl", hint: "Save the model as an STL file, for a 3D printer or a CAD program." },
+  obj: { name: "OBJ", mime: "model/obj", hint: "Save the model as an OBJ file, for a 3D editor." },
+  gltf: { name: "glTF", mime: "model/gltf+json", hint: "Save the model with its joints, surfaces and animations as a glTF file, which game engines and 3D editors open." },
+} as const;
 
 // ---------------------------------------------------------------------------------------------
 // Chart
@@ -473,6 +491,11 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
   const exportFile = (filename: string, kind: string, mime: string, content: string) => {
     saveText(filename, kind, mime, content).then(setSaved, () => setSaved("That could not be saved."));
   };
+  const exportBytes = (filename: string, kind: string, blob: Blob) => {
+    saveBlob(filename, kind, blob).then(setSaved, () => setSaved("That could not be saved."));
+  };
+  const [recording, setRecording] = useState(false);
+  const [videoSize, setVideoSize] = useState<VideoSize>("1080p");
   const here = { id: widget.id, version: widget.version, source, by, at };
   // In its message, a widget that is pinned beside the chat is only a line saying so, and one
   // sent back from there is minimized until the pointer rests on it or a click keeps it open.
@@ -523,7 +546,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
               <div className={visual ? "genui-canvas" : undefined}>
                 {widget.type === "chart" && <ChartWidget data={widget.data} spoken={widgetText(widget).join(". ")} svgRef={svg} />}
                 {widget.type === "diagram" && <DiagramWidget data={widget.data} />}
-                {widget.type === "model" && <Suspense fallback={loading}><WidgetModel data={widget.data} exports={model} /></Suspense>}
+                {widget.type === "model" && <Suspense fallback={loading}><WidgetModel data={widget.data} exports={model} saveFile={exportBytes} /></Suspense>}
                 {widget.type === "map" && <Suspense fallback={loading}><WidgetMap data={widget.data} title={widget.title} /></Suspense>}
                 {widget.type === "table" && <TableWidget data={widget.data} />}
                 {widget.type === "kanban" && <KanbanWidget data={widget.data} sent={sent} locked={locked} send={send} />}
@@ -548,14 +571,32 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
                     <button type="button" className="btn small-btn" onClick={() => svg.current && exportFile(`${fileStem(widget.title)}.svg`, "SVG image", "image/svg+xml;charset=utf-8", standaloneSvg(svg.current))}>Export SVG</button>
                   </>
                 )}
-                {widget.type === "model" && (["stl", "obj"] as const).map((format) => (
-                  <button key={format} type="button" className="btn small-btn"
-                    data-chat-hint={format === "stl" ? "Save the model as an STL file, for a 3D printer or a CAD program." : "Save the model as an OBJ file, for a 3D editor."}
+                {widget.type === "model" && (["stl", "obj", "gltf"] as const).map((format) => (
+                  <button key={format} type="button" className="btn small-btn" disabled={recording}
+                    data-chat-hint={MODEL_FORMATS[format].hint}
                     onClick={() => {
                       if (!model.current) return setSaved("Scroll the model into view first.");
-                      model.current[format]().then((text) => exportFile(`${fileStem(widget.title)}.${format}`, `${format.toUpperCase()} model`, "model/" + format, text), () => setSaved("That could not be exported."));
-                    }}>Export {format.toUpperCase()}</button>
+                      model.current[format]().then((text) => exportFile(`${fileStem(widget.title)}.${format}`, `${MODEL_FORMATS[format].name} model`, MODEL_FORMATS[format].mime, text), () => setSaved("That could not be exported."));
+                    }}>Export {MODEL_FORMATS[format].name}</button>
                 ))}
+                {widget.type === "model" && widget.data && (widget.data as ModelData).animations.length > 0 && (
+                  <select className="genui-video-size" aria-label="Video size" value={videoSize} disabled={recording} onChange={(event) => setVideoSize(event.target.value as VideoSize)}>
+                    {(Object.keys(VIDEO_SIZES) as VideoSize[]).map((size) => <option key={size} value={size}>{size}</option>)}
+                  </select>
+                )}
+                {widget.type === "model" && widget.data && (widget.data as ModelData).animations.length > 0 && (
+                  <button type="button" className="btn small-btn" disabled={recording}
+                    data-chat-hint="Make a video of every animation in turn, with its sounds and the music."
+                    onClick={() => {
+                      if (!model.current) return setSaved("Scroll the model into view first.");
+                      setRecording(true);
+                      setSaved("Making the video: every animation in turn…");
+                      model.current.video(videoSize, (done, of) => setSaved(`Making the video: ${Math.round((100 * done) / Math.max(1, of))}%`)).then(
+                        ({ blob, extension }) => exportBytes(`${fileStem(widget.title)}.${extension}`, "Video", blob),
+                        (reason) => setSaved(reason instanceof Error ? reason.message : "That could not be recorded."),
+                      ).finally(() => setRecording(false));
+                    }}>{recording ? "Making video…" : "Export video"}</button>
+                )}
               </div>
             )}
             {widget.type === "table" && widget.data && (

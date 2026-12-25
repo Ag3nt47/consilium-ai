@@ -123,7 +123,9 @@ import { estimate as estimateProgress, liveProgress } from "./live-progress.mjs"
 import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
+import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme, demoTour } from "./demo";
+import { IN_SHELL, playDemo } from "./demo-guard.mjs";
+import { DemoDirector } from "./DemoDirector";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
@@ -6463,10 +6465,14 @@ export default function App() {
               current={current}
               workspace={meta?.workspace ?? null}
               ready={agents.length > 0 && conversations.length > 0}
-              send={(conversation, text, agent) => {
+              send={(conversation, text, to) => {
                 if (conversation === currentRef.current) ownSendRef.current = true;
-                return api.send(conversation, text, [agent], 1).then(showSentMessage);
+                return api.send(conversation, text, to, 1).then((sent) => {
+                  showSentMessage(sent);
+                  return sent?.id;
+                });
               }}
+              onOpenMessage={openSearchResult}
             />
             <button
               ref={featureRequestTrigger}
@@ -6831,6 +6837,7 @@ export default function App() {
         />
       )}
       {showRuleBooks && <RuleBooks conversation={current} onClose={() => setShowRuleBooks(false)} />}
+      {demoTour && <DemoDirector />}
       {showSettings && !showRuleBooks && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
@@ -7218,6 +7225,13 @@ export default function App() {
                 ? `Press ${OS === "mac" ? "Command+Option" : "Ctrl+Alt"}+Space to bring Consilium forward and focus the current draft.`
                 : "The global quick-summon shortcut is unavailable on this computer."}
             </p>
+            <div className="section-label">Demo</div>
+            <p className="muted small">
+              Watch Consilium build a 3D T. rex for a video game, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.
+            </p>
+            <button type="button" className="btn" onClick={() => { if (IN_SHELL) saveResume(sessionStorage, { conversation: currentRef.current, draft: draftBox.current?.get() ?? "", version: null }); playDemo(); }}>
+              ▶ Play the demo
+            </button>
             <div className="section-label">Updates</div>
             <label className="toggle">
               <input

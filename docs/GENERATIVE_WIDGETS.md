@@ -51,13 +51,11 @@ The limit is 128 KiB for one widget.
   (`queued`, `running`, `paused`, `blocked`, `failed`, `done`) and `note`. Running nodes offer
   Pause, paused ones Resume, failed and blocked ones Retry.
 - **diagram**: Mermaid source in `code`, with an optional `caption`.
-- **model**: a 3D object built from up to 200 `parts`. Each part has a `shape` and may have a
-  `name`, a `position` and a `rotation` (degrees) as `[x, y, z]` with Y up, and a `color`
-  (`#rrggbb`). Shapes: `box` (`size`), `sphere` (`radius`), `cylinder`, `cone` and `capsule`
-  (`radius`, `height`), `torus` (`radius`, `tube`), `lathe` (a `profile` of `[radius, y]` points
-  spun about the Y axis: a tire, a bottle) and `extrude` (an `outline` of `[x, y]` points with a
-  `depth`: a plate, a bracket). You can turn and zoom it, and export it as STL or OBJ. The card
-  loads no file and no address: the object is only what its parts say.
+- **model**: a 3D object built from up to 400 `parts`, each a `shape` placed and turned in
+  space. Parts can hang from each other, and the model can have animations, sounds and music.
+  You can turn and zoom it, play it, and save it as STL, OBJ, glTF, WAV or a video. The card
+  loads no file and no address: the object is only what its parts say. See
+  [The model card](#the-model-card).
 - **map**: `latitude`, `longitude`, optionally `zoom` (1 to 19) and a `label`. The map is an
   OpenStreetMap frame whose address is built from those numbers alone.
 - **table**: up to 12 `columns` and 300 `rows`, with an optional `caption`. Click a column to
@@ -77,6 +75,160 @@ The limit is 128 KiB for one widget.
   message, so a form whose field asks for a password, key or other secret is refused.
 - **steps**: `steps`, each with an `id`, a `title`, a `state` (`done`, `doing`, `todo`,
   `failed`, `skipped`) and optionally the `command` that ran, its `output` and `seconds`.
+
+## The model card
+
+A model is a list of `parts`. Each part is one solid with a point of its own, placed at a
+`position` and turned by a `rotation`. Both are `[x, y, z]`, Y is up, and rotations are in
+degrees. One widget is still at most 128 KiB, whatever it holds.
+
+The card loads nothing. A surface pattern is drawn by Consilium from the pattern's name and two
+colours. A sound is made by Consilium from numbers. No field of a model holds a file or an
+address, and one that is sent anyway is dropped.
+
+````
+```widget
+{"widget_id":"leg","type":"model","version":1,"title":"A leg that walks",
+ "lifecycle_state":"ready","source_run_id":"task-7",
+ "data":{"units":"m","ground":true,
+  "parts":[
+   {"id":"thigh","name":"Thigh","shape":"capsule","radius":0.12,"height":0.5,
+    "position":[0,1,0],"offset":[0,-0.25,0],"color":"#4a7a3a","pattern":"scales","color2":"#2c4a22"},
+   {"id":"shin","parent":"thigh","name":"Shin","shape":"loft",
+    "path":[[0,0,0,0.1],[0,-0.25,0.02,0.08],[0,-0.5,0,0.05,0.07]],
+    "position":[0,-0.5,0],"color":"#4a7a3a"}],
+  "animations":[{"id":"walk","name":"Walk","duration":1,
+    "tracks":[{"part":"thigh","rotation":[[0,-25,0,0],[0.5,25,0,0],[1,-25,0,0]]},
+              {"part":"shin","rotation":[[0,0,0,0],[0.25,40,0,0],[0.5,0,0,0]]}],
+    "events":[{"at":0.5,"sound":"step"}]}],
+  "sounds":[{"id":"step","name":"Step","layers":[
+    {"wave":"noise","from":300,"to":80,"length":0.2,"filter":{"type":"lowpass","from":900,"to":200}}]}],
+  "music":{"tempo":100,"tracks":[
+    {"wave":"square","notes":[[0,"E2",1],[1,"G2",1],[2,"A2",2]]},
+    {"wave":"kick","notes":[0,2]}]}}}
+```
+````
+
+### Parts
+
+| Field | Meaning |
+| --- | --- |
+| `shape` | One of the shapes below, with its sizes. |
+| `name` | A label for the part. |
+| `id` | A short name another part or an animation can point at. Each id is used once. A part without one is given `part-1`, `part-2` and so on, by its place in the list. |
+| `parent` | The `id` of the part this one hangs from. Its `position` and `rotation` are then measured from the parent, and it moves when the parent moves. No part hangs from itself, directly or through others, and a chain of parents is at most 24 long. |
+| `offset` | Moves the solid away from the part's point, which is where the part turns. A leg's point is its hip, and the offset puts the solid below it. |
+| `scale` | Stretches the solid along x, y and z, each from 0.01 to 100. Parts hanging from it are not stretched. |
+| `color` | `#rrggbb`. Anything else is dropped, and the part takes a colour from a fixed list. |
+| `pattern` | `stripes`, `spots`, `scales` or `checker`, drawn in `color2` over `color`. Or `hide` (an animal's skin, which on a loft is darker along the back and paler underneath) or `noise` (the grain of sand, rock or bark), which shade `color` towards `color2`. `color2` is `#rrggbb`, and a dark colour when left out. `pattern_scale` (0.1 to 50, and 4 when left out) is how many times the pattern repeats across the surface; for `hide` and `noise` it is how fine the relief is. |
+| `roughness`, `metalness` | Each 0 to 1: from glossy to matte, and from plain to metal. |
+| `scenery` | `true` marks the part as the world around the model: a rock, a tree. It is drawn. It is left out of the triangle count, of the framing of the view and of saved files. |
+
+Shapes: `box` (`size` as `[width, height, depth]`), `sphere` (`radius`), `cylinder` (`radius`,
+`height`, and optionally `radius_top`), `cone` and `capsule` (`radius`, `height`), `torus`
+(`radius`, `tube`), `lathe` (a `profile` of 2 to 64 `[radius, y]` points spun about the Y axis:
+a tire, a bottle), `extrude` (an `outline` of 3 to 128 `[x, y]` points with a `depth`: a plate,
+a bracket) and `loft` (a `path` of 2 to 24 points joined by one smooth skin with rounded ends:
+a body, a neck, a tail). A loft point is `[x, y, z, radius]` for a round section, or
+`[x, y, z, wide, tall]` for an oval one.
+
+### The whole model
+
+| Field | Meaning |
+| --- | --- |
+| `units` | A label for the numbers, such as `mm`. |
+| `note` | A line shown under the model. |
+| `detail` | `low`, `medium` or `high` (the default): how many flat faces a round solid is made of. |
+| `shading` | `smooth` (the default) or `flat`, which shows each face. |
+| `ground` | `true` draws a grid under the model. |
+| `style` | `realistic` (the default) or `cartoon`: flat bands of light and a dark outline. The card's Cartoon button switches between them whichever was sent. |
+| `scene` | The world around the model. `sky` is two colours, `[top, horizon]`; it also lights the model and shows in what is glossy. `sun` is `[x, y, z]`, the direction from the model to the sun. `shadows` are cast unless it is `false`. `water` is `{ "level", "color" }`: a flat sea at that height. `haze` (0 to 1) fades the distance into the horizon colour, and needs a sky. `light` (0.2 to 3, and 1 when left out) is how bright it is. |
+| `camera` | `{ "from", "to" }`, each `[x, y, z]`: where the model is first seen from, and the point looked at. Without it the view is framed on the model. |
+
+### Animations
+
+A model has up to 12 `animations`. Each has an `id`, optionally a `name`, a `duration` from 0.1
+to 30 seconds, and `loop` (it repeats unless `loop` is `false`).
+
+Its `tracks` (up to 80) say what moves, one track for each part. A track names a `part` by its
+id and gives `rotation` keys, `position` keys, or both. A key is `[seconds, x, y, z]`. A track
+holds up to 40 keys of each kind, in order of time and inside the duration. While the animation
+plays, the keys take the place of the part's own `rotation` or `position`, and the part moves
+evenly from one key to the next. A part that hangs from a moving part moves with it.
+
+Its `events` (up to 24) play sounds: `{ "at", "sound" }` plays the sound with that id that many
+seconds into the animation, and again each time a looping animation comes round.
+
+An animation that moves a part the model does not have, or plays a sound it does not have, is
+refused with the rest of the widget.
+
+### Sounds and music
+
+A model has up to 16 `sounds`. Each has an `id`, optionally a `name`, and 1 to 4 `layers` that
+play together. A sound lasts at most 8 seconds.
+
+| Layer field | Meaning |
+| --- | --- |
+| `wave` | `sine`, `square`, `sawtooth`, `triangle` or `noise`. |
+| `from`, `to` | The pitch in hertz (20 to 12,000) at the start and at the end; the pitch slides between them. For `noise` they set how fast the noise is played, where 440 is unchanged. |
+| `start`, `length` | When the layer begins within the sound (0 to 6 seconds) and how long it lasts (0.02 to 6 seconds). |
+| `volume` | 0 to 1. |
+| `attack`, `release` | The seconds it takes to fade in and to fade out. |
+| `filter` | `{ "type", "from", "to" }` with type `lowpass`, `highpass` or `bandpass`, and a frequency in hertz that slides from one value to the other. |
+| `vibrato` | `{ "rate", "depth" }`: the pitch wavers `rate` times a second by `depth` hertz. Not for `noise`. |
+
+`music` is one loop: a `tempo` from 40 to 240 beats a minute, optionally a `name`, a `volume`
+and the loop's length in `beats`, and 1 to 6 `tracks`. A loop lasts at most two minutes. A track
+has a `wave` (`sine`, `square`, `sawtooth` or `triangle`), optionally a `volume`, and up to 256
+`notes`, each `[beat, note, beats]`: when it starts, which note, and how long it is held. A note
+is written `E2`, `F#3` or `Bb1`, or as a MIDI number from 0 to 127. A drum track has the wave
+`kick`, `snare` or `hat`, and its notes are only the beats the drum is hit on.
+
+### On the card
+
+Drag to turn the model and scroll to zoom. Under it:
+
+- one button for each animation, **Rest** (the model as it was built), **Play**/**Pause** and
+  **Speed** (0.25× to 2×). The first animation plays when the card is drawn;
+- **Wireframe** (the triangles the model is made of), **Cartoon** and **Turn** (the model turns
+  slowly);
+- **Sound**, which plays each animation's sounds as it moves, and **Music**, when the model has
+  them. Both are off until you switch them on;
+- the number of triangles, parts and animations;
+- **Sounds**, a list of every sound and the music, each with a button to play it and
+  **Save WAV**;
+- **Skin image**, which wraps a picture over the model. You pick the picture file from your own
+  computer. It goes over the parts that have a `pattern` and are not scenery, and **Remove skin
+  image** takes it off.
+
+An AI cannot name, send or fetch a skin image: the widget's data still holds no file and no
+address. The picture is read from the file you chose and kept in memory only. It is not saved
+with the conversation, but it is part of a glTF file or a video exported while it is on.
+
+### Saving a model
+
+| Button | What is saved |
+| --- | --- |
+| Export STL, Export OBJ | The model's solids, for a 3D printer, a CAD program or a 3D editor. |
+| Export glTF | The parts with their parent links, their surfaces and every animation, as glTF 2.0 text. Game engines and 3D editors open it. |
+| Save WAV | One sound, or one loop of the music: 16-bit stereo at 44.1 kHz. |
+| Export video | Every animation in turn, with its sounds and the music, at 720p, 1080p or 4K and 30 frames a second. Shown when the model has an animation. |
+
+STL, OBJ and glTF hold the model at rest, in its plain surfaces: not the scenery, not the sky or
+the sea, and not the cartoon outline. Sounds and music are not part of a glTF file.
+
+In the app, a file is saved where you choose in the system's save dialog, and it is written
+whole or not at all. The app saves what a card made only as `.stl`, `.obj`, `.gltf`, `.glb`,
+`.csv`, `.png`, `.wav`, `.webm` or `.mp4`, never over a symbolic link, and up to 1 GiB.
+
+A video shows a looping animation for whole turns of it (about four seconds, or one turn when
+a turn is longer), and one that plays once from its start to its end. The whole video is at
+most 90 seconds: each animation gets at most an equal share of that, so a long one is cut.
+Where the browser engine can encode video by itself (WebCodecs), each frame is drawn and encoded in its
+own time and the sound is rendered beside it, so the result does not depend on how fast the
+computer draws. It is then a WebM file. Otherwise the card is recorded live while the
+animations play, which is only as smooth as the computer can draw at that size; the file is
+then WebM or MP4, whichever the engine records.
 
 ## Beside the chat
 

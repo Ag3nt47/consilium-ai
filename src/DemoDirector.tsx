@@ -1,0 +1,160 @@
+// Plays the demo by itself: a full-screen card to open, the scripted job arriving beat by beat
+// with the model card's own buttons pressed as it goes, and a full-screen card to close.
+// It presses the same buttons a person would, so what it shows is what the app does.
+import { useEffect, useRef, useState } from "react";
+import { closeDemo, IN_SHELL } from "./demo-guard.mjs";
+import { TREX_INTRO, TREX_OUTRO, TREX_TOUR, trexScript } from "./demo-trex-script";
+import { soundOut } from "./sound-out";
+import "./demo-director.css";
+
+type Live = { next(): unknown; activity(agent: string, label: string, detail?: string, kind?: string): void };
+type Phase = "intro" | "playing" | "outro";
+const query = new URLSearchParams(window.location.search);
+/** ?auto=1 starts without a click, for recording. Sound then needs no click either: none is heard. */
+const AUTO = query.get("auto") === "1";
+const hooks = window as unknown as { __consiliumDemo?: Live; __demoLog?: object[]; __consiliumSoundLog?: object[]; __demoDone?: boolean };
+if (AUTO) { hooks.__demoLog = []; hooks.__consiliumSoundLog = []; }
+const mark = (id: string) => hooks.__demoLog?.push({ at: performance.now(), id });
+
+function Card({ card, closing, children }: { card: typeof TREX_INTRO; closing: boolean; children?: React.ReactNode }) {
+  return (
+    <div className="demo-card-backdrop" data-closing={closing || undefined} role="dialog" aria-modal="true" aria-label={card.title}>
+      <div className="demo-card-sweep" aria-hidden="true" />
+      <div className="demo-card">
+        <i className="demo-corner tl" /><i className="demo-corner tr" /><i className="demo-corner bl" /><i className="demo-corner br" />
+        <div className="demo-card-tag">CONSILIUM // DEMO</div>
+        <h1>{card.title}</h1>
+        <p className="demo-card-kicker">{card.kicker}</p>
+        <ul>{card.lines.map((line, index) => <li key={index} style={{ animationDelay: `${1.25 + index * 0.45}s` }}>{line}</li>)}</ul>
+        <div className="demo-card-actions" style={{ animationDelay: `${1.4 + card.lines.length * 0.45}s` }}>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+export function DemoDirector() {
+  const [phase, setPhase] = useState<Phase>("intro");
+  const [closing, setClosing] = useState(false);
+  const [caption, setCaption] = useState("");
+  const [ring, setRing] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const alive = useRef(true);
+  const started = useRef(false);
+
+  useEffect(() => {
+    alive.current = true;
+    const leave = (event: KeyboardEvent) => { if (event.key === "Escape" && IN_SHELL) closeDemo(); };
+    window.addEventListener("keydown", leave);
+    return () => { alive.current = false; window.removeEventListener("keydown", leave); };
+  }, []);
+
+  const start = () => {
+    if (started.current) return;
+    started.current = true;
+    // This click is what lets the page make sound later on.
+    if (!AUTO) try { soundOut(); } catch { /* no sound on this computer: the demo still plays */ }
+    void run();
+  };
+
+  useEffect(() => {
+    if (!AUTO) return;
+    mark("intro");
+    const timer = window.setTimeout(start, TREX_INTRO.voice * 1000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const run = async () => {
+    const wait = (seconds: number) => new Promise<void>((resolve) => window.setTimeout(resolve, seconds * 1000));
+    const live = hooks.__consiliumDemo;
+    const script = trexScript();
+    const stage = () => document.querySelector<HTMLElement>(".genui-stage");
+    const show = (element: Element | null | undefined) => {
+      if (!element) return setRing(null);
+      const box = element.getBoundingClientRect();
+      setRing({ left: box.left - 4, top: box.top - 4, width: box.width + 8, height: box.height + 8 });
+    };
+    const button = (label: string) => [...(stage()?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find((item) => item.textContent?.trim().toLowerCase() === label.toLowerCase());
+    const press = async (label: string) => {
+      const target = button(label);
+      if (!target) return;
+      show(target);
+      await wait(0.35);
+      target.click();
+      await wait(0.35);
+      setRing(null);
+    };
+    const type = async (text: string) => {
+      const box = document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="Message the council"]');
+      const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      if (!box || !set) return;
+      const write = (value: string) => { set.call(box, value); box.dispatchEvent(new Event("input", { bubbles: true })); };
+      for (let at = 3; at < text.length + 3 && alive.current; at += 3) { write(text.slice(0, at)); await wait(0.03); }
+      await wait(0.7);
+      write("");
+    };
+
+    setClosing(true);
+    await wait(0.9);
+    setPhase("playing");
+    setClosing(false);
+    await wait(0.6);
+
+    for (const beat of TREX_TOUR) {
+      if (!alive.current) return;
+      const began = performance.now();
+      const line = script[beat.line];
+      mark(beat.id);
+      setCaption(beat.say);
+      if (beat.type) await type(line.text);
+      else { live?.activity(line.sender, "Working", "", "working"); await wait(1.6); }
+      live?.next();
+      await wait(2.4);
+      document.querySelector(".msg:last-of-type")?.scrollIntoView({ block: "end", behavior: "smooth" });
+      if (beat.pin && !stage()) {
+        const pin = [...document.querySelectorAll<HTMLButtonElement>('.genui-card[data-genui-type="model"] .genui-pin')].pop();
+        show(pin);
+        await wait(0.5);
+        pin?.click();
+        setRing(null);
+        await wait(1.5);
+      }
+      for (const step of beat.presses ?? []) {
+        if (!alive.current) return;
+        await press(step.press);
+        await wait(step.seconds);
+      }
+      for (const label of beat.point ?? []) { show(button(label)); await wait(1.6); }
+      setRing(null);
+      // Never ahead of the words: the beat lasts at least as long as they take to say.
+      const left = beat.voice + 0.8 - (performance.now() - began) / 1000;
+      if (left > 0) await wait(left);
+    }
+    if (!alive.current) return;
+    setCaption("");
+    await wait(0.8);
+    mark("outro");
+    setPhase("outro");
+    if (AUTO) { await wait(TREX_OUTRO.voice + 2); hooks.__demoDone = true; }
+  };
+
+  return (
+    <>
+      {phase === "intro" && (
+        <Card card={TREX_INTRO} closing={closing}>
+          {!AUTO && <button type="button" className="demo-card-go" autoFocus onClick={start}>▶ Start the demo</button>}
+          {IN_SHELL && <button type="button" onClick={closeDemo}>Back to Consilium</button>}
+        </Card>
+      )}
+      {phase === "outro" && (
+        <Card card={TREX_OUTRO} closing={false}>
+          {!AUTO && <button type="button" className="demo-card-go" onClick={() => window.location.reload()}>↻ Play it again</button>}
+          {!AUTO && <button type="button" onClick={() => setPhase("playing")}>Look around</button>}
+          {IN_SHELL && <button type="button" onClick={closeDemo}>Back to Consilium</button>}
+        </Card>
+      )}
+      {phase === "playing" && caption && <div className="demo-caption" role="status">{caption}</div>}
+      {phase === "playing" && ring && <div className="demo-ring" style={ring} aria-hidden="true" />}
+      {phase === "playing" && IN_SHELL && <button type="button" className="demo-exit" onClick={closeDemo}>Exit demo</button>}
+    </>
+  );
+}

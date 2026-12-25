@@ -3435,6 +3435,7 @@ pub fn run() {
             delete_all_conversations,
             export_markdown,
             materials::save_material,
+            materials::save_material_bytes,
             set_voice,
             send_message,
             stop,

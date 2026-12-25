@@ -815,8 +815,9 @@ words. It has no field for a colour, a font, CSS, HTML, a link or a file path, a
 anything still needs its own approval. Say the conclusion in a sentence or two outside the fence as well, because the scene is shown as plain text when Aurelia is \
 closed. One chart or table that stands alone is a widget, not a scene.";
 
-/// Interactive cards an AI draws from data (src/genui.mjs). Kept to the envelope, the five
-/// types and what a click sends back; Consilium checks every payload and shows a bad one as text.
+/// Interactive cards an AI draws from data (src/genui.mjs). Kept to the envelope, each type's
+/// data and what a click sends back; Consilium checks every payload and shows a bad one as text.
+/// It is sent with every request, so a new field costs every AI its length: keep it short.
 pub(crate) const WIDGET_GUIDANCE: &str = "\n\nWidgets: to give the human an interactive card (a chart, a 3D model, a map, a table, a board, a form and more), emit one closed `widget` fence containing exactly one JSON object: \
 {\"widget_id\":\"short-name\",\"type\":\"chart|diff|approval|tree|diagram|model|map|table|kanban|timeline|matrix|stats|poll|form|steps\",\"version\":1,\"title\":\"...\",\
 \"lifecycle_state\":\"loading|partial|ready|stale|error\",\"source_run_id\":\"the task or run this came from\",\"data\":{...}}. \
@@ -825,11 +826,24 @@ Data by type: chart {\"kind\":\"line|area|bar|scatter\",\"unit\":\"ms\",\"x_labe
 \"heading\":\"...\",\"before\":\"...\",\"after\":\"...\",\"note\":\"...\"}]}; approval {\"action\":\"what will happen\",\"risk\":\"low|medium|high\",\
 \"command\":\"...\",\"details\":[\"...\"],\"blast_radius\":\"...\",\"rollback\":\"...\"}; tree {\"nodes\":[{\"id\":\"a\",\"parent\":\"root\",\
 \"label\":\"...\",\"owner\":\"...\",\"status\":\"queued|running|paused|blocked|failed|done\",\"note\":\"...\"}]}; diagram {\"language\":\"mermaid\",\
-\"code\":\"graph TD; A-->B\",\"caption\":\"...\"}; model (a 3D object built from up to 200 parts, Y is up, rotation in degrees) \
-{\"units\":\"mm\",\"parts\":[{\"name\":\"...\",\"shape\":\"box|sphere|cylinder|cone|capsule|torus|lathe|extrude\",\"position\":[x,y,z],\
-\"rotation\":[x,y,z],\"color\":\"#rrggbb\"}]} where box takes \"size\":[w,h,d], sphere \"radius\", cylinder cone and capsule \"radius\" and \
-\"height\", torus \"radius\" and \"tube\", lathe a \"profile\":[[radius,y]] spun about Y (wheels, bottles, vases), and extrude an \
-\"outline\":[[x,y]] with a \"depth\" (plates, brackets, gears); map {\"latitude\":27.8,\"longitude\":-81.7,\"zoom\":6,\"label\":\"Florida\"}; \
+\"code\":\"graph TD; A-->B\",\"caption\":\"...\"}; \
+model (a 3D object built from up to 400 parts, Y is up, rotation in degrees) {\"units\":\"mm\",\"parts\":[{\"id\":\"shin\",\
+\"parent\":\"thigh\",\"offset\":[0,-1,0],\"name\":\"...\",\"shape\":\"box|sphere|cylinder|cone|capsule|torus|lathe|extrude|loft\",\
+\"position\":[x,y,z],\"rotation\":[x,y,z],\"color\":\"#rrggbb\"}],\"animations\":[{\"id\":\"walk\",\"duration\":1,\"tracks\":[{\"part\":\"shin\",\
+\"rotation\":[[0,0,0,0],[0.5,40,0,0]]}],\"events\":[{\"at\":0.5,\"sound\":\"step\"}]}],\"sounds\":[{\"id\":\"step\",\"layers\":[{\"wave\":\"noise\",\
+\"length\":0.2}]}],\"music\":{\"tempo\":100,\"tracks\":[{\"wave\":\"square\",\"notes\":[[0,\"E2\",1]]}]}} where box takes \"size\":[w,h,d], \
+sphere \"radius\", cylinder cone and capsule \"radius\" and \"height\", torus \"radius\" and \"tube\", lathe a \"profile\":[[radius,y]] \
+spun about Y (wheels, bottles, vases), extrude an \"outline\":[[x,y]] with a \"depth\" (plates, brackets, gears), and loft a \"path\" \
+of up to 24 points [x,y,z,radius] or [x,y,z,wide,tall] under a smooth skin. A part moves with its \"parent\" (an id) and turns at \
+its position; \"offset\" shifts its solid from there. Parts may add \"scale\":[x,y,z], \
+\"pattern\":\"stripes|spots|scales|checker|hide|noise\", \"color2\", \"pattern_scale\", \"roughness\", \"metalness\", \"scenery\":true (not \
+exported). A model may add \"detail\":\"low|medium\", \"shading\":\"flat\", \"ground\":true, \"style\":\"cartoon\", \"camera\":{\"from\":[x,y,z],\
+\"to\":[x,y,z]} and a \"scene\" with \"sky\":[top,horizon] colours, \"sun\":[x,y,z], \"shadows\", \"water\":{\"level\":0}, \"haze\" and \
+\"light\". Up to 12 animations of up to 30 seconds (\"loop\":false plays once); a track sets a part's \"rotation\" or \"position\" by \
+keys [seconds,x,y,z], up to 40 in time order. Up to 16 sounds of up to 4 layers: a \"wave\" (sine|square|sawtooth|triangle|noise) \
+sliding \"from\" to \"to\" Hz for \"length\" seconds, plus \"start\", \"volume\", \"attack\", \"release\", \"filter\" \
+(lowpass|highpass|bandpass), \"vibrato\". Music loops, up to 6 tracks of notes [beat,note,beats], or of beats for wave \
+kick|snare|hat; map {\"latitude\":27.8,\"longitude\":-81.7,\"zoom\":6,\"label\":\"Florida\"}; \
 table {\"columns\":[\"...\"],\"rows\":[[\"cell\",1]],\"caption\":\"...\"}; kanban {\"columns\":[{\"id\":\"todo\",\"title\":\"To do\",\"cards\":[{\"id\":\"c1\",\
 \"title\":\"...\",\"owner\":\"...\",\"note\":\"...\"}]}]}; timeline {\"items\":[{\"id\":\"a\",\"label\":\"...\",\"start\":\"2026-01-05\",\"end\":\"2026-01-09\",\
 \"status\":\"queued|running|done|blocked|failed\",\"milestone\":false}]}; matrix {\"columns\":[\"Windows\"],\"rows\":[{\"label\":\"Unit tests\",\
@@ -1936,6 +1950,7 @@ mod tests {
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("Status boxes:") && s.contains("one closed `status` fence") && s.contains("leave out a percentage or a time you do not know"));
         assert!(s.contains("Widgets:") && s.contains("one closed `widget` fence") && s.contains("WIDGET-ACTION:") && s.contains("not permission to skip a REQUEST"));
+        assert!(s.contains("up to 400 parts") && s.contains("Up to 12 animations") && s.contains("Up to 16 sounds of up to 4 layers") && s.contains("Music loops, up to 6 tracks"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
         assert!(s.contains("Live data in a window you make:") && s.contains("parent.postMessage({ consilium: 1"));
         assert!(s.contains("WORKSPACE: close <project-relative path>")
@@ -2492,7 +2507,10 @@ mod tests {
             s.contains("If sandbox, network, policy, or access rules deny an action")
                 && s.contains("Do not retry that action, put it in a command box, or delegate it")
         );
-        assert!(!system("gpt", 1, 1, &ctx).contains("round"));
+        // A single answer is told nothing about rounds. The word is looked for whole: the model
+        // widget's "ground" field has the same letters.
+        assert!(discussion_round("gpt", 1, 1, &ctx).is_empty());
+        assert!(!system("gpt", 1, 1, &ctx).contains(" round"));
         let m = members(&["gpt", "claude"]);
         let two = system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Chat, memory: None, project_notes: None, read_attachments: false });
         assert!(two.contains("The other participants are: the Human, and Claude (@claude)."));
