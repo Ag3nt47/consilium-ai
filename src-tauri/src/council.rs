@@ -30,6 +30,10 @@ pub const MAX_PULLED_IN: usize = 2;
 /// Sender of notes from Consilium itself that the AIs should see (shown to them as [Consilium]).
 pub const CONSILIUM: &str = "consilium";
 
+/// What follows an AI's name in the error posted when its turn failed. The scorecard counts
+/// failed turns by these words, so the two must not drift apart.
+pub(crate) const COULD_NOT_ANSWER: &str = " couldn't answer: ";
+
 /// An AI's answer, with the token counts its provider reported for it, or why it couldn't answer.
 pub type Reply = Pin<Box<dyn Future<Output = Result<CompletedReply, String>> + Send>>;
 
@@ -1302,7 +1306,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     let off_here = crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id);
                     if !off_here {
                         if let Ok(e) = s.store.append_error_with_trigger(
-                            &s.turn.conversation, &id, &format!("{} couldn't answer: {why}", agent.name), None, human_context, trigger,
+                            &s.turn.conversation, &id, &format!("{}{COULD_NOT_ANSWER}{why}", agent.name), None, human_context, trigger,
                         ) {
                             s.host.event(&e);
                         }

@@ -76,6 +76,7 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
+import { ScorecardButton } from "./Scorecard";
 import { RuleBooks } from "./RuleBooks";
 import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, startsInterrupt, voiceOn } from "./voice";
@@ -7931,6 +7932,7 @@ export default function App() {
               </div>
             ) : null}
             <div className="row end">
+              <ScorecardButton conversation={current} members={members} agents={agents} />
               <button title="Close the Usage panel" className="btn primary" onClick={() => setShowUsage(false)}>
                 Done
               </button>

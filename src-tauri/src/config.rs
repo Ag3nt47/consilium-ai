@@ -104,6 +104,11 @@ pub struct Council {
     /// computer.
     #[serde(default = "yes")]
     pub local_work_log: bool,
+    /// Keep a line for every turn a cloud AI takes with how long it took and how it ended, for
+    /// the scorecard (see `cloud_turn_log`). On by default, including for existing installs; the
+    /// log stays on this computer.
+    #[serde(default = "yes")]
+    pub cloud_turn_log: bool,
 }
 
 impl Council {
@@ -149,6 +154,7 @@ impl Default for Council {
             local_mode: crate::local_focus::Mode::Code,
             handover_log: false,
             local_work_log: true,
+            cloud_turn_log: true,
         }
     }
 }
@@ -416,6 +422,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.local_work_log = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_cloud_turn_log(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.cloud_turn_log = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

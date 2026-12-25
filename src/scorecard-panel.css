@@ -1,0 +1,101 @@
+/* The scorecard, opened from the Token Usage window: a row of figures for each AI of the council,
+   then what the figures support saying. Wide like the local work log, its sibling: six columns. */
+.modal.scorecard {
+  width: min(940px, 100%);
+}
+.scorecard button[aria-disabled="true"] {
+  cursor: default;
+  opacity: .45;
+}
+.scorecard-filters {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+.scorecard-filters select {
+  padding: 4px 8px;
+  max-width: 18rem;
+}
+.scorecard-table {
+  display: grid;
+  gap: 2px;
+  font-size: 12.5px;
+  /* Six columns do not fit a narrow window: the table scrolls sideways before a figure is cut. */
+  overflow-x: auto;
+  /* The dialog scrolls as a whole; the notes under the table must not squeeze it. */
+  flex-shrink: 0;
+}
+.scorecard-row {
+  min-width: 46rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1.2fr) minmax(0, 1.6fr) minmax(0, 1.4fr);
+  gap: 4px 10px;
+  align-items: start;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.scorecard-head {
+  border-color: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  padding-bottom: 0;
+}
+.scorecard-row [role="rowheader"] {
+  font-weight: 600;
+}
+/* What a figure rests on sits under it, smaller, so the count is never out of sight. */
+.scorecard-row small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+/* Too few to say is a finding, not an error: quiet, and spelled out rather than coloured. */
+.scorecard-few,
+.scorecard-nothing,
+.scorecard-empty [role="rowheader"] {
+  color: var(--muted);
+}
+.scorecard-few {
+  font-style: italic;
+}
+.scorecard-nothing,
+.scorecard-local {
+  grid-column: 2 / -1;
+}
+.scorecard-local {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.scorecard-suggestion {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.scorecard-suggestion p {
+  margin: 0;
+}
+.scorecard-columns summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.scorecard-columns dl {
+  display: grid;
+  grid-template-columns: 8rem minmax(0, 1fr);
+  gap: 3px 10px;
+  margin: 6px 0 0;
+}
+.scorecard-columns dt {
+  color: var(--muted);
+}
+.scorecard-columns dd {
+  margin: 0;
+}

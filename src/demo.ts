@@ -15,6 +15,7 @@ import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallStatus, McpCallView, McpDraft, McpServer, McpView } from "./mcp.mjs";
 import { searchLoaded } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
+import type { ScorecardFacts, ScorecardReport } from "./scorecard-figures.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { TREX_PROMPT, TREX_TASKS, TREX_TITLE, trexScript } from "./demo-trex-script.ts";
 
@@ -704,7 +705,81 @@ function demoCouncil(): Council {
     access: {},
     default_workspace: "/projects",
     default_access: "edit",
+    cloud_turn_log: demoCloudTurnLogOn,
     ...demoLocalAiPreferences,
+  };
+}
+
+// The scorecard: invented counts for each AI, more of them the longer the window, so the three
+// windows show a figure that rests on too few samples ("today"), one that has just enough, and
+// a gap between two AIs that is, and is not, more than chance.
+let demoCloudTurnLogOn = true;
+let demoCloudTurnsCleared = false;
+function demoScorecard(id: string | null, from: number): ScorecardReport {
+  const to = Date.now();
+  const days = Math.max(1, Math.round((to - from) / 864e5));
+  // 0: today, 1: the last week, 2: the last month.
+  const size = days <= 1 ? 0 : days <= 7 ? 1 : 2;
+  const pick = (...byWindow: number[]) => byWindow[size];
+  // Times that climb evenly, with a slow few at the end, as real waits do.
+  const waits = (count: number, base: number, step: number) =>
+    Array.from({ length: count }, (_, i) => base + i * step + (i >= count - Math.ceil(count / 10) ? base * 2 : 0));
+  const facts = (agent: string, models: string[], over: Partial<ScorecardFacts>): ScorecardFacts => ({
+    agent, models, answered: 0, could_not_answer: 0, input_tokens: 0, output_tokens: 0, token_turns: 0, waits_ms: [],
+    tasks_taken: 0, tasks_finished: 0, tasks_handed_on: 0, tasks_blocked: 0, tasks_reopened: 0,
+    commands_succeeded: 0, commands_failed: 0, commands_unknown: 0, commands_denied: 0,
+    local_turns: 0, local_corrected: 0, local_handed_over: 0, local_checks_failed: 0, speeds: [], ...over,
+  });
+  const cloud = (count: number, base: number, step: number) => (demoCloudTurnsCleared ? [] : waits(count, base, step));
+  // `share` is how much of the work was in the open conversation's project.
+  const all = (share: number): ScorecardFacts[] => {
+    const n = (...byWindow: number[]) => Math.round(pick(...byWindow) * share);
+    return [
+      facts("gpt", [], {
+        answered: n(4, 38, 141), could_not_answer: n(0, 1, 4), token_turns: n(4, 38, 141), input_tokens: n(96_000, 1_240_000, 5_310_000), output_tokens: n(5_200, 61_000, 248_000),
+        waits_ms: cloud(n(4, 36, 133), 21_000, 900), tasks_taken: n(1, 15, 44), tasks_finished: n(1, 11, 36), tasks_blocked: n(0, 1, 2), tasks_handed_on: n(0, 1, 3),
+        commands_succeeded: n(3, 41, 150), commands_failed: n(1, 6, 19), commands_denied: n(0, 1, 2),
+      }),
+      facts("claude", [], {
+        answered: n(6, 44, 163), could_not_answer: n(0, 0, 2), token_turns: n(6, 44, 163), input_tokens: n(131_000, 1_510_000, 6_020_000), output_tokens: n(8_800, 83_000, 301_000),
+        waits_ms: cloud(n(6, 42, 150), 27_000, 1_100), tasks_taken: n(3, 16, 52), tasks_finished: n(2, 14, 47), tasks_reopened: n(0, 1, 2), tasks_handed_on: n(0, 1, 2),
+        commands_succeeded: n(5, 52, 201), commands_failed: n(0, 4, 13),
+      }),
+      facts("gemini", [], {
+        answered: n(2, 21, 77), could_not_answer: n(1, 3, 6), token_turns: n(2, 20, 74), input_tokens: n(41_000, 690_000, 2_480_000), output_tokens: n(2_100, 30_000, 117_000),
+        waits_ms: cloud(n(2, 19, 70), 48_000, 2_600), tasks_taken: n(0, 9, 23), tasks_finished: n(0, 3, 12), tasks_blocked: n(0, 2, 4), tasks_handed_on: n(0, 3, 5),
+        commands_succeeded: n(1, 12, 40), commands_failed: n(1, 5, 14), commands_denied: n(0, 2, 3),
+      }),
+      // An API AI whose turns report no tokens here, and which has taken few tasks.
+      facts("grok", ["grok-4"], {
+        answered: n(0, 7, 29), waits_ms: cloud(n(0, 7, 28), 14_000, 700), tasks_taken: n(0, 3, 8), tasks_finished: n(0, 2, 6),
+        commands_succeeded: n(0, 2, 9), commands_failed: n(0, 1, 2),
+      }),
+      facts("deepseek", ["deepseek-reasoner"], { answered: n(0, 2, 11), could_not_answer: n(0, 1, 1), waits_ms: cloud(n(0, 2, 10), 33_000, 2_000) }),
+      // Local AIs: timed and judged by the work log, with no tokens in the conversation.
+      facts("qwen", ["qwen2.5-coder:7b"], {
+        answered: n(3, 17, 58), waits_ms: waits(n(3, 17, 58), 5_200, 450), tasks_taken: n(1, 6, 19), tasks_finished: n(1, 4, 13), tasks_handed_on: n(0, 2, 5),
+        commands_succeeded: n(2, 14, 44), commands_failed: n(1, 5, 17), commands_denied: n(0, 1, 4),
+        local_turns: n(4, 22, 71), local_corrected: n(1, 7, 20), local_handed_over: n(1, 4, 11), local_checks_failed: n(0, 2, 6),
+        speeds: Array.from({ length: n(3, 17, 58) }, (_, i) => 14 + (i % 7)),
+      }),
+      facts("llama", ["llama3.1:8b"], {
+        answered: n(0, 3, 12), waits_ms: waits(n(0, 3, 12), 9_800, 800), local_turns: n(0, 4, 15), local_corrected: n(0, 2, 6), local_handed_over: n(0, 1, 3),
+        speeds: Array.from({ length: n(0, 3, 12) }, (_, i) => 9 + (i % 4)),
+      }),
+    ].filter((row) => activeAgents.some((agent) => agent.id === row.agent) && (row.answered || row.could_not_answer || row.tasks_taken || row.local_turns));
+  };
+  const folder = (isBuild ? buildConversations : conversations).find((conversation) => conversation.id === id)?.workspace ?? null;
+  const project = folder ? folder.split("/").filter(Boolean).pop() ?? null : null;
+  const overall = all(1);
+  return {
+    from, to, cloud_turn_log: demoCloudTurnLogOn, local_work_log: demoLocalWorkLogOn,
+    overall, project, here: project ? all(0.45) : [],
+    read: {
+      conversations: pick(2, 9, 31), conversations_left_out: 0, logs_shortened: 0,
+      cloud_turns: overall.filter((row) => !row.local_turns).reduce((sum, row) => sum + row.waits_ms.length, 0),
+      local_turns: overall.reduce((sum, row) => sum + row.local_turns, 0), took_ms: pick(3, 11, 38),
+    },
   };
 }
 
@@ -1054,6 +1129,9 @@ export const demoApi = {
   },
   clearLocalWorkLog: async () => { demoLocalWork = []; },
   openLocalWorkLogFolder: async () => { throw new Error("The log's folder opens in the app, not the demo"); },
+  scorecard: async (id: string | null, from: number): Promise<ScorecardReport> => demoScorecard(id, from),
+  setCloudTurnLog: async (on: boolean) => { demoCloudTurnLogOn = on; },
+  clearCloudTurnLog: async () => { demoCloudTurnsCleared = true; },
   agentBranches: async () => [],
   mergeAgentBranch: async () => "0000000",
   discardAgentBranch: async () => undefined,

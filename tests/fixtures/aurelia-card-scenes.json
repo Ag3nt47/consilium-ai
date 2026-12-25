@@ -184,6 +184,12 @@
       "error": "A 3D model card is not carried yet: the HUD has no view for one."
     },
     {
+      "id": "good-dashboard",
+      "type": "dashboard",
+      "state": "ready",
+      "error": "A dashboard arranges other cards and holds no data of its own: show each of its cards on the HUD by itself."
+    },
+    {
       "id": "good-map",
       "type": "map",
       "state": "ready",

@@ -487,6 +487,30 @@ impl Store {
         fs::read_to_string(self.log_path(id)).ok()
     }
 
+    /// Where a conversation's message log is kept, to notice when it changes (`file_cache`).
+    pub(crate) fn log_file(&self, id: &str) -> Option<PathBuf> {
+        Self::check(id).ok()?;
+        Some(self.log_path(id))
+    }
+
+    /// The end of a conversation's message log as written: all of it when it is no longer than
+    /// `max` bytes, else its last `max` bytes from the start of a line, and `true` to say the
+    /// beginning was left out. The scorecard reads logs this way, so one very long conversation
+    /// cannot make it slow.
+    pub(crate) fn raw_log_tail(&self, id: &str, max: u64) -> Option<(String, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        Self::check(id).ok()?;
+        let mut file = fs::File::open(self.log_path(id)).ok()?;
+        let len = file.metadata().ok()?.len();
+        let start = len.saturating_sub(max);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut tail = Vec::new();
+        file.take(max).read_to_end(&mut tail).ok()?;
+        // The cut can fall inside a line, or inside one character of it: the first line is dropped.
+        let whole = if start == 0 { &tail[..] } else { tail.iter().position(|&b| b == b'\n').map_or(&tail[..0], |i| &tail[i + 1..]) };
+        Some((String::from_utf8_lossy(whole).into_owned(), start > 0))
+    }
+
     fn meta_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
     }
@@ -2164,6 +2188,29 @@ mod tests {
         let all = s.token_usage_report(&old.id, before.ts).unwrap();
         assert_eq!(all.today["gpt"].total_tokens, 15);
         assert_eq!(all.today["claude"].total_tokens, 15);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_logs_tail_starts_on_a_whole_line_and_says_when_the_beginning_was_left_out() {
+        let (s, dir) = temp_store();
+        let c = s.create("long").unwrap();
+        // A character of several bytes, so a cut by bytes can land inside it.
+        for n in 0..40 {
+            s.append(&c.id, "human", "message", vec![], &format!("message {n} \u{2026}\u{00e9}")).unwrap();
+        }
+        let whole = s.raw_log(&c.id).unwrap();
+        assert_eq!(s.raw_log_tail(&c.id, u64::MAX), Some((whole.clone(), false)));
+        assert_eq!(s.raw_log_tail(&c.id, whole.len() as u64), Some((whole.clone(), false)));
+        for max in [257, 1_000, whole.len() as u64 - 1] {
+            let (tail, cut) = s.raw_log_tail(&c.id, max).unwrap();
+            assert!(cut && tail.len() as u64 <= max && whole.ends_with(&tail), "{max}");
+            assert!(tail.lines().all(|line| serde_json::from_str::<Event>(line).is_ok()), "{max}: {tail}");
+        }
+        // Shorter than one line: nothing whole fits.
+        assert_eq!(s.raw_log_tail(&c.id, 1), Some((String::new(), true)));
+        assert_eq!(s.raw_log_tail("not-an-id", 100), None);
+        assert_eq!(s.raw_log_tail(&uuid::Uuid::new_v4().to_string(), 100), None);
         fs::remove_dir_all(dir).unwrap();
     }
 

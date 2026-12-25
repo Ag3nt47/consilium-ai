@@ -123,6 +123,7 @@ lines in JavaScript and is held to the Python's output card by card.
 | `map` | `map_pin` | One pin at the card's place, named by its `label` or else its title. `zoom` is not carried |
 | `diagram` | not carried | The HUD has no web engine to draw Mermaid with |
 | `model` | not carried | The HUD has no view for a 3D model |
+| `dashboard` | not carried | It arranges other cards and holds no data of its own. Each card in it can be shown on the HUD by itself |
 
 - The card's id is the window's id, its title the window's title, and its `version` the
   window's `version`. The task it came from (`source_run_id`) is named as the scene's source.

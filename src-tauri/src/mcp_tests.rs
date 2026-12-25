@@ -756,7 +756,18 @@ async fn a_call_that_takes_too_long_is_cancelled_and_the_server_stays() {
     let cancelled = lines.iter().find_map(|line| line.strip_prefix("cancelled ")).unwrap();
     assert!(cancelled.parse::<u64>().is_ok(), "the id of the request, as it was sent: {cancelled}");
     assert_eq!(server(&manager, "fixture").state, Phase::Running);
-    assert_eq!(manager.call(&call_of("echo", json!({ "text": "next" }))).await.text, "next");
+    // The next call has the same 400 milliseconds. A loaded machine can take longer than that
+    // over an echo (a macOS runner did, and failed a run), so it is asked again: what is checked
+    // is that the server is still there and answers, not how fast.
+    let mut next = String::new();
+    for _ in 0..40 {
+        next = manager.call(&call_of("echo", json!({ "text": "next" }))).await.text;
+        if next == "next" {
+            break;
+        }
+    }
+    assert_eq!(next, "next");
+    assert_eq!(server(&manager, "fixture").state, Phase::Running);
     manager.stop_all().await;
 }
 

@@ -217,6 +217,39 @@ pub fn read(data: &Path, on: bool) -> View {
     View { on, kept, entries, detailed: DETAILED_TURNS }
 }
 
+/// What the scorecard reads of a turn: who took it, how it ended, how long and how fast it was
+/// and what was corrected. The request, the reply and the thinking are never read into it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Brief {
+    pub ts: u64,
+    pub conversation: String,
+    /// The local AI's name in the council.
+    pub agent: String,
+    pub model: String,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub tokens_per_second: Option<f64>,
+    #[serde(default)]
+    pub corrections: Vec<String>,
+    pub outcome: Outcome,
+}
+
+/// The turns asked at or after `from`, oldest first, from the log and the part set aside. A line
+/// that cannot be read is skipped, as in `read`.
+pub fn since(data: &Path, from: u64) -> Vec<Brief> {
+    [path(data).with_file_name(SET_ASIDE), path(data)]
+        .iter()
+        .flat_map(|file| {
+            std::fs::read_to_string(file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Brief>(line).ok())
+                .filter(|turn| turn.ts >= from)
+                .collect::<Vec<Brief>>()
+        })
+        .collect()
+}
+
 /// Deletes the log and the part set aside. A log that is not there is already clear.
 pub fn clear(data: &Path) -> Result<(), String> {
     let _one = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -784,6 +817,27 @@ mod tests {
         assert!(!path(&data).exists() && !aside.exists());
         assert_eq!(read(&data, true), View { on: true, kept: 0, entries: vec![], detailed: DETAILED_TURNS });
         clear(&data).unwrap();
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn the_scorecard_reads_a_turns_figures_and_none_of_its_words() {
+        let data = temp("brief");
+        let entry = |ts: u64, outcome: Outcome| Entry {
+            ts, outcome, asked: "Fix the pager".into(), thinking: Some("thought".into()), replied: "Done.".into(), duration_ms: 4_200,
+            tokens_per_second: Some(17.5), corrections: vec!["survey".into(), "held".into()], ..blank()
+        };
+        append(&data, &entry(100, Outcome::Answered)).unwrap();
+        append(&data, &entry(200, Outcome::HandedOver)).unwrap();
+        let mut log = std::fs::OpenOptions::new().append(true).open(path(&data)).unwrap();
+        log.write_all(b"{\"cut off by a crash\n").unwrap();
+        drop(log);
+        assert_eq!(since(&data, 0).len(), 2);
+        assert_eq!(since(&data, 200), [Brief {
+            ts: 200, conversation: "conv".into(), agent: "Qwen".into(), model: "m".into(), duration_ms: 4_200, tokens_per_second: Some(17.5),
+            corrections: vec!["survey".into(), "held".into()], outcome: Outcome::HandedOver,
+        }]);
+        assert!(since(&data, 201).is_empty());
         let _ = std::fs::remove_dir_all(data);
     }
 

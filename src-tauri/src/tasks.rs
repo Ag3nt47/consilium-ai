@@ -1469,6 +1469,65 @@ pub(crate) fn apply_with_additions(
     )), held))
 }
 
+/// One change named in the note `apply` posts, as the scorecard counts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotedChange {
+    Took(u32),
+    Finished(u32),
+    Blocked(u32),
+    /// Given to the AI or person of this name.
+    Handed { task: u32, to: String },
+    Reopened(u32),
+}
+
+/// Who changed the board and what they did, read back from the note `apply` posts in the chat
+/// (`Tasks: Claude took #3 Fix the pager; finished #2 Write the test. Progress: …`). The board
+/// keeps only where each task stands now, so these notes are the one record of who took,
+/// finished, handed on or reopened what, and only of changes that were really applied. `who`
+/// is the name as written. None for any other note, including Consilium's own board upkeep.
+pub(crate) fn noted_changes(note: &str) -> Option<(&str, Vec<NotedChange>)> {
+    const VERBS: [&str; 9] = ["added", "took", "finished", "is blocked on", "handed", "reopened", "removed", "set", "merged duplicate"];
+    let body = note.strip_prefix("Tasks: ")?;
+    // The progress sentence always closes the note; a title can hold the same words earlier.
+    let end = body.rfind(". Progress: ").or_else(|| body.rfind(". The task list is empty."))?;
+    let body = &body[..end];
+    let change = |piece: &str| VERBS.iter().any(|verb| piece.strip_prefix(verb).is_some_and(|rest| rest.starts_with(" #")));
+    let start = VERBS.iter().filter_map(|verb| body.find(&format!(" {verb} #"))).min()?;
+    let who = &body[..start];
+    // A title can hold "; " itself: a piece that starts with no change belongs to the one before.
+    let mut pieces: Vec<String> = Vec::new();
+    for piece in body[start + 1..].split("; ") {
+        match pieces.last_mut() {
+            Some(last) if !change(piece) => {
+                last.push_str("; ");
+                last.push_str(piece);
+            }
+            _ => pieces.push(piece.to_string()),
+        }
+    }
+    let changes = pieces
+        .iter()
+        .filter_map(|piece| {
+            let (verb, rest) = VERBS.iter().find_map(|verb| Some((*verb, piece.strip_prefix(verb)?.strip_prefix(" #")?)))?;
+            let task = rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()?;
+            match verb {
+                "took" => Some(NotedChange::Took(task)),
+                "finished" => Some(NotedChange::Finished(task)),
+                "is blocked on" => Some(NotedChange::Blocked(task)),
+                "reopened" => Some(NotedChange::Reopened(task)),
+                "handed" => rest.rsplit_once(" to ").map(|(_, to)| NotedChange::Handed { task, to: to.to_string() }),
+                _ => None,
+            }
+        })
+        .collect();
+    Some((who, changes))
+}
+
+/// The name a board note gives `id`, so a note's name can be matched back to the AI.
+pub(crate) fn noted_name(id: &str) -> String {
+    name(id)
+}
+
 /// Preserve both records before removing a reviewed duplicate. The normal board transaction
 /// then creates a replica tombstone, so an offline computer cannot restore the duplicate.
 fn archive_merge(conversations: &Path, source: &Task, target: &Task, who: &str, now: u64) -> Result<(), String> {
@@ -2237,6 +2296,44 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_board_note_is_read_back_as_who_changed_what() {
+        use NotedChange::*;
+        let d = dir();
+        // The notes are the ones `apply` writes, so the reader cannot drift from the writer.
+        let note = apply(&d, "c", "claude", &[
+            Op::Take { task: "Fix the pager; then tidy up".into() },
+            Op::Take { task: "Write the test".into() },
+            Op::Done { task: "#2".into() },
+            Op::Block { task: "Publish the notes".into(), note: Some("needs the signing key".into()) },
+        ]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("claude").as_str(), vec![Took(1), Took(2), Finished(2), Blocked(3)])), "{note}");
+        let note = apply(&d, "c", "claude", &[Op::Hand { task: "#1".into(), to: "@gpt".into() }]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("claude").as_str(), vec![Handed { task: 1, to: noted_name("gpt") }])), "{note}");
+        let note = apply(&d, "c", "human", &[
+            Op::Reopen { task: "#2".into() },
+            Op::Priority { task: "#2".into(), priority: Priority::High },
+            Op::Add { title: "Something new".into(), owner: None, priority: Priority::Normal },
+        ]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("human").as_str(), vec![Reopened(2)])), "{note}");
+        // Every task finished, so the note closes with the other progress sentence.
+        let alone = dir();
+        let note = apply(&alone, "c", "gpt", &[Op::Done { task: "Only one. Progress: none".into() }]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("gpt").as_str(), vec![Finished(1)])), "{note}");
+        apply(&alone, "c", "gpt", &[Op::Drop { task: "#1".into() }]).unwrap();
+        // Notes that name no change by anyone, and text that is not a board note.
+        for other in [
+            "Tasks: Consilium reassigned #3 Fix the pager from Claude to ChatGPT because the previous owner is unavailable. Progress: 0 of 1 done (0%).",
+            "Tasks: The human staged 3 unassigned tasks. Progress: 0 of 3 done (0%).",
+            "Tasks: the shared board was updated on PC.",
+            "Claude took #4 elsewhere. Progress: 1 of 2 done (50%).",
+        ] {
+            assert_eq!(noted_changes(other), None, "{other}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(alone);
     }
 
     #[test]
