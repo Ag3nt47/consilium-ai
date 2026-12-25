@@ -168,7 +168,7 @@ test("the anime demo's opening and closing cards say what is scripted, what is t
   const opening = `${ANIME_DEMO.intro.lines.join(" ")} ${ANIME_DEMO.intro.say}`;
   assert.match(ANIME_DEMO.intro.lines.join(" "), /conversation is scripted/);
   assert.match(ANIME_DEMO.intro.lines.join(" "), /cards, the buttons and the video export are the app's own/);
-  assert.match(opening, /The conversation you are about to see is scripted/);
+  assert.match(opening, /The conversation is scripted, so it plays/);
   assert.match(ANIME_DEMO.outro.lines.join(" "), /https:\/\/github\.com\/Ag3nt47\/consilium-ai/);
   const script = ANIME_DEMO.script();
   for (const [title, owner, take, done] of ANIME_DEMO.tasks) {
