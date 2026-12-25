@@ -76,6 +76,11 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
+import { MissionPanel, useMissions } from "./MissionPanel";
+import { missionStatus } from "./mission.mjs";
+import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
+import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
+import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
 import { MeaningSearchSettings } from "./MeaningSearch";
@@ -2706,6 +2711,11 @@ export default function App() {
   const budgetCheck = useRef(false);
   const [showPalette, setShowPalette] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
+  const [showInbox, setShowInbox] = useState(false);
+  const inbox = useWaitingApprovals();
+  const [showMission, setShowMission] = useState(false);
+  const mission = useMissions(current);
+  const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
   const [speakingName, setSpeakingName] = useState<string | null>(null);
@@ -3965,6 +3975,7 @@ export default function App() {
     window.addEventListener("pointerup", stop, { once: true });
   };
   const busy = turn?.state === "running" && turn.conversation === current;
+  const runningMission = mission.missions.find((item) => item.state === "working");
   // Every AI answers at the same time, so several can be thinking at once.
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
   const progressPeers = linkStatus?.enabled ? linkStatus.peers : [];
@@ -4696,6 +4707,22 @@ export default function App() {
         return next;
       });
     }
+  }
+
+  // An answer from the inbox, for any conversation. It goes through the command the item's own card
+  // uses, so the back end reads the stored message again and refuses what was already answered.
+  function decideWaiting(conversation: string, item: WaitingItem, approved: boolean): Promise<unknown> {
+    const { to, useLocalFallback } = answerTargets(item, members.map((member) => member.id));
+    if (item.kind === "request") {
+      return api.send(conversation, decisionText(item.text, approved), to, 1, false, [], useLocalFallback, requestKey(item.event, item.index));
+    }
+    if (item.kind === "tool") {
+      return approved ? api.runMcpCall(conversation, item.event, item.index) : api.denyMcpCall(conversation, item.event, item.index);
+    }
+    if (item.kind !== "command") return Promise.reject(new Error("Open its conversation to review window control."));
+    return approved
+      ? api.runCommand(conversation, item.event, item.index)
+      : api.send(conversation, deniedText(senderName(item.sender, agents), item.event, item.index), members.some((m) => m.id === item.sender) ? [item.sender] : [], 1);
   }
 
   // A custom response resolves the request just like Approve/Deny, while preserving the exact
@@ -5540,6 +5567,8 @@ export default function App() {
 
   const paletteCommands = useMemo(() => [
     { id: "new-conv", name: "New Conversation", hint: "Start a fresh topic", run: () => { newConversation(); } },
+    { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
+    { id: "mission", name: "Mission", hint: "Give the council one job, with a checked end, a report and undo", run: () => { if (current) setShowMission(true); } },
     { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
     { id: "branches", name: "AI Branches & Worktrees", hint: "Review, merge or discard isolated copies made by Full-capacity AIs", run: () => setBranchesOpen(true) },
@@ -5677,6 +5706,7 @@ export default function App() {
         >
           Search conversations
         </button>
+        <ApprovalInboxButton total={inbox.waiting?.total ?? 0} onOpen={() => { inbox.refresh(); setShowInbox(true); }} />
         <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
           type="button"
@@ -6500,6 +6530,12 @@ export default function App() {
                 Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
               </button>
             )}
+            {current && (
+              <button type="button" className={`btn small-btn mission-open${runningMission ? " on" : ""}`} onClick={() => setShowMission(true)}
+                title={runningMission ? runningMission.goal : "Give the council one job and come back to a report of what is proved and what is not"}>
+                {runningMission ? `Mission: ${missionStatus(runningMission, { busy, waiting: waitingHere }).text}` : "Mission"}
+              </button>
+            )}
             <ResearchMenu
               agents={agents}
               conversations={conversations}
@@ -7160,6 +7196,16 @@ export default function App() {
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>
+            <GuidesSwitch
+              on={council?.guides_on_demand ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, guides_on_demand: on } : c))}
+              onError={setError}
+            />
+            <ShortHistorySwitch
+              on={council?.short_history ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, short_history: on } : c))}
+              onError={setError}
+            />
                 <div className="section-label">Council memory</div>
             <p className="muted small">
               Notes every AI receives in every conversation. They add to it with a REMEMBER: line; you can edit or clear it
@@ -7984,6 +8030,15 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {showInbox && (
+        <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}
+          onShow={(conversation, event) => { setShowInbox(false); openSearchResult(conversation, event); }} onClose={() => setShowInbox(false)} />
+      )}
+      {showMission && current && (
+        <MissionPanel key={current} conversation={current} missions={mission.missions} failed={mission.failed} agents={agents}
+          targets={composerTargets().to} workspace={meta?.workspace ?? null} autoRun={autoRunOn} busy={busy} waiting={waitingHere}
+          onRefresh={mission.refresh} onWaiting={() => { setShowMission(false); inbox.refresh(); setShowInbox(true); }} onClose={() => setShowMission(false)} />
       )}
       {showSearch && (
         <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />

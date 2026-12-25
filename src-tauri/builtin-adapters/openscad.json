@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "openscad",
+  "name": "OpenSCAD",
+  "door": "scripting",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": [
+        "%ProgramFiles%\\OpenSCAD\\openscad.com",
+        "%ProgramFiles%\\OpenSCAD (Nightly)\\openscad.com",
+        "%ProgramFiles(x86)%\\OpenSCAD\\openscad.com"
+      ]
+    },
+    "macos": {
+      "names": ["openscad"],
+      "locations": [
+        "/Applications/OpenSCAD*.app/Contents/MacOS/OpenSCAD",
+        "~/Applications/OpenSCAD*.app/Contents/MacOS/OpenSCAD"
+      ]
+    },
+    "linux": {
+      "names": ["openscad", "openscad-nightly"],
+      "locations": [
+        "/snap/bin/openscad",
+        "/var/lib/flatpak/exports/bin/org.openscad.OpenSCAD",
+        "~/.local/share/flatpak/exports/bin/org.openscad.OpenSCAD"
+      ]
+    }
+  },
+  "version": { "args": [] },
+  "can": ["turn a .scad model into STL, 3MF or OFF", "draw a PNG of it"],
+  "hand_over": {
+    "args": ["-o", "{output}", "{script}"],
+    "script": "{script} is a .scad file; the ending of {output} picks the format"
+  },
+  "result": "The file named as {output}. Warnings and errors are in the command output, and a model that fails ends with exit code 1.",
+  "cautions": [
+    "An output file that exists is replaced.",
+    "A detailed model can take many minutes: try it with a low $fn first.",
+    "A PNG needs a display on Linux: with none, OpenSCAD 2021.01 crashes; STL and 3MF do not need one."
+  ]
+}

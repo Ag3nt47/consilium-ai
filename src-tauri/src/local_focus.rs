@@ -801,15 +801,7 @@ be run until something has been seen to fail.",
     pub fn settle(&self, first: AgentReply, second: Result<AgentReply, String>) -> Result<AgentReply, String> {
         let mut reply = match second {
             Ok(mut second) => {
-                second.usage = match (first.usage, second.usage) {
-                    (Some(mut total), Some(again)) => {
-                        let rate = again.output_rate_milli.or(total.output_rate_milli);
-                        total.add(again);
-                        total.output_rate_milli = rate;
-                        Some(total)
-                    }
-                    (first, second) => second.or(first),
-                };
+                second.usage = crate::store::usage_of_both(first.usage, second.usage);
                 second
             }
             Err(error) if error == "stopped" => return Err(error),

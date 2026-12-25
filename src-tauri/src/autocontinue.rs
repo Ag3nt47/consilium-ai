@@ -129,6 +129,12 @@ pub(crate) fn open_requests_after(
         .collect()
 }
 
+/// Every request nobody has answered or withdrawn, with its place among the requests of its
+/// message. Requests from linked computers are included: the person sees and answers those too.
+pub(crate) fn waiting_requests(events: &[Event], fresh_after: u64) -> Vec<(&Event, usize)> {
+    pending_requests_after(events, fresh_after, true, true).into_iter().map(|request| (request.event, request.index)).collect()
+}
+
 fn pending_owned_after(
     since_human: &[Event],
     fresh_after: u64,

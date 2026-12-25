@@ -211,7 +211,9 @@ test("a server is the person's choice, and a call runs unasked only where every 
   const callers = (call) => sources.filter((name) => !name.startsWith("mcp") && read(`src-tauri/src/${name}`).includes(call)).sort();
   // Only the window's own commands write the servers file or the switch; nothing in the engine,
   // the prompts, the modules or the terminal command can reach them.
-  assert.deepEqual(callers("mcp::"), ["engine.rs", "lib.rs"]);
+  assert.deepEqual(callers("mcp::"), ["approvals.rs", "engine.rs", "lib.rs"]);
+  // The list of everything waiting may ask what a call is and where it stands, and nothing more.
+  assert.deepEqual([...new Set(read("src-tauri/src/approvals.rs").match(/\bmcp::[a-z_]+/g))].sort(), ["mcp::call_state_in", "mcp::is_call"]);
   assert.deepEqual(engine.match(/crate::mcp::[a-z_]+/g).filter((name) => !/::(program_of|open|call_state|deny_call|run_call|LIMITS|Phase)$/.test(name)).sort(),
     ["crate::mcp::guidance", "crate::mcp::guidance_about", "crate::mcp::hold_calls"]);
   assert.deepEqual([...new Set(lib.match(/\bmcp::[a-z_]+/g))].sort(), [

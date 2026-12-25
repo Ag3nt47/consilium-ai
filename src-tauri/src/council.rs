@@ -69,6 +69,8 @@ pub trait Host: Send + Sync + 'static {
     /// Whether this AI is installed, so it can stand in for one that can't answer.
     fn installed(&self, agent: &'static Agent) -> bool;
     fn local_ai_priority(&self) -> Vec<String> { Vec::new() }
+    /// Whether cloud AIs get the shorter form of a long conversation.
+    fn short_history(&self) -> bool { false }
     /// Whether a local model on this computer is switched off; tests supply their own.
     fn local_powered_off(&self, id: &str) -> bool {
         crate::localpower::is_powered_off(id)
@@ -969,7 +971,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             .filter(|event| event.kind == "seen" && event.sender == id)
             .flat_map(|event| event.seen.iter().map(String::as_str))
             .collect();
-        let visible = prompt::visible_message_ids(&events, &id);
+        let visible = prompt::visible_message_ids(&events, &id, s.host.short_history());
         let newly_seen: Vec<String> = visible.iter()
             .filter(|message| !already_seen.contains(message.as_str()))
             .cloned()

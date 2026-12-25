@@ -4,6 +4,7 @@
 
 mod agents;
 mod app_harness;
+mod approvals;
 mod agent_roster;
 mod agent_updates;
 mod cli_updates;
@@ -51,6 +52,7 @@ mod mac_signing;
 mod materials;
 mod mcp;
 mod mcp_client;
+mod guides;
 mod handover_log;
 mod local_reply;
 mod local_work_log;
@@ -94,11 +96,14 @@ mod project_workspace;
 pub mod watchdog;
 mod prompt;
 mod reaper;
+mod recall;
 mod restart;
 mod repo;
 mod runcmd;
 mod search;
+mod mission;
 mod redact;
+mod restore;
 mod resume;
 mod rulebooks;
 mod setup;
@@ -701,6 +706,18 @@ fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_work_log(on).map(|_| ())
 }
 
+/// Whether cloud AIs get a long conversation in a shorter form (`prompt`, `recall`).
+#[tauri::command]
+fn set_short_history(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_short_history(on).map(|_| ())
+}
+
+/// Whether features are explained to cloud AIs only when needed (`guides`).
+#[tauri::command]
+fn set_guides_on_demand(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_guides_on_demand(on).map(|_| ())
+}
+
 /// Whether each AI's answer is shown while it is written (`draft`).
 #[tauri::command]
 fn set_live_replies(state: State<AppState>, on: bool) -> Result<(), String> {
@@ -1005,6 +1022,44 @@ async fn search_conversations(state: State<'_, AppState>, query: String) -> Resu
     ui_request::blocking(move || Ok(search::search(&engine.store, &query))).await
 }
 
+/// This conversation's missions, newest first.
+#[tauri::command]
+async fn missions(state: State<'_, AppState>, id: String) -> Result<Vec<mission::View>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        // A claim that was being checked when Consilium closed is looked at now.
+        if !engine.busy(&id) {
+            engine.review_mission(&id);
+        }
+        mission::list(&engine.data, &id)
+    }).await
+}
+
+#[tauri::command]
+async fn start_mission(state: State<'_, AppState>, id: String, goal: String, done_when: Vec<String>, targets: Vec<String>) -> Result<mission::View, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.start_mission(&id, &goal, &done_when, targets)).await
+}
+
+#[tauri::command]
+async fn stop_mission(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.engine.stop_mission(&id).await
+}
+
+/// Puts back the files one ended mission changed.
+#[tauri::command]
+async fn undo_mission(state: State<'_, AppState>, id: String, mission: String) -> Result<restore::Undone, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.undo_mission(&id, &mission)).await
+}
+
+/// Everything that waits for the person, in every conversation on this computer.
+#[tauri::command]
+async fn waiting_approvals(state: State<'_, AppState>) -> Result<approvals::Waiting, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(approvals::waiting(&engine, store::now_ms()))).await
+}
+
 #[tauri::command]
 fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> {
     state.engine.store.create("New conversation")
@@ -1036,6 +1091,9 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
         }
         let deleted = engine.store.delete(&id);
         project_workspace::revoke_conversation(&id);
+        if deleted.is_ok() {
+            mission::forget(&engine.data, &id);
+        }
         deleted
     }).await
 }
@@ -3567,6 +3625,11 @@ pub fn run() {
             voice_packs::voice_pack_set_options,
             list_conversations,
             search_conversations,
+            waiting_approvals,
+            missions,
+            start_mission,
+            stop_mission,
+            undo_mission,
             new_conversation,
             load_conversation,
             token_usage_report,
@@ -3673,6 +3736,8 @@ pub fn run() {
             set_handover_log,
             set_local_work_log,
             set_live_replies,
+            set_guides_on_demand,
+            set_short_history,
             set_local_shaped_replies,
             set_meaning_search,
             meaning_status,

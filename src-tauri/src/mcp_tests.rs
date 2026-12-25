@@ -394,7 +394,7 @@ fn what_the_ais_are_told_is_a_bounded_listing_framed_as_data() {
     println!("SAMPLE GUIDANCE ({} characters):{told}\nEND OF SAMPLE GUIDANCE", told.chars().count());
     assert!(told.starts_with("\n\nMCP TOOLS\nThe human switched on the tools listed below."));
     // The documentation quotes this text and its length.
-    assert_eq!(told.chars().count(), 948);
+    assert_eq!(told.chars().count(), 966);
     assert!(include_str!("../../docs/MCP.md").replace("\r\n", "\n").contains(&format!("````text{}\n````", &told[1..])), "docs/MCP.md shows the sample text exactly");
     assert!(told.contains("```mcp\n{\"server\":\"SERVER\",\"tool\":\"TOOL\",\"arguments\":{\"NAME\":VALUE}}\n```"));
     assert!(told.contains("the human approves it like a command box"));
@@ -442,12 +442,18 @@ fn the_listing_never_exceeds_its_cap_whatever_the_servers_list() {
     // Every tool that fits is listed before any description is given, and descriptions go to
     // the first tools while room is left.
     let catalog = vec![("s".to_owned(), (0..14).map(wordy).collect::<Vec<_>>())];
-    let (full, short) = (guidance_line("s", &catalog[0].1[0], true), guidance_line("s", &catalog[0].1[1], false));
+    let line = |at: usize, say: Say| guidance_line("s", &catalog[0].1[at], say);
+    let (full, short) = (line(0, Say::All), line(1, Say::Arguments));
     assert!(full.ends_with(", …): A description that goes on and on. A description that goes on and on. A description that goes on and on. A description…"), "{full}");
     assert!(short.ends_with(", argument_number_07?: string, …)"), "{short}");
-    let closing = "\n- and 12 more, listed under MCP servers in Settings.";
-    let cap = "HEAD".len() + full.chars().count() + short.chars().count() + closing.len();
-    assert_eq!(guidance_text(&catalog, "HEAD", cap), format!("HEAD{full}{short}{closing}"));
+    // Every tool is named with what a call must have before any is explained.
+    let needed: String = (0..14).map(|at| line(at, Say::Needed)).collect();
+    assert!(needed.starts_with("\n- s.tool_with_a_long_name_000(…)\n"), "{needed}");
+    assert_eq!(guidance_text(&catalog, "HEAD", 4 + needed.chars().count()), format!("HEAD{needed}"));
+    let rest: String = (1..14).map(|at| line(at, Say::Arguments)).collect();
+    assert_eq!(guidance_text(&catalog, "HEAD", 4 + (full.clone() + &rest).chars().count()), format!("HEAD{full}{rest}"));
+    let must = tool("move", "Moves it.", json!({ "type": "object", "properties": { "to": { "type": "string" }, "slowly": { "type": "boolean" } }, "required": ["to"] }));
+    assert_eq!(guidance_line("s", &must, Say::Needed), "\n- s.move(to: string, …)");
 }
 
 #[test]
@@ -1118,5 +1124,63 @@ async fn real_reference_servers_list_their_tools_and_answer_a_call() {
     assert_eq!(sum.status, Status::Succeeded);
     // Checked against the server's schema before anything is sent.
     assert!(manager.check(&Call { server: "files".into(), tool: "read_text_file".into(), arguments: Map::new() }).is_err());
+    manager.stop_all().await;
+}
+
+/// A real browser through the official Playwright server, as docs/MCP.md sets it up:
+///
+///   npm install @playwright/mcp
+///   MCP_BROWSER_SERVER=/that/folder/node_modules cargo test --lib a_real_browser_is_driven -- --ignored --nocapture
+///
+/// `MCP_BROWSER` names the browser's program where the server would not find one by itself.
+#[tokio::test]
+#[ignore = "needs the browser server from npm and a browser; see the comment above"]
+async fn a_real_browser_is_driven_through_its_server() {
+    use std::io::{Read, Write};
+    let Some(modules) = std::env::var_os("MCP_BROWSER_SERVER").map(PathBuf::from) else {
+        eprintln!("skipped: MCP_BROWSER_SERVER is not set");
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || for stream in listener.incoming().flatten() {
+        let mut stream = stream;
+        let _ = stream.read(&mut [0; 4096]);
+        let page = "<title>Bakery</title><h1>Open today</h1><button onclick=\"document.querySelector('h1').textContent='Order sent'\">Order</button>";
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+    });
+    let folder = temp();
+    let mut args = vec![modules.join("@playwright/mcp/cli.js").to_string_lossy().into_owned(), "--headless".into(), "--isolated".into()];
+    if let Some(browser) = std::env::var_os("MCP_BROWSER") {
+        args.extend(["--executable-path".into(), browser.to_string_lossy().into_owned(), "--no-sandbox".into()]);
+    }
+    write_config(&folder.0, json!({ "browser": { "command": "node", "args": args, "cwd": folder.0 } }));
+    let manager = Manager::new(&folder.0, LIMITS);
+    let view = switched_on(&manager, "browser").await;
+    println!("{:?} {:?}: {} tools, {} left out", view.state, view.reason, view.tools.len(), view.left_out);
+    for tool in &view.tools {
+        println!("  {}({})", tool.name, tool.arguments);
+    }
+    println!("TOLD: {}", manager.view().guidance);
+    let run = |tool: &'static str, arguments: Value| {
+        let manager = manager.clone();
+        async move {
+            let outcome = manager.call(&Call { server: "browser".into(), tool: tool.into(), arguments: arguments.as_object().cloned().unwrap() }).await;
+            println!("\nCALL {tool} {arguments}: {:?} {} chars\n{}", outcome.status, outcome.text.len(), outcome.text);
+            outcome
+        }
+    };
+    // Everything a page needs is named, however many tools the server has.
+    for tool in ["browser_navigate(url: string", "browser_snapshot(", "browser_click(target: string", "browser_wait_for("] {
+        assert!(manager.view().guidance.contains(tool), "{tool}");
+    }
+    assert_eq!(run("browser_navigate", json!({ "url": address })).await.status, Status::Succeeded);
+    let seen = run("browser_snapshot", json!({})).await;
+    assert!(seen.text.contains("Open today"));
+    let button = seen.text.lines().find(|line| line.contains("button \"Order\"")).unwrap();
+    let target = button.split("[ref=").nth(1).unwrap().split(']').next().unwrap().to_owned();
+    let clicked = run("browser_click", json!({ "element": "Order button", "ref": target, "target": target })).await;
+    println!("{:?}", clicked.status);
+    assert!(run("browser_snapshot", json!({})).await.text.contains("Order sent"));
     manager.stop_all().await;
 }

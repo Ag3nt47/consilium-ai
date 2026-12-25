@@ -4899,6 +4899,8 @@ button.attachment {
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.95), 0 0 0 1px #ff1f4b;
   text-shadow: none !important;
 }
+/* Not above an open dialog, though: there they would cover its text and buttons. */
+[data-theme="netrunner"] .app:has(.modal-backdrop) .request { z-index: auto; }
 
 [data-theme="netrunner"] .request * {
   text-shadow: none !important;

@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "id": "graphviz",
+  "name": "Graphviz",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["dot"],
+      "locations": ["%ProgramFiles%\\Graphviz\\bin\\dot.exe"]
+    },
+    "macos": {
+      "names": ["dot"],
+      "locations": ["/opt/homebrew/bin/dot", "/usr/local/bin/dot"]
+    },
+    "linux": {
+      "names": ["dot"],
+      "locations": ["/usr/bin/dot"]
+    }
+  },
+  "version": { "args": ["-V"] },
+  "can": [
+    "draw a diagram from a text description",
+    "lay out boxes and arrows by itself"
+  ],
+  "hand_over": {
+    "args": ["-Tsvg", "{input}", "-o", "{output}"],
+    "script": "{input} is a .dot text file and {output} the drawing; -Tpng or -Tpdf in place of -Tsvg picks another format"
+  },
+  "result": "The file named as {output}. Mistakes in the text are in the command output with their line number.",
+  "cautions": [
+    "A drawing replaces a file that already has the output's name.",
+    "A diagram with thousands of boxes can take minutes."
+  ]
+}

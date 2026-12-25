@@ -14,12 +14,15 @@
 import type { AgentActivity, AgentDraft, AgentInfo, ChatEvent, Conversation, Council, LocalWorkLogView, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallStatus, McpCallView, McpDraft, McpServer, McpView } from "./mcp.mjs";
+import type { WaitingItem } from "./approval-inbox.mjs";
+import { fencedBlocks, shellName } from "./commands.ts";
 import { searchLoaded } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
 import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
 import type { ScorecardFacts, ScorecardReport } from "./scorecard-figures.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { TREX_PROMPT, TREX_TASKS, TREX_TITLE, trexScript } from "./demo-trex-script.ts";
+import type { Mission, MissionReport, MissionUndone } from "./mission.mjs";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -502,6 +505,8 @@ function deliverScripted(event: ChatEvent): ChatEvent {
   demoLive.turn(answers ? { agent: answers } : { state: "idle" });
   return event;
 }
+/** Messages said while the demo plays, for the parts that read the whole conversation. */
+const liveSaid: ChatEvent[] = [];
 const demoLive = {
   conversation: ACTIVE_CONV,
   /** Deliver one invented message (or note) as if it had just arrived. */
@@ -520,6 +525,7 @@ const demoLive = {
       seen: [],
       usage: null,
     };
+    liveSaid.push(event);
     liveListeners.event.forEach((listener) => listener(event));
     return event;
   },
@@ -840,7 +846,7 @@ function demoHarness(): HarnessView {
   const rule = "\nTo drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 10 minutes. An app not listed is not installed.";
   const blender = "/Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 1 --python {script}";
   const ffmpeg = "/opt/homebrew/bin/ffmpeg -hide_banner -nostdin -n -i {input} {output}";
-  const inkscape = "/Applications/Inkscape.app/Contents/MacOS/inkscape {input} --export-filename={output}";
+  const graphviz = "/opt/homebrew/bin/dot -Tsvg {input} -o {output}";
   return {
     folder: "~/Library/Application Support/io.github.ag3nt47.consilium/app-harness",
     scanned_at: Date.now() - 4 * 60_000,
@@ -899,12 +905,20 @@ function demoHarness(): HarnessView {
         unverified: null, tried: "not-run",
       },
       {
-        id: "inkscape", name: "Inkscape", door: "command-line", source: "own",
-        found: "/Applications/Inkscape.app/Contents/MacOS/inkscape", version: null, version_from: null,
-        can: ["turn an SVG drawing into a PNG or PDF", "convert between vector formats"],
-        command: inkscape, script: "there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format",
-        result: "The file named as {output}. Warnings are in the command output.",
-        cautions: ["An export replaces a file that already has the output's name.", "A drawing with thousands of shapes can take a minute or more."],
+        id: "freecad", name: "FreeCAD", door: "scripting", source: "built-in", found: null, version: null, version_from: null,
+        can: ["build parametric parts", "export STEP, STL and other CAD files", "measure and check shapes"],
+        command: "freecadcmd {script}", script: "{script} is a Python file that uses FreeCAD and Part, with no __main__ check: FreeCAD imports it",
+        result: "The files the script writes and what it prints, in the command output.",
+        cautions: ["FreeCAD ends with exit code 0 even when the script fails, unless the script calls sys.exit(1)."],
+        unverified: null, tried: "ran",
+      },
+      {
+        id: "graphviz", name: "Graphviz", door: "command-line", source: "own",
+        found: "/opt/homebrew/bin/dot", version: null, version_from: null,
+        can: ["draw a diagram from a text description", "lay out boxes and arrows by itself"],
+        command: graphviz, script: "{input} is a .dot text file and {output} the drawing; -Tpng or -Tpdf in place of -Tsvg picks another format",
+        result: "The file named as {output}. Mistakes in the text are in the command output with their line number.",
+        cautions: ["A drawing replaces a file that already has the output's name.", "A diagram with thousands of boxes can take minutes."],
         unverified: null, tried: "not-run",
       },
     ],
@@ -913,7 +927,7 @@ function demoHarness(): HarnessView {
       "\n\nApps on this computer you can drive:",
       `\n- Blender 4.2.1 (scripting, command line untested): import and export models; build scenes; render stills and animation. \`${blender}\`; {script} is a Python file that uses bpy. Caution: A render can take minutes and use the whole graphics card.`,
       `\n- ffmpeg 7.1 (command line): convert and compress media; cut, join and resize; pull out frames or sound. \`${ffmpeg}\`; no script: an option goes before the path it applies to. Caution: A long encode can use every processor core.`,
-      `\n- Inkscape (command line, the person's own adapter): turn an SVG drawing into a PNG or PDF; convert between vector formats. \`${inkscape}\`; there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format. Caution: An export replaces a file that already has the output's name.`,
+      `\n- Graphviz (command line, the person's own adapter): draw a diagram from a text description; lay out boxes and arrows by itself. \`${graphviz}\`; {input} is a .dot text file and {output} the drawing; -Tpng or -Tpdf in place of -Tsvg picks another format. Caution: A drawing replaces a file that already has the output's name.`,
       rule,
     ].join(""),
   };
@@ -957,6 +971,15 @@ const demoMcpCalls = new Map<string, McpCallStatus>();
 const demoMcpCall = (eventId: string, index: number): McpCallView => ({
   // The box shows the call from its own text here; in the app the stored message is read.
   status: demoMcpCalls.get(`${eventId}#${index}`) ?? "waiting", server: "", tool: "", arguments: "", description: "", problem: null,
+});
+
+// Sample data: no council works in the demo, so a mission ends only when it is stopped.
+const demoMissions: Mission[] = [];
+const demoMissionReport = (mission: Mission): MissionReport => ({
+  by: null, took_ms: Date.now() - mission.started, tokens: 48_200,
+  conditions: mission.done_when.map((text) => ({ text, proof: { kind: "missing", why: "no proof was given" } })),
+  files: 1, added: 42, removed: 0, changes: [{ path: "site/index.html", how: "added", added: 42, removed: 0 }], commits: [],
+  checks: "not run, because the mission was stopped", commands: 3, commands_failed: 1, gaps: [],
 });
 
 export const demoApi = {
@@ -1036,6 +1059,43 @@ export const demoApi = {
   pauseMeaningIndex: async (paused: boolean) => { demoMeaning.paused = paused; },
   deleteMeaningIndex: async () => { Object.assign(demoMeaning, { on: false, indexed: 0 }); },
   searchByMeaning: async (query: string) => demoSearchByMeaning(query),
+  missions: async () => [...demoMissions].reverse(),
+  startMission: async (_id: string, goal: string, doneWhen: string[]) => {
+    const mission: Mission = {
+      id: `demo-mission-${demoMissions.length + 1}`, goal, done_when: doneWhen.length ? doneWhen : ["The goal is met"], state: "working",
+      started: Date.now(), ended: null, tries: 0, report: null, undone: null, can_undo: false, no_undo: null,
+    };
+    demoMissions.push(mission);
+    return mission;
+  },
+  stopMission: async () => {
+    const mission = demoMissions.find((item) => item.state === "working");
+    if (mission) Object.assign(mission, { state: "stopped", ended: Date.now(), report: demoMissionReport(mission), can_undo: true });
+  },
+  undoMission: async (_id: string, id: string) => {
+    const undone: MissionUndone = { restored: ["site/index.html"], kept: [] };
+    const mission = demoMissions.find((item) => item.id === id);
+    if (mission) Object.assign(mission, { undone, can_undo: false });
+    return undone;
+  },
+  waitingApprovals: async () => {
+    const said = [...loadedEvents, ...liveSaid];
+    const answered = said.filter((event) => event.sender === "human").map((event) => event.text);
+    const items: WaitingItem[] = said.filter((event) => event.sender !== "human" && event.kind === "message").flatMap((event) => {
+      const base = { event: event.id, sender: event.sender, ts: event.ts, risk: null, linked: false };
+      const requests = event.text.split("\n").flatMap((line, index) => {
+        const text = /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim();
+        return text && !answered.some((answer) => /^(Approved|Denied|Response to request): /.test(answer) && answer.includes(text))
+          ? [{ ...base, kind: "request" as const, index, text, label: "" }] : [];
+      });
+      const commands = fencedBlocks(event.text).flatMap((fence, index) =>
+        shellName(fence.lang) && !answered.some((answer) => answer.includes(`${event.id}#${index}`))
+          ? [{ ...base, kind: "command" as const, index, text: fence.code, label: fence.lang }] : []);
+      return [...requests, ...commands];
+    });
+    const chat = listedConversations()[0];
+    return { groups: items.length && chat ? [{ conversation: chat.id, title: chat.title, auto_run: false, items }] : [], total: items.length, unread: 0 };
+  },
   searchConversations: async (query: string) =>
     searchLoaded(listedConversations(), (id) => (id === listedConversations()[0]?.id ? loadedEvents : []), query),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),
@@ -1189,6 +1249,8 @@ export const demoApi = {
   setLocalMode: async () => undefined,
   setHandoverLog: async () => undefined,
   setLocalWorkLog: async (on: boolean) => { demoLocalWorkLogOn = on; },
+  setGuidesOnDemand: async (_on: boolean) => {},
+  setShortHistory: async (_on: boolean) => {},
   setLiveReplies: async (_on: boolean) => {},
   setLocalShapedReplies: async (_on: boolean) => {},
   localWorkLog: async (): Promise<LocalWorkLogView> => {

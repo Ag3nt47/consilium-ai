@@ -1527,6 +1527,10 @@ impl Engine {
             }
             return;
         }
+        // A claim that the mission is done is looked at before anyone is given another round.
+        if self.review_mission(conv) {
+            return;
+        }
         let config = self.config.get();
         // An exact owner-authorized review can finish in a mirror with its own Auto-run off.
         // This path never enables the mirror's general automatic rounds or command boxes.
@@ -2596,6 +2600,16 @@ don't repeat changes that are already made.",
         Ok(e)
     }
 
+    /// Runs `work` beside the conversations, wherever this engine's own rounds run.
+    pub(crate) fn background(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        (self.spawn)(Box::pin(work));
+    }
+
+    /// A note of Consilium's that starts a round with `targets`, if nobody is answering.
+    pub(crate) fn hand_back(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>) -> Result<Event, String> {
+        self.note_for_targets(conversation, text, targets)
+    }
+
     /// Auto-approval notes are durable decision receipts. Take the conversation's turn lease
     /// before appending one, so another process cannot accept the same request or strand it
     /// behind a turn that starts between the idle probe and the note.
@@ -3066,6 +3080,10 @@ fn can_recover_cloud_message(local_process: bool, access: Access, workspace: Opt
 }
 
 impl council::Host for RealHost {
+    fn short_history(&self) -> bool {
+        self.config.get().short_history
+    }
+
     fn ask_review(&self, agent: &'static Agent, answer: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
         let mut host = self.clone();
         host.review_dispatch = true;
@@ -3137,14 +3155,21 @@ impl council::Host for RealHost {
         let handover_request = focus.as_ref().filter(|_| settings.handover_log).map(|focus| focus.task.clone());
         let handover_model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
         let council_members = focused.then(|| members.clone());
+        // Which features a cloud AI is told about in full (see `guides`).
+        let guides = if local || !settings.guides_on_demand {
+            crate::guides::Guides::all()
+        } else {
+            crate::guides::Guides::for_conversation(&events)
+        };
         let mut system = if focused {
             crate::local_focus::system(
                 agent.id, answer, rounds, &ctx, focus.as_ref(), std::env::consts::OS,
                 crate::auto_run::is_on(self.store.dir(), conv),
             )
         } else {
-            prompt::system(agent.id, answer, rounds, &ctx)
+            prompt::system_with(agent.id, answer, rounds, &ctx, &guides)
         };
+        system.push_str(&crate::mission::guidance(&self.data, conv));
         // Small local contexts retain the start of the system prompt if it must be shortened.
         // Keep the enabled rule books immediately after the identity, ahead of optional project
         // context, tool guidance, memory and skill indexes. Cloud ordering stays as before.
@@ -3184,6 +3209,9 @@ impl council::Host for RealHost {
             workspace.as_deref().filter(|_| settings.project_memory), agent.id, memory_query,
             if local { 900 } else { 2_800 }));
         live.push_str(&crate::voice_packs::agent_context(agent.id));
+        if !reviewing {
+            live.push_str(&crate::mission::tried(&self.data, conv, &events));
+        }
         // One line in the local work log for this turn, when the person has the log on. Without
         // a request worked out for it, the newest message from the human is what it answers.
         let mut work_log = if local && settings.local_work_log {
@@ -3224,6 +3252,7 @@ impl council::Host for RealHost {
                 system.push_str(&crate::memory_bank::for_local(project, model.as_deref().unwrap_or(agent.name)));
             } else {
                 system.push_str(&crate::memory_bank::for_cloud(project));
+                system.push_str(&crate::work_check::known(project, std::env::consts::OS, &self.skill_library));
             }
         }
         // The skill library: local AIs see its index and pull runbooks; flagship AIs write them.
@@ -3449,11 +3478,11 @@ checking what it would remove (list the folder first), so everything else still 
                 let budgeted = format!("{system}{live}{brief}");
                 prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &budgeted)
             } else if access == Access::Chat && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode) {
-                prompt::claude_chat_transcript(&events, agent.id)
+                prompt::claude_chat_transcript(&events, agent.id, settings.short_history)
             } else if can_recover_cloud_message(local_process, access, ws_path.as_deref()) {
                 // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
                 // need an explicit folder grant outside the project; Codex can already read it.
-                let transcript = prompt::cli_transcript(&events, agent.id, &conversation_files);
+                let transcript = prompt::cli_transcript(&events, agent.id, &conversation_files, settings.short_history);
                 let offload_dir = crate::offload::dir(&conversation_files);
                 if offload_dir.is_dir()
                     && files.dir.as_ref().is_none_or(|attachments| !offload_dir.starts_with(attachments))
@@ -3462,7 +3491,7 @@ checking what it would remove (list the folder first), so everything else still 
                 }
                 transcript
             } else {
-                prompt::transcript(&events, agent.id)
+                prompt::transcript(&events, agent.id, settings.short_history)
             };
             let transcript = prompt::with_focus(prompt::with_live_status(transcript, &live), &brief);
             let system_chars = system.chars().count();
@@ -3484,6 +3513,54 @@ checking what it would remove (list the folder first), so everything else still 
             )))
             .await
             .map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
+            // An AI that asked how a feature works, or to read older messages again, is answered,
+            // and writes its message now. If that fails, what it said besides asking stands.
+            let without_asking = |text: &str| crate::recall::without_asking(&crate::guides::without_asking(text));
+            let reply = match reply {
+                Ok(mut first) => match (
+                    guides.with_asked_for(&first.text),
+                    if local || !settings.short_history { String::new() } else { prompt::recalled(&events, agent.id, &transcript, &first.text) },
+                ) {
+                    (more, recalled) if more.is_some() || !recalled.is_empty() => {
+                        let said = without_asking(&first.text);
+                        let system = format!("{system}{}", more.as_ref().map(|more| prompt::guides_added(&guides, more)).unwrap_or_default());
+                        let found = if recalled.is_empty() { String::new() } else { format!("\n\nOLDER MESSAGES YOU ASKED FOR{recalled}") };
+                        let given = if more.is_some() { "You asked for instructions with GUIDE:, and they are now at the end of yours. " } else { "" };
+                        let again = format!(
+                            "{transcript}{found}\n\n[Consilium] {given}{}Write your whole message for the human now.",
+                            if said.is_empty() { String::new() } else { format!("Nobody has seen the rest of what you wrote, which was:\n{said}\n\n") },
+                        );
+                        let second = crate::draft::shown(draft.clone(), agents::run_with_files_observed(
+                            agent,
+                            access,
+                            ws_path.as_deref(),
+                            &system,
+                            &again,
+                            &files,
+                            &cancel,
+                            Some(activity.clone()),
+                            elevated_commands.clone(),
+                            chosen_model.as_deref(),
+                            local_window,
+                        ))
+                        .await;
+                        match second {
+                            Ok(mut second) => {
+                                second.usage = store::usage_of_both(first.usage, second.usage);
+                                second.text = without_asking(&second.text);
+                                Ok(second)
+                            }
+                            Err(error) if error == "stopped" || said.is_empty() => Err(error),
+                            Err(_) => {
+                                first.text = said;
+                                Ok(first)
+                            }
+                        }
+                    }
+                    _ => Ok(first),
+                },
+                failed => failed,
+            };
             // Stopped here, so what Consilium does with the reply afterwards is not counted as
             // the AI's time.
             let cloud_turn = cloud_turn.map(crate::cloud_turn_log::Clock::stop);
@@ -4010,6 +4087,10 @@ or run commands. Reply with exactly the word OK and nothing else.";
 mod watch_tail_tests;
 
 #[cfg(test)]
+#[path = "engine_mission_tests.rs"]
+mod mission_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn in_flight_admits_one_caller_per_conversation_until_released() {
@@ -4385,6 +4466,68 @@ mod tests {
         assert_eq!(ask(base, "DraftOff").await, "Rounded down.");
         assert_eq!(sent.await.unwrap()[0]["stream"], false);
         assert!(ui.0.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A cloud AI hears of a feature in one line, asks for its guide, and answers in the same turn
+    /// with the instructions in hand. The asking is posted nowhere, and both answers are counted.
+    #[tokio::test]
+    async fn an_ai_that_asks_for_a_guide_answers_with_it_in_the_same_turn() {
+        let dir = std::env::temp_dir().join(format!("consilium-guide-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Builds").unwrap().id;
+        engine.store.append(&conv, "human", "message", vec![], "Which build was the slowest this week?").unwrap();
+        const KEY: &str = "CONSILIUM_TEST_GUIDE_KEY";
+        std::env::set_var(KEY, "test");
+        let ask = |name: &'static str, replies: Vec<&'static str>| {
+            let (engine, conv) = (&engine, &conv);
+            async move {
+                let (base_url, sent) = scripted_local_model(replies).await;
+                let provider = Box::leak(Box::new(crate::apiagent::Provider {
+                    base_url: Box::leak(base_url.into_boxed_str()), env_var: KEY, key_page: "", prefer: &["big-model"], family: "", local: false,
+                }));
+                let agent: &'static agents::Agent = Box::leak(Box::new(agents::Agent {
+                    id: name, name, company: "Test", kind: agents::Kind::CustomApi, provider: Some(provider),
+                }));
+                let host = RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1));
+                let events = engine.store.load(conv).unwrap();
+                let done = tokio::time::timeout(Duration::from_secs(180), council::Host::ask(&host, agent, 1, 1, events, CancellationToken::new()))
+                    .await.expect("the model answers").unwrap();
+                let sent = sent.lock().unwrap().iter().map(|request| request["messages"].clone()).collect::<Vec<_>>();
+                (done.reply.unwrap().text, sent)
+            }
+        };
+        let (text, sent) = ask("guidea", vec!["GUIDE: cards", "Build 41, by 90 seconds."]).await;
+        assert_eq!((text.as_str(), sent.len()), ("Build 41, by 90 seconds.", 2));
+        let system = |at: usize| sent[at][0]["content"].as_str().unwrap();
+        assert!(system(0).contains("GUIDE: <name>") && !system(0).contains("`widget` fence"));
+        assert!(system(1).starts_with(system(0)), "the first part is unchanged, so a provider can reuse it");
+        assert!(system(1).contains("`widget` fence"));
+
+        // An answer that needs no guide takes one request, and no reply loops for ever.
+        assert_eq!(ask("guideb", vec!["Build 41."]).await.1.len(), 1);
+        let (text, sent) = ask("guidec", vec!["Build 41.\nGUIDE: cards", "Build 41 again.\nGUIDE: files"]).await;
+        assert_eq!((text.as_str(), sent.len()), ("Build 41 again.", 2));
+        assert!(sent[1][1]["content"].as_str().unwrap().contains("which was:\nBuild 41.\n"));
+
+        engine.config.set_guides_on_demand(false).unwrap();
+        let (_, sent) = ask("guided", vec!["Build 41."]).await;
+        assert!(sent[0][0]["content"].as_str().unwrap().contains("`widget` fence"), "off, every feature is explained as before");
+
+        // In a long conversation an older message is a line in a digest, and comes back whole when asked for.
+        let asked = |sent: &serde_json::Value| sent[1]["content"].as_str().unwrap().to_string();
+        engine.store.append(&conv, "human", "message", vec![], &format!("{}The nightly build runs on the machine called Osprey.", "Notes. ".repeat(100))).unwrap();
+        for i in 0..40 {
+            engine.store.append(&conv, "gpt", "message", vec![], &format!("Build {i}. {}", "It passed every check. ".repeat(80))).unwrap();
+        }
+        engine.store.append(&conv, "human", "message", vec![], "Where does the nightly one run?").unwrap();
+        let (text, sent) = ask("recalla", vec!["RECALL: nightly build machine", "On Osprey."]).await;
+        assert_eq!((text.as_str(), sent.len()), ("On Osprey.", 2));
+        assert!(!asked(&sent[0]).contains("Osprey") && asked(&sent[1]).contains("the machine called Osprey"));
+        assert!(asked(&sent[1]).starts_with(&asked(&sent[0])));
+        engine.config.set_short_history(false).unwrap();
+        let (_, sent) = ask("recallb", vec!["On Osprey."]).await;
+        assert!(asked(&sent[0]).contains("Osprey"), "off, the messages go along as before");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -7252,7 +7395,9 @@ mod tests {
             if approved && !app.busy(&conv) && !app.rechecking.lock().unwrap().contains_key(&conv) {
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "busy GUI wake did not finish after turn release");
+            // One pause of AUTO_RUN_DELAY_SECS is always waited through here, and two when a slow
+            // machine ends the turn between two looks, so ten seconds were too few.
+            assert!(started.elapsed() < Duration::from_secs(60), "busy GUI wake did not finish after turn release");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 

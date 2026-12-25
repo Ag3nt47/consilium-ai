@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "id": "krita",
+  "name": "Krita",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": ["%ProgramFiles%\\Krita (x64)\\bin\\krita.com"]
+    },
+    "macos": {
+      "names": [],
+      "locations": ["/Applications/krita.app/Contents/MacOS/krita", "~/Applications/krita.app/Contents/MacOS/krita"]
+    },
+    "linux": {
+      "names": ["krita"],
+      "locations": [
+        "/snap/bin/krita",
+        "/var/lib/flatpak/exports/bin/org.kde.krita",
+        "~/.local/share/flatpak/exports/bin/org.kde.krita"
+      ]
+    }
+  },
+  "version": { "args": [] },
+  "can": ["export a .kra painting to PNG, JPEG or another format"],
+  "hand_over": {
+    "args": ["{input}", "--export", "--export-filename", "{output}"],
+    "script": "no script: {input} is the painting and the ending of {output} picks the format"
+  },
+  "result": "The file named as {output}. Errors are in the command output, and a file that cannot be opened ends with exit code 1.",
+  "cautions": [
+    "An output file that exists is replaced.",
+    "No window opens, but on Linux Krita still needs a display to start."
+  ]
+}

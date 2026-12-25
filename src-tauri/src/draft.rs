@@ -128,6 +128,13 @@ fn presentable(raw: &str, name: &str, form: Form, whole: bool) -> String {
         return String::new();
     }
     let text = crate::apiagent::without_own_tag(name, &text).trim().to_string();
+    // A line that asks Consilium for a guide or an older message is not for the human.
+    let asks = |line: &str| ["GUIDE:", "RECALL:"].iter().any(|word| line.trim_start().trim_start_matches('`').starts_with(word));
+    let text = if text.lines().any(asks) {
+        text.lines().filter(|line| !asks(line)).collect::<Vec<_>>().join("\n").trim().to_string()
+    } else {
+        text
+    };
     if says_nothing(&text) {
         return String::new();
     }
@@ -247,6 +254,7 @@ mod tests {
         for sign in ["PASS", "pass.", "Pa ", "IDLE", "WAIT: CI abc123 "] {
             assert_eq!(presentable(sign, "", Form::Text, true), "", "{sign}");
         }
+        assert_eq!(presentable("I'll chart it.\nGUIDE: car", "", Form::Text, true), "I'll chart it.");
         assert_eq!(presentable("Pass the ball", "", Form::Text, true), "Pass the ball");
         assert_eq!(presentable("Idle time is 3%", "", Form::Text, true), "Idle time is 3%");
     }

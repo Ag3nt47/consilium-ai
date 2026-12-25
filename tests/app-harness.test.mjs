@@ -148,7 +148,7 @@ test("the AIs are told about apps only through the kept look, after the command 
   const prompt = read("src-tauri/src/prompt.rs");
   const engine = read("src-tauri/src/engine.rs");
   const focus = read("src-tauri/src/local_focus.rs");
-  assert.match(prompt, /s\.push_str\(&crate::app_harness::guidance_for\(ctx\.workspace\.is_some\(\), ctx\.access\)\);\n\s+s\.push_str\(MATERIALS_GUIDANCE\);/);
+  assert.match(prompt, /s\.push_str\(&crate::app_harness::guidance_for\(ctx\.workspace\.is_some\(\), ctx\.access\)\);\n\s+for guide in \[Guide::Files,/);
   assert.match(engine, /prompt::command_box_coding\([^\n]+\n\s+\/\/[^\n]+\n\s+system\.push_str\(&crate::app_harness::guidance\(\)\);/);
   assert.match(focus, /if ctx\.workspace\.is_some\(\) \{\n\s+\/\/[^\n]+\n\s+s\.push_str\(&crate::app_harness::guidance_about\(&topic\)\);/);
   // A prompt reads what the last look kept. Only the start of the app, the terminal's chat and
@@ -173,35 +173,59 @@ test("the built-in adapter files and the documentation say the same", () => {
   const rust = read("src-tauri/src/app_harness.rs");
   const doc = read("docs/APP_HARNESS.md");
   const files = readdirSync(new URL("../src-tauri/builtin-adapters/", import.meta.url)).filter((name) => name.endsWith(".json")).sort();
-  assert.deepEqual(files, ["blender.json", "davinci-resolve.json", "ffmpeg.json", "godot.json", "obs.json", "unity.json", "unreal.json"]);
-  const programs = { blender: "blender", ffmpeg: "ffmpeg", godot: "godot", unreal: "UnrealEditor-Cmd", unity: "Unity", "davinci-resolve": "fuscript" };
+  assert.deepEqual(files, [
+    "after-effects.json", "autocad.json", "blender.json", "davinci-resolve.json", "ffmpeg.json", "freecad.json", "gimp.json", "godot.json",
+    "imagemagick.json", "inkscape.json", "krita.json", "libreoffice.json", "mlt.json", "obs.json", "openscad.json", "unity.json", "unreal.json",
+  ]);
+  const programs = {
+    blender: "blender", ffmpeg: "ffmpeg", godot: "godot", unreal: "UnrealEditor-Cmd", unity: "Unity", "davinci-resolve": "fuscript",
+    freecad: "freecadcmd", openscad: "openscad", imagemagick: "magick", inkscape: "inkscape", gimp: "gimp-console", mlt: "melt", krita: "krita",
+    libreoffice: "soffice", "after-effects": "aerender", autocad: "accoreconsole",
+  };
+  // The systems an app does not exist for.
+  const absent = { "after-effects": ["linux"], autocad: ["macos", "linux"] };
+  // Each app's row of the table, by its name.
+  const rows = new Map(doc.split("\n").filter((line) => /^\| .+ \| (?:scripting|command line|remote control) \| /.test(line)).map((line) => [line.split(" | ")[0].slice(2), line]));
+  assert.equal(rows.size, files.length);
   for (const file of files) {
     const built = JSON.parse(read(`src-tauri/builtin-adapters/${file}`));
     assert.equal(`${built.id}.json`, file);
     assert.ok(rust.includes(`("${built.id}", include_str!("../builtin-adapters/${file}"), Tried::`), `${file} is embedded`);
     for (const system of ["windows", "macos", "linux"]) {
-      assert.ok(built.find[system].names.length + built.find[system].locations.length > 0, `${file} on ${system}`);
+      const looked = built.find[system].names.length + built.find[system].locations.length > 0;
+      assert.equal(looked, !(absent[built.id] ?? []).includes(system), `${file} on ${system}`);
     }
-    // The documentation's table gives each command form exactly.
+    // Windows' own convert is a disk tool, never ImageMagick.
+    assert.ok(!JSON.stringify(built.find.windows).includes("convert"), file);
+    // The documentation's table says whether the form was run, and gives each command form exactly.
+    const row = rows.get(built.name);
+    assert.ok(row, `${built.name} has a row`);
+    const tried = rust.match(new RegExp(`\\("${built.id}", [^\\n]+, Tried::(\\w+)\\)`))[1];
+    if (tried === "Ran") assert.match(row, /\| Run(?::| on a real job)[^|]+ on Linux\)\.(?: GIMP 3 was not run\.)? \|$/);
+    if (tried === "NotRun") assert.match(row, /\| Not run[.,]/);
     if (built.door === "remote-control") {
       assert.deepEqual(built.hand_over.args, []);
     } else {
       assert.ok(doc.includes(`\`${programs[built.id]} ${built.hand_over.args.join(" ")}\``), `${file}: ${built.hand_over.args.join(" ")}`);
     }
-    // Only the adapter with an argument written from memory is marked, and the page says so.
-    assert.equal(Boolean(built.unverified), built.id === "davinci-resolve", file);
+    // Only the adapters with an argument written from memory are marked, and the page says so.
+    assert.equal(Boolean(built.unverified), ["davinci-resolve", "autocad"].includes(built.id), file);
+    assert.equal(row.includes("**unverified**"), Boolean(built.unverified), file);
   }
   assert.match(doc, /marked `unverified` and says so wherever it is\s+shown/);
-  // Only Blender's script side and ffmpeg were tried; the rest are marked as not run.
+  // Blender was tried on its script side only; seven apps are marked as not run.
   assert.match(rust, /\("blender", [^\n]+, Tried::ScriptOnly\),\n\s+\("ffmpeg", [^\n]+, Tried::Ran\),/);
-  assert.equal(rust.match(/Tried::NotRun\),$/gm).length, 5);
+  assert.equal(rust.match(/Tried::NotRun\),$/gm).length, 7);
+  assert.equal(rust.match(/Tried::Ran\),$/gm).length, 9);
   assert.match(doc, /The `blender` command line itself was not run\./);
   // The example on the page is the copy-ready file, and both are what the Rust tests accept.
-  const example = read("examples/app-harness/inkscape.json").trim();
-  assert.ok(doc.includes(`\`\`\`json\n${example}\n\`\`\``), "the documented example is examples/app-harness/inkscape.json");
-  assert.ok(read("src-tauri/src/app_harness_tests.rs").includes('include_str!("../../examples/app-harness/inkscape.json")'));
+  const example = read("examples/app-harness/graphviz.json").trim();
+  assert.ok(doc.includes(`\`\`\`json\n${example}\n\`\`\``), "the documented example is examples/app-harness/graphviz.json");
+  assert.ok(read("src-tauri/src/app_harness_tests.rs").includes('include_str!("../../examples/app-harness/graphviz.json")'));
   // The page quotes the caps the code enforces.
   assert.match(rust, /pub\(crate\) const MAX_GUIDANCE_CHARS: usize = 2_000;/);
+  assert.match(rust, /const GUIDANCE_DETAIL_CHARS: usize = 1_600;/);
+  assert.match(doc, /until the text is\s+1,600 characters long/);
   assert.match(doc, /never longer than 2,000 characters; with three apps it stays under 1,200/);
   assert.match(rust, /const MAX_FILE_BYTES: u64 = 16 \* 1024;/);
   assert.match(rust, /pub\(crate\) const MAX_OWN: usize = 32;/);
@@ -209,4 +233,22 @@ test("the built-in adapter files and the documentation say the same", () => {
   assert.match(doc, /32 of your own are read/);
   const said = rust.match(/const GUIDANCE_RULE: &str = "\\n([\s\S]*?)";/)[1].replace(/\\\n/g, "");
   assert.ok(doc.includes(said), "the page quotes the rule the AIs are given");
+});
+
+test("each example script is named on the page and can be run the way its adapter says", () => {
+  const doc = read("docs/APP_HARNESS.md");
+  const scripts = readdirSync(new URL("../examples/app-harness/", import.meta.url)).filter((name) => !name.endsWith(".json")).sort();
+  assert.deepEqual(scripts, ["blender-scene.py", "freecad-bracket.py", "gimp-poster.scm", "melt-title.mlt", "openscad-bracket.scad"]);
+  for (const name of scripts) assert.ok(doc.includes(`(../examples/app-harness/${name})`), name);
+  const example = (name) => read(`examples/app-harness/${name}`);
+  // FreeCAD imports a script and hides a failure; GIMP waits for ever without the last line.
+  assert.doesNotMatch(example("freecad-bracket.py"), /^if __name__/m);
+  assert.match(example("freecad-bracket.py"), /sys\.exit\(1\)/);
+  assert.match(example("gimp-poster.scm").trimEnd(), /\n\(gimp-quit 0\)$/);
+  for (const [name, command] of [
+    ["freecad-bracket.py", "freecadcmd freecad-bracket.py"], ["gimp-poster.scm", "gimp-console -i -b - < gimp-poster.scm"],
+    ["openscad-bracket.scad", "openscad -o harness_bracket.stl openscad-bracket.scad"], ["melt-title.mlt", "melt melt-title.mlt -consumer avformat:harness_title.mp4"],
+  ]) assert.ok(example(name).includes(command), command);
+  // The apps with no adapter say why, and what does the job instead.
+  for (const app of ["Photoshop", "Illustrator", "Premiere Pro"]) assert.match(doc, new RegExp(`^\\| ${app} \\| [^|]+ \\| [^|]+ \\|$`, "m"));
 });

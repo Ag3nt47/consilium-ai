@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.4.0
+
+**Missions** ([docs/MISSIONS.md](docs/MISSIONS.md)): give the council one job and what must be true at the end, and leave it. "Done" counts only with a proof Consilium finds itself, you get one report of what is proved and what is not, and one click puts a Git project's files back. **Waiting for you** ([docs/APPROVAL_INBOX.md](docs/APPROVAL_INBOX.md)) lists everything that needs your answer, from every conversation. Cloud AIs get less than half the instructions with an ordinary request and a shorter copy of a long conversation, from which they can ask for more. The app harness knows ten more apps, and AIs without tools of their own can use a browser ([docs/MCP.md](docs/MCP.md)). The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.3.99
 
 **Live replies** ([docs/LIVE_REPLIES.md](docs/LIVE_REPLIES.md)): you see each AI's answer while it is being written instead of waiting for the end, and can stop one that is going the wrong way. Nothing in an unfinished answer can be run or approved, and it is never saved. The list is in [CHANGELOG.md](CHANGELOG.md).
@@ -93,7 +97,7 @@ A **scorecard** ([docs/SCORECARD.md](docs/SCORECARD.md)) under **usage**: what e
 
 ### New in 0.3.95
 
-An **app harness** ([docs/APP_HARNESS.md](docs/APP_HARNESS.md)): the AIs can drive Blender, ffmpeg, Godot, Unreal Engine, Unity and DaVinci Resolve on your computer the same way, one small adapter file per app, with every script still run in a command box you approve. Only ffmpeg and Blender's Python side have been run so far. With [Aurelia](docs/AURELIA_SCENES.md) running, **Show on HUD** opens a card as a window on the HUD, where it updates in place and your answer comes back as the card's own. And **card edits**: an AI changes a card by saying only what is different, so recolouring one part of a large 3D model no longer means sending the whole model again. The list is in [CHANGELOG.md](CHANGELOG.md).
+An **app harness** ([docs/APP_HARNESS.md](docs/APP_HARNESS.md)): the AIs can drive Blender, ffmpeg, FreeCAD, OpenSCAD, GIMP, Inkscape, ImageMagick, Krita, MLT, LibreOffice, Godot, Unreal Engine, Unity, DaVinci Resolve and others on your computer the same way, one small adapter file per app, with every script still run in a command box you approve. ffmpeg, Blender's Python side and the eight from FreeCAD to LibreOffice have been run, on Linux; the rest have not. With [Aurelia](docs/AURELIA_SCENES.md) running, **Show on HUD** opens a card as a window on the HUD, where it updates in place and your answer comes back as the card's own. And **card edits**: an AI changes a card by saying only what is different, so recolouring one part of a large 3D model no longer means sending the whole model again. The list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### New in 0.3.94
 

@@ -1,3 +1,5 @@
+import type { WaitingApprovals } from "./approval-inbox.mjs";
+import type { Mission, MissionUndone } from "./mission.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
@@ -426,6 +428,8 @@ export interface Council {
   local_work_log?: boolean;
   /** A local model's server is asked to hold its replies to a fixed shape (off unless turned on). */
   live_replies?: boolean;
+  guides_on_demand?: boolean;
+  short_history?: boolean;
   local_shaped_replies?: boolean;
   /** Messages are also found by what they are about, with a model on this computer (off unless turned on). */
   meaning_search?: boolean;
@@ -1086,6 +1090,14 @@ const appApi = {
   linkSend: (payload: unknown) => invoke<string>("link_send", { payload }),
   linkLanNotes: () => invoke<LanNote[]>("link_lan_notes"),
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
+  /** Everything waiting for the person, in every conversation on this computer. */
+  waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
+  /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
+  missions: (id: string) => invoke<Mission[]>("missions", { id }),
+  startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),
+  stopMission: (id: string) => invoke<void>("stop_mission", { id }),
+  /** Puts back the files an ended mission changed, except those edited since. */
+  undoMission: (id: string, mission: string) => invoke<MissionUndone>("undo_mission", { id, mission }),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
   /** Opens the native window picker for a stored action. Approval is made in the picker. */
   runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
@@ -1118,6 +1130,8 @@ const appApi = {
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
   setLocalWorkLog: (on: boolean) => invoke<void>("set_local_work_log", { on }),
+  setShortHistory: (on: boolean) => invoke<void>("set_short_history", { on }),
+  setGuidesOnDemand: (on: boolean) => invoke<void>("set_guides_on_demand", { on }),
   setLiveReplies: (on: boolean) => invoke<void>("set_live_replies", { on }),
   setLocalShapedReplies: (on: boolean) => invoke<void>("set_local_shaped_replies", { on }),
   /** The newest turns local AIs took, from the log kept on this computer. */
