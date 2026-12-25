@@ -100,6 +100,18 @@ pub fn staged_matches_peer(staged: &Build, peer: &Build) -> bool {
     s.starts_with(p) || p.starts_with(s)
 }
 
+/// Asks GitHub about a release, for at most `limit` a question. The installer itself is fetched by
+/// `update::stage_from_url`.
+#[cfg(any(windows, test))]
+fn github_client(limit: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("Consilium-AutoFollow")
+        .connect_timeout(limit.min(Duration::from_secs(15)))
+        .timeout(limit)
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
 #[cfg(windows)]
 async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &Path) -> Result<bool, String> {
     let now = current_time_ms();
@@ -117,10 +129,7 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
     }
 
     let tag = format!("v{}", build.version.trim_start_matches(['v', 'V']));
-    let client = reqwest::Client::builder()
-        .user_agent("Consilium-AutoFollow")
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = github_client(Duration::from_secs(30))?;
 
     let ref_url = format!("{API_REPO}/git/ref/tags/{tag}");
     let ref_resp = client.get(&ref_url)
@@ -869,6 +878,15 @@ async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit
 #[cfg(test)]
 mod tests {
     use crate::build_id::Build;
+
+    #[tokio::test]
+    async fn a_silent_github_is_given_up() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/git/ref/tags/v1", silent.local_addr().unwrap());
+        let ask = super::github_client(std::time::Duration::from_millis(300)).unwrap().get(url).send();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(60), ask).await.expect("it ends by itself");
+        assert!(answer.unwrap_err().is_timeout());
+    }
 
     #[test]
     fn repeated_follow_passes_request_release_checks_at_most_every_five_minutes() {
