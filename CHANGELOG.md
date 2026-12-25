@@ -2,12 +2,18 @@
 
 ## 0.4.1
 
+- **Linux AppImage:** the 0.4.0 file named `Consilium-Linux-x86_64.AppImage` was a packaging tool, not Consilium. If you downloaded or updated to it, install 0.4.1 again from the README; your conversations and settings are kept in another folder. The release now stops unless each download is Consilium's own file for that version.
 - **Films.** A new `film` card cuts shots together and saves them as one video with sound, at 720p, 1080p or 4K. The AIs design each character and each set as a 3D model card, then the film puts them in shots: who is there, what they do and feel, the camera, the cut, subtitles or bubbles, effects, sounds and music. Play it, step through it, see it as a storyboard, or switch it to a pencil sketch. It is data like every other card, checked against fixed limits: no code, no files, no addresses. See [the film card](docs/GENERATIVE_WIDGETS.md#the-film-card).
 - **An anime look for 3D cards**, with drawn faces: thirteen expressions, blinking, and mouths that follow the words in a film. New for every model: parts that glow or can be seen through, eased animations, lofts that stay level, stars, and coloured light and shade.
 - **A second demo**: Settings, App and updates, **Play the anime demo**. A scripted council takes one prompt to a finished 86-second film, "A Star for the Lighthouse". The cards, buttons and exports in it are the app's own. See [docs/DEMO.md](docs/DEMO.md).
 - The AIs get the instructions for films only when a conversation is about one, or when they ask with `GUIDE: film`. The guide to cards grew by about 50 characters.
 - **While you were away.** Come back after 20 minutes or more and Consilium offers a short briefing: missions that ended, commands that failed and are still not solved, commands cut off partway, tasks done, and what waits for you, across every conversation. It is read from saved records, so no AI is asked and no tokens are used. Nothing opens by itself. "Catch Me Up" in the command palette covers the last 24 hours, and "Brief me on the HUD" has Aurelia tell it in order.
 - **Local models reread less.** In a long conversation, older messages now leave a local model's window in steps instead of one at a time, so the program that runs it can reuse what it has already read. The part that differs from one request to the next went from 11,786 to 4,057 bytes with an 8,192-token window. It has not been timed with a real model.
+- **When Ollama stops** while a local AI is on, a card asks what to do: **Restart Ollama**, **Keep off**, **Troubleshoot** or **Not now**. Troubleshoot shows what Consilium found (its program, memory, disk, the last errors in Ollama's own log) and what to do about it, and **Ask the AIs** sends that to a cloud AI in the conversation. If Ollama comes back by itself, the card offers to turn on again the AIs that were switched off when it stopped.
+  - Consilium no longer starts Ollama without asking. In practice it never did: a stopped server was not recognised as stopped, so every question to it was sent twice and then failed.
+  - Consilium also finds an Ollama that is installed outside the app's own search path, as on a Mac when Consilium is opened from the Finder.
+- **Unity on Windows** now runs to its end before its result is read. PowerShell does not wait for a windowed program, so a build could be reported as finished, and as a success, while it was still running.
+- **Tab stays inside the open dialog,** in every dialog. It could reach the page behind Research, the inbox, missions and others.
 - Failed commands in the note the AIs get are masked before they are shortened, so part of a key cannot be left over.
 
 ## 0.4.0

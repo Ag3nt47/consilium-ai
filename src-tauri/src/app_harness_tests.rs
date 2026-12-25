@@ -234,6 +234,11 @@ fn well_known_places_are_looked_in_by_each_systems_rules() {
     // The Linux and macOS rules do not find the Windows install, and the other way round.
     assert_eq!(one(known("blender"), "linux", &[], &roots, &no_answer).found, None);
     assert_eq!(one(known("unity"), "windows", &[], &roots, &no_answer).found, None);
+    // Unity.exe is a windowed program: on Windows, and only there, the form makes PowerShell wait.
+    program(&folder.0.join("pf").join("Unity").join("Hub").join("Editor").join("6000.0.23f1").join("Editor").join("Unity.exe"));
+    let entry = one(known("unity"), "windows", &[], &roots, &no_answer);
+    assert!(entry.command.unwrap().ends_with(WAIT_ON_WINDOWS));
+    assert!(!one(known("unity"), "linux", &[], &roots, &no_answer).command.unwrap().contains("Out-Default"));
 }
 
 #[test]
@@ -785,4 +790,29 @@ fn prints_what_this_computer_has() {
         );
     }
     println!("--- guidance ({} characters) ---{}\n--- end ---", view.guidance.chars().count(), view.guidance);
+}
+
+/// wscript is a windowed program, as Unity.exe is.
+#[tokio::test]
+async fn powershell_waits_for_a_windowed_program_whose_form_says_so() {
+    if std::env::consts::OS != "windows" {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("windowed-program-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("job.js"),
+        "WScript.Sleep(1500); new ActiveXObject('Scripting.FileSystemObject').CreateTextFile('done.txt').Close(); WScript.Quit(3);",
+    )
+    .unwrap();
+    let start = "& \"$env:SystemRoot\\System32\\wscript.exe\" //B //Nologo job.js";
+    let block = |code: String| crate::runcmd::Block { lang: "powershell".into(), code, closed: true };
+    let waited = crate::runcmd::run(&block(format!("{start}{}", WAIT_ON_WINDOWS)), &dir, &dir.join("scratch")).await.unwrap();
+    let finished = dir.join("done.txt").exists();
+    let plain = crate::runcmd::run(&block(start.into()), &dir, &dir.join("scratch")).await.unwrap();
+    // The second job may still hold the folder; the system clears its temp folder anyway.
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(finished, "the box ended before the program did: {}", waited.output);
+    assert_eq!(waited.code, Some(3), "{}", waited.output);
+    assert_eq!(plain.code, Some(0), "without it the failure is lost, which is why the form says it");
 }

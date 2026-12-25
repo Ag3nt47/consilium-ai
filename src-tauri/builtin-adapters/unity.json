@@ -17,6 +17,7 @@
       "locations": ["~/Unity/Hub/Editor/*/Editor/Unity"]
     }
   },
+  "windowed_on_windows": true,
   "version": { "args": [] },
   "can": [
     "import assets and build scenes from editor code",

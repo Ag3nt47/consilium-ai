@@ -281,9 +281,17 @@ fn runner_of(base_url: &str) -> String {
 }
 
 /// Whether a program of this name is in a folder on PATH.
-fn on_path(program: &str) -> bool {
+pub(crate) fn on_path(program: &str) -> bool {
+    installed(program).is_some()
+}
+
+/// Where `program` is. An app opened from the Finder or a desktop menu has a shorter search path
+/// than a terminal, so the usual install folders are looked in too.
+pub(crate) fn installed(program: &str) -> Option<std::path::PathBuf> {
     let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&file).is_file()))
+    let own: Vec<_> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
+    let find = |dirs: Vec<std::path::PathBuf>| dirs.into_iter().map(|dir| dir.join(&file)).find(|path| path.is_file());
+    find(own).or_else(|| find(crate::searchpath::dirs()))
 }
 
 #[derive(Deserialize)]

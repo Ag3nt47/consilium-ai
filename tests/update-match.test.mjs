@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -152,6 +153,39 @@ test("release preflight runs Update Match before installer preparation", () => {
   const parity = workflow.indexOf("node scripts/update-match.mjs");
   const prepare = workflow.indexOf('id: v');
   assert.ok(parity >= 0 && parity < prepare, "release prepare must run Update Match before creating a draft or building installers");
+});
+
+// 0.4.0 published linuxdeploy's AppImage under Consilium's name: `find | head -1` met it first.
+test("a release copies only Consilium's own file for its version, or stops", { skip: process.platform === "win32" && "needs a POSIX shell" }, () => {
+  const workflow = readFileSync(join(rootDir, ".github", "workflows", "release.yml"), "utf8");
+  const step = workflow.slice(workflow.indexOf("- name: Collect named installers"));
+  const script = step.slice(step.indexOf("set -euo pipefail"), step.indexOf('if [ "$PREVIEW"')).replace(/^ {10}/gm, "");
+  const dir = mkdtempSync(join(tmpdir(), "consilium-release-"));
+  try {
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "1.2.3" }));
+    const run = (os) => spawnSync("bash", ["-c", script], { cwd: dir, env: { ...process.env, RUNNER_OS: os }, encoding: "utf8" });
+    const bundle = join(dir, "src-tauri", "target", "release", "bundle");
+    mkdirSync(join(bundle, "appimage"), { recursive: true });
+    for (const name of ["linuxdeploy-x86_64.AppImage", "Consilium_1.2.2_amd64.AppImage"]) writeFileSync(join(bundle, "appimage", name), "a tool");
+    const missing = run("Linux");
+    assert.equal(missing.status, 1, missing.stderr);
+    assert.match(missing.stdout, /expected exactly one bundle named Consilium_1\.2\.3_amd64\.AppImage, found: none/);
+    for (const [os, names] of [
+      ["Linux", ["Consilium_1.2.3_amd64.AppImage", "Consilium_1.2.3_amd64.deb", "Consilium-1.2.3-1.x86_64.rpm"]],
+      ["macOS", ["Consilium_1.2.3_universal.dmg"]],
+      ["Windows", ["Consilium_1.2.3_x64-setup.exe"]],
+    ]) {
+      for (const name of names) writeFileSync(join(bundle, "appimage", name), name);
+      const done = run(os);
+      assert.equal(done.status, 0, done.stdout + done.stderr);
+    }
+    assert.equal(readFileSync(join(dir, "oneclick", "Consilium-Linux-x86_64.AppImage"), "utf8"), "Consilium_1.2.3_amd64.AppImage");
+    mkdirSync(join(bundle, "old"));
+    writeFileSync(join(bundle, "old", "Consilium_1.2.3_amd64.AppImage"), "a second one");
+    assert.equal(run("Linux").status, 1, "two files of that name are not a choice to make here");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("detects missing OS in CI workflow", () => {

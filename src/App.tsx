@@ -80,6 +80,8 @@ import { MissionPanel, useMissions } from "./MissionPanel";
 import { missionStatus } from "./mission.mjs";
 import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
 import { CatchUpButton, CatchUpPanel, useCatchUp } from "./CatchUp";
+import { OllamaCard } from "./OllamaCard";
+import { keepTabInDialog } from "./modal-focus.mjs";
 import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
 import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
@@ -2716,6 +2718,10 @@ export default function App() {
   const inbox = useWaitingApprovals();
   const [showCatchUp, setShowCatchUp] = useState(false);
   const catchUp = useCatchUp();
+  useEffect(() => {
+    document.addEventListener("keydown", keepTabInDialog);
+    return () => document.removeEventListener("keydown", keepTabInDialog);
+  }, []);
   const [showMission, setShowMission] = useState(false);
   const mission = useMissions(current);
   const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
@@ -8113,6 +8119,14 @@ export default function App() {
           </div>
         </div>
       )}
+      <OllamaCard conversation={current} onChanged={refreshAgentsAfterPower}
+        onAsk={current ? (text) => {
+          // The AIs that need Ollama cannot answer this one.
+          const to = composerTargets().to.filter((id) => !agents.some((agent) => agent.id === id && agent.local_power));
+          if (!to.length) return Promise.reject(new Error("Choose a cloud AI in the message box first."));
+          ownSendRef.current = true;
+          return api.send(current, text, to, 1).then(showSentMessage);
+        } : null} />
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
