@@ -43,7 +43,7 @@ All files and release notes are on the [releases page](https://github.com/Ag3nt4
 
 ### Results you can look at
 
-- **Cards.** An AI sends data and Consilium checks it and draws the card: a chart (line, area, bar or scatter), a 3D model, a map, a sortable table, a task board, a timeline, a grid of test results, a form, a vote and more, fifteen kinds in all. Charts export as CSV and SVG, 3D models as STL and OBJ. A card that fails its checks is shown as plain text. See [Generative widgets](docs/GENERATIVE_WIDGETS.md).
+- **Cards.** An AI sends data and Consilium checks it and draws the card: a chart (line, area, bar or scatter), a 3D model, a map, a sortable table, a task board, a timeline, a grid of test results, a form, a vote and more, sixteen kinds in all, one of them a dashboard that arranges the others. Charts export as CSV and SVG, 3D models as STL and OBJ. A card that fails its checks is shown as plain text. See [Generative widgets](docs/GENERATIVE_WIDGETS.md).
 - **Pinned beside the chat.** A card stays next to the conversation while it continues. Ask for a change under it in your own words and the AI posts it again, changed.
 - **Materials.** For a visual no card covers, such as a route map, an AI can post SVG, HTML or Markdown. It is drawn in a sandbox with no network when you click **Preview**. See [Generative materials](docs/GENERATIVE_MATERIALS.md).
 - **Status boxes.** A live box of progress bars, timers, checklists and numbers that the AI updates in place.
@@ -74,6 +74,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **The best model for each computer.** **Local AIs** ranks every installed Ollama model for that computer's memory, processor and graphics card, and marks the favourite with a gold star. **Practice run** gives it one small real task before you trust it.
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
+
+### New in 0.3.96
+
+**MCP tools** ([docs/MCP.md](docs/MCP.md)) for the AIs that had none: chat-API and local models can use the tools of MCP servers you add and switch on, each call checked and approved like a command. And a **dashboard card** that arranges other cards in a grid beside the chat. The list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### New in 0.3.95
 

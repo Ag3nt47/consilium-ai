@@ -262,7 +262,7 @@ function useChartView(fit: boolean) {
 }
 
 function ChartWidget({ data, spoken, svgRef, fit = false }: { data: ChartData; spoken: string; svgRef: React.RefObject<SVGSVGElement | null>; fit?: boolean }) {
-  const { plot, view } = useChartView(fit);
+  const { plot, view: base } = useChartView(fit);
   const [hidden, setHidden] = useState<ReadonlySet<number>>(new Set());
   const [hover, setHover] = useState<number | null>(null);
   const shown = data.series.map((series, index) => ({ ...series, index })).filter((series) => !hidden.has(series.index));
@@ -274,6 +274,11 @@ function ChartWidget({ data, spoken, svgRef, fit = false }: { data: ChartData; s
   const yTicks = ys.length ? ticks(Math.min(...ys, ...(fromZero ? [0] : [])), Math.max(...ys, ...(fromZero ? [0] : []))) : [0, 1];
   const yLow = yTicks[0];
   const yHigh = yTicks[yTicks.length - 1];
+  // The upright label has a strip of its own left of the numbers. Wide numbers ("2,000m") used
+  // to reach into it, so the margin grows with the widest one.
+  const labelled = Boolean(data.yLabel) && (base === VIEW || base.width >= 420);
+  const widest = Math.max(...yTicks.map((value) => `${short(value)}${data.unit}`.length));
+  const view = labelled ? { ...base, left: Math.max(base.left, 30 + Math.ceil(widest * 5.8)) } : base;
   const inner = { width: view.width - view.left - view.right, height: view.height - view.top - view.bottom };
   const band = data.categories ? inner.width / data.categories.length : 0;
   const xLow = xs[0] ?? 0;
@@ -282,8 +287,8 @@ function ChartWidget({ data, spoken, svgRef, fit = false }: { data: ChartData; s
   const py = (y: number) => view.top + (1 - (y - yLow) / (yHigh - yLow || 1)) * inner.height;
   // The full drawing has room for ten category labels or six numbers; a fitted one for what its width holds.
   const xTicks = data.categories
-    ? xs.filter((_, index) => index % Math.ceil(xs.length / (view === VIEW ? 10 : Math.max(2, Math.floor(inner.width / 56)))) === 0)
-    : ticks(xLow, xHigh, view === VIEW ? 6 : Math.max(2, Math.floor(inner.width / 90))).filter((value) => value >= xLow && value <= xHigh);
+    ? xs.filter((_, index) => index % Math.ceil(xs.length / (base === VIEW ? 10 : Math.max(2, Math.floor(inner.width / 56)))) === 0)
+    : ticks(xLow, xHigh, base === VIEW ? 6 : Math.max(2, Math.floor(inner.width / 90))).filter((value) => value >= xLow && value <= xHigh);
   const xText = (x: number) => (data.categories ? data.categories[x] : short(x));
 
   const move = (event: React.PointerEvent<SVGSVGElement>) => {
@@ -322,7 +327,7 @@ function ChartWidget({ data, spoken, svgRef, fit = false }: { data: ChartData; s
           {xTicks.map((x) => <text key={x} className="genui-tick" x={px(x)} y={view.height - view.bottom + 15} textAnchor="middle">{xText(x)}</text>)}
           {data.xLabel && <text className="genui-axis" x={view.left + inner.width / 2} y={view.height - 4} textAnchor="middle">{data.xLabel}</text>}
           {/* In a narrow fitted drawing the upright label would sit on the numbers beside it; the card's title says what they are. */}
-          {data.yLabel && (view === VIEW || view.width >= 420) && <text className="genui-axis" x={12} y={view.top + inner.height / 2} textAnchor="middle" transform={`rotate(-90 12 ${view.top + inner.height / 2})`}>{data.yLabel}</text>}
+          {labelled && <text className="genui-axis" x={12} y={view.top + inner.height / 2} textAnchor="middle" transform={`rotate(-90 12 ${view.top + inner.height / 2})`}>{data.yLabel}</text>}
           {shown.map((series, order) => {
             const color = `var(--genui-s${(series.index % SERIES) + 1})`;
             const drawn = series.points.filter((point) => point.y !== null) as { x: number; y: number }[];
