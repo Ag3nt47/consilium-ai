@@ -47,6 +47,8 @@ mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod materials;
+mod mcp;
+mod mcp_client;
 mod handover_log;
 mod local_work_log;
 mod memory;
@@ -2161,6 +2163,12 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
                 let _ = engine.note(&e.conversation, &format!("Auto-run held {held} local command box(es) from {} for review. Run them only after reviewing the action.", prompt::label(&e.sender)));
             }
         }
+        // This is the one setting under which every command box of a message runs unasked (a
+        // cloud AI the person added, in a chat with Auto-run on), so a tool call does too. A
+        // local model's risky boxes wait even here, and so do all of its tool calls.
+        if !local {
+            mcp::run_unasked(engine.clone(), e);
+        }
         run_in_turn(engine, e, all);
         return;
     }
@@ -3149,6 +3157,8 @@ pub fn run() {
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
             // Which creative and game apps are installed, looked up once in the background.
             app_harness::warm(&data);
+            // MCP servers the person switched on are started in the background.
+            mcp::warm(&data);
             if let Err(error) = process_policy::initialize(&data) {
                 eprintln!("Executable policy unavailable: {error}");
             }
@@ -3592,6 +3602,14 @@ pub fn run() {
             app_harness::app_harness_list,
             app_harness::app_harness_refresh,
             app_harness::app_harness_open_folder,
+            mcp::mcp_servers,
+            mcp::mcp_server_save,
+            mcp::mcp_server_remove,
+            mcp::mcp_server_switch,
+            mcp::mcp_show_file,
+            mcp::mcp_call,
+            mcp::run_mcp_call,
+            mcp::deny_mcp_call,
             network_displays_list,
             network_display_add,
             network_display_remove,
@@ -3659,6 +3677,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Local model servers Consilium started end with it, so they hold no memory.
                 localpower::stop_all();
+                // So do the MCP servers it started.
+                mcp::stop_all();
             }
             let _ = (app, event);
         });

@@ -1,6 +1,6 @@
 export type LifecycleState = "loading" | "partial" | "ready" | "stale" | "error";
 export type ThemeOverride = "app" | "light" | "dark";
-export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps";
+export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps" | "dashboard";
 
 export interface ChartData {
   kind: "line" | "area" | "bar" | "scatter";
@@ -71,6 +71,15 @@ export interface StatsData { items: { label: string; value: string | number; uni
 export interface PollData { question: string; multiple: boolean; options: { id: string; label: string; note: string }[] }
 export interface FormField { id: string; label: string; kind: "text" | "textarea" | "number" | "select" | "checkbox"; options: string[]; value: string | number | boolean; placeholder: string; required: boolean }
 export interface FormData { intro: string; submit: string; fields: FormField[] }
+export type DashboardHeight = "auto" | "short" | "medium" | "tall";
+/** A layout: each item names another card of the same conversation by its `widget_id`. */
+export interface DashboardItem { widget: string; span: number; height: DashboardHeight }
+export interface DashboardData { columns: number; items: DashboardItem[]; note: string }
+/** What one cell of a dashboard shows now (see `dashboardCells`). */
+export type DashboardCell = DashboardItem & (
+  | { state: "card"; type: WidgetType; version: number; sender: string; source: string }
+  | { state: "missing" | "failed" | "nested"; reason: string }
+);
 export interface StepsData { steps: { id: string; title: string; state: "done" | "doing" | "todo" | "failed" | "skipped"; command: string; output: string; seconds: number | null }[] }
 
 interface WidgetBase { id: string; version: number; title: string; state: LifecycleState; run: string; theme: ThemeOverride; message: string }
@@ -89,7 +98,8 @@ export type Widget =
   | (WidgetBase & { type: "stats"; data: StatsData | null })
   | (WidgetBase & { type: "poll"; data: PollData | null })
   | (WidgetBase & { type: "form"; data: FormData | null })
-  | (WidgetBase & { type: "steps"; data: StepsData | null });
+  | (WidgetBase & { type: "steps"; data: StepsData | null })
+  | (WidgetBase & { type: "dashboard"; data: DashboardData | null });
 
 export interface ActionEvent { widget_id: string; version: number; action: string; payload: Record<string, unknown>; key: string }
 export interface SentAction extends ActionEvent { at: number }
@@ -100,6 +110,10 @@ export interface WidgetIndex {
   sources: Map<string, string>;
   /** Why an edit could not be applied, by `editKey`. */
   failed: Map<string, string>;
+  /** The type of each widget's newest version, by widget id. */
+  types: Map<string, WidgetType>;
+  /** Why a widget that was written out and has no good version failed its check, by widget id. */
+  broken: Map<string, string>;
 }
 export type DispatchResult =
   | { ok: true; repeated?: true }
@@ -110,6 +124,8 @@ export const MAX_WIDGET_BYTES: number;
 export const LIFECYCLE_STATES: readonly LifecycleState[];
 export const THEME_OVERRIDES: readonly ThemeOverride[];
 export const ACTION_PREFIX: string;
+export const DASHBOARD_HEIGHTS: readonly DashboardHeight[];
+export function dashboardCells(data: DashboardData, index: WidgetIndex): DashboardCell[];
 export const WIDGET_TYPES: Record<WidgetType, { label: string; actions: Record<string, { once?: boolean }> }>;
 export function isWidgetLanguage(language: unknown): boolean;
 export const WIDGET_EDIT_LANGUAGES: Set<string>;

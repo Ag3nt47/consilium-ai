@@ -657,6 +657,50 @@ function steps(data) {
 }
 const stepsText = (data) => data.steps.map((step, index) => `${index + 1}. ${step.title} [${step.state}]${step.command ? ` — ${step.command.split("\n")[0]}` : ""}`);
 
+// ---------------------------------------------------------------------------------------------
+// A dashboard is a layout, not data: a grid whose cells name other cards of the same
+// conversation by their `widget_id`. Each card is still written, checked, edited and answered as
+// itself, so a `widget-edit` to one of them shows in the dashboard with nothing sent again.
+
+export const DASHBOARD_HEIGHTS = ["auto", "short", "medium", "tall"];
+const MAX_DASHBOARD_COLUMNS = 4;
+const MAX_DASHBOARD_ITEMS = 12;
+/** What a card is written with. An item that carries one of these is a card written inside the dashboard. */
+const CARD_FIELDS = ["type", "data", "items", "title", "version", "lifecycle_state"];
+
+/** `self` is the envelope the data arrived in, when there is one: a dashboard may not name itself. */
+function dashboard(data, self = {}) {
+  const columns = data.columns === undefined ? 2 : data.columns;
+  if (!Number.isInteger(columns) || columns < 1 || columns > MAX_DASHBOARD_COLUMNS) return bad(`A dashboard has 1 to ${MAX_DASHBOARD_COLUMNS} columns.`);
+  if (!Array.isArray(data.items) || !data.items.length) return bad('A dashboard needs at least one item, each naming a card: {"widget":"its-widget_id"}.');
+  if (data.items.length > MAX_DASHBOARD_ITEMS) return bad(`A dashboard holds at most ${MAX_DASHBOARD_ITEMS} cards.`);
+  const seen = new Set();
+  const items = [];
+  for (const entry of data.items) {
+    // The id alone is enough for a cell that is one column wide and as tall as its card.
+    const raw = typeof entry === "string" ? { widget: entry } : entry;
+    if (!isObject(raw)) return bad('Each dashboard item must name a card: {"widget":"its-widget_id"}.');
+    if (CARD_FIELDS.some((field) => Object.hasOwn(raw, field))) {
+      return bad("A dashboard item names a card by its `widget_id` and holds none of its own, so a dashboard cannot hold a dashboard: post each card by itself, then arrange them.");
+    }
+    const widget = line(raw.widget, 80);
+    if (!ID.test(widget)) return bad("Each dashboard item needs `widget`: the `widget_id` of a card in this conversation.");
+    if (widget === self.id) return bad("A dashboard cannot hold itself.");
+    if (seen.has(widget)) return bad(`A dashboard shows each card once: "${widget}" is named twice.`);
+    seen.add(widget);
+    const span = raw.span === undefined ? 1 : raw.span;
+    if (!Number.isInteger(span) || span < 1 || span > columns) return bad(`"${widget}" has a span outside 1 to ${columns}, the dashboard's columns.`);
+    const height = raw.height === undefined ? "auto" : raw.height;
+    if (!DASHBOARD_HEIGHTS.includes(height)) return bad(`"${widget}" has a height that is not one of ${DASHBOARD_HEIGHTS.join(", ")}.`);
+    items.push({ widget, span, height });
+  }
+  return { ok: true, data: { columns, items, note: line(data.note, 240) } };
+}
+const dashboardText = (data) => [
+  ...(data.note ? [data.note] : []),
+  `${data.columns} column${data.columns === 1 ? "" : "s"} of cards: ${data.items.map((item) => `${item.widget}${item.span > 1 ? ` (${item.span} wide)` : ""}`).join(", ")}`,
+];
+
 /**
  * What each type is. `actions` are the only events a widget of that type may send; an action
  * marked `once` answers the widget, so no second answer is taken for the same version.
@@ -677,6 +721,7 @@ export const WIDGET_TYPES = {
   poll: { label: "Vote", check: poll, text: pollText, actions: { vote: { once: true } } },
   form: { label: "Form", check: form, text: formText, actions: { submit: { once: true } } },
   steps: { label: "Steps", check: steps, text: stepsText, actions: { retry_step: {} } },
+  dashboard: { label: "Dashboard", check: dashboard, text: dashboardText, actions: {} },
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -706,7 +751,7 @@ export function parseWidget(source) {
   if (widget.state === "loading") return { ok: true, widget };
   if (widget.state === "error") return { ok: true, widget: { ...widget, message: line(raw.data.message, 400) || "The AI reported that this widget failed." } };
   let checked;
-  try { checked = WIDGET_TYPES[type].check(raw.data); } catch { checked = bad("The widget's data could not be read."); }
+  try { checked = WIDGET_TYPES[type].check(raw.data, { id }); } catch { checked = bad("The widget's data could not be read."); }
   if (!checked.ok) return checked;
   return { ok: true, widget: { ...widget, data: checked.data } };
 }
@@ -949,6 +994,10 @@ export function indexWidgets(events) {
   // The whole source of each version, written out or made by an edit, and why an edit failed.
   const sources = new Map();
   const failed = new Map();
+  // The type of each widget's newest version, and why a widget that was written out and has no
+  // good version could not be drawn. A dashboard reads both to decide what a cell shows.
+  const types = new Map();
+  const broken = new Map();
   for (const event of events.slice(-NEWEST_EVENTS)) {
     if (event.kind !== "message" || typeof event.text !== "string") continue;
     if (event.sender === "human") {
@@ -963,6 +1012,10 @@ export function indexWidgets(events) {
     }
     if (!event.text.includes("```")) continue;
     for (const drawn of widgetsIn(event)) {
+      if (drawn.broken) {
+        broken.set(drawn.id, drawn.broken);
+        continue;
+      }
       let made = drawn;
       if (drawn.edit) {
         made = editedWidget(event, drawn, latest, sources);
@@ -976,10 +1029,14 @@ export function indexWidgets(events) {
         sources.set(`${drawn.id}@${drawn.version}`, drawn.source);
       }
       const known = latest.get(made.id);
-      if (!known || made.version >= known.version) latest.set(made.id, { version: made.version, sender: event.sender, eventId: event.id });
+      if (!known || made.version >= known.version) {
+        latest.set(made.id, { version: made.version, sender: event.sender, eventId: event.id });
+        types.set(made.id, made.type);
+      }
+      broken.delete(made.id);
     }
   }
-  return { latest, sent, sources, failed };
+  return { latest, sent, sources, failed, types, broken };
 }
 
 /** Where the index keeps what one edit in one message made, or why it could not be made. */
@@ -1005,10 +1062,25 @@ function widgetsIn(event) {
     }
     if (!isWidgetLanguage(found.lang)) continue;
     const parsed = parseWidget(found.code);
-    if (parsed.ok) drawn.push({ fence, id: parsed.widget.id, version: parsed.widget.version, source: found.code });
+    if (parsed.ok) {
+      drawn.push({ fence, id: parsed.widget.id, version: parsed.widget.version, type: parsed.widget.type, source: found.code });
+    } else {
+      // It makes no version. Its id is kept when it can be read, so a dashboard that names it can say why its cell is empty.
+      const id = refusedId(found.code);
+      if (id) drawn.push({ fence, id, version: 0, broken: parsed.error });
+    }
   }
   DRAWN.set(event, { text: event.text, drawn });
   return drawn;
+}
+
+/** The id a widget that failed its check was written under, when that much of it can be read. */
+function refusedId(source) {
+  if (source.length > MAX_WIDGET_BYTES) return "";
+  let raw;
+  try { raw = JSON.parse(source); } catch { return ""; }
+  const id = isObject(raw) ? line(raw.widget_id, 80) : "";
+  return ID.test(id) ? id : "";
 }
 
 /**
@@ -1026,11 +1098,35 @@ function editedWidget(event, drawn, latest, sources) {
   let made = applyWidgetEdit(base, drawn.source);
   if (made.ok) {
     const parsed = parseWidget(made.source);
-    if (!parsed.ok) made = bad(`After this edit the widget is not valid: ${parsed.error}`);
+    made = parsed.ok ? { ...made, type: parsed.widget.type } : bad(`After this edit the widget is not valid: ${parsed.error}`);
   }
   if (!EDITED.has(event)) EDITED.set(event, new Map());
   EDITED.get(event).set(drawn.fence, { base, made });
   return made;
+}
+
+/**
+ * What each cell of a dashboard shows now: the newest version of the card it names, read from
+ * the conversation's index, or a sentence saying why there is nothing to draw. The sources are
+ * the index's own strings, so a card is not checked again for being in a dashboard.
+ *
+ * A cell's `state` is `card` (with the card's `type`, `version`, `sender` and `source`),
+ * `missing` (no such card in the newest messages), `failed` (it was written and did not pass its
+ * check) or `nested` (it is a dashboard, which is never drawn inside another).
+ */
+export function dashboardCells(data, index) {
+  return data.items.map((item) => {
+    const empty = (state, reason) => ({ ...item, state, reason });
+    const newest = index.latest.get(item.widget);
+    const source = newest ? index.sources.get(`${item.widget}@${newest.version}`) : undefined;
+    if (source === undefined) {
+      const why = index.broken?.get(item.widget);
+      return why ? empty("failed", `The card \`${item.widget}\` did not pass its check: ${why}`) : empty("missing", `No card named \`${item.widget}\` is in this conversation yet.`);
+    }
+    const type = index.types?.get(item.widget);
+    if (type === "dashboard") return empty("nested", `\`${item.widget}\` is a dashboard, and a dashboard does not hold another.`);
+    return { ...item, state: "card", type, version: newest.version, sender: newest.sender, source };
+  });
 }
 
 /**

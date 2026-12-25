@@ -129,7 +129,7 @@ test("every correction the engine writes has words, and the window knows each en
     ...[...recorder.matchAll(/self\.corrected\("([a-z_]+)"\)/g)].map((match) => match[1]),
     ...[...engine.matchAll(/work_log\.held\("([a-z_]+)"/g)].map((match) => match[1]),
   ]);
-  assert.equal(names.size, 17, [...names].join(" "));
+  assert.equal(names.size, 18, [...names].join(" "));
   for (const name of names) assert.notEqual(correctionLabel(name), name.replace(/_/g, " "), `${name} has no wording`);
   const outcomes = recorder.match(/pub enum Outcome \{([\s\S]*?)\n\}/)[1].match(/^\s+[A-Z]\w+,/gm).map((line) => line.trim().replace(",", ""));
   assert.deepEqual(outcomes.map((name) => name.replace(/[A-Z]/g, (letter, at) => (at ? "_" : "") + letter.toLowerCase())), OUTCOMES.map((outcome) => outcome.id));
