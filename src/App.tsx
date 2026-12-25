@@ -147,6 +147,7 @@ const WINDOW_CONTROL = (OS === "mac" || OS === "windows") && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
+const AppHarness = lazy(() => import("./AppHarness"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 const AgentRoster = lazy(() => import("./AgentRoster"));
 
@@ -7188,6 +7189,7 @@ export default function App() {
               <OfflineSkills copyText={copyText} />
               <EnvironmentAudit key={current ?? ""} conversation={current ?? undefined} />
               <NetworkDisplays />
+              <AppHarness />
             </Suspense>
             <ToolsSettings
               ais={members.map((a) => ({ id: a.id, name: a.name }))}

@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "blender",
+  "name": "Blender",
+  "door": "scripting",
+  "find": {
+    "windows": {
+      "names": ["blender"],
+      "locations": ["%ProgramFiles%\\Blender Foundation\\Blender *\\blender.exe"]
+    },
+    "macos": {
+      "names": ["blender"],
+      "locations": [
+        "/Applications/Blender.app/Contents/MacOS/Blender",
+        "~/Applications/Blender.app/Contents/MacOS/Blender"
+      ]
+    },
+    "linux": {
+      "names": ["blender"],
+      "locations": [
+        "/snap/bin/blender",
+        "/var/lib/flatpak/exports/bin/org.blender.Blender",
+        "~/.local/share/flatpak/exports/bin/org.blender.Blender"
+      ]
+    }
+  },
+  "version": { "args": ["--version"] },
+  "can": [
+    "import and export models",
+    "build scenes",
+    "render stills and animation"
+  ],
+  "hand_over": {
+    "args": ["--background", "--python-exit-code", "1", "--python", "{script}"],
+    "script": "{script} is a Python file that uses bpy"
+  },
+  "result": "The files the script writes (a render, an export) and Blender's own log in the command output. A Python error ends the run with exit code 1.",
+  "cautions": [
+    "A render can take minutes and use the whole graphics card.",
+    "A script can save over a .blend file it opens: work on a copy.",
+    "Add-ons the person installed load too; a script may need to switch one on."
+  ]
+}

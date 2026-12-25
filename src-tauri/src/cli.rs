@@ -502,6 +502,10 @@ pub fn main(args: Vec<String>) -> i32 {
             Ok(e) => Arc::new(e),
             Err(e) => return fail(&format!("couldn't open {}: {e}", data.display())),
         };
+        // The commands that ask the AIs something look up the installed apps, as the window does.
+        if matches!(command.as_str(), "chat" | "ask") {
+            crate::app_harness::warm(&data);
+        }
         let r = match command.as_str() {
             "chat" => chat(&engine, &term, opts, paint).await,
             "ask" => ask(&engine, &term, opts, paint).await,

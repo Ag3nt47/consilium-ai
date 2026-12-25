@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "godot",
+  "name": "Godot",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["godot", "godot4"],
+      "locations": ["%LocalAppData%\\Microsoft\\WinGet\\Links\\godot.exe"]
+    },
+    "macos": {
+      "names": ["godot", "godot4"],
+      "locations": [
+        "/Applications/Godot.app/Contents/MacOS/Godot",
+        "~/Applications/Godot.app/Contents/MacOS/Godot"
+      ]
+    },
+    "linux": {
+      "names": ["godot", "godot4"],
+      "locations": [
+        "/var/lib/flatpak/exports/bin/org.godotengine.Godot",
+        "~/.local/share/flatpak/exports/bin/org.godotengine.Godot"
+      ]
+    }
+  },
+  "version": { "args": ["--version"] },
+  "can": [
+    "run GDScript with no window",
+    "import assets",
+    "export a build"
+  ],
+  "hand_over": {
+    "args": ["--headless", "--script", "{script}"],
+    "script": "{script} is a GDScript file that extends SceneTree"
+  },
+  "result": "What the script prints, in the command output, and the files it writes.",
+  "cautions": [
+    "A script that never calls quit() never ends.",
+    "These are Godot 4 arguments; Godot 3 has no --headless.",
+    "To work inside a project, put --path and the project folder before --script."
+  ]
+}

@@ -1042,6 +1042,9 @@ execute broken commands. Put slow commands (compiles, downloads) in their own se
 masks the output of a preceding step (such as a delete).",
         );
     }
+    // The creative and game apps found on this computer, right after the command box rules they
+    // depend on. Nothing when none is installed or this AI has no project folder to work in.
+    s.push_str(&crate::app_harness::guidance_for(ctx.workspace.is_some(), ctx.access));
     s.push_str(MATERIALS_GUIDANCE);
     s.push_str(STATUS_BOX_GUIDANCE);
     s.push_str(WIDGET_GUIDANCE);

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "unity",
+  "name": "Unity",
+  "door": "scripting",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": ["%ProgramFiles%\\Unity\\Hub\\Editor\\*\\Editor\\Unity.exe"]
+    },
+    "macos": {
+      "names": [],
+      "locations": ["/Applications/Unity/Hub/Editor/*/Unity.app/Contents/MacOS/Unity"]
+    },
+    "linux": {
+      "names": [],
+      "locations": ["~/Unity/Hub/Editor/*/Editor/Unity"]
+    }
+  },
+  "version": { "args": [] },
+  "can": [
+    "import assets and build scenes from editor code",
+    "run a project's tests and tools",
+    "build the project for a platform"
+  ],
+  "hand_over": {
+    "args": ["-batchmode", "-quit", "-projectPath", "{input}", "-executeMethod", "ConsiliumHarness.Run", "-logFile", "{output}"],
+    "script": "{input} is the project folder, {output} the log file, and the script a C# file saved in the project as Assets/Editor/ConsiliumHarness.cs with a public static void Run()"
+  },
+  "result": "The log file named as {output}. The exit code is 0 when the method finished without an error.",
+  "cautions": [
+    "Opening a project can take minutes while Unity imports its assets.",
+    "The project must not be open in another Unity window: batch mode then refuses to start.",
+    "Batch mode needs a Unity licence already activated on this computer.",
+    "Editor code and builds can change the project: keep it under version control."
+  ]
+}

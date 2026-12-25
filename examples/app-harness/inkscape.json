@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "id": "inkscape",
+  "name": "Inkscape",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["inkscape"],
+      "locations": ["%ProgramFiles%\\Inkscape\\bin\\inkscape.exe"]
+    },
+    "macos": {
+      "names": ["inkscape"],
+      "locations": ["/Applications/Inkscape.app/Contents/MacOS/inkscape"]
+    },
+    "linux": {
+      "names": ["inkscape"],
+      "locations": ["/var/lib/flatpak/exports/bin/org.inkscape.Inkscape"]
+    }
+  },
+  "version": { "args": ["--version"] },
+  "can": [
+    "turn an SVG drawing into a PNG or PDF",
+    "convert between vector formats"
+  ],
+  "hand_over": {
+    "args": ["{input}", "--export-filename={output}"],
+    "script": "there is no script: {input} is the drawing and {output} the file to write, whose ending picks the format"
+  },
+  "result": "The file named as {output}. Warnings are in the command output.",
+  "cautions": [
+    "An export replaces a file that already has the output's name.",
+    "A drawing with thousands of shapes can take a minute or more."
+  ]
+}
