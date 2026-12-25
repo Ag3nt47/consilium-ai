@@ -9,6 +9,7 @@ import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
 import type { SearchOutcome } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
 import type { HarnessView } from "./app-harness.mjs";
+import type { McpCallView, McpDraft, McpView } from "./mcp.mjs";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
 export interface CatalogTool {
@@ -1174,6 +1175,20 @@ const appApi = {
   refreshAppHarness: () => invoke<HarnessView>("app_harness_refresh"),
   /** Opens the folder the person's own adapters go in, in the system's file manager. */
   openAppHarnessFolder: () => invoke<void>("app_harness_open_folder"),
+  /** Settings → Tools → MCP servers: every server of the servers file with its state, tools and log tail. */
+  mcpServers: () => invoke<McpView>("mcp_servers"),
+  /** Adds a server to the file or changes one. It is off afterwards. */
+  saveMcpServer: (draft: McpDraft) => invoke<McpView>("mcp_server_save", { draft }),
+  removeMcpServer: (name: string) => invoke<McpView>("mcp_server_remove", { name }),
+  /** The person's on/off switch: on starts the server's program, off stops it. */
+  switchMcpServer: (name: string, on: boolean) => invoke<McpView>("mcp_server_switch", { name, on }),
+  /** Shows the servers file in the system's file manager. */
+  showMcpFile: () => invoke<void>("mcp_show_file"),
+  /** One MCP tool call an AI asked for, as the stored message has it, and whether it can run. */
+  mcpCall: (id: string, eventId: string, index: number) => invoke<McpCallView>("mcp_call", { id, eventId, index }),
+  /** The person approved the call: it is made once, and its result goes back to the AI that asked. */
+  runMcpCall: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_mcp_call", { id, eventId, index }),
+  denyMcpCall: (id: string, eventId: string, index: number) => invoke<ChatEvent>("deny_mcp_call", { id, eventId, index }),
   /** Optional local workflows shown by the Modules button. */
   modulesCatalog: () => invoke<ModuleCatalog>("modules_catalog"),
   pickModulePackage: async (): Promise<string | null> => {

@@ -4,6 +4,7 @@ import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNested
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
+import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
@@ -148,6 +149,7 @@ const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
 const AppHarness = lazy(() => import("./AppHarness"));
+const McpServers = lazy(() => import("./McpServers"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 const AgentRoster = lazy(() => import("./AgentRoster"));
 
@@ -758,6 +760,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           if (fence.closed && isWidgetEditLanguage(fence.lang)) return <WidgetEditCard key={i} source={fence.code} eventId={event.id} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
           if (fence.closed && isSceneLanguage(fence.lang)) return <SceneChip key={i} source={fence.code} conversation={event.conversation} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
+          if (isMcpCall(fence)) return <McpCallBox key={i} event={event} code={fence.code} index={fi} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
           const commandOutput = fence.closed && fence.lang === "text" ? output : undefined;
@@ -7190,6 +7193,7 @@ export default function App() {
             <Suspense fallback={null}>
               <OfflineSkills copyText={copyText} />
               <EnvironmentAudit key={current ?? ""} conversation={current ?? undefined} />
+              <McpServers />
               <NetworkDisplays />
               <AppHarness />
             </Suspense>

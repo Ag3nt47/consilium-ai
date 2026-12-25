@@ -39,6 +39,7 @@ const CORRECTIONS = {
   decided_request: "asked something already answered",
   protocol_box: "put a Consilium directive in a command box",
   denied_command: "repeated a command that was denied",
+  mcp_call: "wrote an MCP tool call that could not be made",
 };
 
 const list = (turns) => (Array.isArray(turns) ? turns.filter((turn) => turn && typeof turn === "object") : []);
