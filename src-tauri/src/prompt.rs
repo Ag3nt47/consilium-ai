@@ -1,5 +1,6 @@
 //! What each agent is told: who is in the room, how to address the human, and the transcript.
 
+use crate::guides::{Guide, Guides};
 use crate::agents;
 use crate::config::Access;
 use crate::store::Event;
@@ -871,6 +872,55 @@ posted. An approval card is your question to the human, not permission to skip a
 loading with empty data while you work, and error with {\"message\":\"...\"} when it failed. For a visual no type covers, use a \
 material or a window in the Project Workspace.";
 
+/// Whether a feature is there at all for this AI.
+fn offered(guide: Guide, ctx: &Context) -> bool {
+    match guide {
+        Guide::Scenes => crate::aurelia_scene::bus_present(),
+        Guide::Windows => ctx.workspace.is_some(),
+        Guide::Control => crate::computer_control::AVAILABLE,
+        Guide::Tools => terminal_capability(std::env::consts::OS, ctx.access).is_some(),
+        Guide::Cards | Guide::Models | Guide::Status | Guide::Files => true,
+    }
+}
+
+/// One feature explained in full. `models` says whether the cards include 3D models.
+fn guide_text(guide: Guide, models: bool) -> String {
+    match guide {
+        Guide::Files => MATERIALS_GUIDANCE.into(),
+        Guide::Status => STATUS_BOX_GUIDANCE.into(),
+        Guide::Cards => widget_guidance(models),
+        // Part of the cards.
+        Guide::Models => String::new(),
+        Guide::Scenes => scene_guidance(true).into(),
+        Guide::Windows => format!("{PROJECT_WORKSPACE_GUIDANCE}{WINDOW_BRIDGE_GUIDANCE}"),
+        Guide::Control => computer_control_guidance(),
+        Guide::Tools => crate::toolbox::catalog_guide(),
+    }
+}
+
+/// What is added to the instructions of an AI that asked for more guides: those in `now` that
+/// were not in `before`, the cards again when it is the 3D part of them that was missing.
+pub fn guides_added(before: &Guides, now: &Guides) -> String {
+    let new = |guide| now.has(guide) && !before.has(guide);
+    let mut added = String::from("\n\nThe instructions you asked for with GUIDE:");
+    for guide in [Guide::Files, Guide::Status, Guide::Cards, Guide::Scenes, Guide::Windows, Guide::Control, Guide::Tools] {
+        if new(guide) || guide == Guide::Cards && new(Guide::Models) {
+            added.push_str(&guide_text(guide, now.has(Guide::Models)));
+        }
+    }
+    added
+}
+
+/// The card guidance, with the long part about 3D models only when it is wanted.
+fn widget_guidance(models: bool) -> String {
+    const FROM: &str = "model (a 3D object built from";
+    const TO: &str = "map {\"latitude\"";
+    let (Some(from), Some(to), false) = (WIDGET_GUIDANCE.find(FROM), WIDGET_GUIDANCE.find(TO), models) else {
+        return WIDGET_GUIDANCE.to_string();
+    };
+    format!("{}model (a 3D object; reply `GUIDE: 3d` for how to write one); {}", &WIDGET_GUIDANCE[..from], &WIDGET_GUIDANCE[to..])
+}
+
 /// How to show a project file beside the chat (see `project_workspace`).
 /// How a window an AI wrote reads live Consilium data and sends something back
 /// (src/window-bridge.mjs). Kept to the message shapes: the page itself is the AI's to design.
@@ -925,7 +975,14 @@ pub(crate) fn may_prepare_offline_update(local: bool, ctx: &Context) -> bool {
     local && ctx.workspace.is_some()
 }
 
+/// The instructions with every feature explained in full, as the tests of their wording read them.
+#[cfg(test)]
 pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
+    system_with(me, round, rounds, ctx, &Guides::all())
+}
+
+/// The instructions with only `guides` explained in full and a short list of the rest.
+pub fn system_with(me: &str, round: u32, rounds: u32, ctx: &Context, guides: &Guides) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
@@ -973,7 +1030,7 @@ say why; concede in one line when they are right. No pleasantries and no recaps.
     );
     // Keep the controller instructions near the start so local models retain them when
     // their provider truncates the system prompt to fit a small context window.
-    if crate::computer_control::AVAILABLE {
+    if crate::computer_control::AVAILABLE && guides.has(Guide::Control) {
         s.push_str(&computer_control_guidance());
     }
     s.push_str("\n\n");
@@ -1014,7 +1071,8 @@ its output comes back to you. Otherwise answer in text, and say what you would c
         s.push_str("\n\n");
         s.push_str(&capability);
         s.push_str("\n\n");
-        s.push_str(&crate::toolbox::capability(std::env::consts::OS));
+        let os = std::env::consts::OS;
+        s.push_str(&if guides.has(Guide::Tools) { crate::toolbox::capability(os) } else { crate::toolbox::capability_brief(os) });
     }
     s.push_str("\n\nIf sandbox, network, policy, or access rules deny an action, report the reason. \
 Do not retry that action, put it in a command box, or delegate it to someone else.");
@@ -1047,14 +1105,12 @@ masks the output of a preceding step (such as a delete).",
     // The creative and game apps found on this computer, right after the command box rules they
     // depend on. Nothing when none is installed or this AI has no project folder to work in.
     s.push_str(&crate::app_harness::guidance_for(ctx.workspace.is_some(), ctx.access));
-    s.push_str(MATERIALS_GUIDANCE);
-    s.push_str(STATUS_BOX_GUIDANCE);
-    s.push_str(WIDGET_GUIDANCE);
-    s.push_str(scene_guidance(crate::aurelia_scene::bus_present()));
-    if ctx.workspace.is_some() {
-        s.push_str(PROJECT_WORKSPACE_GUIDANCE);
-        s.push_str(WINDOW_BRIDGE_GUIDANCE);
+    for guide in [Guide::Files, Guide::Status, Guide::Cards, Guide::Scenes, Guide::Windows] {
+        if guides.has(guide) && offered(guide, ctx) {
+            s.push_str(&guide_text(guide, guides.has(Guide::Models)));
+        }
     }
+    s.push_str(&guides.index(|guide| offered(guide, ctx)));
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(
             " You can run commands yourself here, on every operating system including Windows: run ordinary \
@@ -1935,6 +1991,30 @@ mod tests {
         assert_eq!(checked.get(), COMMAND_BOXES_LISTED);
         assert!(!note.contains("command-03"));
         assert!(note.find("command-04").unwrap() < note.find("command-11").unwrap());
+    }
+
+    /// An ordinary request carries about half the instructions; the rules that protect the human
+    /// are in both, and with every guide asked for nothing is missing.
+    #[test]
+    fn features_are_explained_only_when_the_conversation_calls_for_them() {
+        let members = vec!["gpt".to_string(), "claude".to_string()];
+        let said = |text: &str| Guides::for_conversation(&[crate::guides::tests::said("human", text)]);
+        for access in [Access::Chat, Access::Read, Access::Edit, Access::Own, Access::Unrestricted] {
+            let workspace = (access != Access::Chat).then_some("/tmp/project");
+            let ctx = Context { members: &members, workspace, access, memory: None, project_notes: None, read_attachments: false };
+            let full = system("claude", 1, 1, &ctx);
+            let plain = system_with("claude", 1, 1, &ctx, &said("Fix the off-by-one error in the pager"));
+            println!("SIZE {access:?}: {} of {}", plain.len(), full.len());
+            assert!(plain.len() * 100 < full.len() * 65, "{access:?}: {} of {}", plain.len(), full.len());
+            for rule in ["REQUEST:", "[HUMAN_ONLY]", "never save passwords, keys or other secrets", "Do not retry that action", "REMEMBER:", "WAIT: ci", "Put slow commands"] {
+                assert!(plain.contains(rule), "{access:?} lost {rule}");
+            }
+            assert_eq!(plain.contains("needs one exact request first"), full.contains("needs one exact request first"), "the install rule always stands");
+            assert!(plain.contains("GUIDE: <name>") && !full.contains("GUIDE:"));
+            let cards = system_with("claude", 1, 1, &ctx, &said("Chart the last ten builds"));
+            assert!(cards.contains("`widget` fence") && cards.contains("GUIDE: 3d") && !cards.contains("lathe"));
+            assert!(system_with("claude", 1, 1, &ctx, &said("Make a 3D horse")).contains("lathe"));
+        }
     }
 
     #[test]

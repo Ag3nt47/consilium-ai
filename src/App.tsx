@@ -76,6 +76,7 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
+import { GuidesSwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
 import { MeaningSearchSettings } from "./MeaningSearch";
@@ -7160,6 +7161,11 @@ export default function App() {
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>
+            <GuidesSwitch
+              on={council?.guides_on_demand ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, guides_on_demand: on } : c))}
+              onError={setError}
+            />
                 <div className="section-label">Council memory</div>
             <p className="muted small">
               Notes every AI receives in every conversation. They add to it with a REMEMBER: line; you can edit or clear it

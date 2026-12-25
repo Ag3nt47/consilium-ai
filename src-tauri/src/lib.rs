@@ -51,6 +51,7 @@ mod mac_signing;
 mod materials;
 mod mcp;
 mod mcp_client;
+mod guides;
 mod handover_log;
 mod local_reply;
 mod local_work_log;
@@ -699,6 +700,12 @@ fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_work_log(on).map(|_| ())
+}
+
+/// Whether features are explained to cloud AIs only when needed (`guides`).
+#[tauri::command]
+fn set_guides_on_demand(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_guides_on_demand(on).map(|_| ())
 }
 
 /// Whether each AI's answer is shown while it is written (`draft`).
@@ -3673,6 +3680,7 @@ pub fn run() {
             set_handover_log,
             set_local_work_log,
             set_live_replies,
+            set_guides_on_demand,
             set_local_shaped_replies,
             set_meaning_search,
             meaning_status,

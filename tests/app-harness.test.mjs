@@ -148,7 +148,7 @@ test("the AIs are told about apps only through the kept look, after the command 
   const prompt = read("src-tauri/src/prompt.rs");
   const engine = read("src-tauri/src/engine.rs");
   const focus = read("src-tauri/src/local_focus.rs");
-  assert.match(prompt, /s\.push_str\(&crate::app_harness::guidance_for\(ctx\.workspace\.is_some\(\), ctx\.access\)\);\n\s+s\.push_str\(MATERIALS_GUIDANCE\);/);
+  assert.match(prompt, /s\.push_str\(&crate::app_harness::guidance_for\(ctx\.workspace\.is_some\(\), ctx\.access\)\);\n\s+for guide in \[Guide::Files,/);
   assert.match(engine, /prompt::command_box_coding\([^\n]+\n\s+\/\/[^\n]+\n\s+system\.push_str\(&crate::app_harness::guidance\(\)\);/);
   assert.match(focus, /if ctx\.workspace\.is_some\(\) \{\n\s+\/\/[^\n]+\n\s+s\.push_str\(&crate::app_harness::guidance_about\(&topic\)\);/);
   // A prompt reads what the last look kept. Only the start of the app, the terminal's chat and

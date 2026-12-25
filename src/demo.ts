@@ -1189,6 +1189,7 @@ export const demoApi = {
   setLocalMode: async () => undefined,
   setHandoverLog: async () => undefined,
   setLocalWorkLog: async (on: boolean) => { demoLocalWorkLogOn = on; },
+  setGuidesOnDemand: async (_on: boolean) => {},
   setLiveReplies: async (_on: boolean) => {},
   setLocalShapedReplies: async (_on: boolean) => {},
   localWorkLog: async (): Promise<LocalWorkLogView> => {

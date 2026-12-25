@@ -1440,6 +1440,19 @@ impl Store {
     }
 }
 
+/// What two answers of one turn used together, at the speed of the later one.
+pub(crate) fn usage_of_both(first: Option<TokenUsage>, second: Option<TokenUsage>) -> Option<TokenUsage> {
+    match (first, second) {
+        (Some(mut total), Some(again)) => {
+            let rate = again.output_rate_milli.or(total.output_rate_milli);
+            total.add(again);
+            total.output_rate_milli = rate;
+            Some(total)
+        }
+        (first, second) => second.or(first),
+    }
+}
+
 fn add_usage(events: &mut HashMap<String, TokenUsage>, source: impl Iterator<Item = Event>) {
     for event in source {
         if let Some(usage) = event.usage {

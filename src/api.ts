@@ -426,6 +426,7 @@ export interface Council {
   local_work_log?: boolean;
   /** A local model's server is asked to hold its replies to a fixed shape (off unless turned on). */
   live_replies?: boolean;
+  guides_on_demand?: boolean;
   local_shaped_replies?: boolean;
   /** Messages are also found by what they are about, with a model on this computer (off unless turned on). */
   meaning_search?: boolean;
@@ -1118,6 +1119,7 @@ const appApi = {
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
   setLocalWorkLog: (on: boolean) => invoke<void>("set_local_work_log", { on }),
+  setGuidesOnDemand: (on: boolean) => invoke<void>("set_guides_on_demand", { on }),
   setLiveReplies: (on: boolean) => invoke<void>("set_live_replies", { on }),
   setLocalShapedReplies: (on: boolean) => invoke<void>("set_local_shaped_replies", { on }),
   /** The newest turns local AIs took, from the log kept on this computer. */

@@ -108,6 +108,10 @@ pub struct Council {
     /// every AI is asked exactly as before there were drafts.
     #[serde(default = "yes")]
     pub live_replies: bool,
+    /// Explain cards, windows and the other features to a cloud AI only when the conversation calls
+    /// for them or it asks (see `guides`). On by default; off, every request explains them all.
+    #[serde(default = "yes")]
+    pub guides_on_demand: bool,
     /// Ask a local model's server to hold its replies to a fixed shape (see `local_reply`). Off
     /// by default: it has not been measured whether a given model works better with it.
     #[serde(default)]
@@ -172,6 +176,7 @@ impl Default for Council {
             handover_log: false,
             local_work_log: true,
             live_replies: true,
+            guides_on_demand: true,
             local_shaped_replies: false,
             meaning_search: false,
             meaning_server: String::new(),
@@ -453,6 +458,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.live_replies = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_guides_on_demand(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.guides_on_demand = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)
