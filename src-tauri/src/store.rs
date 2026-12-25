@@ -317,6 +317,29 @@ impl Drop for TurnLock {
     }
 }
 
+/// How many bytes before a mark are kept, to tell the marked log from another one.
+const MARK_GUARD: usize = 1024;
+
+/// Where one look at a conversation's log ended, so that the next look can read only the lines
+/// added since (`Store::load_after`).
+///
+/// A log is only ever added to, at its end, one whole line at a time (`append_full_locked`), and
+/// deleting a conversation removes it. The mark checks that rather than trusting it: a log that
+/// is shorter than the mark, or whose bytes just before the mark are not the ones kept here, was
+/// truncated, rewritten or replaced, and is read from its start again. What the check cannot see
+/// is a log changed in place, before those bytes, to the very same length; nothing does that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LogMark {
+    /// The length of the whole lines read so far. The next look starts here, so a last line that
+    /// was still being written is read again from its first byte, never from its middle.
+    end: u64,
+    /// The newest sequence number of any entry before `end`, deleted ones included. Whoever asks
+    /// for entries after this number, or a later one, needs nothing from before `end`.
+    newest: u64,
+    /// The last bytes before `end`, as they were.
+    before: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub(crate) enum ImportResult {
     Inserted(Event),
@@ -829,6 +852,31 @@ impl Store {
     pub(crate) fn load_including_retracted(&self, id: &str) -> Result<Vec<Event>, String> {
         Self::check(id)?;
         self.with_attachment_repairs(id, read_events(&self.log_path(id)))
+    }
+
+    /// `load`, for a caller that looks at the same log again and again and acts only on entries
+    /// newer than `after`: the watcher, every 400 ms for as long as a turn runs. Reading and
+    /// parsing a long conversation's whole log for each look was most of what the watcher did.
+    ///
+    /// Returns what `load` returns, except that it may leave out the oldest entries, every one
+    /// of them numbered `after` or lower. That happens when `mark`, from an earlier look, shows
+    /// that everything before it is that old: then only the lines added since are read. Without
+    /// a mark, with a newer entry before it, or when the log is not the one that was marked
+    /// (see `LogMark`), the whole log is read exactly as `load` reads it.
+    ///
+    /// Also returns the mark for the next look, or none when the log could not be read. A caller
+    /// that did not finish with what it was given keeps its old mark, and is given it all again.
+    pub(crate) fn load_after(&self, id: &str, after: u64, mark: Option<&LogMark>) -> Result<(Vec<Event>, Option<LogMark>), String> {
+        Self::check(id)?;
+        let path = self.log_path(id);
+        let (events, mark) = mark
+            .filter(|mark| after >= mark.newest)
+            .and_then(|mark| read_added(&path, mark))
+            .unwrap_or_else(|| read_marked(&path));
+        let mut events = self.with_attachment_repairs(id, events)?;
+        let retracted = self.retracted(id);
+        events.retain(|event| !retracted.contains(&event.id));
+        Ok((events, mark))
     }
 
     /// Check the immutable journal (including deleted messages), without loading attachments.
@@ -1411,10 +1459,56 @@ fn clean_title(text: &str) -> String {
 }
 
 fn read_events(path: &Path) -> Vec<Event> {
-    let Ok(data) = fs::read_to_string(path) else { return vec![] };
-    complete_event_lines(&data)
+    read_marked(path).0
+}
+
+/// Every entry of the log at `path`, and the mark of where its whole lines end. A log that
+/// cannot be read, or is not all text, has no entries and no mark.
+fn read_marked(path: &Path) -> (Vec<Event>, Option<LogMark>) {
+    let Ok(data) = fs::read_to_string(path) else { return (vec![], None) };
+    let events = events_in(&data);
+    let end = complete_len(data.as_bytes());
+    let mark = LogMark {
+        end: end as u64,
+        newest: events.iter().map(|event| event.seq).max().unwrap_or(0),
+        before: data.as_bytes()[end.saturating_sub(MARK_GUARD)..end].to_vec(),
+    };
+    (events, Some(mark))
+}
+
+/// The entries in the lines added to the log at `path` since `mark`, and the mark after them.
+/// None when the log is not the marked one with lines added, and so has to be read whole:
+/// it is shorter than the mark, the bytes before the mark are not the ones kept, or what was
+/// added is not text. That last case is left to the whole read, which then reads nothing, as
+/// it does when a character at the end of the log is only half written.
+fn read_added(path: &Path, mark: &LogMark) -> Option<(Vec<Event>, Option<LogMark>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(mark.end - mark.before.len() as u64)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let added = std::str::from_utf8(bytes.strip_prefix(mark.before.as_slice())?).ok()?;
+    let events = events_in(added);
+    // Only whole lines move the mark. A line still being written is read again next time.
+    let whole = complete_len(added.as_bytes());
+    let read = mark.before.len() + whole;
+    let next = LogMark {
+        end: mark.end + whole as u64,
+        newest: events.iter().map(|event| event.seq).fold(mark.newest, u64::max),
+        before: bytes[read.saturating_sub(MARK_GUARD)..read].to_vec(),
+    };
+    Some((events, Some(next)))
+}
+
+fn events_in(data: &str) -> Vec<Event> {
+    complete_event_lines(data)
         .filter_map(|line| serde_json::from_str::<Event>(line).ok())
         .collect()
+}
+
+/// How much of `data` is whole lines: everything up to and including its last line end.
+fn complete_len(data: &[u8]) -> usize {
+    data.iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1)
 }
 
 fn complete_event_lines(data: &str) -> impl Iterator<Item = &str> {
@@ -1483,6 +1577,10 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
 #[cfg(test)]
 #[path = "store_open_file_limit_tests.rs"]
 mod open_file_limit_tests;
+
+#[cfg(test)]
+#[path = "store_log_mark_tests.rs"]
+mod log_mark_tests;
 
 #[cfg(test)]
 mod tests {

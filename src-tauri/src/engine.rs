@@ -1862,6 +1862,31 @@ impl Engine {
         self.sent_elsewhere_in(&events, after)
     }
 
+    /// `sent_elsewhere`, for the watcher, which asks every 400 ms while a turn runs. With the
+    /// mark its last finished look left, only the lines added to the log since are read. The
+    /// answer is the same: every entry left unread is numbered `after` or lower (`load_after`),
+    /// so none of them is a message sent after `after`, and none is newer than `after` either.
+    /// Also returns the mark to keep if this look is finished with.
+    fn sent_elsewhere_since(&self, conv: &str, after: u64, mark: Option<&store::LogMark>) -> ((Vec<Event>, u64), Option<store::LogMark>) {
+        let (events, mark) = self.store.load_after(conv, after, mark).unwrap_or_default();
+        (self.sent_elsewhere_in(&events, after), mark)
+    }
+
+    /// What the window has not been shown of a conversation whose log changed: the entries
+    /// numbered after `shown`, and the number of the newest entry now. With the mark the last
+    /// look left, only the lines added to the log are read, and the answer is the one a read of
+    /// the whole log gives. Also returns the mark to keep for the next look.
+    fn added_for_window(&self, conv: &str, shown: u64, mark: Option<&store::LogMark>) -> (Vec<Event>, u64, Option<store::LogMark>) {
+        let (mut events, mark) = self.store.load_after(conv, shown, mark).unwrap_or_default();
+        if events.is_empty() {
+            // A short read may leave out every entry, and then cannot say which is the newest.
+            events = self.store.load(conv).unwrap_or_default();
+        }
+        let last = events.last().map_or(shown, |e| e.seq);
+        events.retain(|e| e.seq > shown);
+        (events, last, mark)
+    }
+
     fn sent_elsewhere_in(&self, events: &[Event], after: u64) -> (Vec<Event>, u64) {
         let mine = self.mine.lock().unwrap();
         Self::sent_elsewhere_with_mine(events, after, &mine)
@@ -2659,6 +2684,11 @@ don't repeat changes that are already made.",
         // conversations whose AIs the other process is running.
         let mut seen: HashMap<String, (u64, u64)> = HashMap::new();
         let mut elsewhere: HashSet<String> = HashSet::new();
+        // For each turn running here: how far into its conversation's log the last finished look
+        // for messages got, so the next one reads only what was added (`sent_elsewhere_since`).
+        let mut marks: HashMap<String, store::LogMark> = HashMap::new();
+        // For `mirror`: the same for each conversation whose additions were shown in the window.
+        let mut shown: HashMap<String, store::LogMark> = HashMap::new();
         if mirror {
             for m in self.store.list() {
                 let last = self.store.last_seq(&m.id);
@@ -2676,6 +2706,7 @@ don't repeat changes that are already made.",
                 .iter()
                 .map(|(k, r)| (k.clone(), r.turn.clone(), r.started, r.council.clone(), r.cursor.clone()))
                 .collect();
+            marks.retain(|marked, _| here.iter().any(|(conv, ..)| conv == marked));
             for (conv, turn, started, council, cursor) in &here {
                 for agent in crate::switched::off(self.store.dir(), conv) {
                     council.stop_agent(&agent);
@@ -2689,7 +2720,7 @@ don't repeat changes that are already made.",
                     continue;
                 }
                 let mut c = cursor.lock().unwrap();
-                let (messages, last) = self.sent_elsewhere(conv, *c);
+                let ((messages, last), mark) = self.sent_elsewhere_since(conv, *c, marks.get(conv));
                 let mut all = true;
                 let mut stopped_receipts = None;
                 for m in messages {
@@ -2724,24 +2755,36 @@ don't repeat changes that are already made.",
                 }
                 if all {
                     *c = last;
+                    // Only now, with nothing left for a later look: a message that could not be
+                    // joined stays after the old mark, and is read again with everything since.
+                    if let Some(mark) = mark {
+                        marks.insert(conv.clone(), mark);
+                    }
                 }
             }
             self.retry_deferred_peer_receipts();
             if !mirror {
                 continue;
             }
-            for m in self.store.list() {
+            let listed = self.store.list();
+            // A deleted conversation's mark is of no further use.
+            if shown.len() > listed.len() {
+                shown.retain(|marked, _| listed.iter().any(|m| m.id == *marked));
+            }
+            for m in listed {
                 let len = self.store.log_len(&m.id);
                 let (old_len, old_last) = seen.get(&m.id).copied().unwrap_or((0, 0));
                 let changed = len != old_len;
                 if changed {
-                    let events = self.store.load(&m.id).unwrap_or_default();
-                    let last = events.last().map_or(old_last, |e| e.seq);
+                    let (added, last, mark) = self.added_for_window(&m.id, old_last, shown.get(&m.id));
                     // The window drops duplicates, so events this process already showed do no harm.
-                    for e in events.iter().filter(|e| e.seq > old_last) {
+                    for e in &added {
                         self.ui.event(e);
                     }
                     seen.insert(m.id.clone(), (len, last));
+                    if let Some(mark) = mark {
+                        shown.insert(m.id.clone(), mark);
+                    }
                 }
                 if self.running_here(&m.id) {
                     elsewhere.remove(&m.id);
@@ -3943,6 +3986,10 @@ or run commands. Reply with exactly the word OK and nothing else.";
     out.sort_by_key(|r| members.iter().position(|m| *m == r.id).unwrap_or(usize::MAX));
     out
 }
+
+#[cfg(test)]
+#[path = "engine_watch_tail_tests.rs"]
+mod watch_tail_tests;
 
 #[cfg(test)]
 mod tests {
