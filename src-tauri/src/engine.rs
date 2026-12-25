@@ -4469,6 +4469,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// How long Consilium itself takes for one answer, with a model that replies at once. By hand:
+    ///
+    ///   MEASURE_PROJECT=/a/git/project cargo test --release --lib measure_consiliums_own_time -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measurement, not a check"]
+    async fn measure_consiliums_own_time_for_one_answer() {
+        let Some(project) = std::env::var_os("MEASURE_PROJECT") else { return };
+        let dir = std::env::temp_dir().join(format!("consilium-own-time-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"default_access":"own"}"#).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Own time").unwrap().id;
+        engine.store.set_workspace(&conv, Some(&project.to_string_lossy())).unwrap();
+        for i in 0..600 {
+            let sender = ["human", "claude", "gpt"][i % 3];
+            engine.store.append(&conv, sender, "message", vec![], &format!("Step {i}. {}", "A sentence about the work that was done here. ".repeat(20))).unwrap();
+        }
+        const KEY: &str = "CONSILIUM_TEST_OWN_TIME_KEY";
+        std::env::set_var(KEY, "test");
+        let (base_url, _) = scripted_local_model(vec!["Done."; 40]).await;
+        let provider = Box::leak(Box::new(crate::apiagent::Provider {
+            base_url: Box::leak(base_url.into_boxed_str()), env_var: KEY, key_page: "", prefer: &["big-model"], family: "", local: false,
+        }));
+        let agent: &'static agents::Agent = Box::leak(Box::new(agents::Agent {
+            id: "owntime", name: "owntime", company: "Test", kind: agents::Kind::CustomApi, provider: Some(provider),
+        }));
+        for _ in 0..6 {
+            let start = std::time::Instant::now();
+            let events = engine.store.load(&conv).unwrap();
+            let loaded = start.elapsed();
+            let host = RealHost::new(&engine, &Pending::new(&conv, vec![agent.id.into()], 1));
+            let future = council::Host::ask(&host, agent, 1, 1, events, CancellationToken::new());
+            let prepared = start.elapsed();
+            future.await.unwrap();
+            println!("read the conversation {loaded:?}, instructions {:?}, the rest until the answer {:?}", prepared - loaded, start.elapsed() - prepared);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A cloud AI hears of a feature in one line, asks for its guide, and answers in the same turn
     /// with the instructions in hand. The asking is posted nowhere, and both answers are counted.
     #[tokio::test]
