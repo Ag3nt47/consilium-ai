@@ -414,11 +414,40 @@ impl Store {
             };
             match file.try_lock() {
                 Ok(()) => return TurnProbe::Free(TurnLock { file }),
-                Err(std::fs::TryLockError::WouldBlock) => return TurnProbe::Held,
+                // A turn never shares its lock, so if it can be shared, only a passing
+                // `turn_held` check was in the way.
+                Err(std::fs::TryLockError::WouldBlock) => match file.try_lock_shared() {
+                    Ok(()) => drop(TurnLock { file }),
+                    Err(std::fs::TryLockError::WouldBlock) => return TurnProbe::Held,
+                    Err(std::fs::TryLockError::Error(_)) => continue,
+                },
                 Err(std::fs::TryLockError::Error(_)) => continue,
             }
         }
         TurnProbe::Unknown
+    }
+
+    /// Whether a turn holds the lock, without taking it: checks share the lock, so two at once
+    /// don't mistake each other for a running turn. `None` if it could not be read.
+    fn turn_held(&self, id: &str) -> Option<bool> {
+        let path = self.turn_lock_path(id);
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let Ok(file) = OpenOptions::new().create(true).truncate(false).write(true).open(&path) else {
+                continue;
+            };
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    drop(TurnLock { file });
+                    return Some(false);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Some(true),
+                Err(std::fs::TryLockError::Error(_)) => continue,
+            }
+        }
+        None
     }
 
     /// Whether some process is running this conversation's AIs. (A process that holds the lock
@@ -426,7 +455,7 @@ impl Store {
     /// really held counts: an error while checking doesn't make the conversation look busy.
     pub fn turn_locked(&self, id: &str) -> bool {
         // No lock file yet means no turn has ever run (and the probe doesn't create one).
-        valid_id(id) && self.turn_lock_path(id).exists() && matches!(self.probe_turn_lock(id), TurnProbe::Held)
+        valid_id(id) && self.turn_lock_path(id).exists() && self.turn_held(id) == Some(true)
     }
 
     /// Like `turn_locked`, but a failed probe is `None` rather than "free", for callers that must
@@ -440,11 +469,7 @@ impl Store {
             Ok(false) => return Some(false),
             Err(_) => return None,
         }
-        match self.probe_turn_lock(id) {
-            TurnProbe::Held => Some(true),
-            TurnProbe::Free(_) => Some(false),
-            TurnProbe::Unknown => None,
-        }
+        self.turn_held(id)
     }
 
     /// Asks whichever process is running this conversation's AIs to stop them (see `take_stop_request`).
@@ -2082,6 +2107,39 @@ mod tests {
         drop(lock);
         assert!(!b.turn_locked(&c.id));
         assert!(b.try_turn_lock(&c.id).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checking_a_free_turn_lock_from_several_places_never_looks_like_a_running_turn() {
+        let (store, dir) = temp_store();
+        let c = store.create("x").unwrap();
+        drop(store.try_turn_lock(&c.id).expect("free at first"));
+        let wrong = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        if store.turn_locked(&c.id) {
+                            wrong.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(wrong.into_inner(), 0, "a check mistook another check for a running turn");
+
+        // A turn that starts while a check is looking waits for the check instead of giving up.
+        let look = OpenOptions::new().write(true).open(store.turn_lock_path(&c.id)).unwrap();
+        look.try_lock_shared().unwrap();
+        let ended = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            look.unlock().unwrap();
+        });
+        let turn = store.try_turn_lock(&c.id).expect("a check does not stop a turn");
+        ended.join().unwrap();
+        assert!(store.turn_locked(&c.id));
+        drop(turn);
         fs::remove_dir_all(dir).unwrap();
     }
 
