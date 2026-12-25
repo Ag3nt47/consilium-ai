@@ -4,6 +4,8 @@
 
 - **While you were away.** Come back after 20 minutes or more and Consilium offers a short briefing: missions that ended, commands that failed and are still not solved, commands cut off partway, tasks done, and what waits for you, across every conversation. It is read from saved records, so no AI is asked and no tokens are used. Nothing opens by itself. "Catch Me Up" in the command palette covers the last 24 hours, and "Brief me on the HUD" has Aurelia tell it in order.
 - **Local models reread less.** In a long conversation, older messages now leave a local model's window in steps instead of one at a time, so the program that runs it can reuse what it has already read. The part that differs from one request to the next went from 11,786 to 4,057 bytes with an 8,192-token window. It has not been timed with a real model.
+- **Unity on Windows** now runs to its end before its result is read. PowerShell does not wait for a windowed program, so a build could be reported as finished, and as a success, while it was still running.
+- **Tab stays inside the open dialog,** in every dialog. It could reach the page behind Research, the inbox, missions and others.
 - Failed commands in the note the AIs get are masked before they are shortened, so part of a key cannot be left over.
 
 ## 0.4.0

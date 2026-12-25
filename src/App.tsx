@@ -80,6 +80,7 @@ import { MissionPanel, useMissions } from "./MissionPanel";
 import { missionStatus } from "./mission.mjs";
 import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
 import { CatchUpButton, CatchUpPanel, useCatchUp } from "./CatchUp";
+import { keepTabInDialog } from "./modal-focus.mjs";
 import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
 import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
@@ -2716,6 +2717,10 @@ export default function App() {
   const inbox = useWaitingApprovals();
   const [showCatchUp, setShowCatchUp] = useState(false);
   const catchUp = useCatchUp();
+  useEffect(() => {
+    document.addEventListener("keydown", keepTabInDialog);
+    return () => document.removeEventListener("keydown", keepTabInDialog);
+  }, []);
   const [showMission, setShowMission] = useState(false);
   const mission = useMissions(current);
   const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
