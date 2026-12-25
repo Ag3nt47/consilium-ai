@@ -108,3 +108,12 @@ test("every button that sends or makes something joins its own first click and s
   assert.match(part("async function attachPicked", "// Pasted files"), /catch \(e\) \{\s*setError\(/);
   assert.match(read("tasks.tsx"), /api\.tasksGet\(conversation\)[\s\S]*?\.catch\(\(e\) => \{ if \(active\) setLoadError\(/);
 });
+
+test("the command palette acts on the current project folder, load, approvals and turn", () => {
+  const palette = part("const paletteCommands = useMemo(", "// Spoken commands");
+  const watched = palette.slice(palette.lastIndexOf("], [") + 4, palette.lastIndexOf("])")).split(", ");
+  // fullCapacity reads council and pressure, the hints read the inbox, toggleDiscuss reads the turn.
+  for (const value of ["council", "pressure", "inbox.waiting", "inbox.refresh", "turn", "members", "current", "discuss"]) {
+    assert.ok(watched.includes(value), `${value} is not watched`);
+  }
+});

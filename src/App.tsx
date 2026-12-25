@@ -5632,7 +5632,8 @@ export default function App() {
     { id: "theme-glass", name: "Theme: GlassOS", hint: "Translucent spatial panes and liquid glass", run: () => setPrefs((p) => ({ ...p, theme: "glass" })) },
     { id: "theme-retro84", name: "Theme: Retro '84", hint: "Synthwave CRT, neon frames and terminal readouts", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
     { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Tactical cyberdeck HUD and dense telemetry", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
-  ], [current, discuss, members, openUsage, requestingStatus]);
+  // Every value the commands above read when they run, or they act on an old one.
+  ], [council, current, discuss, inbox.refresh, inbox.waiting, members, openUsage, pressure, requestingStatus, turn]);
 
   // Spoken commands: "Consilium, open settings", "Computer, open Safari", "Consilium, stop".
   // Returns false for ordinary speech, which goes to the AIs as a message.
