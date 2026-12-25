@@ -13,7 +13,7 @@
 //! conversation has no project folder, it runs in a fresh empty temporary folder with tools off.
 //! Higher levels run it in the project folder with the matching permissions.
 
-use crate::{config::Access, one_shot, store::TokenUsage};
+use crate::{config::Access, one_shot, store::TokenUsage, utf8_pieces};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1635,11 +1635,13 @@ async fn execute(
     // output remains on ordinary pipes (a PTY would corrupt JSON framing), while a surprise
     // interactive prompt is caught before it can leave a turn apparently frozen for 15 minutes.
     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel();
-    let (out_buf, out_task) = drain(stdout, chunk_tx.clone(), OutputPipe::Stdout);
-    let (err_buf, err_task) = drain(stderr, chunk_tx.clone(), OutputPipe::Stderr);
+    let (out_kept, out_task) = drain(stdout, chunk_tx.clone(), OutputPipe::Stdout);
+    let (err_kept, err_task) = drain(stderr, chunk_tx.clone(), OutputPipe::Stderr);
     drop(chunk_tx);
     let mut recent_output = String::new();
     let mut activity_output = String::new();
+    // One for each pipe: a read can end inside a letter, and the next one brings the rest of it.
+    let (mut stdout_letters, mut stderr_letters) = (utf8_pieces::Decoder::default(), utf8_pieces::Decoder::default());
     let mut watch_output = true;
     let mut activity_tracker = ActivityTracker::default();
     let mut draft_reader = cli_draft::Reader::default();
@@ -1733,17 +1735,25 @@ async fn execute(
 
     let mut process_chunk = |pipe: OutputPipe, chunk: &[u8], watchdog: &mut RunDeadline| -> Result<bool, String> {
         let mut completed = false;
-        recent_output.push_str(&String::from_utf8_lossy(chunk));
+        let text = match pipe {
+            OutputPipe::Stdout => stdout_letters.decode(chunk),
+            OutputPipe::Stderr => stderr_letters.decode(chunk),
+        };
+        recent_output.push_str(&text);
         keep_tail(&mut recent_output, 8_192);
         // Parse progress even without a UI sink (terminal turns and tests). Arbitrary stderr,
         // keepalives and provider retry notices must not extend the inactivity deadline.
         if pipe == OutputPipe::Stdout {
             // Keep complete stdout records: a single tool result can exceed 32 KiB. Stderr
             // diagnostics must not split JSON records or supply apparent provider progress.
-            activity_output.push_str(&String::from_utf8_lossy(chunk));
-            while let Some(end) = activity_output.find('\n') {
+            // What waits here holds no line end, so only what is new is searched.
+            let mut from = activity_output.len();
+            activity_output.push_str(&text);
+            while let Some(at) = activity_output[from..].find('\n') {
+                let end = from + at;
                 let line = activity_output[..end].trim_end_matches('\r').to_string();
                 activity_output.drain(..=end);
+                from = 0;
                 completed |= check_stream(&line, watchdog)?;
             }
         }
@@ -1834,8 +1844,9 @@ async fn execute(
             return Err(why);
         }
     }
-    let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).to_string();
-    let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).to_string();
+    drop(chunk_rx);
+    let stdout = String::from_utf8_lossy(&out_kept.take()).to_string();
+    let stderr = String::from_utf8_lossy(&err_kept.take()).to_string();
 
     let succeeded = status.as_ref().is_some_and(std::process::ExitStatus::success);
     let usage = token_usage_from_output(kind, &stdout);
@@ -2255,31 +2266,46 @@ enum OutputPipe {
     Stderr,
 }
 
-/// Reads a pipe into a shared buffer in the background, so what has arrived can be used even if
-/// the pipe never closes.
+/// What a pipe has brought so far. Nothing more is kept once it is taken, or dropped with the turn.
+struct PipeKept(Arc<std::sync::Mutex<Option<Vec<u8>>>>);
+
+impl PipeKept {
+    fn take(&self) -> Vec<u8> {
+        self.0.lock().unwrap().take().unwrap_or_default()
+    }
+}
+
+impl Drop for PipeKept {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
+
+/// Reads a pipe in the background, so what has arrived can be used even if the pipe never closes.
+/// A program the AI left running can hold it open for days: it is read on, because a full or
+/// closed pipe would end that program, but after the turn what it prints is dropped.
 fn drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut r: R,
     chunks: mpsc::UnboundedSender<(OutputPipe, Vec<u8>)>,
     pipe: OutputPipe,
-) -> (
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    tokio::task::JoinHandle<()>,
-) {
-    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let b = buf.clone();
+) -> (PipeKept, tokio::task::JoinHandle<()>) {
+    let kept = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+    let shared = kept.clone();
     let task = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
         loop {
             match r.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    b.lock().unwrap().extend_from_slice(&chunk[..n]);
-                    let _ = chunks.send((pipe, chunk[..n].to_vec()));
+                    if let Some(kept) = shared.lock().unwrap().as_mut() {
+                        kept.extend_from_slice(&chunk[..n]);
+                        let _ = chunks.send((pipe, chunk[..n].to_vec()));
+                    }
                 }
             }
         }
     });
-    (buf, task)
+    (PipeKept(kept), task)
 }
 
 fn tool_name(kind: Kind) -> &'static str {
@@ -3703,6 +3729,30 @@ pub(crate) async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Chil
         let _ = tokio::time::timeout(Duration::from_secs(5), tk.status()).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    /// A program the AI left running prints on after the turn.
+    #[tokio::test]
+    async fn after_the_turn_a_pipe_is_read_on_and_nothing_more_is_kept() {
+        let (mut program, pipe) = tokio::io::duplex(1024);
+        let (chunks, mut seen) = mpsc::unbounded_channel();
+        let (kept, reader) = drain(pipe, chunks, OutputPipe::Stdout);
+        program.write_all(b"the reply").await.unwrap();
+        assert_eq!(seen.recv().await.unwrap().1, b"the reply");
+        assert_eq!(kept.take(), b"the reply");
+        let held = kept.0.clone();
+        drop(kept);
+        // Far more than the pipe holds: it is still being read, or this would wait for ever.
+        tokio::time::timeout(Duration::from_secs(60), program.write_all(&vec![b'x'; 1024 * 1024])).await.unwrap().unwrap();
+        drop(program);
+        reader.await.unwrap();
+        assert!(held.lock().unwrap().is_none(), "nothing was kept after the turn");
+        assert!(seen.recv().await.is_none(), "nor passed on");
+    }
 }
 
 #[cfg(test)]
@@ -6066,6 +6116,20 @@ exit 1"#
         assert_eq!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap(), "done");
         // Well under the 30 seconds a hang would take; GitHub's busy Mac runners need the slack.
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn a_command_shown_for_approval_is_whole_when_a_read_ends_inside_a_letter() {
+        // The two bytes of the letter arrive apart, and so do the two halves of the line.
+        let p = fake(
+            r#"cat >/dev/null
+printf '{"type":"item.started","item":{"type":"command_execution","command":"sudo touch Gr\303'
+sleep 1
+printf '\266\303\237e"}}\n'
+sleep 30"#,
+        );
+        let denied = go(&p, Kind::Codex, Access::Unrestricted, Some(&std::env::temp_dir()), "s").await.unwrap_err();
+        assert!(denied.contains(r#"ELEVATED_COMMAND_JSON: "sudo touch Größe""#), "{denied}");
     }
 
     #[tokio::test]
