@@ -6,7 +6,7 @@ import { WIDGET_TYPES, actionEvent, actionLine, parseWidget } from "../src/genui
 import { MAX_STORYLINE_ID, parseScene, toWire, wireStoryline } from "../src/scene.mjs";
 
 const load = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
-// What Consilium's checker emits for 32 real cards (Aurelia's file, copied unchanged), and what
+// What Consilium's checker emits for 33 real cards (Aurelia's file, copied unchanged), and what
 // Aurelia's own Python makes of each (scripts/aurelia-card-scenes.mjs).
 const cards = load("aurelia-scene/consilium-cards.json").cards.map((entry) => entry.card);
 const expected = load("aurelia-card-scenes.json").cards;
@@ -14,7 +14,7 @@ const card = (source) => { const parsed = parseWidget(JSON.stringify(source)); a
 const envelope = (widget_id, type, data, more = {}) => ({ widget_id, type, version: 1, title: "A card", lifecycle_state: "ready", source_run_id: "task-1", data, ...more });
 
 test("the JavaScript translation says exactly what Aurelia's Python says, card by card", () => {
-  assert.equal(cards.length, 32);
+  assert.equal(cards.length, 33);
   assert.equal(expected.length, cards.length, "run scripts/aurelia-card-scenes.mjs again: the cards have changed");
   const seen = { window: 0, line: 0, refused: 0 };
   cards.forEach((one, index) => {
@@ -36,25 +36,23 @@ test("the JavaScript translation says exactly what Aurelia's Python says, card b
     assert.equal(parseScene(JSON.stringify(toWire(ours.scene, "conversation-1"))).ok, true, `${one.id}: named for the bus`);
     seen[ours.scene.windows ? "window" : "line"] += 1;
   });
-  assert.deepEqual(seen, { window: 27, line: 2, refused: 3 });
+  assert.deepEqual(seen, { window: 27, line: 2, refused: 4 });
 });
 
 test("every kind of card is either carried or said not to be", () => {
-  // A dashboard is Consilium's own layout of other cards, the sixteenth type. Aurelia's
-  // translation has never heard of it, and this file says only what Aurelia's says, so it is in
-  // neither list: it gets no window, and each card it arranges can go to the HUD by itself.
-  const kinds = Object.keys(WIDGET_TYPES).filter((type) => type !== "dashboard");
-  assert.equal(kinds.length, Object.keys(WIDGET_TYPES).length - 1);
+  const kinds = Object.keys(WIDGET_TYPES);
   for (const type of kinds) {
     assert.equal(Object.hasOwn(COMPONENT_OF, type) !== Object.hasOwn(NOT_CARRIED, type), true, type);
   }
-  assert.deepEqual(Object.keys(NOT_CARRIED).sort(), ["diagram", "model"]);
+  assert.deepEqual(Object.keys(NOT_CARRIED).sort(), ["dashboard", "diagram", "model"]);
   assert.equal(Object.keys(COMPONENT_OF).length, 13);
-  // The 32 cards cover all fifteen kinds that hold data, so the comparison above leaves none out.
+  // The cards cover all sixteen kinds, so the comparison above leaves none out.
   assert.deepEqual([...new Set(cards.map((one) => one.type))].sort(), kinds.sort());
+  // A dashboard is a layout of other cards. It gets no window, and says what to do instead.
   const board = card(envelope("board", "dashboard", { items: ["latency"] }));
-  assert.deepEqual(cardWindow(board), { ok: false, reason: '"dashboard" is not a kind of card the HUD knows.' });
-  assert.deepEqual(sceneFromCard(board, { storylineId: cardStoryline(board.id) }), { ok: false, error: '"dashboard" is not a kind of card the HUD knows.' });
+  const why = "A dashboard arranges other cards and holds no data of its own: show each of its cards on the HUD by itself.";
+  assert.deepEqual(cardWindow(board), { ok: false, reason: why });
+  assert.deepEqual(sceneFromCard(board, { storylineId: cardStoryline(board.id) }), { ok: false, error: why });
 });
 
 test("a card has a window to show, or a reason it has none", () => {

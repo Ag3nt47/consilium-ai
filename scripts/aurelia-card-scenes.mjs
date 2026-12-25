@@ -6,7 +6,7 @@
 //   node scripts/aurelia-card-scenes.mjs ../Aurelia-HUD---Augmentation-Engine --check    exit 1 if it is out of date
 //
 // Aurelia owns the translation: `scene_from_card` in its `aurelia/spatial/cards.py`. Its
-// repository also holds 32 cards exactly as Consilium's `parseWidget` emits them
+// repository also holds 33 cards exactly as Consilium's `parseWidget` emits them
 // (`wire/scene/v1/fixtures/consilium-cards.json`, copied here by sync-aurelia-scene.mjs). This
 // runs each of those cards through Aurelia's Python and records the scene, or the reason there is
 // none, in tests/fixtures/aurelia-card-scenes.json. tests/card-scene.test.mjs then compares
