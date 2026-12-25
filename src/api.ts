@@ -1,4 +1,5 @@
 import type { WaitingApprovals } from "./approval-inbox.mjs";
+import type { CatchUp } from "./catch-up.mjs";
 import type { Mission, MissionUndone } from "./mission.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
@@ -1092,6 +1093,7 @@ const appApi = {
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
   /** Everything waiting for the person, in every conversation on this computer. */
   waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
+  catchUpSince: (since: number) => invoke<CatchUp>("catch_up_since", { since }),
   /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
   missions: (id: string) => invoke<Mission[]>("missions", { id }),
   startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),

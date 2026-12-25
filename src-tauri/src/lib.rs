@@ -16,6 +16,7 @@ mod autocontinue;
 mod completion_audit;
 mod computer_control;
 mod azure_speech;
+mod catch_up;
 mod bench;
 mod bluetooth;
 mod build_id;
@@ -1058,6 +1059,13 @@ async fn undo_mission(state: State<'_, AppState>, id: String, mission: String) -
 async fn waiting_approvals(state: State<'_, AppState>) -> Result<approvals::Waiting, String> {
     let engine = state.engine.clone();
     ui_request::blocking(move || Ok(approvals::waiting(&engine, store::now_ms()))).await
+}
+
+/// What happened in every conversation after `since` (milliseconds since the epoch).
+#[tauri::command]
+async fn catch_up_since(state: State<'_, AppState>, since: u64) -> Result<catch_up::CatchUp, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(catch_up::since(&engine, since, store::now_ms()))).await
 }
 
 #[tauri::command]
@@ -3626,6 +3634,7 @@ pub fn run() {
             list_conversations,
             search_conversations,
             waiting_approvals,
+            catch_up_since,
             missions,
             start_mission,
             stop_mission,

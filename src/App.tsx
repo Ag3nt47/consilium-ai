@@ -79,6 +79,7 @@ import { LocalWorkLogSwitch } from "./LocalWorkLog";
 import { MissionPanel, useMissions } from "./MissionPanel";
 import { missionStatus } from "./mission.mjs";
 import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
+import { CatchUpButton, CatchUpPanel, useCatchUp } from "./CatchUp";
 import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
 import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
@@ -2713,6 +2714,8 @@ export default function App() {
   const [showSearch, setShowSearch] = useState(false);
   const [showInbox, setShowInbox] = useState(false);
   const inbox = useWaitingApprovals();
+  const [showCatchUp, setShowCatchUp] = useState(false);
+  const catchUp = useCatchUp();
   const [showMission, setShowMission] = useState(false);
   const mission = useMissions(current);
   const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
@@ -5568,6 +5571,7 @@ export default function App() {
   const paletteCommands = useMemo(() => [
     { id: "new-conv", name: "New Conversation", hint: "Start a fresh topic", run: () => { newConversation(); } },
     { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
+    { id: "catch-up", name: "Catch Me Up", hint: "What finished, failed and changed in the last 24 hours, from saved records", run: () => { inbox.refresh(); setShowCatchUp(true); } },
     { id: "mission", name: "Mission", hint: "Give the council one job, with a checked end, a report and undo", run: () => { if (current) setShowMission(true); } },
     { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
@@ -5706,6 +5710,7 @@ export default function App() {
         >
           Search conversations
         </button>
+        <CatchUpButton offer={catchUp.offer} onOpen={() => { inbox.refresh(); setShowCatchUp(true); }} onDismiss={catchUp.dismiss} />
         <ApprovalInboxButton total={inbox.waiting?.total ?? 0} onOpen={() => { inbox.refresh(); setShowInbox(true); }} />
         <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
@@ -8034,6 +8039,12 @@ export default function App() {
       {showInbox && (
         <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}
           onShow={(conversation, event) => { setShowInbox(false); openSearchResult(conversation, event); }} onClose={() => setShowInbox(false)} />
+      )}
+      {showCatchUp && (
+        <CatchUpPanel offer={catchUp.offer} waiting={inbox.waiting?.total ?? 0} agents={agents}
+          onShow={(conversation, event) => { setShowCatchUp(false); catchUp.dismiss(); openSearchResult(conversation, event); }}
+          onWaiting={() => { setShowCatchUp(false); catchUp.dismiss(); inbox.refresh(); setShowInbox(true); }}
+          onClose={() => { setShowCatchUp(false); catchUp.dismiss(); }} />
       )}
       {showMission && current && (
         <MissionPanel key={current} conversation={current} missions={mission.missions} failed={mission.failed} agents={agents}

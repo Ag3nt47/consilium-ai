@@ -22,6 +22,7 @@ import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search
 import type { ScorecardFacts, ScorecardReport } from "./scorecard-figures.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { TREX_PROMPT, TREX_TASKS, TREX_TITLE, trexScript } from "./demo-trex-script.ts";
+import type { CatchUp } from "./catch-up.mjs";
 import type { Mission, MissionReport, MissionUndone } from "./mission.mjs";
 
 const params = new URLSearchParams(location.search);
@@ -1077,6 +1078,19 @@ export const demoApi = {
     const mission = demoMissions.find((item) => item.id === id);
     if (mission) Object.assign(mission, { undone, can_undo: false });
     return undone;
+  },
+  catchUpSince: async (since: number): Promise<CatchUp> => {
+    const chat = listedConversations()[0];
+    const said = [...loadedEvents, ...liveSaid].filter((event) => event.sender !== "human" && event.kind === "message");
+    const last = said[said.length - 1];
+    return {
+      since, until: Date.now(), more: 0, tasks: ["Draft the landing page"], tasks_total: 1, unread: 0,
+      chats: chat && last ? [{
+        conversation: chat.id, title: chat.title, latest: last.ts, replies: said.length, by: [...new Set(said.map((event) => event.sender))],
+        missions: [], commands: 3, failed: ["npm run lint"], failed_total: 1, cut_off: [], errors: 0,
+        newest: { event: last.id, sender: last.sender, text: last.text.split("\n")[0].slice(0, 160) },
+      }] : [],
+    };
   },
   waitingApprovals: async () => {
     const said = [...loadedEvents, ...liveSaid];
