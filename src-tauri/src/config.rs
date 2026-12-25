@@ -108,6 +108,15 @@ pub struct Council {
     /// by default: it has not been measured whether a given model works better with it.
     #[serde(default)]
     pub local_shaped_replies: bool,
+    /// Find messages by what they are about, with an embedding model on this computer (see
+    /// `meaning`). Off unless the person turns it on, and it does nothing until they also choose
+    /// a model. The address is checked again wherever it is used: this file can be edited.
+    #[serde(default)]
+    pub meaning_search: bool,
+    #[serde(default)]
+    pub meaning_server: String,
+    #[serde(default)]
+    pub meaning_model: String,
     /// Keep a line for every turn a cloud AI takes with how long it took and how it ended, for
     /// the scorecard (see `cloud_turn_log`). On by default, including for existing installs; the
     /// log stays on this computer.
@@ -159,6 +168,9 @@ impl Default for Council {
             handover_log: false,
             local_work_log: true,
             local_shaped_replies: false,
+            meaning_search: false,
+            meaning_server: String::new(),
+            meaning_model: String::new(),
             cloud_turn_log: true,
         }
     }
@@ -436,6 +448,25 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.local_shaped_replies = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_meaning_search(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.meaning_search = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_meaning_model(&self, server: &str, model: &str) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.meaning_server = server.to_string();
+        next.meaning_model = model.to_string();
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

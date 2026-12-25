@@ -84,6 +84,13 @@ impl Registry {
         self.inner.lock().unwrap().busy.contains_key(id)
     }
 
+    /// Whether an answer is using any of the models `which` picks out.
+    pub fn any_busy(&self, which: impl Fn(&str) -> bool) -> bool {
+        // `which` looks things up under locks of its own, so this one is let go first.
+        let ids: Vec<String> = self.inner.lock().unwrap().busy.keys().cloned().collect();
+        ids.iter().any(|id| which(id))
+    }
+
     pub fn busy(&self, id: &str) -> Busy<'_> {
         *self.inner.lock().unwrap().busy.entry(id.to_string()).or_default() += 1;
         Busy { registry: self, id: id.to_string() }
@@ -125,6 +132,7 @@ mod busy_count_tests {
         registry.claim("local");
         let first = registry.busy("local");
         let second = registry.busy("local");
+        assert!(registry.any_busy(|id| id == "local") && !registry.any_busy(|id| id == "cloud"));
         drop(first);
         assert!(registry.release_idle().is_empty(), "one guard is still held");
         drop(second);

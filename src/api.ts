@@ -7,6 +7,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
 import type { SearchOutcome } from "./conversation-search.mjs";
+import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
 import type { ScorecardReport } from "./scorecard-figures.mjs";
 import type { HarnessView } from "./app-harness.mjs";
@@ -425,6 +426,8 @@ export interface Council {
   local_work_log?: boolean;
   /** A local model's server is asked to hold its replies to a fixed shape (off unless turned on). */
   local_shaped_replies?: boolean;
+  /** Messages are also found by what they are about, with a model on this computer (off unless turned on). */
+  meaning_search?: boolean;
   /** How long each cloud AI's turn took is logged on this computer, for the scorecard (on unless turned off). */
   cloud_turn_log?: boolean;
 }
@@ -998,6 +1001,18 @@ const appApi = {
   list: () => invoke<Conversation[]>("list_conversations"),
   /** Messages on this computer that hold every word of the query, grouped by conversation. */
   searchConversations: (query: string) => invoke<SearchOutcome>("search_conversations", { query }),
+  /** Messages about what the query is about. Asks the chosen model on this computer; nothing with the switch off. */
+  searchByMeaning: (query: string) => invoke<MeaningFound>("search_by_meaning", { query }),
+  meaningStatus: () => invoke<MeaningStatus>("meaning_status"),
+  setMeaningSearch: (on: boolean) => invoke<void>("set_meaning_search", { on }),
+  /** Models on this computer that could be used for it. Reads lists only. */
+  findMeaningModels: () => invoke<MeaningModel[]>("find_meaning_models"),
+  /** Tries the model with a short test text first; fails with a reason when it cannot be used. */
+  chooseMeaningModel: (server: string, model: string) => invoke<MeaningStatus>("choose_meaning_model", { server, model }),
+  /** Until it is continued or Consilium restarts. */
+  pauseMeaningIndex: (paused: boolean) => invoke<void>("pause_meaning_index", { paused }),
+  /** Deletes the index and turns the switch off. Call only after the human confirmed it. */
+  deleteMeaningIndex: () => invoke<void>("delete_meaning_index"),
   create: () => invoke<Conversation>("new_conversation"),
   load: (id: string) => invoke<ChatEvent[]>("load_conversation", { id }),
   /** Token totals for one conversation and across all conversations since local midnight. */

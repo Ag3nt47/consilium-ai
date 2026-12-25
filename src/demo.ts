@@ -6,6 +6,7 @@
 // `step` (0-5) picks a moment in the scripted conversation; `setup=1` shows the first-run setup
 // state; `settings=1` opens Settings; `long=5000` puts that many invented earlier messages in
 // front of the script, to check a conversation the size a council reaches after days of work.
+// `meaning=1` has Search by meaning switched on with a model, `meaning=none` without one.
 // `stream=400` then delivers an invented message every 400 ms, as a busy council would, to check
 // arrivals, following and the working indicators under load; `window.__consiliumDemo` delivers
 // one message, turn or activity update on request.
@@ -15,6 +16,7 @@ import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallStatus, McpCallView, McpDraft, McpServer, McpView } from "./mcp.mjs";
 import { searchLoaded } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
+import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
 import type { ScorecardFacts, ScorecardReport } from "./scorecard-figures.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { TREX_PROMPT, TREX_TASKS, TREX_TITLE, trexScript } from "./demo-trex-script.ts";
@@ -564,6 +566,49 @@ function listedConversations() {
   }));
 }
 
+// Search by meaning, with an invented model and index. `meaning=1` starts it switched on with a
+// model; `meaning=none` starts it on with no model installed. The index fills as it is looked at.
+const DEMO_MEANING_TOTAL = 1840;
+const demoMeaning = {
+  on: params.has("meaning"),
+  server: params.get("meaning") === "1" ? "http://127.0.0.1:11434" : "",
+  model: params.get("meaning") === "1" ? "nomic-embed-text:latest" : "",
+  indexed: params.get("meaning") === "1" ? 1210 : 0,
+  paused: false,
+};
+const demoMeaningModels: MeaningModel[] = params.get("meaning") === "none" ? [] : [
+  { server: "http://127.0.0.1:11434", program: "Ollama", model: "nomic-embed-text:latest", known: true },
+  { server: "http://127.0.0.1:1234", program: "LM Studio", model: "text-embedding-bge-m3", known: true },
+  { server: "http://127.0.0.1:8080", program: "http://127.0.0.1:8080", model: "model.gguf", known: false },
+];
+
+function demoMeaningStatus(): MeaningStatus {
+  const { on, server, model, paused } = demoMeaning;
+  if (on && model && !paused) demoMeaning.indexed = Math.min(DEMO_MEANING_TOTAL, demoMeaning.indexed + 45);
+  const indexed = demoMeaning.indexed;
+  const phase = !on ? "off" : !model ? "no_model" : paused ? "paused" : indexed < DEMO_MEANING_TOTAL ? "indexing" : "ready";
+  return { on, server, model, phase, note: "", indexed, total: on && model ? DEMO_MEANING_TOTAL : 0, left_out: 0, skipped: 0, bytes: indexed * 1100, cap_bytes: 64 * 1024 * 1024 };
+}
+
+/** There is no model in a browser: words that belong together stand in for one. */
+function demoSearchByMeaning(query: string): MeaningFound {
+  const topics = [
+    ["slow", "speed", "fast", "latency", "performance", "p95", "requests"], ["store", "keep", "cache", "cdn", "redis", "hit rate"],
+    ["map", "hike", "trail", "route", "gps", "summit"], ["money", "price", "cost", "budget", "invoice"],
+  ];
+  const about = topics.filter((words) => words.some((word) => query.toLowerCase().includes(word)));
+  const chat = listedConversations()[0];
+  const near = (text: string) => about.flat().filter((word) => text.toLowerCase().includes(word)).length;
+  const hits = !demoMeaning.on || !demoMeaning.model || !chat ? [] : loadedEvents
+    .filter((event) => event.kind === "message" && near(event.text) > 0)
+    .sort((a, b) => near(b.text) - near(a.text))
+    .map((event) => ({
+      conversation: chat.id, title: chat.title, event: event.id, sender: event.sender, ts: event.ts,
+      snippet: event.text.replace(/\s+/g, " ").slice(0, 180) + (event.text.length > 180 ? "…" : ""),
+    }));
+  return { hits, status: demoMeaningStatus(), problem: null };
+}
+
 let demoDisplays = [
   { id: "demo-tv", name: "Living room TV", kind: "tv", host: "192.168.1.50", method: "moonlight" },
 ];
@@ -704,6 +749,7 @@ function demoCouncil(): Council {
     members: isBuild ? ALL : ["gpt", "claude"],
     access: {},
     default_workspace: "/projects",
+    meaning_search: demoMeaning.on,
     default_access: "edit",
     cloud_turn_log: demoCloudTurnLogOn,
     ...demoLocalAiPreferences,
@@ -970,6 +1016,20 @@ export const demoApi = {
   },
   usage: async () => Object.fromEntries(activeAgents.flatMap((a) => (a.usage ? [[a.id, a.usage]] : []))),
   list: async () => listedConversations(),
+  meaningStatus: async () => demoMeaningStatus(),
+  setMeaningSearch: async (on: boolean) => { demoMeaning.on = on; },
+  findMeaningModels: async (): Promise<MeaningModel[]> => demoMeaningModels,
+  chooseMeaningModel: async (server: string, model: string) => {
+    await new Promise((resolve) => window.setTimeout(resolve, 600));
+    if (!/^https?:\/\/(127\.|localhost|\[::1\])/.test(server)) {
+      throw new Error("Search by meaning only uses a model on this computer: the address must start with http://127.0.0.1, http://[::1] or http://localhost.");
+    }
+    Object.assign(demoMeaning, { server, model, indexed: 0, paused: false });
+    return demoMeaningStatus();
+  },
+  pauseMeaningIndex: async (paused: boolean) => { demoMeaning.paused = paused; },
+  deleteMeaningIndex: async () => { Object.assign(demoMeaning, { on: false, indexed: 0 }); },
+  searchByMeaning: async (query: string) => demoSearchByMeaning(query),
   searchConversations: async (query: string) =>
     searchLoaded(listedConversations(), (id) => (id === listedConversations()[0]?.id ? loadedEvents : []), query),
   create: async () => (isBuild ? buildConversations[0] : conversations[0]),

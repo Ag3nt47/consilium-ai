@@ -77,6 +77,7 @@ import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
+import { MeaningSearchSettings } from "./MeaningSearch";
 import { ScorecardButton } from "./Scorecard";
 import { RuleBooks } from "./RuleBooks";
 import { ProcessInventoryView } from "./ProcessInventoryView";
@@ -7108,6 +7109,11 @@ export default function App() {
             <LocalShapedRepliesSwitch
               on={council?.local_shaped_replies ?? false}
               onSaved={(on) => setCouncil((c) => (c ? { ...c, local_shaped_replies: on } : c))}
+              onError={setError}
+            />
+            <MeaningSearchSettings
+              on={council?.meaning_search ?? false}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, meaning_search: on } : c))}
               onError={setError}
             />
             <div className="section-label">Rule books</div>

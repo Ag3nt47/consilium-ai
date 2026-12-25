@@ -777,6 +777,7 @@ impl Store {
         if let Some(path) = self.handoff_path(id) {
             let _ = fs::remove_file(path);
         }
+        crate::meaning::deleted_something();
         Ok(())
     }
 
@@ -887,7 +888,7 @@ impl Store {
         Ok(events)
     }
 
-    fn retracted_path(&self, id: &str) -> PathBuf {
+    pub(crate) fn retracted_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.retracted.json"))
     }
 
@@ -932,6 +933,7 @@ impl Store {
         retracted.insert(event.id.clone());
         let bytes = serde_json::to_vec(&retracted).map_err(|error| error.to_string())?;
         write_atomic(&self.retracted_path(id), &bytes).map_err(|error| error.to_string())?;
+        crate::meaning::deleted_something();
         Ok(event)
     }
 
