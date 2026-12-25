@@ -11,6 +11,7 @@
 //!   project folder whatever access level is set.
 
 use crate::store::TokenUsage;
+use crate::web_answer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -217,10 +218,10 @@ async fn models(name: &str, provider: &Provider, key: &str) -> Result<Vec<String
         .await
         .map_err(|e| format!("{name}: couldn't reach {}: {}", provider.base_url, e.without_url()))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(http_error(name, status, &body));
+        return Err(http_error(name, status, &web_answer::refusal(resp).await));
     }
+    let body = web_answer::text(resp).await.map_err(|why| format!("{name}: {why}"))?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| format!("{name}: unreadable model list"))?;
     Ok(v["data"]
         .as_array()
@@ -572,14 +573,14 @@ pub async fn local_window(provider: &Provider) -> Option<usize> {
     let client = client().ok()?;
     let ask = |path: &str| client.get(format!("{root}{path}")).timeout(Duration::from_secs(3)).send();
     if let Ok(resp) = ask("/props").await {
-        if let Ok(v) = resp.json::<serde_json::Value>().await {
+        if let Ok(v) = web_answer::json::<serde_json::Value>(resp).await {
             let n = v.pointer("/default_generation_settings/n_ctx").or_else(|| v.get("n_ctx")).and_then(|n| n.as_u64());
             if let Some(n) = n.and_then(|n| usize::try_from(n).ok()).filter(|n| *n >= 512) {
                 return Some(n);
             }
         }
     }
-    let ps: serde_json::Value = ask("/api/ps").await.ok()?.json().await.ok()?;
+    let ps: serde_json::Value = web_answer::json(ask("/api/ps").await.ok()?).await.ok()?;
     ollama_window(&ps, provider.prefer.first().copied().unwrap_or_default())
 }
 

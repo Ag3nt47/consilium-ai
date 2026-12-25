@@ -5,6 +5,7 @@
 //! reply decoded) is the code that has always read it. An answer that stops partway is an error,
 //! never a short reply: half a command must not look like a whole one.
 
+use crate::web_answer::{self, Unread};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -14,6 +15,9 @@ use std::time::Duration;
 /// After the last piece some servers send the token counts; one that then neither says it is
 /// done nor hangs up is not waited for longer than this.
 const AFTER_THE_END: Duration = Duration::from_secs(3);
+/// Every word of an answer in pieces comes in some hundred bytes of its own, so more is let through
+/// than of a whole one.
+const MOST_IN_PIECES: usize = 8 * web_answer::MOST;
 
 pub struct Answer {
     pub status: StatusCode,
@@ -69,11 +73,19 @@ pub async fn read(mut response: reqwest::Response) -> Result<Answer, Broken> {
     let status = response.status();
     let in_pieces = response.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|kind| kind.to_str().ok()).is_some_and(|kind| kind.to_ascii_lowercase().starts_with("text/event-stream"));
-    if !status.is_success() || !in_pieces {
-        return Ok(Answer { status, body: response.text().await.unwrap_or_default(), unfinished: false });
+    if !status.is_success() {
+        return Ok(Answer { status, body: web_answer::refusal(response).await, unfinished: false });
+    }
+    if !in_pieces {
+        let body = web_answer::text(response).await.map_err(|why| match why {
+            Unread::Broken(error) => Broken::Connection(error),
+            other => Broken::Said(other.to_string()),
+        })?;
+        return Ok(Answer { status, body, unfinished: false });
     }
     let mut pieces = Pieces::default();
     let mut waiting = Vec::new();
+    let mut received = 0;
     while !pieces.done {
         let chunk = if pieces.ended() {
             match tokio::time::timeout(AFTER_THE_END, response.chunk()).await {
@@ -87,6 +99,10 @@ pub async fn read(mut response: reqwest::Response) -> Result<Answer, Broken> {
                 None => break,
             }
         };
+        received += chunk.len();
+        if received > MOST_IN_PIECES {
+            return Err(Broken::Said(Unread::TooLarge.to_string()));
+        }
         // Cut at line ends only, on the bytes: a chunk may end inside a letter.
         waiting.extend_from_slice(&chunk);
         while let Some(end) = waiting.iter().position(|byte| *byte == b'\n') {

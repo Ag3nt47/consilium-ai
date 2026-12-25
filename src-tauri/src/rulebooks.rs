@@ -966,11 +966,12 @@ pub async fn confirm(entry: &CustomAi, dir: &Path) -> Result<Checked, String> {
         if error.is_timeout() { format!("it did not answer within {} s", CHECK_TIMEOUT.as_secs()) } else { error.without_url().to_string() }
     })?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
+        let text = crate::web_answer::refusal(response).await;
         let detail: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
         return Err(format!("HTTP {}{}", status.as_u16(), if detail.is_empty() { String::new() } else { format!(": {detail}") }));
     }
+    let text = crate::web_answer::text(response).await.map_err(|why| why.to_string())?;
     let reply = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
         .and_then(|value| value["choices"][0]["message"]["content"].as_str().map(str::to_string))

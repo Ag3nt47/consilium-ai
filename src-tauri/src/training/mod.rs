@@ -804,7 +804,7 @@ async fn ask(
 ) -> Result<String, String> {
     let request = async {
         let res = client.post(format!("{OLLAMA_URL}/api/generate")).json(&serde_json::json!({"model":model,"prompt":prompt,"stream":false,"options":{"temperature":0,"seed":1}})).send().await.map_err(err)?.error_for_status().map_err(err)?;
-        let json: serde_json::Value = res.json().await.map_err(err)?;
+        let json: serde_json::Value = crate::web_answer::json(res).await.map_err(err)?;
         Ok(json["response"].as_str().unwrap_or("").to_owned())
     };
     tokio::select! { response = request => response, _ = cancel.cancelled() => Err("Evaluation canceled.".into()) }

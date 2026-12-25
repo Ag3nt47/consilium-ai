@@ -139,6 +139,7 @@ mod toolbox;
 mod transcription;
 mod update;
 mod utf8_pieces;
+mod web_answer;
 #[cfg(unix)]
 mod unix_handoff;
 mod startup_receipt;

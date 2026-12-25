@@ -138,7 +138,7 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         return Err(format!("GitHub tag query returned HTTP {}", ref_resp.status()));
     }
 
-    let ref_json: serde_json::Value = ref_resp.json().await.map_err(|e| format!("parse ref: {e}"))?;
+    let ref_json: serde_json::Value = crate::web_answer::json(ref_resp).await.map_err(|e| format!("parse ref: {e}"))?;
     let obj = ref_json.get("object").ok_or("missing object in ref response")?;
     let obj_type = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let obj_sha = obj.get("sha").and_then(|s| s.as_str()).unwrap_or("");
@@ -153,7 +153,7 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         if !tag_resp.status().is_success() {
             return Err(format!("dereference returned HTTP {}", tag_resp.status()));
         }
-        let tag_json: serde_json::Value = tag_resp.json().await.map_err(|e| format!("parse annotated tag: {e}"))?;
+        let tag_json: serde_json::Value = crate::web_answer::json(tag_resp).await.map_err(|e| format!("parse annotated tag: {e}"))?;
         tag_json.get("object").and_then(|o| o.get("sha")).and_then(|s| s.as_str()).unwrap_or("").to_string()
     } else {
         obj_sha.to_string()
@@ -180,7 +180,7 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         return Err(format!("release fetch returned HTTP {}", rel_resp.status()));
     }
 
-    let rel_json: serde_json::Value = rel_resp.json().await.map_err(|e| format!("parse release: {e}"))?;
+    let rel_json: serde_json::Value = crate::web_answer::json(rel_resp).await.map_err(|e| format!("parse release: {e}"))?;
     let (url, digest) = pick_windows_asset(&rel_json)
         .ok_or_else(|| format!("release {tag} missing Windows -setup.exe asset or digest"))?;
 
