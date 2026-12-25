@@ -44,6 +44,9 @@ const owners = new Map<string, Owner>();
 const sentFences = new Set<string>();
 const answered = new Set<string>();
 const listeners = new Set<() => void>();
+/** Who hears about the person's own cards on the HUD: `receive` answers true for a message that is about one of them. */
+interface CardPort { receive(frame: Record<string, unknown>): boolean; linkChanged(): void }
+let cardPort: CardPort | null = null;
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
 const readRevision = () => revision;
 function changed() {
@@ -66,6 +69,8 @@ const text = (value: unknown) => (typeof value === "string" ? value : "");
 
 /** Something Aurelia said: where the pointer is, what was closed or chosen, or a refusal. */
 function fromAurelia(frame: Record<string, unknown>) {
+  // A card the person put on the HUD is not a scene an AI wrote: its messages are the card's.
+  if (cardPort?.receive(frame)) return;
   const wireId = text(frame.storyline_id) || (frame.type === "ERROR" ? lastSent : "");
   if (!wireId) return;
   const known = noted(wireId);
@@ -108,6 +113,7 @@ function ensureLink(): SceneLink | null {
       // Aurelia's bus and its storylines go together. Once the link drops, nothing sent before
       // can be assumed to be on the HUD still.
       if (status.state !== "ready") for (const known of feedback.values()) { known.sentAt = 0; known.focus = null; }
+      cardPort?.linkChanged();
       changed();
     },
     onMessage: fromAurelia,
@@ -136,6 +142,22 @@ function hand(messages: readonly SceneMessage[], conversation: string, stories: 
 let hubConversation: string | null = null;
 let hubStories = new Map<string, Storyline>();
 let hubCaptionsOnly = false;
+
+// ---------------------------------------------------------------------------------------------
+// The same link, for a card the person puts on the HUD (WidgetCard.tsx). The app holds one
+// socket to Aurelia, so a card's messages go out and come back through here too.
+
+export const aureliaLink = {
+  /** Whether Aurelia's bus has greeted Consilium. False in a browser, where there is no bus. */
+  ready: () => linkStatus.state === "ready",
+  /** Whether a HUD is plugged into the bus to draw what is sent. */
+  hudOpen: () => linkStatus.hud,
+  /** Sends one message. False when there is no greeted link; nothing is kept for later. */
+  send: (message: object) => linkStatus.state === "ready" && link !== null && link.send(message),
+  /** Whether Consilium is reading replies aloud in `conversation`, so Aurelia should only caption. */
+  captionsOnly: (conversation: string) => conversation === hubConversation && hubCaptionsOnly,
+  attach(port: CardPort) { cardPort = port; },
+};
 
 /**
  * Called once by the app. Keeps the link to Aurelia up, hands it each scene as its message

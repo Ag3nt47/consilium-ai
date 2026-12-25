@@ -601,7 +601,8 @@ test("a widget is drawn from its data, never from markup the writer sent", () =>
   assert.match(card, /if \(!parsed\.ok\) return <WidgetFallback/);
   const app = read("../src/App.tsx");
   assert.match(app, /if \(fence\.closed && isWidgetLanguage\(fence\.lang\)\) return <WidgetCard/, "only a closed fence is drawn, so a half-written one stays text");
-  assert.match(app, /api\.send\(current, actionLine\(action\), to, 1\)/, "an action leaves as one typed line");
+  // `conversation` is the card's own: the open one, or the one an answer on the Aurelia HUD is for.
+  assert.match(app, /api\.send\(conversation, actionLine\(action\), to, 1\)/, "an action leaves as one typed line");
   const css = read("../src/genui.css");
   for (const token of ["--panel", "--border", "--accent", "--text", "--muted", "--danger"]) assert.ok(css.includes(`var(${token})`), `the shell uses ${token}`);
 });

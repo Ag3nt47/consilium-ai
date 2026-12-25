@@ -1,0 +1,15 @@
+{
+  "type": "USER_ACTION",
+  "storyline_id": "story_cache_change",
+  "source_window": "card_window",
+  "action_id": "submit",
+  "version": 1,
+  "payload": {
+    "values": {
+      "day": "Tomorrow",
+      "hour": 22,
+      "notify": true,
+      "reason": "Quiet hour.\nNobody is deploying."
+    }
+  }
+}

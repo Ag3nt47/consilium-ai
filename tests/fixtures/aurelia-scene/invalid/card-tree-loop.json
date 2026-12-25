@@ -1,0 +1,25 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "tree",
+      "title": "A card",
+      "payload": {
+        "nodes": [
+          {
+            "id": "a",
+            "label": "A",
+            "parent": "b"
+          },
+          {
+            "id": "b",
+            "label": "B",
+            "parent": "a"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,301 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_search_plan",
+  "phase": "CHAIN",
+  "ttl_seconds": null,
+  "title": "Search rewrite: where it stands",
+  "anchor": {
+    "mode": "screen",
+    "screen_coords": [
+      960,
+      500
+    ]
+  },
+  "windows": [
+    {
+      "id": "card_board",
+      "component": "kanban",
+      "title": "Board",
+      "slot": "primary_left",
+      "severity": "info",
+      "payload": {
+        "columns": [
+          {
+            "id": "todo",
+            "title": "To do",
+            "cards": [
+              {
+                "id": "synonyms",
+                "title": "Synonym dictionary",
+                "owner": "Noor",
+                "tag": "relevance"
+              },
+              {
+                "id": "typos",
+                "title": "Typo tolerance for short queries",
+                "note": "needs the new tokenizer",
+                "owner": "Sam"
+              }
+            ]
+          },
+          {
+            "id": "doing",
+            "title": "In progress",
+            "cards": [
+              {
+                "id": "tokenizer",
+                "title": "New tokenizer",
+                "owner": "Ada",
+                "tag": "core",
+                "note": "CJK still splits wrongly"
+              },
+              {
+                "id": "ranking",
+                "title": "Ranking by recency",
+                "owner": "Noor"
+              }
+            ]
+          },
+          {
+            "id": "review",
+            "title": "In review",
+            "cards": []
+          },
+          {
+            "id": "done",
+            "title": "Done",
+            "cards": [
+              {
+                "id": "index",
+                "title": "Index format v2",
+                "owner": "Ada",
+                "tag": "core"
+              },
+              {
+                "id": "bench",
+                "title": "Benchmark harness",
+                "owner": "Sam"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_tasks",
+      "component": "tree",
+      "title": "Tasks",
+      "slot": "secondary_right",
+      "severity": "warning",
+      "payload": {
+        "nodes": [
+          {
+            "id": "rewrite",
+            "label": "Search rewrite",
+            "status": "running",
+            "owner": "Ada"
+          },
+          {
+            "id": "index",
+            "label": "Index format v2",
+            "parent": "rewrite",
+            "status": "done",
+            "owner": "Ada"
+          },
+          {
+            "id": "tokenizer",
+            "label": "New tokenizer",
+            "parent": "rewrite",
+            "status": "running",
+            "owner": "Ada",
+            "note": "latin done, CJK open"
+          },
+          {
+            "id": "cjk",
+            "label": "CJK word breaks",
+            "parent": "tokenizer",
+            "status": "blocked",
+            "note": "waiting for the dictionary licence"
+          },
+          {
+            "id": "typos",
+            "label": "Typo tolerance",
+            "parent": "tokenizer",
+            "status": "queued",
+            "owner": "Sam"
+          },
+          {
+            "id": "ranking",
+            "label": "Ranking by recency",
+            "parent": "rewrite",
+            "status": "paused",
+            "owner": "Noor"
+          },
+          {
+            "id": "bench",
+            "label": "Benchmark harness",
+            "parent": "rewrite",
+            "status": "done",
+            "owner": "Sam"
+          },
+          {
+            "id": "legacy",
+            "label": "Port the legacy filters",
+            "parent": "rewrite",
+            "status": "failed",
+            "note": "two filters have no equivalent"
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_checks",
+      "component": "matrix",
+      "title": "Checks by platform",
+      "slot": "float_anchor",
+      "severity": "warning",
+      "payload": {
+        "columns": [
+          "Linux",
+          "macOS",
+          "Windows",
+          "Mobile"
+        ],
+        "rows": [
+          {
+            "label": "Index format v2",
+            "cells": [
+              "pass",
+              "pass",
+              "pass",
+              "pass"
+            ]
+          },
+          {
+            "label": "New tokenizer",
+            "cells": [
+              "pass",
+              {
+                "state": "warn",
+                "text": "slow"
+              },
+              {
+                "state": "fail",
+                "text": "2 failed"
+              },
+              "running"
+            ]
+          },
+          {
+            "label": "Ranking by recency",
+            "cells": [
+              "pass",
+              "pass",
+              "skip",
+              "none"
+            ]
+          },
+          {
+            "label": "Legacy filters",
+            "cells": [
+              {
+                "state": "fail",
+                "text": "5 failed"
+              },
+              "fail",
+              "fail",
+              "skip"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_dates",
+      "component": "schedule",
+      "title": "Dates",
+      "slot": "bottom_strip",
+      "severity": "info",
+      "payload": {
+        "items": [
+          {
+            "id": "index",
+            "label": "Index format v2",
+            "start": "2026-03-02",
+            "end": "2026-03-20",
+            "owner": "Ada",
+            "status": "done"
+          },
+          {
+            "id": "tokenizer",
+            "label": "New tokenizer",
+            "start": "2026-03-16",
+            "end": "2026-04-24",
+            "owner": "Ada",
+            "status": "running"
+          },
+          {
+            "id": "ranking",
+            "label": "Ranking by recency",
+            "start": "2026-04-06",
+            "end": "2026-04-30",
+            "owner": "Noor",
+            "status": "paused"
+          },
+          {
+            "id": "typos",
+            "label": "Typo tolerance",
+            "start": "2026-04-27",
+            "end": "2026-05-15",
+            "owner": "Sam",
+            "status": "queued"
+          },
+          {
+            "id": "beta",
+            "label": "Beta opens",
+            "start": "2026-05-18",
+            "status": "queued",
+            "milestone": true
+          },
+          {
+            "id": "legacy",
+            "label": "Legacy filters",
+            "start": "2026-03-23",
+            "end": "2026-04-10",
+            "status": "failed"
+          }
+        ]
+      }
+    }
+  ],
+  "links": [
+    {
+      "from_window": "card_board",
+      "from_key": "tokenizer",
+      "to_window": "card_tasks",
+      "to_key": "tokenizer",
+      "relation": "SAME_ENTITY"
+    },
+    {
+      "from_window": "card_tasks",
+      "from_key": "tokenizer",
+      "to_window": "card_dates",
+      "to_key": "tokenizer",
+      "relation": "SAME_ENTITY"
+    },
+    {
+      "from_window": "card_checks",
+      "from_key": "New tokenizer",
+      "to_window": "card_tasks",
+      "to_key": "tokenizer",
+      "relation": "CAUSAL_SUSPECT"
+    },
+    {
+      "from_window": "card_board",
+      "from_key": "typos",
+      "to_window": "card_dates",
+      "to_key": "typos",
+      "relation": "SAME_ENTITY"
+    }
+  ]
+}

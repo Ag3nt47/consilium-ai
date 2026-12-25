@@ -1,0 +1,145 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_from_consilium_2",
+  "ttl_seconds": null,
+  "title": "Consilium's cards, as its checker emits them",
+  "windows": [
+    {
+      "id": "card_poll",
+      "component": "poll",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "question": "Which store?",
+        "options": [
+          {
+            "id": "mem",
+            "label": "In memory",
+            "note": ""
+          },
+          {
+            "id": "redis",
+            "label": "Redis",
+            "note": ""
+          }
+        ],
+        "multiple": false
+      }
+    },
+    {
+      "id": "card_form",
+      "component": "form",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "intro": "",
+        "submit_label": "Send",
+        "fields": [
+          {
+            "id": "width",
+            "label": "Width (mm)",
+            "kind": "number",
+            "options": [],
+            "value": 205,
+            "placeholder": "",
+            "required": true
+          },
+          {
+            "id": "rim",
+            "label": "Rim",
+            "kind": "select",
+            "options": [
+              "15",
+              "16"
+            ],
+            "value": "15",
+            "placeholder": "",
+            "required": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_diff",
+      "component": "diff",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "subject": "README.md",
+        "changes": [
+          {
+            "id": "c1",
+            "heading": "Intro",
+            "before": "old line",
+            "after": "new line",
+            "note": ""
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_approval",
+      "component": "approval",
+      "title": "A widget",
+      "severity": "critical",
+      "version": 1,
+      "payload": {
+        "action": "Delete the build folder",
+        "risk": "high",
+        "command": "Remove-Item build -Recurse",
+        "details": [],
+        "blast_radius": "",
+        "rollback": "Rebuild takes 8 minutes"
+      }
+    },
+    {
+      "id": "card_timeline",
+      "component": "schedule",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "items": [
+          {
+            "id": "a",
+            "label": "Build",
+            "start": "2026-12-01",
+            "end": "2026-12-05",
+            "owner": "",
+            "status": "running",
+            "milestone": false
+          },
+          {
+            "id": "b",
+            "label": "Ship",
+            "start": "2026-12-08",
+            "end": "2026-12-08",
+            "owner": "",
+            "status": "queued",
+            "milestone": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "card_map",
+      "component": "map_pin",
+      "title": "A widget",
+      "severity": "info",
+      "version": 1,
+      "payload": {
+        "pins": [
+          {
+            "id": "place",
+            "label": "Florida",
+            "lat": 27.8,
+            "lon": -81.7
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,2007 @@
+{
+  "about": "Cards as Consilium's parseWidget emits them. Written by tools/consilium-cards.mjs; do not edit by hand.",
+  "types": [
+    "approval",
+    "chart",
+    "diagram",
+    "diff",
+    "form",
+    "kanban",
+    "map",
+    "matrix",
+    "model",
+    "poll",
+    "stats",
+    "steps",
+    "table",
+    "timeline",
+    "tree"
+  ],
+  "cards": [
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-chart",
+        "type": "chart",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "kind": "line",
+          "categories": null,
+          "series": [
+            {
+              "name": "p50",
+              "points": [
+                {
+                  "x": 1,
+                  "y": 20
+                },
+                {
+                  "x": 2,
+                  "y": 24
+                },
+                {
+                  "x": 3,
+                  "y": 19
+                }
+              ]
+            }
+          ],
+          "xLabel": "",
+          "yLabel": "",
+          "unit": "ms"
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-diff",
+        "type": "diff",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "subject": "README.md",
+          "changes": [
+            {
+              "id": "c1",
+              "heading": "Intro",
+              "before": "old line",
+              "after": "new line",
+              "note": ""
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-approval",
+        "type": "approval",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "action": "Delete the build folder",
+          "risk": "high",
+          "command": "Remove-Item build -Recurse",
+          "details": [],
+          "blastRadius": "",
+          "rollback": "Rebuild takes 8 minutes"
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-tree",
+        "type": "tree",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "nodes": [
+            {
+              "id": "root",
+              "label": "Release",
+              "parent": null,
+              "owner": "",
+              "status": "queued",
+              "note": ""
+            },
+            {
+              "id": "a",
+              "label": "Build",
+              "parent": "root",
+              "owner": "Ada",
+              "status": "running",
+              "note": ""
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-diagram",
+        "type": "diagram",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "language": "mermaid",
+          "code": "graph TD; A-->B",
+          "caption": ""
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-model",
+        "type": "model",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "units": "mm",
+          "note": "",
+          "parts": [
+            {
+              "id": "part-1",
+              "name": "Tire",
+              "parent": null,
+              "scenery": false,
+              "shape": "lathe",
+              "profile": [
+                [
+                  2,
+                  0
+                ],
+                [
+                  3,
+                  0.5
+                ],
+                [
+                  3,
+                  1.5
+                ],
+                [
+                  2,
+                  2
+                ]
+              ],
+              "position": [
+                0,
+                0,
+                0
+              ],
+              "rotation": [
+                0,
+                0,
+                0
+              ],
+              "offset": [
+                0,
+                0,
+                0
+              ],
+              "scale": [
+                1,
+                1,
+                1
+              ],
+              "color": "#222222",
+              "color2": "",
+              "pattern": "none",
+              "patternScale": 4,
+              "roughness": 0.6,
+              "metalness": 0.08
+            },
+            {
+              "id": "part-2",
+              "name": "Part 2",
+              "parent": null,
+              "scenery": false,
+              "shape": "box",
+              "size": [
+                1,
+                2,
+                3
+              ],
+              "position": [
+                0,
+                1,
+                0
+              ],
+              "rotation": [
+                0,
+                45,
+                0
+              ],
+              "offset": [
+                0,
+                0,
+                0
+              ],
+              "scale": [
+                1,
+                1,
+                1
+              ],
+              "color": "",
+              "color2": "",
+              "pattern": "none",
+              "patternScale": 4,
+              "roughness": 0.6,
+              "metalness": 0.08
+            }
+          ],
+          "detail": "high",
+          "shading": "smooth",
+          "ground": false,
+          "style": "realistic",
+          "scene": null,
+          "camera": null,
+          "animations": [],
+          "sounds": [],
+          "music": null
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-map",
+        "type": "map",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "latitude": 27.8,
+          "longitude": -81.7,
+          "zoom": 6,
+          "label": "Florida"
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-table",
+        "type": "table",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "columns": [
+            "Endpoint",
+            "p95 ms"
+          ],
+          "rows": [
+            [
+              "/thumb",
+              61
+            ],
+            [
+              "/render",
+              480
+            ]
+          ],
+          "caption": ""
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-kanban",
+        "type": "kanban",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "columns": [
+            {
+              "id": "todo",
+              "title": "To do",
+              "cards": [
+                {
+                  "id": "c1",
+                  "title": "Fix the cache key",
+                  "owner": "Ada",
+                  "note": "",
+                  "tag": ""
+                }
+              ]
+            },
+            {
+              "id": "done",
+              "title": "Done",
+              "cards": []
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-timeline",
+        "type": "timeline",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "items": [
+            {
+              "id": "a",
+              "label": "Build",
+              "start": "2026-12-01",
+              "end": "2026-12-05",
+              "owner": "",
+              "status": "running",
+              "milestone": false
+            },
+            {
+              "id": "b",
+              "label": "Ship",
+              "start": "2026-12-08",
+              "end": "2026-12-08",
+              "owner": "",
+              "status": "queued",
+              "milestone": true
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-matrix",
+        "type": "matrix",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "columns": [
+            "Windows",
+            "Mac"
+          ],
+          "rows": [
+            {
+              "label": "Rust core",
+              "cells": [
+                {
+                  "state": "pass",
+                  "text": ""
+                },
+                {
+                  "state": "fail",
+                  "text": "2"
+                }
+              ]
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-stats",
+        "type": "stats",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "items": [
+            {
+              "label": "CPU",
+              "value": 42,
+              "unit": "%",
+              "percent": 42,
+              "state": "ok",
+              "note": ""
+            },
+            {
+              "label": "Failures",
+              "value": 3,
+              "unit": "",
+              "percent": null,
+              "state": "none",
+              "note": ""
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-poll",
+        "type": "poll",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "question": "Which store?",
+          "options": [
+            {
+              "id": "mem",
+              "label": "In memory",
+              "note": ""
+            },
+            {
+              "id": "redis",
+              "label": "Redis",
+              "note": ""
+            }
+          ],
+          "multiple": false
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-form",
+        "type": "form",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "intro": "",
+          "submit": "Send",
+          "fields": [
+            {
+              "id": "width",
+              "label": "Width (mm)",
+              "kind": "number",
+              "options": [],
+              "value": 205,
+              "placeholder": "",
+              "required": true
+            },
+            {
+              "id": "rim",
+              "label": "Rim",
+              "kind": "select",
+              "options": [
+                "15",
+                "16"
+              ],
+              "value": "15",
+              "placeholder": "",
+              "required": false
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "tests/genui.test.mjs",
+      "card": {
+        "id": "good-steps",
+        "type": "steps",
+        "version": 1,
+        "title": "A widget",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "steps": [
+            {
+              "id": "a",
+              "title": "Install",
+              "state": "done",
+              "command": "npm ci",
+              "output": "",
+              "seconds": null
+            },
+            {
+              "id": "b",
+              "title": "Build",
+              "state": "failed",
+              "command": "",
+              "output": "error TS2339",
+              "seconds": null
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "docs/GENERATIVE_WIDGETS.md",
+      "card": {
+        "id": "deploy-gate",
+        "type": "approval",
+        "version": 1,
+        "title": "Deploy to staging",
+        "state": "ready",
+        "run": "task-5034",
+        "theme": "app",
+        "data": {
+          "action": "Push build 0.3.91 to the staging server",
+          "risk": "medium",
+          "command": "",
+          "details": [],
+          "blastRadius": "",
+          "rollback": ""
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "docs/GENERATIVE_WIDGETS.md",
+      "card": {
+        "id": "leg",
+        "type": "model",
+        "version": 1,
+        "title": "A leg that walks",
+        "state": "ready",
+        "run": "task-7",
+        "theme": "app",
+        "data": {
+          "units": "m",
+          "note": "",
+          "parts": [
+            {
+              "id": "thigh",
+              "name": "Thigh",
+              "parent": null,
+              "scenery": false,
+              "shape": "capsule",
+              "radius": 0.12,
+              "height": 0.5,
+              "position": [
+                0,
+                1,
+                0
+              ],
+              "rotation": [
+                0,
+                0,
+                0
+              ],
+              "offset": [
+                0,
+                -0.25,
+                0
+              ],
+              "scale": [
+                1,
+                1,
+                1
+              ],
+              "color": "#4a7a3a",
+              "color2": "#2c4a22",
+              "pattern": "scales",
+              "patternScale": 4,
+              "roughness": 0.6,
+              "metalness": 0.08
+            },
+            {
+              "id": "shin",
+              "name": "Shin",
+              "parent": "thigh",
+              "scenery": false,
+              "shape": "loft",
+              "path": [
+                [
+                  0,
+                  0,
+                  0,
+                  0.1,
+                  0.1
+                ],
+                [
+                  0,
+                  -0.25,
+                  0.02,
+                  0.08,
+                  0.08
+                ],
+                [
+                  0,
+                  -0.5,
+                  0,
+                  0.05,
+                  0.07
+                ]
+              ],
+              "position": [
+                0,
+                -0.5,
+                0
+              ],
+              "rotation": [
+                0,
+                0,
+                0
+              ],
+              "offset": [
+                0,
+                0,
+                0
+              ],
+              "scale": [
+                1,
+                1,
+                1
+              ],
+              "color": "#4a7a3a",
+              "color2": "",
+              "pattern": "none",
+              "patternScale": 4,
+              "roughness": 0.6,
+              "metalness": 0.08
+            }
+          ],
+          "detail": "high",
+          "shading": "smooth",
+          "ground": true,
+          "style": "realistic",
+          "scene": null,
+          "camera": null,
+          "animations": [
+            {
+              "id": "walk",
+              "name": "Walk",
+              "duration": 1,
+              "loop": true,
+              "tracks": [
+                {
+                  "part": "thigh",
+                  "rotation": [
+                    [
+                      0,
+                      -25,
+                      0,
+                      0
+                    ],
+                    [
+                      0.5,
+                      25,
+                      0,
+                      0
+                    ],
+                    [
+                      1,
+                      -25,
+                      0,
+                      0
+                    ]
+                  ],
+                  "position": null
+                },
+                {
+                  "part": "shin",
+                  "rotation": [
+                    [
+                      0,
+                      0,
+                      0,
+                      0
+                    ],
+                    [
+                      0.25,
+                      40,
+                      0,
+                      0
+                    ],
+                    [
+                      0.5,
+                      0,
+                      0,
+                      0
+                    ]
+                  ],
+                  "position": null
+                }
+              ],
+              "events": [
+                {
+                  "at": 0.5,
+                  "sound": "step"
+                }
+              ]
+            }
+          ],
+          "sounds": [
+            {
+              "id": "step",
+              "name": "Step",
+              "duration": 0.2,
+              "layers": [
+                {
+                  "wave": "noise",
+                  "from": 300,
+                  "to": 80,
+                  "start": 0,
+                  "length": 0.2,
+                  "volume": 0.5,
+                  "attack": 0.01,
+                  "release": 0.1,
+                  "filter": {
+                    "type": "lowpass",
+                    "from": 900,
+                    "to": 200
+                  },
+                  "vibrato": null
+                }
+              ]
+            }
+          ],
+          "music": {
+            "name": "",
+            "tempo": 100,
+            "beats": 4,
+            "volume": 0.5,
+            "tracks": [
+              {
+                "wave": "square",
+                "volume": 0.4,
+                "notes": [
+                  {
+                    "beat": 0,
+                    "midi": 40,
+                    "beats": 1
+                  },
+                  {
+                    "beat": 1,
+                    "midi": 43,
+                    "beats": 1
+                  },
+                  {
+                    "beat": 2,
+                    "midi": 45,
+                    "beats": 2
+                  }
+                ]
+              },
+              {
+                "wave": "kick",
+                "volume": 0.4,
+                "notes": [
+                  {
+                    "beat": 0,
+                    "midi": 0,
+                    "beats": 0.25
+                  },
+                  {
+                    "beat": 2,
+                    "midi": 0,
+                    "beats": 0.25
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo.ts",
+      "card": {
+        "id": "climb",
+        "type": "chart",
+        "version": 1,
+        "title": "Ridgeline Loop: the climb",
+        "state": "ready",
+        "run": "ridgeline",
+        "theme": "app",
+        "data": {
+          "kind": "area",
+          "categories": null,
+          "series": [
+            {
+              "name": "Height above sea level",
+              "points": [
+                {
+                  "x": 0,
+                  "y": 1180
+                },
+                {
+                  "x": 0.3,
+                  "y": 1200
+                },
+                {
+                  "x": 0.6,
+                  "y": 1234
+                },
+                {
+                  "x": 0.9,
+                  "y": 1274
+                },
+                {
+                  "x": 1.2,
+                  "y": 1316
+                },
+                {
+                  "x": 1.5,
+                  "y": 1359
+                },
+                {
+                  "x": 1.8,
+                  "y": 1405
+                },
+                {
+                  "x": 2.1,
+                  "y": 1453
+                },
+                {
+                  "x": 2.4,
+                  "y": 1506
+                },
+                {
+                  "x": 2.7,
+                  "y": 1562
+                },
+                {
+                  "x": 3,
+                  "y": 1619
+                },
+                {
+                  "x": 3.3,
+                  "y": 1672
+                },
+                {
+                  "x": 3.6,
+                  "y": 1717
+                },
+                {
+                  "x": 3.9,
+                  "y": 1754
+                },
+                {
+                  "x": 4.2,
+                  "y": 1783
+                },
+                {
+                  "x": 4.5,
+                  "y": 1810
+                },
+                {
+                  "x": 4.8,
+                  "y": 1836
+                },
+                {
+                  "x": 5.1,
+                  "y": 1865
+                },
+                {
+                  "x": 5.4,
+                  "y": 1894
+                },
+                {
+                  "x": 5.7,
+                  "y": 1919
+                },
+                {
+                  "x": 6,
+                  "y": 1934
+                },
+                {
+                  "x": 6.3,
+                  "y": 1937
+                },
+                {
+                  "x": 6.6,
+                  "y": 1927
+                },
+                {
+                  "x": 6.9,
+                  "y": 1908
+                },
+                {
+                  "x": 7.2,
+                  "y": 1884
+                },
+                {
+                  "x": 7.5,
+                  "y": 1861
+                },
+                {
+                  "x": 7.8,
+                  "y": 1839
+                },
+                {
+                  "x": 8.1,
+                  "y": 1818
+                },
+                {
+                  "x": 8.4,
+                  "y": 1793
+                },
+                {
+                  "x": 8.7,
+                  "y": 1760
+                },
+                {
+                  "x": 9,
+                  "y": 1718
+                },
+                {
+                  "x": 9.3,
+                  "y": 1667
+                },
+                {
+                  "x": 9.6,
+                  "y": 1612
+                },
+                {
+                  "x": 9.9,
+                  "y": 1556
+                },
+                {
+                  "x": 10.2,
+                  "y": 1503
+                },
+                {
+                  "x": 10.5,
+                  "y": 1455
+                },
+                {
+                  "x": 10.8,
+                  "y": 1409
+                },
+                {
+                  "x": 11.1,
+                  "y": 1363
+                },
+                {
+                  "x": 11.4,
+                  "y": 1318
+                },
+                {
+                  "x": 11.7,
+                  "y": 1274
+                },
+                {
+                  "x": 12,
+                  "y": 1233
+                },
+                {
+                  "x": 12.3,
+                  "y": 1200
+                },
+                {
+                  "x": 12.6,
+                  "y": 1180
+                }
+              ]
+            }
+          ],
+          "xLabel": "Distance (km)",
+          "yLabel": "Height",
+          "unit": "m"
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo.ts",
+      "card": {
+        "id": "visitors",
+        "type": "chart",
+        "version": 1,
+        "title": "Hikers through the gate each month",
+        "state": "ready",
+        "run": "ridgeline",
+        "theme": "app",
+        "data": {
+          "kind": "bar",
+          "categories": [
+            "Jan",
+            "Feb",
+            "Mar",
+            "Apr",
+            "May",
+            "Jun",
+            "Jul",
+            "Aug",
+            "Sep",
+            "Oct",
+            "Nov",
+            "Dec"
+          ],
+          "series": [
+            {
+              "name": "2025",
+              "points": [
+                {
+                  "x": 0,
+                  "y": 210
+                },
+                {
+                  "x": 1,
+                  "y": 260
+                },
+                {
+                  "x": 2,
+                  "y": 480
+                },
+                {
+                  "x": 3,
+                  "y": 910
+                },
+                {
+                  "x": 4,
+                  "y": 1620
+                },
+                {
+                  "x": 5,
+                  "y": 2380
+                },
+                {
+                  "x": 6,
+                  "y": 3140
+                },
+                {
+                  "x": 7,
+                  "y": 3020
+                },
+                {
+                  "x": 8,
+                  "y": 1890
+                },
+                {
+                  "x": 9,
+                  "y": 1040
+                },
+                {
+                  "x": 10,
+                  "y": 390
+                },
+                {
+                  "x": 11,
+                  "y": 240
+                }
+              ]
+            },
+            {
+              "name": "2026",
+              "points": [
+                {
+                  "x": 0,
+                  "y": 240
+                },
+                {
+                  "x": 1,
+                  "y": 310
+                },
+                {
+                  "x": 2,
+                  "y": 560
+                },
+                {
+                  "x": 3,
+                  "y": 1080
+                },
+                {
+                  "x": 4,
+                  "y": 1840
+                },
+                {
+                  "x": 5,
+                  "y": 2710
+                },
+                {
+                  "x": 6,
+                  "y": 3520
+                },
+                {
+                  "x": 7,
+                  "y": 3390
+                },
+                {
+                  "x": 8,
+                  "y": 2160
+                },
+                {
+                  "x": 9,
+                  "y": 1180
+                },
+                {
+                  "x": 10,
+                  "y": 450
+                },
+                {
+                  "x": 11,
+                  "y": null
+                }
+              ]
+            }
+          ],
+          "xLabel": "",
+          "yLabel": "",
+          "unit": ""
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo.ts",
+      "card": {
+        "id": "pace",
+        "type": "chart",
+        "version": 1,
+        "title": "Pace against slope",
+        "state": "ready",
+        "run": "ridgeline",
+        "theme": "app",
+        "data": {
+          "kind": "scatter",
+          "categories": null,
+          "series": [
+            {
+              "name": "Morning hikes",
+              "points": [
+                {
+                  "x": -13,
+                  "y": 13.6
+                },
+                {
+                  "x": -12,
+                  "y": 14.2
+                },
+                {
+                  "x": -11,
+                  "y": 12
+                },
+                {
+                  "x": -10,
+                  "y": 10.6
+                },
+                {
+                  "x": -9,
+                  "y": 12
+                },
+                {
+                  "x": -8,
+                  "y": 12
+                },
+                {
+                  "x": -7,
+                  "y": 9.8
+                },
+                {
+                  "x": -6,
+                  "y": 9.6
+                },
+                {
+                  "x": -5,
+                  "y": 11.4
+                },
+                {
+                  "x": -4,
+                  "y": 10.7
+                },
+                {
+                  "x": -3,
+                  "y": 8.9
+                },
+                {
+                  "x": -2,
+                  "y": 10
+                },
+                {
+                  "x": -1,
+                  "y": 11.6
+                },
+                {
+                  "x": 0,
+                  "y": 10.4
+                },
+                {
+                  "x": 1,
+                  "y": 9.5
+                },
+                {
+                  "x": 2,
+                  "y": 11.5
+                },
+                {
+                  "x": 3,
+                  "y": 12.6
+                },
+                {
+                  "x": 4,
+                  "y": 11.2
+                },
+                {
+                  "x": 5,
+                  "y": 11.5
+                },
+                {
+                  "x": 6,
+                  "y": 14.1
+                },
+                {
+                  "x": 7,
+                  "y": 14.4
+                },
+                {
+                  "x": 8,
+                  "y": 13.3
+                },
+                {
+                  "x": 9,
+                  "y": 14.9
+                },
+                {
+                  "x": 10,
+                  "y": 17.5
+                },
+                {
+                  "x": 11,
+                  "y": 17.2
+                },
+                {
+                  "x": 12,
+                  "y": 16.9
+                },
+                {
+                  "x": 13,
+                  "y": 19.6
+                },
+                {
+                  "x": 14,
+                  "y": 21.7
+                }
+              ]
+            },
+            {
+              "name": "Afternoon hikes",
+              "points": [
+                {
+                  "x": -12.5,
+                  "y": 14.4
+                },
+                {
+                  "x": -11.5,
+                  "y": 11.9
+                },
+                {
+                  "x": -10.5,
+                  "y": 11
+                },
+                {
+                  "x": -9.5,
+                  "y": 12.5
+                },
+                {
+                  "x": -8.5,
+                  "y": 11.9
+                },
+                {
+                  "x": -7.5,
+                  "y": 9.7
+                },
+                {
+                  "x": -6.5,
+                  "y": 10.1
+                },
+                {
+                  "x": -5.5,
+                  "y": 11.6
+                },
+                {
+                  "x": -4.5,
+                  "y": 10.4
+                },
+                {
+                  "x": -3.5,
+                  "y": 8.9
+                },
+                {
+                  "x": -2.5,
+                  "y": 10.4
+                },
+                {
+                  "x": -1.5,
+                  "y": 11.5
+                },
+                {
+                  "x": -0.5,
+                  "y": 9.9
+                },
+                {
+                  "x": 0.5,
+                  "y": 9.5
+                },
+                {
+                  "x": 1.5,
+                  "y": 11.7
+                },
+                {
+                  "x": 2.5,
+                  "y": 12.2
+                },
+                {
+                  "x": 3.5,
+                  "y": 10.7
+                },
+                {
+                  "x": 4.5,
+                  "y": 11.6
+                },
+                {
+                  "x": 5.5,
+                  "y": 14
+                },
+                {
+                  "x": 6.5,
+                  "y": 13.7
+                },
+                {
+                  "x": 7.5,
+                  "y": 12.8
+                },
+                {
+                  "x": 8.5,
+                  "y": 14.9
+                },
+                {
+                  "x": 9.5,
+                  "y": 17
+                },
+                {
+                  "x": 10.5,
+                  "y": 16.3
+                },
+                {
+                  "x": 11.5,
+                  "y": 16.5
+                },
+                {
+                  "x": 12.5,
+                  "y": 19.4
+                },
+                {
+                  "x": 13.5,
+                  "y": 20.9
+                },
+                {
+                  "x": 14.5,
+                  "y": 20.1
+                }
+              ]
+            }
+          ],
+          "xLabel": "Slope (%)",
+          "yLabel": "Pace",
+          "unit": "min/km"
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo.ts",
+      "card": {
+        "id": "forecast",
+        "type": "chart",
+        "version": 1,
+        "title": "Opening day: temperature by hour",
+        "state": "ready",
+        "run": "ridgeline",
+        "theme": "app",
+        "data": {
+          "kind": "line",
+          "categories": [
+            "06:00",
+            "08:00",
+            "10:00",
+            "12:00",
+            "14:00",
+            "16:00",
+            "18:00",
+            "20:00"
+          ],
+          "series": [
+            {
+              "name": "Trailhead",
+              "points": [
+                {
+                  "x": 0,
+                  "y": 7
+                },
+                {
+                  "x": 1,
+                  "y": 10
+                },
+                {
+                  "x": 2,
+                  "y": 15
+                },
+                {
+                  "x": 3,
+                  "y": 19
+                },
+                {
+                  "x": 4,
+                  "y": 21
+                },
+                {
+                  "x": 5,
+                  "y": 20
+                },
+                {
+                  "x": 6,
+                  "y": 16
+                },
+                {
+                  "x": 7,
+                  "y": 12
+                }
+              ]
+            },
+            {
+              "name": "Summit",
+              "points": [
+                {
+                  "x": 0,
+                  "y": 0
+                },
+                {
+                  "x": 1,
+                  "y": 2
+                },
+                {
+                  "x": 2,
+                  "y": 6
+                },
+                {
+                  "x": 3,
+                  "y": 9
+                },
+                {
+                  "x": 4,
+                  "y": 11
+                },
+                {
+                  "x": 5,
+                  "y": 10
+                },
+                {
+                  "x": 6,
+                  "y": 7
+                },
+                {
+                  "x": 7,
+                  "y": 3
+                }
+              ]
+            }
+          ],
+          "xLabel": "",
+          "yLabel": "",
+          "unit": "°C"
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo.ts",
+      "card": {
+        "id": "trailhead",
+        "type": "map",
+        "version": 1,
+        "title": "Where the loop starts",
+        "state": "ready",
+        "run": "ridgeline",
+        "theme": "app",
+        "data": {
+          "latitude": 46.6242,
+          "longitude": 8.0414,
+          "zoom": 14,
+          "label": "Trailhead"
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo.ts",
+      "card": {
+        "id": "waypoints",
+        "type": "table",
+        "version": 1,
+        "title": "Waypoints",
+        "state": "ready",
+        "run": "ridgeline",
+        "theme": "app",
+        "data": {
+          "columns": [
+            "Waypoint",
+            "km",
+            "Height (m)",
+            "Note"
+          ],
+          "rows": [
+            [
+              "Trailhead",
+              0,
+              1180,
+              "Car park, water tap, map board"
+            ],
+            [
+              "Fern Gully",
+              2.4,
+              1410,
+              "Shade and a stream crossing"
+            ],
+            [
+              "The Saddle",
+              4.6,
+              1705,
+              "First view of the summit"
+            ],
+            [
+              "Summit",
+              6.3,
+              1922,
+              "Exposed: turn back in high wind"
+            ],
+            [
+              "Lookout",
+              8.1,
+              1640,
+              "Bench facing Mirror Tarn"
+            ],
+            [
+              "Mill Bridge",
+              10.4,
+              1265,
+              "Last water before the car park"
+            ]
+          ],
+          "caption": "Click a column to sort by it."
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo-trex-script.ts",
+      "card": {
+        "id": "trex-plan",
+        "type": "steps",
+        "version": 2,
+        "title": "T. rex: the plan",
+        "state": "ready",
+        "run": "trex",
+        "theme": "app",
+        "data": {
+          "steps": [
+            {
+              "id": "concept",
+              "title": "Concept: size, stance, what it must do",
+              "state": "done",
+              "command": "",
+              "output": "",
+              "seconds": null
+            },
+            {
+              "id": "blockout",
+              "title": "3D blockout: boxes for size and stance",
+              "state": "done",
+              "command": "",
+              "output": "",
+              "seconds": null
+            },
+            {
+              "id": "sculpt",
+              "title": "Sculpt and polygons: smooth solids, jointed",
+              "state": "doing",
+              "command": "",
+              "output": "",
+              "seconds": null
+            },
+            {
+              "id": "move",
+              "title": "Movement: seven animations",
+              "state": "todo",
+              "command": "",
+              "output": "",
+              "seconds": null
+            },
+            {
+              "id": "paint",
+              "title": "Hide, and a tropical island around it",
+              "state": "todo",
+              "command": "",
+              "output": "",
+              "seconds": null
+            },
+            {
+              "id": "sound",
+              "title": "Sound effects and music",
+              "state": "todo",
+              "command": "",
+              "output": "",
+              "seconds": null
+            },
+            {
+              "id": "code",
+              "title": "Game code that drives it",
+              "state": "todo",
+              "command": "",
+              "output": "",
+              "seconds": null
+            },
+            {
+              "id": "files",
+              "title": "Files for the engine, checked",
+              "state": "todo",
+              "command": "",
+              "output": "",
+              "seconds": null
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo-trex-script.ts",
+      "card": {
+        "id": "trex-concept",
+        "type": "stats",
+        "version": 1,
+        "title": "T. rex: concept",
+        "state": "ready",
+        "run": "trex",
+        "theme": "app",
+        "data": {
+          "items": [
+            {
+              "label": "Length, nose to tail",
+              "value": 12.3,
+              "unit": "m",
+              "percent": null,
+              "state": "none",
+              "note": ""
+            },
+            {
+              "label": "Hip height",
+              "value": 3.6,
+              "unit": "m",
+              "percent": null,
+              "state": "none",
+              "note": ""
+            },
+            {
+              "label": "Skull",
+              "value": 1.5,
+              "unit": "m",
+              "percent": null,
+              "state": "none",
+              "note": ""
+            },
+            {
+              "label": "Joints that move",
+              "value": 27,
+              "unit": "",
+              "percent": null,
+              "state": "none",
+              "note": ""
+            },
+            {
+              "label": "Movements",
+              "value": 7,
+              "unit": "",
+              "percent": null,
+              "state": "none",
+              "note": "idle, walk, run, sneak, attack, roar, eat"
+            },
+            {
+              "label": "Walk",
+              "value": 1.6,
+              "unit": "s",
+              "percent": null,
+              "state": "none",
+              "note": "one stride of both legs"
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "src/demo-trex-script.ts",
+      "card": {
+        "id": "trex-files",
+        "type": "table",
+        "version": 1,
+        "title": "T. rex: files",
+        "state": "ready",
+        "run": "trex",
+        "theme": "app",
+        "data": {
+          "columns": [
+            "Button",
+            "File",
+            "Holds",
+            "Opens in"
+          ],
+          "rows": [
+            [
+              "Export glTF",
+              "t-rex.gltf",
+              "Model, joints, hide, 7 animations",
+              "Blender, Unreal, Unity, three.js"
+            ],
+            [
+              "Export OBJ",
+              "t-rex.obj",
+              "Model at rest",
+              "Any 3D editor"
+            ],
+            [
+              "Export STL",
+              "t-rex.stl",
+              "Model at rest, one solid",
+              "3D printing, CAD"
+            ],
+            [
+              "Save WAV",
+              "roar.wav and five more",
+              "Each sound, and the music loop",
+              "Any engine or editor"
+            ],
+            [
+              "Export video",
+              "t-rex.webm",
+              "Every animation with sound, up to 4K",
+              "Any player"
+            ]
+          ],
+          "caption": "The island is scenery, so it stays out of the model files."
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "docs/GENERATIVE_WIDGETS.md (lifecycle_state)",
+      "card": {
+        "id": "still-loading",
+        "type": "table",
+        "version": 1,
+        "title": "Benchmarks",
+        "state": "loading",
+        "run": "task-1",
+        "theme": "app",
+        "data": null,
+        "message": ""
+      }
+    },
+    {
+      "from": "docs/GENERATIVE_WIDGETS.md (lifecycle_state)",
+      "card": {
+        "id": "gave-up",
+        "type": "chart",
+        "version": 1,
+        "title": "Benchmarks",
+        "state": "error",
+        "run": "task-1",
+        "theme": "app",
+        "data": null,
+        "message": "The benchmark run timed out."
+      }
+    },
+    {
+      "from": "docs/GENERATIVE_WIDGETS.md (types)",
+      "card": {
+        "id": "full-approval",
+        "type": "approval",
+        "version": 3,
+        "title": "Rotate the staging certificate",
+        "state": "stale",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "action": "Replace the TLS certificate on the staging gateway",
+          "risk": "low",
+          "command": "certctl rotate --env staging\ncertctl verify --env staging",
+          "details": [
+            "The old certificate expires in 6 days",
+            "Clients reconnect within a second"
+          ],
+          "blastRadius": "Staging only",
+          "rollback": "Re-issue the previous certificate"
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "docs/GENERATIVE_WIDGETS.md (types)",
+      "card": {
+        "id": "full-form",
+        "type": "form",
+        "version": 1,
+        "title": "Tyre order",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "intro": "Sizes for the spare.",
+          "submit": "Order",
+          "fields": [
+            {
+              "id": "name",
+              "label": "Name on the order",
+              "kind": "text",
+              "options": [],
+              "value": "",
+              "placeholder": "As on the invoice",
+              "required": true
+            },
+            {
+              "id": "notes",
+              "label": "Notes",
+              "kind": "textarea",
+              "options": [],
+              "value": "Leave at the gate.\nCall first.",
+              "placeholder": "",
+              "required": false
+            },
+            {
+              "id": "width",
+              "label": "Width (mm)",
+              "kind": "number",
+              "options": [],
+              "value": 205,
+              "placeholder": "",
+              "required": false
+            },
+            {
+              "id": "rim",
+              "label": "Rim",
+              "kind": "select",
+              "options": [
+                "15",
+                "16",
+                "17"
+              ],
+              "value": "16",
+              "placeholder": "",
+              "required": false
+            },
+            {
+              "id": "fitted",
+              "label": "Fit it for me",
+              "kind": "checkbox",
+              "options": [],
+              "value": true,
+              "placeholder": "",
+              "required": false
+            }
+          ]
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "docs/GENERATIVE_WIDGETS.md (types)",
+      "card": {
+        "id": "full-poll",
+        "type": "poll",
+        "version": 1,
+        "title": "Cache store",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "question": "Which stores should we benchmark?",
+          "options": [
+            {
+              "id": "mem",
+              "label": "In memory",
+              "note": "fastest, lost on restart"
+            },
+            {
+              "id": "redis",
+              "label": "Redis",
+              "note": ""
+            },
+            {
+              "id": "disk",
+              "label": "On disk",
+              "note": ""
+            }
+          ],
+          "multiple": true
+        },
+        "message": ""
+      }
+    },
+    {
+      "from": "docs/GENERATIVE_WIDGETS.md (types)",
+      "card": {
+        "id": "full-diff",
+        "type": "diff",
+        "version": 1,
+        "title": "Proposed edits",
+        "state": "ready",
+        "run": "task-1",
+        "theme": "app",
+        "data": {
+          "subject": "config/gateway.toml",
+          "changes": [
+            {
+              "id": "pool",
+              "heading": "Connection pool",
+              "before": "pool_size = 8",
+              "after": "pool_size = 64",
+              "note": "back to the value before v2.4.1"
+            },
+            {
+              "id": "timeout",
+              "heading": "Timeout",
+              "before": "",
+              "after": "timeout_ms = 2500\nretry = 2",
+              "note": ""
+            },
+            {
+              "id": "legacy",
+              "heading": "",
+              "before": "legacy_mode = true",
+              "after": "",
+              "note": ""
+            }
+          ]
+        },
+        "message": ""
+      }
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "type": "USER_ACTION",
+  "storyline_id": "story_card",
+  "source_window": "card",
+  "action_id": "submit",
+  "payload": {
+    "values": {
+      "a": {
+        "b": 1
+      }
+    }
+  }
+}

@@ -4530,14 +4530,16 @@ export default function App() {
   // Attachments belong to the conversation they were made in.
   useEffect(() => setPending([]), [current]);
 
-  // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line.
-  useWidgetHub(events, (action, _widget, author) => {
-    if (!current) throw new Error("No conversation is open.");
+  // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line. So does
+  // an answer given in the widget's window on the Aurelia HUD, which may belong to a
+  // conversation that is not the one open: `conversation` then says which.
+  useWidgetHub(events, (action, _widget, author, conversation = current ?? undefined) => {
+    if (!conversation) throw new Error("No conversation is open.");
     // An answer goes to the AI that asked. A change request goes to whoever you are asking in
     // the message box, so any of them can take the card on.
     const to = action.action !== CHANGE_ACTION && author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
-    ownSendRef.current = true;
-    return api.send(current, actionLine(action), to, 1).then(showSentMessage);
+    if (conversation === currentRef.current) ownSendRef.current = true;
+    return api.send(conversation, actionLine(action), to, 1).then(showSentMessage);
   });
 
   // A spoken message is sent as soon as the human pauses.

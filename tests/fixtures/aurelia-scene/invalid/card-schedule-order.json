@@ -1,0 +1,21 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "schedule",
+      "title": "A card",
+      "payload": {
+        "items": [
+          {
+            "id": "ship",
+            "label": "Ship",
+            "start": "2026-03-10",
+            "end": "2026-03-01"
+          }
+        ]
+      }
+    }
+  ]
+}

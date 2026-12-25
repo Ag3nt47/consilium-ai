@@ -325,6 +325,31 @@ version has replaced, a second answer to an approval or a diff, and a repeat of 
 sent. What was sent is read back from the conversation, so this holds after a restart and on a
 linked computer.
 
+## On the Aurelia HUD
+
+While Aurelia is running on this computer, a card has a **Show on HUD** button, in its message
+and when it is pinned. It opens the card as a window on the Aurelia HUD. Aurelia draws it;
+Consilium sends what the card means and draws nothing there. Nothing changes in how an AI
+writes a card, and no card goes to the HUD by itself.
+
+- **What goes:** chart, table, stats, steps, kanban, tree, matrix, poll, form, diff and
+  approval as windows of the same name, a timeline as Aurelia's `schedule`, and a map as one
+  pin. **What does not:** a diagram and a model (the HUD has nothing to draw them with), a card
+  that is still loading or that failed, and a light or dark choice made on the card.
+- **A newer version** of a card on the HUD, written out or made by a `widget-edit`, changes
+  the window where it stands, until the window is closed there or folds away.
+- **What comes back:** a vote, a filled form, a reviewed diff and an approval's answer. Each is
+  sent as the same `WIDGET-ACTION:` line a click on the card here sends, after the same checks,
+  so everything under **Actions** holds for it: a replaced version takes no answer, an
+  approval or a diff is answered once, and a form that asks for a secret never exists as a
+  card. An approval answered on the HUD approves and runs nothing; it is your reply to the AI.
+  The other actions are given on the card in the chat.
+- **Not verified:** inside the installed app with Aurelia on a real desktop. It was run
+  against Aurelia's real HUD drawn without a display.
+
+The details, the limits and what Aurelia may refuse are in `docs/AURELIA_SCENES.md`, under
+**Cards on the HUD**.
+
 ## Theme
 
 The card's frame (border, header, badges, buttons, footer) uses the app's theme. A chart's or

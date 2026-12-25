@@ -469,6 +469,824 @@ export default {
       },
       "additionalProperties": false
     },
+    "num": {
+      "description": "A card's number: finite, and within plus or minus 1e18.",
+      "type": "number",
+      "minimum": -1000000000000000000,
+      "maximum": 1000000000000000000
+    },
+    "node_status": {
+      "enum": [
+        "queued",
+        "running",
+        "paused",
+        "blocked",
+        "failed",
+        "done"
+      ]
+    },
+    "chart": {
+      "description": "Up to 8 series as lines, areas, bars or points. With categories each series gives one value per category (null is a gap) and the keys are the categories; without them each gives [x, y] points and the keys are the x values written as text. A bar chart needs categories.",
+      "type": "object",
+      "required": [
+        "kind",
+        "series"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "line",
+            "area",
+            "bar",
+            "scatter"
+          ]
+        },
+        "categories": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 500,
+              "items": {
+                "type": "string",
+                "maxLength": 40,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "series": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "values": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 500,
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/num"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "points": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 500,
+                "items": {
+                  "type": "array",
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/num"
+                    },
+                    {
+                      "$ref": "#/$defs/num"
+                    }
+                  ],
+                  "items": false,
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              }
+            },
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "values"
+                ]
+              },
+              {
+                "required": [
+                  "points"
+                ]
+              }
+            ]
+          }
+        },
+        "x_label": {
+          "type": "string",
+          "maxLength": 60,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+        },
+        "y_label": {
+          "type": "string",
+          "maxLength": 60,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "table": {
+      "description": "Rows of cells under named columns; each row needs one cell per column. Keys are row_keys (one per row) or, without it, each row's first cell.",
+      "type": "object",
+      "required": [
+        "columns",
+        "rows"
+      ],
+      "properties": {
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+          }
+        },
+        "rows": {
+          "type": "array",
+          "maxItems": 300,
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 12,
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200,
+                  "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                },
+                {
+                  "$ref": "#/$defs/num"
+                }
+              ]
+            }
+          }
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 240,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+        },
+        "row_keys": {
+          "type": "array",
+          "maxItems": 300,
+          "items": {
+            "$ref": "#/$defs/key"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "stats": {
+      "description": "Headline numbers, each with an optional meter and state. Keys are the labels.",
+      "type": "object",
+      "required": [
+        "items"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 24,
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "value"
+            ],
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 60,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "value": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+                  },
+                  {
+                    "$ref": "#/$defs/num"
+                  }
+                ]
+              },
+              "unit": {
+                "type": "string",
+                "maxLength": 12,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              },
+              "percent": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "ok",
+                  "warn",
+                  "bad",
+                  "none"
+                ]
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "steps": {
+      "description": "A run of steps and how each one went. Keys are the step ids. A command and its output are text to read; the receiver runs nothing.",
+      "type": "object",
+      "required": [
+        "steps"
+      ],
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 60,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "title"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "title": {
+                "$ref": "#/$defs/label"
+              },
+              "state": {
+                "enum": [
+                  "done",
+                  "doing",
+                  "todo",
+                  "failed",
+                  "skipped"
+                ]
+              },
+              "command": {
+                "type": "string",
+                "maxLength": 2000,
+                "pattern": "^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f]*$"
+              },
+              "output": {
+                "type": "string",
+                "maxLength": 4000,
+                "pattern": "^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f]*$"
+              },
+              "seconds": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/num"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "kanban": {
+      "description": "A board: columns of cards, at most 120 cards in all. Keys are the card ids.",
+      "type": "object",
+      "required": [
+        "columns"
+      ],
+      "properties": {
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "title"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 60,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "cards": {
+                "type": "array",
+                "maxItems": 120,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "title"
+                  ],
+                  "properties": {
+                    "id": {
+                      "$ref": "#/$defs/id"
+                    },
+                    "title": {
+                      "$ref": "#/$defs/label"
+                    },
+                    "owner": {
+                      "type": "string",
+                      "maxLength": 60,
+                      "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    },
+                    "note": {
+                      "type": "string",
+                      "maxLength": 200,
+                      "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    },
+                    "tag": {
+                      "type": "string",
+                      "maxLength": 30,
+                      "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "tree": {
+      "description": "Work as a tree: each node may name its parent. Keys are the node ids.",
+      "type": "object",
+      "required": [
+        "nodes"
+      ],
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "label": {
+                "$ref": "#/$defs/label"
+              },
+              "parent": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/id"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "owner": {
+                "type": "string",
+                "maxLength": 60,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              },
+              "status": {
+                "$ref": "#/$defs/node_status"
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 240,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "matrix": {
+      "description": "A grid of results; each row needs one cell per column. Keys are the row labels.",
+      "type": "object",
+      "required": [
+        "columns",
+        "rows"
+      ],
+      "properties": {
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+          }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "cells"
+            ],
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "cells": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "pass",
+                        "fail",
+                        "warn",
+                        "skip",
+                        "running",
+                        "none"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "state"
+                      ],
+                      "properties": {
+                        "state": {
+                          "enum": [
+                            "pass",
+                            "fail",
+                            "warn",
+                            "skip",
+                            "running",
+                            "none"
+                          ]
+                        },
+                        "text": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "poll": {
+      "description": "A vote. Keys are the option ids. The answer is reported as USER_ACTION \"vote\" and decides nothing by itself.",
+      "type": "object",
+      "required": [
+        "question",
+        "options"
+      ],
+      "properties": {
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "multiple": {
+          "type": "boolean"
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "label": {
+                "$ref": "#/$defs/label"
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 200,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "form": {
+      "description": "Fields for the person to fill in. Keys are the field ids. What is entered is reported as USER_ACTION \"submit\". A receiver refuses a field whose id or label asks for a password, key, token or other secret.",
+      "type": "object",
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "intro": {
+          "type": "string",
+          "maxLength": 300,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+        },
+        "submit_label": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+        },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "kind": {
+                "enum": [
+                  "text",
+                  "textarea",
+                  "number",
+                  "select",
+                  "checkbox"
+                ]
+              },
+              "options": {
+                "type": "array",
+                "maxItems": 30,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 60,
+                  "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+                }
+              },
+              "value": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "pattern": "^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f]*$"
+                  },
+                  {
+                    "$ref": "#/$defs/num"
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              },
+              "placeholder": {
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              },
+              "required": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "diff": {
+      "description": "Proposed changes to accept or reject one by one; each needs a before or an after. Keys are the change ids. The decisions are reported as USER_ACTION \"apply_changes\" and change nothing by themselves.",
+      "type": "object",
+      "required": [
+        "changes"
+      ],
+      "properties": {
+        "subject": {
+          "$ref": "#/$defs/line"
+        },
+        "changes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 40,
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "heading": {
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              },
+              "before": {
+                "type": "string",
+                "maxLength": 8000,
+                "pattern": "^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f]*$"
+              },
+              "after": {
+                "type": "string",
+                "maxLength": 8000,
+                "pattern": "^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f]*$"
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 240,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "approval": {
+      "description": "A request for the person's say. Keys are the three fixed answers: approve_once, approve_session, reject. The answer is reported as USER_ACTION and authorises nothing; a command is text to read and is never run.",
+      "type": "object",
+      "required": [
+        "action",
+        "risk"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "risk": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "command": {
+          "type": "string",
+          "maxLength": 4000,
+          "pattern": "^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f]*$"
+        },
+        "details": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+          }
+        },
+        "blast_radius": {
+          "type": "string",
+          "maxLength": 400,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+        },
+        "rollback": {
+          "type": "string",
+          "maxLength": 400,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "schedule": {
+      "description": "Work laid out over days: each item runs from start to end (the same day when end is left out) and may be a milestone. Keys are the item ids.",
+      "type": "object",
+      "required": [
+        "items"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 60,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "start"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+              },
+              "start": {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "format": "date"
+              },
+              "end": {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "format": "date"
+              },
+              "owner": {
+                "type": "string",
+                "maxLength": 60,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+              },
+              "status": {
+                "$ref": "#/$defs/node_status"
+              },
+              "milestone": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "window": {
       "type": "object",
       "required": [
@@ -489,13 +1307,25 @@ export default {
             "timeline",
             "map_pin",
             "image_canvas",
-            "action_deck"
+            "action_deck",
+            "chart",
+            "table",
+            "stats",
+            "steps",
+            "kanban",
+            "tree",
+            "matrix",
+            "poll",
+            "form",
+            "diff",
+            "approval",
+            "schedule"
           ]
         },
         "title": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 80,
+          "maxLength": 120,
           "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
         },
         "slot": {
@@ -508,6 +1338,12 @@ export default {
         },
         "severity": {
           "$ref": "#/$defs/severity"
+        },
+        "version": {
+          "description": "Which version of the window this is, when its provider counts them. USER_ACTION carries it back.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
         },
         "payload": {
           "type": "object"
@@ -658,6 +1494,258 @@ export default {
             "properties": {
               "payload": {
                 "$ref": "#/$defs/action_deck"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "chart"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/chart"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "table"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/table"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "stats"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/stats"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "steps"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/steps"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "kanban"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/kanban"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "tree"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/tree"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "matrix"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/matrix"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "poll"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/poll"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "form"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/form"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "diff"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/diff"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "approval"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/approval"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "properties": {
+              "component": {
+                "const": "schedule"
+              }
+            },
+            "required": [
+              "component"
+            ]
+          },
+          "then": {
+            "type": "object",
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/schedule"
               }
             }
           }
@@ -926,7 +2014,23 @@ export default {
       },
       "additionalProperties": false
     },
+    "action_scalar": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f]*$"
+        },
+        {
+          "$ref": "#/$defs/num"
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
     "user_action": {
+      "description": "What the person chose or entered in a window. It is a report to the app that drew the window: it authorises and runs nothing.",
       "type": "object",
       "required": [
         "type",
@@ -946,6 +2050,44 @@ export default {
         },
         "action_id": {
           "$ref": "#/$defs/id"
+        },
+        "version": {
+          "description": "The window's version when the person answered, if it had one.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "payload": {
+          "description": "What goes with the answer: the options voted for, the changes accepted and rejected, the values entered in a form. At most 4000 characters as compact JSON.",
+          "type": "object",
+          "maxProperties": 8,
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/action_scalar"
+              },
+              {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "$ref": "#/$defs/id"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 32,
+                "propertyNames": {
+                  "$ref": "#/$defs/id"
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/action_scalar"
+                }
+              }
+            ]
+          }
         }
       },
       "additionalProperties": false

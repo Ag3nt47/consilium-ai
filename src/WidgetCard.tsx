@@ -1,10 +1,13 @@
 import { Component, Fragment, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { saveBytes, saveTextFile } from "./api";
+import { api, saveBytes, saveTextFile } from "./api";
 import { IN_SHELL } from "./demo-guard.mjs";
 import { CardReveal, nestedRevealStyle } from "./CardReveal";
 import { netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { CardWriting } from "./typed";
+import { createCardHud } from "./card-hud.mjs";
+import { cardWindow } from "./card-scene.mjs";
+import { orderConversationEvents } from "./conversation-events.mjs";
 import { clock } from "./fmt";
 import {
   CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, editKey, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
@@ -12,6 +15,7 @@ import {
   type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
 import type { ModelExports } from "./WidgetModel";
+import { aureliaLink } from "./SceneChip";
 import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 import { FormWidget, KanbanWidget, MatrixWidget, PollWidget, StatsWidget, StepsWidget, TableWidget, TimelineWidget } from "./WidgetKinds";
 import "./genui.css";
@@ -24,10 +28,13 @@ const WidgetMap = lazy(() => import("./WidgetMap"));
 // The hub: what the open conversation says about its widgets, and how an action leaves the app.
 // The app feeds it (useWidgetHub); every card reads it.
 
-type Deliver = (event: ActionEvent, widget: Widget, author: string | undefined) => unknown;
+/** `conversation` is the one the widget is in, when that is known; without it, the one that is open. */
+type Deliver = (event: ActionEvent, widget: Widget, author: string | undefined, conversation?: string) => unknown;
 
 const EMPTY: WidgetIndex = { latest: new Map(), sent: new Map(), sources: new Map(), failed: new Map() };
 let hubIndex = EMPTY;
+/** The conversation `hubIndex` was built from, read off its own messages. */
+let hubConversation: string | null = null;
 let hubDeliver: Deliver | null = null;
 const hubListeners = new Set<() => void>();
 const subscribeHub = (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener); }; };
@@ -37,7 +44,7 @@ const router = createActionRouter({
   index: readHub,
   deliver: (event, widget) => {
     if (!hubDeliver) throw new Error("No conversation is open.");
-    return hubDeliver(event, widget, hubIndex.latest.get(widget.id)?.sender);
+    return hubDeliver(event, widget, hubIndex.latest.get(widget.id)?.sender, hubConversation ?? undefined);
   },
 });
 
@@ -61,14 +68,18 @@ function sendBack() {
 }
 
 /** Called once by the app: keeps the widget index in step with the chat and supplies the way out. */
-export function useWidgetHub(events: readonly { id: string; sender: string; kind: string; text: string; ts: number }[], deliver: Deliver) {
+export function useWidgetHub(events: readonly { id: string; sender: string; kind: string; text: string; ts: number; conversation?: string }[], deliver: Deliver) {
   const index = useMemo(() => indexWidgets(events), [events]);
+  const conversation = events.length ? events[events.length - 1].conversation ?? null : null;
   useEffect(() => {
     hubIndex = index;
+    hubConversation = conversation;
     for (const listener of hubListeners) listener();
     // A pinned widget belongs to the conversation it came from.
     if (pinned && !index.latest.has(pinned.id)) pin(null);
-  }, [index]);
+    // A card the person put on the HUD takes its newer versions there, where it stands.
+    if (conversation) cardHud.sync(conversation, index);
+  }, [index, conversation]);
   useEffect(() => {
     hubDeliver = deliver;
     return () => { hubDeliver = null; };
@@ -82,6 +93,56 @@ const REFUSED: Record<Exclude<DispatchResult, { ok: true }>["reason"], string> =
   answered: "This widget was already answered.",
   failed: "That could not be sent. Try again.",
 };
+
+// ---------------------------------------------------------------------------------------------
+// A card on the Aurelia HUD. The person puts it there ("Show on HUD"); Aurelia draws it as a
+// window of its own and Consilium draws nothing of it (card-scene.mjs is the translation,
+// card-hud.mjs keeps track). It goes over the scene chip's link: the app holds one socket.
+//
+// An answer given on the HUD is handed to the router above, so it is a click on this card in
+// every way that matters: refused when a newer version exists or the card was answered, sent to
+// the AI that drew the card as the same `WIDGET-ACTION:` line, and shown in the chat as the
+// person's own message. An approval answered there approves and runs nothing, here or on the
+// HUD: it is the person's reply to the AI, and a command the AI then runs still follows the
+// Auto-run setting.
+
+let hudRevision = 0;
+const hudListeners = new Set<() => void>();
+const subscribeHud = (listener: () => void) => { hudListeners.add(listener); return () => { hudListeners.delete(listener); }; };
+const readHud = () => hudRevision;
+function hudChanged() {
+  hudRevision += 1;
+  for (const listener of hudListeners) listener();
+}
+
+/**
+ * An answer for a card whose conversation is not the one open. That conversation's messages are
+ * read again and the same router rules are applied to them, so a version replaced or answered
+ * while the person was elsewhere is still refused.
+ */
+async function dispatchElsewhere(conversation: string, widget: Widget, action: string, payload: Record<string, unknown>): Promise<DispatchResult> {
+  const deliver = hubDeliver;
+  if (!deliver) return { ok: false, reason: "failed" };
+  let index: WidgetIndex;
+  try { index = indexWidgets(orderConversationEvents(await api.load(conversation))); } catch { return { ok: false, reason: "failed" }; }
+  const there = createActionRouter({ index: () => index, deliver: (event, card) => deliver(event, card, index.latest.get(card.id)?.sender, conversation) });
+  return there.dispatch(widget, action, payload);
+}
+
+const cardHud = createCardHud({
+  send: aureliaLink.send,
+  captionsOnly: aureliaLink.captionsOnly,
+  onChange: hudChanged,
+  dispatch: async (conversation, widget, action, payload) => {
+    const result = await (conversation === hubConversation ? router.dispatch(widget, action, payload) : dispatchElsewhere(conversation, widget, action, payload));
+    return result.ok ? { ok: true } : { ok: false, reason: REFUSED[result.reason] };
+  },
+});
+aureliaLink.attach({
+  receive: cardHud.receive,
+  // Aurelia's bus and its windows go together: once the link drops, no card is on the HUD.
+  linkChanged: () => { if (!aureliaLink.ready()) cardHud.reset(); hudChanged(); },
+});
 
 /** Sends one action and says, in the card, what happened to it. */
 function useActions(widget: Widget, by: string) {
@@ -325,7 +386,7 @@ function DiffWidget({ data, answer, locked, send }: { data: DiffData; answer: Se
 
 const ANSWERS: Record<string, string> = { approve_once: "You approved this once", approve_session: "You approved this for the session", reject: "You rejected this" };
 
-function ApprovalWidget({ data, answer, locked, send }: { data: ApprovalData; answer: SentAction | undefined; locked: boolean; send: (action: string) => Promise<boolean> }) {
+function ApprovalWidget({ data, answer, locked, send, onHud }: { data: ApprovalData; answer: SentAction | undefined; locked: boolean; send: (action: string) => Promise<boolean>; onHud: boolean }) {
   return (
     <div className="genui-approval" data-risk={data.risk}>
       <div className="genui-ask"><span className="genui-risk">{data.risk} risk</span>{data.action}</div>
@@ -344,7 +405,8 @@ function ApprovalWidget({ data, answer, locked, send }: { data: ApprovalData; an
           <button type="button" className="btn small-btn genui-danger" onClick={() => void send("reject")}>Reject</button>
         </div>
       )}
-      <small className="genui-caveat">Your answer goes to the AI as a message. A command it then runs still follows your Auto-run setting.</small>
+      {/* The same is true of an answer given in the card's window on the HUD: it comes back as this card's answer. */}
+      <small className="genui-caveat">Your answer{onHud ? ", given here or on the HUD," : ""} goes to the AI as a message. A command it then runs still follows your Auto-run setting.</small>
     </div>
   );
 }
@@ -442,6 +504,7 @@ class DrawGuard extends Component<{ fallback: ReactNode; children: ReactNode }, 
   render() { return this.state.failed ? this.props.fallback : this.props.children; }
 }
 
+const OFF_HUD = { on: false, version: 0, note: "" };
 const BADGES: Record<Widget["state"], string> = { loading: "Loading", partial: "Still arriving", ready: "", stale: "Out of date", error: "Failed" };
 const THEME_NAMES: Record<ThemeOverride, string> = { app: "App theme", light: "Light", dark: "Dark" };
 
@@ -516,6 +579,12 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
   // In its message, a widget that is pinned beside the chat is only a line saying so, and one
   // sent back from there is minimized until the pointer rests on it or a click keeps it open.
   const elsewhere = !staged && stage?.id === widget.id && stage.version === widget.version;
+  // On the Aurelia HUD: offered on the newest version of a card Aurelia has a window for, and
+  // only while Aurelia's bus is there. In a browser there is no bus, so there is no button.
+  useSyncExternalStore(subscribeHud, readHud);
+  const conversation = hubConversation;
+  const onHud = conversation && !replaced ? cardHud.status(conversation, widget.id) : OFF_HUD;
+  const offerHud = Boolean(conversation) && aureliaLink.ready() && !replaced && !elsewhere && !onHud.on && cardWindow(widget).ok;
   const minimized = !staged && sentBack.has(`${widget.id}@${widget.version}`);
   const closed = !staged && (elsewhere || (minimized ? !(kept || hover) : collapsed));
   useEffect(() => {
@@ -545,6 +614,15 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
           <span className="genui-title"><CardWriting text={widget.title} enabled={writing} delay={start} cursor /></span>
           {(replaced || BADGES[widget.state]) && <span className="genui-badge">{replaced ? `Replaced by v${newest}` : BADGES[widget.state]}</span>}
           {elsewhere && <span className="genui-badge">Pinned beside the chat</span>}
+          {onHud.on && !elsewhere && (
+            <span className="genui-badge" data-chat-hint="Aurelia is showing this card as a window. A newer version changes it there; closing it there ends that.">
+              {!aureliaLink.hudOpen() ? "Sent to Aurelia" : onHud.version === widget.version ? "On the HUD" : `On the HUD: v${onHud.version}`}
+            </span>
+          )}
+          {offerHud && conversation && (
+            <button type="button" className="genui-pin" data-chat-hint="Open this card as a window on the Aurelia HUD. A newer version changes it there, and an answer you give there is sent as if you gave it here."
+              aria-label={`Show ${widget.title} on the Aurelia HUD`} onClick={() => { cardHud.show(conversation, widget); }}>Show on HUD</button>
+          )}
           {!staged && !elsewhere && (
             <button type="button" className="genui-pin" data-chat-hint="Keep this beside the chat, where new messages do not push it away."
               aria-label={`Pin ${widget.title} beside the chat`} onClick={() => pin(here)}>Pin</button>
@@ -573,7 +651,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
                 {widget.type === "form" && <FormWidget data={widget.data} answer={answer} locked={locked} send={send} />}
                 {widget.type === "steps" && <StepsWidget data={widget.data} sent={sent} locked={locked} send={send} />}
                 {widget.type === "diff" && <DiffWidget data={widget.data} answer={answer} locked={locked} send={send} />}
-                {widget.type === "approval" && <ApprovalWidget data={widget.data} answer={answer} locked={locked} send={send} />}
+                {widget.type === "approval" && <ApprovalWidget data={widget.data} answer={answer} locked={locked} send={send} onHud={onHud.on} />}
                 {widget.type === "tree" && <TreeWidget data={widget.data} sent={sent} locked={locked} send={send} />}
               </div>
             )}
@@ -622,7 +700,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
               </div>
             )}
             {staged && !locked && <ChangeBox title={widget.title} send={send} />}
-            {(note || saved) && <div className="genui-note" role="status">{note || saved}</div>}
+            {(note || saved || onHud.note) && <div className="genui-note" role="status">{note || saved || onHud.note}</div>}
           </div>
         )}
         <footer className="genui-foot">

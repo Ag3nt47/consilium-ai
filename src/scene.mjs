@@ -67,6 +67,34 @@ function isType(value, type) {
   return typeof value === type;
 }
 
+// The two formats the contract names, held to the calendar and the clock the way Aurelia's own
+// tests hold them: 2026-02-30 is not a day, and a time needs its zone.
+const DAYS_IN = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+function isDay(text) {
+  const found = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (!found) return false;
+  const [year, month, day] = found.slice(1).map(Number);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  return month >= 1 && month <= 12 && day >= 1 && day <= (month === 2 && leap ? 29 : DAYS_IN[month]);
+}
+function isClock(text) {
+  const found = /^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:z|([+-])(\d{2})(?::?(\d{2}))?)$/i.exec(text);
+  if (!found) return false;
+  const [hour, minute, second] = [found[1], found[2], found[3]].map(Number);
+  const [zoneHours, zoneMinutes] = [Number(found[5] ?? 0), Number(found[6] ?? 0)];
+  if (zoneHours > 23 || zoneMinutes > 59) return false;
+  if (hour <= 23 && minute <= 59 && second < 60) return true;
+  // A leap second is the last second of a day, counted in UTC.
+  const sign = found[4] === "-" ? -1 : 1;
+  const utcMinute = minute - zoneMinutes * sign;
+  const utcHour = hour - zoneHours * sign - (utcMinute < 0 ? 1 : 0);
+  return (utcHour === 23 || utcHour === -1) && (utcMinute === 59 || utcMinute === -1) && second < 61;
+}
+const FORMATS = {
+  date: isDay,
+  "date-time": (text) => { const parts = text.split(/t|\s/i); return parts.length === 2 && isDay(parts[0]) && isClock(parts[1]); },
+};
+
 const deref = (schema) => (schema.$ref ? SCHEMA.$defs[schema.$ref.slice("#/$defs/".length)] : schema);
 const named = (at) => at || "The scene";
 const inside = (at, key) => (at ? `${at}.${key}` : key);
@@ -88,6 +116,7 @@ function problem(schema, value, at) {
     if (schema.minLength !== undefined && length < schema.minLength) return `${named(at)} is empty or too short.`;
     if (schema.maxLength !== undefined && length > schema.maxLength) return `${named(at)} is longer than ${schema.maxLength} characters.`;
     if (schema.pattern && !pattern(schema.pattern).test(value)) return `${named(at)} is not written the way Aurelia expects.`;
+    if (Object.hasOwn(FORMATS, schema.format ?? "") && !FORMATS[schema.format](value)) return `${named(at)} is not a ${schema.format === "date" ? "day on the calendar, written YYYY-MM-DD" : "date and time with its zone"}.`;
   }
   if (typeof value === "number") {
     if (schema.minimum !== undefined && value < schema.minimum) return `${named(at)} must be at least ${schema.minimum}.`;
@@ -106,10 +135,12 @@ function problem(schema, value, at) {
     }
   }
   if (isObject(value)) {
-    for (const key of schema.required ?? []) if (!(key in value)) return `${named(at)} is missing "${key}".`;
+    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) return `${named(at)} is missing "${key}".`;
+    if (schema.maxProperties !== undefined && Object.keys(value).length > schema.maxProperties) return `${named(at)} holds more than ${schema.maxProperties} named values.`;
     const known = schema.properties ?? {};
     for (const [key, item] of Object.entries(value)) {
-      if (key in known) {
+      if (schema.propertyNames && problem(schema.propertyNames, key, "")) return `${inside(at, key)} is not a name Aurelia accepts there.`;
+      if (Object.hasOwn(known, key)) {
         const found = problem(known[key], item, inside(at, key));
         if (found) return found;
       } else if (schema.additionalProperties === false) {
@@ -392,17 +423,50 @@ export function readSceneActionLine(text) {
   return { storyline_id: raw.storyline_id, window: raw.window, action_id: raw.action_id, label: typeof raw.label === "string" ? raw.label : "" };
 }
 
+/** Aurelia counts an answer's payload as compact JSON; a schema cannot state that rule. */
+export const MAX_ACTION_PAYLOAD_CHARS = 4000;
+
+/**
+ * Aurelia's USER_ACTION, read against Aurelia's own definition of it and nothing looser: the
+ * three ids, an optional `version` (a whole number from 1 to 1,000,000) and an optional
+ * `payload` (at most 8 named values, each a line or block of text up to 2,000 characters, a
+ * number within ±1e18, true or false, a list of up to 64 ids, or one level of up to 32 named
+ * values of those simple kinds; 4,000 characters as compact JSON in all). Any other field, or a
+ * value outside those bounds, makes the whole message unread: null.
+ *
+ * What comes back is a copy that holds only those five things. It is data about a choice. Nothing
+ * in it is a command, and nothing here treats it as one.
+ */
+export function readUserAction(message) {
+  if (!isObject(message) || message.type !== "USER_ACTION" || problem(SCHEMA.$defs.user_action, message, "")) return null;
+  const version = Object.hasOwn(message, "version") ? message.version : null;
+  let payload = null;
+  if (Object.hasOwn(message, "payload")) {
+    const compact = JSON.stringify(message.payload);
+    if (compact.length > MAX_ACTION_PAYLOAD_CHARS) return null;
+    payload = JSON.parse(compact);
+  }
+  return { storyline_id: message.storyline_id, source_window: message.source_window, action_id: message.action_id, version, payload };
+}
+
 /**
  * Turns Aurelia's USER_ACTION into the line for the AI, using the conversation's own record of
- * the storyline for the choice's label. Answers null when the storyline is not this
- * conversation's, or the window is not a deck of choices in it.
+ * the storyline for the choice's label. Answers null when the message is not within the
+ * contract's bounds (`readUserAction`), the storyline is not this conversation's, or the window
+ * is not a deck of choices in it. A deck's click is three ids and perhaps the window's version;
+ * one that also carries a payload is not a click in a deck, and is refused.
+ *
+ * An answer given in one of Consilium's own cards on the HUD is not read here: it becomes that
+ * card's own action (card-scene.mjs), by the path a click on the card in the chat takes.
  */
 export function actionFromAurelia(message, conversation, stories) {
-  const id = fromWire(message?.storyline_id, conversation);
+  const read = readUserAction(message);
+  if (!read || read.payload !== null) return null;
+  const id = fromWire(read.storyline_id, conversation);
   const story = id === null ? undefined : stories.get(id);
-  const window = story?.windows.get(message.source_window);
+  const window = story?.windows.get(read.source_window);
   if (!story || !window || window.component !== "action_deck") return null;
-  const row = window.rows.find((item) => item.key === message.action_id);
+  const row = window.rows.find((item) => item.key === read.action_id);
   if (!row) return null;
-  return { author: story.author, line: sceneActionLine({ storyline_id: id, window: window.id, action_id: message.action_id, label: row.name }) };
+  return { author: story.author, line: sceneActionLine({ storyline_id: id, window: window.id, action_id: read.action_id, label: row.name }) };
 }
