@@ -263,7 +263,11 @@ const SHAPES = {
       if (x === null || y === null || z === null || !wide || !tall) return null;
       path.push([x, y, z, wide, tall]);
     }
-    return { path };
+    // Which way "wide" points where the path begins: a ribbon, a lock of hair or a cape lies flat along it.
+    const side = raw.side === undefined ? null : triple(raw.side, null);
+    if (raw.side !== undefined && (!side || !side.some((n) => n !== 0))) return null;
+    // `level` keeps every section flat, like slices laid on one another: a head, a hull, a jar that leans.
+    return { path, ...(side ? { side } : {}), ...(raw.level === true ? { level: true } : {}) };
   },
 };
 
@@ -277,6 +281,8 @@ function surroundings(value) {
   return {
     sky, sun: sun && sun.some((n) => n !== 0) ? sun : null, shadows: value.shadows !== false, water,
     haze: within(value.haze, 0, 1, 0), light: within(value.light, 0.2, 3, 1),
+    // The light's own colour and the colour of what it does not reach: the two tones of the anime look.
+    sunColor: hex(value.sun_color), shade: hex(value.shade), stars: within(value.stars, 0, 1, 0), disc: value.disc !== false,
   };
 }
 
@@ -288,6 +294,21 @@ function viewpoint(value) {
 }
 
 const DETAILS = ["low", "medium", "high"];
+const STYLES = ["realistic", "cartoon", "anime"];
+/** What a drawn face can feel, and the shapes its eyes come in (anime-face.ts draws them). */
+export const FACE_MOODS = ["neutral", "gentle", "happy", "joy", "sad", "crying", "worried", "afraid", "surprised", "determined", "angry", "awe", "calm"];
+const EYE_SHAPES = ["round", "soft", "sharp", "bead"];
+/** A face drawn on the front (+Z) of a part: colours and proportions. The skin is the part's own colour. */
+function faceStyle(value, skin) {
+  if (!isObject(value)) return null;
+  const eyes = hex(value.eyes) || "#4a6fb0";
+  const lines = hex(value.lines) || "#2a1c2c";
+  return {
+    skin: skin || "#f3d3bd", eyes, glint: hex(value.glint) || eyes, lines, brows: hex(value.brows) || lines, blush: hex(value.blush),
+    shape: EYE_SHAPES.includes(value.shape) ? value.shape : "round", size: within(value.size, 0.3, 2, 1), gap: within(value.gap, 0.1, 0.8, 0.42),
+    height: within(value.height, 0.1, 0.9, 0.42), mouth: within(value.mouth, 0.1, 1.2, 0.5), brow: within(value.brow, 0.2, 3, 1), freckles: value.freckles === true,
+  };
+}
 const PATTERNS = ["none", "stripes", "spots", "scales", "checker", "hide", "noise"];
 const MAX_CLIPS = 12;
 const MAX_TRACKS = 80;
@@ -335,11 +356,12 @@ function animations(value, ids, sounds) {
       if (!ids.has(part)) return bad(`Animation "${id}" moves a part that is not in the model: "${part}".`);
       if (moved.has(part)) return bad(`Animation "${id}" has two tracks for "${part}".`);
       moved.add(part);
-      const rotation = keys(track.rotation, duration), position = keys(track.position, duration);
-      if (rotation === "bad" || position === "bad" || (!rotation && !position)) {
-        return bad(`In animation "${id}", "${part}" needs rotation or position keys, each [seconds, x, y, z], in order and within the duration (at most ${MAX_KEYS}).`);
+      const rotation = keys(track.rotation, duration), position = keys(track.position, duration), scale = keys(track.scale, duration);
+      if (Array.isArray(scale) && scale.some((key) => key.slice(1).some((n) => n < 0.001 || n > 100))) return bad(`In animation "${id}", "${part}" is stretched by a number outside 0.001 to 100.`);
+      if (rotation === "bad" || position === "bad" || scale === "bad" || (!rotation && !position && !scale)) {
+        return bad(`In animation "${id}", "${part}" needs rotation, position or scale keys, each [seconds, x, y, z], in order and within the duration (at most ${MAX_KEYS}).`);
       }
-      tracks.push({ part, rotation, position });
+      tracks.push({ part, rotation, position, scale });
     }
     const events = [];
     if (Array.isArray(raw.events) && raw.events.length > 24) return bad(`Animation "${id}" has too many sound events: 24 is the most.`);
@@ -349,7 +371,7 @@ function animations(value, ids, sounds) {
       if (at === null || at < 0 || at > duration || !sounds.has(sound)) return bad(`Animation "${id}" has an event that needs a time within it and a sound from the model's sounds.`);
       events.push({ at, sound });
     }
-    list.push({ id, name: line(raw.name, 40) || id, duration, loop: raw.loop !== false, tracks, events });
+    list.push({ id, name: line(raw.name, 40) || id, duration, loop: raw.loop !== false, ease: raw.ease === true, tracks, events });
   }
   return { ok: true, list };
 }
@@ -427,11 +449,12 @@ function music(value) {
       notes.push({ beat, midi, beats });
       end = Math.max(end, beat + beats);
     }
-    tracks.push({ wave, volume: within(raw.volume, 0, 1, 0.4), notes });
+    // How a note is played: `attack` and `release` in seconds, and `pluck`, which lets it die away as a struck string does.
+    tracks.push({ wave, volume: within(raw.volume, 0, 1, 0.4), attack: within(raw.attack, 0.002, 4, 0.01), release: within(raw.release, 0.01, 4, 0.08), pluck: raw.pluck === true, notes });
   }
   const beats = size(value.beats, 1, 1024) ?? Math.max(1, Math.ceil(end));
   if ((beats * 60) / tempo > 120) return bad("One loop of music lasts at most two minutes.");
-  return { ok: true, music: { name: line(value.name, 60), tempo, beats, volume: within(value.volume, 0, 1, 0.5), tracks } };
+  return { ok: true, music: { name: line(value.name, 60), tempo, beats, volume: within(value.volume, 0, 1, 0.5), echo: within(value.echo, 0, 1, 0), tracks } };
 }
 
 function model(data) {
@@ -464,7 +487,10 @@ function model(data) {
       id, name, parent, scenery: raw.scenery === true, shape: raw.shape, ...dims, position, rotation, offset, scale, color: hex(raw.color),
       color2: hex(raw.color2), pattern, patternScale: within(raw.pattern_scale, 0.1, 50, 4),
       roughness: within(raw.roughness, 0, 1, 0.6), metalness: within(raw.metalness, 0, 1, 0.08),
+      // A lamp or a star keeps its own colour in the dark; glass and a beam of light can be seen through.
+      glow: raw.glow === true, opacity: within(raw.opacity, 0.02, 1, 1), face: faceStyle(raw.face, hex(raw.color)),
     });
+    if (parts.filter((part) => part.face).length > 4) return bad("A model has at most 4 faces.");
   }
   // A part hangs from its parent and moves with it. No part may be its own ancestor.
   const byId = new Map(parts.map((part) => [part.id, part]));
@@ -487,7 +513,7 @@ function model(data) {
     data: {
       units: line(data.units, 12), note: line(data.note, 240), parts,
       detail: DETAILS.includes(data.detail) ? data.detail : "high", shading: data.shading === "flat" ? "flat" : "smooth", ground: data.ground === true,
-      style: data.style === "cartoon" ? "cartoon" : "realistic", scene: surroundings(data.scene), camera: viewpoint(data.camera),
+      style: STYLES.includes(data.style) ? data.style : "realistic", scene: surroundings(data.scene), camera: viewpoint(data.camera),
       animations: clips.list, sounds: sounds.list, music: song.music,
     },
   };
@@ -500,6 +526,177 @@ const modelText = (data) => [
   ...data.sounds.map((sound) => `Sound ${sound.name}: ${Math.round(sound.duration * 100) / 100} s`),
   ...(data.music ? [`Music${data.music.name ? ` ${data.music.name}` : ""}: ${data.music.tempo} beats a minute, ${data.music.tracks.length} track${data.music.tracks.length === 1 ? "" : "s"}`] : []),
 ];
+
+// ---------------------------------------------------------------------------------------------
+// A film: shots in order, each a set, the characters in it, a camera and what is said and heard.
+// Characters and sets are model cards of the same conversation, named by `widget_id` the way a
+// dashboard names its cards, so a character is designed, checked and edited as itself and the
+// film always shows its newest version.
+
+const MAX_CAST = 12;
+const MAX_SHOTS = 40;
+const MAX_FILM_SECONDS = 180;
+export const FILM_CUTS = ["cut", "dissolve", "black", "white", "wipe"];
+export const FILM_EFFECTS = ["speed", "focus", "impact", "flash", "petals", "snow", "rain", "sparkles", "fade"];
+export const FILM_WORDS = ["subtitle", "bubble", "title", "caption"];
+
+/** One value, or keys of `[seconds, value]` within a shot. Every kind of thing that moves in a film is written this way. */
+function moving(value, seconds, width, most, low = -1e5, high = 1e5) {
+  if (value === undefined || value === null) return null;
+  const fine = (n) => number(n) !== null && n >= low && n <= high;
+  if (width === 1 && number(value) !== null) return fine(value) ? [[0, value]] : "bad";
+  if (!Array.isArray(value) || !value.length) return "bad";
+  if (width > 1 && value.length === width && value.every((n) => number(n) !== null)) return value.every(fine) ? [[0, ...value]] : "bad";
+  if (value.length > most) return "bad";
+  const out = [];
+  for (const key of value) {
+    if (!Array.isArray(key) || key.length !== width + 1 || number(key[0]) === null || !key.slice(1).every(fine)) return "bad";
+    if (key[0] < 0 || key[0] > seconds + 1e-6 || (out.length && key[0] <= out[out.length - 1][0])) return "bad";
+    out.push(key.slice());
+  }
+  return out;
+}
+
+/** What of a set's surroundings one shot changes: only the fields it gives. */
+function changedSurroundings(value) {
+  const whole = surroundings(value);
+  if (!whole) return {};
+  const named = { sun_color: "sunColor" };
+  const given = Object.keys(value).map((field) => named[field] ?? field);
+  return Object.fromEntries(Object.entries(whole).filter(([field, made]) => given.includes(field) && made !== null && made !== ""));
+}
+
+/** One character in one shot: where it stands, which way it faces, and what it does and feels from which second. */
+function actor(raw, seconds, cast, shot) {
+  const who = isObject(raw) ? line(raw.who, 64) : "";
+  if (!cast.has(who)) return `Shot "${shot}" has an actor that is not in the cast: "${who}".`;
+  const at = moving(raw.at, seconds, 3, 24), turn = moving(raw.turn, seconds, 1, 24), tilt = triple(raw.tilt, [0, 0, 0]), size_ = moving(raw.size, seconds, 1, 12, 0.01, 100);
+  if (at === "bad" || turn === "bad" || size_ === "bad" || !tilt) return `In shot "${shot}", "${who}" needs \`at\` as [x,y,z] or keys [seconds,x,y,z], and \`turn\` and \`size\` as a number or keys [seconds,number], in order and within the shot (at most 24).`;
+  let held = null;
+  if (raw.on !== undefined) {
+    const by = isObject(raw.on) ? line(raw.on.who, 64) : "";
+    if (!cast.has(by) || by === who) return `In shot "${shot}", "${who}" is held by someone who is not in the cast.`;
+    held = { who: by, part: line(raw.on.part, 64) };
+  }
+  if (raw.acts !== undefined && (!Array.isArray(raw.acts) || raw.acts.length > 16)) return `In shot "${shot}", "${who}" has more than 16 acts.`;
+  const acts = [];
+  for (const act of raw.acts ?? []) {
+    const when = isObject(act) ? number(act.at ?? 0) : null;
+    if (when === null || when < 0 || when > seconds || (acts.length && when < acts[acts.length - 1].at)) return `In shot "${shot}", "${who}" has an act without a time, or out of order.`;
+    if (act.face !== undefined && !FACE_MOODS.includes(act.face)) return `In shot "${shot}", "${who}" has a face that is not one of ${FACE_MOODS.join(", ")}.`;
+    const look = Array.isArray(act.look) && act.look.length === 2 ? act.look.map((n) => within(n, -1, 1, 0)) : null;
+    acts.push({ at: when, play: act.play === undefined ? null : line(act.play, 64), speed: within(act.speed, 0, 4, 1), from: within(act.from, 0, 30, 0), face: act.face ?? null, look, shut: act.shut === true });
+  }
+  // How brightly its glowing parts shine: a lamp that goes out, a star that lights up again.
+  const glow = moving(raw.glow, seconds, 1, 24, 0, 2);
+  if (glow === "bad") return `In shot "${shot}", "${who}" has a \`glow\` that is not a number from 0 to 2 or keys of it.`;
+  return { who, at: at ?? [[0, 0, 0, 0]], turn: turn ?? [[0, 0]], tilt, size: size_ ?? [[0, 1]], glow: glow ?? [[0, 1]], on: held, acts };
+}
+
+function film(data) {
+  const sounds = soundEffects(data.sounds);
+  if (!sounds.ok) return sounds;
+  const song = music(data.music);
+  if (!song.ok) return song;
+  const heard = new Set(sounds.list.map((sound) => sound.id));
+  const cast = idList(data.cast, MAX_CAST, "cast member", (raw, id) => {
+    const widget = line(raw.widget ?? raw.id, 80);
+    if (!ID.test(widget)) return `Cast member "${id}" needs \`widget\`: the \`widget_id\` of a 3D model card in this conversation.`;
+    return { id, widget, name: line(raw.name, 40) || id, color: hex(raw.color), voice: raw.voice === undefined ? null : within(raw.voice, 60, 1200, 220) };
+  });
+  if (!cast.ok) return cast;
+  const known = new Map(cast.list.map((member) => [member.id, member]));
+  let total = 0;
+  const shots = idList(data.shots, MAX_SHOTS, "shot", (raw, id) => {
+    const seconds = size(raw.seconds, 0.3, 30);
+    if (!seconds) return `Shot "${id}" needs its length in \`seconds\`, from 0.3 to 30.`;
+    total += seconds;
+    const set = raw.set === undefined || raw.set === null ? null : line(raw.set, 64);
+    if (set !== null && !known.has(set)) return `Shot "${id}" is set in a place that is not in the cast: "${set}".`;
+    if (raw.actors !== undefined && (!Array.isArray(raw.actors) || raw.actors.length > 8)) return `Shot "${id}" has more than 8 actors.`;
+    const actors = [];
+    for (const each of raw.actors ?? []) {
+      const made = actor(each, seconds, known, id);
+      if (typeof made === "string") return made;
+      if (actors.some((other) => other.who === made.who)) return `Shot "${id}" has "${made.who}" twice. A second one needs a cast entry of its own.`;
+      actors.push(made);
+    }
+    for (const each of actors) if (each.on && (!actors.some((other) => other.who === each.on.who) || actors.find((other) => other.who === each.on.who).on)) return `In shot "${id}", "${each.who}" is held by "${each.on.who}", who is not standing in it.`;
+    const eye = isObject(raw.camera) ? raw.camera : {};
+    const from = moving(eye.from, seconds, 3, 12), to = moving(eye.to, seconds, 3, 12), zoom = moving(eye.zoom, seconds, 1, 12, 5, 120), roll = moving(eye.roll, seconds, 1, 12, -180, 180);
+    if (!from || !to || [from, to, zoom, roll].includes("bad")) return `Shot "${id}" needs a camera: \`from\` and \`to\` as [x,y,z] or keys [seconds,x,y,z], and optionally \`zoom\` (5 to 120 degrees) and \`roll\`.`;
+    const light = moving(raw.light, seconds, 1, 24, 0, 4);
+    if (light === "bad") return `Shot "${id}" has a \`light\` that is not a number from 0 to 4 or keys of it.`;
+    const cues = (list, most, what, build) => {
+      if (list === undefined) return [];
+      if (!Array.isArray(list) || list.length > most) return `Shot "${id}" has more than ${most} ${what}.`;
+      const out = [];
+      for (const cue of list) {
+        const at = isObject(cue) ? number(cue.at ?? 0) : null;
+        if (at === null || at < 0 || at > seconds) return `Shot "${id}" has one of its ${what} outside the shot.`;
+        const made = build(cue, at);
+        if (typeof made === "string") return made;
+        out.push(made);
+      }
+      return out;
+    };
+    const say = cues(raw.say, 8, "lines", (cue, at) => {
+      const text = line(cue.text, 160), who = cue.who === undefined ? null : line(cue.who, 64);
+      if (!text) return `Shot "${id}" has a line with no text.`;
+      if (who !== null && !known.has(who)) return `Shot "${id}" has a line said by someone who is not in the cast: "${who}".`;
+      return { at, seconds: Math.min(seconds - at, within(cue.seconds, 0.3, 30, Math.max(1.2, text.length / 15))), who, text, as: FILM_WORDS.includes(cue.as) ? cue.as : "subtitle", quiet: cue.quiet === true };
+    });
+    if (typeof say === "string") return say;
+    const effects = cues(raw.effects, 8, "effects", (cue, at) => {
+      if (!FILM_EFFECTS.includes(cue.kind)) return `Shot "${id}" has an effect that is not one of ${FILM_EFFECTS.join(", ")}.`;
+      return { kind: cue.kind, at, seconds: Math.min(seconds - at, within(cue.seconds, 0.05, 30, seconds)), color: hex(cue.color), amount: within(cue.amount, 0, 1, 0.5), x: within(cue.x, -1, 2, 0.5), y: within(cue.y, -1, 2, 0.5), angle: within(cue.angle, -360, 360, 0) };
+    });
+    if (typeof effects === "string") return effects;
+    const played = cues(raw.sounds, 16, "sounds", (cue, at) => {
+      const sound = line(cue.sound, 64);
+      return heard.has(sound) ? { at, sound, volume: within(cue.volume, 0, 2, 1) } : `Shot "${id}" plays a sound the film does not have: "${sound}".`;
+    });
+    if (typeof played === "string") return played;
+    const cut = FILM_CUTS.includes(raw.cut) ? raw.cut : "cut";
+    return {
+      id, title: line(raw.title, 80) || id, seconds, set, scene: changedSurroundings(raw.scene), light: light ?? [[0, 1]], actors,
+      camera: { from, to, zoom: zoom ?? [[0, 35]], roll: roll ?? [[0, 0]], shake: within(eye.shake, 0, 1, 0), ease: eye.ease !== false },
+      cut, cutSeconds: Math.min(seconds, within(raw.cut_seconds, 0.05, 3, 0.5)), say, effects, sounds: played, note: line(raw.note, 240),
+    };
+  });
+  if (!shots.ok) return shots;
+  if (total > MAX_FILM_SECONDS) return bad(`A film lasts at most ${MAX_FILM_SECONDS} seconds; this one is ${Math.round(total)}.`);
+  return {
+    ok: true,
+    data: {
+      note: line(data.note, 240), style: STYLES.includes(data.style) ? data.style : "anime", sketch: data.sketch === true, twos: data.twos !== false, glow: within(data.glow, 0, 1, 0.35),
+      seconds: total, cast: cast.list, shots: shots.list, sounds: sounds.list, music: song.music,
+    },
+  };
+}
+
+const filmText = (data) => [
+  ...(data.note ? [data.note] : []),
+  `${data.shots.length} shot${data.shots.length === 1 ? "" : "s"}, ${Math.round(data.seconds * 10) / 10} seconds. Cast: ${data.cast.map((member) => `${member.name} (${member.widget})`).join(", ")}`,
+  ...data.shots.flatMap((shot, index) => [
+    `${index + 1}. ${shot.title} (${shot.seconds} s)${shot.note ? `: ${shot.note}` : ""}`,
+    ...shot.say.map((said) => `   ${said.who ? `${data.cast.find((member) => member.id === said.who).name}: ` : ""}${said.text}`),
+  ]),
+];
+
+/**
+ * The model cards a film is made of, as they are now in the conversation: each cast member's
+ * checked data, or a sentence saying why it is not there. The sources are the index's own.
+ */
+export function filmCast(data, index) {
+  return data.cast.map((member) => {
+    const newest = index.latest.get(member.widget);
+    const source = newest ? index.sources.get(`${member.widget}@${newest.version}`) : undefined;
+    if (source === undefined) return { ...member, source: "", reason: index.broken?.has(member.widget) ? `The card \`${member.widget}\` did not pass its check: ${index.broken.get(member.widget)}` : `No card named \`${member.widget}\` is in this conversation yet.` };
+    if (index.types?.get(member.widget) !== "model") return { ...member, source: "", reason: `\`${member.widget}\` is not a 3D model.` };
+    return { ...member, source, reason: "" };
+  });
+}
 
 function map(data) {
   const latitude = number(data.latitude), longitude = number(data.longitude);
@@ -722,6 +919,7 @@ export const WIDGET_TYPES = {
   form: { label: "Form", check: form, text: formText, actions: { submit: { once: true } } },
   steps: { label: "Steps", check: steps, text: stepsText, actions: { retry_step: {} } },
   dashboard: { label: "Dashboard", check: dashboard, text: dashboardText, actions: {} },
+  film: { label: "Film", check: film, text: filmText, actions: {} },
 };
 
 // ---------------------------------------------------------------------------------------------

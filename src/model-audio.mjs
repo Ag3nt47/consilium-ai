@@ -2,6 +2,7 @@
 // (genui.mjs), with the browser's own audio engine. Nothing is loaded: there is no audio file and
 // no address anywhere in a model. The same functions play a sound live, put it into a recorded
 // video, and render it to a WAV file.
+import { filmSounds } from "./film-plan.mjs";
 
 export const SAMPLE_RATE = 44_100;
 
@@ -48,6 +49,16 @@ function envelope(context, when, length, volume, attack, release) {
   return gain;
 }
 
+/** A gain that is loudest at once and dies away, as a struck bell or a plucked string does. */
+function struck(context, when, length, volume) {
+  const gain = context.createGain();
+  gain.gain.setValueAtTime(0, when);
+  gain.gain.linearRampToValueAtTime(volume, when + 0.006);
+  gain.gain.exponentialRampToValueAtTime(Math.max(1e-5, volume * 0.012), when + Math.max(0.02, length - 0.01));
+  gain.gain.linearRampToValueAtTime(0, when + length);
+  return gain;
+}
+
 /** Schedules one sound effect to start at `when`. */
 export function scheduleSound(context, out, sound, when, volume = 1) {
   for (const layer of sound.layers) {
@@ -80,6 +91,7 @@ export function scheduleSound(context, out, sound, when, volume = 1) {
     if (layer.filter) {
       const filter = context.createBiquadFilter();
       filter.type = layer.filter.type;
+      if (layer.filter.narrow) filter.Q.value = layer.filter.narrow;
       filter.frequency.setValueAtTime(layer.filter.from, start);
       filter.frequency.exponentialRampToValueAtTime(layer.filter.to, end);
       node = node.connect(filter);
@@ -100,23 +112,59 @@ const DRUM_SOUNDS = {
   hat: { layers: [{ wave: "noise", from: 1760, to: 1760, start: 0, length: 0.05, volume: 0.35, attack: 0.001, release: 0.04, filter: { type: "highpass", from: 6000, to: 6000 }, vibrato: null }] },
 };
 
-/** Schedules one loop of the music to start at `when`; says when that loop ends. */
-export function scheduleMusic(context, out, music, when, volume = 1) {
+/** A room for the music to sound in: noise that dies away, the same every time. */
+const rooms = new WeakMap();
+function room(context) {
+  let made = rooms.get(context);
+  if (!made) {
+    const length = Math.round(context.sampleRate * 2.4);
+    made = context.createBuffer(2, length, context.sampleRate);
+    for (const side of [0, 1]) {
+      const samples = made.getChannelData(side), noise = noiseSamples(length, 0x51f15e5 + side * 7919);
+      let soft = 0;
+      for (let i = 0; i < length; i += 1) {
+        const at = i / length;
+        // Later echoes are duller, as they are in a real room.
+        soft += (noise[i] - soft) * (0.5 - 0.42 * at);
+        samples[i] = soft * (1 - at) ** 2.6;
+      }
+    }
+    rooms.set(context, made);
+  }
+  return made;
+}
+
+/**
+ * Schedules one loop of the music to start at `when`; says when that loop ends. `from` leaves
+ * out what comes before that many seconds of it, for a film that is started partway.
+ */
+export function scheduleMusic(context, out, music, when, volume = 1, from = 0) {
   const beat = 60 / music.tempo;
+  let voices = out;
+  if (music.echo) {
+    const wet = context.createGain(), hall = context.createConvolver();
+    voices = context.createGain();
+    hall.buffer = room(context);
+    wet.gain.value = music.echo;
+    voices.connect(out);
+    voices.connect(hall).connect(wet).connect(out);
+  }
   for (const track of music.tracks) {
     const level = track.volume * music.volume * volume;
     for (const note of track.notes) {
       if (note.beat >= music.beats) continue;
       const start = when + note.beat * beat;
+      if (from && note.beat * beat < from - 0.02) continue;
       if (Object.hasOwn(DRUM_SOUNDS, track.wave)) {
-        scheduleSound(context, out, DRUM_SOUNDS[track.wave], start, level);
+        scheduleSound(context, voices, DRUM_SOUNDS[track.wave], start, level);
         continue;
       }
       const length = Math.max(0.03, Math.min(note.beats, music.beats - note.beat) * beat);
       const voice = context.createOscillator();
       voice.type = track.wave;
       voice.frequency.value = noteFrequency(note.midi);
-      voice.connect(envelope(context, start, length, level, 0.01, Math.min(0.08, length / 2))).connect(out);
+      // A struck or plucked note is loudest at once and dies away over its length; any other is held.
+      voice.connect(track.pluck ? struck(context, start, length, level) : envelope(context, start, length, level, track.attack ?? 0.01, Math.min(track.release ?? 0.08, length * 0.7))).connect(voices);
       voice.start(start);
       voice.stop(start + length);
     }
@@ -186,4 +234,26 @@ export function eventsBetween(clip, from, to) {
     }
   }
   return out;
+}
+
+/**
+ * Everything a film sounds like, from `from` seconds into it: every effect and murmur at its
+ * moment, and the music under them until the last shot ends. All of it goes through one gentle
+ * limiter, so a clap of thunder over the music does not break up.
+ */
+export function scheduleFilm(context, out, film, when, from = 0) {
+  const limit = context.createDynamicsCompressor(), line = context.createGain(), level = context.createGain();
+  Object.assign(limit.threshold, { value: -9 });
+  Object.assign(limit.ratio, { value: 6 });
+  Object.assign(limit.knee, { value: 6 });
+  Object.assign(limit.attack, { value: 0.004 });
+  Object.assign(limit.release, { value: 0.18 });
+  // The limiter raises what it lets through; this takes it back down, so nothing reaches full scale.
+  level.gain.value = 0.72;
+  line.connect(limit).connect(level).connect(out);
+  // What began a moment before is left out: half a sound started late is worse than none.
+  for (const cue of filmSounds(film)) if (cue.at >= from - 0.02) scheduleSound(context, line, cue.sound, when + Math.max(0, cue.at - from), cue.volume);
+  if (!film.music) return;
+  const loop = musicSeconds(film.music);
+  for (let at = 0; at < film.seconds; at += loop) if (at + loop > from) scheduleMusic(context, line, film.music, when + at - from, 1, Math.max(0, from - at));
 }
