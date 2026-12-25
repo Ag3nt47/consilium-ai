@@ -1862,6 +1862,31 @@ impl Engine {
         self.sent_elsewhere_in(&events, after)
     }
 
+    /// `sent_elsewhere`, for the watcher, which asks every 400 ms while a turn runs. With the
+    /// mark its last finished look left, only the lines added to the log since are read. The
+    /// answer is the same: every entry left unread is numbered `after` or lower (`load_after`),
+    /// so none of them is a message sent after `after`, and none is newer than `after` either.
+    /// Also returns the mark to keep if this look is finished with.
+    fn sent_elsewhere_since(&self, conv: &str, after: u64, mark: Option<&store::LogMark>) -> ((Vec<Event>, u64), Option<store::LogMark>) {
+        let (events, mark) = self.store.load_after(conv, after, mark).unwrap_or_default();
+        (self.sent_elsewhere_in(&events, after), mark)
+    }
+
+    /// What the window has not been shown of a conversation whose log changed: the entries
+    /// numbered after `shown`, and the number of the newest entry now. With the mark the last
+    /// look left, only the lines added to the log are read, and the answer is the one a read of
+    /// the whole log gives. Also returns the mark to keep for the next look.
+    fn added_for_window(&self, conv: &str, shown: u64, mark: Option<&store::LogMark>) -> (Vec<Event>, u64, Option<store::LogMark>) {
+        let (mut events, mark) = self.store.load_after(conv, shown, mark).unwrap_or_default();
+        if events.is_empty() {
+            // A short read may leave out every entry, and then cannot say which is the newest.
+            events = self.store.load(conv).unwrap_or_default();
+        }
+        let last = events.last().map_or(shown, |e| e.seq);
+        events.retain(|e| e.seq > shown);
+        (events, last, mark)
+    }
+
     fn sent_elsewhere_in(&self, events: &[Event], after: u64) -> (Vec<Event>, u64) {
         let mine = self.mine.lock().unwrap();
         Self::sent_elsewhere_with_mine(events, after, &mine)
@@ -2659,6 +2684,11 @@ don't repeat changes that are already made.",
         // conversations whose AIs the other process is running.
         let mut seen: HashMap<String, (u64, u64)> = HashMap::new();
         let mut elsewhere: HashSet<String> = HashSet::new();
+        // For each turn running here: how far into its conversation's log the last finished look
+        // for messages got, so the next one reads only what was added (`sent_elsewhere_since`).
+        let mut marks: HashMap<String, store::LogMark> = HashMap::new();
+        // For `mirror`: the same for each conversation whose additions were shown in the window.
+        let mut shown: HashMap<String, store::LogMark> = HashMap::new();
         if mirror {
             for m in self.store.list() {
                 let last = self.store.last_seq(&m.id);
@@ -2676,6 +2706,7 @@ don't repeat changes that are already made.",
                 .iter()
                 .map(|(k, r)| (k.clone(), r.turn.clone(), r.started, r.council.clone(), r.cursor.clone()))
                 .collect();
+            marks.retain(|marked, _| here.iter().any(|(conv, ..)| conv == marked));
             for (conv, turn, started, council, cursor) in &here {
                 for agent in crate::switched::off(self.store.dir(), conv) {
                     council.stop_agent(&agent);
@@ -2689,7 +2720,7 @@ don't repeat changes that are already made.",
                     continue;
                 }
                 let mut c = cursor.lock().unwrap();
-                let (messages, last) = self.sent_elsewhere(conv, *c);
+                let ((messages, last), mark) = self.sent_elsewhere_since(conv, *c, marks.get(conv));
                 let mut all = true;
                 let mut stopped_receipts = None;
                 for m in messages {
@@ -2724,24 +2755,36 @@ don't repeat changes that are already made.",
                 }
                 if all {
                     *c = last;
+                    // Only now, with nothing left for a later look: a message that could not be
+                    // joined stays after the old mark, and is read again with everything since.
+                    if let Some(mark) = mark {
+                        marks.insert(conv.clone(), mark);
+                    }
                 }
             }
             self.retry_deferred_peer_receipts();
             if !mirror {
                 continue;
             }
-            for m in self.store.list() {
+            let listed = self.store.list();
+            // A deleted conversation's mark is of no further use.
+            if shown.len() > listed.len() {
+                shown.retain(|marked, _| listed.iter().any(|m| m.id == *marked));
+            }
+            for m in listed {
                 let len = self.store.log_len(&m.id);
                 let (old_len, old_last) = seen.get(&m.id).copied().unwrap_or((0, 0));
                 let changed = len != old_len;
                 if changed {
-                    let events = self.store.load(&m.id).unwrap_or_default();
-                    let last = events.last().map_or(old_last, |e| e.seq);
+                    let (added, last, mark) = self.added_for_window(&m.id, old_last, shown.get(&m.id));
                     // The window drops duplicates, so events this process already showed do no harm.
-                    for e in events.iter().filter(|e| e.seq > old_last) {
+                    for e in &added {
                         self.ui.event(e);
                     }
                     seen.insert(m.id.clone(), (len, last));
+                    if let Some(mark) = mark {
+                        shown.insert(m.id.clone(), mark);
+                    }
                 }
                 if self.running_here(&m.id) {
                     elsewhere.remove(&m.id);
@@ -3215,6 +3258,11 @@ impl council::Host for RealHost {
         // The projects' GitHub checks, as last read by the background watcher.
         if let Some(w) = workspace.as_deref().filter(|_| !local) {
             live.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
+        }
+        // Last, when everything the model is told is known: the shape is left out when any of it
+        // teaches a box the shape has no field for. A review turn answers in its own form.
+        if focused && settings.local_shaped_replies && !reviewing {
+            system = crate::local_reply::with_shape(system, std::env::consts::OS);
         }
         let handoff = self.store.handoff_path(conv);
         let mut elevated_commands = prompt::elevated_command_grants(&events, agent.id);
@@ -3940,6 +3988,10 @@ or run commands. Reply with exactly the word OK and nothing else.";
 }
 
 #[cfg(test)]
+#[path = "engine_watch_tail_tests.rs"]
+mod watch_tail_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn in_flight_admits_one_caller_per_conversation_until_released() {
@@ -4225,6 +4277,47 @@ mod tests {
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
         (done.reply.expect("the local model produces a reply"), prompts)
+    }
+
+    /// Off, a local model's request is what it always was. On, its server is asked for the shape,
+    /// the reply arrives as ordinary text with one command box, and that box runs no sooner.
+    #[tokio::test]
+    async fn a_local_reply_in_the_fixed_shape_arrives_as_ordinary_text() {
+        const SHAPED: &str = r#"{"answer":"Reading the pager.","beyond":"","command":"grep -n page_count src/pager.rs","tasks":[]}"#;
+        const PLAIN: &str = "Reading the pager.\n\n```bash\ngrep -n page_count src/pager.rs\n```";
+        let dir = std::env::temp_dir().join(format!("consilium-shaped-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Pager").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Fix the off-by-one error in src/pager.rs so the last page is shown").unwrap();
+        let shape = |system: &str| crate::local_reply::shell_of(system);
+
+        assert!(!engine.config.get().local_shaped_replies, "off until the person turns it on");
+        let (_, prompts) = ask_local_model(&engine, &conv, "ShapeA", vec![PLAIN]).await;
+        assert_eq!(shape(&prompts[0].0), None);
+
+        engine.config.set_local_shaped_replies(true).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "ShapeB", vec![SHAPED]).await;
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        assert_eq!(shape(&prompts[0].0), Some(shell), "{}", prompts[0].0);
+        assert_eq!(reply.text, PLAIN.replace("```bash", &format!("```{shell}")));
+
+        // The checks on a local model's reply read the same text: a survey is still sent back.
+        let survey = r#"{"answer":"","beyond":"","command":"ls -R","tasks":[]}"#;
+        let (reply, prompts) = ask_local_model(&engine, &conv, "ShapeC", vec![survey, SHAPED]).await;
+        assert_eq!((prompts.len(), reply.text.starts_with("Reading the pager.")), (2, true));
+
+        // An empty reply is asked for again, in plain text.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "ShapeD", vec![r#"{"answer":"","beyond":"","command":"","tasks":[]}"#, PLAIN]).await;
+        assert_eq!(prompts.iter().map(|(system, _)| shape(system)).collect::<Vec<_>>(), [Some(shell), None]);
+        assert!(reply.text.contains("grep -n page_count"));
+
+        // A model that thinks first is asked for plain text.
+        let (_, prompts) = ask_named_local_model(&engine, &conv, "ShapeE", "deepseek-r1", vec![PLAIN]).await;
+        assert_eq!(shape(&prompts[0].0), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The whole way round for an MCP tool: the model is told of the tools of a server the person

@@ -76,6 +76,8 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
+import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
+import { MeaningSearchSettings } from "./MeaningSearch";
 import { ScorecardButton } from "./Scorecard";
 import { RuleBooks } from "./RuleBooks";
 import { ProcessInventoryView } from "./ProcessInventoryView";
@@ -494,6 +496,36 @@ function requestText(line: string): string | null {
   return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
 }
 
+/** One line of a message that the request scans act on: a REQUEST or a WITHDRAW, and which line it is. */
+type RequestLine = { line: number; request: string; withdrawal?: undefined } | { line: number; withdrawal: string; request?: undefined };
+
+/**
+ * The REQUEST and WITHDRAW lines of one message, read once. Three scans below run for every event
+ * that arrives, and each cut every message of the conversation into lines again: about 70 ms an
+ * event at 5,000 long messages. A message's text is not changed after it is written, so its lines
+ * are kept beside it for as long as the message itself is, and the text is compared in case one
+ * ever is. The table hangs on this function, not beside it, because
+ * tests/request-tray-replay.test.mjs lifts these functions out of the file by name.
+ */
+function requestLines(event: ChatEvent): readonly RequestLine[] {
+  const self = requestLines as typeof requestLines & { kept?: WeakMap<ChatEvent, { text: string; lines: readonly RequestLine[] }> };
+  const kept = (self.kept ??= new WeakMap());
+  const known = kept.get(event);
+  if (known && known.text === event.text) return known.lines;
+  const lines: RequestLine[] = [];
+  for (const [line, text] of event.text.split(/\r?\n/).entries()) {
+    const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
+    if (withdrawal) {
+      lines.push({ line, withdrawal });
+      continue;
+    }
+    const request = requestText(text);
+    if (request) lines.push({ line, request });
+  }
+  kept.set(event, { text: event.text, lines });
+  return lines;
+}
+
 /**
  * Stable identity of the ordinary local requests that should wake an already-enabled Auto-run
  * chat. Depending on the request keys, rather than only whether one exists, also wakes when one
@@ -518,8 +550,7 @@ function localAutoApprovalSignature(
     if (event.ts < freshAfter || event.source_event) continue;
     if (memberIds && !memberIds.includes(event.sender)) continue;
     let requestIndex = 0;
-    for (const [index, line] of event.text.split(/\r?\n/).entries()) {
-      const request = requestText(line);
+    for (const { line: index, request } of requestLines(event)) {
       if (!request) continue;
       const structured = event.requests?.[requestIndex++] === request;
       const key = requestKey(event.id, index);
@@ -644,8 +675,7 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     if (e.sender !== "human") {
       const me = `${e.sender}|${e.via ?? ""}`;
       let requestIndex = 0;
-      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
-        const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
+      for (const { line, request, withdrawal } of requestLines(e)) {
         if (withdrawal) {
           for (const [request, keys] of [...waiting]) {
             if (!withdraws(withdrawal, request)) continue;
@@ -659,7 +689,6 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
           }
           continue;
         }
-        const request = requestText(text);
         if (!request) continue;
         const key = requestKey(e.id, line);
         const entry = { key, request, sender: e.sender };
@@ -699,8 +728,7 @@ function pendingRequests(events: ChatEvent[], answered: Map<string, RequestResol
   for (const e of events) {
     if ((e.seq <= afterSeq && e.ts < freshAfter) || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
     let requestIndex = 0;
-    for (const [line, text] of e.text.split(/\r?\n/).entries()) {
-      const request = requestText(text);
+    for (const { line, request } of requestLines(e)) {
       if (!request) continue;
       const structured = e.requests?.[requestIndex++] === request;
       // The historical migration floor must not discard a fresh structured request on a
@@ -7102,6 +7130,16 @@ export default function App() {
             <LocalWorkLogSwitch
               on={council?.local_work_log ?? true}
               onSaved={(on) => setCouncil((c) => (c ? { ...c, local_work_log: on } : c))}
+              onError={setError}
+            />
+            <LocalShapedRepliesSwitch
+              on={council?.local_shaped_replies ?? false}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_shaped_replies: on } : c))}
+              onError={setError}
+            />
+            <MeaningSearchSettings
+              on={council?.meaning_search ?? false}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, meaning_search: on } : c))}
               onError={setError}
             />
             <div className="section-label">Rule books</div>

@@ -4883,6 +4883,10 @@ fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool
 }
 
 #[cfg(test)]
+#[path = "peer_sync_save_cost_tests.rs"]
+mod save_cost_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

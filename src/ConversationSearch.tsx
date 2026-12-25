@@ -3,6 +3,8 @@ import { api, senderName, type AgentInfo } from "./api";
 import {
   MIN_QUERY, flatResults, highlightParts, searchSummary, searchTerms, type SearchOutcome,
 } from "./conversation-search.mjs";
+import { SimilarMessages, useSimilar } from "./MeaningSearch";
+import { similarHits, similarRows } from "./meaning-search.mjs";
 import "./conversation-search.css";
 
 const WAIT_MS = 180;
@@ -31,8 +33,12 @@ export function ConversationSearch({ agents, current, onOpen, onClose }: {
   const [index, setIndex] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
   const terms = useMemo(() => searchTerms(query), [query]);
-  const rows = useMemo(() => flatResults(outcome), [outcome]);
   const ready = terms.length > 0;
+  const similar = useSimilar(query, ready);
+  const alike = useMemo(() => similarHits(similar.found, outcome), [similar.found, outcome]);
+  const wordRows = useMemo(() => flatResults(outcome), [outcome]);
+  // The word matches keep their places; similar messages arrive later and come after them.
+  const rows = useMemo(() => [...wordRows, ...similarRows(alike)], [wordRows, alike]);
 
   useEffect(() => {
     setFailed("");
@@ -154,10 +160,29 @@ export function ConversationSearch({ agents, current, onOpen, onClose }: {
               </div>
             );
           })}
+          {ready && (
+            <SimilarMessages
+              {...similar}
+              hits={alike}
+              agents={agents}
+              when={when}
+              row={(hit, n, content) => (
+                <button
+                  type="button"
+                  key={hit.event}
+                  className={`search-row search-hit ${wordRows.length + n === index ? "active" : ""}`}
+                  onMouseEnter={() => setIndex(wordRows.length + n)}
+                  onClick={() => open(wordRows.length + n)}
+                >
+                  {content}
+                </button>
+              )}
+            />
+          )}
         </div>
         {ready && outcome && !failed && (
           <div className="search-foot" aria-live="polite">
-            <span>{searchSummary(outcome)}{searching ? " · searching…" : ""}</span>
+            <span>{alike.length && !wordRows.length ? "No word matches" : searchSummary(outcome)}{alike.length ? ` · ${alike.length} similar in meaning` : ""}{searching ? " · searching…" : ""}</span>
             <span>↑ ↓ to move · Enter to open</span>
           </div>
         )}

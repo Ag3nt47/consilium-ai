@@ -50,8 +50,12 @@ mod materials;
 mod mcp;
 mod mcp_client;
 mod handover_log;
+mod local_reply;
 mod local_work_log;
 mod cloud_turn_log;
+mod meaning;
+mod meaning_embed;
+mod meaning_index;
 mod scorecard;
 mod memory;
 mod memory_bank;
@@ -686,6 +690,56 @@ fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_work_log(on).map(|_| ())
+}
+
+/// Whether local models are asked for replies in a fixed shape (see `local_reply`).
+#[tauri::command]
+fn set_local_shaped_replies(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_shaped_replies(on).map(|_| ())
+}
+
+/// "Search by meaning" (see `meaning`): the switch.
+#[tauri::command]
+fn set_meaning_search(meaning: State<Arc<meaning::Meaning>>, on: bool) -> Result<(), String> {
+    meaning.set_on(on)
+}
+
+/// Whether it is on, which model it uses and how far the index is.
+#[tauri::command]
+fn meaning_status(meaning: State<Arc<meaning::Meaning>>) -> meaning::Status {
+    meaning.status()
+}
+
+/// The models on this computer that could be used for it.
+#[tauri::command]
+async fn find_meaning_models(meaning: State<'_, Arc<meaning::Meaning>>) -> Result<Vec<meaning_embed::Found>, String> {
+    meaning.find_models().await
+}
+
+/// Tries a model with a short test text and, when it answers, uses it.
+#[tauri::command]
+async fn choose_meaning_model(meaning: State<'_, Arc<meaning::Meaning>>, server: String, model: String) -> Result<meaning::Status, String> {
+    meaning.choose(&server, &model).await
+}
+
+/// Stops or continues the indexing until Consilium restarts.
+#[tauri::command]
+fn pause_meaning_index(meaning: State<Arc<meaning::Meaning>>, paused: bool) {
+    meaning.pause(paused);
+}
+
+/// Deletes the index and turns the switch off, after the human confirmed it.
+#[tauri::command]
+async fn delete_meaning_index(meaning: State<'_, Arc<meaning::Meaning>>) -> Result<(), String> {
+    let meaning = meaning.inner().clone();
+    meaning.delete().await
+}
+
+/// Messages about what the query is about, nearest first. Nothing with the switch off.
+#[tauri::command]
+async fn search_by_meaning(meaning: State<'_, Arc<meaning::Meaning>>, query: String) -> Result<meaning::Found, String> {
+    let meaning = meaning.inner().clone();
+    meaning.search(&query).await
 }
 
 /// The local work log for the Local AIs window: the newest turns, and whether it is on.
@@ -3246,6 +3300,10 @@ pub fn run() {
                     }
                 });
             }
+            // Finds messages by topic with a local embedding model. Idle unless it is turned on.
+            let meaning = Arc::new(meaning::Meaning::new(&data, engine.store.clone(), engine.config.clone(), meaning::Manners::real()));
+            tauri::async_runtime::spawn(meaning.clone().run(std::time::Duration::from_secs(20)));
+            app.manage(meaning);
             app.manage(AppState { engine, transcription, live });
             // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
             // (see `hivemind_status`). No link means no file, which readers treat as unknown.
@@ -3598,6 +3656,14 @@ pub fn run() {
             set_local_mode,
             set_handover_log,
             set_local_work_log,
+            set_local_shaped_replies,
+            set_meaning_search,
+            meaning_status,
+            find_meaning_models,
+            choose_meaning_model,
+            pause_meaning_index,
+            delete_meaning_index,
+            search_by_meaning,
             read_local_work_log,
             clear_local_work_log,
             open_local_work_log_folder,

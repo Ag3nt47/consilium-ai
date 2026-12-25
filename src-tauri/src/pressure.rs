@@ -404,6 +404,20 @@ pub fn parallel_agent_limit() -> usize {
     capacity(host.cpus().len().max(1), host.total_memory() / (1024 * 1024)).1
 }
 
+/// Whether nearly all of this computer's memory is in use, for work that can wait. Asked often,
+/// so only the memory is read, and at most every ten seconds.
+pub fn short_of_memory() -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, short)) = last.filter(|(at, _)| at.elapsed() < Duration::from_secs(10)) {
+        return short;
+    }
+    let wanted = RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram());
+    let short = System::new_with_specifics(wanted).is_ok_and(|host| host.total_memory() > 0 && host.available_memory() < host.total_memory() / 10);
+    *last = Some((Instant::now(), short));
+    short
+}
+
 fn from_parts(percent: u8, cpu_percent: u8, memory_percent: u8, cores: usize, total_memory_mb: u64) -> SystemPressure {
     let label = match percent {
         90..=100 => "Saturated",

@@ -77,6 +77,11 @@ fn hosted() -> &'static Mutex<HostedRequests> {
     HOSTED.get_or_init(|| Mutex::new(HostedRequests::default()))
 }
 
+/// Whether a model here is answering a linked computer now.
+pub(crate) fn hosting() -> bool {
+    !hosted().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).active.is_empty()
+}
+
 impl HostedRequests {
     fn prune_early_cancels(&mut self, now_ms: u64) {
         self.early_cancels
