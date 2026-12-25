@@ -170,17 +170,20 @@ jobs:
           set -euo pipefail
           mkdir -p oneclick
           B=src-tauri/target
-          copy() { # copy <find pattern> <new name>
-            f="$(find "$B" -path "*/bundle/*" -name "$1" -type f | head -1)"
-            if [ -z "$f" ]; then echo "::error::no bundle matching $1"; exit 1; fi
+          V="$(node -p 'require("./package.json").version')"
+          # The bundle folders also hold the packaging tools (0.4.0 published linuxdeploy's AppImage
+          # as Consilium's), so each file is named in full and must be the only one of that name.
+          copy() { # copy <exact file name> <new name>
+            f="$(find "$B" -path "*/bundle/*" -name "$1" -type f)"
+            if [ ! -f "$f" ]; then echo "::error::expected exactly one bundle named $1, found: ${f:-none}"; exit 1; fi
             cp "$f" "oneclick/$2"
           }
           case "$RUNNER_OS" in
-            macOS)   copy '*.dmg' Consilium-macOS.dmg ;;
-            Windows) copy '*-setup.exe' Consilium-Windows-Setup.exe ;;
-            Linux)   copy '*.AppImage' Consilium-Linux-x86_64.AppImage
-                     copy '*.deb' Consilium-Linux-amd64.deb
-                     copy '*.rpm' Consilium-Linux-x86_64.rpm ;;
+            macOS)   copy "Consilium_${V}_universal.dmg" Consilium-macOS.dmg ;;
+            Windows) copy "Consilium_${V}_x64-setup.exe" Consilium-Windows-Setup.exe ;;
+            Linux)   copy "Consilium_${V}_amd64.AppImage" Consilium-Linux-x86_64.AppImage
+                     copy "Consilium_${V}_amd64.deb" Consilium-Linux-amd64.deb
+                     copy "Consilium-${V}-1.x86_64.rpm" Consilium-Linux-x86_64.rpm ;;
           esac
           if [ "$PREVIEW" != "true" ]; then
             gh release upload "$TAG" oneclick/* --clobber --repo "$GITHUB_REPOSITORY"

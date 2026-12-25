@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.4.1
+
+**While you were away** ([docs/CATCH_UP.md](docs/CATCH_UP.md)): after 20 minutes or more, a short briefing says what finished, what failed and what waits for you. **When Ollama stops**, a card asks whether to restart it, keep it off or find out why. It also repairs the Linux AppImage download of 0.4.0. The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.4.0
 
 **Missions** ([docs/MISSIONS.md](docs/MISSIONS.md)): give the council one job and what must be true at the end, and leave it. "Done" counts only with a proof Consilium finds itself, you get one report of what is proved and what is not, and one click puts a Git project's files back. **Waiting for you** ([docs/APPROVAL_INBOX.md](docs/APPROVAL_INBOX.md)) lists everything that needs your answer, from every conversation. Cloud AIs get less than half the instructions with an ordinary request and a shorter copy of a long conversation, from which they can ask for more. The app harness knows ten more apps, and AIs without tools of their own can use a browser ([docs/MCP.md](docs/MCP.md)). The list is in [CHANGELOG.md](CHANGELOG.md).
