@@ -3,11 +3,12 @@
 //! ever executed: git runs no hooks on clone, submodules, LFS smudging, local-file transports
 //! and symlinks are switched off, and the walk below only reads metadata and a few small files.
 
+use crate::one_shot::{self, End};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Stop walking after this many files so a huge monorepo can't stall the app.
@@ -68,51 +69,29 @@ fn repos_dir() -> Result<PathBuf, String> {
 
 fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     if let Some(d) = dir {
         cmd.arg("-C").arg(d);
     }
-    let mut child = cmd
-        .args([
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "core.symlinks=false",
-            "-c", "protocol.file.allow=never",
-            "-c", "protocol.ext.allow=never",
-            "-c", "submodule.recurse=false",
-            "-c", "credential.helper=",
-        ])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("git not available: {e}"))?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                if out.status.success() {
-                    return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
-                }
-                let err = String::from_utf8_lossy(&out.stderr);
-                return Err(crate::redact::scrub(err.lines().last().unwrap_or("git failed")));
-            }
-            Ok(None) if start.elapsed() < CLONE_TIMEOUT => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("git took longer than 2 minutes and was stopped".into());
-            }
-        }
+    cmd.args([
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.symlinks=false",
+        "-c", "protocol.file.allow=never",
+        "-c", "protocol.ext.allow=never",
+        "-c", "submodule.recurse=false",
+        "-c", "credential.helper=",
+    ])
+    .args(args)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GCM_INTERACTIVE", "never")
+    .env("GIT_LFS_SKIP_SMUDGE", "1")
+    .env("GIT_CONFIG_NOSYSTEM", "1");
+    let limits = one_shot::Limits { time: CLONE_TIMEOUT, keep: one_shot::ANSWER, stop: None };
+    let out = one_shot::run_blocking(cmd, limits).map_err(|e| format!("git not available: {e}"))?;
+    match out.end {
+        End::Exited(status) if status.success() => Ok(out.stdout.text().trim().to_string()),
+        End::Exited(_) => Err(crate::redact::scrub(out.stderr.text().lines().last().unwrap_or("git failed"))),
+        End::TooMuch => Err("git printed far too much and was stopped".into()),
+        End::OutOfTime | End::Stopped => Err("git took longer than 2 minutes and was stopped".into()),
     }
 }
 

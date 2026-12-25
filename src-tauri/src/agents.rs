@@ -13,7 +13,7 @@
 //! conversation has no project folder, it runs in a fresh empty temporary folder with tools off.
 //! Higher levels run it in the project folder with the matching permissions.
 
-use crate::{config::Access, store::TokenUsage};
+use crate::{config::Access, one_shot, store::TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -383,31 +383,25 @@ pub(crate) fn command(path: &Path) -> Command {
 
 /// Runs a short status command and returns its combined output, or None.
 async fn probe(path: &Path, args: &[&str]) -> Option<String> {
-    let _lease = crate::cli_updates::try_shared().ok()?;
-    let mut cmd = command(path);
-    cmd.args(args);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
-    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
-    Some(s.trim().to_string())
+    probe_with(path, args, None).await
 }
 
 /// Runs a short machine-readable command whose request is supplied on stdin.
 async fn probe_input(path: &Path, args: &[&str], input: &str) -> Option<String> {
+    probe_with(path, args, Some(input.as_bytes().to_vec())).await
+}
+
+async fn probe_with(path: &Path, args: &[&str], input: Option<Vec<u8>>) -> Option<String> {
     let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
-    cmd.args(args).stdin(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    stdin.write_all(input.as_bytes()).await.ok()?;
-    stdin.shutdown().await.ok()?;
-    drop(stdin);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    cmd.args(args);
+    let limits = one_shot::Limits { time: PROBE_TIMEOUT, keep: one_shot::ANSWER, stop: None };
+    let out = one_shot::run(cmd, input, limits).await.ok()?;
+    if !matches!(out.end, one_shot::End::Exited(_)) {
+        return None;
+    }
+    let mut s = out.stdout.text();
+    s.push_str(&out.stderr.text());
     Some(s.trim().to_string())
 }
 

@@ -4,7 +4,7 @@ use crate::{
     agent_updates,
     agents::{self, Kind},
     engine::Engine,
-    setup,
+    one_shot, setup,
 };
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -204,15 +204,13 @@ async fn read_command(
     timeout: Duration,
 ) -> Option<String> {
     let mut command = agents::command(program);
-    command.current_dir(dir).args(args).stderr(Stdio::null());
-    let output = tokio::time::timeout(timeout, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
+    command.current_dir(dir).args(args);
+    let limits = one_shot::Limits { time: timeout, keep: one_shot::ANSWER, stop: None };
+    let output = one_shot::run(command, None, limits).await.ok()?;
+    if !output.success() {
         return None;
     }
-    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+    Some(String::from_utf8(output.stdout.into_bytes()).ok()?.trim().to_owned())
 }
 
 async fn version(dir: &Path, path: &Path) -> Option<String> {

@@ -79,6 +79,7 @@ mod offload;
 mod offline_update;
 pub mod ollama;
 mod ollama_down;
+mod one_shot;
 pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;

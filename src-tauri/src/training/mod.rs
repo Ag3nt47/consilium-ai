@@ -479,12 +479,14 @@ async fn run_process(
         .map_err(err)?;
     cmd.stdout(Stdio::from(log.try_clone().map_err(err)?))
         .stderr(Stdio::from(log));
+    #[cfg(unix)]
+    cmd.process_group(0); // so a cancel also ends what it started, such as pip's own downloads
     let mut process = cmd
         .spawn()
         .map_err(|e| format!("Could not launch trainer dependency: {e}"))?;
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => { let _ = process.kill().await; Err("Trainer operation canceled.".into()) }
+        _ = cancel.cancelled() => { crate::agents::kill_tree(process.id(), &mut process).await; Err("Trainer operation canceled.".into()) }
         result = process.wait() => if result.map_err(err)?.success() { Ok(()) } else { Err("Trainer command failed. See trainer.log in the training storage folder.".into()) },
     }
 }
@@ -1070,6 +1072,29 @@ mod tests {
     fn test_root() -> PathBuf {
         root_in(&std::env::temp_dir().join(format!("consilium-training-{}", uuid::Uuid::new_v4())))
             .unwrap()
+    }
+
+    /// The shell stands in for pip, which works through programs of its own.
+    #[tokio::test]
+    async fn a_cancel_ends_what_the_trainer_started_too() {
+        if std::env::consts::OS == "windows" {
+            return;
+        }
+        let dir = test_root();
+        let mut cmd = command("sh");
+        cmd.arg("-c").arg("(touch \"$0/started\"; sleep 3; touch \"$0/survived\") & sleep 60").arg(&dir);
+        let cancel = CancellationToken::new();
+        let stopper = async {
+            while !dir.join("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            cancel.cancel();
+        };
+        let (done, ()) = tokio::join!(run_process(cmd, &dir, &cancel), stopper);
+        assert_eq!(done.unwrap_err(), "Trainer operation canceled.");
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(!dir.join("survived").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

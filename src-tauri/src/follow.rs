@@ -834,7 +834,7 @@ async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit
     } else {
         tokio::process::Command::new(program)
     };
-    cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.args(args);
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
@@ -846,18 +846,22 @@ async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit
         }
     }
     cmd.env("CONSILIUM_DATA", &data).env("CARGO_TARGET_DIR", data.join("update").join("target"));
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let out = tokio::time::timeout(limit, cmd.output())
+    use crate::one_shot;
+    /// Of each of the step's two outputs: a build prints a lot, and the log needs its start and end.
+    const LOG_KEPT: usize = 4 * 1024 * 1024;
+    let limits = one_shot::Limits { time: limit, keep: one_shot::Keep::Ends(LOG_KEPT), stop: None };
+    let out = one_shot::run(cmd, None, limits)
         .await
-        .map_err(|_| format!("`{program} {}` took too long", args.join(" ")))?
         .map_err(|e| format!("couldn't run {program} ({e}); it's needed to build updates on this computer"))?;
-    append(log, &String::from_utf8_lossy(&out.stdout));
-    append(log, &String::from_utf8_lossy(&out.stderr));
-    if out.status.success() {
+    let stderr = out.stderr.text();
+    append(log, &out.stdout.text());
+    append(log, &stderr);
+    if out.success() {
         Ok(())
+    } else if !matches!(out.end, one_shot::End::Exited(_)) {
+        Err(format!("`{program} {}` took too long", args.join(" ")))
     } else {
-        let last = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
+        let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
         Err(format!("`{program} {}` failed{}", args.first().unwrap_or(&""), if last.is_empty() { String::new() } else { format!(": {last}") }))
     }
 }
