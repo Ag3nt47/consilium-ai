@@ -7,7 +7,7 @@ import { netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { CardWriting } from "./typed";
 import { clock } from "./fmt";
 import {
-  CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, indexWidgets, parseWidget, readActionLine, widgetFallback, widgetText,
+  CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, editKey, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
   type ActionEvent, type ApprovalData, type ChartData, type DiagramData, type DiffData, type DispatchResult, type ModelData,
   type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
@@ -26,7 +26,7 @@ const WidgetMap = lazy(() => import("./WidgetMap"));
 
 type Deliver = (event: ActionEvent, widget: Widget, author: string | undefined) => unknown;
 
-const EMPTY: WidgetIndex = { latest: new Map(), sent: new Map() };
+const EMPTY: WidgetIndex = { latest: new Map(), sent: new Map(), sources: new Map(), failed: new Map() };
 let hubIndex = EMPTY;
 let hubDeliver: Deliver | null = null;
 const hubListeners = new Set<() => void>();
@@ -681,6 +681,22 @@ export function WidgetCard({ source, by, at, reveal = false, writing = false, or
 }
 
 /** A `WIDGET-ACTION:` line in the person's own message, said in words instead of as JSON. */
+/**
+ * A widget made by an edit: the conversation's index has already applied the edit to the version
+ * before it, so this draws the result like any widget, or says in plain text why it could not.
+ */
+export function WidgetEditCard({ source, eventId, by, at, reveal = false, writing = false, order = 0 }: { source: string; eventId: string; by: string; at: number; reveal?: boolean; writing?: boolean; order?: number }) {
+  const index = useSyncExternalStore(subscribeHub, readHub);
+  const read = useMemo(() => readWidgetEdit(source), [source]);
+  if (!read.ok) return <WidgetFallback source={source} error={read.error} reveal={reveal} order={order} />;
+  const key = editKey(eventId, read.edit.id, read.edit.version);
+  const made = index.sources.get(key);
+  if (made === undefined) {
+    return <WidgetFallback source={source} error={index.failed.get(key) ?? "the widget it changes is not in this conversation."} reveal={reveal} order={order} />;
+  }
+  return <WidgetCard source={made} by={by} at={at} reveal={reveal} writing={writing} order={order} />;
+}
+
 export function WidgetActionLine({ text }: { text: string }) {
   const action = readActionLine(text);
   if (!action) return <>{text}</>;

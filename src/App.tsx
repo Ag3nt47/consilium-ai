@@ -113,8 +113,8 @@ import { CiBadge, ProjectVersions } from "./projects";
 import { useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { StatusBoxCard, StatusDock } from "./StatusBox";
 import { isStatusLanguage } from "./status-boxes.mjs";
-import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetLanguage } from "./genui.mjs";
-import { WidgetActionLine, WidgetCard, WidgetStage, useWidgetHub } from "./WidgetCard";
+import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetEditLanguage, isWidgetLanguage } from "./genui.mjs";
+import { WidgetActionLine, WidgetCard, WidgetEditCard, WidgetStage, useWidgetHub } from "./WidgetCard";
 import { SCENE_ACTION_PREFIX, isSceneLanguage } from "./scene.mjs";
 import { SceneActionLine, SceneChip, useAureliaScenes } from "./SceneChip";
 import { TaskBoardPanel } from "./tasks";
@@ -754,6 +754,7 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           const fence = fences[fi];
           if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
           if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isWidgetEditLanguage(fence.lang)) return <WidgetEditCard key={i} source={fence.code} eventId={event.id} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
           if (fence.closed && isSceneLanguage(fence.lang)) return <SceneChip key={i} source={fence.code} conversation={event.conversation} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}

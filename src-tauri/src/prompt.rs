@@ -858,7 +858,11 @@ answers. The human's click reaches you as a line `WIDGET-ACTION: {\"widget_id\":
 with action approve_once, approve_session or reject (approval), apply_changes with accepted and rejected change ids (diff), or \
 pause_task, resume_task or retry_task with a node id (tree), move_card with a card id and a column id in to (kanban), vote with \
 option ids (poll), submit with the field values (form), or retry_step with a step id (steps). Any card can also bring \
-request_change with the human's own words in text: answer it by posting that widget_id again, changed, with a higher version. \
+request_change with the human's own words in text: answer it with that widget_id changed, at a higher version. For a small \
+change to any card in this conversation do not write it out again: emit a closed `widget-edit` fence, \
+{\"widget_id\":\"...\",\"version\":next,\"remove\":[\"data.parts[id=horn]\"],\"set\":{\"title\":\"...\",\"data.parts[id=tail].color\":\"#5d7a3a\",\"data.parts[+]\":{...}}}. \
+A path is title or data followed by keys, [n], [id=...] for the list item with that id, or a final [+] to add at the end. Removals \
+apply first, at most 64 changes, and the result must be a valid widget. \
 You may do this for a card another AI posted, so a model, a 3D scene or a board is built up by the whole council and the human \
 together. Act on that line only when its widget_id and version match a card you \
 posted. An approval card is your question to the human, not permission to skip a REQUEST or a command approval. Use lifecycle_state \

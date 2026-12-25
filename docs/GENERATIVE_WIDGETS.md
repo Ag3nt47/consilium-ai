@@ -241,6 +241,47 @@ computer draws. It is then a WebM file. Otherwise the card is recorded live whil
 animations play, which is only as smooth as the computer can draw at that size; the file is
 then WebM or MP4, whichever the engine records.
 
+## Changing a card without writing it out again
+
+A large card is expensive to send twice: a 3D model can be tens of thousands of characters, and
+changing one colour used to mean posting all of it again. An AI can post a `widget-edit` fence
+instead. It names the card, gives the next version, and says only what is different:
+
+````
+```widget-edit
+{
+  "widget_id": "trex",
+  "version": 7,
+  "remove": ["data.parts[id=horn]"],
+  "set": {
+    "title": "T. rex, green",
+    "data.parts[id=tail].color": "#5d7a3a",
+    "data.parts[+]": { "id": "spike", "parent": "tail", "shape": "cone", "radius": 0.2, "height": 0.6 }
+  }
+}
+```
+````
+
+- A path starts at `title`, `lifecycle_state`, `theme_override`, `source_run_id` or `data`, and
+  goes on by keys (`data.columns`), places in a list (`[2]`), list items by their `id`
+  (`[id=tail]`), and a final `[+]` to add at the end of a list. A card's `widget_id` and `type`
+  are what it is and cannot be edited.
+- Removals are applied first, in the order written, then each `set`. At most 64 changes in one
+  edit; past that, write the card out.
+- The edit changes the newest earlier version of that card in the conversation, by any AI. The
+  version it gives must be higher.
+- What the edit makes is then a card like any other: it goes through the same check, whole, so
+  an edit can do nothing a card written out could not. The **Source** under the card shows the
+  whole card the edit made.
+- An edit that cannot be applied is shown as text with the reason: the card it names is not in
+  the newest 400 messages, a path leads nowhere, or the result is not a valid card. It makes no
+  version, so the next edit still changes the last good one.
+
+Measured in a test: recolouring one part of a 120-part model is an edit of under a fiftieth of
+the model's size. Checked in a browser: an edit posted into a conversation replaced the pinned
+card with the new version, and a bad one was shown as text with its reason. Not checked: an AI
+writing one unprompted.
+
 ## Beside the chat
 
 A card that arrives is pinned beside the chat: it takes the larger share of the chat column and
@@ -253,7 +294,7 @@ never pushes it out.
 
 Under a pinned card is a box to ask for a change in your own words ("add a river", "make the
 tread deeper"). It goes to the AIs you are asking in the message box, and any of them may answer
-by posting the card again with a higher version, including a card another AI made. That is how
+by posting the card again with a higher version, or a `widget-edit` naming only what changed, including for a card another AI made. That is how
 a model, a 3D scene or a board is built up by you and the council together.
 
 In the Netrunner theme a card arrives like a command box does: the box first, then its title
