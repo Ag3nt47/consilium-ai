@@ -168,6 +168,8 @@ test("the work log is on by default, has its switch and window, and stays on thi
   const sources = readdirSync(new URL("../src-tauri/src/", import.meta.url), { recursive: true })
     .map(String).filter((name) => name.endsWith(".rs"));
   const users = sources.filter((name) => read(`src-tauri/src/${name}`).includes("local_work_log::")).map((name) => name.replaceAll("\\", "/")).sort();
-  assert.deepEqual(users, ["apiagent.rs", "engine.rs", "lib.rs"]);
+  // The scorecard counts a turn's figures from it (`since`, which reads none of a turn's words),
+  // and the log of cloud turns is kept in the same folder. Neither sends or exports anything.
+  assert.deepEqual(users, ["apiagent.rs", "cloud_turn_log.rs", "engine.rs", "lib.rs", "scorecard.rs"]);
   assert.ok(!read("src-tauri/src/local_work_log.rs").match(/peer_sync|prompt::|\.send_|send_to/), "the log's own code builds no prompt and sends nothing");
 });

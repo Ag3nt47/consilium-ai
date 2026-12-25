@@ -3400,6 +3400,9 @@ checking what it would remove (list the folder first), so everything else still 
             };
             let transcript = prompt::with_focus(prompt::with_live_status(transcript, &live), &brief);
             let system_chars = system.chars().count();
+            // A cloud AI's turn is timed for the scorecard, when the person has that log on. A
+            // local model's turn is timed by its work log instead.
+            let cloud_turn = (!local && settings.cloud_turn_log).then(crate::cloud_turn_log::Clock::start);
             let reply = work_log.ask(system_chars + transcript.chars().count(), agents::run_with_files_observed(
                 agent,
                 access,
@@ -3415,6 +3418,9 @@ checking what it would remove (list the folder first), so everything else still 
             ))
             .await
             .map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
+            // Stopped here, so what Consilium does with the reply afterwards is not counted as
+            // the AI's time.
+            let cloud_turn = cloud_turn.map(crate::cloud_turn_log::Clock::stop);
             // A local model's reply that left the request goes back to it once, with the reason;
             // what it still gets wrong after that is held, never run.
             let reply = match (focus.as_ref(), reply) {
@@ -3625,6 +3631,15 @@ checking what it would remove (list the folder first), so everything else still 
             }
             // Last, when nothing more changes the reply; a line that cannot be written is dropped.
             work_log.finish(&reply);
+            if let Some(waited) = cloud_turn {
+                crate::cloud_turn_log::record(&data, crate::cloud_turn_log::Turn {
+                    conversation: &workload_host.conversation,
+                    agent: agent.id,
+                    chosen_model: chosen_model.as_deref(),
+                    review: reviewing,
+                    waited,
+                }, &reply);
+            }
             Ok(council::CompletedReply {
                 reply,
                 workload: Some(workload),
@@ -4466,6 +4481,101 @@ mod tests {
         engine.config.set_local_work_log(true).unwrap();
         ask_local_model(&engine, &conv, "WorkI", vec!["Change the loop bound."]).await;
         assert_eq!(logged().len(), 8);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A cloud AI's turn, through the real prompt and HTTP path, leaves one line saying how long
+    /// it took and how it ended; a local model's turn leaves none there, and the switch stops it.
+    #[tokio::test]
+    async fn a_cloud_ais_turn_is_timed_for_the_scorecard_and_the_switch_stops_it() {
+        use crate::cloud_turn_log::{Ended, Entry};
+        const KEY: &str = "CONSILIUM_TEST_CLOUD_TURN_KEY";
+        const REPLY: &str = "The loop stops one page early. I changed the bound in src/pager.rs.";
+        let dir = std::env::temp_dir().join(format!("consilium-cloud-turn-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Pager").unwrap().id;
+        engine.store.append(&conv, "human", "message", vec![], "Fix the off-by-one error in src/pager.rs so the last page is shown").unwrap();
+        let log = crate::cloud_turn_log::path(&engine.data);
+        let logged = || -> Vec<Entry> {
+            std::fs::read_to_string(&log).unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+        };
+        // A cloud AI on a chat API: the same scripted server, reached with a key from the
+        // environment, as an AI the person added with their own key is.
+        std::env::set_var(KEY, "not-a-real-key");
+        let cloud = |id: &'static str, base_url: String| -> &'static Agent {
+            let provider = Box::leak(Box::new(crate::apiagent::Provider {
+                base_url: Box::leak(base_url.into_boxed_str()), env_var: KEY, key_page: "", prefer: &["cloud-test"], family: "", local: false,
+            }));
+            Box::leak(Box::new(Agent { id, name: id, company: "Test", kind: agents::Kind::CustomApi, provider: Some(provider) }))
+        };
+        let ask = |agent: &'static Agent, stop: CancellationToken| {
+            let host = RealHost::new(&engine, &Pending::new(&conv, vec![agent.id.into()], 1));
+            let events = engine.store.load(&conv).unwrap();
+            async move { council::Host::ask(&host, agent, 1, 1, events, stop).await }
+        };
+
+        // On without being asked for.
+        let (base_url, _) = scripted_local_model(vec![REPLY]).await;
+        let done = ask(cloud("turna", base_url), CancellationToken::new()).await.unwrap();
+        assert_eq!(done.reply.unwrap().text, REPLY);
+        let lines = logged();
+        assert_eq!(lines.len(), 1);
+        // With `--nocapture`, what one line of the log looks like.
+        println!("EXAMPLE LINE: {}", std::fs::read_to_string(&log).unwrap().trim());
+        let first = &lines[0];
+        assert_eq!((first.conversation.as_str(), first.agent.as_str(), first.review, first.ended), (conv.as_str(), "turna", false, Ended::Answered));
+        assert!(first.ts > 0 && first.duration_ms < 60_000, "{first:?}");
+        // Nothing of the request, the reply or the key is written.
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(!text.contains("pager") && !text.contains("loop") && !text.contains("not-a-real-key"), "{text}");
+
+        // A server that fails: the turn's line says it ended in an error, and none of the error's words.
+        let done = ask(cloud("turnb", troubled_local_model(false).await), CancellationToken::new()).await.unwrap();
+        assert!(done.reply.is_err(), "a log line never turns a failure into an answer");
+        assert_eq!((logged()[1].agent.as_str(), logged()[1].ended), ("turnb", Ended::Error));
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("crashed"));
+
+        // Stopped by the person while the AI was working.
+        let stop = CancellationToken::new();
+        let pressed = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            pressed.cancel();
+        });
+        let done = ask(cloud("turnc", troubled_local_model(true).await), stop).await;
+        assert!(matches!(done.map(|done| done.reply), Ok(Err(ref error)) if error == "stopped"));
+        let third = &logged()[2];
+        assert_eq!(third.ended, Ended::Stopped);
+        assert!(third.duration_ms >= 1_000, "{third:?}");
+
+        // A review of a local AI's proposal is marked, so it is not counted as a time to answer.
+        let (base_url, _) = scripted_local_model(vec!["LOCAL_REVIEW: {\"action\":\"hold\",\"reason\":\"not sure\"}"]).await;
+        let reviewer = cloud("turnd", base_url);
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec![reviewer.id.into()], 1));
+        council::Host::ask_review(&host, reviewer, 1, 1, engine.store.load(&conv).unwrap(), CancellationToken::new()).await.unwrap().reply.unwrap();
+        assert!(logged()[3].review);
+
+        // A local model's turn is timed by its own work log, and adds nothing here.
+        ask_local_model(&engine, &conv, "TurnE", vec!["BEYOND: there is no project folder here."]).await;
+        assert_eq!(logged().len(), 4);
+
+        // The scorecard reads the answered turn's time, and nothing for the ones that did not answer.
+        let report = crate::scorecard::build(&engine.store, &engine.data, &engine.config.get(), Some(&conv), 0);
+        let waits = |agent: &str| report.overall.iter().find(|row| row.agent == agent).map(|row| row.waits_ms.clone());
+        assert_eq!(waits("turna"), Some(vec![first.duration_ms]));
+        assert_eq!((waits("turnb"), waits("turnc"), waits("turnd")), (Some(vec![]), Some(vec![]), Some(vec![])));
+        assert!(report.cloud_turn_log);
+
+        // Switched off, nothing is written; switched on again, it is.
+        engine.config.set_cloud_turn_log(false).unwrap();
+        let (base_url, _) = scripted_local_model(vec![REPLY]).await;
+        ask(cloud("turnf", base_url), CancellationToken::new()).await.unwrap().reply.unwrap();
+        assert_eq!(logged().len(), 4);
+        assert!(!crate::scorecard::build(&engine.store, &engine.data, &engine.config.get(), None, 0).cloud_turn_log);
+        engine.config.set_cloud_turn_log(true).unwrap();
+        let (base_url, _) = scripted_local_model(vec![REPLY]).await;
+        ask(cloud("turng", base_url), CancellationToken::new()).await.unwrap().reply.unwrap();
+        assert_eq!(logged().len(), 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 

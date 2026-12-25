@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.3.97
+
+A **scorecard** ([docs/SCORECARD.md](docs/SCORECARD.md)) under **usage**: what each AI in the council did on this computer (turns, time to answer, tokens, tasks finished of those taken, failed and denied commands), with every figure showing how many it rests on and "too few to say" where it rests on too few. It never changes who a message goes to. The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.3.96
 
 **MCP tools** ([docs/MCP.md](docs/MCP.md)) for the AIs that had none: chat-API and local models can use the tools of MCP servers you add and switch on, each call checked and approved like a command. And a **dashboard card** that arranges other cards in a grid beside the chat. The list is in [CHANGELOG.md](CHANGELOG.md).

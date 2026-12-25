@@ -51,6 +51,8 @@ mod mcp;
 mod mcp_client;
 mod handover_log;
 mod local_work_log;
+mod cloud_turn_log;
+mod scorecard;
 mod memory;
 mod memory_bank;
 mod scoped_memory;
@@ -698,6 +700,27 @@ async fn read_local_work_log(state: State<'_, AppState>) -> Result<local_work_lo
 async fn clear_local_work_log(state: State<'_, AppState>) -> Result<(), String> {
     let data = state.engine.data.clone();
     ui_request::blocking(move || local_work_log::clear(&data)).await
+}
+
+/// The scorecard: what each AI did on this computer since `from`, counted from the records kept
+/// here. `id` is the open conversation, whose project gets counts of its own. The front end
+/// supplies the day's start because Rust has no UI timezone.
+#[tauri::command]
+async fn read_scorecard(state: State<'_, AppState>, id: Option<String>, from: u64) -> Result<scorecard::Report, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(scorecard::build(&engine.store, &engine.data, &engine.config.get(), id.as_deref(), from))).await
+}
+
+#[tauri::command]
+fn set_cloud_turn_log(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_cloud_turn_log(on).map(|_| ())
+}
+
+/// Deletes the log of how long cloud AIs took, after the human confirmed it in the scorecard.
+#[tauri::command]
+async fn clear_cloud_turn_log(state: State<'_, AppState>) -> Result<(), String> {
+    let data = state.engine.data.clone();
+    ui_request::blocking(move || cloud_turn_log::clear(&data)).await
 }
 
 /// Opens the folder the local work log is in, in the system's file manager.
@@ -3578,6 +3601,9 @@ pub fn run() {
             read_local_work_log,
             clear_local_work_log,
             open_local_work_log_folder,
+            read_scorecard,
+            set_cloud_turn_log,
+            clear_cloud_turn_log,
             set_auto_install_updates,
             set_auto_update_agent_clis,
             stress_test_link,

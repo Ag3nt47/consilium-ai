@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 const INVITATION: &str = "Cloud review invitation: ";
 const ACCEPTED: &str = "Cloud review response accepted: ";
-const OUTCOME: &str = "Cloud review outcome: ";
+pub(crate) const OUTCOME: &str = "Cloud review outcome: ";
 const RESPONSE: &str = "LOCAL_REVIEW: ";
 pub(crate) const MAX_AGE: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const MAX_PROPOSAL: usize = 16 * 1024;

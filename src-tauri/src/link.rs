@@ -5939,6 +5939,10 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_outgoing_write_does_not_block_incoming_messages() {
         use tokio::io::AsyncReadExt;
+        // Every byte crosses a one-byte pipe, so on a busy machine each step can take seconds.
+        // The limits only stop a hang: what the test checks is the order things happen in. Two
+        // seconds was too little for a loaded macOS runner and failed a release run.
+        const PATIENCE: Duration = Duration::from_secs(30);
 
         let dir = std::env::temp_dir().join(format!("link-duplex-{}", uuid::Uuid::new_v4()));
         let (local, received) = node(&dir, "local");
@@ -5969,16 +5973,16 @@ mod tests {
         });
         // Prove that a write has started, then leave that direction blocked.
         let mut first_byte = [0];
-        tokio::time::timeout(Duration::from_secs(2), remote_stream.read_exact(&mut first_byte))
+        tokio::time::timeout(PATIENCE, remote_stream.read_exact(&mut first_byte))
             .await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), remote_stream.write_all(line.as_bytes()))
+        tokio::time::timeout(PATIENCE, remote_stream.write_all(line.as_bytes()))
             .await.unwrap().unwrap();
-        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+        let delivered = tokio::time::timeout(PATIENCE, async {
             while received.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.is_ok();
-        let resumed = delivered && tokio::time::timeout(Duration::from_secs(2), async {
+        let resumed = delivered && tokio::time::timeout(PATIENCE, async {
             let stream = AsyncReadExt::chain(std::io::Cursor::new(first_byte), remote_stream);
             let mut reader = BufReader::new(stream);
             let mut got_outbound = false;

@@ -8,6 +8,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
 import type { SearchOutcome } from "./conversation-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
+import type { ScorecardReport } from "./scorecard.mjs";
 import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallView, McpDraft, McpView } from "./mcp.mjs";
 
@@ -422,6 +423,8 @@ export interface Council {
   handover_log?: boolean;
   /** Every turn a local AI takes is logged on this computer, to review how it did (on unless turned off). */
   local_work_log?: boolean;
+  /** How long each cloud AI's turn took is logged on this computer, for the scorecard (on unless turned off). */
+  cloud_turn_log?: boolean;
 }
 
 /** The local work log, as the Local AIs window is given it. */
@@ -1093,6 +1096,14 @@ const appApi = {
   clearLocalWorkLog: () => invoke<void>("clear_local_work_log"),
   /** Opens the folder the log is in, in the system's file manager. */
   openLocalWorkLogFolder: () => invoke<void>("open_local_work_log_folder"),
+  /**
+   * What each AI did on this computer since `from`, counted from the records kept here. `id` is
+   * the open conversation, whose project is counted apart as well.
+   */
+  scorecard: (id: string | null, from: number) => invoke<ScorecardReport>("read_scorecard", { id, from }),
+  setCloudTurnLog: (on: boolean) => invoke<void>("set_cloud_turn_log", { on }),
+  /** Deletes the log of how long cloud AIs took. Call only after the human confirmed it. */
+  clearCloudTurnLog: () => invoke<void>("clear_cloud_turn_log"),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   setAutoUpdateAgentClis: (on: boolean) => invoke<void>("set_auto_update_agent_clis", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */

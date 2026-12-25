@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.97
+
+- A scorecard for the council (**usage** beside Council → **Scorecard**). For each AI, over today, 7 days or 30 days, in this project or everywhere: turns answered and failed, typical and slow-end time to answer, tokens, tasks finished of those it took, tasks handed on, blocked or reopened, command boxes run, failed and denied, and for a local model its speed, corrections and hand-overs. See [docs/SCORECARD.md](docs/SCORECARD.md).
+  - Every figure says what it counts and how many it rests on. A share or a typical time that rests on fewer than 5 reads "too few to say", with the raw counts beside it.
+  - Under the table is what the figures support, in plain words: "In trail-guide over the last 7 days, Claude finished 14 of the 16 tasks it took; Gemini 3 of 9." One AI is called ahead only when the gap is larger than chance would usually explain with that many tasks; otherwise it says the figures do not pick between them.
+  - It is a reading aid and nothing else. It never changes who a message goes to, no AI is told it, and nothing is weighted behind the scenes. Different AIs are given different work, so it is not a fair ranking, and the panel says so; the kind of task is not recorded, so like is compared with like by project only.
+  - No cost is shown, because no price is stored and none is invented.
+  - It is counted from what Consilium already keeps, so it covers past conversations. One thing is new: how long a cloud AI's turn took, one line a turn in `logs/cloud-turns.jsonl` (when, which conversation, which AI and model, how long, how it ended). No request and no reply is saved. It stays on this computer, is never sent to an AI, synced or exported, is capped near 8 MiB, and has a switch and a Clear button in the panel. Cloud timings therefore start with this version.
+  - "Finished" means marked done on the task board, which an AI reports itself. The panel says that too.
+  - Checked: counting from records written by the app's own writers, the timing log through the real request path with a scripted server, the wording and arithmetic, and the panel in a browser on sample data. On a sample of 150 conversations and 289 MB it opened in 0.56 seconds, and 0.06 when nothing had changed. Not checked: real conversations, or the installed app.
+- A release run of 0.3.96 failed once on a macOS runner in a linked-computers test that this release did not touch: it allowed 2 seconds for steps that cross a one-byte test pipe. The same files had passed that job minutes earlier. The limits are now 30 seconds; what the test checks is unchanged.
+
 ## 0.3.96
 
 - MCP tools for the AIs that had none. Claude Code, Codex and Gemini CLI speak MCP themselves; the AIs Consilium talks to over a chat API, and local models, had only command boxes. They can now use the tools of MCP servers you add. See [docs/MCP.md](docs/MCP.md).
