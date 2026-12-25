@@ -93,8 +93,9 @@ async fn done_counts_only_with_proofs_consilium_can_find_and_everything_can_be_p
     let back = bench.last();
     assert!(back.starts_with(NOT_YET) && back.contains("there is no file site/index.html") && back.contains("`npm test` failed the last time")
         && back.contains("no proof was given"), "{back}");
-    let told = guidance(&bench.data.0, &bench.conv, &bench.engine.store.load(&bench.conv).unwrap());
-    assert!(told.contains("Goal: Publish the site") && told.contains("Failed here and not solved since: `npm test`"), "{told}");
+    assert!(guidance(&bench.data.0, &bench.conv).contains("Goal: Publish the site"));
+    let told = tried(&bench.data.0, &bench.conv, &bench.engine.store.load(&bench.conv).unwrap());
+    assert!(told.contains("Failed here and not solved since: `npm test`"), "{told}");
 
     write(&bench.project, "site/index.html", "<h1>Hello</h1>\n");
     bench.ran("npm test", 0);
@@ -111,7 +112,7 @@ async fn done_counts_only_with_proofs_consilium_can_find_and_everything_can_be_p
     assert!(report.checks.contains("Auto-run is off"), "a check of the project never runs where commands need a click");
     let said = bench.last();
     assert!(said.starts_with(&format!("{REPORT}: finished")) && said.contains("not checked, the AI says: I read it twice."), "{said}");
-    assert_eq!(guidance(&bench.data.0, &bench.conv, &[]), "", "an ended mission asks nothing more of anyone");
+    assert_eq!(guidance(&bench.data.0, &bench.conv), "", "an ended mission asks nothing more of anyone");
 
     let view = list(&bench.data.0, &bench.conv).unwrap().remove(0);
     assert!(view.can_undo);
@@ -191,6 +192,20 @@ fn a_command_cut_off_partway_is_to_be_looked_at_and_not_repeated() {
     bench.start(&["x"]);
     let asked = bench.say("claude", "```bash\ngit push origin main\n```");
     bench.engine.store.append(&bench.conv, council::CONSILIUM, "system", vec![], &runcmd::unknown_outcome_note(&asked.id, 0)).unwrap();
-    let told = guidance(&bench.data.0, &bench.conv, &bench.engine.store.load(&bench.conv).unwrap());
+    let told = tried(&bench.data.0, &bench.conv, &bench.engine.store.load(&bench.conv).unwrap());
     assert!(told.contains("outcome unknown: `git push origin main`. Look at what it already changed"), "{told}");
+}
+
+#[test]
+fn every_conversation_hears_what_failed_until_it_works() {
+    let bench = bench();
+    let told = || tried(&bench.data.0, &bench.conv, &bench.engine.store.load(&bench.conv).unwrap());
+    assert_eq!(told(), "");
+    bench.ran("cargo build", 101);
+    assert!(told().contains("TRIED HERE") && told().contains("`cargo build`"));
+    bench.ran("cargo build", 0);
+    assert_eq!(told(), "");
+    bench.ran("npm run deploy", 1);
+    for i in 0..LOOK_BACK { bench.say("claude", &format!("Step {i}")); }
+    assert_eq!(told(), "", "what failed long ago is no longer news");
 }

@@ -245,9 +245,22 @@ fn ran(events: &[Event], since: u64) -> Vec<Ran> {
         .collect()
 }
 
+/// How far back a conversation without a mission is read for commands that failed.
+const LOOK_BACK: usize = 120;
+
 /// What went wrong here before, so nobody tries it a second time: commands that failed and have
-/// not succeeded since, and commands that were cut off, whose outcome nobody knows.
-fn tried(events: &[Event], since: u64) -> String {
+/// not succeeded since, and commands that were cut off, whose outcome nobody knows. It changes
+/// from turn to turn, so it belongs in the live status and not in the instructions.
+pub fn tried(data: &Path, conversation: &str, events: &[Event]) -> String {
+    let since = match active(data, conversation) {
+        Some(mission) => mission.started_seq,
+        None => events.iter().rev().nth(LOOK_BACK).map_or(0, |event| event.seq),
+    };
+    let found = tried_since(events, since);
+    if found.is_empty() { found } else { format!("\n\nTRIED HERE (from Consilium's receipts):{found}") }
+}
+
+fn tried_since(events: &[Event], since: u64) -> String {
     let runs = ran(events, since);
     let mut failed: Vec<String> = Vec::new();
     for (i, run) in runs.iter().enumerate() {
@@ -276,20 +289,20 @@ fn tried(events: &[Event], since: u64) -> String {
 }
 
 /// What every AI is told while a mission runs. Empty without one.
-pub fn guidance(data: &Path, conversation: &str, events: &[Event]) -> String {
+pub fn guidance(data: &Path, conversation: &str) -> String {
     let Some(mission) = active(data, conversation) else { return String::new() };
     let conditions = mission.done_when.iter().enumerate().map(|(i, text)| format!("\n  {}. {text}", i + 1)).collect::<String>();
     format!(
         "\n\nMISSION\nThe human gave the council this job and may be away until it is done.\nGoal: {}\nDone when:{conditions}\n\
 - Split it into TASK: lines, share them out and keep going without being asked.\n\
-- Settle ordinary questions yourselves and say what you chose. Use REQUEST: only for what the human alone can decide or allow.{}\n\
+- Settle ordinary questions yourselves and say what you chose. Use REQUEST: only for what the human alone can decide or allow.\n\
 - When every condition is met, one AI ends its message with these lines, each on its own:\n\
 MISSION: done\n\
 PROOF 1: command <the exact command that succeeded in a command box here>\n\
 PROOF 2: file <its path in the project>\n\
 A condition neither can show takes PROOF 3: <how you know>, and is marked for the human as your word only. \
 Consilium checks the proofs and the project's own checks, and sends back what is missing. Never claim a proof you don't have.",
-        one_line(&mission.goal, 900), tried(events, mission.started_seq),
+        one_line(&mission.goal, 900),
     )
 }
 

@@ -96,6 +96,7 @@ mod project_workspace;
 pub mod watchdog;
 mod prompt;
 mod reaper;
+mod recall;
 mod restart;
 mod repo;
 mod runcmd;
@@ -703,6 +704,12 @@ fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_work_log(on).map(|_| ())
+}
+
+/// Whether cloud AIs get a long conversation in a shorter form (`prompt`, `recall`).
+#[tauri::command]
+fn set_short_history(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_short_history(on).map(|_| ())
 }
 
 /// Whether features are explained to cloud AIs only when needed (`guides`).
@@ -3730,6 +3737,7 @@ pub fn run() {
             set_local_work_log,
             set_live_replies,
             set_guides_on_demand,
+            set_short_history,
             set_local_shaped_replies,
             set_meaning_search,
             meaning_status,

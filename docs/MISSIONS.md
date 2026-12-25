@@ -10,7 +10,8 @@ say what should be done, and list what must be true at the end, one a line.
    staged changes and stash are not touched. Files Git ignores are not part of it.
 2. **The council works.** The AIs split the job into tasks, share them out and carry on by
    themselves, with the goal, the conditions and what already failed in front of them. Commands
-   that failed are named so that nobody repeats them unchanged. A command that was cut off partway
+   that failed are named so that nobody repeats them unchanged; this happens in every conversation,
+   with or without a mission. A command that was cut off partway
    is named too, with the instruction to look at what it did before suggesting it again.
 3. **What needs you still waits for you.** A mission approves nothing. With Auto-run off, each
    command waits for your click and the button says **Needs you**. With Auto-run on, commands run

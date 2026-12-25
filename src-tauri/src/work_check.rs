@@ -76,6 +76,15 @@ fn script<'a>(scripts: &'a [(String, String)], name: &str) -> Option<&'a str> {
     (!body.contains("no test specified") && runcmd::risky(body).is_none()).then_some(body.as_str())
 }
 
+/// The project's checks in one line, so that an AI needn't look for them. Empty when none is known.
+pub fn known(workspace: &Path, os: &str, library: &Path) -> String {
+    let checks: Vec<String> = plan(workspace, os, library).into_iter().filter(|check| check.kind != "cheats").map(|check| format!("`{}`", check.shown)).collect();
+    if checks.is_empty() {
+        return String::new();
+    }
+    format!("\nThis project's own checks, as Consilium found them: {}. Run the ones your change touches before you say it is done.\n", checks.join(", "))
+}
+
 /// The checks for the project in `workspace`, cheapest first. `library` is the skill library,
 /// which holds `cheat-check`. Empty when nothing here is known to check.
 pub fn plan(workspace: &Path, os: &str, library: &Path) -> Vec<Check> {

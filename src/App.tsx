@@ -80,7 +80,7 @@ import { MissionPanel, useMissions } from "./MissionPanel";
 import { missionStatus } from "./mission.mjs";
 import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
 import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
-import { GuidesSwitch } from "./GuidesSwitch";
+import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
 import { MeaningSearchSettings } from "./MeaningSearch";
@@ -7199,6 +7199,11 @@ export default function App() {
             <GuidesSwitch
               on={council?.guides_on_demand ?? true}
               onSaved={(on) => setCouncil((c) => (c ? { ...c, guides_on_demand: on } : c))}
+              onError={setError}
+            />
+            <ShortHistorySwitch
+              on={council?.short_history ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, short_history: on } : c))}
               onError={setError}
             />
                 <div className="section-label">Council memory</div>
