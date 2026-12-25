@@ -5,7 +5,7 @@ import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
+import { demoApi, onDemoActivity, onDemoDraft, onDemoEvent, onDemoTurn } from "./demo";
 import type { SearchOutcome } from "./conversation-search.mjs";
 import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
@@ -425,6 +425,7 @@ export interface Council {
   /** Every turn a local AI takes is logged on this computer, to review how it did (on unless turned off). */
   local_work_log?: boolean;
   /** A local model's server is asked to hold its replies to a fixed shape (off unless turned on). */
+  live_replies?: boolean;
   local_shaped_replies?: boolean;
   /** Messages are also found by what they are about, with a model on this computer (off unless turned on). */
   meaning_search?: boolean;
@@ -764,11 +765,21 @@ export interface AgentActivity {
   progress?: { completed: number; total: number; current_task?: string };
 }
 
+/** What one AI has written so far of the answer it is working on (src-tauri/src/draft.rs). An
+ *  empty text takes it away. Never saved, synced or acted on. */
+export interface AgentDraft {
+  conversation: string;
+  agent: string;
+  text: string;
+}
+
 /** A running turn as the window should show it (src-tauri/src/live_turns.rs). */
 export interface LiveTurn {
   turn: TurnState;
   /** The newest activity of each AI still answering. */
   activities: AgentActivity[];
+  /** What each of them has written so far, where it says. */
+  drafts: AgentDraft[];
 }
 
 /** One paired computer, as the direct link sees it (src-tauri/src/link.rs). */
@@ -1107,6 +1118,7 @@ const appApi = {
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
   setLocalWorkLog: (on: boolean) => invoke<void>("set_local_work_log", { on }),
+  setLiveReplies: (on: boolean) => invoke<void>("set_live_replies", { on }),
   setLocalShapedReplies: (on: boolean) => invoke<void>("set_local_shaped_replies", { on }),
   /** The newest turns local AIs took, from the log kept on this computer. */
   localWorkLog: () => invoke<LocalWorkLogView>("read_local_work_log"),
@@ -1475,6 +1487,11 @@ export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {
 export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(onDemoActivity(fn));
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
+}
+
+export function onDraft(fn: (draft: AgentDraft) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(onDemoDraft(fn));
+  return listen<AgentDraft>("consilium://draft", (msg) => fn(msg.payload));
 }
 
 /** Any local or linked-computer mutation of the one network-wide task board. */

@@ -7,6 +7,7 @@ mod app_harness;
 mod agent_roster;
 mod agent_updates;
 mod cli_updates;
+mod api_stream;
 mod apiagent;
 mod attach;
 mod aurelia_scene;
@@ -31,6 +32,7 @@ pub mod auto_power;
 mod council;
 #[cfg(windows)]
 mod crash_guardian;
+mod draft;
 mod engine;
 mod environment_audit;
 mod follow;
@@ -256,6 +258,7 @@ struct Window(AppHandle, Arc<live_turns::LiveTurns>);
 
 impl engine::Ui for Window {
     fn event(&self, e: &Event) {
+        self.1.answered(&e.conversation, &e.sender);
         let _ = self.0.emit(EVENT, e);
         peer_sync::share(e);
         if let Some(state) = self.0.try_state::<AppState>() {
@@ -271,6 +274,11 @@ impl engine::Ui for Window {
         link::note_activity(activity);
         self.1.activity(activity);
         let _ = self.0.emit(ACTIVITY, activity);
+    }
+    /// Only the window is told: linked computers get the finished message.
+    fn draft(&self, draft: &engine::AgentDraft) {
+        self.1.draft(draft);
+        let _ = self.0.emit(DRAFT, draft);
     }
     fn task_board_changed(&self) {
         let _ = self.0.emit(TASK_BOARD_CHANGED, ());
@@ -290,6 +298,7 @@ impl engine::Ui for Window {
 const EVENT: &str = "consilium://event";
 const TURN: &str = "consilium://turn";
 const ACTIVITY: &str = "consilium://activity";
+const DRAFT: &str = "consilium://draft";
 const TASK_BOARD_CHANGED: &str = "consilium://task-board-changed";
 
 /// Every known AI with its install and sign-in state, council membership and access level.
@@ -690,6 +699,12 @@ fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_work_log(on).map(|_| ())
+}
+
+/// Whether each AI's answer is shown while it is written (`draft`).
+#[tauri::command]
+fn set_live_replies(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_live_replies(on).map(|_| ())
 }
 
 /// Whether local models are asked for replies in a fixed shape (see `local_reply`).
@@ -1727,6 +1742,7 @@ fn live_turn(state: State<AppState>, id: String) -> Option<live_turns::LiveTurn>
     Some(state.live.get(&id).unwrap_or_else(|| live_turns::LiveTurn {
         turn: TurnState { state: "running".into(), ..TurnState::idle(&id) },
         activities: vec![],
+        drafts: vec![],
     }))
 }
 
@@ -3656,6 +3672,7 @@ pub fn run() {
             set_local_mode,
             set_handover_log,
             set_local_work_log,
+            set_live_replies,
             set_local_shaped_replies,
             set_meaning_search,
             meaning_status,

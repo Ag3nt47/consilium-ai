@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "run_deadline.rs"]
 mod run_deadline;
+#[path = "cli_draft.rs"]
+mod cli_draft;
 use run_deadline::RunDeadline;
 
 #[cfg(test)]
@@ -1328,6 +1330,15 @@ pub async fn run_with_files_observed(
     .await
 }
 
+/// Set when the installed Claude Code turned out not to know `cli_draft::PARTIAL`; it is asked
+/// again after Consilium restarts, as it may have been updated.
+static CLAUDE_KNOWS_NO_PIECES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this run asks Claude Code to send its answer in pieces, for a live draft.
+fn asks_for_pieces(kind: Kind) -> bool {
+    kind == Kind::ClaudeCode && crate::draft::wanted() && !CLAUDE_KNOWS_NO_PIECES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_observed_at(
     path: &Path,
@@ -1348,12 +1359,23 @@ async fn run_observed_at(
     // so one retry after a short pause is side-effect free. Turns carrying elevation grants are
     // never retried, so a grant can't be presented twice.
     let retry_allowed = kind == Kind::Codex && elevated_commands.is_empty();
+    let in_pieces = asks_for_pieces(kind);
     let first = run_at_with_usage(
         path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
-        activity.clone(), elevated_commands, model,
+        activity.clone(), elevated_commands.clone(), model,
     )
     .await;
     match first {
+        // The other exception: a Claude Code too old to know the option that asks for pieces
+        // stops while reading its options, before it has been given anything to do.
+        Err(error) if in_pieces && cli_draft::does_not_know_partial(&error) && !cancel.is_cancelled() => {
+            CLAUDE_KNOWS_NO_PIECES.store(true, std::sync::atomic::Ordering::Relaxed);
+            run_at_with_usage(
+                path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
+                activity, elevated_commands, model,
+            )
+            .await
+        }
         Err(error) if retry_allowed && is_codex_pre_turn_connect_error(&error) && !cancel.is_cancelled() => {
             tokio::select! {
                 _ = cancel.cancelled() => return Err("stopped".to_string()),
@@ -1444,7 +1466,11 @@ async fn run_at_with_usage(
         _ => (empty.clone(), Access::Chat),
     };
     let reply_file = work.join("reply.txt");
-    let plan = with_model(plan_with_files(kind, access, &dir, &reply_file, system, prompt, files), kind, model);
+    let mut plan = with_model(plan_with_files(kind, access, &dir, &reply_file, system, prompt, files), kind, model);
+    if asks_for_pieces(kind) {
+        let after = plan.args.iter().position(|arg| arg == "--verbose").map_or(0, |at| at + 1);
+        plan.args.insert(after, cli_draft::PARTIAL.into());
+    }
     // Antigravity in a real project folder: the next process starts as soon as this one is done
     // (see `take_spare`). Not for Chat, whose folder is this run's own temporary one.
     let warm_args = (kind == Kind::Antigravity && access != Access::Chat).then(|| plan.args.clone());
@@ -1622,8 +1648,15 @@ async fn execute(
     let mut activity_output = String::new();
     let mut watch_output = true;
     let mut activity_tracker = ActivityTracker::default();
+    let mut draft_reader = cli_draft::Reader::default();
 
     let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<bool, String> {
+        if draft_reader.line(kind, line) {
+            // A piece of a message. The finished message follows, and is what the checks below
+            // read; until then, writing it is progress.
+            watchdog.progress(std::time::Instant::now(), "Writing");
+            return Ok(false);
+        }
         // Read access only reads files; plan mode isn't documented to block shell tools, so stop here.
         if access == Access::Read && kind == Kind::Antigravity && streamed_command(kind, line).is_some() {
             return Err("Consilium stopped a command because Antigravity has read-only access.".into());
@@ -4715,6 +4748,55 @@ mod tests {
             }
         }
         run_at(p, kind, access, ws, system, "convo", &CancellationToken::new(), RUN_TIMEOUT).await
+    }
+
+    /// `run_observed_at` with a live draft, and the drafts it showed.
+    async fn go_live(p: &Path, kind: Kind) -> (Result<String, String>, Vec<String>) {
+        for _ in 0..20 {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let into = seen.clone();
+            let sink: crate::draft::Sink = std::sync::Arc::new(move |text| into.lock().unwrap().push(text));
+            let files = crate::attach::Files::default();
+            let cancel = CancellationToken::new();
+            let reply = crate::draft::shown(Some(sink), run_observed_at(
+                p, kind, Access::Chat, p.parent(), "system", "convo", &files, &cancel, None, Vec::new(), None,
+            )).await;
+            if reply.as_ref().is_err_and(|e| e.contains("Text file busy")) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let seen = seen.lock().unwrap().clone();
+            return (reply.map(|reply| reply.text), seen);
+        }
+        panic!("the fake tool never started");
+    }
+
+    // One test, because both halves share the note of whether the installed Claude Code knows
+    // the option.
+    #[tokio::test]
+    async fn claude_shows_its_answer_as_it_writes_and_an_older_one_still_answers() {
+        let result = r#"{"type":"result","is_error":false,"result":"The loop stops."}"#;
+        let delta = |text: &str| format!(r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{text}"}}}}}}"#);
+        let current = fake(&format!(
+            "cat >/dev/null\ncase \"$*\" in *--include-partial-messages*) ;; *) echo 'not asked for pieces' >&2; exit 1;; esac\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}' '{result}'",
+            delta("The loop "), delta("stops."),
+        ));
+        let (reply, seen) = go_live(&current, Kind::ClaudeCode).await;
+        assert_eq!(reply.unwrap(), "The loop stops.");
+        assert_eq!(seen, ["", "The loop"], "the end of the answer is the message itself");
+        // Without a draft the option is not used.
+        let error = go(&current, Kind::ClaudeCode, Access::Chat, current.parent(), "system").await.unwrap_err();
+        assert!(error.contains("not asked for pieces"), "{error}");
+
+        let older = fake(&format!(
+            "echo run >> \"$(dirname \"$0\")/count\"\ncase \"$*\" in *--include-partial-messages*) echo \"error: unknown option '--include-partial-messages'\" >&2; exit 1;; esac\ncat >/dev/null\nprintf '%s\\n' '{result}'",
+        ));
+        let runs = || std::fs::read_to_string(older.parent().unwrap().join("count")).unwrap().lines().count();
+        assert_eq!(go_live(&older, Kind::ClaudeCode).await.0.unwrap(), "The loop stops.");
+        let first = runs();
+        assert_eq!(go_live(&older, Kind::ClaudeCode).await.0.unwrap(), "The loop stops.");
+        assert_eq!(runs(), first + 1, "after one refusal it is not asked for pieces again");
+        CLAUDE_KNOWS_NO_PIECES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[tokio::test]
