@@ -84,3 +84,31 @@
   color: var(--text);
   font: inherit;
 }
+.research-time {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  margin: 6px 0;
+  font-size: 13px;
+}
+.research-time label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.research-time input[type="time"] {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel) 90%, black);
+  color: var(--text);
+  font: inherit;
+  color-scheme: dark;
+}
+.research-pop .task-tree-branch > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 5px;
+}

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentInfo, Conversation } from "./api";
 import {
-  FORMATS, MAX_TOPIC, SCHEDULES, blockedReason, dueRoutines, lastRunWords, loadRoutines, localDay, markRun,
-  normalizeJob, researchMessage, saveRoutines, upsertRoutine, type ResearchJob,
+  FORMATS, MAX_AGENTS, MAX_TOPIC, SCHEDULES, ableAgents, blockedReason, clock, dueRoutines, lastRunWords, loadRoutines, localDay,
+  markRun, namesWords, normalizeJob, researchMessage, saveRoutines, scheduleWords, upsertRoutine, type ResearchJob,
 } from "./research.mjs";
 import "./research.css";
 
@@ -11,7 +11,8 @@ const START_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(
 /** The app settles first: AIs are probed and conversations loaded before anything is sent. */
 const START_DELAY_MS = 8000;
 const BETWEEN_MS = 4000;
-const RECHECK_MS = 30 * 60 * 1000;
+/** Often enough for a routine set for a time of day to start within a minute of it. */
+const RECHECK_MS = 60 * 1000;
 
 const storage = () => {
   try {
@@ -23,11 +24,14 @@ const storage = () => {
 
 interface Form {
   id: string;
-  agent: string;
+  /** The AI chosen in the tree first, then any others asked the same thing. */
+  agents: string[];
   topic: string;
   project: string;
   format: string;
   schedule: string;
+  at: string;
+  weekdays: boolean;
   conversation: string;
   editing: boolean;
 }
@@ -37,14 +41,17 @@ interface Form {
  * routines kept on this computer. Jobs are sent as ordinary messages (`send`), so the AI's work
  * is in the chat and goes through the usual approvals.
  */
-export function ResearchMenu({ agents, conversations, current, workspace, ready, send }: {
+export function ResearchMenu({ agents, conversations, current, workspace, ready, send, onOpenMessage }: {
   agents: AgentInfo[];
   conversations: Conversation[];
   current: string | null;
   workspace: string | null;
   /** The council and the conversation list are loaded. */
   ready: boolean;
-  send: (conversation: string, text: string, agent: string) => Promise<unknown>;
+  /** Sends one message to these AIs and gives back its id, so the run can be opened later. */
+  send: (conversation: string, text: string, agents: string[]) => Promise<string | undefined>;
+  /** Opens a conversation at one message. */
+  onOpenMessage: (conversation: string, event: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [routines, setRoutines] = useState<ResearchJob[]>(() => loadRoutines(storage()));
@@ -70,12 +77,15 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
 
   /** Sends one routine now and records that it ran. A failed send is left to be tried again. */
   const run = useCallback(async (routine: ResearchJob) => {
-    await live.current.send(routine.conversation, researchMessage(routine, { routine: true }), routine.agent);
-    keep(markRun(live.current.routines, routine.id, { today: localDay(), startId: START_ID, now: Date.now() }));
+    const to = ableAgents(routine, live.current.agents);
+    if (!to.length) throw new Error("none of its AIs can take it now");
+    const event = await live.current.send(routine.conversation, researchMessage(routine, { routine: true }), to);
+    keep(markRun(live.current.routines, routine.id, { today: localDay(), startId: START_ID, now: Date.now(), event: event ?? "" }));
   }, [keep]);
 
   // Routines that are due are sent by themselves: a little after the app starts, and checked
-  // again now and then so a daily one still runs when the app is left open overnight.
+  // again every minute, so one set for a time of day starts then and a daily one still runs when
+  // the app is left open overnight.
   useEffect(() => {
     if (!ready) return;
     let stopped = false;
@@ -85,14 +95,14 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
       sending = true;
       try {
         const due = dueRoutines(live.current.routines, {
-          today: localDay(), startId: START_ID, agents: live.current.agents, conversations: live.current.conversations,
+          ...clock(), startId: START_ID, agents: live.current.agents, conversations: live.current.conversations,
         });
         for (const routine of due) {
           if (stopped) return;
           try {
             await run(routine);
           } catch (failure) {
-            setNote(`A routine for ${routine.agent} could not be sent: ${String(failure)}`);
+            setNote(`A routine could not be sent: ${String(failure)}`);
           }
           await new Promise((done) => window.setTimeout(done, BETWEEN_MS));
         }
@@ -129,11 +139,13 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
     setError("");
     setForm({
       id: routine?.id ?? "",
-      agent,
+      agents: routine ? [agent, ...routine.agents.filter((id) => id !== agent)] : [agent],
       topic: routine?.topic ?? "",
       project: routine?.project ?? workspace ?? "",
       format: routine?.format ?? "summary",
       schedule: routine?.schedule ?? "once",
+      at: routine?.at ?? "",
+      weekdays: routine?.weekdays ?? false,
       conversation: routine?.conversation ?? current ?? "",
       editing: Boolean(routine),
     });
@@ -155,7 +167,12 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
     setBusy(true);
     try {
       if (job.schedule === "once") {
-        await send(job.conversation, researchMessage(job), job.agent);
+        const to = ableAgents(job, agents);
+        if (!to.length) {
+          setError("None of the chosen AIs can take it now.");
+          return;
+        }
+        await send(job.conversation, researchMessage(job), to);
         if (kept) keep(routines.filter((r) => r.id !== kept.id));
       } else {
         const next = upsertRoutine(routines, job);
@@ -176,7 +193,8 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
     }
   };
 
-  const agentName = form ? nameOf(form.agent) : "";
+  const agentName = form ? namesWords(form.agents.map(nameOf)) : "";
+  const others = form ? members.filter((agent) => agent.id !== form.agents[0] && agent.available !== false) : [];
   const schedule = SCHEDULES.find((s) => s.id === form?.schedule);
   return (
     <div className="research-menu" ref={rootRef}>
@@ -232,7 +250,6 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
             </li>
             {routines.map((routine) => {
               const blocked = blockedReason(routine, agents, conversations);
-              const how = SCHEDULES.find((s) => s.id === routine.schedule)?.label ?? routine.schedule;
               return (
                 <li key={routine.id} className={`task-item ${blocked ? "blocked" : routine.enabled ? "doing" : ""}`}>
                   <details className="task-tree-item">
@@ -241,7 +258,7 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
                       <span className="task-text">
                         <span className="task-title">{routine.topic.split("\n")[0]}</span>
                         <span className="task-meta">
-                          {nameOf(routine.agent)} · {how.toLowerCase()} · {blocked || (routine.enabled ? lastRunWords(routine, today) : "paused")}
+                          {namesWords(routine.agents.map(nameOf))} · {scheduleWords(routine)} · {blocked || (routine.enabled ? lastRunWords(routine, today) : "paused")}
                         </span>
                       </span>
                       <span className="task-tree-chevron" aria-hidden="true">›</span>
@@ -270,7 +287,35 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
                       >
                         <span aria-hidden="true">{routine.enabled ? "❚❚" : "▶"}</span> {routine.enabled ? "Pause" : "Resume"}
                       </button>
-                      <button type="button" className="task-tree-action" onClick={() => begin(routine.agent, routine)}>
+                      {routine.runs.length > 0 && (
+                        <details className="task-tree-branch">
+                          <summary>
+                            <span aria-hidden="true">◷</span>
+                            History · {routine.runs.length} run{routine.runs.length === 1 ? "" : "s"}
+                            <span className="task-tree-chevron" aria-hidden="true">›</span>
+                          </summary>
+                          <div className="task-tree-branch-children" role="group" aria-label="Earlier runs of this routine">
+                            {routine.runs.map((ran, index) => (
+                              <button
+                                key={ran.event}
+                                type="button"
+                                className="task-tree-action"
+                                disabled={Boolean(blocked) && blocked.includes("conversation")}
+                                title="Open the conversation at this run; the answer is right below it"
+                                onClick={() => {
+                                  onOpenMessage(routine.conversation, ran.event);
+                                  setOpen(false);
+                                }}
+                              >
+                                <span aria-hidden="true">{index === 0 ? "●" : "○"}</span>
+                                {new Date(ran.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                                {index === 0 ? " · latest" : ""}
+                              </button>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+                      <button type="button" className="task-tree-action" onClick={() => begin(routine.agents[0], routine)}>
                         <span aria-hidden="true">✎</span> Change the details
                       </button>
                       <button type="button" className="task-tree-action research-delete" onClick={() => keep(routines.filter((r) => r.id !== routine.id))}>
@@ -332,6 +377,25 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
                 {FORMATS.map((format) => <option key={format.id} value={format.id}>{format.label}</option>)}
               </select>
             </label>
+            {others.length > 0 && (
+              <fieldset className="research-when" disabled={busy}>
+                <legend>Also ask (each answers on its own)</legend>
+                {others.map((agent) => (
+                  <label key={agent.id}>
+                    <input
+                      type="checkbox"
+                      checked={form.agents.includes(agent.id)}
+                      disabled={!form.agents.includes(agent.id) && form.agents.length >= MAX_AGENTS}
+                      onChange={(event) => setForm({
+                        ...form,
+                        agents: event.target.checked ? [...form.agents, agent.id] : form.agents.filter((id) => id !== agent.id),
+                      })}
+                    />
+                    {agent.name}
+                  </label>
+                ))}
+              </fieldset>
+            )}
             <fieldset className="research-when" disabled={busy}>
               <legend>How often</legend>
               {SCHEDULES.map((choice) => (
@@ -347,9 +411,21 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
                 </label>
               ))}
             </fieldset>
+            {form.schedule === "daily" && (
+              <div className="research-time">
+                <label>
+                  Not before
+                  <input type="time" value={form.at} disabled={busy} onChange={(event) => setForm({ ...form, at: event.target.value })} />
+                </label>
+                <label>
+                  <input type="checkbox" checked={form.weekdays} disabled={busy} onChange={(event) => setForm({ ...form, weekdays: event.target.checked })} />
+                  Weekdays only
+                </label>
+              </div>
+            )}
             <p className="muted small">
               {schedule?.note}
-              {form.schedule !== "once" && ` Each time it uses some of ${agentName}'s allowance. It is kept on this computer only, and you can pause or delete it from the Research button.`}
+              {form.schedule !== "once" && ` Each time it uses some of the allowance of ${agentName}. It is kept on this computer only, and you can pause or delete it from the Research button.`}
             </p>
             {error && <p className="error small" role="alert">{error}</p>}
             <div className="row end">

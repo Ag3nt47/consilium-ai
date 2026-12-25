@@ -12,6 +12,8 @@
 // Nothing here touches the network or real conversations.
 import type { AgentActivity, AgentInfo, ChatEvent, Conversation, Council, ProcessInventory, RuleBook, RuleBookAudience, RuleBookDepth, RuleBooksOverview, ScoutReport, TaskBoard, TaskOp, TaskPriority, TurnState } from "./api";
 import { searchLoaded } from "./conversation-search.mjs";
+import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
+import { TREX_PROMPT, TREX_TASKS, TREX_TITLE, trexScript } from "./demo-trex-script.ts";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -27,8 +29,14 @@ const isLocalScene = params.get("scene") === "local" || isRulesScene;
 // as a material, a status box and a window in the Project Workspace. `play=2500` then delivers
 // the rest of the script one message every 2.5 s, so the arrivals can be watched.
 const isCardsScene = params.get("scene") === "cards";
-export const demoScene = params.get("scene") === "build" || isLocalScene || isCardsScene ? "build" : "default";
-export const demoStep = Math.max(0, Math.min(demoScene === "build" ? 99 : 5, Number(params.get("step") ?? 99)));
+// scene=trex is the same council on one job: a T. rex for a video game, from a blockout to a
+// rigged, animated, textured model with sound (demo-trex-script.ts). The app plays the same script
+// from Settings.
+const isTrexScene = params.get("scene") === "trex" || DEMO_TOUR === "trex";
+/** The page was opened to play the demo by itself: the director (DemoDirector.tsx) runs it. */
+export const demoTour = DEMO_TOUR !== null;
+export const demoScene = params.get("scene") === "build" || isLocalScene || isCardsScene || isTrexScene ? "build" : "default";
+export const demoStep = Math.max(0, Math.min(demoScene === "build" ? 99 : 5, Number(params.get("step") ?? (DEMO_TOUR ? 0 : 99))));
 export const demoSettings = params.get("settings") === "1";
 /** `rulebooks=1` opens the Rule books menu, for screenshots. */
 export const demoRuleBooks = params.get("rulebooks") === "1";
@@ -200,6 +208,8 @@ const buildAgents: AgentInfo[] = isLocalScene ? [
 const buildConversations: Conversation[] = [
   isLocalScene
     ? { id: BUILD, title: isRulesScene ? "Sync test fails on slow computers" : "Pager: show the last page", created: T0, updated: T0 + 6 * 60e3, workspace: "/projects/trailhead" }
+    : isTrexScene
+      ? { id: BUILD, title: TREX_TITLE, created: T0, updated: T0 + 14 * 60e3, workspace: "/projects/island-hunt" }
     : isCardsScene
       ? { id: BUILD, title: "Ridgeline Loop: track, charts, map, launch art", created: T0, updated: T0 + 40 * 60e3, workspace: "/projects/trailhead" }
       : { id: BUILD, title: "Fieldline v1: plan, build, ship", created: T0, updated: T0 + 95 * 60e3, workspace: "/projects/fieldline" },
@@ -363,7 +373,7 @@ function cardsScript(): ChatEvent[] {
     bev("claude", "All six pieces are on main and the checks are green on all three systems.\n\nREQUEST: Publish the Ridgeline Loop page?", 40),
   ];
 }
-const buildScript: ChatEvent[] = isLocalScene ? localScript() : isCardsScene ? cardsScript() : [
+const buildScript: ChatEvent[] = isTrexScene ? trexScript().map((line) => bev(line.sender, line.text, line.minutes, "message", line.to ?? [])) : isLocalScene ? localScript() : isCardsScene ? cardsScript() : [
   bev("human", "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app, a REST API and Stripe billing. Plan it, split the work between you, and ship v1 behind green CI.", 0.1, "message", ALL),
   bev("claude", "", 0.2, "seen", [], ["build-101"]),
   bev("claude", "Plan: one monorepo, six tracks, one git worktree each. Nothing merges to main without CI passing on macOS, Windows and Linux.\n\n- **API + data model** (Rust/axum, Postgres): me\n- **Web dashboard**: @gpt\n- **Mobile app** (Expo, offline-first): @gemini\n- **Billing** (Stripe): @grok\n- **Scheduling + route optimizer**: @deepseek\n- **Seed data + API docs**, local only: @llama\n\nTASK: take API and data model", 1.5),
@@ -390,7 +400,7 @@ function buildState(step: number): { events: ChatEvent[]; thinking: string | nul
   return { events, thinking: n > 0 && next && next.sender !== "consilium" && next.sender !== "human" ? next.sender : null };
 }
 // Task board follows the conversation: claimed when its owner says so, done when merged.
-const buildTasks: [string, string, number, number][] = isRulesScene ? [] : isLocalScene ? [
+const buildTasks: [string, string, number, number][] = isTrexScene ? TREX_TASKS : isRulesScene ? [] : isLocalScene ? [
   ["Fix the pager's last page", "qwen", 2, 8],
   ["Publish the 1.4.2 release notes", "gpt", 8, 10],
   ["Add a test for an empty list", "qwen", 8, 99],
@@ -412,7 +422,7 @@ const buildTasks: [string, string, number, number][] = isRulesScene ? [] : isLoc
   ["Seed data and API docs", "llama", 7, 12],
 ];
 function buildBoard(step: number): TaskBoard {
-  const shown = step >= (isLocalScene || isCardsScene ? 1 : 2) ? buildTasks : [];
+  const shown = step >= (isTrexScene ? 2 : isLocalScene || isCardsScene ? 1 : 2) ? buildTasks : [];
   return {
     next: shown.length + 1,
     tasks: shown.map(([title, owner, take, done], i) => ({
@@ -524,7 +534,7 @@ export const onDemoEvent = (listener: (event: ChatEvent) => void) => subscribeLi
 export const onDemoTurn = (listener: (turn: TurnState) => void) => subscribeLive(liveListeners.turn, listener);
 export const onDemoActivity = (listener: (activity: AgentActivity) => void) => subscribeLive(liveListeners.activity, listener);
 const demoStream = Math.max(0, Math.min(60_000, Math.floor(Number(params.get("stream") ?? 0)) || 0));
-if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+if (typeof window !== "undefined" && !(IN_SHELL && !DEMO_TOUR)) {
   (window as unknown as { __consiliumDemo: typeof demoLive }).__consiliumDemo = demoLive;
   const demoPlay = Math.max(0, Math.min(60_000, Math.floor(Number(params.get("play") ?? 0)) || 0));
   if (demoPlay && isBuild) window.setInterval(() => demoLive.next(), Math.max(400, demoPlay));
@@ -1143,4 +1153,4 @@ export const demoTurn: TurnState | null = activeState.thinking
   ? { conversation: ACTIVE_CONV, state: "running", agent: activeState.thinking, round: isBuild ? 1 : demoStep >= 3 ? 2 : 1, rounds: isBuild ? 1 : 3 }
   : null;
 
-export const demoDraft = isCardsScene ? (demoStep === 0 ? "Build the Ridgeline Loop page for the trail guide: check the GPS track, chart the climb…" : "") : isRulesScene ? (demoStep === 1 ? "@qwen The sync test fails on slow computers. Make `cargo test sync` pass." : "") : demoStep !== 0 ? "" : isLocalScene ? "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown…" : isBuild ? "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app…" : demoStep === 0 ? "Our image service re-renders thumbnails on every request and p95 latency is 900 ms…" : "";
+export const demoDraft = isTrexScene ? (demoStep === 0 && !DEMO_TOUR ? TREX_PROMPT : "") : isCardsScene ? (demoStep === 0 ? "Build the Ridgeline Loop page for the trail guide: check the GPS track, chart the climb…" : "") : isRulesScene ? (demoStep === 1 ? "@qwen The sync test fails on slow computers. Make `cargo test sync` pass." : "") : demoStep !== 0 ? "" : isLocalScene ? "@qwen Fix the off-by-one error in src/pager.rs so the last page is shown…" : isBuild ? "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app…" : demoStep === 0 ? "Our image service re-renders thumbnails on every request and p95 latency is 900 ms…" : "";

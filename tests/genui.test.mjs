@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  ACTION_PREFIX, CHANGE_ACTION, WIDGET_TYPES, actionEvent, actionLine, chartCsv, createActionRouter, indexWidgets,
-  isWidgetLanguage, parseWidget, readActionLine, widgetFallback, widgetText,
+  ACTION_PREFIX, CHANGE_ACTION, WIDGET_TYPES, actionEvent, actionLine, chartCsv, closedFences, createActionRouter, indexWidgets,
+  isWidgetLanguage, noteNumber, parseWidget, readActionLine, widgetFallback, widgetText,
   tableCsv,
 } from "../src/genui.mjs";
 import { PREVIEW_SCHEMES, nextPreviewScheme, previewColorScheme, readPreviewScheme } from "../src/preview-scheme.mjs";
@@ -16,6 +16,13 @@ const widget = (type, data, more) => {
   const parsed = parseWidget(envelope(type, data, more));
   assert.ok(parsed.ok, parsed.error);
   return parsed.widget;
+};
+/** The payload is refused with a sentence, which says `why` when that is given. */
+const refused = (type, data, why) => {
+  const parsed = parseWidget(envelope(type, data));
+  assert.equal(parsed.ok, false, `${type} ${JSON.stringify(data).slice(0, 60)}`);
+  assert.ok(parsed.error.length > 10);
+  if (why) assert.match(parsed.error, why);
 };
 const fence = (source) => "```widget\n" + source + "\n```";
 const message = (id, sender, text, ts = 1) => ({ id, sender, kind: "message", text, ts });
@@ -188,12 +195,12 @@ test("an action that could not be delivered may be tried again, and tree actions
 });
 
 test("each new type refuses data it cannot draw, with a sentence that says why", () => {
-  const refused = (type, data) => { const parsed = parseWidget(envelope(type, data)); assert.equal(parsed.ok, false, `${type} ${JSON.stringify(data).slice(0, 60)}`); assert.ok(parsed.error.length > 10); };
   refused("model", { parts: [] });
   refused("model", { parts: [{ shape: "teapot" }] });
   refused("model", { parts: [{ shape: "box", size: [1, 0, 3] }] });
   refused("model", { parts: [{ shape: "lathe", profile: [[1, 0]] }] });
-  refused("model", { parts: Array.from({ length: 201 }, () => ({ shape: "sphere", radius: 1 })) });
+  refused("model", { parts: Array.from({ length: 401 }, () => ({ shape: "sphere", radius: 1 })) }, /at most 400 parts/);
+  assert.equal(widget("model", { parts: Array.from({ length: 400 }, () => ({ shape: "sphere", radius: 1 })) }).data.parts.length, 400);
   refused("map", { latitude: 127.8, longitude: -81.7 });
   refused("map", { latitude: "27.8", longitude: -81.7 });
   refused("table", { columns: ["a", "b"], rows: [[1]] });
@@ -252,6 +259,316 @@ test("a model is built from measured parts and a map from two numbers", () => {
   assert.equal(tableCsv(parseWidget(envelope("table", { columns: ["a", "b"], rows: [["x,y", 2]] })).widget.data), 'a,b\n"x,y",2\n');
 });
 
+// ---------------------------------------------------------------------------------------------
+// The model: parts that hang from each other, surfaces, a world, animations, sounds and music.
+
+const BALL = { shape: "sphere", radius: 1 };
+const model = (data) => widget("model", data).data;
+/** A leg of two parts, a sound and a clip that bends the knee: every new kind of field once. */
+const WALKER = {
+  parts: [
+    { id: "thigh", name: "Thigh", shape: "capsule", radius: 0.2, height: 1, position: [0, 2, 0], offset: [0, -0.5, 0] },
+    { id: "shin", parent: "thigh", name: "Shin", shape: "capsule", radius: 0.15, height: 1, position: [0, -1, 0], offset: [0, -0.5, 0] },
+  ],
+  sounds: [{ id: "step", layers: [{ wave: "noise", from: 300, to: 80, length: 0.2 }] }],
+  animations: [{ id: "walk", duration: 1, tracks: [{ part: "shin", rotation: [[0, 0, 0, 0], [0.5, 40, 0, 0], [1, 0, 0, 0]] }], events: [{ at: 0.5, sound: "step" }] }],
+  music: { tempo: 100, tracks: [{ wave: "square", notes: [[0, "E2", 1]] }] },
+};
+const walker = (change) => { const data = structuredClone(WALKER); change(data); return data; };
+
+test("a model with none of the new fields reads as it always did", () => {
+  const made = model({
+    units: "mm", note: "A wheel",
+    parts: [
+      { name: "Tire", shape: "lathe", profile: [[2, 0], [3, 0.5], [3, 1.5], [2, 2]], color: "#222222" },
+      { shape: "box", size: [1, 2, 3], position: [0, 1, 0], rotation: [0, 45, 0] },
+      { shape: "cylinder", radius: 1, height: 2, radius_top: 0.5, color: "#AABBCC" },
+      { shape: "extrude", outline: [[0, 0], [1, 0], [0, 1]], depth: 0.2 },
+    ],
+  });
+  // Exactly what the same payload gave before a part could have a parent, a pattern or a sound.
+  const before = [
+    { name: "Tire", shape: "lathe", profile: [[2, 0], [3, 0.5], [3, 1.5], [2, 2]], position: [0, 0, 0], rotation: [0, 0, 0], color: "#222222" },
+    { name: "Part 2", shape: "box", size: [1, 2, 3], position: [0, 1, 0], rotation: [0, 45, 0], color: "" },
+    { name: "Part 3", shape: "cylinder", radius: 1, radiusTop: 0.5, height: 2, position: [0, 0, 0], rotation: [0, 0, 0], color: "#aabbcc" },
+    { name: "Part 4", shape: "extrude", outline: [[0, 0], [1, 0], [0, 1]], depth: 0.2, position: [0, 0, 0], rotation: [0, 0, 0], color: "" },
+  ];
+  assert.equal(made.units, "mm");
+  assert.equal(made.note, "A wheel");
+  assert.deepEqual(made.parts.map((part, index) => Object.fromEntries(Object.keys(before[index]).map((key) => [key, part[key]]))), before);
+  assert.deepEqual(widgetText(widget("model", GOOD.model)), ["Tire: lathe at 0, 0, 0 mm", "Part 2: box at 0, 1, 0 mm"]);
+});
+
+test("what a model leaves out has a plain default", () => {
+  for (const pattern of ["stripes", "spots", "scales", "checker", "hide", "noise"]) assert.equal(model({ parts: [{ ...BALL, pattern }] }).parts[0].pattern, pattern);
+  const made = model({ parts: [BALL, { ...BALL, scenery: "yes", pattern: "plaid", scale: [2, 1, 0.5] }] });
+  assert.deepEqual(
+    { ...made, parts: undefined },
+    { units: "", note: "", parts: undefined, detail: "high", shading: "smooth", ground: false, style: "realistic", scene: null, camera: null, animations: [], sounds: [], music: null },
+  );
+  assert.deepEqual(made.parts[0], {
+    id: "part-1", name: "Part 1", parent: null, scenery: false, shape: "sphere", radius: 1, position: [0, 0, 0], rotation: [0, 0, 0], offset: [0, 0, 0], scale: [1, 1, 1],
+    color: "", color2: "", pattern: "none", patternScale: 4, roughness: 0.6, metalness: 0.08,
+  });
+  assert.deepEqual([made.parts[1].id, made.parts[1].scenery, made.parts[1].pattern, made.parts[1].scale], ["part-2", false, "none", [2, 1, 0.5]], "scenery is true or it is false; an unknown pattern is none");
+
+  const set = model({ detail: "low", shading: "flat", ground: true, style: "cartoon", parts: [{ ...BALL, scenery: true, pattern: "scales", pattern_scale: 900, roughness: 7, metalness: -1 }] });
+  assert.deepEqual([set.detail, set.shading, set.ground, set.style], ["low", "flat", true, "cartoon"]);
+  assert.deepEqual([set.parts[0].scenery, set.parts[0].pattern, set.parts[0].patternScale, set.parts[0].roughness, set.parts[0].metalness], [true, "scales", 50, 1, 0], "a number out of range is brought to the nearest end");
+  const odd = model({ detail: "ultra", shading: "phong", ground: "yes", style: "anime", parts: [BALL] });
+  assert.deepEqual([odd.detail, odd.shading, odd.ground, odd.style], ["high", "smooth", false, "realistic"]);
+  refused("model", { parts: [{ ...BALL, scale: [1, 0, 1] }] }, /scale as three numbers from 0\.01 to 100/);
+  refused("model", { parts: [{ ...BALL, offset: [1, 2] }] }, /position, rotation and offset as three numbers each/);
+});
+
+test("a part hangs from another by its id, and never from itself", () => {
+  const made = model(WALKER);
+  assert.deepEqual(made.parts.map((part) => [part.id, part.parent, part.offset]), [["thigh", null, [0, -0.5, 0]], ["shin", "thigh", [0, -0.5, 0]]]);
+  assert.ok(widgetText(widget("model", WALKER)).includes("Shin: capsule at 0, -1, 0 (on thigh)"));
+  // A parent may be written after its child.
+  assert.equal(model({ parts: [{ ...BALL, id: "hand", parent: "arm" }, { ...BALL, id: "arm" }] }).parts[0].parent, "arm");
+
+  refused("model", { parts: [{ ...BALL, id: "hand", parent: "arm" }] }, /hangs from a part that is not in the model: "arm"/);
+  refused("model", { parts: [{ ...BALL, id: "a", parent: "a" }] }, /hangs from itself/);
+  refused("model", { parts: [{ ...BALL, id: "a", parent: "b" }, { ...BALL, id: "b", parent: "a" }] }, /hangs from itself/);
+  refused("model", { parts: [{ ...BALL, id: "a", parent: "c" }, { ...BALL, id: "b", parent: "a" }, { ...BALL, id: "c", parent: "b" }, { ...BALL, id: "d", parent: "a" }] }, /hangs from itself/);
+  refused("model", { parts: [{ ...BALL, id: "a" }, { ...BALL, id: "a" }] }, /needs an id of its own/);
+  refused("model", { parts: [{ ...BALL, id: "has space" }] }, /needs an id of its own/);
+
+  const chain = (length) => ({ parts: Array.from({ length }, (_, index) => ({ ...BALL, id: `p${index}`, ...(index ? { parent: `p${index - 1}` } : {}) })) });
+  assert.equal(model(chain(25)).parts[24].parent, "p23", "a part may have 24 parts above it");
+  refused("model", chain(26), /chain of parents is longer than 24/);
+});
+
+test("a loft is a path of round or oval sections", () => {
+  const made = model({ parts: [{ shape: "loft", path: [[0, 0, 0, 1], [0, 2, 0, 0.5, 0.25], [1, 3, -1, 0.2]] }] });
+  assert.deepEqual(made.parts[0].path, [[0, 0, 0, 1, 1], [0, 2, 0, 0.5, 0.25], [1, 3, -1, 0.2, 0.2]], "four numbers are a round section, five an oval one");
+  const points = (length) => Array.from({ length }, (_, index) => [0, index, 0, 1]);
+  assert.equal(model({ parts: [{ shape: "loft", path: points(24) }] }).parts[0].path.length, 24);
+  for (const path of [[[0, 0, 0, 1]], points(25), [], "0,0,0,1", [[0, 0, 0], [0, 1, 0]], [[0, 0, 0, 1], [0, 1, 0, 0]], [[0, 0, 0, 1], [0, 1, 0, 1, -2]], [[0, 0, 0, 1], [0, "1", 0, 1]], [[0, 0, 0, 1, 1, 1], [0, 1, 0, 1]]]) {
+    refused("model", { parts: [{ shape: "loft", path }] }, /missing or out-of-range size for a loft/);
+  }
+  refused("model", { parts: [{ shape: "teapot" }] }, /extrude, loft\.$/);
+});
+
+test("every colour in a model is six hex digits, or it is not used", () => {
+  const made = model({
+    parts: [
+      { ...BALL, color: "#AABBCC", color2: "#00FF7f", pattern: "stripes" },
+      { ...BALL, color: "red", color2: "url(https://example.com/skin.png)" },
+      { ...BALL, color: "#abc", color2: "#aabbccdd" },
+      { ...BALL, color: "rgb(1,2,3)", color2: 255 },
+    ],
+    scene: { sky: ["#87CEEB", "#F0E0C0"], water: { level: -1, color: "blue" } },
+  });
+  assert.deepEqual(made.parts.map((part) => [part.color, part.color2]), [["#aabbcc", "#00ff7f"], ["", ""], ["", ""], ["", ""]]);
+  assert.deepEqual(made.scene.sky, ["#87ceeb", "#f0e0c0"]);
+  assert.deepEqual(made.scene.water, { level: -1, color: "#1d7fa6" }, "a sea with a bad colour gets the plain one");
+  assert.equal(model({ parts: [BALL], scene: { sky: ["#87CEEB", "red"] } }).scene.sky, null, "a sky needs both of its colours");
+  assert.equal(model({ parts: [BALL], scene: { sky: "#87ceeb" } }).scene.sky, null);
+});
+
+test("the world around a model and the place it is seen from are numbers", () => {
+  assert.deepEqual(model({ parts: [BALL], scene: {} }).scene, { sky: null, sun: null, shadows: true, water: null, haze: 0, light: 1 });
+  const made = model({ parts: [BALL], scene: { sun: [1, 2, 3], shadows: false, water: { level: 0.5, color: "#103050" }, haze: 4, light: 0 }, camera: { from: [5, 4, 3], to: [0, 1, 0] } });
+  assert.deepEqual(made.scene, { sky: null, sun: [1, 2, 3], shadows: false, water: { level: 0.5, color: "#103050" }, haze: 1, light: 0.2 });
+  assert.deepEqual(made.camera, { from: [5, 4, 3], to: [0, 1, 0] });
+  assert.equal(model({ parts: [BALL], scene: { sun: [0, 0, 0], water: { color: "#103050" } } }).scene.sun, null, "a sun needs a direction");
+  assert.equal(model({ parts: [BALL], scene: { water: { color: "#103050" } } }).scene.water, null, "a sea needs its level");
+  assert.equal(model({ parts: [BALL], scene: "a beach" }).scene, null);
+  for (const camera of [{ from: [1, 1, 1], to: [1, 1, 1] }, { from: [1, 1, 1] }, { from: [1, 1], to: [0, 0, 0] }, "front"]) assert.equal(model({ parts: [BALL], camera }).camera, null);
+});
+
+test("an animation moves parts that exist, with keys in order inside its length", () => {
+  const made = model(WALKER);
+  assert.deepEqual(made.animations, [{
+    id: "walk", name: "walk", duration: 1, loop: true,
+    tracks: [{ part: "shin", rotation: [[0, 0, 0, 0], [0.5, 40, 0, 0], [1, 0, 0, 0]], position: null }],
+    events: [{ at: 0.5, sound: "step" }],
+  }]);
+  const once = model(walker((data) => { Object.assign(data.animations[0], { name: "Walk on", loop: false }); data.animations[0].tracks[0] = { part: "thigh", position: [[0, 0, 2, 0], [1, 0, 2, 1]] }; }));
+  assert.deepEqual([once.animations[0].name, once.animations[0].loop, once.animations[0].tracks[0].rotation, once.animations[0].tracks[0].position], ["Walk on", false, null, [[0, 0, 2, 0], [1, 0, 2, 1]]]);
+  assert.ok(widgetText(widget("model", WALKER)).includes("Animation walk: 1 s, loops, moves 1 part"));
+
+  const track = (change) => walker((data) => change(data.animations[0].tracks[0], data.animations[0]));
+  refused("model", track((it) => { it.part = "foot"; }), /moves a part that is not in the model: "foot"/);
+  const keys = /needs rotation or position keys, each \[seconds, x, y, z\], in order and within the duration \(at most 40\)/;
+  refused("model", track((it) => { it.rotation = [[0.5, 0, 0, 0], [0.2, 40, 0, 0]]; }), keys);
+  refused("model", track((it) => { it.rotation = [[0.5, 0, 0, 0], [0.5, 40, 0, 0]]; }), keys);
+  refused("model", track((it) => { it.rotation = [[0, 0, 0, 0], [1.5, 40, 0, 0]]; }), keys);
+  refused("model", track((it) => { it.rotation = [[-0.1, 0, 0, 0], [1, 40, 0, 0]]; }), keys);
+  refused("model", track((it) => { it.position = [[0, 0, 0, 0], [2, 0, 1, 0]]; }), keys);
+  refused("model", track((it) => { it.rotation = [[0, 0, 0]]; }), keys);
+  refused("model", track((it) => { it.rotation = [[0, 0, "40", 0]]; }), keys);
+  refused("model", track((it) => { it.rotation = []; }), keys);
+  refused("model", track((it) => { delete it.rotation; }), keys);
+  const many = (length) => Array.from({ length }, (_, index) => [index / 100, index, 0, 0]);
+  refused("model", track((it) => { it.rotation = many(41); }), keys);
+  assert.equal(model(track((it) => { it.rotation = many(40); })).animations[0].tracks[0].rotation.length, 40);
+  refused("model", track((it, clip) => { clip.tracks.push({ part: "shin", position: [[0, 0, 0, 0]] }); }), /two tracks for "shin"/);
+  refused("model", track((it, clip) => { clip.tracks = []; }), /needs 1 to 80 tracks/);
+  for (const duration of [0.05, 31, "1", undefined]) refused("model", track((it, clip) => { clip.duration = duration; }), /needs a duration from 0\.1 to 30 seconds/);
+
+  refused("model", track((it, clip) => { clip.events = [{ at: 0.5, sound: "roar" }]; }), /an event that needs a time within it and a sound from the model's sounds/);
+  refused("model", track((it, clip) => { clip.events = [{ at: 1.5, sound: "step" }]; }), /an event that needs a time within it/);
+  refused("model", track((it, clip) => { clip.events = [{ at: -0.1, sound: "step" }]; }), /an event that needs a time within it/);
+  refused("model", track((it, clip) => { clip.events = [{ sound: "step" }]; }), /an event that needs a time within it/);
+  refused("model", walker((data) => { delete data.sounds; }), /a sound from the model's sounds/);
+  const events = (length) => track((it, clip) => { clip.events = Array.from({ length }, (_, index) => ({ at: index / 100, sound: "step" })); });
+  assert.equal(model(events(24)).animations[0].events.length, 24);
+  refused("model", events(25), /too many sound events: 24 is the most/);
+
+  refused("model", walker((data) => { data.animations.push(structuredClone(data.animations[0])); }), /Each animation needs its own short id/);
+  refused("model", walker((data) => { delete data.animations[0].id; }), /Each animation needs its own short id/);
+  const clips = (length) => walker((data) => { data.animations = Array.from({ length }, (_, index) => ({ ...data.animations[0], id: `clip-${index}` })); });
+  assert.equal(model(clips(12)).animations.length, 12);
+  refused("model", clips(13), /at most 12 animations/);
+});
+
+test("a sound is layers of waves described in numbers", () => {
+  const made = model({ parts: [BALL], sounds: [{ id: "step", layers: [{ wave: "noise", length: 0.2 }] }] });
+  assert.deepEqual(made.sounds, [{
+    id: "step", name: "step", duration: 0.2,
+    layers: [{ wave: "noise", from: 220, to: 220, start: 0, length: 0.2, volume: 0.5, attack: 0.01, release: 0.1, filter: null, vibrato: null }],
+  }]);
+  const roar = model({ parts: [BALL], sounds: [{ id: "roar", name: "Roar", layers: [
+    { wave: "sawtooth", from: 90, to: 60, length: 1.2, volume: 3, attack: 0.1, release: 0.5, filter: { type: "lowpass", from: 900, to: 300 }, vibrato: { rate: 7, depth: 12 } },
+    { wave: "sine", from: 5, start: 0.5, length: 2, filter: { type: "notch", from: 900 }, vibrato: {} },
+  ] }] }).sounds[0];
+  assert.equal(roar.name, "Roar");
+  assert.equal(roar.duration, 2.5, "a sound lasts until its last layer ends");
+  assert.deepEqual(roar.layers[0], { wave: "sawtooth", from: 90, to: 60, start: 0, length: 1.2, volume: 1, attack: 0.1, release: 0.5, filter: { type: "lowpass", from: 900, to: 300 }, vibrato: { rate: 7, depth: 12 } });
+  assert.deepEqual(roar.layers[1], { wave: "sine", from: 20, to: 20, start: 0.5, length: 2, volume: 0.5, attack: 0.01, release: 0.2, filter: null, vibrato: { rate: 6, depth: 10 } });
+  assert.ok(widgetText(widget("model", WALKER)).includes("Sound step: 0.2 s"));
+
+  const layer = { wave: "sine", length: 0.1 };
+  const sound = (layers, id = "s") => ({ parts: [BALL], sounds: [{ id, layers }] });
+  assert.equal(model(sound(Array(4).fill(layer))).sounds[0].layers.length, 4);
+  refused("model", sound(Array(5).fill(layer)), /Sound "s" needs 1 to 4 layers/);
+  refused("model", sound([]), /Sound "s" needs 1 to 4 layers/);
+  for (const wave of ["organ", "kick", "https://example.com/roar.mp3", undefined]) refused("model", sound([{ ...layer, wave }]), /needs a wave: sine, square, sawtooth, triangle, noise\./);
+  for (const length of [0.01, 7, undefined]) refused("model", sound([{ wave: "sine", length }]), /needs a length from 0\.02 to 6 seconds/);
+  refused("model", sound([{ wave: "sine", start: 6, length: 3 }]), /longer than 8 seconds/);
+  refused("model", sound([layer], "has space"), /Each sound needs its own short id/);
+  refused("model", { parts: [BALL], sounds: [{ id: "s", layers: [layer] }, { id: "s", layers: [layer] }] }, /Each sound needs its own short id/);
+  const sounds = (length) => ({ parts: [BALL], sounds: Array.from({ length }, (_, index) => ({ id: `s${index}`, layers: [layer] })) });
+  assert.equal(model(sounds(16)).sounds.length, 16);
+  refused("model", sounds(17), /at most 16 sounds/);
+  // A sound has no field that names a file or an address: one that is sent is not kept.
+  const kept = model({ parts: [BALL], sounds: [{ id: "s", src: "https://example.com/roar.mp3", layers: [{ ...layer, url: "file:///roar.wav" }] }] });
+  assert.doesNotMatch(JSON.stringify(kept), /example\.com|roar\.wav/);
+});
+
+test("music is a tempo and tracks of notes, or of drum beats", () => {
+  const made = model({ parts: [BALL], music: { name: "March", tempo: 120, tracks: [
+    { wave: "square", notes: [[0, "E2", 1], [1, "F#3"], [2.5, 60, 0.5]] },
+    { wave: "kick", volume: 0.9, notes: [0, 2, [3]] },
+  ] } }).music;
+  assert.deepEqual(made, { name: "March", tempo: 120, beats: 4, volume: 0.5, tracks: [
+    { wave: "square", volume: 0.4, notes: [{ beat: 0, midi: 40, beats: 1 }, { beat: 1, midi: 54, beats: 1 }, { beat: 2.5, midi: 60, beats: 0.5 }] },
+    { wave: "kick", volume: 0.9, notes: [{ beat: 0, midi: 0, beats: 0.25 }, { beat: 2, midi: 0, beats: 0.25 }, { beat: 3, midi: 0, beats: 0.25 }] },
+  ] }, "one loop runs to the end of the last note, in whole beats");
+  assert.equal(model({ parts: [BALL], music: { tempo: 120, beats: 16, tracks: [{ wave: "hat", notes: [0] }] } }).music.beats, 16);
+  assert.ok(widgetText(widget("model", WALKER)).includes("Music: 100 beats a minute, 1 track"));
+
+  const song = (track, more = {}) => ({ parts: [BALL], music: { tempo: 100, tracks: [track], ...more } });
+  const note = /Each note is \[beat, note, beats\]/;
+  for (const bad of [[0, "H2", 1], [0, "C#", 1], [0, "E22", 1], [0, 128, 1], [0, 60.5, 1], [0, "", 1], [0], [-1, "E2", 1], [0, "E2", 0], 4, "E2"]) {
+    refused("model", song({ wave: "sine", notes: [[0, "E2", 1], bad] }), note);
+  }
+  refused("model", song({ wave: "snare", notes: [0, "two"] }), /A drum track's notes are beats/);
+  refused("model", song({ wave: "snare", notes: [-1] }), /A drum track's notes are beats/);
+  for (const wave of ["noise", "piano", undefined]) refused("model", song({ wave, notes: [[0, "E2", 1]] }), /needs a wave: sine, square, sawtooth, triangle, kick, snare, hat\./);
+  refused("model", song({ wave: "sine", notes: [] }), /needs 1 to 256 notes/);
+  for (const tempo of [39, 241, undefined]) refused("model", song({ wave: "sine", notes: [[0, "E2", 1]] }, { tempo }), /tempo from 40 to 240/);
+  refused("model", song({ wave: "sine", notes: [[0, "E2", 1]] }, { tempo: 40, beats: 81 }), /at most two minutes/);
+  const tracks = (length) => ({ parts: [BALL], music: { tempo: 100, tracks: Array(length).fill({ wave: "sine", notes: [[0, "E2", 1]] }) } });
+  assert.equal(model(tracks(6)).music.tracks.length, 6);
+  refused("model", tracks(7), /Music needs 1 to 6 tracks/);
+  refused("model", tracks(0), /Music needs 1 to 6 tracks/);
+  refused("model", { parts: [BALL], music: "a march" }, /music must be an object/);
+});
+
+test("a note is a letter with an octave, or a MIDI number", () => {
+  assert.equal(noteNumber("A4"), 69);
+  assert.equal(noteNumber("C#2"), 37);
+  assert.equal(noteNumber("Bb1"), 34);
+  assert.deepEqual(["C4", "c4", " E2 ", "F#3", "C-1", "G9", "B3", "Cb4", "E#4"].map(noteNumber), [60, 60, 40, 54, 0, 127, 59, 59, 65]);
+  assert.deepEqual([0, 60, 127].map(noteNumber), [0, 60, 127]);
+  for (const bad of ["H2", "A", "4", "", "A#", "Ax4", "A44", "A4 sharp", "G#9", "Cb-1", "A♯4", -1, 128, 60.5, NaN, Infinity, null, undefined, true, ["A4"], { note: "A4" }]) {
+    assert.equal(noteNumber(bad), null, String(bad));
+  }
+});
+
+test("the AI guidance gives the model's fields and limits as the checks have them", () => {
+  // The Rust string as it is sent: without the line joins and the escapes.
+  const source = read("../src-tauri/src/prompt.rs");
+  const start = source.indexOf("pub(crate) const WIDGET_GUIDANCE");
+  const opens = source.indexOf('"', start) + 1;
+  const guidance = source.slice(opens, opens + source.slice(opens).search(/(?<!\\)";/)).replace(/\\\r?\n\s*/g, "").replaceAll('\\"', '"').replaceAll("\\n", "\n");
+  for (const said of [
+    "built from up to 400 parts", "box|sphere|cylinder|cone|capsule|torus|lathe|extrude|loft", 'a "path" of up to 24 points [x,y,z,radius] or [x,y,z,wide,tall]',
+    '"pattern":"stripes|spots|scales|checker|hide|noise"', '"detail":"low|medium"', "Up to 12 animations of up to 30 seconds", "up to 40 in time order", 'at most 24 "events"',
+    "Up to 16 sounds of up to 4 layers", "(sine|square|sawtooth|triangle|noise)", '"filter" (lowpass|highpass|bandpass)', "Music loops, up to 6 tracks", "kick|snare|hat",
+  ]) assert.ok(guidance.includes(said), said);
+  for (const field of ["id", "parent", "offset", "scale", "color2", "pattern_scale", "roughness", "metalness", "scenery", "shading", "ground", "style", "scene", "sky", "sun", "shadows", "water", "haze", "light", "camera", "animations", "duration", "loop", "tracks", "rotation", "position", "events", "sounds", "layers", "wave", "from", "to", "start", "length", "volume", "attack", "release", "filter", "vibrato", "music", "tempo", "notes"]) {
+    assert.ok(guidance.includes(`"${field}"`), field);
+  }
+  // The patterns an AI is told of are the ones the checks accept, in the same order.
+  const patterns = read("../src/genui.mjs").match(/const PATTERNS = \[([^\]]*)\]/)[1].match(/[a-z]+/g).filter((name) => name !== "none");
+  assert.ok(guidance.includes(`"pattern":"${patterns.join("|")}"`), "the guidance's patterns are the checks' patterns");
+  assert.ok(guidance.length <= 5600, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
+  assert.ok(!/skin image/i.test(guidance), "a skin image is the person's to choose: no AI is told of it");
+  // The example in the guidance is a fragment: with the thigh its shin hangs from, it draws.
+  const example = guidance.match(/model \(a 3D object[^{]*(\{"units".*?\}\]\}\}) where box/)[1].replace('"name":"...","shape":"box|sphere|cylinder|cone|capsule|torus|lathe|extrude|loft","position":[x,y,z],"rotation":[x,y,z],"color":"#rrggbb"', '"shape":"sphere","radius":1');
+  const drawn = JSON.parse(example);
+  drawn.parts.push({ id: "thigh", shape: "sphere", radius: 1 });
+  const made = model(drawn);
+  assert.deepEqual([made.parts[0].parent, made.parts[0].offset, made.animations[0].tracks[0].part, made.animations[0].events[0].sound, made.sounds[0].layers[0].wave, made.music.tracks[0].notes[0].midi], ["thigh", [0, -1, 0], "shin", "step", "noise", 40]);
+});
+
+test("the widget document's own examples draw, and it gives the model's limits as the checks have them", () => {
+  const document = read("../docs/GENERATIVE_WIDGETS.md");
+  const examples = closedFences(document).filter((example) => isWidgetLanguage(example.lang));
+  const drawn = examples.map((example) => { const parsed = parseWidget(example.code); assert.ok(parsed.ok, parsed.error); return parsed.widget; });
+  const leg = drawn.find((made) => made.id === "leg").data;
+  assert.deepEqual([leg.parts[1].parent, leg.parts[1].shape, leg.parts[0].pattern, leg.animations[0].tracks.length, leg.animations[0].events[0].sound, leg.sounds[0].layers[0].filter.type, leg.music.tracks[1].wave, leg.music.beats],
+    ["thigh", "loft", "scales", 2, "step", "lowpass", "kick", 4]);
+  const plain = document.replace(/\s+/g, " ");
+  for (const said of [
+    "built from up to 400 `parts`", "`stripes`, `spots` or `checker`: a simple picture", "`hide`, `scales` or `noise`: a grown surface", "On a `lathe` or a `cone`, `hide` and `noise` are laid flat", "a chain of parents is at most 24 long", "each from 0.01 to 100", "a `path` of 2 to 24 points", "up to 12 `animations`", "from 0.1 to 30 seconds",
+    "Its `tracks` (up to 80)", "up to 40 keys of each kind", "Its `events` (up to 24)", "or has more than 24 events is refused", "up to 16 `sounds`", "1 to 4 `layers`", "at most 8 seconds", "(0.02 to 6 seconds)",
+    "a `tempo` from 40 to 240 beats a minute", "1 to 6 `tracks`", "at most two minutes", "up to 256 `notes`", "a MIDI number from 0 to 127",
+  ]) assert.ok(plain.includes(said), said);
+  assert.match(plain, /Nothing an AI sends makes the card load anything\. A surface pattern is drawn by Consilium .* A sound is made by Consilium from numbers\. No field of a model holds a file or an address/);
+  // Every pattern the checks accept is named, and none that they do not.
+  const row = document.split("\n").find((line) => line.startsWith("| `pattern` |"));
+  for (const name of ["stripes", "spots", "scales", "checker", "hide", "noise"]) {
+    assert.ok(row.includes(`\`${name}\``), `the document names the pattern ${name}`);
+    assert.equal(parseWidget(envelope("model", { parts: [{ shape: "sphere", radius: 1, pattern: name }] })).widget.data.parts[0].pattern, name);
+  }
+  // The one file a model card reads is a picture the person picks, and the card says the same.
+  const card = read("../src/WidgetModel.tsx");
+  assert.ok(plain.includes("The only file the card reads is a picture you pick yourself with **Skin image**"));
+  assert.ok(plain.includes("no more than 2,048 pixels on its longer side") && card.includes("2048 / Math.max(picture.width, picture.height)"));
+  assert.ok(plain.includes("when the model has a part with a `pattern` that is not scenery") && card.includes('data.parts.some((part) => !part.scenery && part.pattern !== "none")'));
+  assert.ok(plain.includes("picture (PNG, JPEG or WebP)") && card.includes('accept="image/png,image/jpeg,image/webp"'));
+  assert.ok(plain.includes("**Remove skin image** puts the drawn pattern back") && card.includes('"Remove skin image" : "Skin image"'));
+  assert.ok(plain.includes("A `lathe` marked as scenery (the ground, a hill) takes shadows and casts none") && card.includes('mesh.castShadow = !(part.scenery && part.shape === "lathe")'));
+  // What the document says the app saves is what the app's own list allows.
+  const allowed = read("../src-tauri/src/materials.rs").match(/const EXPORTED_BINARY_EXTENSIONS: \[&str; \d+\] = \[([^\]]*)\]/)[1].match(/[a-z0-9]+/g);
+  assert.deepEqual(allowed, ["stl", "obj", "gltf", "glb", "csv", "png", "wav", "webm", "mp4"]);
+  assert.ok(plain.includes(`only as ${allowed.slice(0, -1).map((name) => `\`.${name}\``).join(", ")} or \`.${allowed.at(-1)}\``), "the kinds of file a card may be saved as");
+  // Text goes the way a material is saved; the card and the app agree on which names are text.
+  const text = read("../src/WidgetCard.tsx").match(/const TEXT_KINDS = \/\\\.\(([a-z|]+)\)\$\/i;/)[1].split("|");
+  assert.deepEqual(text, ["svg", "html", "md", "json", "txt"]);
+  assert.ok(plain.includes(`ends in ${text.slice(0, -1).map((name) => `\`.${name}\``).join(", ")} or \`.${text.at(-1)}\` is text`), "the kinds of file saved as text");
+  for (const name of text) {
+    assert.ok(read("../src-tauri/src/materials.rs").includes(`"${name}"`), `the app saves .${name} as text`);
+    assert.ok(!allowed.includes(name), `.${name} is never saved as bytes`);
+  }
+});
+
 test("a widget can be kept beside the chat and sent back to its message", () => {
   const card = read("../src/WidgetCard.tsx");
   assert.match(card, /export function WidgetStage\(\)/);
@@ -304,4 +621,33 @@ test("what the workspace shows keeps its own colours whatever the app's theme is
   }
   const panel = read("../src/ProjectWorkspace.tsx");
   assert.match(panel, /"--workspace-preview-scheme": previewColorScheme\(previewScheme,/);
+});
+
+test("the demo's document says what the demo's code does", () => {
+  const document = read("../docs/DEMO.md").replace(/\s+/g, " ");
+  const director = read("../src/DemoDirector.tsx"), guard = read("../src/demo-guard.mjs"), app = read("../src/App.tsx"), script = read("../src/demo-trex-script.ts");
+  // Where it is played from, in the app and in a browser.
+  assert.ok(document.includes("**Settings → App and updates**") && app.includes(">App and updates</h3>"));
+  assert.ok(document.includes("**Play the demo**") && app.includes("▶ Play the demo") && app.includes("playDemo(currentRef.current"));
+  assert.match(read("../vite.config.ts"), /server: \{ port: 1420, strictPort: true, host: "127\.0\.0\.1" \}/);
+  assert.ok(document.includes("http://127.0.0.1:1420/?demo=trex>") && document.includes("http://127.0.0.1:1420/?demo=trex&auto=1>"));
+  assert.ok(guard.includes('query.get("demo") === "trex"') && guard.includes('window.location.search = "?demo=trex"') && director.includes('query.get("auto") === "1"'));
+  // The buttons it names are the ones on its cards; the way back is offered only inside the app.
+  for (const label of ["Start the demo", "Back to Consilium", "Exit demo", "Play it again", "Look around"]) {
+    assert.ok(document.includes(`**${label}**`) && director.includes(label), label);
+  }
+  assert.ok(director.includes('event.key === "Escape" && IN_SHELL') && /IN_SHELL && <button[^>]*onClick=\{closeDemo\}>Back to Consilium/.test(director));
+  // Who speaks, in the order the document gives.
+  const senders = [...script.matchAll(/\{ sender: "([a-z]+)", minutes:/g)].map((found) => found[1]);
+  assert.deepEqual(senders, ["human", "claude", "claude", "gemini", "grok", "claude", "gemini", "deepseek", "gpt", "llama", "claude", "human", "gemini"]);
+  const names = { human: "You", claude: "Claude", gemini: "Gemini", grok: "Grok", deepseek: "DeepSeek", gpt: "ChatGPT", llama: "Llama 3" };
+  senders.forEach((sender, index) => assert.ok(document.includes(` ${index + 1}. ${names[sender]} `), `message ${index + 1} is from ${names[sender]}`));
+  assert.ok(document.includes("Thirteen messages") && !document.includes(" 14. "));
+  // What it leaves alone, and the limits it admits to.
+  for (const stubbed of ["getItem", "setItem", "removeItem", "clear", "key"]) assert.ok(guard.includes(`Storage.prototype.${stubbed} = `), stubbed);
+  assert.ok(read("../src/api.ts").includes("export const IN_APP = IN_SHELL && !DEMO_TOUR;"));
+  assert.ok(document.includes("has not been tested on a real desktop yet"));
+  assert.ok(document.includes("No AI is asked anything"));
+  assert.ok(document.includes("put back when") && read("../src/demo-guard.mjs").includes("takeDemoReturn") && read("../src/App.tsx").includes("playDemo(currentRef.current, draftBox.current?.get() ?? \"\")"), "the demo returns to the conversation and unsent message it started from");
+  assert.ok(read("../src/App.tsx").includes("{!(IN_SHELL && demoTour) && <MemoryInspector"), "the memory panel, which asks the app directly, is left out while the demo plays in the app");
 });

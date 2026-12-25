@@ -11,13 +11,17 @@
 export const RESEARCH_KEY = "consilium.research.v1";
 export const MAX_ROUTINES = 24;
 export const MAX_TOPIC = 2000;
-/** Routines sent by themselves in one start of the app; the rest wait for the next start. */
+/** Routines sent by themselves in one check; the rest follow on the next, a minute later. */
 export const MAX_AT_START = 6;
+/** AIs one job can be given to. */
+export const MAX_AGENTS = 6;
+/** Runs remembered for one routine, newest first. */
+export const MAX_RUNS = 12;
 
 /** How often a job is sent. */
 export const SCHEDULES = [
   { id: "once", label: "Once, now", note: "Sent now and not kept." },
-  { id: "daily", label: "Every day", note: "Sent by itself the first time Consilium is open each day." },
+  { id: "daily", label: "Every day", note: "Sent by itself once a day while Consilium is open: at the time you set, or the first time it is open that day." },
   { id: "start", label: "Every start", note: "Sent by itself each time Consilium starts." },
 ];
 
@@ -41,21 +45,31 @@ export function normalizeJob(input) {
   const topic = String(input?.topic ?? "").replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim();
   if (Array.from(topic).length < 3) return { error: "Say what to find out." };
   if (Array.from(topic).length > MAX_TOPIC) return { error: `Keep it under ${MAX_TOPIC} characters. Put long material in a file and name the file.` };
-  const agent = line(input?.agent, 80);
-  if (!agent) return { error: "Choose an AI." };
+  // One AI, or several who each answer on their own. Routines kept by 0.3.92 name one (`agent`).
+  const named = Array.isArray(input?.agents) ? input.agents : [input?.agent];
+  const agents = [...new Set(named.map((id) => line(id, 80)).filter(Boolean))].slice(0, MAX_AGENTS);
+  if (!agents.length) return { error: "Choose an AI." };
   const conversation = line(input?.conversation, 80);
   if (!conversation) return { error: "Open a conversation for the answer to go to." };
   const schedule = scheduleIds.includes(input?.schedule) ? input.schedule : "once";
   const format = formatIds.includes(input?.format) ? input.format : "summary";
+  const at = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(input?.at ?? "")) && schedule === "daily" ? String(input.at) : "";
+  const runs = (Array.isArray(input?.runs) ? input.runs : [])
+    .filter((run) => run && Number.isFinite(run.at) && line(run.event, 80))
+    .map((run) => ({ at: Number(run.at), event: line(run.event, 80) }))
+    .slice(0, MAX_RUNS);
   return {
     job: {
       id: line(input?.id, 80) || "",
-      agent,
+      agents,
       conversation,
       topic,
       project: line(input?.project, 400),
       format,
       schedule,
+      at,
+      weekdays: schedule === "daily" && input?.weekdays === true,
+      runs,
       enabled: input?.enabled !== false,
       lastDay: line(input?.lastDay, 10),
       lastStart: line(input?.lastStart, 80),
@@ -67,9 +81,8 @@ export function normalizeJob(input) {
 /** The message a job is sent as. The AI says what it understood, adjusts, then does it. */
 export function researchMessage(job, { routine = false } = {}) {
   const format = FORMATS.find((f) => f.id === job.format) ?? FORMATS[0];
-  const how = SCHEDULES.find((s) => s.id === job.schedule) ?? SCHEDULES[0];
   const lines = [
-    `Research job${routine ? ` (routine: ${how.label.toLowerCase()})` : ""}`,
+    `Research job${routine ? ` (routine: ${scheduleWords(job)})` : ""}`,
     "",
     job.topic,
     "",
@@ -80,6 +93,7 @@ export function researchMessage(job, { routine = false } = {}) {
     "Before you start, say in one or two lines what you understood and anything you are changing about the job to do it well. Then carry it out; do not wait for a go-ahead.",
     "Say where each finding comes from. Say plainly what you could not find or check.",
   );
+  if (job.agents.length > 1) lines.push("Several AIs have this job. Each answers on its own: do not wait for another's answer or build on it.");
   if (routine) lines.push("This is a routine. If nothing has changed since the last time it ran in this conversation, say so in one line and stop.");
   return lines.join("\n");
 }
@@ -128,30 +142,68 @@ export function upsertRoutine(routines, job) {
   return { routines: [...routines, job] };
 }
 
-/** Why a routine cannot run now, or "" when it can. */
+/** The AIs of a job that can take it now: in the council and available on this computer. */
+export function ableAgents(job, agents) {
+  return job.agents.filter((id) => agents.some((a) => a.id === id && a.member && a.available !== false));
+}
+
+/** Why a routine cannot run now, or "" when it can. With several AIs, one that can is enough. */
 export function blockedReason(routine, agents, conversations) {
-  const agent = agents.find((a) => a.id === routine.agent);
-  if (!agent) return "Its AI is no longer here.";
-  if (!agent.member) return `${agent.name} is not in the council.`;
-  if (agent.available === false) return `${agent.name} is not available on this computer.`;
   if (!conversations.some((c) => c.id === routine.conversation)) return "Its conversation was deleted.";
-  return "";
+  if (ableAgents(routine, agents).length) return "";
+  const known = routine.agents.map((id) => agents.find((a) => a.id === id)).filter(Boolean);
+  if (!known.length) return routine.agents.length > 1 ? "Its AIs are no longer here." : "Its AI is no longer here.";
+  const first = known[0];
+  return first.member ? `${first.name} is not available on this computer.` : `${first.name} is not in the council.`;
+}
+
+/** Whether a daily routine may be sent at this moment of this day. */
+function dailyDue(routine, { today, minutes, weekday }) {
+  if (routine.lastDay === today) return false;
+  if (routine.weekdays && (weekday === 0 || weekday === 6)) return false;
+  if (!routine.at) return true;
+  const [hours, mins] = routine.at.split(":").map(Number);
+  return minutes >= hours * 60 + mins;
+}
+
+/** The clock of `date` as the due check wants it. */
+export function clock(date = new Date()) {
+  return { today: localDay(date), minutes: date.getHours() * 60 + date.getMinutes(), weekday: date.getDay() };
 }
 
 /**
  * The routines to send by themselves now: switched on, able to run, and not yet sent today
  * (daily) or in this start of the app (every start). At most `MAX_AT_START`.
  */
-export function dueRoutines(routines, { today, startId, agents, conversations }) {
+export function dueRoutines(routines, { today, startId, agents, conversations, minutes = 24 * 60, weekday = 1 }) {
   return routines
     .filter((r) => r.enabled && !blockedReason(r, agents, conversations))
-    .filter((r) => (r.schedule === "daily" ? r.lastDay !== today : r.schedule === "start" ? r.lastStart !== startId : false))
+    .filter((r) => (r.schedule === "daily" ? dailyDue(r, { today, minutes, weekday }) : r.schedule === "start" ? r.lastStart !== startId : false))
     .slice(0, MAX_AT_START);
 }
 
-/** The list after `id` was sent. */
-export function markRun(routines, id, { today, startId, now }) {
-  return routines.map((r) => (r.id === id ? { ...r, lastDay: today, lastStart: startId, lastRun: now } : r));
+/** The list after `id` was sent as the message `event`, which is remembered so it can be opened. */
+export function markRun(routines, id, { today, startId, now, event = "" }) {
+  return routines.map((r) => (r.id !== id ? r : {
+    ...r,
+    lastDay: today,
+    lastStart: startId,
+    lastRun: now,
+    runs: event ? [{ at: now, event }, ...(r.runs ?? [])].slice(0, MAX_RUNS) : r.runs ?? [],
+  }));
+}
+
+/** "Every day at 09:00, weekdays", in plain words. */
+export function scheduleWords(routine) {
+  if (routine.schedule === "start") return "every start";
+  if (routine.schedule !== "daily") return "once";
+  return `${routine.weekdays ? "weekdays" : "every day"}${routine.at ? ` at ${routine.at}` : ""}`;
+}
+
+/** "Claude", "Claude and Gemini", "Claude, Gemini and Qwen". */
+export function namesWords(names) {
+  if (names.length <= 1) return names[0] ?? "";
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
 /** "today", "yesterday" or a date, for a routine's last run. */

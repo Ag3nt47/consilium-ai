@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.3.93
+
+The 3D model card now carries joints, animations, grown skin, a sky and sea, sound effects and music, with **Export glTF** for Blender, Unreal and Unity and **Export video** up to 4K. **Settings → App and updates → Play the demo** shows the whole of it: a scripted job in which six AIs build an animated T. rex, using the app's real cards and buttons ([how the demo works](docs/DEMO.md)). Research jobs can go to several AIs, wait for a time of day and keep a history. Card exports save in the desktop app again.
+
 ### New in 0.3.92
 
 Search across every conversation (Ctrl+Shift+F, or Shift+Cmd+F on a Mac), a **Research** button that gives one AI a job once, every day or every start, four fixes for linked computers, less disk reading on every request, a local AI no longer held on its next task for reading, and buttons that no longer squeeze beside a pinned card. Details are in the [changelog](CHANGELOG.md).

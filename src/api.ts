@@ -1,3 +1,4 @@
+import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
 import type { CiStatus } from "./projects";
@@ -267,7 +268,12 @@ export interface LocalModelConfig {
   host?: string | null;
 }
 
-export const IN_APP = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+// False in a browser, and also while the app plays its demo: for that page it runs on sample data.
+export const IN_APP = IN_SHELL && !DEMO_TOUR;
+/** Saves bytes to a place the person chose. Works during the demo too, so its exports are real files. */
+export const saveBytes = (path: string, pieces: string[]) => invoke<void>("save_material_bytes", { path, pieces });
+/** The same for text the app saves as it is: a picture drawn as SVG, a page, notes. */
+export const saveTextFile = (path: string, content: string) => invoke<void>("save_material", { path, content });
 
 export type TaskPriority = "high" | "normal" | "low";
 export type TaskEffort = "light" | "normal" | "heavy";
@@ -984,6 +990,8 @@ const appApi = {
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
   saveMaterial: (path: string, content: string) => invoke<void>("save_material", { path, content }),
+  /** Saves bytes a card made (a sound, a video) where the person chose; `pieces` are base64, in order. */
+  saveMaterialBytes: (path: string, pieces: string[]) => invoke<void>("save_material_bytes", { path, pieces }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */

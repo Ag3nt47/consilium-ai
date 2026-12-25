@@ -1,7 +1,7 @@
 {
   "name": "consilium",
   "private": true,
-  "version": "0.3.92",
+  "version": "0.3.93",
   "description": "A council of minds: a desktop app where several AIs and a human work in one conversation.",
   "license": "MIT",
   "type": "module",
@@ -42,7 +42,8 @@
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "three": "0.187.0"
+    "three": "0.187.0",
+    "webm-muxer": "5.1.4"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
