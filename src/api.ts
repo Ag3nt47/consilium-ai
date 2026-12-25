@@ -1,4 +1,5 @@
 import type { WaitingApprovals } from "./approval-inbox.mjs";
+import type { CatchUp } from "./catch-up.mjs";
 import type { Mission, MissionUndone } from "./mission.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
@@ -490,6 +491,21 @@ export interface AgentInfo {
   model?: string | null;
   /** For a local model on this computer: "on", "off" (the default) or "starting". */
   local_power?: "on" | "off" | "starting" | null;
+}
+
+export interface OllamaDown {
+  since: number;
+  ais: { id: string; name: string }[];
+  /** Its program is on this computer, so it can be started from here. */
+  installed: boolean;
+  /** It answers again, but its AIs were switched off when it ended. */
+  running: boolean;
+}
+
+export interface OllamaDiagnosis {
+  facts: [string, string][];
+  steps: string[];
+  log: string[];
 }
 
 export interface LocalPowerReport {
@@ -1092,6 +1108,7 @@ const appApi = {
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
   /** Everything waiting for the person, in every conversation on this computer. */
   waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
+  catchUpSince: (since: number) => invoke<CatchUp>("catch_up_since", { since }),
   /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
   missions: (id: string) => invoke<Mission[]>("missions", { id }),
   startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),
@@ -1325,6 +1342,13 @@ const appApi = {
   localPowerAllOff: (conversation?: string | null) =>
     invoke<LocalPowerOutcome[]>("local_power_all_off", { conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
+  /** The question to show while Ollama is stopped and a local AI needs it; null when there is none. */
+  ollamaDown: () => invoke<OllamaDown | null>("ollama_down_now"),
+  ollamaClose: () => invoke<void>("ollama_down_close"),
+  /** Gives the reason for each AI that did not come back on. */
+  ollamaRestart: (conversation?: string | null) => invoke<string[]>("ollama_down_restart", { conversation: conversation ?? null }),
+  ollamaKeepOff: (conversation?: string | null) => invoke<void>("ollama_down_keep_off", { conversation: conversation ?? null }),
+  ollamaDiagnose: () => invoke<OllamaDiagnosis>("ollama_down_diagnose"),
   probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),
@@ -1481,6 +1505,11 @@ export function onRetracted(fn: (deleted: DeletedMessage) => void): Promise<Unli
 export function onReconnectFocus(fn: (focus: ReconnectFocus) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ReconnectFocus>("consilium://reconnect-focus", (msg) => fn(msg.payload));
+}
+
+export function onOllama(fn: (down: OllamaDown | null) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<OllamaDown | null>("consilium://ollama", (msg) => fn(msg.payload));
 }
 
 export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Promise<UnlistenFn> {

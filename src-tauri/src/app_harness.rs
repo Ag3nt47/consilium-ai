@@ -154,6 +154,10 @@ pub struct Adapter {
     pub find: Find,
     #[serde(default)]
     pub version: VersionAsk,
+    /// On Windows the program is a windowed one. PowerShell does not wait for such a program, so
+    /// a job would look finished, and successful, while it still runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub windowed_on_windows: bool,
     /// What the app can do, as short phrases.
     pub can: Vec<String>,
     pub hand_over: HandOver,
@@ -748,6 +752,10 @@ fn command_form(program: &str, args: &[String]) -> Option<String> {
     Some(format!("{} {}", quoted(program), args.join(" ")))
 }
 
+/// Ends the form of a windowed program on Windows: PowerShell waits for a program whose output it
+/// passes on, and the box then ends as the program did. Tried on Windows by a test.
+const WAIT_ON_WINDOWS: &str = " | Out-Default; if ($LASTEXITCODE) { exit $LASTEXITCODE }";
+
 /// The program's usual name, for showing the command form of an app that was not found. An app
 /// that does not exist for `os` is shown by the name it has on a system it does exist for.
 fn usual_name(adapter: &Adapter, os: &str) -> String {
@@ -802,7 +810,8 @@ fn entries(known: &[Known], host: &Host, ask: Ask) -> Vec<Entry> {
                 version,
                 version_from,
                 can: adapter.can.clone(),
-                command: command_form(&program, &adapter.hand_over.args),
+                command: command_form(&program, &adapter.hand_over.args)
+                    .map(|form| if adapter.windowed_on_windows && host.os == "windows" { form + WAIT_ON_WINDOWS } else { form }),
                 script: adapter.hand_over.script.clone(),
                 result: adapter.result.clone(),
                 cautions: adapter.cautions.clone(),

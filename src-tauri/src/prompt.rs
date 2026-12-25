@@ -1325,11 +1325,32 @@ fn stepped_start(events: &[Event], me: &str) -> usize {
         "system" if event.sender == crate::council::CONSILIUM => event.text.len() + 40,
         _ => 0,
     };
+    steps(events, me, size, SHORT_TOTAL, SHORT_KEEP, MAX_TRANSCRIPT_CHARS - MAX_TRANSCRIPT_SUMMARY_CHARS)
+}
+
+/// The same for a local model with `room` characters for messages in full. Without steps its
+/// oldest message changed at every request, and the program that runs the model, which reuses
+/// only what a request has in common with the last one from the start, read everything again.
+fn local_start(events: &[Event], me: &str, room: usize) -> usize {
+    // The room left beside the instructions changes a little from turn to turn; the steps don't.
+    let room = if room > 4_000 { room / 1_000 * 1_000 } else { room };
+    let size = |event: &Event| match event.kind.as_str() {
+        "message" if event.text.len() > LOCAL_MESSAGE_CHARS * 4 => LOCAL_MESSAGE_CHARS + 40,
+        "message" => event.text.chars().count().min(LOCAL_MESSAGE_CHARS) + 40,
+        "system" if event.sender == crate::council::CONSILIUM => event.text.chars().count() + 40,
+        _ => 0,
+    };
+    steps(events, me, size, room, room * 3 / 5, room)
+}
+
+/// Fills up to `full` characters, then drops the oldest down to `keep`, over and over. `most` is
+/// the limit for bringing back what `me` has not answered yet.
+fn steps(events: &[Event], me: &str, size: impl Fn(&Event) -> usize, full: usize, keep: usize, most: usize) -> usize {
     let (mut start, mut total) = (0, 0);
     for (index, event) in events.iter().enumerate() {
         total += size(event);
-        if total > SHORT_TOTAL {
-            while start < index && total > SHORT_KEEP {
+        if total > full {
+            while start < index && total > keep {
                 total -= size(&events[start]);
                 start += 1;
             }
@@ -1337,7 +1358,7 @@ fn stepped_start(events: &[Event], me: &str) -> usize {
     }
     let Some(mut unread) = events.iter().rposition(|e| e.kind == "message" && e.sender == me && e.via.is_none()).filter(|own| *own < start) else { return start };
     let mut more: usize = events[unread..start].iter().map(&size).sum();
-    while unread < start && total + more > MAX_TRANSCRIPT_CHARS - MAX_TRANSCRIPT_SUMMARY_CHARS {
+    while unread < start && total + more > most {
         more -= size(&events[unread]);
         unread += 1;
     }
@@ -1440,6 +1461,14 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
     while split + 1 < recent_rev.len() && total > recent {
         total -= recent_rev[split].1.chars().count() + 2;
         split += 1;
+    }
+    // Only local models come here with more than fits: older messages go in steps, and never
+    // fewer of them than the limit above asks for.
+    if matches!(limits.per_message, Some((_, _, LongMessage::Local(_)))) {
+        let start = local_start(events, me, recent);
+        while split + 1 < recent_rev.len() && relevant[cutoff + split].0 < start {
+            split += 1;
+        }
     }
     // One drain keeps the ordering linear instead of repeatedly removing the first element.
     older.extend(recent_rev.drain(..split));
@@ -2362,6 +2391,56 @@ mod tests {
         let (whole, shorter) = (measured[0], measured[1]);
         assert!(shorter.0 * 2 < whole.0, "{measured:?}");
         assert!(shorter.1 * 2 > shorter.0, "most of a request is what the last one began with: {measured:?}");
+    }
+
+    /// A local model at one job in a conversation that is already long: a command, its output, on.
+    fn local_work(messages: usize) -> Vec<Event> {
+        let mut events = long_work(80);
+        events.push(ev("human", "@qwen fix the importer so that empty lines are skipped, then run its tests."));
+        for i in 0..messages {
+            events.push(if i % 2 == 0 {
+                ev("qwen", &format!("Reading the next part, {i}.\n```bash\nsed -n '{i},+40p' src/importer.rs\n```"))
+            } else {
+                ev("human", &format!("Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\n{}\n```\n(command ref q{i}#0)", format!("line {i} of the importer\n").repeat(20 + i * 7 % 50)))
+            });
+        }
+        for (i, event) in events.iter_mut().enumerate() {
+            event.id = format!("m{i}");
+            event.seq = i as u64 + 1;
+        }
+        events
+    }
+
+    #[test]
+    fn steps_never_hide_from_a_local_model_what_it_has_not_answered() {
+        let mut events = local_work(40);
+        // Others wrote while it was busy: more than one step, less than its window.
+        for i in 0..14 {
+            events.push(ev("claude", &format!("Unread {i}. {}", "x".repeat(1_200))));
+            let text = local_transcript(&events, "qwen", None, None, Some(32_768), "");
+            assert!((0..=i).all(|n| text.contains(&format!("Unread {n}. x"))), "{i}");
+        }
+    }
+
+    #[test]
+    fn a_local_model_does_not_read_the_same_history_again_at_every_step() {
+        let events = local_work(80);
+        let shared = |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+        for window in [8_192, 16_384, 32_768] {
+            let (mut size, mut same, mut asked, mut before) = (0, 0, 0, String::new());
+            for end in (82..events.len()).step_by(2) {
+                let now = local_transcript(&events[..end], "qwen", None, None, Some(window), &"s".repeat(6_000));
+                // It fits the window beside the instructions, with the newest output in full.
+                assert!(now.chars().count() + 6_000 <= window * 3 + 1_000, "{}", now.chars().count());
+                assert!(now.contains(&events[end - 1].text));
+                if !before.is_empty() {
+                    (size, same, asked) = (size + now.len(), same + shared(&before, &now), asked + 1);
+                }
+                before = now;
+            }
+            println!("window {window}: {} bytes a request, {} of them start as the request before did", size / asked, same / asked);
+            assert!(same * 2 > size, "most of a request is what the last one began with");
+        }
     }
 
     #[test]

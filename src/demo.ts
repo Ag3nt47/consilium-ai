@@ -22,6 +22,7 @@ import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search
 import type { ScorecardFacts, ScorecardReport } from "./scorecard-figures.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { TREX_PROMPT, TREX_TASKS, TREX_TITLE, trexScript } from "./demo-trex-script.ts";
+import type { CatchUp } from "./catch-up.mjs";
 import type { Mission, MissionReport, MissionUndone } from "./mission.mjs";
 
 const params = new URLSearchParams(location.search);
@@ -1078,6 +1079,19 @@ export const demoApi = {
     if (mission) Object.assign(mission, { undone, can_undo: false });
     return undone;
   },
+  catchUpSince: async (since: number): Promise<CatchUp> => {
+    const chat = listedConversations()[0];
+    const said = [...loadedEvents, ...liveSaid].filter((event) => event.sender !== "human" && event.kind === "message");
+    const last = said[said.length - 1];
+    return {
+      since, until: Date.now(), more: 0, tasks: ["Draft the landing page"], tasks_total: 1, unread: 0,
+      chats: chat && last ? [{
+        conversation: chat.id, title: chat.title, latest: last.ts, replies: said.length, by: [...new Set(said.map((event) => event.sender))],
+        missions: [], commands: 3, failed: ["npm run lint"], failed_total: 1, cut_off: [], errors: 0,
+        newest: { event: last.id, sender: last.sender, text: last.text.split("\n")[0].slice(0, 160) },
+      }] : [],
+    };
+  },
   waitingApprovals: async () => {
     const said = [...loadedEvents, ...liveSaid];
     const answered = said.filter((event) => event.sender === "human").map((event) => event.text);
@@ -1485,6 +1499,19 @@ export const demoApi = {
   listModels: async () => [],
   unbench: async () => undefined,
   probeOllama: async () => [],
+  // `?ollama=down`, `missing` or `back` shows the card for each case.
+  ollamaDown: async () => {
+    const kind = params.get("ollama");
+    return kind ? { since: 1, ais: [{ id: "qwen", name: "Qwen" }, { id: "phi", name: "Phi" }], installed: kind !== "missing", running: kind === "back" } : null;
+  },
+  ollamaClose: async () => undefined,
+  ollamaRestart: async () => { await new Promise((done) => setTimeout(done, 700)); return params.get("fail") ? ["Qwen needs about 5.0 GB of free memory and 2.1 GB is free."] : []; },
+  ollamaKeepOff: async () => undefined,
+  ollamaDiagnose: async () => ({
+    facts: [["Ollama's program", "installed"], ["Its server", "not running"], ["Memory free", "9.4 GB of 16.0 GB"], ["Disk free", "81.2 GB"]] as [string, string][],
+    steps: ["Another program was using port 11434. Close it, or restart the computer, then choose Restart.", "Choose Restart. If it stops again, open a terminal and run: ollama serve. It prints why it stops."],
+    log: ["Error: listen tcp 127.0.0.1:11434: bind: address already in use"],
+  }),
   probeStrata: async () => [],
   importOllamaModel: async () => "llama",
   scoutLocalModels: async (): Promise<ScoutReport> => ({

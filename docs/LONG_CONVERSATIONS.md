@@ -31,7 +31,21 @@ requests of its second half:
 A conversation under about 40,000 bytes is sent whole either way. What a real provider charges, and
 how often an AI needs to recall something, has not been measured.
 
-Local AIs have had a smaller history of their own all along and are not affected.
+Local AIs have a smaller history of their own; see below.
 
 `src-tauri/src/prompt.rs` (`stepped_start`) draws the line and `src-tauri/src/recall.rs` finds
 older messages.
+
+## Local models
+
+A local model has a small window, so a long conversation never fitted in full. Its oldest message
+used to change with every request, and a program such as llama.cpp or Ollama reuses only what a
+request has in common with the start of the last one, so it read nearly everything again at each
+step. Older messages now leave in steps here too. What it has not answered yet stays in full as
+long as it fits.
+
+Measured on a made-up job of 40 commands in a long conversation, the part of the conversation that
+differs from the request before went from 11,786 to 4,057 bytes with an 8,192-token window, and from
+21,349 to 4,025 with 16,384 or more. Right after a step the model sees less of the older messages
+in full than before. How much time this saves depends on the computer; it has not been timed with
+a real model.

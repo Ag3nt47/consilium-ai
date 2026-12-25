@@ -459,9 +459,13 @@ pub(crate) async fn run_here(
             Ok((r.0, r.1, model))
         }
         Err(e) if e != "stopped" && provider.local && !cancel.is_cancelled() => {
-            // A local model's turn shouldn't be lost to a hiccup: start Ollama if it is down on
-            // this computer, and ask once more, saying why when the answer came back empty.
-            if is_unreachable(&e) && (crate::localpower::is_powered_off(agent) || !start_local_ollama(provider.base_url).await) {
+            // A local model's turn shouldn't be lost to a hiccup: ask once more, saying why when
+            // the answer came back empty. When nothing is listening there is nobody to ask; if
+            // it is Ollama that stopped, the person is asked what to do (`ollama_down`).
+            if is_unreachable(&e) {
+                if crate::ollama_down::is_ollama_here(provider.base_url) {
+                    crate::ollama_down::look_now();
+                }
                 return Err(e);
             }
             crate::local_work_log::retried(e.lines().next().unwrap_or_default());
@@ -651,38 +655,19 @@ fn fit_to_window_at(system: &str, prompt: &str, generation: LocalGeneration, cha
     (system, format!("{}{note}{tail}", first_chars(prompt, head)))
 }
 
+/// Said when nothing accepted the connection. The network library's own words do not tell that
+/// from a time limit, so it is written where the error itself is at hand.
+pub(crate) const UNREACHABLE: &str = "could not connect to its server";
+
 pub(crate) fn is_unreachable(error: &str) -> bool {
-    let e = error.to_lowercase();
-    e.contains("connect") || e.contains("refused") || e.contains("unreachable")
+    error.contains(UNREACHABLE)
 }
 
-/// Starts `ollama serve` when a local AI's endpoint is this computer and nothing answers there,
-/// then waits up to 20 s for it. Whether it answers now.
-async fn start_local_ollama(base_url: &str) -> bool {
-    let lower = base_url.to_lowercase();
-    if !(lower.contains("127.0.0.1") || lower.contains("localhost")) {
-        return false;
+fn request_failed(name: &str, error: reqwest::Error) -> String {
+    if error.is_connect() {
+        return format!("{name}: {UNREACHABLE}. Is it running?");
     }
-    let mut cmd = tokio::process::Command::new("ollama");
-    cmd.arg("serve").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    if let Some(window) = crate::ollama::serve_window() {
-        cmd.env(crate::ollama::WINDOW_VARIABLE, window.to_string());
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    if cmd.spawn().is_err() {
-        return false;
-    }
-    let tags = format!("{}/api/tags", base_url.trim_end_matches('/').trim_end_matches("/v1"));
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Ok(c) = client() {
-            if c.get(&tags).timeout(Duration::from_secs(2)).send().await.is_ok_and(|r| r.status().is_success()) {
-                return true;
-            }
-        }
-    }
-    false
+    format!("{name}: {}", error.without_url())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,7 +749,7 @@ async fn post(
         if e.is_timeout() {
             crate::local_work_log::timed_out();
         }
-        format!("{name}: {}", e.without_url())
+        request_failed(name, e)
     };
     let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key).json(body).timeout(timeout).send();
     let resp = tokio::select! {
@@ -920,8 +905,26 @@ mod tests {
         assert_eq!(strip_think("ok <think>never closed"), "ok ");
         let only = r#"{"choices":[{"message":{"content":"<think>hmm</think>  "}}]}"#;
         assert_eq!(parse_reply(only).unwrap_err(), "empty reply");
-        assert!(is_unreachable("Qwen: error sending request: tcp connect error: connection refused"));
+        assert!(is_unreachable(&format!("Qwen: {UNREACHABLE}. Is it running?")));
         assert!(!is_unreachable("Qwen: HTTP 500"));
+    }
+
+    /// With the errors a real network gives: the words above were once invented for the test, and
+    /// a stopped Ollama was never recognised.
+    #[tokio::test]
+    async fn a_stopped_server_is_recognised_and_a_slow_one_is_not() {
+        let ask = |port: u16, limit: Duration| async move {
+            let agent = crate::customai::test_agent(serde_json::from_value(serde_json::json!({
+                "id": "local-refused", "name": "Refused", "base_url": format!("http://127.0.0.1:{port}/v1"), "model": "m", "local": true,
+            })).unwrap());
+            run_here(agent.id, agent.name, agent.provider.unwrap(), "s", "p", &CancellationToken::new(), limit, Some(4096)).await.unwrap_err()
+        };
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let refused = ask(closed, Duration::from_secs(5)).await;
+        assert!(is_unreachable(&refused), "{refused}");
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let late = ask(silent.local_addr().unwrap().port(), Duration::from_millis(400)).await;
+        assert!(!is_unreachable(&late), "{late}");
     }
 
     #[test]

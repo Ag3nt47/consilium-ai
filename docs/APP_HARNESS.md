@@ -244,6 +244,7 @@ never silently dropped.
 | `hand_over.args` | yes | The arguments that follow the program, one list entry for each argument: up to 24, each up to 120 characters, 400 in all. Empty for `remote-control`, and only for it. |
 | `hand_over.script` | yes | What the script is and what each placeholder stands for, up to 200 characters. |
 | `result` | yes | How the result comes back, up to 240 characters. |
+| `windowed_on_windows` | no | `true` when the Windows program is a windowed one, such as `Unity.exe`. PowerShell does not wait for those, so the command form is given an ending that does. |
 | `cautions` | no | Up to 6 things to know before approving, each up to 200 characters. |
 | `unverified` | no | Leave it out when the command form is certain. Otherwise say which part is not, up to 300 characters; it is shown wherever the adapter is shown. |
 

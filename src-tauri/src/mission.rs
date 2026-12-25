@@ -260,32 +260,57 @@ pub fn tried(data: &Path, conversation: &str, events: &[Event]) -> String {
     if found.is_empty() { found } else { format!("\n\nTRIED HERE (from Consilium's receipts):{found}") }
 }
 
-fn tried_since(events: &[Event], since: u64) -> String {
+/// How the commands after `since` ended.
+#[derive(Default)]
+pub struct Outcomes {
+    pub commands: usize,
+    /// Failed and not succeeded since, oldest first.
+    pub failed: Vec<String>,
+    /// Cut off partway, so their outcome is unknown.
+    pub cut_off: Vec<String>,
+}
+
+fn outcomes_of(events: &[Event], since: u64) -> Outcomes {
     let runs = ran(events, since);
     let mut failed: Vec<String> = Vec::new();
     for (i, run) in runs.iter().enumerate() {
-        let shown = one_line(&run.code, 120);
+        // Masked before it is cut: half a key is no longer recognised as one.
+        let shown = one_line(&crate::redact::scrub(&run.code), 120);
         if !run.succeeded && !runs[i + 1..].iter().any(|later| later.succeeded && later.code == run.code) && !failed.contains(&shown) {
             failed.push(shown);
         }
     }
-    let mut text = String::new();
-    if !failed.is_empty() {
-        let newest = failed.iter().rev().take(4).map(|code| format!("`{code}`")).collect::<Vec<_>>().join(", ");
-        text.push_str(&format!("\n- Failed here and not solved since: {newest}. Change something before running one again."));
-    }
-    let unknown: Vec<String> = events.iter().filter(|event| event.seq > since && event.sender == council::CONSILIUM && event.text.starts_with(runcmd::UNKNOWN_OUTCOME))
+    let cut_off = events.iter().filter(|event| event.seq > since && event.sender == council::CONSILIUM && event.text.starts_with(runcmd::UNKNOWN_OUTCOME))
         .filter_map(|event| {
             let reference = event.text.lines().next_back()?.trim().strip_prefix("(command ref ")?.strip_suffix(')')?;
             let (id, index) = reference.rsplit_once('#')?;
             let source = events.iter().find(|event| event.id == id)?;
-            Some(format!("`{}`", one_line(&runcmd::fenced_blocks(&source.text).into_iter().nth(index.parse().ok()?)?.code, 120)))
+            Some(one_line(&crate::redact::scrub(&runcmd::fenced_blocks(&source.text).into_iter().nth(index.parse().ok()?)?.code), 120))
         }).collect();
-    if !unknown.is_empty() {
-        text.push_str(&format!("\n- Cut off partway, outcome unknown: {}. Look at what it already changed before suggesting it again.",
-            unknown.iter().rev().take(3).cloned().collect::<Vec<_>>().join(", ")));
+    Outcomes { commands: runs.len(), failed, cut_off }
+}
+
+/// The same for everything after a moment, in milliseconds since the epoch.
+pub fn outcomes(events: &[Event], since: u64) -> Outcomes {
+    outcomes_of(events, events.iter().filter(|event| event.ts <= since).map(|event| event.seq).max().unwrap_or(0))
+}
+
+/// Missions of a conversation that ended after `since`, oldest first.
+pub fn ended_since(data: &Path, conversation: &str, since: u64) -> Vec<View> {
+    load(data, conversation).unwrap_or_default().iter().filter(|mission| mission.ended.is_some_and(|ended| ended > since)).map(View::from).collect()
+}
+
+fn tried_since(events: &[Event], since: u64) -> String {
+    let Outcomes { failed, cut_off, .. } = outcomes_of(events, since);
+    let newest = |found: &[String], most: usize| found.iter().rev().take(most).map(|code| format!("`{code}`")).collect::<Vec<_>>().join(", ");
+    let mut text = String::new();
+    if !failed.is_empty() {
+        text.push_str(&format!("\n- Failed here and not solved since: {}. Change something before running one again.", newest(&failed, 4)));
     }
-    crate::redact::scrub(&text)
+    if !cut_off.is_empty() {
+        text.push_str(&format!("\n- Cut off partway, outcome unknown: {}. Look at what it already changed before suggesting it again.", newest(&cut_off, 3)));
+    }
+    text
 }
 
 /// What every AI is told while a mission runs. Empty without one.
