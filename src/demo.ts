@@ -1499,6 +1499,19 @@ export const demoApi = {
   listModels: async () => [],
   unbench: async () => undefined,
   probeOllama: async () => [],
+  // `?ollama=down`, `missing` or `back` shows the card for each case.
+  ollamaDown: async () => {
+    const kind = params.get("ollama");
+    return kind ? { since: 1, ais: [{ id: "qwen", name: "Qwen" }, { id: "phi", name: "Phi" }], installed: kind !== "missing", running: kind === "back" } : null;
+  },
+  ollamaClose: async () => undefined,
+  ollamaRestart: async () => { await new Promise((done) => setTimeout(done, 700)); return params.get("fail") ? ["Qwen needs about 5.0 GB of free memory and 2.1 GB is free."] : []; },
+  ollamaKeepOff: async () => undefined,
+  ollamaDiagnose: async () => ({
+    facts: [["Ollama's program", "installed"], ["Its server", "not running"], ["Memory free", "9.4 GB of 16.0 GB"], ["Disk free", "81.2 GB"]] as [string, string][],
+    steps: ["Another program was using port 11434. Close it, or restart the computer, then choose Restart.", "Choose Restart. If it stops again, open a terminal and run: ollama serve. It prints why it stops."],
+    log: ["Error: listen tcp 127.0.0.1:11434: bind: address already in use"],
+  }),
   probeStrata: async () => [],
   importOllamaModel: async () => "llama",
   scoutLocalModels: async (): Promise<ScoutReport> => ({

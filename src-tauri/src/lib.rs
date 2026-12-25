@@ -74,6 +74,7 @@ mod network_displays;
 mod offload;
 mod offline_update;
 pub mod ollama;
+mod ollama_down;
 pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
@@ -2092,6 +2093,56 @@ fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String
 }
 
 /// Probes a local Ollama daemon for installed models via its `/api/tags` endpoint.
+/// What the "Ollama stopped" card should show, for a window that has just opened.
+#[tauri::command]
+fn ollama_down_now() -> Option<ollama_down::Down> {
+    ollama_down::current()
+}
+
+#[tauri::command]
+fn ollama_down_close() {
+    ollama_down::close();
+}
+
+/// Turns the AIs that lost Ollama off and on again. The first one starts it, with the same memory
+/// check as Turn On; the others share it. Gives the reason for each that did not come back.
+#[tauri::command]
+async fn ollama_down_restart(state: State<'_, AppState>, conversation: Option<String>) -> Result<Vec<String>, String> {
+    let (mut still_off, mut reasons) = (Vec::new(), Vec::new());
+    for ai in ollama_down::begin() {
+        let id = ai.id.clone();
+        if localpower::is_on(&id) {
+            let _ = tauri::async_runtime::spawn_blocking(move || localpower::turn_off(&id)).await;
+        }
+        match power_on_local(&state, &ai.id, false, true, conversation.as_deref()).await {
+            Ok(report) if report.state == "on" => {}
+            Ok(report) => { reasons.push(report.detail); still_off.push(ai); }
+            Err(why) => { reasons.push(why); still_off.push(ai); }
+        }
+    }
+    ollama_down::finish(still_off);
+    Ok(reasons)
+}
+
+/// Leaves the AIs that lost Ollama off until the person turns them on.
+#[tauri::command]
+async fn ollama_down_keep_off(state: State<'_, AppState>, conversation: Option<String>) -> Result<(), String> {
+    let ais = ollama_down::begin();
+    let ids: Vec<String> = ais.iter().map(|ai| ai.id.clone()).collect();
+    let _ = tauri::async_runtime::spawn_blocking(move || for id in &ids { localpower::turn_off(id); }).await;
+    ollama_down::finish(Vec::new());
+    if !ais.is_empty() {
+        let names: Vec<&str> = ais.iter().map(|ai| ai.name.as_str()).collect();
+        note_local_power(&state, conversation.as_deref(), &format!("Ollama has stopped. You chose to keep {} off until you turn it on again.", names.join(" and ")));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn ollama_down_diagnose(state: State<'_, AppState>) -> Result<ollama_down::Diagnosis, String> {
+    ollama_down::diagnose(&state.engine.data).await
+}
+
 #[tauri::command]
 async fn probe_ollama(base_url: Option<String>) -> Result<Vec<ollama::OllamaTagModel>, String> {
     ollama::list_models(base_url.as_deref()).await
@@ -3516,6 +3567,11 @@ pub fn run() {
             stall::start(app.handle().clone(), app.state::<AppState>().engine.clone(), data.clone());
             // Keeps the council's local models (Ollama) loaded, so they answer without a cold start.
             ollama::keep_warm(app.state::<AppState>().engine.config.clone());
+            // Asks what to do when Ollama stops while a local AI needs it.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                ollama_down::run(move |down| { let _ = handle.emit("consilium://ollama", down); }).await;
+            });
             // Turns on the top-ranked local model when every cloud AI is out, and off again after.
             tauri::async_runtime::spawn(engine::local_fallback_loop(app.state::<AppState>().engine.clone()));
             // Starts Gemini's Antigravity for the most recent chat's folder, ready for its first answer.
@@ -3845,7 +3901,12 @@ pub fn run() {
             local_power_on,
             local_power_off,
             local_power_all_on,
-            local_power_all_off
+            local_power_all_off,
+            ollama_down_now,
+            ollama_down_close,
+            ollama_down_restart,
+            ollama_down_keep_off,
+            ollama_down_diagnose
         ])
         .build(context)
         .expect("error while starting Consilium")
