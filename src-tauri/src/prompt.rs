@@ -819,7 +819,7 @@ closed. One chart or table that stands alone is a widget, not a scene.";
 /// data and what a click sends back; Consilium checks every payload and shows a bad one as text.
 /// It is sent with every request, so a new field costs every AI its length: keep it short.
 pub(crate) const WIDGET_GUIDANCE: &str = "\n\nWidgets: to give the human an interactive card (a chart, a 3D model, a map, a table, a board, a form and more), emit one closed `widget` fence containing exactly one JSON object: \
-{\"widget_id\":\"short-name\",\"type\":\"chart|diff|approval|tree|diagram|model|map|table|kanban|timeline|matrix|stats|poll|form|steps\",\"version\":1,\"title\":\"...\",\
+{\"widget_id\":\"short-name\",\"type\":\"chart|diff|approval|tree|diagram|model|map|table|kanban|timeline|matrix|stats|poll|form|steps|dashboard\",\"version\":1,\"title\":\"...\",\
 \"lifecycle_state\":\"loading|partial|ready|stale|error\",\"source_run_id\":\"the task or run this came from\",\"data\":{...}}. \
 Data by type: chart {\"kind\":\"line|area|bar|scatter\",\"unit\":\"ms\",\"x_label\":\"...\",\"y_label\":\"...\",\"series\":[{\"name\":\"...\",\
 \"points\":[[x,y]]}]} or with \"categories\":[\"Mon\"] and \"values\":[3] per series; diff {\"subject\":\"file\",\"changes\":[{\"id\":\"c1\",\
@@ -851,7 +851,9 @@ table {\"columns\":[\"...\"],\"rows\":[[\"cell\",1]],\"caption\":\"...\"}; kanba
 \"state\":\"ok|warn|bad\"}]}; poll {\"question\":\"...\",\"multiple\":false,\"options\":[{\"id\":\"a\",\"label\":\"...\"}]}; form {\"intro\":\"...\",\
 \"submit_label\":\"Send\",\"fields\":[{\"id\":\"size\",\"label\":\"...\",\"kind\":\"text|textarea|number|select|checkbox\",\"options\":[\"...\"],\
 \"required\":true}]} (never ask for a password, key or other secret in a form: it is refused); steps {\"steps\":[{\"id\":\"s1\",\
-\"title\":\"...\",\"state\":\"done|doing|todo|failed|skipped\",\"command\":\"...\",\"output\":\"...\"}]}. A card that arrives is kept beside the \
+\"title\":\"...\",\"state\":\"done|doing|todo|failed|skipped\",\"command\":\"...\",\"output\":\"...\"}]}. To show several cards together, post each as itself, then a dashboard \
+{\"columns\":2,\"items\":[{\"widget\":\"another-widget_id\",\"span\":2,\"height\":\"short|medium|tall\"}],\"note\":\"...\"}: up to 4 columns and 12 cards, \
+never another dashboard, and an edit to a card shows there too. A card that arrives is kept beside the \
 chat until the human sends it back, so prefer updating one card to posting many. Consilium draws the card in the app's theme and shows a payload that fails its checks as plain \
 text. To update a card, post the same widget_id with a higher version; the older card is then marked replaced and takes no more \
 answers. The human's click reaches you as a line `WIDGET-ACTION: {\"widget_id\":\"...\",\"version\":1,\"action\":\"...\",\"payload\":{...}}` \

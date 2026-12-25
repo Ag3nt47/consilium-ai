@@ -28,9 +28,10 @@ let demoRemoteProcessGeneration = 0;
 const isRulesScene = params.get("scene") === "rules";
 const isLocalScene = params.get("scene") === "local" || isRulesScene;
 // scene=cards is scene=build's council on another project: a PowerShell box that Run answers with
-// a scripted result, the cards an AI draws (four kinds of chart, a map, a 3D model), a route map
-// as a material, a status box and a window in the Project Workspace. `play=2500` then delivers
-// the rest of the script one message every 2.5 s, so the arrivals can be watched.
+// a scripted result, the cards an AI draws (four kinds of chart, a map, a 3D model, a table, and a
+// dashboard that arranges four of them), a route map as a material, a status box and a window in
+// the Project Workspace. `play=2500` then delivers the rest of the script one message every
+// 2.5 s, so the arrivals can be watched.
 const isCardsScene = params.get("scene") === "cards";
 // scene=trex is the same council on one job: a T. rex for a video game, from a blockout to a
 // rigged, animated, textured model with sound (demo-trex-script.ts). The app plays the same script
@@ -372,6 +373,7 @@ function cardsScript(): ChatEvent[] {
     bev("deepseek", `Drawing the route as an offline map, so the page works with no signal.\n${routeStatus(55, false)}`, 17),
     bev("deepseek", `The route map: six waypoints, each with its distance and height from Claude's checked track.\nTASK: done #3\n${routeStatus(100, true)}\n${fenced("material", { version: 1, title: "Ridgeline Loop route map", format: "svg", content: routeMapSvg, height: 470, filename: "ridgeline-loop-route.svg" })}`, 21),
     bev("gemini", "The task board is open beside the chat, so you can drag a task or add one while we finish.\nWORKSPACE: open docs/window-starters/task-board.html", 27),
+    bev("claude", `The page's numbers side by side, for the launch review. Each tile is one of the cards above, so a change to any of them shows here too.\n${card("overview", "dashboard", "Ridgeline Loop at a glance", { columns: 2, note: "The climb, the season, opening day and the waypoints.", items: [{ widget: "climb", span: 2 }, { widget: "visitors" }, { widget: "forecast" }, { widget: "waypoints", span: 2, height: "medium" }] })}`, 31),
     bev("consilium", "GitHub checks passed for trailhead main @4be21c7 (macOS, Windows, Linux).", 36, "system"),
     bev("claude", "All six pieces are on main and the checks are green on all three systems.\n\nREQUEST: Publish the Ridgeline Loop page?", 40),
   ];

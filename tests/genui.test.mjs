@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  ACTION_PREFIX, CHANGE_ACTION, WIDGET_TYPES, actionEvent, actionLine, chartCsv, closedFences, createActionRouter, indexWidgets,
+  ACTION_PREFIX, CHANGE_ACTION, DASHBOARD_HEIGHTS, WIDGET_TYPES, actionEvent, actionLine, chartCsv, closedFences, createActionRouter, dashboardCells, indexWidgets,
   applyWidgetEdit, editKey, isWidgetEditLanguage, isWidgetLanguage, noteNumber, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
   tableCsv,
 } from "../src/genui.mjs";
@@ -43,6 +43,7 @@ const GOOD = {
   poll: { question: "Which store?", options: [{ id: "mem", label: "In memory" }, { id: "redis", label: "Redis" }] },
   form: { fields: [{ id: "width", label: "Width (mm)", kind: "number", value: 205, required: true }, { id: "rim", label: "Rim", kind: "select", options: ["15", "16"] }] },
   steps: { steps: [{ id: "a", title: "Install", state: "done", command: "npm ci" }, { id: "b", title: "Build", state: "failed", output: "error TS2339" }] },
+  dashboard: { columns: 2, note: "The last hour.", items: [{ widget: "latency", span: 2 }, { widget: "errors" }, { widget: "todo", height: "tall" }] },
 };
 
 test("every registered type draws from a good payload and says itself in text", () => {
@@ -518,7 +519,18 @@ test("the AI guidance gives the model's fields and limits as the checks have the
   const patterns = read("../src/genui.mjs").match(/const PATTERNS = \[([^\]]*)\]/)[1].match(/[a-z]+/g).filter((name) => name !== "none");
   assert.ok(guidance.includes(`"pattern":"${patterns.join("|")}"`), "the guidance's patterns are the checks' patterns");
   // An edit costs about 450 characters here and saves writing a whole card out again for each change.
-  assert.ok(guidance.length <= 6050, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
+  // A dashboard costs 281: its name among the types, one sentence and its shape. It saves posting
+  // cards a second time to show them side by side, and an edit to one of them then updates both.
+  assert.ok(guidance.length <= 6331, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
+  assert.ok(guidance.includes('To show several cards together, post each as itself, then a dashboard {"columns":2,"items":[{"widget":"another-widget_id","span":2,"height":"short|medium|tall"}],"note":"..."}: up to 4 columns and 12 cards, never another dashboard, and an edit to a card shows there too. '));
+  // The limits an AI is told are the ones the check has, the shape it is shown draws, and every type the checks know is named.
+  const checks = read("../src/genui.mjs");
+  assert.match(checks, /const MAX_DASHBOARD_COLUMNS = 4;/);
+  assert.match(checks, /const MAX_DASHBOARD_ITEMS = 12;/);
+  assert.deepEqual(DASHBOARD_HEIGHTS, ["auto", "short", "medium", "tall"]);
+  const shape = JSON.parse(guidance.match(/then a dashboard (\{.*?\}): up to 4 columns/)[1].replace("short|medium|tall", "tall"));
+  assert.deepEqual(widget("dashboard", shape).data, { columns: 2, items: [{ widget: "another-widget_id", span: 2, height: "tall" }], note: "..." });
+  assert.ok(guidance.includes(`"type":"${Object.keys(WIDGET_TYPES).join("|")}"`), "the types an AI is told of are the ones the checks know, in the same order");
   assert.ok(guidance.includes('emit a closed `widget-edit` fence, {"widget_id":"...","version":next,"remove":["data.parts[id=horn]"],"set":{"title":"...","data.parts[id=tail].color":"#5d7a3a","data.parts[+]":{...}}}'));
   assert.ok(guidance.includes("at most 64 changes"), "the limit an AI is told is the one the check has");
   assert.match(read("../src/genui.mjs"), /const MAX_EDIT_OPS = 64;/);
@@ -544,6 +556,14 @@ test("the widget document's own examples draw, and it gives the model's limits a
     "Its `tracks` (up to 80)", "up to 40 keys of each kind", "Its `events` (up to 24)", "or has more than 24 events is refused", "up to 16 `sounds`", "1 to 4 `layers`", "at most 8 seconds", "(0.02 to 6 seconds)",
     "a `tempo` from 40 to 240 beats a minute", "1 to 6 `tracks`", "at most two minutes", "up to 256 `notes`", "a MIDI number from 0 to 127",
   ]) assert.ok(plain.includes(said), said);
+  // The dashboard's section gives its bounds as the check has them, and its example is one of the fences drawn above.
+  assert.deepEqual(drawn.find((made) => made.id === "overview").data, { columns: 2, note: "The last hour.", items: [{ widget: "latency", span: 2, height: "auto" }, { widget: "errors", span: 1, height: "auto" }, { widget: "todo", span: 1, height: "tall" }] });
+  for (const said of [
+    "| `columns` | 1 to 4. 2 when left out. |", "1 to 12 items", "No card is named twice", "1 (the default) up to `columns`", "`short` (200 px), `medium` (320 px) or `tall` (480 px)",
+    "more than 4 columns or 12 items", "a dashboard that names itself", "That is sixteen types", "**The cards still appear in the chat as themselves.**", "sent to the AI that drew *that card*",
+    "four columns become two when the dashboard is narrower than 960 px, three become two under 720 px, and under 480 px there is one", "A dashboard draws the first model it names, and only while that cell is in view",
+  ]) assert.ok(plain.includes(said), said);
+  assert.equal(Object.keys(WIDGET_TYPES).length, 16);
   assert.match(plain, /Nothing an AI sends makes the card load anything\. A surface pattern is drawn by Consilium .* A sound is made by Consilium from numbers\. No field of a model holds a file or an address/);
   // Every pattern the checks accept is named, and none that they do not.
   const row = document.split("\n").find((line) => line.startsWith("| `pattern` |"));
@@ -781,4 +801,214 @@ test("the chat draws an edit through the same card as a widget written out", () 
   const card = read("../src/WidgetCard.tsx");
   assert.match(card, /const made = index\.sources\.get\(key\);/);
   assert.match(card, /return <WidgetCard source=\{made\} by=\{by\}/, "what the edit made goes through parseWidget in WidgetCard");
+});
+
+// ---------------------------------------------------------------------------------------------
+// A dashboard: a grid of other cards of the same conversation, named by their ids.
+
+/** One AI's message drawing one card under its own id. */
+const posts = (event, sender, id, type, data, more = {}) => message(event, sender, fence(envelope(type, data, { widget_id: id, ...more })));
+const BOARD = { columns: 2, items: [{ widget: "latency", span: 2 }, "launch", { widget: "ghost", height: "short" }, "broken"] };
+
+test("a dashboard names other cards and holds none of its own", () => {
+  const made = widget("dashboard", GOOD.dashboard);
+  assert.deepEqual(made.data, { columns: 2, note: "The last hour.", items: [{ widget: "latency", span: 2, height: "auto" }, { widget: "errors", span: 1, height: "auto" }, { widget: "todo", span: 1, height: "tall" }] });
+  assert.deepEqual(widgetText(made), ["The last hour.", "2 columns of cards: latency (2 wide), errors, todo"]);
+  // What is left out has a plain default, and an id alone is a cell one column wide.
+  assert.deepEqual(widget("dashboard", { items: ["latency", { widget: "errors" }] }).data, { columns: 2, note: "", items: [{ widget: "latency", span: 1, height: "auto" }, { widget: "errors", span: 1, height: "auto" }] });
+  assert.deepEqual(widgetText(widget("dashboard", { columns: 1, items: ["latency"] })), ["1 column of cards: latency"]);
+  assert.equal(widget("dashboard", { items: ["a"], note: "x".repeat(500) }).data.note.length, 240);
+  // It sends nothing of its own: what is clicked in a cell is the action of the card in that cell.
+  assert.deepEqual(WIDGET_TYPES.dashboard.actions, {});
+  assert.equal(actionEvent(made, "vote", { options: ["a"] }), null);
+  assert.deepEqual(actionEvent(made, CHANGE_ACTION, { text: "put the errors first" }).payload, { text: "put the errors first" });
+  // Loading, it needs no items yet, like any card.
+  assert.ok(parseWidget(envelope("dashboard", {}, { lifecycle_state: "loading" })).ok);
+});
+
+test("a dashboard is refused outside its bounds, with a sentence that says why", () => {
+  const items = (length) => Array.from({ length }, (_, index) => `card-${index}`);
+  for (const columns of [1, 2, 3, 4]) assert.equal(widget("dashboard", { columns, items: [{ widget: "a", span: columns }] }).data.items[0].span, columns);
+  for (const columns of [0, 5, -1, 2.5, "2", null]) refused("dashboard", { columns, items: ["a"] }, /A dashboard has 1 to 4 columns\./);
+  assert.equal(widget("dashboard", { columns: 4, items: items(12) }).data.items.length, 12);
+  refused("dashboard", { columns: 4, items: items(13) }, /at most 12 cards/);
+  for (const none of [[], undefined, "latency", { widget: "latency" }]) refused("dashboard", { items: none }, /needs at least one item, each naming a card/);
+  // A cell is at least one column wide and never wider than the grid.
+  for (const span of [0, 3, -1, 1.5, "2"]) refused("dashboard", { columns: 2, items: [{ widget: "a", span }] }, /"a" has a span outside 1 to 2, the dashboard's columns\./);
+  refused("dashboard", { items: [{ widget: "a", span: 3 }] }, /span outside 1 to 2/);
+  for (const height of DASHBOARD_HEIGHTS) assert.equal(widget("dashboard", { items: [{ widget: "a", height }] }).data.items[0].height, height);
+  for (const height of ["huge", "300px", 300, "", null]) refused("dashboard", { items: [{ widget: "a", height }] }, /"a" has a height that is not one of auto, short, medium, tall\./);
+  // Each card once.
+  refused("dashboard", { items: ["a", "b", { widget: "a", span: 2 }] }, /shows each card once: "a" is named twice/);
+  // An item names a card, by an id a card could have.
+  for (const item of [42, null, ["a"], true]) refused("dashboard", { items: [item] }, /Each dashboard item must name a card/);
+  for (const item of [{}, { widget: "has space" }, { widget: "" }, { id: "a" }, { widget: ["a"] }, "has space", "x".repeat(65)]) refused("dashboard", { items: [item] }, /needs `widget`: the `widget_id` of a card/);
+  // Refused, it is shown as text like any other card that fails.
+  const source = envelope("dashboard", { columns: 9, items: ["a"] });
+  assert.deepEqual(widgetFallback(source, parseWidget(source).error).title, "A widget");
+});
+
+test("a dashboard never holds a dashboard", () => {
+  // Written inside it: an item that carries a card instead of naming one is refused, whatever the card is.
+  const inside = /names a card by its `widget_id` and holds none of its own, so a dashboard cannot hold a dashboard/;
+  refused("dashboard", { items: [{ widget: "inner", type: "dashboard", data: { items: ["a"] } }] }, inside);
+  refused("dashboard", { items: [{ type: "dashboard", items: ["a"] }] }, inside);
+  refused("dashboard", { items: [{ widget: "latency", data: GOOD.chart }] }, inside);
+  for (const field of ["type", "data", "items", "title", "version", "lifecycle_state"]) refused("dashboard", { items: [{ widget: "a", [field]: 1 }] }, inside);
+  // Naming itself.
+  refused("dashboard", { items: ["a", "w1"] }, /A dashboard cannot hold itself\./);
+  assert.match(parseWidget(envelope("dashboard", { items: [{ widget: "board" }] }, { widget_id: "board" })).error, /cannot hold itself/);
+  // Naming another dashboard passes the check, which sees one card at a time. The cell is then
+  // never drawn: two dashboards that name each other are two cards with one empty cell each.
+  const index = indexWidgets([
+    posts("e1", "claude", "latency", "chart", GOOD.chart),
+    posts("e2", "claude", "outer", "dashboard", { items: ["latency", "inner"] }),
+    posts("e3", "gpt", "inner", "dashboard", { items: ["outer", "latency"] }),
+  ]);
+  assert.deepEqual([index.types.get("latency"), index.types.get("outer"), index.types.get("inner")], ["chart", "dashboard", "dashboard"]);
+  const outer = dashboardCells(parseWidget(index.sources.get("outer@1")).widget.data, index);
+  assert.deepEqual(outer.map((cell) => cell.state), ["card", "nested"]);
+  assert.equal(outer[1].reason, "`inner` is a dashboard, and a dashboard does not hold another.");
+  assert.equal(outer[1].source, undefined, "a nested dashboard hands the cell nothing to draw");
+  assert.deepEqual(dashboardCells(parseWidget(index.sources.get("inner@1")).widget.data, index).map((cell) => cell.state), ["nested", "card"]);
+  // And whatever the conversation holds, the card that draws a cell never draws a dashboard in it.
+  const card = read("../src/WidgetCard.tsx");
+  assert.match(card, /\{widget\.type === "dashboard" && !cell && <DashboardWidget data=\{widget\.data\} \/>\}/);
+  assert.equal(card.match(/<DashboardWidget /g).length, 1, "a dashboard is drawn in one place, and that place is not a cell");
+});
+
+test("a cell shows the newest version of its card, or says why it has nothing to draw", () => {
+  const events = [
+    posts("e1", "gpt", "latency", "chart", GOOD.chart),
+    posts("e2", "gemini", "launch", "poll", GOOD.poll),
+    posts("e3", "grok", "broken", "stats", { items: [{ label: "CPU", value: 42, percent: 140 }] }),
+    posts("e4", "claude", "board", "dashboard", BOARD),
+  ];
+  const index = indexWidgets(events);
+  const board = parseWidget(index.sources.get("board@1")).widget;
+  const cells = dashboardCells(board.data, index);
+  assert.deepEqual(cells.map((cell) => [cell.widget, cell.span, cell.height, cell.state]), [["latency", 2, "auto", "card"], ["launch", 1, "auto", "card"], ["ghost", 1, "short", "missing"], ["broken", 1, "auto", "failed"]]);
+  assert.deepEqual([cells[0].type, cells[0].version, cells[0].sender], ["chart", 1, "gpt"]);
+  assert.deepEqual([cells[1].type, cells[1].version, cells[1].sender], ["poll", 1, "gemini"]);
+  // What a cell draws is the index's own source, the very string, so the card is not checked again for being in a dashboard.
+  assert.equal(cells[0].source, index.sources.get("latency@1"));
+  assert.equal(parseWidget(cells[1].source).widget.data.question, "Which store?");
+  assert.equal(cells[2].reason, "No card named `ghost` is in this conversation yet.");
+  assert.equal(cells[3].reason, 'The card `broken` did not pass its check: "CPU" has a percent outside 0 to 100.');
+  assert.equal(index.latest.has("broken"), false, "a card that fails its check makes no version");
+  // A missing or failed card is that cell's matter only: the dashboard itself is a good card.
+  assert.equal(board.state, "ready");
+
+  // The card arrives, or is written again correctly: the same dashboard now draws it.
+  const later = indexWidgets([...events,
+    posts("e5", "deepseek", "ghost", "table", GOOD.table),
+    posts("e6", "grok", "broken", "stats", GOOD.stats),
+  ]);
+  assert.deepEqual(dashboardCells(board.data, later).map((cell) => [cell.state, cell.type, cell.sender]), [["card", "chart", "gpt"], ["card", "poll", "gemini"], ["card", "table", "deepseek"], ["card", "stats", "grok"]]);
+  assert.equal(later.broken.has("broken"), false);
+  // A good card followed by a version that fails keeps its last good version, in the chat and in the cell.
+  const worse = indexWidgets([...events, posts("e5", "gpt", "latency", "chart", { kind: "pie", series: [] }, { version: 2 })]);
+  const kept = dashboardCells(board.data, worse)[0];
+  assert.deepEqual([kept.state, kept.version], ["card", 1]);
+  // A fence whose id cannot be read is nobody's card.
+  assert.equal(indexWidgets([message("e1", "gpt", fence('{"widget_id":'))]).broken.size, 0);
+  // An index made by hand, as the router's tests make them, still gives cells.
+  assert.deepEqual(dashboardCells(board.data, { latest: new Map(), sent: new Map(), sources: new Map() }).map((cell) => cell.state), ["missing", "missing", "missing", "missing"]);
+});
+
+test("an edit to a card reaches the dashboard, and the dashboard is not sent again", () => {
+  const events = [
+    posts("e1", "llama", "latency", "table", GOOD.table),
+    posts("e2", "claude", "board", "dashboard", { columns: 1, items: ["latency"] }),
+    message("e3", "gpt", editFence({ widget_id: "latency", version: 2, set: { title: "p95 by endpoint, corrected", "data.rows[+]": ["/upload", 95] } })),
+  ];
+  const before = indexWidgets(events.slice(0, 2));
+  const index = indexWidgets(events);
+  const board = parseWidget(index.sources.get("board@1")).widget;
+  assert.equal(dashboardCells(board.data, before)[0].version, 1);
+  const [cell] = dashboardCells(board.data, index);
+  assert.deepEqual([cell.state, cell.type, cell.version, cell.sender], ["card", "table", 2, "gpt"], "the cell shows what the edit made, and whose edit it was");
+  const shown = parseWidget(cell.source).widget;
+  assert.equal(shown.title, "p95 by endpoint, corrected");
+  assert.deepEqual(shown.data.rows.map((row) => row[0]), ["/thumb", "/render", "/upload"]);
+  // The dashboard itself is the card it was: one version, one message.
+  assert.deepEqual(index.latest.get("board"), { version: 1, sender: "claude", eventId: "e2" });
+  assert.equal(index.sources.get("board@1"), before.sources.get("board@1"));
+  // The conversation moves on; the cell is handed the same string, so the card that draws it keeps what it read.
+  const again = indexWidgets([...events, message("e4", "claude", "Done.")]);
+  assert.equal(dashboardCells(board.data, again)[0].source, cell.source);
+  const card = read("../src/WidgetCard.tsx");
+  assert.match(card, /const cells = useMemo\(\(\) => dashboardCells\(data, index\), \[data, index\]\);/);
+  assert.match(card, /const parsed = useMemo\(\(\) => parseWidget\(source\), \[source\]\);/, "a card is checked once for each source it is given");
+});
+
+test("an action in a cell is the card's own: the same router, the same line, to the AI that drew that card", async () => {
+  const events = [
+    posts("e1", "gemini", "launch", "poll", GOOD.poll),
+    posts("e2", "claude", "board", "dashboard", { columns: 1, items: ["launch"] }),
+  ];
+  let index = indexWidgets(events);
+  const sent = [];
+  // As WidgetCard.tsx delivers: the author is whoever drew the card the action names.
+  const router = createActionRouter({ index: () => index, deliver: (event, card) => { sent.push({ line: actionLine(event), to: index.latest.get(card.id).sender }); } });
+  const board = parseWidget(index.sources.get("board@1")).widget;
+  const inCell = parseWidget(dashboardCells(board.data, index)[0].source).widget;
+  assert.deepEqual(await router.dispatch(inCell, "vote", { options: ["redis"] }), { ok: true });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, "gemini", "the answer goes to the AI that drew the vote, not the one that drew the dashboard");
+  assert.equal(sent[0].line, 'WIDGET-ACTION: {"action":"vote","payload":{"options":["redis"]},"version":1,"widget_id":"launch"}');
+  // It is the line a click on the card in the chat sends, to the letter.
+  const inChat = parseWidget(index.sources.get("launch@1")).widget;
+  assert.equal(actionLine(actionEvent(inChat, "vote", { options: ["redis"] })), sent[0].line);
+  // Once the chat holds the answer, the card is answered wherever it is drawn.
+  index = indexWidgets([...events, message("e3", "human", sent[0].line, 60)]);
+  assert.deepEqual(index.sent.get("launch@1").map((taken) => [taken.action, taken.at]), [["vote", 60]]);
+  assert.equal(index.sent.has("board@1"), false, "nothing is recorded against the dashboard");
+  const fresh = createActionRouter({ index: () => index, deliver: () => { sent.push("again"); } });
+  assert.deepEqual(await fresh.dispatch(inChat, "vote", { options: ["mem"] }), { ok: false, reason: "answered" });
+  assert.deepEqual(await fresh.dispatch(parseWidget(dashboardCells(board.data, index)[0].source).widget, "vote", { options: ["mem"] }), { ok: false, reason: "answered" });
+  // A newer version of the card replaces it in the cell too, so the old one takes no answer from anywhere.
+  index = indexWidgets([...events, posts("e4", "gemini", "launch", "poll", GOOD.poll, { version: 2 })]);
+  assert.equal(dashboardCells(board.data, index)[0].version, 2);
+  assert.deepEqual(await fresh.dispatch(inCell, "vote", { options: ["mem"] }), { ok: false, reason: "superseded" });
+  // The dashboard has no vote of its own to send.
+  assert.deepEqual(await fresh.dispatch(board, "vote", { options: ["mem"] }), { ok: false, reason: "unknown-action" });
+  assert.equal(sent.length, 1);
+
+  const card = read("../src/WidgetCard.tsx");
+  // A cell is drawn by the card every message uses, so its clicks go through the one router.
+  assert.match(card, /\? <WidgetCard key=\{`\$\{cell\.widget\}@\$\{cell\.version\}`\} source=\{cell\.source\} by=\{hubNameOf\(cell\.sender\)\}/);
+  assert.equal(card.match(/createActionRouter\(/g).length, 2, "one router for the open conversation, and one for an answer from the HUD to another");
+  assert.match(card, /return hubDeliver\(event, widget, hubIndex\.latest\.get\(widget\.id\)\?\.sender, hubConversation \?\? undefined\);/);
+  assert.match(card, /const result = await router\.dispatch\(widget, action, payload\);/);
+});
+
+test("a card in a cell is compact, and a dashboard draws one 3D model at a time", () => {
+  const card = read("../src/WidgetCard.tsx");
+  // No pin, no collapse, no HUD button, no exports, no arrival of its own.
+  assert.match(card, /\{!staged && !elsewhere && !cell && \(\s*<button type="button" className="genui-pin" data-chat-hint="Keep this beside the chat/);
+  assert.match(card, /\{!staged && !elsewhere && !cell && \(\s*<button type="button" className="genui-collapse"/);
+  assert.match(card, /const offerHud = [^;]*&& !cell &&/);
+  assert.match(card, /\{widget\.data && visual && !cell && \(/);
+  assert.match(card, /const Frame = staged \|\| cell \? Fragment : CardReveal;/);
+  assert.match(card, /if \(reveal && !staged && !cell && widget\.state !== "error"/, "a card in a cell never pins itself");
+  assert.match(card, /<WidgetCard key=[^\n]*at=\{0\}\n\s*cell=\{\{/, "a cell is not given `reveal`, so nothing in it arrives");
+  // Each 3D view is a WebGL context. One is drawn, by the model card's own in-view rule; the rest wait for a click.
+  assert.match(card, /const drawnModel = asked !== null && models\.includes\(asked\) \? asked : models\[0\];/);
+  assert.match(card, /cell=\{\{ holdModel: cell\.type === "model" && cell\.widget !== drawnModel, drawModel: \(\) => setAsked\(cell\.widget\) \}\}/);
+  assert.match(card, /\{widget\.type === "model" && \(cell\?\.holdModel\s*\? <ModelOnHold draw=\{cell\.drawModel\} \/>/);
+  assert.match(read("../src/WidgetModel.tsx"), /new IntersectionObserver\(/);
+  // The grid follows its own width, so it folds beside the chat as it does in a message.
+  const css = read("../src/genui.css");
+  assert.match(css, /\.genui-dashboard \{[^}]*container: genui-dashboard \/ inline-size;/);
+  for (const columns of [2, 3, 4]) assert.ok(css.includes(`.genui-dashboard-grid[data-columns="${columns}"] { grid-template-columns: repeat(${columns}, minmax(0, 1fr)); }`), `${columns} columns`);
+  assert.match(css, /@container genui-dashboard \(max-width: 959px\) \{\s*\.genui-dashboard-grid\[data-columns="4"\] \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
+  assert.match(css, /@container genui-dashboard \(max-width: 719px\) \{\s*\.genui-dashboard-grid\[data-columns="3"\] \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
+  assert.match(css, /@container genui-dashboard \(max-width: 479px\) \{\s*\.genui-dashboard-grid\[data-columns\] \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+  for (const [height, px] of [["short", 200], ["medium", 320], ["tall", 480]]) assert.ok(css.includes(`.genui-cell[data-height="${height}"] > .genui-card { flex: none; height: ${px}px; }`), height);
+  // The demo's dashboard arranges cards its scene already has.
+  const demo = read("../src/demo.ts");
+  const shown = JSON.parse(demo.match(/card\("overview", "dashboard", "Ridgeline Loop at a glance", (\{.*?\})\)\}`/)[1].replace(/(\w+):/g, '"$1":'));
+  assert.deepEqual(widget("dashboard", shown).data.items.map((item) => item.widget), ["climb", "visitors", "forecast", "waypoints"]);
+  for (const item of shown.items) assert.ok(demo.includes(`card("${item.widget}", "`), `the demo has a card named ${item.widget}`);
 });

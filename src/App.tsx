@@ -4543,7 +4543,7 @@ export default function App() {
     const to = action.action !== CHANGE_ACTION && author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
     if (conversation === currentRef.current) ownSendRef.current = true;
     return api.send(conversation, actionLine(action), to, 1).then(showSentMessage);
-  });
+  }, (sender) => senderName(sender, agents));
 
   // A spoken message is sent as soon as the human pauses.
   sendTextRef.current = (text: string) => {

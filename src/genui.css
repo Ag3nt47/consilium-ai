@@ -323,3 +323,54 @@ button.genui-step-title { cursor: pointer; text-decoration: underline dotted; }
 [data-theme="netrunner"] .genui-change-box input { border-radius: 0; }
 .genui-video-size { padding: 2px 6px; border: 1px solid var(--border); border-radius: 4px; background: transparent; color: var(--text); font: inherit; font-size: 12px; }
 .genui-video-size option { color: #111; }
+
+/* Dashboard: a grid of other cards (DashboardWidget in WidgetCard.tsx). It is drawn in a message
+   and beside the chat, where the room it has differs a lot, so its columns follow its own width
+   and not the window's. Where a cell would be too narrow to read, columns fold instead of
+   squeezing: four become two under 960 px, three become two under 720 px, and under 480 px there
+   is one. A cell never spans more columns than are shown. */
+.genui-dashboard { display: grid; gap: 8px; container: genui-dashboard / inline-size; }
+.genui-dashboard-note { margin: 0; color: var(--muted); }
+.genui-dashboard-grid { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.genui-dashboard-grid[data-columns="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.genui-dashboard-grid[data-columns="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.genui-dashboard-grid[data-columns="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+/* Each cell is measured too, so a card inside it lays itself out for the cell (a diff's two sides stack). */
+.genui-cell { min-width: 0; display: flex; flex-direction: column; container-type: inline-size; }
+.genui-cell[data-span="2"] { grid-column: span 2; }
+.genui-cell[data-span="3"] { grid-column: span 3; }
+.genui-cell[data-span="4"] { grid-column: span 4; }
+@container genui-dashboard (max-width: 959px) {
+  .genui-dashboard-grid[data-columns="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .genui-dashboard-grid[data-columns="4"] > .genui-cell:is([data-span="3"], [data-span="4"]) { grid-column: span 2; }
+}
+@container genui-dashboard (max-width: 719px) {
+  .genui-dashboard-grid[data-columns="3"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .genui-dashboard-grid[data-columns="3"] > .genui-cell[data-span="3"] { grid-column: span 2; }
+}
+@container genui-dashboard (max-width: 479px) {
+  .genui-dashboard-grid[data-columns] { grid-template-columns: minmax(0, 1fr); }
+  .genui-dashboard-grid[data-columns] > .genui-cell[data-span] { grid-column: auto; }
+}
+/* A card in a cell is the same card, drawn compact: a plain frame inside the dashboard's own. */
+.genui-cell > .genui-card { flex: 1 1 auto; display: flex; flex-direction: column; margin: 0; border-color: var(--genui-line); border-radius: 8px; box-shadow: none; backdrop-filter: none; background: color-mix(in srgb, var(--panel) 86%, transparent); }
+[data-theme="netrunner"] .genui-cell > .genui-card { border-radius: 0; }
+.genui-cell > .genui-card > .genui-head { min-height: 30px; padding: 2px 8px; }
+.genui-cell > .genui-card > .genui-body { flex: 1 1 auto; min-height: 0; padding: 8px; overflow: auto; align-content: start; }
+.genui-cell > .genui-card > .genui-foot { padding: 2px 8px; }
+/* A set height makes a row of tiles line up; what does not fit scrolls inside its own cell. */
+.genui-cell[data-height="short"] > .genui-card { flex: none; height: 200px; }
+.genui-cell[data-height="medium"] > .genui-card { flex: none; height: 320px; }
+.genui-cell[data-height="tall"] > .genui-card { flex: none; height: 480px; }
+/* With a set height the cell itself scrolls, so a table in it is not a second scroller. */
+.genui-cell:not([data-height="auto"]) .genui-table { max-height: none; }
+.genui-cell :is(.genui-model-view, .genui-map iframe), .genui-stage .genui-cell :is(.genui-model-view, .genui-map iframe) { height: 200px; }
+.genui-cell[data-height="tall"] :is(.genui-model-view, .genui-map iframe), .genui-stage .genui-cell[data-height="tall"] :is(.genui-model-view, .genui-map iframe) { height: 300px; }
+.genui-cell[data-height="short"] :is(.genui-model-view, .genui-map iframe), .genui-stage .genui-cell[data-height="short"] :is(.genui-model-view, .genui-map iframe) { height: 120px; }
+.genui-cell-hold { display: grid; gap: 8px; justify-items: start; padding: 10px 4px; color: var(--genui-faint); }
+/* A cell with nothing to draw says why, quietly: the rest of the dashboard is unaffected. */
+.genui-cell-empty { flex: 1 1 auto; display: grid; gap: 4px; align-content: center; min-height: 72px; padding: 10px 12px; border: 1px dashed var(--genui-line); border-radius: 8px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.genui-cell-empty b { color: var(--text); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-weight: 600; }
+[data-theme="netrunner"] .genui-cell-empty { border-radius: 0; }
+/* Only the dashboard arrives. Its cells are cards that were already in the chat, so nothing inside them fills in again. */
+.genui-card[data-genui-arriving="true"] .genui-cell :is(.genui-body > *, .genui-change, .genui-tree li, .genui-details li, .genui-facts > *, .genui-legend > *, .genui-plot rect, .genui-plot circle, .genui-line) { animation: none !important; }

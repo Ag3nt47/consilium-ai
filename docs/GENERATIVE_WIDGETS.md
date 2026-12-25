@@ -75,6 +75,10 @@ The limit is 128 KiB for one widget.
   message, so a form whose field asks for a password, key or other secret is refused.
 - **steps**: `steps`, each with an `id`, a `title`, a `state` (`done`, `doing`, `todo`,
   `failed`, `skipped`) and optionally the `command` that ran, its `output` and `seconds`.
+- **dashboard**: a grid of up to 12 other cards of the same conversation, each named by its
+  `widget_id`. It holds no card data of its own. See [A dashboard of cards](#a-dashboard-of-cards).
+
+That is sixteen types: fifteen that hold data, and the dashboard, which arranges them.
 
 ## The model card
 
@@ -241,6 +245,74 @@ computer draws. It is then a WebM file. Otherwise the card is recorded live whil
 animations play, which is only as smooth as the computer can draw at that size; the file is
 then WebM or MP4, whichever the engine records.
 
+## A dashboard of cards
+
+A dashboard is a layout. Each of its `items` names another card in the same conversation by
+that card's `widget_id`, and the dashboard draws the newest version of each one in a grid:
+
+````
+```widget
+{"widget_id":"overview","type":"dashboard","version":1,"title":"Service overview",
+ "lifecycle_state":"ready","source_run_id":"task-9",
+ "data":{"columns":2,"note":"The last hour.",
+  "items":[{"widget":"latency","span":2},{"widget":"errors"},{"widget":"todo","height":"tall"}]}}
+```
+````
+
+An AI writes each card as usual, then arranges them. The dashboard never holds a card's data,
+so a `widget-edit` to `latency` shows in the dashboard at once and nothing is sent again.
+
+| Field | Meaning |
+| --- | --- |
+| `columns` | 1 to 4. 2 when left out. |
+| `items` | 1 to 12 items, each `{ "widget", "span", "height" }`, or only the `widget_id` as text. No card is named twice. |
+| `widget` | The `widget_id` of the card the cell shows. |
+| `span` | How many columns the cell is wide: 1 (the default) up to `columns`. |
+| `height` | `auto` (the default: as tall as the card), `short` (200 px), `medium` (320 px) or `tall` (480 px). In a set height, what does not fit scrolls inside the cell. |
+| `note` | One line shown above the grid. |
+
+Refused, with a sentence saying why, like any card that fails its check: more than 4 columns or
+12 items, a `span` wider than the columns, a `height` that is not one of the four, a card named
+twice, a dashboard that names itself, and an item that carries a card (`type`, `data`, `items`,
+`title`, `version` or `lifecycle_state`) instead of naming one. So no dashboard can be written
+inside a dashboard. A dashboard that names another dashboard by its id passes the check, because
+the check sees one card at a time; that cell is then never drawn, and says so.
+
+What a cell shows:
+
+- **The card, compact.** It is drawn by the same code as in the chat: a chart shows its values
+  under the pointer, a table sorts, a vote can be sent, a form filled in. It keeps its type, its
+  title, a badge such as **Out of date**, and who drew it and at which version. It has no
+  **Pin**, no **Show on HUD**, no collapse arrow, no export buttons and no **Source**: those are
+  on the card itself, in the chat. A chart in a cell is drawn at the cell's width, with fewer
+  axis labels, so it stays readable in a narrow one.
+- **A sentence, when there is nothing to draw.** No card of that name is in the newest 400
+  messages; or the card was written and did not pass its check (the reason is given); or it is a
+  dashboard. Only that cell is affected. When the card arrives or is corrected, the cell fills in.
+- **One 3D model at a time.** Each model view is a WebGL context, and a browser allows only a
+  few. A dashboard draws the first model it names, and only while that cell is in view, as every
+  model card does. Any other model's cell has a **Draw this one** button, which moves the view
+  to it.
+
+**The cards still appear in the chat as themselves.** A dashboard does not hide or move them:
+it is a second place to see them. An action taken in a cell is that card's own action. It goes
+through the same checks, is sent to the AI that drew *that card* (not the one that drew the
+dashboard) as the same `WIDGET-ACTION:` line naming that card's `widget_id` and version, and the
+card in the chat then shows the answer as well. A dashboard sends nothing of its own except
+`request_change`, from the box under it when it is pinned.
+
+A dashboard is most useful pinned beside the chat. Its columns follow the room it has there,
+not the window: four columns become two when the dashboard is narrower than 960 px, three become
+two under 720 px, and under 480 px there is one. A cell never spans more columns than are shown.
+
+It is not carried to the Aurelia HUD (Aurelia has no such window); each card in it can be.
+
+Checked in a browser, in the demo conversation (`?scene=cards`): dashboards of 1, 2, 3 and 4
+columns pinned beside the chat in windows 1920, 1440, 1180 and 900 px wide; a vote sent from a
+cell and shown as answered on the card in the chat; an edit to a card changing its cell; the
+three sentences for an empty cell; two models with one drawn. Not checked: inside the installed
+app, and with an AI writing a dashboard unprompted.
+
 ## Changing a card without writing it out again
 
 A large card is expensive to send twice: a 3D model can be tens of thousands of characters, and
@@ -334,8 +406,9 @@ writes a card, and no card goes to the HUD by itself.
 
 - **What goes:** chart, table, stats, steps, kanban, tree, matrix, poll, form, diff and
   approval as windows of the same name, a timeline as Aurelia's `schedule`, and a map as one
-  pin. **What does not:** a diagram and a model (the HUD has nothing to draw them with), a card
-  that is still loading or that failed, and a light or dark choice made on the card.
+  pin. **What does not:** a diagram and a model (the HUD has nothing to draw them with), a
+  dashboard (it is a layout; each card in it can go by itself), a card that is still loading or
+  that failed, and a light or dark choice made on the card.
 - **A newer version** of a card on the HUD, written out or made by a `widget-edit`, changes
   the window where it stands, until the window is closed there or folds away.
 - **What comes back:** a vote, a filled form, a reviewed diff and an approval's answer. Each is
@@ -365,4 +438,7 @@ one uses there: Native (this computer's setting), App theme, Light or Dark.
 A type is one entry in `WIDGET_TYPES` in `src/genui.mjs` (a check that tidies and bounds its
 data, the actions it may send, and how it says itself as text), a component in
 `src/WidgetCard.tsx`, a line in the AI guidance in `src-tauri/src/prompt.rs`, and tests in
-`tests/genui.test.mjs`, including payloads that must fall back to text.
+`tests/genui.test.mjs`, including payloads that must fall back to text. The guidance is sent
+with every request, so that test also holds its length: a new type raises the limit by what its
+line adds, and says so. A type Aurelia has a window for is added to `src/card-scene.mjs` when
+Aurelia's own translation has it, never before.

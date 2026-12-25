@@ -1,4 +1,4 @@
-import { Component, Fragment, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { Component, Fragment, lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, saveBytes, saveTextFile } from "./api";
 import { IN_SHELL } from "./demo-guard.mjs";
@@ -10,8 +10,8 @@ import { cardWindow } from "./card-scene.mjs";
 import { orderConversationEvents } from "./conversation-events.mjs";
 import { clock } from "./fmt";
 import {
-  CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, editKey, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
-  type ActionEvent, type ApprovalData, type ChartData, type DiagramData, type DiffData, type DispatchResult, type ModelData,
+  CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, dashboardCells, editKey, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
+  type ActionEvent, type ApprovalData, type ChartData, type DashboardData, type DiagramData, type DiffData, type DispatchResult, type ModelData,
   type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
 import type { ModelExports } from "./WidgetModel";
@@ -31,11 +31,13 @@ const WidgetMap = lazy(() => import("./WidgetMap"));
 /** `conversation` is the one the widget is in, when that is known; without it, the one that is open. */
 type Deliver = (event: ActionEvent, widget: Widget, author: string | undefined, conversation?: string) => unknown;
 
-const EMPTY: WidgetIndex = { latest: new Map(), sent: new Map(), sources: new Map(), failed: new Map() };
+const EMPTY: WidgetIndex = { latest: new Map(), sent: new Map(), sources: new Map(), failed: new Map(), types: new Map(), broken: new Map() };
 let hubIndex = EMPTY;
 /** The conversation `hubIndex` was built from, read off its own messages. */
 let hubConversation: string | null = null;
 let hubDeliver: Deliver | null = null;
+/** An AI's name as the chat shows it. Until the app supplies one, it is the sender's id. */
+let hubNameOf: (sender: string) => string = (sender) => sender;
 const hubListeners = new Set<() => void>();
 const subscribeHub = (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener); }; };
 const readHub = () => hubIndex;
@@ -68,7 +70,7 @@ function sendBack() {
 }
 
 /** Called once by the app: keeps the widget index in step with the chat and supplies the way out. */
-export function useWidgetHub(events: readonly { id: string; sender: string; kind: string; text: string; ts: number; conversation?: string }[], deliver: Deliver) {
+export function useWidgetHub(events: readonly { id: string; sender: string; kind: string; text: string; ts: number; conversation?: string }[], deliver: Deliver, nameOf?: (sender: string) => string) {
   const index = useMemo(() => indexWidgets(events), [events]);
   const conversation = events.length ? events[events.length - 1].conversation ?? null : null;
   useEffect(() => {
@@ -82,6 +84,7 @@ export function useWidgetHub(events: readonly { id: string; sender: string; kind
   }, [index, conversation]);
   useEffect(() => {
     hubDeliver = deliver;
+    if (nameOf) hubNameOf = nameOf;
     return () => { hubDeliver = null; };
   });
 }
@@ -229,7 +232,37 @@ function ticks(low: number, high: number, wanted = 5): number[] {
 
 const short = (value: number) => (Math.abs(value) >= 10_000 ? value.toLocaleString(undefined, { notation: "compact", maximumFractionDigits: 1 }) : Number(value.toPrecision(4)).toLocaleString());
 
-function ChartWidget({ data, spoken, svgRef }: { data: ChartData; spoken: string; svgRef: React.RefObject<SVGSVGElement | null> }) {
+/**
+ * The drawing's own size. A chart in the chat is one fixed drawing that the page scales. In a
+ * dashboard's cell that would shrink its labels with it, so there it is drawn at the cell's
+ * width: fewer labels, at the size they are everywhere else.
+ */
+function useChartView(fit: boolean) {
+  const plot = useRef<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const element = plot.current;
+    if (!fit || !element) return;
+    // A change smaller than a scroll bar is left alone. The drawing's height follows its width,
+    // so following every pixel could make a scroll bar appear, narrow the cell, shorten the
+    // drawing, lose the scroll bar and start again.
+    const settle = (next: number) => setWidth((now) => (Math.abs(next - now) > 24 ? Math.round(next) : now));
+    settle(element.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => settle(entry.contentRect.width));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [fit]);
+  const view = useMemo(() => {
+    if (!fit || !width) return VIEW;
+    const wide = Math.min(VIEW.width, Math.max(220, width));
+    return { ...VIEW, width: wide, height: Math.round(Math.min(VIEW.height, Math.max(150, wide * 0.5))) };
+  }, [fit, width]);
+  return { plot, view };
+}
+
+function ChartWidget({ data, spoken, svgRef, fit = false }: { data: ChartData; spoken: string; svgRef: React.RefObject<SVGSVGElement | null>; fit?: boolean }) {
+  const { plot, view } = useChartView(fit);
   const [hidden, setHidden] = useState<ReadonlySet<number>>(new Set());
   const [hover, setHover] = useState<number | null>(null);
   const shown = data.series.map((series, index) => ({ ...series, index })).filter((series) => !hidden.has(series.index));
@@ -241,20 +274,21 @@ function ChartWidget({ data, spoken, svgRef }: { data: ChartData; spoken: string
   const yTicks = ys.length ? ticks(Math.min(...ys, ...(fromZero ? [0] : [])), Math.max(...ys, ...(fromZero ? [0] : []))) : [0, 1];
   const yLow = yTicks[0];
   const yHigh = yTicks[yTicks.length - 1];
-  const inner = { width: VIEW.width - VIEW.left - VIEW.right, height: VIEW.height - VIEW.top - VIEW.bottom };
+  const inner = { width: view.width - view.left - view.right, height: view.height - view.top - view.bottom };
   const band = data.categories ? inner.width / data.categories.length : 0;
   const xLow = xs[0] ?? 0;
   const xHigh = xs[xs.length - 1] ?? 1;
-  const px = (x: number) => (data.categories ? VIEW.left + (x + 0.5) * band : VIEW.left + (xHigh === xLow ? 0.5 : (x - xLow) / (xHigh - xLow)) * inner.width);
-  const py = (y: number) => VIEW.top + (1 - (y - yLow) / (yHigh - yLow || 1)) * inner.height;
+  const px = (x: number) => (data.categories ? view.left + (x + 0.5) * band : view.left + (xHigh === xLow ? 0.5 : (x - xLow) / (xHigh - xLow)) * inner.width);
+  const py = (y: number) => view.top + (1 - (y - yLow) / (yHigh - yLow || 1)) * inner.height;
+  // The full drawing has room for ten category labels or six numbers; a fitted one for what its width holds.
   const xTicks = data.categories
-    ? xs.filter((_, index) => index % Math.ceil(xs.length / 10) === 0)
-    : ticks(xLow, xHigh, 6).filter((value) => value >= xLow && value <= xHigh);
+    ? xs.filter((_, index) => index % Math.ceil(xs.length / (view === VIEW ? 10 : Math.max(2, Math.floor(inner.width / 56)))) === 0)
+    : ticks(xLow, xHigh, view === VIEW ? 6 : Math.max(2, Math.floor(inner.width / 90))).filter((value) => value >= xLow && value <= xHigh);
   const xText = (x: number) => (data.categories ? data.categories[x] : short(x));
 
   const move = (event: React.PointerEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
-    const at = ((event.clientX - box.left) / box.width) * VIEW.width;
+    const at = ((event.clientX - box.left) / box.width) * view.width;
     let nearest: number | null = null;
     for (const x of xs) if (nearest === null || Math.abs(px(x) - at) < Math.abs(px(nearest) - at)) nearest = x;
     setHover(nearest);
@@ -276,18 +310,19 @@ function ChartWidget({ data, spoken, svgRef }: { data: ChartData; spoken: string
           </button>
         ))}
       </div>
-      <div className="genui-plot">
-        <svg ref={svgRef} viewBox={`0 0 ${VIEW.width} ${VIEW.height}`} role="img" aria-label={`${data.kind} chart. ${spoken}`}
+      <div className="genui-plot" ref={plot}>
+        <svg ref={svgRef} viewBox={`0 0 ${view.width} ${view.height}`} role="img" aria-label={`${data.kind} chart. ${spoken}`}
           onPointerMove={move} onPointerLeave={() => setHover(null)}>
           {yTicks.map((value) => (
             <g key={value}>
-              <line className="genui-grid" x1={VIEW.left} x2={VIEW.width - VIEW.right} y1={py(value)} y2={py(value)} />
-              <text className="genui-tick" x={VIEW.left - 6} y={py(value) + 3.5} textAnchor="end">{short(value)}{data.unit}</text>
+              <line className="genui-grid" x1={view.left} x2={view.width - view.right} y1={py(value)} y2={py(value)} />
+              <text className="genui-tick" x={view.left - 6} y={py(value) + 3.5} textAnchor="end">{short(value)}{data.unit}</text>
             </g>
           ))}
-          {xTicks.map((x) => <text key={x} className="genui-tick" x={px(x)} y={VIEW.height - VIEW.bottom + 15} textAnchor="middle">{xText(x)}</text>)}
-          {data.xLabel && <text className="genui-axis" x={VIEW.left + inner.width / 2} y={VIEW.height - 4} textAnchor="middle">{data.xLabel}</text>}
-          {data.yLabel && <text className="genui-axis" x={12} y={VIEW.top + inner.height / 2} textAnchor="middle" transform={`rotate(-90 12 ${VIEW.top + inner.height / 2})`}>{data.yLabel}</text>}
+          {xTicks.map((x) => <text key={x} className="genui-tick" x={px(x)} y={view.height - view.bottom + 15} textAnchor="middle">{xText(x)}</text>)}
+          {data.xLabel && <text className="genui-axis" x={view.left + inner.width / 2} y={view.height - 4} textAnchor="middle">{data.xLabel}</text>}
+          {/* In a narrow fitted drawing the upright label would sit on the numbers beside it; the card's title says what they are. */}
+          {data.yLabel && (view === VIEW || view.width >= 420) && <text className="genui-axis" x={12} y={view.top + inner.height / 2} textAnchor="middle" transform={`rotate(-90 12 ${view.top + inner.height / 2})`}>{data.yLabel}</text>}
           {shown.map((series, order) => {
             const color = `var(--genui-s${(series.index % SERIES) + 1})`;
             const drawn = series.points.filter((point) => point.y !== null) as { x: number; y: number }[];
@@ -309,14 +344,14 @@ function ChartWidget({ data, spoken, svgRef }: { data: ChartData; spoken: string
               </g>
             );
           })}
-          {hover !== null && data.kind !== "bar" && <line className="genui-guide" x1={px(hover)} x2={px(hover)} y1={VIEW.top} y2={VIEW.height - VIEW.bottom} />}
+          {hover !== null && data.kind !== "bar" && <line className="genui-guide" x1={px(hover)} x2={px(hover)} y1={view.top} y2={view.height - view.bottom} />}
           {hover !== null && data.kind !== "bar" && shown.map((series) => {
             const point = series.points.find((candidate) => candidate.x === hover && candidate.y !== null);
             return point ? <circle key={series.index} cx={px(hover)} cy={py(point.y as number)} r={4} fill={`var(--genui-s${(series.index % SERIES) + 1})`} stroke="var(--genui-canvas)" strokeWidth={1.5} /> : null;
           })}
         </svg>
         {hover !== null && (
-          <div className="genui-tip" style={{ left: `${(px(hover) / VIEW.width) * 100}%` }} data-side={px(hover) > VIEW.width * 0.62 ? "left" : "right"}>
+          <div className="genui-tip" style={{ left: `${(px(hover) / view.width) * 100}%` }} data-side={px(hover) > view.width * 0.62 ? "left" : "right"}>
             <b>{xText(hover)}</b>
             {shown.map((series) => {
               const point = series.points.find((candidate) => candidate.x === hover && candidate.y !== null);
@@ -481,6 +516,52 @@ function DiagramWidget({ data }: { data: DiagramData }) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Dashboard: a grid of other cards of this conversation, each drawn by the card it names.
+//
+// A cell holds no data of its own. It asks the conversation's index for the newest version of
+// the card it names and draws that through `WidgetCard`, so it is the same card as in the chat:
+// the same checks, the same components, and the same router for what a click sends. An answer
+// given in a cell is therefore that card's answer, sent to the AI that drew that card, and the
+// card in the chat shows it as answered too.
+
+/** In place of a second 3D view. Each view is a WebGL context of its own, and a browser allows only a few. */
+function ModelOnHold({ draw }: { draw: () => void }) {
+  return (
+    <div className="genui-cell-hold">
+      <span>A dashboard draws one 3D model at a time.</span>
+      <button type="button" className="btn small-btn" onClick={draw}>Draw this one</button>
+    </div>
+  );
+}
+
+function DashboardWidget({ data }: { data: DashboardData }) {
+  const index = useSyncExternalStore(subscribeHub, readHub);
+  // The index hands back the same source for a card until that card changes, so a cell checks
+  // its card once (`WidgetCard` keeps the result) however often the conversation moves on.
+  const cells = useMemo(() => dashboardCells(data, index), [data, index]);
+  // One 3D model is drawn: the first, or the one the person asked for. It is drawn lazily, as
+  // every model card is: only while it is in view.
+  const [asked, setAsked] = useState<string | null>(null);
+  const models = cells.filter((cell) => cell.state === "card" && cell.type === "model").map((cell) => cell.widget);
+  const drawnModel = asked !== null && models.includes(asked) ? asked : models[0];
+  return (
+    <div className="genui-dashboard">
+      {data.note && <p className="genui-dashboard-note">{data.note}</p>}
+      <div className="genui-dashboard-grid" data-columns={data.columns}>
+        {cells.map((cell) => (
+          <div key={cell.widget} className="genui-cell" data-span={cell.span} data-height={cell.height}>
+            {cell.state === "card"
+              ? <WidgetCard key={`${cell.widget}@${cell.version}`} source={cell.source} by={hubNameOf(cell.sender)} at={0}
+                cell={{ holdModel: cell.type === "model" && cell.widget !== drawnModel, drawModel: () => setAsked(cell.widget) }} />
+              : <div className="genui-cell-empty" role="note" data-cell-state={cell.state}><b>{cell.widget}</b><span>{cell.reason}</span></div>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
 // The shell every widget sits in, and the text fallback.
 
 /** Tier 3: the widget as plain text, with the reason it was not drawn. */
@@ -515,7 +596,13 @@ const ARRIVAL_MS = 1500;
 const HOVER_OPEN_MS = 280;
 const HOVER_CLOSE_MS = 380;
 
-function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }: { widget: Widget; source: string; by: string; at: number; reveal: boolean; writing: boolean; order: number; staged: boolean }) {
+/**
+ * A card drawn in a cell of a dashboard. It is the same card, compact: nothing to pin, collapse
+ * or export, and no arrival of its own. `holdModel` leaves its 3D view undrawn until asked.
+ */
+interface InCell { holdModel: boolean; drawModel: () => void }
+
+function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, cell }: { widget: Widget; source: string; by: string; at: number; reveal: boolean; writing: boolean; order: number; staged: boolean; cell?: InCell }) {
   const index = useSyncExternalStore(subscribeHub, readHub);
   const stage = useSyncExternalStore(subscribeStage, readStage);
   // Like a command box: the box opens first, then the title is typed and the content fills in
@@ -578,34 +665,35 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
   const here = { id: widget.id, version: widget.version, source, by, at };
   // In its message, a widget that is pinned beside the chat is only a line saying so, and one
   // sent back from there is minimized until the pointer rests on it or a click keeps it open.
-  const elsewhere = !staged && stage?.id === widget.id && stage.version === widget.version;
+  // A cell of a dashboard is neither: it draws its card whether or not that card is also pinned.
+  const elsewhere = !staged && !cell && stage?.id === widget.id && stage.version === widget.version;
   // On the Aurelia HUD: offered on the newest version of a card Aurelia has a window for, and
   // only while Aurelia's bus is there. In a browser there is no bus, so there is no button.
   useSyncExternalStore(subscribeHud, readHud);
   const conversation = hubConversation;
   const onHud = conversation && !replaced ? cardHud.status(conversation, widget.id) : OFF_HUD;
-  const offerHud = Boolean(conversation) && aureliaLink.ready() && !replaced && !elsewhere && !onHud.on && cardWindow(widget).ok;
-  const minimized = !staged && sentBack.has(`${widget.id}@${widget.version}`);
+  const offerHud = Boolean(conversation) && aureliaLink.ready() && !replaced && !elsewhere && !cell && !onHud.on && cardWindow(widget).ok;
+  const minimized = !staged && !cell && sentBack.has(`${widget.id}@${widget.version}`);
   const closed = !staged && (elsewhere || (minimized ? !(kept || hover) : collapsed));
   useEffect(() => {
     // An arriving widget takes the place beside the chat when it is free, or when it is a newer
     // version of the one already there. It never pushes out a different widget you are looking at.
-    if (reveal && !staged && widget.state !== "error" && (!pinned || pinned.id === widget.id)) pin(here);
+    if (reveal && !staged && !cell && widget.state !== "error" && (!pinned || pinned.id === widget.id)) pin(here);
     // Only the arrival pins: `here` is rebuilt on every draw.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal, staged]);
-  const Frame = staged ? Fragment : CardReveal;
+  const Frame = staged || cell ? Fragment : CardReveal;
 
   return (
     <div className="genui-card" data-genui-type={widget.type} data-genui-state={state} data-genui-theme={visual ? theme : undefined}
       data-genui-arriving={arriving ? "true" : undefined} data-genui-minimized={minimized && closed ? "true" : undefined}
       role="group" aria-label={`${WIDGET_TYPES[widget.type].label}: ${widget.title}`}
       onMouseEnter={minimized ? () => rest(true) : undefined} onMouseLeave={minimized ? () => rest(false) : undefined}
-      {...(staged ? {} : { "data-reveal": "module", "data-reveal-nested": "true", "data-reveal-active": reveal ? "true" : undefined })}
+      {...(staged || cell ? {} : { "data-reveal": "module", "data-reveal-nested": "true", "data-reveal-active": reveal ? "true" : undefined })}
       style={{ ...nestedRevealStyle(order), "--genui-start": `${start}ms` } as CSSProperties}>
       <Frame>
         <header className="genui-head">
-          {!staged && !elsewhere && (
+          {!staged && !elsewhere && !cell && (
             <button type="button" className="genui-collapse" aria-expanded={!closed} aria-controls={body}
               aria-label={closed ? `Expand ${widget.title}` : `Collapse ${widget.title}`}
               onClick={() => (minimized ? setKept((now) => !now) : setCollapsed((now) => !now))}>{closed ? "▸" : "▾"}</button>
@@ -614,7 +702,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
           <span className="genui-title"><CardWriting text={widget.title} enabled={writing} delay={start} cursor /></span>
           {(replaced || BADGES[widget.state]) && <span className="genui-badge">{replaced ? `Replaced by v${newest}` : BADGES[widget.state]}</span>}
           {elsewhere && <span className="genui-badge">Pinned beside the chat</span>}
-          {onHud.on && !elsewhere && (
+          {onHud.on && !elsewhere && !cell && (
             <span className="genui-badge" data-chat-hint="Aurelia is showing this card as a window. A newer version changes it there; closing it there ends that.">
               {!aureliaLink.hudOpen() ? "Sent to Aurelia" : onHud.version === widget.version ? "On the HUD" : `On the HUD: v${onHud.version}`}
             </span>
@@ -623,7 +711,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
             <button type="button" className="genui-pin" data-chat-hint="Open this card as a window on the Aurelia HUD. A newer version changes it there, and an answer you give there is sent as if you gave it here."
               aria-label={`Show ${widget.title} on the Aurelia HUD`} onClick={() => { cardHud.show(conversation, widget); }}>Show on HUD</button>
           )}
-          {!staged && !elsewhere && (
+          {!staged && !elsewhere && !cell && (
             <button type="button" className="genui-pin" data-chat-hint="Keep this beside the chat, where new messages do not push it away."
               aria-label={`Pin ${widget.title} beside the chat`} onClick={() => pin(here)}>Pin</button>
           )}
@@ -638,9 +726,11 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
             {widget.state === "error" && <div className="genui-error" role="alert">{widget.message}</div>}
             {widget.data && (
               <div className={visual ? "genui-canvas" : undefined}>
-                {widget.type === "chart" && <ChartWidget data={widget.data} spoken={widgetText(widget).join(". ")} svgRef={svg} />}
+                {widget.type === "chart" && <ChartWidget data={widget.data} spoken={widgetText(widget).join(". ")} svgRef={svg} fit={Boolean(cell)} />}
                 {widget.type === "diagram" && <DiagramWidget data={widget.data} />}
-                {widget.type === "model" && <Suspense fallback={loading}><WidgetModel data={widget.data} remember={staged ? widget.id : undefined} exports={model} saveFile={exportBytes} /></Suspense>}
+                {widget.type === "model" && (cell?.holdModel
+                  ? <ModelOnHold draw={cell.drawModel} />
+                  : <Suspense fallback={loading}><WidgetModel data={widget.data} remember={staged ? widget.id : undefined} exports={model} saveFile={exportBytes} /></Suspense>)}
                 {widget.type === "map" && <Suspense fallback={loading}><WidgetMap data={widget.data} title={widget.title} /></Suspense>}
                 {widget.type === "table" && <TableWidget data={widget.data} />}
                 {widget.type === "kanban" && <KanbanWidget data={widget.data} sent={sent} locked={locked} send={send} />}
@@ -653,9 +743,11 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
                 {widget.type === "diff" && <DiffWidget data={widget.data} answer={answer} locked={locked} send={send} />}
                 {widget.type === "approval" && <ApprovalWidget data={widget.data} answer={answer} locked={locked} send={send} onHud={onHud.on} />}
                 {widget.type === "tree" && <TreeWidget data={widget.data} sent={sent} locked={locked} send={send} />}
+                {/* A dashboard is never drawn inside a cell, whatever the conversation holds. */}
+                {widget.type === "dashboard" && !cell && <DashboardWidget data={widget.data} />}
               </div>
             )}
-            {widget.data && visual && (
+            {widget.data && visual && !cell && (
               <div className="genui-actions">
                 <button type="button" className="btn small-btn" data-chat-hint="Preview this under the app's theme, a light palette or a dark one."
                   onClick={() => setTheme((now) => (now === "app" ? "light" : now === "light" ? "dark" : "app"))}>Palette: {THEME_NAMES[theme]}</button>
@@ -694,7 +786,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
                 )}
               </div>
             )}
-            {widget.type === "table" && widget.data && (
+            {widget.type === "table" && widget.data && !cell && (
               <div className="genui-actions">
                 <button type="button" className="btn small-btn" onClick={() => exportFile(`${fileStem(widget.title)}.csv`, "CSV data", "text/csv;charset=utf-8", tableCsv(widget.data as TableData))}>Export CSV</button>
               </div>
@@ -704,8 +796,8 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged }:
           </div>
         )}
         <footer className="genui-foot">
-          <span>{by} · {clock(at)} · {widget.run} · v{widget.version}</span>
-          <button type="button" className="genui-source-toggle" aria-expanded={showSource} onClick={() => setShowSource((now) => !now)}>{showSource ? "Hide source" : "Source"}</button>
+          <span>{by}{cell ? "" : ` · ${clock(at)}`} · {widget.run} · v{widget.version}</span>
+          {!cell && <button type="button" className="genui-source-toggle" aria-expanded={showSource} onClick={() => setShowSource((now) => !now)}>{showSource ? "Hide source" : "Source"}</button>}
         </footer>
         {showSource && <pre className="genui-source">{source}</pre>}
       </Frame>
@@ -747,13 +839,13 @@ export function WidgetStage() {
  * that does not, or whose drawing throws, is shown as plain text, so a bad widget never breaks
  * the chat.
  */
-export function WidgetCard({ source, by, at, reveal = false, writing = false, order = 0, staged = false }: { source: string; by: string; at: number; reveal?: boolean; writing?: boolean; order?: number; staged?: boolean }) {
+export function WidgetCard({ source, by, at, reveal = false, writing = false, order = 0, staged = false, cell }: { source: string; by: string; at: number; reveal?: boolean; writing?: boolean; order?: number; staged?: boolean; cell?: InCell }) {
   const parsed = useMemo(() => parseWidget(source), [source]);
   if (!parsed.ok) return <WidgetFallback source={source} error={parsed.error} reveal={reveal} order={order} />;
   const text = <WidgetFallback source={source} error="it could not be drawn on this computer." reveal={reveal} order={order} />;
   return (
     <DrawGuard fallback={text}>
-      <WidgetShell widget={parsed.widget} source={source} by={by} at={at} reveal={reveal} writing={writing} order={order} staged={staged} />
+      <WidgetShell widget={parsed.widget} source={source} by={by} at={at} reveal={reveal} writing={writing} order={order} staged={staged} cell={cell} />
     </DrawGuard>
   );
 }
