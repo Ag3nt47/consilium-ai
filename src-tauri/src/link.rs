@@ -2765,8 +2765,7 @@ impl Link {
         loop {
             tokio::select! {
                 _ = token.cancelled() => return,
-                accepted = listener.accept() => {
-                    let Ok((stream, from)) = accepted else { continue };
+                (stream, from) = crate::listening::next_connection(&listener) => {
                     let me = self.clone();
                     let t = token.clone();
                     tokio::spawn(async move {
