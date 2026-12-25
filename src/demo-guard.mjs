@@ -17,9 +17,30 @@ if (IN_SHELL && DEMO_TOUR) {
   Storage.prototype.key = () => null;
 }
 
-/** Opens the demo in this window. The page reloads; the AIs' own work carries on untouched. */
-export function playDemo() {
+const RETURN_KEY = "consilium.demo-return";
+
+/**
+ * Opens the demo in this window. The page reloads; the AIs' own work carries on untouched.
+ * The open conversation and any unsent message are noted first, so closing the demo returns to
+ * them however long it played. The note waits untouched: the demo page reads and writes nothing.
+ */
+export function playDemo(conversation = null, draft = "") {
+  try { sessionStorage.setItem(RETURN_KEY, JSON.stringify({ conversation, draft })); } catch { /* the app still opens, on its first conversation */ }
   window.location.search = "?demo=trex";
+}
+
+/** Where the person was before the demo, read once when the app loads again; null otherwise. */
+export function takeDemoReturn() {
+  if (typeof sessionStorage === "undefined" || DEMO_TOUR) return null;
+  try {
+    const raw = sessionStorage.getItem(RETURN_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(RETURN_KEY);
+    const note = JSON.parse(raw);
+    return { conversation: typeof note?.conversation === "string" ? note.conversation : null, draft: typeof note?.draft === "string" ? note.draft : "" };
+  } catch {
+    return null;
+  }
 }
 
 /** Closes the demo and loads the app again as it was. */

@@ -504,15 +504,21 @@ test("the AI guidance gives the model's fields and limits as the checks have the
   // The Rust string as it is sent: without the line joins and the escapes.
   const source = read("../src-tauri/src/prompt.rs");
   const start = source.indexOf("pub(crate) const WIDGET_GUIDANCE");
-  const guidance = source.slice(start, source.indexOf('";', start)).replace(/\\\r?\n\s*/g, "").replaceAll('\\"', '"');
+  const opens = source.indexOf('"', start) + 1;
+  const guidance = source.slice(opens, opens + source.slice(opens).search(/(?<!\\)";/)).replace(/\\\r?\n\s*/g, "").replaceAll('\\"', '"').replaceAll("\\n", "\n");
   for (const said of [
     "built from up to 400 parts", "box|sphere|cylinder|cone|capsule|torus|lathe|extrude|loft", 'a "path" of up to 24 points [x,y,z,radius] or [x,y,z,wide,tall]',
-    '"pattern":"stripes|spots|scales|checker|hide|noise"', '"detail":"low|medium"', "Up to 12 animations of up to 30 seconds", "up to 40 in time order",
+    '"pattern":"stripes|spots|scales|checker|hide|noise"', '"detail":"low|medium"', "Up to 12 animations of up to 30 seconds", "up to 40 in time order", 'at most 24 "events"',
     "Up to 16 sounds of up to 4 layers", "(sine|square|sawtooth|triangle|noise)", '"filter" (lowpass|highpass|bandpass)', "Music loops, up to 6 tracks", "kick|snare|hat",
   ]) assert.ok(guidance.includes(said), said);
   for (const field of ["id", "parent", "offset", "scale", "color2", "pattern_scale", "roughness", "metalness", "scenery", "shading", "ground", "style", "scene", "sky", "sun", "shadows", "water", "haze", "light", "camera", "animations", "duration", "loop", "tracks", "rotation", "position", "events", "sounds", "layers", "wave", "from", "to", "start", "length", "volume", "attack", "release", "filter", "vibrato", "music", "tempo", "notes"]) {
     assert.ok(guidance.includes(`"${field}"`), field);
   }
+  // The patterns an AI is told of are the ones the checks accept, in the same order.
+  const patterns = read("../src/genui.mjs").match(/const PATTERNS = \[([^\]]*)\]/)[1].match(/[a-z]+/g).filter((name) => name !== "none");
+  assert.ok(guidance.includes(`"pattern":"${patterns.join("|")}"`), "the guidance's patterns are the checks' patterns");
+  assert.ok(guidance.length <= 5600, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
+  assert.ok(!/skin image/i.test(guidance), "a skin image is the person's to choose: no AI is told of it");
   // The example in the guidance is a fragment: with the thigh its shin hangs from, it draws.
   const example = guidance.match(/model \(a 3D object[^{]*(\{"units".*?\}\]\}\}) where box/)[1].replace('"name":"...","shape":"box|sphere|cylinder|cone|capsule|torus|lathe|extrude|loft","position":[x,y,z],"rotation":[x,y,z],"color":"#rrggbb"', '"shape":"sphere","radius":1');
   const drawn = JSON.parse(example);
@@ -530,15 +536,37 @@ test("the widget document's own examples draw, and it gives the model's limits a
     ["thigh", "loft", "scales", 2, "step", "lowpass", "kick", 4]);
   const plain = document.replace(/\s+/g, " ");
   for (const said of [
-    "built from up to 400 `parts`", "`stripes`, `spots`, `scales` or `checker`", "`hide` (", "`noise` (", "a chain of parents is at most 24 long", "each from 0.01 to 100", "a `path` of 2 to 24 points", "up to 12 `animations`", "from 0.1 to 30 seconds",
-    "Its `tracks` (up to 80)", "up to 40 keys of each kind", "Its `events` (up to 24)", "up to 16 `sounds`", "1 to 4 `layers`", "at most 8 seconds", "(0.02 to 6 seconds)",
+    "built from up to 400 `parts`", "`stripes`, `spots` or `checker`: a simple picture", "`hide`, `scales` or `noise`: a grown surface", "On a `lathe` or a `cone`, `hide` and `noise` are laid flat", "a chain of parents is at most 24 long", "each from 0.01 to 100", "a `path` of 2 to 24 points", "up to 12 `animations`", "from 0.1 to 30 seconds",
+    "Its `tracks` (up to 80)", "up to 40 keys of each kind", "Its `events` (up to 24)", "or has more than 24 events is refused", "up to 16 `sounds`", "1 to 4 `layers`", "at most 8 seconds", "(0.02 to 6 seconds)",
     "a `tempo` from 40 to 240 beats a minute", "1 to 6 `tracks`", "at most two minutes", "up to 256 `notes`", "a MIDI number from 0 to 127",
   ]) assert.ok(plain.includes(said), said);
-  assert.match(plain, /The card loads nothing\. A surface pattern is drawn by Consilium .* A sound is made by Consilium from numbers\. No field of a model holds a file or an address/);
+  assert.match(plain, /Nothing an AI sends makes the card load anything\. A surface pattern is drawn by Consilium .* A sound is made by Consilium from numbers\. No field of a model holds a file or an address/);
+  // Every pattern the checks accept is named, and none that they do not.
+  const row = document.split("\n").find((line) => line.startsWith("| `pattern` |"));
+  for (const name of ["stripes", "spots", "scales", "checker", "hide", "noise"]) {
+    assert.ok(row.includes(`\`${name}\``), `the document names the pattern ${name}`);
+    assert.equal(parseWidget(envelope("model", { parts: [{ shape: "sphere", radius: 1, pattern: name }] })).widget.data.parts[0].pattern, name);
+  }
+  // The one file a model card reads is a picture the person picks, and the card says the same.
+  const card = read("../src/WidgetModel.tsx");
+  assert.ok(plain.includes("The only file the card reads is a picture you pick yourself with **Skin image**"));
+  assert.ok(plain.includes("no more than 2,048 pixels on its longer side") && card.includes("2048 / Math.max(picture.width, picture.height)"));
+  assert.ok(plain.includes("when the model has a part with a `pattern` that is not scenery") && card.includes('data.parts.some((part) => !part.scenery && part.pattern !== "none")'));
+  assert.ok(plain.includes("picture (PNG, JPEG or WebP)") && card.includes('accept="image/png,image/jpeg,image/webp"'));
+  assert.ok(plain.includes("**Remove skin image** puts the drawn pattern back") && card.includes('"Remove skin image" : "Skin image"'));
+  assert.ok(plain.includes("A `lathe` marked as scenery (the ground, a hill) takes shadows and casts none") && card.includes('mesh.castShadow = !(part.scenery && part.shape === "lathe")'));
   // What the document says the app saves is what the app's own list allows.
   const allowed = read("../src-tauri/src/materials.rs").match(/const EXPORTED_BINARY_EXTENSIONS: \[&str; \d+\] = \[([^\]]*)\]/)[1].match(/[a-z0-9]+/g);
   assert.deepEqual(allowed, ["stl", "obj", "gltf", "glb", "csv", "png", "wav", "webm", "mp4"]);
   assert.ok(plain.includes(`only as ${allowed.slice(0, -1).map((name) => `\`.${name}\``).join(", ")} or \`.${allowed.at(-1)}\``), "the kinds of file a card may be saved as");
+  // Text goes the way a material is saved; the card and the app agree on which names are text.
+  const text = read("../src/WidgetCard.tsx").match(/const TEXT_KINDS = \/\\\.\(([a-z|]+)\)\$\/i;/)[1].split("|");
+  assert.deepEqual(text, ["svg", "html", "md", "json", "txt"]);
+  assert.ok(plain.includes(`ends in ${text.slice(0, -1).map((name) => `\`.${name}\``).join(", ")} or \`.${text.at(-1)}\` is text`), "the kinds of file saved as text");
+  for (const name of text) {
+    assert.ok(read("../src-tauri/src/materials.rs").includes(`"${name}"`), `the app saves .${name} as text`);
+    assert.ok(!allowed.includes(name), `.${name} is never saved as bytes`);
+  }
 });
 
 test("a widget can be kept beside the chat and sent back to its message", () => {
@@ -593,4 +621,33 @@ test("what the workspace shows keeps its own colours whatever the app's theme is
   }
   const panel = read("../src/ProjectWorkspace.tsx");
   assert.match(panel, /"--workspace-preview-scheme": previewColorScheme\(previewScheme,/);
+});
+
+test("the demo's document says what the demo's code does", () => {
+  const document = read("../docs/DEMO.md").replace(/\s+/g, " ");
+  const director = read("../src/DemoDirector.tsx"), guard = read("../src/demo-guard.mjs"), app = read("../src/App.tsx"), script = read("../src/demo-trex-script.ts");
+  // Where it is played from, in the app and in a browser.
+  assert.ok(document.includes("**Settings → App and updates**") && app.includes(">App and updates</h3>"));
+  assert.ok(document.includes("**Play the demo**") && app.includes("▶ Play the demo") && app.includes("playDemo(currentRef.current"));
+  assert.match(read("../vite.config.ts"), /server: \{ port: 1420, strictPort: true, host: "127\.0\.0\.1" \}/);
+  assert.ok(document.includes("http://127.0.0.1:1420/?demo=trex>") && document.includes("http://127.0.0.1:1420/?demo=trex&auto=1>"));
+  assert.ok(guard.includes('query.get("demo") === "trex"') && guard.includes('window.location.search = "?demo=trex"') && director.includes('query.get("auto") === "1"'));
+  // The buttons it names are the ones on its cards; the way back is offered only inside the app.
+  for (const label of ["Start the demo", "Back to Consilium", "Exit demo", "Play it again", "Look around"]) {
+    assert.ok(document.includes(`**${label}**`) && director.includes(label), label);
+  }
+  assert.ok(director.includes('event.key === "Escape" && IN_SHELL') && /IN_SHELL && <button[^>]*onClick=\{closeDemo\}>Back to Consilium/.test(director));
+  // Who speaks, in the order the document gives.
+  const senders = [...script.matchAll(/\{ sender: "([a-z]+)", minutes:/g)].map((found) => found[1]);
+  assert.deepEqual(senders, ["human", "claude", "claude", "gemini", "grok", "claude", "gemini", "deepseek", "gpt", "llama", "claude", "human", "gemini"]);
+  const names = { human: "You", claude: "Claude", gemini: "Gemini", grok: "Grok", deepseek: "DeepSeek", gpt: "ChatGPT", llama: "Llama 3" };
+  senders.forEach((sender, index) => assert.ok(document.includes(` ${index + 1}. ${names[sender]} `), `message ${index + 1} is from ${names[sender]}`));
+  assert.ok(document.includes("Thirteen messages") && !document.includes(" 14. "));
+  // What it leaves alone, and the limits it admits to.
+  for (const stubbed of ["getItem", "setItem", "removeItem", "clear", "key"]) assert.ok(guard.includes(`Storage.prototype.${stubbed} = `), stubbed);
+  assert.ok(read("../src/api.ts").includes("export const IN_APP = IN_SHELL && !DEMO_TOUR;"));
+  assert.ok(document.includes("has not been tested on a real desktop yet"));
+  assert.ok(document.includes("No AI is asked anything"));
+  assert.ok(document.includes("put back when") && read("../src/demo-guard.mjs").includes("takeDemoReturn") && read("../src/App.tsx").includes("playDemo(currentRef.current, draftBox.current?.get() ?? \"\")"), "the demo returns to the conversation and unsent message it started from");
+  assert.ok(read("../src/App.tsx").includes("{!(IN_SHELL && demoTour) && <MemoryInspector"), "the memory panel, which asks the app directly, is left out while the demo plays in the app");
 });

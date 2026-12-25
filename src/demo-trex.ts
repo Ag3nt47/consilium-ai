@@ -45,7 +45,7 @@ function trexParts(look: Look): Part[] {
   const painted = look.pattern !== "none";
   const hide = (color: string, scale = 3): Part => (painted ? { color, color2: look.back, pattern: look.pattern, pattern_scale: scale + 2, roughness: 0.78 } : { color, roughness: 0.9 });
   // Limbs are mottled all round: a leg has no back and belly of its own.
-  const limb = (scale = 4): Part => (painted ? { color: "#6d6a40", color2: look.back, pattern: "noise", pattern_scale: scale, roughness: 0.8 } : { color: look.skin, roughness: 0.9 });
+  const limb = (scale = 4): Part => (painted ? { color: "#757048", color2: look.back, pattern: "scales", pattern_scale: scale + 1, roughness: 0.78 } : { color: look.skin, roughness: 0.9 });
   const parts: Part[] = [
     { id: "hips", name: "Hips", shape: "loft", position: [0, HIP, 0], path: [[-0.9, 0.02, 0, 0.74, 0.86], [0, 0, 0, 0.9, 1.04], [0.9, 0.02, 0, 0.88, 1.02]], ...hide(look.skin) },
     { id: "chest", name: "Chest", parent: "hips", shape: "loft", position: [0.7, 0.02, 0], path: [[0, 0, 0, 0.9, 1.06], [1.2, 0.04, 0, 1.04, 1.3], [2.2, 0.2, 0, 0.9, 1.14], [2.9, 0.44, 0, 0.6, 0.78]], ...hide(look.skin) },

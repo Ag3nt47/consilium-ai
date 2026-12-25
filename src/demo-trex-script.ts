@@ -8,7 +8,7 @@ import { trexStages, type TrexStage } from "./demo-trex.ts";
 
 export interface ScriptLine { sender: string; text: string; minutes: number; to?: string[] }
 
-/ Who speaks in the demo. The names are the council's usual ones; nobody is asked anything. */
+/** Who speaks in the demo. The names are the council's usual ones; nobody is asked anything. */
 export const TREX_CAST = [
   { id: "gpt", name: "ChatGPT" }, { id: "claude", name: "Claude" }, { id: "gemini", name: "Gemini" },
   { id: "grok", name: "Grok" }, { id: "deepseek", name: "DeepSeek" }, { id: "llama", name: "Llama 3" },
@@ -99,7 +99,7 @@ export function trexScript(): ScriptLine[] {
   ];
 }
 
-/ The task board that goes with it: who took which step, and after which message it was done. */
+/** The task board that goes with it: who took which step, and after which message it was done. */
 export const TREX_TASKS: [string, string, number, number][] = [
   ["Concept", "claude", 2, 3],
   ["3D blockout", "gemini", 2, 4],
@@ -112,13 +112,13 @@ export const TREX_TASKS: [string, string, number, number][] = [
 ];
 
 /** A press of one of the pinned model card's own buttons, and how long to watch the result. */
-export interface TourPress { press: string; seconds: number }
+export interface TourPress { press: string; seconds: number; say?: string; voice?: number }
 /**
  * One beat of the demo as it plays by itself: what the caption says (the video's voice reads the
  * same words), which line of the script arrives, and which buttons are pressed afterwards.
  * `voice` is how long those words take to say, so the demo never runs ahead of them.
  */
-export interface TourBeat { id: string; say: string; voice: number; line: number; type?: boolean; pin?: boolean; presses?: TourPress[]; point?: string[] }
+export interface TourBeat { id: string; say: string; voice: number; line: number; type?: boolean; pin?: boolean; presses?: TourPress[]; point?: string[]; listen?: boolean }
 
 export const TREX_INTRO = {
   title: "CONSILIUM",
@@ -129,7 +129,7 @@ export const TREX_INTRO = {
     "Only the conversation is scripted, so the demo plays the same every time.",
   ],
   say: "This is Consilium: several A.I.s, working on one job, in one conversation. This is a demo of what the app can do. One prompt, and a 3D T. rex for a video game, built in front of you from the first box to the final roar. Every feature you are about to see is real, and built in. Only the conversation is scripted, so it plays the same every time.",
-  voice: 24,
+  voice: 24.3,
 };
 
 export const TREX_OUTRO = {
@@ -142,29 +142,35 @@ export const TREX_OUTRO = {
     "Play this demo yourself: Settings, App and updates, Play the demo.",
   ],
   say: "That was Consilium. Several A.I.s in one conversation, cards they draw from data, a 3D model you can turn, animate and hear, and real files at the end. Everything you saw is in the app today. It is free and open source, for Windows, Mac and Linux. The download link is on screen, and you can play this demo yourself from Settings.",
-  voice: 22,
+  voice: 23.5,
 };
 
 export const TREX_TOUR: TourBeat[] = [
-  { id: "prompt", line: 0, type: true, voice: 4, say: "It starts with one message, sent to the whole council." },
-  { id: "plan", line: 1, voice: 7, say: "Claude splits the job into eight steps, one owner each, and posts the plan as a card." },
-  { id: "concept", line: 2, voice: 7, say: "First, the concept: how big it is, how it stands, and what it has to do." },
+  { id: "prompt", line: 0, type: true, voice: 3.4, say: "It starts with one message, sent to the whole council." },
+  { id: "plan", line: 1, voice: 5.9, say: "Claude splits the job into eight steps, one owner each, and posts the plan as a card." },
+  { id: "concept", line: 2, voice: 4.7, say: "First, the concept: how big it is, how it stands, and what it has to do." },
   { id: "blockout", line: 3, pin: true, voice: 11, say: "Gemini blocks it out in twenty boxes. This is a live 3D card: you can turn it, zoom it, and pin it beside the chat, where it stays while the work goes on." },
-  { id: "sculpt", line: 4, voice: 12, presses: [{ press: "Wireframe", seconds: 5 }, { press: "Wireframe", seconds: 1 }],
+  { id: "sculpt", line: 4, voice: 11.6, presses: [{ press: "Wireframe", seconds: 5.5 }, { press: "Wireframe", seconds: 1 }],
     say: "Grok sculpts it. The boxes become smooth solids, each one hung from the part it grows out of. Wireframe shows the polygons: about forty thousand triangles." },
-  { id: "movement", line: 5, voice: 14,
-    presses: [{ press: "Walk", seconds: 4.8 }, { press: "Run", seconds: 3.4 }, { press: "Sneak", seconds: 4.4 }, { press: "Attack", seconds: 2.6 }, { press: "Roar", seconds: 3.8 }, { press: "Eat", seconds: 4.4 }, { press: "Idle", seconds: 1.5 }],
-    say: "Then movement. Seven animations, each only a handful of keys per joint. It walks. It runs. It sneaks. It attacks. It roars. And it eats." },
-  { id: "paint", line: 6, voice: 12, presses: [{ press: "Turn", seconds: 9 }, { press: "Turn", seconds: 0.5 }],
+  { id: "movement", line: 5, voice: 5.2, listen: true,
+    presses: [
+      { press: "Walk", seconds: 4.6, say: "It walks.", voice: 1.2 }, { press: "Run", seconds: 3.4, say: "It runs.", voice: 1.2 }, { press: "Sneak", seconds: 4.4, say: "It sneaks.", voice: 1.2 },
+      { press: "Attack", seconds: 2.8, say: "It attacks.", voice: 1.2 }, { press: "Roar", seconds: 3.8, say: "It roars.", voice: 1.2 }, { press: "Eat", seconds: 4.4, say: "And it eats.", voice: 1.3 }, { press: "Idle", seconds: 1.2 },
+    ],
+    say: "Then movement. Seven animations, each only a handful of keys per joint." },
+  { id: "paint", line: 6, voice: 8.7, presses: [{ press: "Turn", seconds: 10 }, { press: "Turn", seconds: 0.5 }],
     say: "Gemini gives it a hide, and a tropical island to stand on: sand, palms, sea, and a low sun that casts real shadows." },
-  { id: "sound", line: 7, voice: 16,
-    presses: [{ press: "Sound", seconds: 0.6 }, { press: "Music", seconds: 3 }, { press: "Roar", seconds: 4 }, { press: "Walk", seconds: 5 }, { press: "Attack", seconds: 2.8 }, { press: "Eat", seconds: 4.2 }, { press: "Idle", seconds: 2 }],
-    say: "DeepSeek chooses the sound. Nothing is downloaded: each effect is a recipe of waves and noise that Consilium plays itself, timed to the footfalls. And there is a music loop to go under it." },
-  { id: "code", line: 8, voice: 8, say: "ChatGPT writes the game code that loads the file, and picks the right animation for what the player does." },
-  { id: "files", line: 9, voice: 14, point: ["Export glTF", "Export OBJ", "Export STL", "Export video"],
+  { id: "sound", line: 7, voice: 10.8, listen: true,
+    presses: [
+      { press: "Sound", seconds: 0.4 }, { press: "Roar", seconds: 4.2 }, { press: "Walk", seconds: 4.8 }, { press: "Attack", seconds: 2.8 }, { press: "Eat", seconds: 4.2 },
+      { press: "Music", seconds: 4.5, say: "And a music loop to go under it.", voice: 2.4 }, { press: "Run", seconds: 4 }, { press: "Idle", seconds: 2 },
+    ],
+    say: "DeepSeek chooses the sound. Nothing is downloaded: each effect is a recipe of waves and noise that Consilium plays itself, timed to the footfalls." },
+  { id: "code", line: 8, voice: 7.1, say: "ChatGPT writes the game code that loads the file, and picks the right animation for what the player does." },
+  { id: "files", line: 9, voice: 13.3, point: ["Export glTF", "Export OBJ", "Export STL", "Export video"],
     say: "And these are real files. G L T F for Blender, Unreal and Unity. O B J and S T L. Every sound as a wave file. And a video of every animation, up to 4K." },
-  { id: "done", line: 10, voice: 5, say: "Eight steps, six A.I.s, one conversation." },
-  { id: "change", line: 11, type: true, voice: 5, say: "And any card can be changed, in your own words." },
-  { id: "cartoon", line: 12, voice: 8, presses: [{ press: "Walk", seconds: 4.8 }, { press: "Roar", seconds: 4 }, { press: "Idle", seconds: 2 }, { press: "Music", seconds: 0.4 }],
+  { id: "done", line: 10, voice: 3.1, say: "Eight steps, six A.I.s, one conversation." },
+  { id: "change", line: 11, type: true, voice: 3.1, say: "And any card can be changed, in your own words." },
+  { id: "cartoon", line: 12, voice: 6.2, listen: true, presses: [{ press: "Walk", seconds: 4.8 }, { press: "Roar", seconds: 4.2 }, { press: "Idle", seconds: 2 }, { press: "Music", seconds: 0.4 }],
     say: "Same joints, same animations, same sounds, now drawn as a cartoon for the kids' build." },
 ];

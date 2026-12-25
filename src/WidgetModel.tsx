@@ -96,12 +96,16 @@ function grownSurface(part: ModelPart, base: string, seed: number): { colour: HT
     paint.putImageData(image, 0, 0);
     return canvas;
   };
-  const skin = part.pattern === "hide";
+  // "hide" and "scales" are both scaled skin; only a hide is darker along the back and pale beneath.
+  const skin = part.pattern === "hide" || part.pattern === "scales";
+  const banded = part.pattern === "hide";
   const loft = part.shape === "loft";
   const colour = make((u, v) => {
     const blotch = noise(u, v, 4), grain = noise(u, v, 32, 2);
     let out = main;
-    if (skin) {
+    if (skin && !banded) {
+      out = blend(main, dark, smooth(0.42, 0.72, blotch) * 0.6);
+    } else if (skin) {
       // Around a loft, a quarter of the way is its back and three quarters is its underside.
       const back = loft ? Math.sin(u * Math.PI * 2) : (v - 0.5) * 2;
       out = back > 0 ? blend(main, dark, smooth(0.1, 0.95, back) * 0.8) : blend(main, pale, smooth(0.25, 0.95, -back) * 0.85);
@@ -338,7 +342,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
     let disposed = false;
     const cleanups: Array<() => void> = [];
     const surfaces = new Map<string, { colour: HTMLCanvasElement; relief: HTMLCanvasElement }>();
-    const skinned: { material: { map: unknown; needsUpdate: boolean }; map: unknown; tiles: number }[] = [];
+    const skinned: { material: { map: unknown; bumpMap: unknown; needsUpdate: boolean }; map: unknown; relief: unknown; tiles: number }[] = [];
     setError(null);
     void (async () => {
       try {
@@ -418,7 +422,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
           if (!part.scenery) count += (geometry.index ? geometry.index.count : geometry.attributes.position.count) / 3;
           const base = part.color || `#${FALLBACK_COLORS[index % FALLBACK_COLORS.length].toString(16).padStart(6, "0")}`;
           const material = new THREE.MeshStandardMaterial({ color: base, metalness: part.metalness, roughness: part.roughness, side: THREE.DoubleSide, flatShading: data.shading === "flat" });
-          if (part.pattern === "hide" || part.pattern === "noise") {
+          if (part.pattern === "hide" || part.pattern === "noise" || part.pattern === "scales") {
             // Colour is laid once around the part; the relief repeats, so it stays fine.
             const key = `${part.pattern}|${base}|${part.color2}|${part.shape === "loft"}`;
             const grown = surfaces.get(key) ?? grownSurface(part, base, surfaces.size);
@@ -427,12 +431,12 @@ export default function WidgetModel({ data, exports, saveFile }: {
             colour.colorSpace = THREE.SRGBColorSpace;
             for (const texture of [colour, relief]) texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
             colour.anisotropy = relief.anisotropy = 8;
-            const wide = part.pattern === "noise" ? Math.max(1, part.patternScale / 4) : 1;
+            const wide = part.pattern === "noise" ? Math.max(1, part.patternScale / 4) : part.pattern === "scales" ? Math.max(1, Math.round(part.patternScale / 5)) : 1;
             colour.repeat.set(wide, wide);
             relief.repeat.set(part.patternScale, part.patternScale);
             material.map = colour;
             material.bumpMap = relief;
-            material.bumpScale = part.pattern === "hide" ? 3.2 : 1.4;
+            material.bumpScale = part.pattern === "noise" ? 1.4 : 3.2;
             material.color.set(0xffffff);
             cleanups.push(() => colour.dispose(), () => relief.dispose());
           } else if (part.pattern !== "none") {
@@ -448,7 +452,7 @@ export default function WidgetModel({ data, exports, saveFile }: {
             cleanups.push(() => texture.dispose());
           }
           materials.push(material);
-          if (!part.scenery && part.pattern !== "none") skinned.push({ material, map: material.map, tiles: part.pattern === "hide" ? 2 : Math.max(1, part.patternScale / 2) });
+          if (!part.scenery && part.pattern !== "none") skinned.push({ material, map: material.map, relief: material.bumpMap, tiles: part.pattern === "hide" ? 2 : Math.max(1, part.patternScale / 2) });
           // The cartoon look: flat bands of light, and a dark line around every solid.
           const toon = new THREE.MeshToonMaterial({ color: material.color, map: material.map, gradientMap: bands, side: THREE.DoubleSide });
           toons.push(toon);
@@ -747,6 +751,8 @@ export default function WidgetModel({ data, exports, saveFile }: {
                 map = texture;
               }
               entry.material.map = map;
+              // A photograph brings its own detail: the drawn pattern's relief would show through it.
+              entry.material.bumpMap = picture ? null : entry.relief;
               entry.material.needsUpdate = true;
               toons[materials.indexOf(entry.material as never)].map = map as never;
               toons[materials.indexOf(entry.material as never)].needsUpdate = true;

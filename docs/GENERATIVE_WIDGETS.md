@@ -53,8 +53,8 @@ The limit is 128 KiB for one widget.
 - **diagram**: Mermaid source in `code`, with an optional `caption`.
 - **model**: a 3D object built from up to 400 `parts`, each a `shape` placed and turned in
   space. Parts can hang from each other, and the model can have animations, sounds and music.
-  You can turn and zoom it, play it, and save it as STL, OBJ, glTF, WAV or a video. The card
-  loads no file and no address: the object is only what its parts say. See
+  You can turn and zoom it, play it, and save it as STL, OBJ, glTF, WAV or a video. An AI
+  cannot make the card load a file or an address: the object is only what its parts say. See
   [The model card](#the-model-card).
 - **map**: `latitude`, `longitude`, optionally `zoom` (1 to 19) and a `label`. The map is an
   OpenStreetMap frame whose address is built from those numbers alone.
@@ -82,9 +82,10 @@ A model is a list of `parts`. Each part is one solid with a point of its own, pl
 `position` and turned by a `rotation`. Both are `[x, y, z]`, Y is up, and rotations are in
 degrees. One widget is still at most 128 KiB, whatever it holds.
 
-The card loads nothing. A surface pattern is drawn by Consilium from the pattern's name and two
-colours. A sound is made by Consilium from numbers. No field of a model holds a file or an
-address, and one that is sent anyway is dropped.
+Nothing an AI sends makes the card load anything. A surface pattern is drawn by Consilium from
+the pattern's name and two colours. A sound is made by Consilium from numbers. No field of a
+model holds a file or an address, and one that is sent anyway is dropped. The only file the card
+reads is a picture you pick yourself with **Skin image**, described below.
 
 ````
 ```widget
@@ -120,9 +121,9 @@ address, and one that is sent anyway is dropped.
 | `offset` | Moves the solid away from the part's point, which is where the part turns. A leg's point is its hip, and the offset puts the solid below it. |
 | `scale` | Stretches the solid along x, y and z, each from 0.01 to 100. Parts hanging from it are not stretched. |
 | `color` | `#rrggbb`. Anything else is dropped, and the part takes a colour from a fixed list. |
-| `pattern` | `stripes`, `spots`, `scales` or `checker`, drawn in `color2` over `color`. Or `hide` (an animal's skin, which on a loft is darker along the back and paler underneath) or `noise` (the grain of sand, rock or bark), which shade `color` towards `color2`. `color2` is `#rrggbb`, and a dark colour when left out. `pattern_scale` (0.1 to 50, and 4 when left out) is how many times the pattern repeats across the surface; for `hide` and `noise` it is how fine the relief is. |
+| `pattern` | `stripes`, `spots` or `checker`: a simple picture drawn in `color2` over `color`. Or `hide`, `scales` or `noise`: a grown surface, where `color` is shaded towards `color2` in soft blotches and fine relief catches the light. `hide` and `scales` are both scaled skin; a `hide` is also darker along the back and paler underneath, which follows the back and the underside of a loft. `noise` is the grain of sand, rock or bark. On a `lathe` or a `cone`, `hide` and `noise` are laid flat as seen from above, so ground turned on a lathe shows no rings. `color2` is `#rrggbb`, and a dark colour when left out. `pattern_scale` (0.1 to 50, and 4 when left out) is how many times a simple picture repeats across the surface; on a grown surface it is how fine the relief is. |
 | `roughness`, `metalness` | Each 0 to 1: from glossy to matte, and from plain to metal. |
-| `scenery` | `true` marks the part as the world around the model: a rock, a tree. It is drawn. It is left out of the triangle count, of the framing of the view and of saved files. |
+| `scenery` | `true` marks the part as the world around the model: a rock, a tree. It is drawn. It is left out of the triangle count, of the framing of the view and of saved files. A `lathe` marked as scenery (the ground, a hill) takes shadows and casts none. |
 
 Shapes: `box` (`size` as `[width, height, depth]`), `sphere` (`radius`), `cylinder` (`radius`,
 `height`, and optionally `radius_top`), `cone` and `capsule` (`radius`, `height`), `torus`
@@ -159,8 +160,8 @@ evenly from one key to the next. A part that hangs from a moving part moves with
 Its `events` (up to 24) play sounds: `{ "at", "sound" }` plays the sound with that id that many
 seconds into the animation, and again each time a looping animation comes round.
 
-An animation that moves a part the model does not have, or plays a sound it does not have, is
-refused with the rest of the widget.
+An animation that moves a part the model does not have, plays a sound it does not have, or has
+more than 24 events is refused with the rest of the widget.
 
 ### Sounds and music
 
@@ -193,17 +194,23 @@ Drag to turn the model and scroll to zoom. Under it:
 - **Wireframe** (the triangles the model is made of), **Cartoon** and **Turn** (the model turns
   slowly);
 - **Sound**, which plays each animation's sounds as it moves, and **Music**, when the model has
-  them. Both are off until you switch them on;
+  them. Both are off until you switch them on. Switching Music off stops the music at once; a
+  sound effect that is playing finishes;
 - the number of triangles, parts and animations;
 - **Sounds**, a list of every sound and the music, each with a button to play it and
   **Save WAV**;
-- **Skin image**, which wraps a picture over the model. You pick the picture file from your own
-  computer. It goes over the parts that have a `pattern` and are not scenery, and **Remove skin
-  image** takes it off.
+- **Skin image**, when the model has a part with a `pattern` that is not scenery. You pick a
+  picture (PNG, JPEG or WebP) from your own computer, and it is wrapped over those parts in place
+  of their pattern's colours, in the cartoon look too. **Remove skin image** puts the drawn
+  pattern back.
 
 An AI cannot name, send or fetch a skin image: the widget's data still holds no file and no
-address. The picture is read from the file you chose and kept in memory only. It is not saved
-with the conversation, but it is part of a glTF file or a video exported while it is on.
+address. The picture is read from the file you chose, drawn at no more than 2,048 pixels on its
+longer side, and kept in memory for that card only. It is not sent to any AI and not saved with
+the conversation, but it is part of a glTF file or a video exported while it is on.
+
+Every model card on the page plays through one sound output, so a conversation with many cards
+opens one, not one each.
 
 ### Saving a model
 
@@ -217,9 +224,12 @@ with the conversation, but it is part of a glTF file or a video exported while i
 STL, OBJ and glTF hold the model at rest, in its plain surfaces: not the scenery, not the sky or
 the sea, and not the cartoon outline. Sounds and music are not part of a glTF file.
 
-In the app, a file is saved where you choose in the system's save dialog, and it is written
-whole or not at all. The app saves what a card made only as `.stl`, `.obj`, `.gltf`, `.glb`,
-`.csv`, `.png`, `.wav`, `.webm` or `.mp4`, never over a symbolic link, and up to 1 GiB.
+In the app, a file is saved where you choose in the system's save dialog. It is written whole
+or not at all, and never over a symbolic link. A file whose name ends in `.svg`, `.html`, `.md`,
+`.json` or `.txt` is text and is saved the way the app saves a material, up to 512 KiB: a chart
+saved as SVG goes this way. Everything else is saved as bytes. The app saves bytes only as
+`.stl`, `.obj`, `.gltf`, `.glb`, `.csv`, `.png`, `.wav`, `.webm` or `.mp4`, and up to 1 GiB. In
+a browser, the file is downloaded.
 
 A video shows a looping animation for whole turns of it (about four seconds, or one turn when
 a turn is longer), and one that plays once from its start to its end. The whole video is at

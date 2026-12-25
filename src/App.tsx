@@ -124,7 +124,7 @@ import { RepoDrawer } from "./repo";
 import { BranchesDrawer } from "./branches";
 import { CustomAiForm } from "./customai";
 import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme, demoTour } from "./demo";
-import { IN_SHELL, playDemo } from "./demo-guard.mjs";
+import { IN_SHELL, playDemo, takeDemoReturn } from "./demo-guard.mjs";
 import { DemoDirector } from "./DemoDirector";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { workspaceIsOpen } from "./workspace-state.mjs";
@@ -201,6 +201,8 @@ function loadPrefs(): Prefs {
 // Where the human was before a screen update reloaded the page (read once, at load). It stays
 // saved until this screen confirms it started, so a rolled-back swap still restores it.
 const RESUME = IN_APP ? peekResume(sessionStorage) : null;
+// Back from the demo: the conversation and unsent message that were open when it started.
+const BACK = IN_APP && !RESUME ? takeDemoReturn() : null;
 
 function savePrefs(p: Prefs) {
   try {
@@ -2591,7 +2593,7 @@ export default function App() {
   const [turn, setTurn] = useState<TurnState | null>(null);
   const [activities, setActivities] = useState<Record<string, AgentActivity>>({});
   const draftBox = useRef<DraftHandle>(null);
-  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? "" : demoDraft).trim());
+  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft).trim());
   const setDraft = useCallback((text: string) => draftBox.current?.set(text), []);
   // The reply arrow on a message: addresses its sender (an AI on this computer) and quotes it in
   // the prompt box, keeping whatever was already typed below the quote.
@@ -3371,7 +3373,7 @@ export default function App() {
       void azureSpeechRegion();
       if (IN_APP) void refreshVoicePacks().catch(() => undefined);
       // After a screen update, reopen the conversation the human had open.
-      const first = list.find((c) => c.id === RESUME?.conversation) ?? list[0] ?? (await api.create());
+      const first = list.find((c) => c.id === (RESUME?.conversation ?? BACK?.conversation)) ?? list[0] ?? (await api.create());
       if (!list.length) await refreshList();
       setCurrent(first.id);
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
@@ -6629,7 +6631,7 @@ export default function App() {
           <div className="composer-row">
             <DraftBox
               ref={draftBox}
-              initial={IN_APP ? RESUME?.draft ?? "" : demoDraft}
+              initial={IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft}
               onEmptyChange={setDraftEmpty}
               onSend={() => sendRef.current()}
               onPasteFiles={(files) => attachPastedRef.current(files)}
@@ -7119,7 +7121,8 @@ export default function App() {
                 Save memory
               </button>
             </div>
-            <MemoryInspector conversation={current} agents={members.length ? members : agents} />
+            {/* This panel asks the app directly, so it is left out while the demo plays in the app. */}
+            {!(IN_SHELL && demoTour) && <MemoryInspector conversation={current} agents={members.length ? members : agents} />}
             <div className="section-label">Auto-continue</div>
             <label className="toggle">
               <input type="checkbox" checked={council?.auto_continue ?? true} onChange={(e) => toggleAutoContinue(e.target.checked)} />
@@ -7229,7 +7232,7 @@ export default function App() {
             <p className="muted small">
               Watch Consilium build a 3D T. rex for a video game, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.
             </p>
-            <button type="button" className="btn" onClick={() => { if (IN_SHELL) saveResume(sessionStorage, { conversation: currentRef.current, draft: draftBox.current?.get() ?? "", version: null }); playDemo(); }}>
+            <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "")}>
               ▶ Play the demo
             </button>
             <div className="section-label">Updates</div>

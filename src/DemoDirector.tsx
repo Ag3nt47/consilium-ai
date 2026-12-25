@@ -109,24 +109,29 @@ export function DemoDirector() {
       else { live?.activity(line.sender, "Working", "", "working"); await wait(1.6); }
       live?.next();
       await wait(2.4);
-      document.querySelector(".msg:last-of-type")?.scrollIntoView({ block: "end", behavior: "smooth" });
-      if (beat.pin && !stage()) {
-        const pin = [...document.querySelectorAll<HTMLButtonElement>('.genui-card[data-genui-type="model"] .genui-pin')].pop();
+      if (beat.pin) {
+        // A card that arrives while nothing is pinned pins itself; the model takes that place by its own Pin button.
+        const find = () => [...document.querySelectorAll<HTMLButtonElement>('.msg .genui-card[data-genui-type="model"] .genui-pin')].pop();
+        for (let tries = 0; tries < 20 && !find() && alive.current; tries += 1) await wait(0.3);
+        const pin = find();
         show(pin);
-        await wait(0.5);
+        await wait(0.6);
         pin?.click();
         setRing(null);
         await wait(1.5);
       }
-      for (const step of beat.presses ?? []) {
+      // Where the buttons make sound, or have words of their own, the beat's words are let finish first.
+      if (beat.listen) { const left = beat.voice + 0.5 - (performance.now() - began) / 1000; if (left > 0) await wait(left); }
+      for (const [index, step] of (beat.presses ?? []).entries()) {
         if (!alive.current) return;
+        if (step.say) { mark(`${beat.id}-${index}`); setCaption(step.say); }
         await press(step.press);
-        await wait(step.seconds);
+        await wait(Math.max(step.seconds, (step.voice ?? 0) + 0.3));
       }
       for (const label of beat.point ?? []) { show(button(label)); await wait(1.6); }
       setRing(null);
       // Never ahead of the words: the beat lasts at least as long as they take to say.
-      const left = beat.voice + 0.8 - (performance.now() - began) / 1000;
+      const left = beat.voice + 0.9 - (performance.now() - began) / 1000;
       if (left > 0) await wait(left);
     }
     if (!alive.current) return;

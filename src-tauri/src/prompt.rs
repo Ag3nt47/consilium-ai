@@ -840,7 +840,7 @@ its position; \"offset\" shifts its solid from there. Parts may add \"scale\":[x
 exported). A model may add \"detail\":\"low|medium\", \"shading\":\"flat\", \"ground\":true, \"style\":\"cartoon\", \"camera\":{\"from\":[x,y,z],\
 \"to\":[x,y,z]} and a \"scene\" with \"sky\":[top,horizon] colours, \"sun\":[x,y,z], \"shadows\", \"water\":{\"level\":0}, \"haze\" and \
 \"light\". Up to 12 animations of up to 30 seconds (\"loop\":false plays once); a track sets a part's \"rotation\" or \"position\" by \
-keys [seconds,x,y,z], up to 40 in time order. Up to 16 sounds of up to 4 layers: a \"wave\" (sine|square|sawtooth|triangle|noise) \
+keys [seconds,x,y,z], up to 40 in time order; at most 24 \"events\". Up to 16 sounds of up to 4 layers: a \"wave\" (sine|square|sawtooth|triangle|noise) \
 sliding \"from\" to \"to\" Hz for \"length\" seconds, plus \"start\", \"volume\", \"attack\", \"release\", \"filter\" \
 (lowpass|highpass|bandpass), \"vibrato\". Music loops, up to 6 tracks of notes [beat,note,beats], or of beats for wave \
 kick|snare|hat; map {\"latitude\":27.8,\"longitude\":-81.7,\"zoom\":6,\"label\":\"Florida\"}; \
