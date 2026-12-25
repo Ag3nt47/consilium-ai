@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- Missions: give the council one job, say what must be true at the end, and come back to a report (**Mission**, above the message box). See [docs/MISSIONS.md](docs/MISSIONS.md).
+  - "Done" is checked. An AI names a proof for each condition, a command that succeeded or a file, and Consilium looks for it in its own records. It also looks for tasks still open and, with Auto-run on, runs the project's checks. What is missing is sent back, up to three looks.
+  - The report lists each condition with its proof, files and commits, checks, commands, time and tokens. What rests on the AI's word alone says "not checked".
+  - **Undo** puts back every file the mission changed in a Git project, except files edited since. Your branch, staged changes and stash are never touched. A push, a message or an install cannot be undone.
+  - The AIs are told which commands failed and are not solved, and which were cut off partway, so that neither is simply repeated.
+  - A mission approves nothing and does not turn Auto-run on.
+- **Waiting for you**: one list of every request, command and tool call that waits for your answer in any conversation. Each is answered there exactly as on its own card. With Signal connected, replies to your phone say how much is waiting. See [docs/APPROVAL_INBOX.md](docs/APPROVAL_INBOX.md).
+- Shorter instructions for cloud AIs: the full guide to a feature (cards, 3D, windows and others) is sent only when the conversation calls for it or an AI asks. Instructions for an ordinary request went from 14,337 to 6,606 characters in Chat, 17,624 to 7,695 with Edit access and 22,939 to 10,614 with your own permissions. The approval and safety rules are always sent, and a switch in Settings brings the old way back. See [docs/GUIDES_ON_DEMAND.md](docs/GUIDES_ON_DEMAND.md).
+- App harness: ten more built-in apps, each used without opening a window: FreeCAD, OpenSCAD, ImageMagick, Inkscape, GIMP, MLT, Krita and LibreOffice, which were run on Linux, and After Effects renders and AutoCAD scripts, which were not. Every installed app's command is now listed before any details. If you added your own adapter for one of these apps, delete it or give it another id.
+- In the Netrunner look, request cards no longer cover an open dialog.
+
 ## 0.3.99
 
 - Live replies: an answer is shown while it is being written, marked "writing…", and its finished message takes its place (**Show answers while they are being written**, in Settings → Appearance; on unless turned off). See [docs/LIVE_REPLIES.md](docs/LIVE_REPLIES.md).
