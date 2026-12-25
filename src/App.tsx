@@ -76,6 +76,7 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
+import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
 import { ScorecardButton } from "./Scorecard";
 import { RuleBooks } from "./RuleBooks";
 import { ProcessInventoryView } from "./ProcessInventoryView";
@@ -7102,6 +7103,11 @@ export default function App() {
             <LocalWorkLogSwitch
               on={council?.local_work_log ?? true}
               onSaved={(on) => setCouncil((c) => (c ? { ...c, local_work_log: on } : c))}
+              onError={setError}
+            />
+            <LocalShapedRepliesSwitch
+              on={council?.local_shaped_replies ?? false}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_shaped_replies: on } : c))}
               onError={setError}
             />
             <div className="section-label">Rule books</div>

@@ -50,6 +50,7 @@ mod materials;
 mod mcp;
 mod mcp_client;
 mod handover_log;
+mod local_reply;
 mod local_work_log;
 mod cloud_turn_log;
 mod scorecard;
@@ -686,6 +687,12 @@ fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_work_log(on).map(|_| ())
+}
+
+/// Whether local models are asked for replies in a fixed shape (see `local_reply`).
+#[tauri::command]
+fn set_local_shaped_replies(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_shaped_replies(on).map(|_| ())
 }
 
 /// The local work log for the Local AIs window: the newest turns, and whether it is on.
@@ -3598,6 +3605,7 @@ pub fn run() {
             set_local_mode,
             set_handover_log,
             set_local_work_log,
+            set_local_shaped_replies,
             read_local_work_log,
             clear_local_work_log,
             open_local_work_log_folder,

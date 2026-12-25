@@ -423,6 +423,8 @@ export interface Council {
   handover_log?: boolean;
   /** Every turn a local AI takes is logged on this computer, to review how it did (on unless turned off). */
   local_work_log?: boolean;
+  /** A local model's server is asked to hold its replies to a fixed shape (off unless turned on). */
+  local_shaped_replies?: boolean;
   /** How long each cloud AI's turn took is logged on this computer, for the scorecard (on unless turned off). */
   cloud_turn_log?: boolean;
 }
@@ -1090,6 +1092,7 @@ const appApi = {
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
   setLocalWorkLog: (on: boolean) => invoke<void>("set_local_work_log", { on }),
+  setLocalShapedReplies: (on: boolean) => invoke<void>("set_local_shaped_replies", { on }),
   /** The newest turns local AIs took, from the log kept on this computer. */
   localWorkLog: () => invoke<LocalWorkLogView>("read_local_work_log"),
   /** Deletes that log. Call only after the human confirmed it. */

@@ -3216,6 +3216,11 @@ impl council::Host for RealHost {
         if let Some(w) = workspace.as_deref().filter(|_| !local) {
             live.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
         }
+        // Last, when everything the model is told is known: the shape is left out when any of it
+        // teaches a box the shape has no field for. A review turn answers in its own form.
+        if focused && settings.local_shaped_replies && !reviewing {
+            system = crate::local_reply::with_shape(system, std::env::consts::OS);
+        }
         let handoff = self.store.handoff_path(conv);
         let mut elevated_commands = prompt::elevated_command_grants(&events, agent.id);
         // The Tools page's Install button: one pinned catalog install for the AI it was sent to.
@@ -4225,6 +4230,47 @@ mod tests {
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
         (done.reply.expect("the local model produces a reply"), prompts)
+    }
+
+    /// Off, a local model's request is what it always was. On, its server is asked for the shape,
+    /// the reply arrives as ordinary text with one command box, and that box runs no sooner.
+    #[tokio::test]
+    async fn a_local_reply_in_the_fixed_shape_arrives_as_ordinary_text() {
+        const SHAPED: &str = r#"{"answer":"Reading the pager.","beyond":"","command":"grep -n page_count src/pager.rs","tasks":[]}"#;
+        const PLAIN: &str = "Reading the pager.\n\n```bash\ngrep -n page_count src/pager.rs\n```";
+        let dir = std::env::temp_dir().join(format!("consilium-shaped-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Pager").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], "Fix the off-by-one error in src/pager.rs so the last page is shown").unwrap();
+        let shape = |system: &str| crate::local_reply::shell_of(system);
+
+        assert!(!engine.config.get().local_shaped_replies, "off until the person turns it on");
+        let (_, prompts) = ask_local_model(&engine, &conv, "ShapeA", vec![PLAIN]).await;
+        assert_eq!(shape(&prompts[0].0), None);
+
+        engine.config.set_local_shaped_replies(true).unwrap();
+        let (reply, prompts) = ask_local_model(&engine, &conv, "ShapeB", vec![SHAPED]).await;
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        assert_eq!(shape(&prompts[0].0), Some(shell), "{}", prompts[0].0);
+        assert_eq!(reply.text, PLAIN.replace("```bash", &format!("```{shell}")));
+
+        // The checks on a local model's reply read the same text: a survey is still sent back.
+        let survey = r#"{"answer":"","beyond":"","command":"ls -R","tasks":[]}"#;
+        let (reply, prompts) = ask_local_model(&engine, &conv, "ShapeC", vec![survey, SHAPED]).await;
+        assert_eq!((prompts.len(), reply.text.starts_with("Reading the pager.")), (2, true));
+
+        // An empty reply is asked for again, in plain text.
+        let (reply, prompts) = ask_local_model(&engine, &conv, "ShapeD", vec![r#"{"answer":"","beyond":"","command":"","tasks":[]}"#, PLAIN]).await;
+        assert_eq!(prompts.iter().map(|(system, _)| shape(system)).collect::<Vec<_>>(), [Some(shell), None]);
+        assert!(reply.text.contains("grep -n page_count"));
+
+        // A model that thinks first is asked for plain text.
+        let (_, prompts) = ask_named_local_model(&engine, &conv, "ShapeE", "deepseek-r1", vec![PLAIN]).await;
+        assert_eq!(shape(&prompts[0].0), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The whole way round for an MCP tool: the model is told of the tools of a server the person

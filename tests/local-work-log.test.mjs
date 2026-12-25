@@ -173,3 +173,19 @@ test("the work log is on by default, has its switch and window, and stays on thi
   assert.deepEqual(users, ["apiagent.rs", "cloud_turn_log.rs", "engine.rs", "lib.rs", "scorecard.rs"]);
   assert.ok(!read("src-tauri/src/local_work_log.rs").match(/peer_sync|prompt::|\.send_|send_to/), "the log's own code builds no prompt and sends nothing");
 });
+
+test("the fixed reply shape is off by default, is wired to its switch, and promises only what was checked", () => {
+  const config = read("src-tauri/src/config.rs");
+  assert.match(config, /#\[serde\(default\)\]\s+pub local_shaped_replies: bool,/);
+  assert.match(config, /local_shaped_replies: false,/);
+  assert.match(read("src/api.ts"), /setLocalShapedReplies: .*invoke<void>\("set_local_shaped_replies"/);
+  assert.match(read("src/demo.ts"), /setLocalShapedReplies: async/);
+  assert.match(read("src-tauri/src/lib.rs"), /^\s+set_local_shaped_replies,$/m);
+  assert.match(read("src/App.tsx"), /<LocalShapedRepliesSwitch\s+on=\{council\?\.local_shaped_replies \?\? false\}/);
+  const panel = read("src/LocalShapedReplies.tsx");
+  assert.match(panel, /Off unless you turn it on\./);
+  assert.match(panel, /Commands need the same approval as\s+before\./);
+  // It only writes text: a shaped command goes through the checks a command box goes through.
+  const source = read("src-tauri/src/local_reply.rs");
+  assert.ok(!source.match(/Command::new|spawn\(|runcmd::(run|execute|start)|approve\(/), "the shape runs and approves nothing");
+});

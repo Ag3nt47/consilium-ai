@@ -1123,6 +1123,7 @@ export const demoApi = {
   setLocalMode: async () => undefined,
   setHandoverLog: async () => undefined,
   setLocalWorkLog: async (on: boolean) => { demoLocalWorkLogOn = on; },
+  setLocalShapedReplies: async (_on: boolean) => {},
   localWorkLog: async (): Promise<LocalWorkLogView> => {
     demoLocalWork ??= demoLocalWorkTurns();
     return { on: demoLocalWorkLogOn, kept: demoLocalWork.length, entries: demoLocalWork, detailed: 100 };

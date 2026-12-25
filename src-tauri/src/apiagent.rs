@@ -404,7 +404,10 @@ pub async fn run(
     if provider.local {
         let requested_model = provider.prefer.first().copied().unwrap_or_default();
         if let Some(peer) = crate::peer_model::selected_peer(agent, requested_model)? {
-            return crate::peer_model::run(&peer, agent, requested_model, system, prompt, cancel, timeout).await;
+            let (reply, usage, model) = crate::peer_model::run(&peer, agent, requested_model, system, prompt, cancel, timeout).await?;
+            // The computer that ran the model has turned a shaped reply into text already, unless
+            // its Consilium is older than the shape; text passes through unchanged.
+            return Ok((in_words(name, system, reply), usage, model));
         }
     }
     run_here(agent, name, provider, system, prompt, cancel, timeout, window).await
@@ -422,6 +425,15 @@ pub(crate) async fn run_here(
     // Fit to the host's context and the same reply-token budget sent in its request body.
     // An unknown local window is bounded too: Ollama may otherwise silently drop instructions.
     let generation = provider.local.then(|| LocalGeneration::new(&model, window));
+    // A model that thinks before it answers cannot do that inside the shape, and some servers do
+    // not know the field: both are asked for plain text.
+    let plain;
+    let system = if generation.is_none_or(|generation| generation.reasoning) || crate::local_reply::was_refused(provider.base_url, &model) {
+        plain = crate::local_reply::without_shape(system);
+        plain.as_str()
+    } else {
+        system
+    };
     let (system, prompt) = match generation {
         Some(generation) => fit_to_window_at(system, prompt, generation, CHARS_PER_TOKEN as f64),
         None => (system.to_string(), prompt.to_string()),
@@ -453,10 +465,15 @@ pub(crate) async fn run_here(
                 return Err(e);
             }
             crate::local_work_log::retried(e.lines().next().unwrap_or_default());
+            // Whatever went wrong, the second try is the plain one.
+            if crate::local_reply::shell_of(system).is_some() {
+                crate::local_reply::note_refusal(provider.base_url, &model, &e);
+            }
+            let system = crate::local_reply::without_shape(system);
             let enhanced = if e.ends_with("empty reply") {
                 format!("NOTE FROM CONSILIUM: your last answer to this came back empty (or only hidden reasoning). Reply in plain text now.\n\n{system}")
             } else {
-                system.to_string()
+                system
             };
             // Keep the retry note inside the same input budget, including when the original
             // prompt filled the context window. Its position preserves it if trimming is needed.
@@ -495,6 +512,7 @@ struct LocalGeneration {
     context: usize,
     max_tokens: usize,
     temperature: Option<f64>,
+    reasoning: bool,
 }
 
 impl LocalGeneration {
@@ -512,6 +530,7 @@ impl LocalGeneration {
             context,
             max_tokens: (context / 4).min(if reasoning { 2048 } else { 1024 }),
             temperature: (!reasoning).then_some(0.2),
+            reasoning,
         }
     }
 }
@@ -714,11 +733,20 @@ async fn ask_once(
     if generation.is_none() {
         return Ok((reply, usage));
     }
+    let reply = in_words(name, system, reply);
     let own = without_own_tag(name, &reply);
     if own.is_empty() {
         return Err(format!("{name}: empty reply"));
     }
     Ok((own.to_string(), usage))
+}
+
+/// A reply in the shape these instructions asked for, as the text the rest of the app reads.
+fn in_words(name: &str, system: &str, reply: String) -> String {
+    match crate::local_reply::shell_of(system) {
+        Some(shell) => crate::local_reply::to_text(&reply, shell, &local_stops(name)),
+        None => reply,
+    }
 }
 
 /// A local model sometimes opens its reply with its own transcript tag (`[Phi] The log shows…`),
@@ -778,6 +806,9 @@ fn request_body(name: &str, model: &str, system: &str, prompt: &str, generation:
     let mut body = completion_body(model, system, prompt, generation);
     if generation.is_some() {
         body["stop"] = serde_json::json!(local_stops(name));
+        if crate::local_reply::shell_of(system).is_some() {
+            body["response_format"] = crate::local_reply::response_format();
+        }
     }
     body
 }
@@ -802,6 +833,10 @@ mod tests {
     #[test]
     fn a_local_reply_ends_where_the_model_starts_writing_someone_elses_line() {
         let local = request_body("Qwen Coder", "qwen2.5-coder:7b", "rules", "request", Some(LocalGeneration::new("qwen2.5-coder:7b", Some(4096))));
+        assert!(local.get("response_format").is_none(), "the shape is asked for only when the instructions explain it");
+        let told = crate::local_reply::with_shape("rules".into(), "linux");
+        let shaped = request_body("Qwen Coder", "qwen2.5-coder:7b", &told, "request", Some(LocalGeneration::new("qwen2.5-coder:7b", Some(4096))));
+        assert_eq!(shaped["response_format"]["json_schema"]["schema"]["required"], serde_json::json!(["answer", "beyond", "command", "tasks"]));
         assert_eq!(local["stop"], serde_json::json!(["\n[Human", "\n[Qwen Coder", "\n[Consilium", "\nRan command from "]));
         // An open tag also ends the reply at the tags a linked chat shows: another computer's
         // human or AI, and a message that came in over Signal.
