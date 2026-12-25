@@ -6,6 +6,14 @@ use std::time::{Duration, Instant};
 
 const PAGE_EVENTS: usize = 32;
 const PAGE_BYTES: usize = 512 * 1024;
+
+/// Whether one page of a check can carry a message of `text`, as it is written on the wire.
+/// A page may be `PAGE_BYTES` and 16 KiB more (`Frame::value`); as much again is left here for
+/// the message's ids and the page's own fields.
+pub(super) fn page_carries(text: &str) -> bool {
+    serde_json::to_vec(text).is_ok_and(|json| json.len() + 16 * 1024 <= PAGE_BYTES)
+}
+
 const ATTACHMENT_VERSION: u32 = 1;
 const RECEIPT_LIFETIME: Duration = Duration::from_secs(90);
 
@@ -1383,13 +1391,22 @@ fn receive_with_history(
                 }
                 let mut matches = Vec::new();
                 let mut seen_sources = Vec::new();
+                // AI answers written here that the owner keeps cut, by source, as written here.
+                let mut cut: HashMap<String, String> = HashMap::new();
                 for item in &frame.events {
                     let transport = format!("ev:{node}/{}", item.id);
                     let source = item.source_event.clone().unwrap_or_else(|| transport.clone());
                     let digest = fingerprint(&item.sender, &item.text);
                     let previous = sources.get(&source).or_else(|| sources.get(&transport));
                     let saved = if let Some((previous, saved)) = previous {
-                        if previous != &digest { return Err("chat source identity changed its message".into()); }
+                        if previous != &digest {
+                            // The owner's cut copy of a long answer written here is that answer,
+                            // not a changed message. The whole answer stays in this copy.
+                            if !Sync::cut_by_owner(saved, &item.sender, &item.text) {
+                                return Err("chat source identity changed its message".into());
+                            }
+                            cut.insert(source.clone(), saved.text.clone());
+                        }
                         if let Some(repaired) = repair_page_files(sync, node, &local, saved, item)? {
                             history.push(repaired.clone());
                             last = Some(repaired.clone());
@@ -1442,7 +1459,10 @@ fn receive_with_history(
                 {
                     let mut mirrors = sync.mirrors.lock().unwrap();
                     for (item, source) in frame.events.iter().zip(&seen_sources) {
-                        sync.settle_pending_chat(&mut mirrors, &local, source, &item.sender, &item.text)?;
+                        // What waits here is the answer as written here, so a cut one is settled
+                        // by that text: the owner's copy was checked against it above.
+                        let text = cut.get(source).unwrap_or(&item.text);
+                        sync.settle_pending_chat(&mut mirrors, &local, source, &item.sender, text)?;
                     }
                     mirrors.filed.extend(frame.events.iter().map(|item| format!("ev:{node}/{}", item.id)));
                     mirrors.filed.extend(seen_sources.iter().cloned());
@@ -2498,6 +2518,176 @@ mod tests {
         assert!(restarted.reconciliation.progress.lock().unwrap()
             .get(&(local.clone(), "owner-node".into())).unwrap().verified);
         assert_eq!(system_notes(&restarted).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_ai_answer_too_long_for_the_owner_is_kept_there_cut_and_stops_waiting_here() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let waiting = |sync: &Sync| sync.mirrors.lock().unwrap().chat_pending.get(&local).cloned().unwrap_or_default();
+        let retry = |sync: &Sync| {
+            let ids = waiting(sync);
+            let mut packets = Vec::new();
+            retry_conversation(sync, &local, "owner-node", &conversation, &ids, |packet| { packets.push(packet); true });
+            packets
+        };
+        let verified = |sync: &Sync, conversation: &str, node: &str| sync.reconciliation.progress.lock().unwrap()
+            .get(&(conversation.to_string(), node.to_string())).is_some_and(|receipt| receipt.verified);
+
+        // An AI on the linked computer answers at length. The answer goes to the owner as any
+        // other does: once the window shows it, in one packet that fits one frame.
+        let long = format!("A long answer\n{}", "x".repeat(MAX_TEXT + 1000));
+        let answer = mirror.store.append(&local, "claude", "message", vec![], &long).unwrap();
+        let payload = mirror.outgoing(&answer).expect("the answer is sent to the owner");
+        assert!(PeerPacket::signed("mirror-node", 1, PacketKind::Chat, 1, payload.clone(), &[7; 32]).is_ok());
+        assert_eq!(waiting(&mirror), HashSet::from([answer.id.clone()]));
+
+        // The owner keeps it, cut to what it takes, with a note saying so.
+        let kept = owner.file(&packet("mirror-node", payload), "PC").unwrap().expect("the owner files the answer");
+        assert_eq!(kept.source_event, Some(format!("ev:mirror-node/{}", answer.id)));
+        assert!(kept.text.starts_with("A long answer\nxxx") && kept.text.contains("cut short"));
+        assert!(kept.text.chars().count() < answer.text.chars().count());
+        // Sent again before the owner's next check, it is not filed a second time.
+        let again = retry(&mirror);
+        assert_eq!(again.len(), 1);
+        assert!(owner.file(&packet("mirror-node", again[0].clone()), "PC").unwrap().is_none());
+        owner.store.append(&conversation, "human", "message", vec![], "Thank you").unwrap();
+
+        // The owner's next check settles the answer against the owner's cut copy: it stops
+        // waiting here, the message after it arrives, and both computers call the chat in sync.
+        repair_with(&owner, &mirror, &conversation, |_| true).expect("the check accepts the owner's cut copy");
+        assert!(waiting(&mirror).is_empty());
+        assert!(retry(&mirror).is_empty(), "nothing is sent again");
+        assert!(verified(&mirror, &local, "owner-node"));
+        assert!(verified(&owner, &conversation, "mirror-node"));
+        let texts = |sync: &Sync, conversation: &str| sync.store.load(conversation).unwrap().into_iter()
+            .map(|event| event.text).collect::<Vec<_>>();
+        // This computer keeps its own answer whole, once; the owner keeps the cut one, once.
+        assert_eq!(texts(&mirror, &local), ["Begin", answer.text.as_str(), "Thank you"]);
+        assert_eq!(texts(&owner, &conversation), ["Begin", kept.text.as_str(), "Thank you"]);
+
+        // A restart reads the whole journal again and must not wait for the answer once more.
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        owner.store.append(&conversation, "human", "message", vec![], "One more thing").unwrap();
+        repair_with(&owner, &restarted, &conversation, |_| true).expect("a later check still agrees");
+        assert!(waiting(&restarted).is_empty());
+        assert!(restarted.mirrors.lock().unwrap().chat_uncertain.get(&local).is_none_or(HashSet::is_empty));
+        assert!(restarted.outgoing(&answer).is_none(), "showing it in the window does not send it again");
+        assert!(verified(&restarted, &local, "owner-node"));
+        assert_eq!(restarted.store.load(&local).unwrap().len(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A long AI answer as 0.3.93 writes one: a card whose fence closes only at the very end.
+    fn long_card() -> String {
+        format!("Here is the model.\n```widget\n{{\"title\":\"T. rex\",\"data\":\"{}\"}}\n```", "x".repeat(MAX_TEXT + 1000))
+    }
+
+    fn verified(sync: &Sync, conversation: &str, node: &str) -> bool {
+        sync.reconciliation.progress.lock().unwrap()
+            .get(&(conversation.to_string(), node.to_string())).is_some_and(|receipt| receipt.verified)
+    }
+
+    fn texts(sync: &Sync, conversation: &str) -> Vec<String> {
+        sync.store.load(conversation).unwrap().into_iter().map(|event| event.text).collect()
+    }
+
+    #[test]
+    fn a_long_answer_from_the_owner_is_left_for_its_check_and_arrives_whole() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        assert!(verified(&mirror, &local, "owner-node"));
+
+        // The owner's AI answers with a card longer than one live message may be here.
+        let answer = owner.store.append(&conversation, "claude", "message", vec![], &long_card()).unwrap();
+        let live = owner.outgoing(&answer).unwrap();
+        assert!(mirror.file(&packet("owner-node", live.clone()), "Mac").unwrap().is_none(), "no cut copy is filed");
+        assert_eq!(texts(&mirror, &local), ["Begin"]);
+        assert!(!verified(&mirror, &local, "owner-node"), "this copy is behind until the owner's check");
+        owner.store.append(&conversation, "human", "message", vec![], "Thank you").unwrap();
+
+        // The owner's next check brings the answer whole, with the message after it.
+        repair_with(&owner, &mirror, &conversation, |_| true).expect("the check delivers the answer");
+        assert_eq!(texts(&mirror, &local), ["Begin", answer.text.as_str(), "Thank you"]);
+        assert!(texts(&mirror, &local)[1].ends_with("\n```"), "the card's fence is still closed");
+        assert!(verified(&mirror, &local, "owner-node"));
+        assert!(verified(&owner, &conversation, "mirror-node"));
+        // The live packet delivered again, or late, adds nothing.
+        assert!(mirror.file(&packet("owner-node", live), "Mac").unwrap().is_none());
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_persons_long_message_from_the_owner_is_still_filed_at_once() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+
+        // What a person typed wakes the AIs on this computer, and a check does not: it is not
+        // left to wait, even though the copy filed is cut.
+        let pasted = format!("Read this log\n{}", "x".repeat(MAX_TEXT + 1000));
+        let ask = owner.store.append(&conversation, "human", "message", vec![], &pasted).unwrap();
+        let filed = mirror.file(&packet("owner-node", owner.outgoing(&ask).unwrap()), "Mac").unwrap()
+            .expect("a person's message is filed when it arrives");
+        assert!(filed.text.contains("cut short"));
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_long_answer_among_the_owners_earlier_messages_is_left_for_its_check_and_arrives_whole() {
+        let (root, owner, mirror, checked) = setup();
+        owner.store.append(&checked, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &checked);
+        // A second conversation reaches this computer first as a packet of earlier messages.
+        let conversation = owner.store.create("Models").unwrap().id;
+        owner.store.append(&conversation, "human", "message", vec![], "Build it").unwrap();
+        let answer = owner.store.append(&conversation, "claude", "message", vec![], &long_card()).unwrap();
+        owner.store.append(&conversation, "human", "message", vec![], "Thank you").unwrap();
+        let history = owner.catch_up(&["mirror-node".to_string()]).into_iter()
+            .find(|packet| packet["conversation"] == conversation.as_str()).unwrap();
+        assert_eq!(history["history"].as_array().unwrap().len(), 3);
+        mirror.file(&packet("owner-node", history.clone()), "Mac").unwrap();
+        let local = mirror.mirrors.lock().unwrap().map.get(&format!("owner-node/{conversation}")).unwrap().clone();
+        assert_eq!(texts(&mirror, &local), ["Build it", "Thank you"], "no cut copy, and the message after it is filed");
+
+        repair_with(&owner, &mirror, &conversation, |_| true).expect("the check delivers the answer");
+        let held = texts(&mirror, &local);
+        assert_eq!(held.len(), 3);
+        assert!(held.contains(&answer.text), "the answer is here whole");
+        assert!(verified(&mirror, &local, "owner-node"));
+        assert!(verified(&owner, &conversation, "mirror-node"));
+        // The same packet again adds nothing.
+        mirror.file(&packet("owner-node", history), "Mac").unwrap();
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_message_too_large_for_a_check_page_is_still_filed_cut() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        // No check can bring this one, so leaving it out would lose it altogether.
+        let huge = owner.store.append(&conversation, "claude", "message", vec![], &"x".repeat(PAGE_BYTES + 32 * 1024)).unwrap();
+        let copy = mirror.file(&packet("owner-node", owner.outgoing(&huge).unwrap()), "Mac").unwrap()
+            .expect("the cut copy is filed as before");
+        assert!(copy.text.contains("cut short") && copy.text.chars().count() < MAX_TEXT + 200);
+        // As before, the owner cannot put it in a page, and the copy stays out of sync.
+        let error = repair_with(&owner, &mirror, &conversation, |_| true).unwrap_err();
+        assert!(error.contains("byte limit"), "{error}");
+        assert!(!verified(&mirror, &local, "owner-node"));
+        assert!(!verified(&owner, &conversation, "mirror-node"));
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

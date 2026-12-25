@@ -143,7 +143,7 @@ a body, a neck, a tail). A loft point is `[x, y, z, radius]` for a round section
 | `shading` | `smooth` (the default) or `flat`, which shows each face. |
 | `ground` | `true` draws a grid under the model. |
 | `style` | `realistic` (the default) or `cartoon`: flat bands of light and a dark outline. The card's Cartoon button switches between them whichever was sent. |
-| `scene` | The world around the model. `sky` is two colours, `[top, horizon]`; it also lights the model and shows in what is glossy. `sun` is `[x, y, z]`, the direction from the model to the sun. `shadows` are cast unless it is `false`. `water` is `{ "level", "color" }`: a flat sea at that height. `haze` (0 to 1) fades the distance into the horizon colour, and needs a sky. `light` (0.2 to 3, and 1 when left out) is how bright it is. |
+| `scene` | The world around the model. `sky` is two colours, `[top, horizon]`; it also lights the model and shows in what is glossy. `sun` is `[x, y, z]`, the direction from the model to the sun. `shadows` are cast unless it is `false`. `water` is `{ "level", "color" }`: a flat sea at that height. `haze` (0 to 1) fades the distance into the horizon colour, or into the colour the card is drawn on when there is no sky. `light` (0.2 to 3, and 1 when left out) is how bright it is. |
 | `camera` | `{ "from", "to" }`, each `[x, y, z]`: where the model is first seen from, and the point looked at. Without it the view is framed on the model. |
 
 ### Animations
@@ -195,7 +195,8 @@ Drag to turn the model and scroll to zoom. Under it:
   slowly);
 - **Sound**, which plays each animation's sounds as it moves, and **Music**, when the model has
   them. Both are off until you switch them on. Switching Music off stops the music at once; a
-  sound effect that is playing finishes;
+  sound effect that is playing finishes. A card pinned beside the chat keeps both switches when
+  a newer version of it arrives, for as long as the app is open;
 - the number of triangles, parts and animations;
 - **Sounds**, a list of every sound and the music, each with a button to play it and
   **Save WAV**;

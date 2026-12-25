@@ -6,8 +6,20 @@ import {
 } from "./research.mjs";
 import "./research.css";
 
-/** One id for this run of the app, so an "every start" routine is sent once per start. */
-const START_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+/**
+ * One id for this run of the app, so an "every start" routine is sent once per start. It is kept
+ * for as long as the window lives: the page loads again after a screen-only update and after
+ * the demo, and neither is the app starting.
+ */
+const START_ID = (() => {
+  const fresh = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    const kept = sessionStorage.getItem("consilium.research-start");
+    if (kept) return kept;
+    sessionStorage.setItem("consilium.research-start", fresh);
+  } catch { /* nowhere to keep it: this page load counts as a start */ }
+  return fresh;
+})();
 /** The app settles first: AIs are probed and conversations loaded before anything is sent. */
 const START_DELAY_MS = 8000;
 const BETWEEN_MS = 4000;
@@ -62,6 +74,7 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
   // The tree opens over the button, on whichever side has the room.
   const [alignRight, setAlignRight] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const going = useRef(new Set<string>());
   const live = useRef({ agents, conversations, routines, send });
   live.current = { agents, conversations, routines, send };
   const members = agents.filter((agent) => agent.member);
@@ -77,10 +90,17 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
 
   /** Sends one routine now and records that it ran. A failed send is left to be tried again. */
   const run = useCallback(async (routine: ResearchJob) => {
+    // The minute's check can come round while a routine is still being sent: it is sent once.
+    if (going.current.has(routine.id)) return;
     const to = ableAgents(routine, live.current.agents);
     if (!to.length) throw new Error("none of its AIs can take it now");
-    const event = await live.current.send(routine.conversation, researchMessage(routine, { routine: true }), to);
-    keep(markRun(live.current.routines, routine.id, { today: localDay(), startId: START_ID, now: Date.now(), event: event ?? "" }));
+    going.current.add(routine.id);
+    try {
+      const event = await live.current.send(routine.conversation, researchMessage(routine, { routine: true }), to);
+      keep(markRun(live.current.routines, routine.id, { today: localDay(), startId: START_ID, now: Date.now(), event: event ?? "" }));
+    } finally {
+      going.current.delete(routine.id);
+    }
   }, [keep]);
 
   // Routines that are due are sent by themselves: a little after the app starts, and checked
@@ -97,8 +117,11 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
         const due = dueRoutines(live.current.routines, {
           ...clock(), startId: START_ID, agents: live.current.agents, conversations: live.current.conversations,
         });
-        for (const routine of due) {
+        for (const listed of due) {
           if (stopped) return;
+          // A round takes a while. One paused, deleted or reworded since it began goes as it is now, or not at all.
+          const routine = live.current.routines.find((r) => r.id === listed.id);
+          if (!routine?.enabled || blockedReason(routine, live.current.agents, live.current.conversations)) continue;
           try {
             await run(routine);
           } catch (failure) {
@@ -146,7 +169,8 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
       schedule: routine?.schedule ?? "once",
       at: routine?.at ?? "",
       weekdays: routine?.weekdays ?? false,
-      conversation: routine?.conversation ?? current ?? "",
+      // One whose conversation was deleted moves to the open one, which is the only way to repair it.
+      conversation: (routine && conversations.some((c) => c.id === routine.conversation) ? routine.conversation : current) ?? "",
       editing: Boolean(routine),
     });
   };
@@ -181,8 +205,12 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
           return;
         }
         keep(next.routines);
-        // A new routine starts now; an edited one keeps its own timing.
-        if (!form.editing) await run(job);
+        // A new routine starts now; an edited one keeps its own timing. It is already kept, so
+        // if this first send fails the form now edits it and a second try does not add another.
+        if (!form.editing) {
+          setForm({ ...form, id: job.id, editing: true });
+          await run(job);
+        }
       }
       setForm(null);
       setOpen(false);
@@ -338,7 +366,8 @@ export function ResearchMenu({ agents, conversations, current, workspace, ready,
             aria-labelledby="research-form-title"
             onClick={(event) => event.stopPropagation()}
             onKeyDown={(event) => {
-              if (event.key === "Escape" && !busy) setForm(null);
+              // Escape closes this form only, not whatever is listening behind it.
+              if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!busy) setForm(null); }
             }}
             onSubmit={(event) => {
               event.preventDefault();

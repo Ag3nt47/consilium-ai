@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.3.94
+
+A work log for local AIs (**Local AIs → Work log**): one line per turn a local model takes, with its speed, its thinking where the model gives any, what was sent back or handed over and how it ended, kept on this computer only. And a fix and speed release: twelve defects found by reviewing the newest code (video export, the 3D card, Research routines, the demo), long AI answers between linked computers no longer leave a chat out of sync, and less work while a conversation runs, each change measured. The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.3.93
 
 The 3D model card now carries joints, animations, grown skin, a sky and sea, sound effects and music, with **Export glTF** for Blender, Unreal and Unity and **Export video** up to 4K. **Settings → App and updates → Play the demo** shows the whole of it: a scripted job in which six AIs build an animated T. rex, using the app's real cards and buttons ([how the demo works](docs/DEMO.md)). Research jobs can go to several AIs, wait for a time of day and keep a history. Card exports save in the desktop app again.
@@ -108,6 +112,18 @@ A 3D model card pinned beside the chat, with the conversation continuing in a na
 <p align="center"><img src="docs/media/workspace.png" width="860" alt="The chat on the left with a sortable table card of waypoints from the local AI and Gemini's WORKSPACE line; on the right the Project Workspace holding task-board.html in Preview, its To do, Doing, Blocked and Done columns filled from the live task list"></p>
 
 The task board starter in the Project Workspace, reading the live task list after one click on **Allow**.
+
+### One prompt to an animated 3D T. rex
+
+<p align="center"><a href="docs/media/trex-demo.mp4"><img src="docs/media/trex-demo.gif" width="860" alt="The council builds a T. rex in one conversation: a grey sculpted model turning as a wireframe, then the same model with scaled skin on a tropical island; the card's own video of it roaring and eating on the beach; and the same model drawn as a cartoon after one button"></a></p>
+
+One message asks for a T. rex for a video game that walks, runs, sneaks, attacks, roars and eats. The council answers with cards: a plan, the concept in numbers, a blockout in boxes, the sculpt, seven animations on 27 joints, a scaled hide and an island to stand on, sound effects and a music loop, the game code, and a table of the files. The model stays pinned beside the chat and each new version takes its place.
+
+<p align="center"><img src="docs/media/trex-island.jpg" width="860" alt="A frame of the video the card exported: the T. rex mid-roar on a beach, with palms, rocks, a far volcano and the sea behind it"></p>
+
+Everything the card does there is the app's own work, with nothing downloaded: the skin is grown from scale cells, each sound is a recipe of waves and noise, and **Export glTF**, **Export OBJ**, **Export STL**, **Save WAV** and **Export video** (up to 4K, with the sound) write real files. The exported glTF was opened in Blender 5.3 with its joints and all seven animations; Unreal and Unity have not been tried. The picture above is a frame of the card's own exported video.
+
+What is scripted is the conversation: the demo's six AIs are not asked anything, so it plays the same every time, and the model was written for the demo as card data. [Watch the 47-second cut with sound](docs/media/trex-demo.mp4), or play the whole thing in the app from **Settings → App and updates → Play the demo** ([how the demo works](docs/DEMO.md)). It was recorded here with software graphics; the installed app has not yet played it on a real desktop.
 
 ### Six AIs plan, split and ship an app
 
@@ -154,6 +170,8 @@ The demo needs no desktop app and no model. From a source checkout, run `npm ci`
 | Address | Shows |
 | --- | --- |
 | `?scene=cards&step=1&play=2500` | The recording at the top of this page, one message every 2.5 seconds. Click **Run** on the PowerShell box, turn the 3D model, press **Preview** on the route map. The map card needs the internet |
+| `?demo=trex` | The T. rex demo as the app plays it: an opening card, the build beat by beat with its buttons pressed, and a closing card. Press **Start the demo** so the page may make sound |
+| `?scene=trex&step=13` | The finished T. rex conversation, to try the model card yourself |
 | `?scene=build&step=14` | Six AIs building an app |
 | `?scene=local&step=8` | The local-AI walkthrough |
 | `?scene=rules&step=15` | The rule-book walkthrough |

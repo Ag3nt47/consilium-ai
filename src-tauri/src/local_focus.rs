@@ -484,6 +484,11 @@ impl Focus {
         self
     }
 
+    /// How it works on this request: the mode from Settings, or the one the request named.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
     /// A command box the mode does not allow: in plan mode one that changes, builds or runs
     /// something; in debug mode one that changes a file before anything has been seen to fail.
     fn off_mode(&self, block: &runcmd::Block) -> bool {

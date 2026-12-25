@@ -89,7 +89,8 @@ fn waiting<T>(data: &Path, with: impl FnOnce(&mut Waiting) -> T) -> T {
 }
 
 /// `text` as it may be written: secrets masked, the home folder shortened, and cut to `max`.
-fn clean(text: &str, max: usize) -> String {
+/// The local work log (`local_work_log`) writes its text the same way.
+pub(crate) fn clean(text: &str, max: usize) -> String {
     let mut out = crate::redact::scrub(text.trim());
     for home in ["HOME", "USERPROFILE"].iter().filter_map(|name| std::env::var(name).ok()).filter(|home| home.len() > 3) {
         out = out.replace(&home, "~").replace(&home.replace('\\', "/"), "~");

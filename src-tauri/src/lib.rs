@@ -47,6 +47,7 @@ mod ui_request;
 mod mac_signing;
 mod materials;
 mod handover_log;
+mod local_work_log;
 mod memory;
 mod memory_bank;
 mod scoped_memory;
@@ -675,6 +676,35 @@ fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_handover_log(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_work_log(on).map(|_| ())
+}
+
+/// The local work log for the Local AIs window: the newest turns, and whether it is on.
+#[tauri::command]
+async fn read_local_work_log(state: State<'_, AppState>) -> Result<local_work_log::View, String> {
+    let (data, on) = (state.engine.data.clone(), state.engine.config.get().local_work_log);
+    ui_request::blocking(move || Ok(local_work_log::read(&data, on))).await
+}
+
+/// Deletes the local work log, after the human confirmed it in the Local AIs window.
+#[tauri::command]
+async fn clear_local_work_log(state: State<'_, AppState>) -> Result<(), String> {
+    let data = state.engine.data.clone();
+    ui_request::blocking(move || local_work_log::clear(&data)).await
+}
+
+/// Opens the folder the local work log is in, in the system's file manager.
+#[tauri::command]
+fn open_local_work_log_folder(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let folder = local_work_log::folder(&state.engine.data);
+    // Nothing may have been logged yet; an empty folder still shows where the log will be.
+    std::fs::create_dir_all(&folder).map_err(|e| format!("couldn't make the log's folder: {e}"))?;
+    app.opener().open_path(folder.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2610,9 +2640,11 @@ fn signal_setup_cancel() {
 }
 
 /// Samples host PC CPU and memory pressure (0-100%, green to red).
+/// Reading every process takes tens of milliseconds on a busy computer, and the window asks
+/// every few seconds: it is done off the thread that draws the window.
 #[tauri::command]
-fn system_pressure() -> pressure::SystemPressure {
-    pressure::sample()
+async fn system_pressure() -> Result<pressure::SystemPressure, String> {
+    tokio::task::spawn_blocking(pressure::sample).await.map_err(|error| error.to_string())
 }
 
 /// Reads the cached local System Status process sample without refreshing OS processes.
@@ -3529,6 +3561,10 @@ pub fn run() {
             set_project_memory,
             set_local_mode,
             set_handover_log,
+            set_local_work_log,
+            read_local_work_log,
+            clear_local_work_log,
+            open_local_work_log_folder,
             set_auto_install_updates,
             set_auto_update_agent_clis,
             stress_test_link,

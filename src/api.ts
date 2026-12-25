@@ -7,6 +7,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
 import type { SearchOutcome } from "./conversation-search.mjs";
+import type { LocalWorkTurn } from "./local-work-log.mjs";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
 export interface CatalogTool {
@@ -417,6 +418,19 @@ export interface Council {
   local_mode?: "code" | "plan" | "debug";
   /** Hand-overs from local AIs are logged for fine-tuning offline (off unless turned on). */
   handover_log?: boolean;
+  /** Every turn a local AI takes is logged on this computer, to review how it did (on unless turned off). */
+  local_work_log?: boolean;
+}
+
+/** The local work log, as the Local AIs window is given it. */
+export interface LocalWorkLogView {
+  /** Whether turns are being logged now. */
+  on: boolean;
+  /** Turns in the log; `entries` holds the newest of them. */
+  kept: number;
+  /** Newest first. Only the first `detailed` carry their thinking. */
+  entries: LocalWorkTurn[];
+  detailed: number;
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -1070,6 +1084,13 @@ const appApi = {
   setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
+  setLocalWorkLog: (on: boolean) => invoke<void>("set_local_work_log", { on }),
+  /** The newest turns local AIs took, from the log kept on this computer. */
+  localWorkLog: () => invoke<LocalWorkLogView>("read_local_work_log"),
+  /** Deletes that log. Call only after the human confirmed it. */
+  clearLocalWorkLog: () => invoke<void>("clear_local_work_log"),
+  /** Opens the folder the log is in, in the system's file manager. */
+  openLocalWorkLogFolder: () => invoke<void>("open_local_work_log_folder"),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   setAutoUpdateAgentClis: (on: boolean) => invoke<void>("set_auto_update_agent_clis", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */

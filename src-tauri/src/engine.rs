@@ -3131,6 +3131,19 @@ impl council::Host for RealHost {
             workspace.as_deref().filter(|_| settings.project_memory), agent.id, memory_query,
             if local { 900 } else { 2_800 }));
         live.push_str(&crate::voice_packs::agent_context(agent.id));
+        // One line in the local work log for this turn, when the person has the log on. Without
+        // a request worked out for it, the newest message from the human is what it answers.
+        let mut work_log = if local && settings.local_work_log {
+            crate::local_work_log::Recorder::start(&self.data, crate::local_work_log::Start {
+                conversation: conv,
+                agent,
+                model: handover_model.as_deref(),
+                mode: focus.as_ref().map(crate::local_focus::Focus::mode),
+                asked: focus.as_ref().map_or(memory_query, |focus| focus.task.as_str()),
+            })
+        } else {
+            crate::local_work_log::Recorder::off()
+        };
         // Local models and other chat-API AIs have no tools: they code through command boxes.
         // The focused local instructions already say how, in fewer words.
         if agents::is_api(agents::effective_kind(agent)) && !focused {
@@ -3350,6 +3363,7 @@ checking what it would remove (list the folder first), so everything else still 
                 },
                 None => None,
             };
+            work_log.window(local_window);
             let brief = focus.as_ref().map(crate::local_focus::Focus::brief).unwrap_or_default();
             let transcript = if local {
                 // The live status and the focus brief share the local context window, so budget for them too.
@@ -3372,7 +3386,8 @@ checking what it would remove (list the folder first), so everything else still 
                 prompt::transcript(&events, agent.id)
             };
             let transcript = prompt::with_focus(prompt::with_live_status(transcript, &live), &brief);
-            let reply = agents::run_with_files_observed(
+            let system_chars = system.chars().count();
+            let reply = work_log.ask(system_chars + transcript.chars().count(), agents::run_with_files_observed(
                 agent,
                 access,
                 ws_path.as_deref(),
@@ -3384,7 +3399,7 @@ checking what it would remove (list the folder first), so everything else still 
                 elevated_commands.clone(),
                 chosen_model.as_deref(),
                 local_window,
-            )
+            ))
             .await
             .map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
             // A local model's reply that left the request goes back to it once, with the reason;
@@ -3392,6 +3407,7 @@ checking what it would remove (list the folder first), so everything else still 
             let reply = match (focus.as_ref(), reply) {
                 (Some(focus), Ok(first)) => match focus.review(&first.text) {
                     Some(drift) => {
+                        work_log.sent_back(&drift);
                         activity(agents::ActivitySignal {
                             kind: "thinking".into(),
                             label: format!("Refocusing {}", agent.name),
@@ -3399,7 +3415,7 @@ checking what it would remove (list the folder first), so everything else still 
                             progress: None,
                         });
                         let again = format!("{transcript}{}", drift.correction());
-                        let second = agents::run_with_files_observed(
+                        let second = work_log.ask(system_chars + again.chars().count(), agents::run_with_files_observed(
                             agent,
                             access,
                             ws_path.as_deref(),
@@ -3411,9 +3427,11 @@ checking what it would remove (list the folder first), so everything else still 
                             elevated_commands.clone(),
                             chosen_model.as_deref(),
                             local_window,
-                        )
+                        ))
                         .await;
-                        focus.settle(first, second)
+                        let settled = focus.settle(first, second);
+                        work_log.settled(&settled);
+                        settled
                     }
                     None => Ok(first),
                 },
@@ -3439,6 +3457,7 @@ checking what it would remove (list the folder first), so everything else still 
                         Err(stopped) => Err(stopped),
                         Ok(crate::work_check::Verdict::Nothing) => Ok(first),
                         Ok(passed @ crate::work_check::Verdict::Passed { .. }) => {
+                            work_log.checked(None);
                             let mut first = first;
                             if let Some(note) = crate::work_check::passed_note(&passed) {
                                 first.text = format!("{}\n\n{note}", first.text.trim_end());
@@ -3448,6 +3467,7 @@ checking what it would remove (list the folder first), so everything else still 
                         Ok(crate::work_check::Verdict::Failed { check, evidence }) => {
                             let note = crate::work_check::failed_note(&check, &evidence);
                             let times = focus.check_failures(&check) + 1;
+                            work_log.checked(Some((&check, times)));
                             if times >= crate::local_focus::RETRY_CAP {
                                 let mut first = first;
                                 first.text = format!(
@@ -3467,7 +3487,7 @@ checking what it would remove (list the folder first), so everything else still 
                                     "{transcript}{}",
                                     crate::work_check::correction(&check, &evidence, times + 1 >= crate::local_focus::RETRY_CAP)
                                 );
-                                let second = agents::run_with_files_observed(
+                                let second = work_log.ask(system_chars + again.chars().count(), agents::run_with_files_observed(
                                     agent,
                                     access,
                                     ws_path.as_deref(),
@@ -3479,11 +3499,13 @@ checking what it would remove (list the folder first), so everything else still 
                                     elevated_commands,
                                     chosen_model.as_deref(),
                                     local_window,
-                                )
+                                ))
                                 .await;
+                                let settled = focus.settle(first.clone(), second);
+                                work_log.settled(&settled);
                                 // The fix the model answers with is posted under the note; with
                                 // no second answer, its report stands with "done" held back.
-                                focus.settle(first.clone(), second).map(|mut fixed| {
+                                settled.map(|mut fixed| {
                                     let fixed_text = if fixed.text == first.text { String::new() } else { fixed.text.trim().to_string() };
                                     fixed.text = if fixed_text.is_empty() {
                                         format!("{}\n\n{note}", crate::work_check::hold_done(first.text.trim_end()))
@@ -3505,6 +3527,7 @@ checking what it would remove (list the folder first), so everything else still 
                     let board = crate::tasks::load(workload_host.store.dir(), &workload_host.conversation);
                     let cloud = workload_host.cloud_helper(members, &|a| agents::installed(a));
                     if let Some(text) = crate::local_focus::hand_over(&reply.text, agent.id, &board, cloud.as_deref(), continuing) {
+                        work_log.handed_over(cloud.as_deref(), &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default());
                         if let Some(request) = handover_request.as_deref() {
                             crate::handover_log::record(&data, &crate::handover_log::Handover {
                                 conversation: &workload_host.conversation,
@@ -3543,22 +3566,27 @@ checking what it would remove (list the folder first), so everything else still 
                 if let Some((text, count)) = crate::local_focus::hold_local_command_batch(local, &answer.text) {
                     answer.text = text;
                     held.push(format!("Consilium held all {count} shell command boxes from {}. Retry the assigned task with exactly one verified command box, then wait for its receipt.", agent.name));
+                    work_log.held("command_batch", held.last().map_or("", String::as_str));
                 }
                 if let Some((text, count)) = crate::local_focus::hold_bare_local_requests(local, &answer.text) {
                     answer.text = text;
                     held.push(format!("Consilium held {count} REQUEST(s) from {} that name no task number or `quoted` command. Name the #task and the exact action, or reply IDLE.", agent.name));
+                    work_log.held("bare_request", held.last().map_or("", String::as_str));
                 }
                 if let Some((text, count)) = crate::local_focus::hold_decided_local_requests(local, &answer.text, &events) {
                     answer.text = text;
                     held.push(format!("Consilium held {count} REQUEST(s) from {} that repeat a question already asked or answered in this chat.", agent.name));
+                    work_log.held("decided_request", held.last().map_or("", String::as_str));
                 }
                 if let Some((text, count)) = crate::local_focus::hold_local_protocol_boxes(local, &answer.text) {
                     answer.text = text;
                     held.push(format!("Consilium held {count} non-command shell box(es) from {}. Use shell syntax for commands and report task results in prose after verifying evidence.", agent.name));
+                    work_log.held("protocol_box", held.last().map_or("", String::as_str));
                 }
                 if let Some((text, count)) = crate::local_focus::hold_local_denied_commands(local, &answer.text, &events, agent.id) {
                     answer.text = text;
                     held.push(format!("Consilium held {count} repeated denied command box(es) from {}. Use the denial evidence, continue only the assigned work, or report the remaining blocker.", agent.name));
+                    work_log.held("denied_command", held.last().map_or("", String::as_str));
                 }
                 if !held.is_empty() {
                     if answer.text.trim().is_empty() { answer.text = "[Consilium held invalid commands or requests.]".into(); }
@@ -3573,6 +3601,8 @@ checking what it would remove (list the folder first), so everything else still 
             if let Some(model) = reply.as_ref().ok().and_then(|r| r.model.as_deref()) {
                 record_model(&data, agent.id, model);
             }
+            // Last, when nothing more changes the reply; a line that cannot be written is dropped.
+            work_log.finish(&reply);
             Ok(council::CompletedReply {
                 reply,
                 workload: Some(workload),
@@ -4158,6 +4188,157 @@ mod tests {
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
         (done.reply.expect("the local model produces a reply"), prompts)
+    }
+
+    /// A local model server in trouble: it answers every chat request with an error, or
+    /// (`hangs`) takes the request and never answers it.
+    async fn troubled_local_model(hangs: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let chat = String::from_utf8_lossy(&buf[..n]).starts_with("POST");
+                    if chat && hangs {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        return;
+                    }
+                    let (status, answer) = if chat {
+                        ("500 Internal Server Error", r#"{"error":{"message":"the model crashed\nwhile loading its weights"}}"#)
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        base_url
+    }
+
+    #[tokio::test]
+    async fn a_local_models_turn_is_logged_with_its_thinking_and_the_switch_stops_it() {
+        use crate::local_work_log::{Entry, HandedTo, Outcome};
+        const TASK: &str = "Fix the off-by-one error in src/pager.rs so the last page is shown";
+        let dir = std::env::temp_dir().join(format!("consilium-local-work-turn-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Pager").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        engine.store.append(&conv, "human", "message", vec![], TASK).unwrap();
+        let log = crate::local_work_log::path(&engine.data);
+        let logged = || -> Vec<Entry> {
+            std::fs::read_to_string(&log).unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+        };
+
+        // On without being asked for. The reasoning the model wrote is kept in the log and is
+        // still left out of the chat.
+        let search = "```bash\ngrep -n page_count src/pager.rs\n```";
+        let thinking_search: &'static str = Box::leak(format!("<think>The request names src/pager.rs, so search there first.</think>{search}").into_boxed_str());
+        let (reply, prompts) = ask_local_model(&engine, &conv, "WorkA", vec![thinking_search]).await;
+        assert_eq!(reply.text, search);
+        let lines = logged();
+        assert_eq!(lines.len(), 1);
+        // With `--nocapture`, what one line of the log looks like.
+        println!("EXAMPLE LINE: {}", std::fs::read_to_string(&log).unwrap().trim());
+        let first = &lines[0];
+        assert_eq!((first.conversation.as_str(), first.agent.as_str(), first.model.as_str()), (conv.as_str(), "WorkA", "qwen-test"));
+        assert_eq!((first.mode, first.asked.as_str()), (Some(crate::local_focus::Mode::Code), TASK));
+        assert_eq!(first.thinking.as_deref(), Some("The request names src/pager.rs, so search there first."));
+        // The size is the request as it went out; the scripted server says 100 and 10 tokens.
+        let sent = (prompts[0].0.chars().count() + prompts[0].1.chars().count()) as u64;
+        assert_eq!((first.request_chars, first.request_cut, first.window_tokens), (sent, false, Some(32768)));
+        assert_eq!((first.prompt_tokens, first.reply_tokens, first.requests, first.retries), (Some(100), Some(10), 1, 0));
+        assert_eq!((first.command_boxes, first.boxes_posted, first.corrections.len(), first.steps.len()), (1, 1, 0, 0));
+        assert_eq!((first.outcome, first.handover.clone(), first.error.clone(), first.replied.as_str()), (Outcome::Answered, None, None, search));
+        assert_eq!((first.first_token_ms, first.speed_from.as_deref()), (None, Some("wall_clock")));
+        // No prompt is written: the instructions the model was sent are nowhere in the line.
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("WORKING ON THE PROJECT"));
+
+        // Sent back once: both requests, the reason, and the thinking of both tries.
+        let (_, prompts) = ask_local_model(&engine, &conv, "WorkB", vec!["<think>Look at everything.</think>```bash\nls -R\n```", thinking_search]).await;
+        assert_eq!(prompts.len(), 2);
+        let second = &logged()[1];
+        assert_eq!((second.requests, second.reply_tokens, second.prompt_tokens), (2, Some(20), Some(100)));
+        assert_eq!(second.corrections, ["survey"]);
+        assert_eq!(second.steps, ["Sent back: It started reading the whole project; narrowing it"]);
+        assert_eq!(second.thinking.as_deref(), Some("Look at everything.\n\nThe request names src/pager.rs, so search there first."));
+        assert_eq!((second.outcome, second.command_boxes, second.boxes_posted), (Outcome::Answered, 1, 1));
+
+        // Still off the request after the second try: the command is held, and the log says why.
+        let (reply, _) = ask_local_model(&engine, &conv, "WorkC", vec!["```bash\nls -R\n```", "```bash\nfind . -type f\n```"]).await;
+        let third = &logged()[2];
+        assert_eq!(third.corrections, ["survey", "held"]);
+        assert!(third.steps[1].starts_with("[Consilium focus] 1 command above was not run: it lists or reads far more of the project"), "{:?}", third.steps);
+        assert_eq!((third.command_boxes, third.boxes_posted, third.thinking.clone()), (1, 0, None));
+        assert!(reply.text.starts_with("```text\nfind . -type f\n```") && third.replied.starts_with("```text\nfind . -type f\n```"), "{}", third.replied);
+
+        // Beyond it: handed over, with the reason and who took it.
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec!["workd".into()], 1));
+        let helper = host.cloud_helper(&engine.config.get().members, &|a| agents::installed(a));
+        ask_local_model(&engine, &conv, "WorkD", vec!["BEYOND: needs the internet to download the font files"]).await;
+        let fourth = &logged()[3];
+        assert_eq!(fourth.outcome, Outcome::HandedOver);
+        assert_eq!(fourth.handover, Some(HandedTo { to: helper, reason: "needs the internet to download the font files".into() }));
+
+        // A server that fails is asked once more, and the turn ends in the error's first line.
+        let broken = crate::customai::test_agent(crate::customai::CustomAi {
+            id: "worke".into(), name: "WorkE".into(), base_url: troubled_local_model(false).await, model: "qwen-test".into(),
+            local: true, host: None, launcher: None,
+        });
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec![broken.id.into()], 1));
+        let done = council::Host::ask(&host, broken, 1, 1, engine.store.load(&conv).unwrap(), CancellationToken::new()).await.unwrap();
+        assert!(done.reply.is_err(), "a log line never turns a failure into an answer");
+        let fifth = &logged()[4];
+        assert_eq!((fifth.outcome, fifth.requests, fifth.retries), (Outcome::Error, 2, 1));
+        assert_eq!(fifth.error.as_deref(), Some("WorkE: request failed (HTTP 500 Internal Server Error): the model crashed"));
+        assert_eq!(fifth.steps, ["Asked again: WorkE: request failed (HTTP 500 Internal Server Error): the model crashed"]);
+        assert_eq!((fifth.reply_tokens, fifth.tokens_per_second, fifth.window_tokens), (None, None, None));
+
+        // Stopped by the person while the model was working.
+        let slow = crate::customai::test_agent(crate::customai::CustomAi {
+            id: "workf".into(), name: "WorkF".into(), base_url: troubled_local_model(true).await, model: "qwen-test".into(),
+            local: true, host: None, launcher: None,
+        });
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec![slow.id.into()], 1));
+        let stop = CancellationToken::new();
+        let pressed = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            pressed.cancel();
+        });
+        let done = council::Host::ask(&host, slow, 1, 1, engine.store.load(&conv).unwrap(), stop).await;
+        assert!(matches!(done.map(|done| done.reply), Ok(Err(ref error)) if error == "stopped"));
+        let sixth = &logged()[5];
+        assert_eq!((sixth.outcome, sixth.requests, sixth.error.clone()), (Outcome::Stopped, 1, None));
+
+        // A request in another mode says so.
+        engine.store.append(&conv, "human", "message", vec![], "/plan How should the pager be changed so the last page is shown?").unwrap();
+        ask_local_model(&engine, &conv, "WorkG", vec!["Change the loop bound in src/pager.rs, then run the pager test."]).await;
+        assert_eq!(logged()[6].mode, Some(crate::local_focus::Mode::Plan));
+
+        // The window reads the same lines, newest first.
+        let view = crate::local_work_log::read(&engine.data, engine.config.get().local_work_log);
+        assert!(view.on && view.kept == 7 && view.entries[0].agent == "WorkG" && view.entries[6].agent == "WorkA");
+
+        // Switched off, nothing is written; switched on again, it is.
+        engine.config.set_local_work_log(false).unwrap();
+        ask_local_model(&engine, &conv, "WorkH", vec!["Change the loop bound."]).await;
+        assert_eq!(logged().len(), 7);
+        assert!(!crate::local_work_log::read(&engine.data, engine.config.get().local_work_log).on);
+        engine.config.set_local_work_log(true).unwrap();
+        ask_local_model(&engine, &conv, "WorkI", vec!["Change the loop bound."]).await;
+        assert_eq!(logged().len(), 8);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A command box of `who` that ran and succeeded, as the conversation records it.
