@@ -22,6 +22,7 @@ import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search
 import type { ScorecardFacts, ScorecardReport } from "./scorecard-figures.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { TREX_PROMPT, TREX_TASKS, TREX_TITLE, trexScript } from "./demo-trex-script.ts";
+import type { Mission, MissionReport, MissionUndone } from "./mission.mjs";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -964,6 +965,15 @@ const demoMcpCall = (eventId: string, index: number): McpCallView => ({
   status: demoMcpCalls.get(`${eventId}#${index}`) ?? "waiting", server: "", tool: "", arguments: "", description: "", problem: null,
 });
 
+// Sample data: no council works in the demo, so a mission ends only when it is stopped.
+const demoMissions: Mission[] = [];
+const demoMissionReport = (mission: Mission): MissionReport => ({
+  by: null, took_ms: Date.now() - mission.started, tokens: 48_200,
+  conditions: mission.done_when.map((text) => ({ text, proof: { kind: "missing", why: "no proof was given" } })),
+  files: 1, added: 42, removed: 0, changes: [{ path: "site/index.html", how: "added", added: 42, removed: 0 }], commits: [],
+  checks: "not run, because the mission was stopped", commands: 3, commands_failed: 1, gaps: [],
+});
+
 export const demoApi = {
   modulesCatalog: async () => ({
     directory: "~/Library/Application Support/io.github.ag3nt47.consilium/modules",
@@ -1041,6 +1051,25 @@ export const demoApi = {
   pauseMeaningIndex: async (paused: boolean) => { demoMeaning.paused = paused; },
   deleteMeaningIndex: async () => { Object.assign(demoMeaning, { on: false, indexed: 0 }); },
   searchByMeaning: async (query: string) => demoSearchByMeaning(query),
+  missions: async () => [...demoMissions].reverse(),
+  startMission: async (_id: string, goal: string, doneWhen: string[]) => {
+    const mission: Mission = {
+      id: `demo-mission-${demoMissions.length + 1}`, goal, done_when: doneWhen.length ? doneWhen : ["The goal is met"], state: "working",
+      started: Date.now(), ended: null, tries: 0, report: null, undone: null, can_undo: false, no_undo: null,
+    };
+    demoMissions.push(mission);
+    return mission;
+  },
+  stopMission: async () => {
+    const mission = demoMissions.find((item) => item.state === "working");
+    if (mission) Object.assign(mission, { state: "stopped", ended: Date.now(), report: demoMissionReport(mission), can_undo: true });
+  },
+  undoMission: async (_id: string, id: string) => {
+    const undone: MissionUndone = { restored: ["site/index.html"], kept: [] };
+    const mission = demoMissions.find((item) => item.id === id);
+    if (mission) Object.assign(mission, { undone, can_undo: false });
+    return undone;
+  },
   waitingApprovals: async () => {
     const said = [...loadedEvents, ...liveSaid];
     const answered = said.filter((event) => event.sender === "human").map((event) => event.text);

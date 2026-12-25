@@ -1527,6 +1527,10 @@ impl Engine {
             }
             return;
         }
+        // A claim that the mission is done is looked at before anyone is given another round.
+        if self.review_mission(conv) {
+            return;
+        }
         let config = self.config.get();
         // An exact owner-authorized review can finish in a mirror with its own Auto-run off.
         // This path never enables the mirror's general automatic rounds or command boxes.
@@ -2596,6 +2600,16 @@ don't repeat changes that are already made.",
         Ok(e)
     }
 
+    /// Runs `work` beside the conversations, wherever this engine's own rounds run.
+    pub(crate) fn background(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        (self.spawn)(Box::pin(work));
+    }
+
+    /// A note of Consilium's that starts a round with `targets`, if nobody is answering.
+    pub(crate) fn hand_back(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>) -> Result<Event, String> {
+        self.note_for_targets(conversation, text, targets)
+    }
+
     /// Auto-approval notes are durable decision receipts. Take the conversation's turn lease
     /// before appending one, so another process cannot accept the same request or strand it
     /// behind a turn that starts between the idle probe and the note.
@@ -3151,6 +3165,7 @@ impl council::Host for RealHost {
         } else {
             prompt::system_with(agent.id, answer, rounds, &ctx, &guides)
         };
+        system.push_str(&crate::mission::guidance(&self.data, conv, &events));
         // Small local contexts retain the start of the system prompt if it must be shortened.
         // Keep the enabled rule books immediately after the identity, ahead of optional project
         // context, tool guidance, memory and skill indexes. Cloud ordering stays as before.
@@ -4057,6 +4072,10 @@ or run commands. Reply with exactly the word OK and nothing else.";
 #[cfg(test)]
 #[path = "engine_watch_tail_tests.rs"]
 mod watch_tail_tests;
+
+#[cfg(test)]
+#[path = "engine_mission_tests.rs"]
+mod mission_tests;
 
 #[cfg(test)]
 mod tests {

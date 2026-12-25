@@ -76,6 +76,8 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
+import { MissionPanel, useMissions } from "./MissionPanel";
+import { missionStatus } from "./mission.mjs";
 import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
 import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
 import { GuidesSwitch } from "./GuidesSwitch";
@@ -2711,6 +2713,9 @@ export default function App() {
   const [showSearch, setShowSearch] = useState(false);
   const [showInbox, setShowInbox] = useState(false);
   const inbox = useWaitingApprovals();
+  const [showMission, setShowMission] = useState(false);
+  const mission = useMissions(current);
+  const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
   const [speakingName, setSpeakingName] = useState<string | null>(null);
@@ -3970,6 +3975,7 @@ export default function App() {
     window.addEventListener("pointerup", stop, { once: true });
   };
   const busy = turn?.state === "running" && turn.conversation === current;
+  const runningMission = mission.missions.find((item) => item.state === "working");
   // Every AI answers at the same time, so several can be thinking at once.
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
   const progressPeers = linkStatus?.enabled ? linkStatus.peers : [];
@@ -5562,6 +5568,7 @@ export default function App() {
   const paletteCommands = useMemo(() => [
     { id: "new-conv", name: "New Conversation", hint: "Start a fresh topic", run: () => { newConversation(); } },
     { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
+    { id: "mission", name: "Mission", hint: "Give the council one job, with a checked end, a report and undo", run: () => { if (current) setShowMission(true); } },
     { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
     { id: "branches", name: "AI Branches & Worktrees", hint: "Review, merge or discard isolated copies made by Full-capacity AIs", run: () => setBranchesOpen(true) },
@@ -6521,6 +6528,12 @@ export default function App() {
                 title={totalUnanswered ? `Scroll to the next request or command waiting for you in the chat (${totalUnanswered} waiting); press again for the one after` : "No unanswered requests"}
               >
                 Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
+              </button>
+            )}
+            {current && (
+              <button type="button" className={`btn small-btn mission-open${runningMission ? " on" : ""}`} onClick={() => setShowMission(true)}
+                title={runningMission ? runningMission.goal : "Give the council one job and come back to a report of what is proved and what is not"}>
+                {runningMission ? `Mission: ${missionStatus(runningMission, { busy, waiting: waitingHere }).text}` : "Mission"}
               </button>
             )}
             <ResearchMenu
@@ -8016,6 +8029,11 @@ export default function App() {
       {showInbox && (
         <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}
           onShow={(conversation, event) => { setShowInbox(false); openSearchResult(conversation, event); }} onClose={() => setShowInbox(false)} />
+      )}
+      {showMission && current && (
+        <MissionPanel key={current} conversation={current} missions={mission.missions} failed={mission.failed} agents={agents}
+          targets={composerTargets().to} workspace={meta?.workspace ?? null} autoRun={autoRunOn} busy={busy} waiting={waitingHere}
+          onRefresh={mission.refresh} onWaiting={() => { setShowMission(false); inbox.refresh(); setShowInbox(true); }} onClose={() => setShowMission(false)} />
       )}
       {showSearch && (
         <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />

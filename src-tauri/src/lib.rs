@@ -100,7 +100,9 @@ mod restart;
 mod repo;
 mod runcmd;
 mod search;
+mod mission;
 mod redact;
+mod restore;
 mod resume;
 mod rulebooks;
 mod setup;
@@ -1013,6 +1015,37 @@ async fn search_conversations(state: State<'_, AppState>, query: String) -> Resu
     ui_request::blocking(move || Ok(search::search(&engine.store, &query))).await
 }
 
+/// This conversation's missions, newest first.
+#[tauri::command]
+async fn missions(state: State<'_, AppState>, id: String) -> Result<Vec<mission::View>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        // A claim that was being checked when Consilium closed is looked at now.
+        if !engine.busy(&id) {
+            engine.review_mission(&id);
+        }
+        mission::list(&engine.data, &id)
+    }).await
+}
+
+#[tauri::command]
+async fn start_mission(state: State<'_, AppState>, id: String, goal: String, done_when: Vec<String>, targets: Vec<String>) -> Result<mission::View, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.start_mission(&id, &goal, &done_when, targets)).await
+}
+
+#[tauri::command]
+async fn stop_mission(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.engine.stop_mission(&id).await
+}
+
+/// Puts back the files one ended mission changed.
+#[tauri::command]
+async fn undo_mission(state: State<'_, AppState>, id: String, mission: String) -> Result<restore::Undone, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.undo_mission(&id, &mission)).await
+}
+
 /// Everything that waits for the person, in every conversation on this computer.
 #[tauri::command]
 async fn waiting_approvals(state: State<'_, AppState>) -> Result<approvals::Waiting, String> {
@@ -1051,6 +1084,9 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
         }
         let deleted = engine.store.delete(&id);
         project_workspace::revoke_conversation(&id);
+        if deleted.is_ok() {
+            mission::forget(&engine.data, &id);
+        }
         deleted
     }).await
 }
@@ -3583,6 +3619,10 @@ pub fn run() {
             list_conversations,
             search_conversations,
             waiting_approvals,
+            missions,
+            start_mission,
+            stop_mission,
+            undo_mission,
             new_conversation,
             load_conversation,
             token_usage_report,

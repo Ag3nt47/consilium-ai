@@ -1,4 +1,5 @@
 import type { WaitingApprovals } from "./approval-inbox.mjs";
+import type { Mission, MissionUndone } from "./mission.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
@@ -1090,6 +1091,12 @@ const appApi = {
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
   /** Everything waiting for the person, in every conversation on this computer. */
   waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
+  /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
+  missions: (id: string) => invoke<Mission[]>("missions", { id }),
+  startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),
+  stopMission: (id: string) => invoke<void>("stop_mission", { id }),
+  /** Puts back the files an ended mission changed, except those edited since. */
+  undoMission: (id: string, mission: string) => invoke<MissionUndone>("undo_mission", { id, mission }),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
   /** Opens the native window picker for a stored action. Approval is made in the picker. */
   runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
