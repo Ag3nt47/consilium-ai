@@ -816,6 +816,9 @@ fn release_download_client(read_timeout: Duration) -> Result<reqwest::Client, St
         .map_err(|e| format!("HTTP client error: {e}"))
 }
 
+/// Several times the largest installer there has been; its checksum is known only at the end.
+const MAX_INSTALLER: usize = 512 * 1024 * 1024;
+
 async fn stage_from_url_inner(data: &Path, version: &str, url: &str, want: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let client = release_download_client(Duration::from_secs(45))?;
@@ -823,7 +826,7 @@ async fn stage_from_url_inner(data: &Path, version: &str, url: &str, want: &str)
     if !resp.status().is_success() {
         return Err(format!("download returned HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("read failed: {e}"))?;
+    let bytes = crate::web_answer::bytes(resp, MAX_INSTALLER).await.map_err(|why| format!("read failed: {why}"))?;
     let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if got != want {
         return Err("the downloaded update didn't match GitHub's checksum, so it was thrown away".into());
