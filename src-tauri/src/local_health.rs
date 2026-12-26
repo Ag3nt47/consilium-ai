@@ -410,14 +410,14 @@ pub async fn examine(entry: &CustomAi, data: &Path, ask: bool) -> Findings {
     if !entry.model.is_empty() {
         body["model"] = entry.model.clone().into();
     }
-    let answer = client.post(format!("{base}/chat/completions")).timeout(TEST_TIMEOUT).json(&body).send().await;
+    let answer = crate::ollama_window::request(&client, &base, &body).timeout(TEST_TIMEOUT).send().await;
     found.test = Some(match answer {
         Err(error) if error.is_timeout() => Err(format!("it timed out after {} s", TEST_TIMEOUT.as_secs())),
         Err(error) => Err(error.without_url().to_string()),
         Ok(response) => {
             let status = response.status();
             // A test answer that broke off is a failed test; what it says then is why.
-            let text = crate::web_answer::refusal(response).await;
+            let text = crate::ollama_window::completion(crate::web_answer::refusal(response).await);
             let said = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
                 .and_then(|value| value["choices"][0]["message"].as_object().cloned())

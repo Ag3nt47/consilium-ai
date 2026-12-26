@@ -966,7 +966,7 @@ pub async fn confirm(entry: &CustomAi, dir: &Path) -> Result<Checked, String> {
     }
     let client = reqwest::Client::builder().user_agent("Consilium").timeout(CHECK_TIMEOUT).build().map_err(|error| error.to_string())?;
     let base = entry.base_url.trim_end_matches('/');
-    let response = client.post(format!("{base}/chat/completions")).json(&body).send().await.map_err(|error| {
+    let response = crate::ollama_window::request(&client, base, &body).send().await.map_err(|error| {
         if error.is_timeout() { format!("it did not answer within {} s", CHECK_TIMEOUT.as_secs()) } else { error.without_url().to_string() }
     })?;
     let status = response.status();
@@ -975,7 +975,7 @@ pub async fn confirm(entry: &CustomAi, dir: &Path) -> Result<Checked, String> {
         let detail: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
         return Err(format!("HTTP {}{}", status.as_u16(), if detail.is_empty() { String::new() } else { format!(": {detail}") }));
     }
-    let text = crate::web_answer::text(response).await.map_err(|why| why.to_string())?;
+    let text = crate::ollama_window::completion(crate::web_answer::text(response).await.map_err(|why| why.to_string())?);
     let reply = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
         .and_then(|value| value["choices"][0]["message"]["content"].as_str().map(str::to_string))

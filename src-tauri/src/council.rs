@@ -205,16 +205,19 @@ fn answered_again(conversation: &str, id: &str) {
     ALARMED.lock().unwrap().remove(&(conversation.to_string(), id.to_string()));
 }
 
-/// An AI couldn't answer because of a real error (not usage): tells every other AI that can
-/// answer, and brings them into the turn to work out why. At most one alarm a turn, and one per AI
-/// and error until that AI answers again, so a failing alarm round can't start another.
+/// How long the alarm waits for the check-up of the model it is about, so that the AIs it calls
+/// in read what was found. Most of a check takes a moment; a test question to a slow model does
+/// not, and is reported when it is done.
+const CHECK_FIRST: Duration = Duration::from_secs(6);
+
 /// Posts a check-up of a local model that failed to start or answer, so the council can see what
-/// is wrong and help. The check runs beside the turn and never holds it up.
-fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) {
+/// is wrong and help. The check runs beside the turn; the receiver is told when it is posted.
+fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) -> Option<tokio::sync::oneshot::Receiver<()>> {
     if !agents::is_local(failed) || s.cancel.is_cancelled() {
-        return;
+        return None;
     }
-    let Some(check) = s.host.local_trouble(failed) else { return };
+    let check = s.host.local_trouble(failed)?;
+    let (posted, wait) = tokio::sync::oneshot::channel();
     let shared = s.clone();
     tokio::spawn(async move {
         if let Some(note) = check.await {
@@ -222,7 +225,9 @@ fn report_local_trouble(s: &Arc<Shared>, failed: &'static Agent) {
                 late_note(&shared, &note);
             }
         }
+        let _ = posted.send(());
     });
+    Some(wait)
 }
 
 /// A local model has just come online: asks it the rule-book check beside the turn
@@ -245,6 +250,9 @@ fn late_note(s: &Shared, text: &str) {
     }
 }
 
+/// An AI couldn't answer because of a real error (not usage): tells every other AI that can
+/// answer, and brings them into the turn to work out why. At most one alarm a turn, and one per AI
+/// and error until that AI answers again, so a failing alarm round can't start another.
 fn alarm(s: &Arc<Shared>, failed: &'static Agent, why: &str) {
     let key = (s.turn.conversation.clone(), failed.id.to_string());
     let now = now_ms();
@@ -1313,8 +1321,13 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                             s.host.event(&e);
                         }
                         if !cloud_review {
+                            if let Some(posted) = report_local_trouble(&s, agent) {
+                                tokio::select! {
+                                    _ = tokio::time::timeout(CHECK_FIRST, posted) => {}
+                                    _ = s.cancel.cancelled() => {}
+                                }
+                            }
                             alarm(&s, agent, &why);
-                            report_local_trouble(&s, agent);
                         }
                     }
                 }
@@ -2792,6 +2805,19 @@ mod tests {
         let ev = go_with_members(&store, &c, Arc::new(host), &["gpt"], &[top.id, spare.id, "gpt"], 1, Arc::new(Bench::new())).await;
         assert!(ev.iter().any(|e| e.text == format!("{} couldn't be switched on: its server didn't answer", top.name)));
         assert_eq!(notes(&store, &c, 1).await, [format!("Local AI check: {}", top.name)], "only the one that failed");
+        std::fs::remove_dir_all(store.dir()).unwrap();
+
+        // One that fails to answer: the AIs called in to help are asked once the findings are posted.
+        let (store, c) = setup();
+        let failing = power_fixture("carefixturefailing");
+        let mut host = fake(move |id, _, _| if id == failing.id { Err("the reply broke off".into()) } else { Ok("Looking into it.".into()) });
+        host.care = true;
+        let locals = [failing];
+        host.locals = locals.to_vec();
+        let ev = go_with_members(&store, &c, Arc::new(host), &[failing.id], &[failing.id, "gpt"], 1, Arc::new(Bench::new())).await;
+        let at = |starts: &str| ev.iter().position(|e| e.sender == CONSILIUM && e.text.starts_with(starts)).unwrap_or_else(|| panic!("no {starts}: {ev:?}"));
+        assert!(at("Local AI check") < at("@gpt: "));
+        assert!(said(&ev).iter().any(|(id, _)| id == "gpt"));
         std::fs::remove_dir_all(store.dir()).unwrap();
 
         // Without the app behind it (the default host), nothing extra is said.

@@ -72,7 +72,11 @@ pub fn ask_for_the_whole(body: &mut Value) {
 pub async fn read(mut response: reqwest::Response) -> Result<Answer, Broken> {
     let status = response.status();
     let in_pieces = response.headers().get(reqwest::header::CONTENT_TYPE)
-        .and_then(|kind| kind.to_str().ok()).is_some_and(|kind| kind.to_ascii_lowercase().starts_with("text/event-stream"));
+        .and_then(|kind| kind.to_str().ok()).is_some_and(|kind| {
+            let kind = kind.to_ascii_lowercase();
+            // Ollama's own endpoint sends one JSON object a line instead of events.
+            kind.starts_with("text/event-stream") || kind.starts_with("application/x-ndjson")
+        });
     if !status.is_success() {
         return Ok(Answer { status, body: web_answer::refusal(response).await, unfinished: false });
     }
@@ -81,7 +85,7 @@ pub async fn read(mut response: reqwest::Response) -> Result<Answer, Broken> {
             Unread::Broken(error) => Broken::Connection(error),
             other => Broken::Said(other.to_string()),
         })?;
-        return Ok(Answer { status, body, unfinished: false });
+        return Ok(Answer { status, body: crate::ollama_window::completion(body), unfinished: false });
     }
     let mut pieces = Pieces::default();
     let mut waiting = Vec::new();
@@ -136,6 +140,9 @@ impl Pieces {
     }
 
     fn line(&mut self, line: &str) -> Result<(), String> {
+        if line.starts_with('{') {
+            return self.native_line(line);
+        }
         // Other fields, comments sent to keep the connection open, and blank lines say nothing.
         let Some(data) = line.trim_end().strip_prefix("data:").map(str::trim) else { return Ok(()) };
         if data == "[DONE]" {
@@ -163,6 +170,28 @@ impl Pieces {
         }
         if !choice["finish_reason"].is_null() {
             self.finish = Some(choice["finish_reason"].clone());
+        }
+        Ok(())
+    }
+
+    /// One line of an answer from Ollama's own endpoint (`ollama_window`).
+    fn native_line(&mut self, line: &str) -> Result<(), String> {
+        let Ok(piece) = serde_json::from_str::<Value>(line) else { return Ok(()) };
+        if let Some(said) = piece["error"].as_str() {
+            return Err(format!("the reply broke off: {}", said.chars().take(300).collect::<String>()));
+        }
+        if !crate::ollama_window::is_native(&piece) {
+            return Ok(());
+        }
+        self.reasoning.push_str(piece["message"]["thinking"].as_str().unwrap_or_default());
+        if let Some(text) = piece["message"]["content"].as_str().filter(|text| !text.is_empty()) {
+            self.content.push_str(text);
+            crate::draft::add(text);
+        }
+        if piece["done"] == true {
+            self.done = true;
+            self.finish = Some(piece["done_reason"].clone());
+            self.usage = crate::ollama_window::usage(&piece);
         }
         Ok(())
     }
