@@ -89,6 +89,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.4.5
+
+**Long 4K videos** are written to disk while they are made, so saving one no longer risks the window, and files are smaller. Consilium warns you when a video **flashes too fast**. The AIs can **draw in 2D** and play the drawings as a film with voices you recorded. **Mission** starts from a template: a short film, a game with a trailer, a 3D model or an app. The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.4.4
 
 **Stop** ends every AI in the chat with one press and keeps them stopped until you write, approve or run something. Then it becomes **Stop all**, which does the same on your linked computers. **Films:** the AIs can design characters and sets, cut shots together and save one video with sound, up to 4K, with an anime look and drawn faces. Watch it in Settings, App and updates, **Play the anime demo**. The list is in [CHANGELOG.md](CHANGELOG.md).

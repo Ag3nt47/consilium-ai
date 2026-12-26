@@ -274,6 +274,11 @@ computer draws. It is then an MP4 file (H.264), or WebM where the engine has no 
 animations play, which is only as smooth as the computer can draw at that size; the file is
 then WebM or MP4, whichever the engine records.
 
+In the app the video is written to disk while it is made and moved to its place when you save it, so
+its size does not matter to the window. If you cancel, it is kept until you close the card. If it
+flashes more than three times in one second, the card says so and at what time. That is measured
+from brightness alone: it is a help, not a certified test.
+
 ## The film card
 
 A film is an ordered list of `shots`. The people and places in them are ordinary model cards of

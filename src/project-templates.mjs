@@ -22,7 +22,7 @@ export const PROJECT_TEMPLATES = [
       const drawn = look !== "3D";
       return {
         goal: [
-          `Make a ${length} ${drawn ? "hand-drawn 2D" : "3D"} film: ${subject}`,
+          `Make a ${drawn ? "hand-drawn 2D" : "3D"} film, ${length} long: ${subject}`,
           OWN,
           steps([
             `Story: who wants what, what goes wrong, how it ends, and a shot list whose lengths add up to ${length}.${folder ? " Save it as film/story.md." : ""}`,

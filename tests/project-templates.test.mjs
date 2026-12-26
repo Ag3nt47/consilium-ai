@@ -34,7 +34,7 @@ test("the subject is needed, and comes early enough for the reminder every AI ge
 test("choices change what is asked for, an unknown one falls back, and files are asked for only with a folder", () => {
   const film = PROJECT_TEMPLATES.find((template) => template.id === "film");
   const drawn = missionFrom(film, filled(film), true), solid = missionFrom(film, filled(film, { look: "3D" }), false);
-  assert.match(drawn.goal, /hand-drawn 2D film[\s\S]*`anime` card/);
+  assert.match(drawn.goal, /hand-drawn 2D film, 30 seconds long[\s\S]*`anime` card/);
   assert.match(solid.goal, /3D film[\s\S]*`film` card/);
   assert.match(drawn.goal + drawn.conditions, /film\/story\.md/);
   assert.doesNotMatch(solid.goal + solid.conditions, /film\/story\.md/);

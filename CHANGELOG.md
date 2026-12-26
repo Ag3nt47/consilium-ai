@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.5
+
+- **Long videos no longer risk the window.** A card's video is written to disk piece by piece while it is made, and moved to where you choose once it is whole. Before, the finished file was copied through the window's memory several times, and saving a 4K film of about 800 MB could crash it and lose the export. If the save is cancelled or refused, the video is kept until you close the card. What an interrupted run leaves behind is removed the next time Consilium starts.
+- **Smaller videos.** Exports are H.264 MP4 where this computer can make one, and WebM where it cannot. Some systems made WebM files about four times larger than asked for.
+- **A warning about flashing.** Consilium measures every frame as it exports. If a video flashes more than three times in one second it says so, and at what time, because that can cause seizures in some people. It is a help and not a certified test, and it does not measure red flashes.
+- **Hand-drawn 2D.** A `drawings` card holds flat characters, places and lettering: ink lines that swell and taper, hard-edged shade, joints, and several drawings of a mouth or an eye. An `anime` card plays them as a film with a camera, effects, sounds, music and subtitles. There is no made-up speech: press **Voices** and choose a recording for each line, and the mouths follow it. See [the anime card](docs/GENERATIVE_WIDGETS.md#drawings-and-the-anime-card).
+- **Project templates.** Mission now starts from a short film, a game with a trailer, a 3D model for a game engine, or an app from idea to release. Answer a few questions and it writes the goal and the "done when" list, which you can change before it starts. A template is only words: it switches nothing on, and commands wait for you as always.
+- The task button no longer covers a dialog's Close button in a narrow window.
+
 ## 0.4.4
 
 - **Stop means stop.** One press ends every AI in the chat and nothing starts them again by itself: not Auto-continue, a command's result, a failed check, a linked computer's AI or a restart. Before, each of those could begin another round, and each needed its own press. Your next message, approval or Run lets them go on, and so does switching an AI or Auto-run on. A command that is already running finishes; its result is kept for when they do.
