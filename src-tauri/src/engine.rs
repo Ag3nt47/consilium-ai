@@ -7232,6 +7232,12 @@ mod tests {
         // Pressed in the other process than the one running the AIs.
         assert!(term.stop_by_person(&conv).unwrap());
         until_idle(&[&app, &term], &conv).await;
+        // The chat is free a moment before the stopped turn's own record is taken away.
+        let started = std::time::Instant::now();
+        while app.journal.has_pending(&conv) {
+            assert!(started.elapsed() < Duration::from_secs(10), "the stopped turn's record stays");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         app.journal.begin(Pending::new(&conv, vec!["gpt".into()], 1));
         drop((app, term));
 
