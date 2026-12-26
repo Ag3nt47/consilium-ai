@@ -44,6 +44,7 @@ const GOOD = {
   form: { fields: [{ id: "width", label: "Width (mm)", kind: "number", value: 205, required: true }, { id: "rim", label: "Rim", kind: "select", options: ["15", "16"] }] },
   steps: { steps: [{ id: "a", title: "Install", state: "done", command: "npm ci" }, { id: "b", title: "Build", state: "failed", output: "error TS2339" }] },
   dashboard: { columns: 2, note: "The last hour.", items: [{ widget: "latency", span: 2 }, { widget: "errors" }, { widget: "todo", height: "tall" }] },
+  film: { cast: [{ id: "mia", widget: "mia" }], shots: [{ id: "s1", seconds: 2, actors: [{ who: "mia" }], camera: { from: [0, 1, 3], to: [0, 1, 0] }, say: [{ at: 0.5, who: "mia", text: "Hello." }] }] },
 };
 
 test("every registered type draws from a good payload and says itself in text", () => {
@@ -323,14 +324,14 @@ test("what a model leaves out has a plain default", () => {
   );
   assert.deepEqual(made.parts[0], {
     id: "part-1", name: "Part 1", parent: null, scenery: false, shape: "sphere", radius: 1, position: [0, 0, 0], rotation: [0, 0, 0], offset: [0, 0, 0], scale: [1, 1, 1],
-    color: "", color2: "", pattern: "none", patternScale: 4, roughness: 0.6, metalness: 0.08,
+    color: "", color2: "", pattern: "none", patternScale: 4, roughness: 0.6, metalness: 0.08, glow: false, opacity: 1, face: null,
   });
   assert.deepEqual([made.parts[1].id, made.parts[1].scenery, made.parts[1].pattern, made.parts[1].scale], ["part-2", false, "none", [2, 1, 0.5]], "scenery is true or it is false; an unknown pattern is none");
 
   const set = model({ detail: "low", shading: "flat", ground: true, style: "cartoon", parts: [{ ...BALL, scenery: true, pattern: "scales", pattern_scale: 900, roughness: 7, metalness: -1 }] });
   assert.deepEqual([set.detail, set.shading, set.ground, set.style], ["low", "flat", true, "cartoon"]);
   assert.deepEqual([set.parts[0].scenery, set.parts[0].pattern, set.parts[0].patternScale, set.parts[0].roughness, set.parts[0].metalness], [true, "scales", 50, 1, 0], "a number out of range is brought to the nearest end");
-  const odd = model({ detail: "ultra", shading: "phong", ground: "yes", style: "anime", parts: [BALL] });
+  const odd = model({ detail: "ultra", shading: "phong", ground: "yes", style: "oil", parts: [BALL] });
   assert.deepEqual([odd.detail, odd.shading, odd.ground, odd.style], ["high", "smooth", false, "realistic"]);
   refused("model", { parts: [{ ...BALL, scale: [1, 0, 1] }] }, /scale as three numbers from 0\.01 to 100/);
   refused("model", { parts: [{ ...BALL, offset: [1, 2] }] }, /position, rotation and offset as three numbers each/);
@@ -384,9 +385,9 @@ test("every colour in a model is six hex digits, or it is not used", () => {
 });
 
 test("the world around a model and the place it is seen from are numbers", () => {
-  assert.deepEqual(model({ parts: [BALL], scene: {} }).scene, { sky: null, sun: null, shadows: true, water: null, haze: 0, light: 1 });
+  assert.deepEqual(model({ parts: [BALL], scene: {} }).scene, { sky: null, sun: null, shadows: true, water: null, haze: 0, light: 1, sunColor: "", shade: "", stars: 0, disc: true });
   const made = model({ parts: [BALL], scene: { sun: [1, 2, 3], shadows: false, water: { level: 0.5, color: "#103050" }, haze: 4, light: 0 }, camera: { from: [5, 4, 3], to: [0, 1, 0] } });
-  assert.deepEqual(made.scene, { sky: null, sun: [1, 2, 3], shadows: false, water: { level: 0.5, color: "#103050" }, haze: 1, light: 0.2 });
+  assert.deepEqual(made.scene, { sky: null, sun: [1, 2, 3], shadows: false, water: { level: 0.5, color: "#103050" }, haze: 1, light: 0.2, sunColor: "", shade: "", stars: 0, disc: true });
   assert.deepEqual(made.camera, { from: [5, 4, 3], to: [0, 1, 0] });
   assert.equal(model({ parts: [BALL], scene: { sun: [0, 0, 0], water: { color: "#103050" } } }).scene.sun, null, "a sun needs a direction");
   assert.equal(model({ parts: [BALL], scene: { water: { color: "#103050" } } }).scene.water, null, "a sea needs its level");
@@ -397,8 +398,8 @@ test("the world around a model and the place it is seen from are numbers", () =>
 test("an animation moves parts that exist, with keys in order inside its length", () => {
   const made = model(WALKER);
   assert.deepEqual(made.animations, [{
-    id: "walk", name: "walk", duration: 1, loop: true,
-    tracks: [{ part: "shin", rotation: [[0, 0, 0, 0], [0.5, 40, 0, 0], [1, 0, 0, 0]], position: null }],
+    id: "walk", name: "walk", duration: 1, ease: false, loop: true,
+    tracks: [{ part: "shin", rotation: [[0, 0, 0, 0], [0.5, 40, 0, 0], [1, 0, 0, 0]], position: null, scale: null }],
     events: [{ at: 0.5, sound: "step" }],
   }]);
   const once = model(walker((data) => { Object.assign(data.animations[0], { name: "Walk on", loop: false }); data.animations[0].tracks[0] = { part: "thigh", position: [[0, 0, 2, 0], [1, 0, 2, 1]] }; }));
@@ -407,7 +408,7 @@ test("an animation moves parts that exist, with keys in order inside its length"
 
   const track = (change) => walker((data) => change(data.animations[0].tracks[0], data.animations[0]));
   refused("model", track((it) => { it.part = "foot"; }), /moves a part that is not in the model: "foot"/);
-  const keys = /needs rotation or position keys, each \[seconds, x, y, z\], in order and within the duration \(at most 40\)/;
+  const keys = /needs rotation, position or scale keys, each \[seconds, x, y, z\], in order and within the duration \(at most 40\)/;
   refused("model", track((it) => { it.rotation = [[0.5, 0, 0, 0], [0.2, 40, 0, 0]]; }), keys);
   refused("model", track((it) => { it.rotation = [[0.5, 0, 0, 0], [0.5, 40, 0, 0]]; }), keys);
   refused("model", track((it) => { it.rotation = [[0, 0, 0, 0], [1.5, 40, 0, 0]]; }), keys);
@@ -479,9 +480,9 @@ test("music is a tempo and tracks of notes, or of drum beats", () => {
     { wave: "square", notes: [[0, "E2", 1], [1, "F#3"], [2.5, 60, 0.5]] },
     { wave: "kick", volume: 0.9, notes: [0, 2, [3]] },
   ] } }).music;
-  assert.deepEqual(made, { name: "March", tempo: 120, beats: 4, volume: 0.5, tracks: [
-    { wave: "square", volume: 0.4, notes: [{ beat: 0, midi: 40, beats: 1 }, { beat: 1, midi: 54, beats: 1 }, { beat: 2.5, midi: 60, beats: 0.5 }] },
-    { wave: "kick", volume: 0.9, notes: [{ beat: 0, midi: 0, beats: 0.25 }, { beat: 2, midi: 0, beats: 0.25 }, { beat: 3, midi: 0, beats: 0.25 }] },
+  assert.deepEqual(made, { name: "March", tempo: 120, beats: 4, volume: 0.5, echo: 0, tracks: [
+    { wave: "square", volume: 0.4, attack: 0.01, release: 0.08, pluck: false, notes: [{ beat: 0, midi: 40, beats: 1 }, { beat: 1, midi: 54, beats: 1 }, { beat: 2.5, midi: 60, beats: 0.5 }] },
+    { wave: "kick", volume: 0.9, attack: 0.01, release: 0.08, pluck: false, notes: [{ beat: 0, midi: 0, beats: 0.25 }, { beat: 2, midi: 0, beats: 0.25 }, { beat: 3, midi: 0, beats: 0.25 }] },
   ] }, "one loop runs to the end of the last note, in whole beats");
   assert.equal(model({ parts: [BALL], music: { tempo: 120, beats: 16, tracks: [{ wave: "hat", notes: [0] }] } }).music.beats, 16);
   assert.ok(widgetText(widget("model", WALKER)).includes("Music: 100 beats a minute, 1 track"));
@@ -535,8 +536,9 @@ test("the AI guidance gives the model's fields and limits as the checks have the
   // An edit costs about 450 characters here and saves writing a whole card out again for each change.
   // A dashboard costs 281: its name among the types, one sentence and its shape. It saves posting
   // cards a second time to show them side by side, and an edit to one of them then updates both.
-  assert.ok(guidance.length <= 6331, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
-  assert.ok(guidance.includes('To show several cards together, post each as itself, then a dashboard {"columns":2,"items":[{"widget":"another-widget_id","span":2,"height":"short|medium|tall"}],"note":"..."}: up to 4 columns and 12 cards, never another dashboard, and an edit to a card shows there too. '));
+  // A film costs 28 here, its name and a pointer: its own guide is sent only when it is wanted.
+  assert.ok(guidance.length <= 6360, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
+  assert.ok(guidance.includes('To show several cards together, post each as itself, then a dashboard {"columns":2,"items":[{"widget":"another-widget_id","span":2,"height":"short|medium|tall"}],"note":"..."}: up to 4 columns and 12 cards, never another dashboard, and an edit to a card shows there too. film: see Films below. '));
   // The limits an AI is told are the ones the check has, the shape it is shown draws, and every type the checks know is named.
   const checks = read("../src/genui.mjs");
   assert.match(checks, /const MAX_DASHBOARD_COLUMNS = 4;/);
@@ -574,10 +576,10 @@ test("the widget document's own examples draw, and it gives the model's limits a
   assert.deepEqual(drawn.find((made) => made.id === "overview").data, { columns: 2, note: "The last hour.", items: [{ widget: "latency", span: 2, height: "auto" }, { widget: "errors", span: 1, height: "auto" }, { widget: "todo", span: 1, height: "tall" }] });
   for (const said of [
     "| `columns` | 1 to 4. 2 when left out. |", "1 to 12 items", "No card is named twice", "1 (the default) up to `columns`", "`short` (200 px), `medium` (320 px) or `tall` (480 px)",
-    "more than 4 columns or 12 items", "a dashboard that names itself", "That is sixteen types", "**The cards still appear in the chat as themselves.**", "sent to the AI that drew *that card*",
+    "more than 4 columns or 12 items", "a dashboard that names itself", "That is seventeen types", "**The cards still appear in the chat as themselves.**", "sent to the AI that drew *that card*",
     "four columns become two when the dashboard is narrower than 960 px, three become two under 720 px, and under 480 px there is one", "A dashboard draws the first model it names, and only while that cell is in view",
   ]) assert.ok(plain.includes(said), said);
-  assert.equal(Object.keys(WIDGET_TYPES).length, 16);
+  assert.equal(Object.keys(WIDGET_TYPES).length, 17);
   assert.match(plain, /Nothing an AI sends makes the card load anything\. A surface pattern is drawn by Consilium .* A sound is made by Consilium from numbers\. No field of a model holds a file or an address/);
   // Every pattern the checks accept is named, and none that they do not.
   const row = document.split("\n").find((line) => line.startsWith("| `pattern` |"));
@@ -586,7 +588,7 @@ test("the widget document's own examples draw, and it gives the model's limits a
     assert.equal(parseWidget(envelope("model", { parts: [{ shape: "sphere", radius: 1, pattern: name }] })).widget.data.parts[0].pattern, name);
   }
   // The one file a model card reads is a picture the person picks, and the card says the same.
-  const card = read("../src/WidgetModel.tsx");
+  const card = read("../src/WidgetModel.tsx") + read("../src/model-build.ts");
   assert.ok(plain.includes("The only file the card reads is a picture you pick yourself with **Skin image**"));
   assert.ok(plain.includes("no more than 2,048 pixels on its longer side") && card.includes("2048 / Math.max(picture.width, picture.height)"));
   assert.ok(plain.includes("when the model has a part with a `pattern` that is not scenery") && card.includes('data.parts.some((part) => !part.scenery && part.pattern !== "none")'));
@@ -678,7 +680,8 @@ test("the demo's document says what the demo's code does", () => {
   assert.ok(document.includes("**Play the demo**") && app.includes("▶ Play the demo") && app.includes("playDemo(currentRef.current"));
   assert.match(read("../vite.config.ts"), /server: \{ port: 1420, strictPort: true, host: "127\.0\.0\.1" \}/);
   assert.ok(document.includes("http://127.0.0.1:1420/?demo=trex>") && document.includes("http://127.0.0.1:1420/?demo=trex&auto=1>"));
-  assert.ok(guard.includes('query.get("demo") === "trex"') && guard.includes('window.location.search = "?demo=trex"') && director.includes('query.get("auto") === "1"'));
+  assert.ok(document.includes("http://127.0.0.1:1420/?demo=anime>") && document.includes("**Play the anime demo**") && app.includes("▶ Play the anime demo"));
+  assert.ok(guard.includes('["trex", "anime"].find((name) => name === query.get("demo"))') && guard.includes("window.location.search = `?demo=${demo}`") && director.includes('query.get("auto") === "1"'));
   // The buttons it names are the ones on its cards; the way back is offered only inside the app.
   for (const label of ["Start the demo", "Back to Consilium", "Exit demo", "Play it again", "Look around"]) {
     assert.ok(document.includes(`**${label}**`) && director.includes(label), label);
@@ -1009,9 +1012,11 @@ test("a card in a cell is compact, and a dashboard draws one 3D model at a time"
   assert.match(card, /<WidgetCard key=[^\n]*at=\{0\}\n\s*cell=\{\{/, "a cell is not given `reveal`, so nothing in it arrives");
   // Each 3D view is a WebGL context. One is drawn, by the model card's own in-view rule; the rest wait for a click.
   assert.match(card, /const drawnModel = asked !== null && models\.includes\(asked\) \? asked : models\[0\];/);
-  assert.match(card, /cell=\{\{ holdModel: cell\.type === "model" && cell\.widget !== drawnModel, drawModel: \(\) => setAsked\(cell\.widget\) \}\}/);
+  assert.match(card, /cell=\{\{ holdModel: THREE_D\.has\(cell\.type \?\? ""\) && cell\.widget !== drawnModel, drawModel: \(\) => setAsked\(cell\.widget\) \}\}/);
   assert.match(card, /\{widget\.type === "model" && \(cell\?\.holdModel\s*\? <ModelOnHold draw=\{cell\.drawModel\} \/>/);
-  assert.match(read("../src/WidgetModel.tsx"), /new IntersectionObserver\(/);
+  assert.match(card, /const THREE_D = new Set\(\["model", "film"\]\);/, "a film is a 3D view too");
+  assert.match(card, /\{widget\.type === "film" && \(cell\?\.holdModel\s*\? <ModelOnHold draw=\{cell\.drawModel\} \/>/);
+  for (const view of ["../src/WidgetModel.tsx", "../src/WidgetFilm.tsx"]) assert.match(read(view), /new IntersectionObserver\(/);
   // The grid follows its own width, so it folds beside the chat as it does in a message.
   const css = read("../src/genui.css");
   assert.match(css, /\.genui-dashboard \{[^}]*container: genui-dashboard \/ inline-size;/);

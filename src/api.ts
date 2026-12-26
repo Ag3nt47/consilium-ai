@@ -17,6 +17,14 @@ import type { HarnessView } from "./app-harness.mjs";
 import type { McpCallView, McpDraft, McpView } from "./mcp.mjs";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
+export interface StopState {
+  stopped: boolean;
+  /** Stopped on the linked computers too. */
+  everywhere: boolean;
+  /** Linked computers whose AIs also work in the chat. */
+  linked: number;
+}
+
 export interface CatalogTool {
   name: string;
   source: string;
@@ -1128,6 +1136,9 @@ const appApi = {
     return Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
   },
   stop: (id: string) => invoke<boolean>("stop", { id }),
+  /** The Stop button; with `everywhere`, Stop all. */
+  stopChat: (id: string, everywhere: boolean) => invoke<StopState>("stop_chat", { id, everywhere }),
+  stopState: (id: string) => invoke<StopState>("chat_stop_state", { id }),
   /** Lets an AI that ran out of usage be asked again now. */
   unbench: (agent: string) => invoke<void>("unbench", { agent }),
   running: () => invoke<string[]>("running"),

@@ -334,6 +334,11 @@ impl Engine {
         if !Dispatch::from(event).is_peer_receipt() || crate::peer_sync::is_mirror(conversation) {
             return Ok(());
         }
+        if self.held(conversation) {
+            // Kept in the conversation, for when the person lets the AIs go on.
+            self.deferred_peer_receipts.lock().unwrap().remove(&event.id);
+            return Ok(());
+        }
         let mut running = self.running.lock().unwrap();
         let pending_retry = {
             let mut deferred = self.deferred_peer_receipts.lock().unwrap();
@@ -658,6 +663,10 @@ impl Engine {
             targets
         };
         let rounds = rounds.clamp(1, MAX_ROUNDS);
+        // Before the message is saved, so whoever finds it there also finds the chat let go.
+        if crate::held::lets_go(context.trigger.as_deref(), text) {
+            crate::held::let_go(self.store.dir(), id)?;
+        }
         // Appending can wait for another process's file lock. Keep the turn table free while
         // the send waits. Hold mine through the write so sent_elsewhere cannot see a local
         // message in the log before it has been marked as local.
@@ -681,6 +690,10 @@ impl Engine {
                 "{} is switched off in this chat, so it wasn't asked. Press the green \u{25B6} next to it in the council box to switch it back on.",
                 names.join(" and ")
             ));
+        }
+        // The person stopped this chat: a command's result is kept for later and wakes nobody.
+        if self.held(id) {
+            return Ok(event);
         }
         let dispatch = Dispatch::from(&event);
         let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
@@ -742,7 +755,7 @@ impl Engine {
                     }
                 }
             };
-            if targets.is_empty() {
+            if targets.is_empty() || self.held(id) {
                 return Ok(event);
             }
             let begun = self.begin_from(
@@ -822,6 +835,14 @@ impl Engine {
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
         if is_linked_report(event) {
+            return;
+        }
+        if event.sender == "human" && crate::held::lets_go(event.trigger.as_deref(), &event.text) {
+            if let Err(error) = crate::held::let_go(self.store.dir(), id) {
+                eprintln!("consilium: couldn't let the AIs go on: {error}");
+            }
+        }
+        if self.held(id) {
             return;
         }
         // A retried board snapshot reuses its saved Consilium event. Its assigned work is already
@@ -1104,6 +1125,11 @@ impl Engine {
         handoff: Option<TurnHandoff<'_>>,
         require_saved: bool,
     ) -> Result<(), String> {
+        // `running` is held here and Stop looks at it only after saving the hold, so a turn
+        // starting at the same moment is either refused here or found and stopped there.
+        if self.held(&pending.conversation) {
+            return Err("The person stopped the AIs in this conversation.".into());
+        }
         if running.get(&pending.conversation).is_some_and(|active| {
             Arc::ptr_eq(&active.lock, &lock) && active.council.stop_record_pending()
         }) {
@@ -1313,6 +1339,7 @@ impl Engine {
 
     fn can_recheck_auto_run(&self, conv: &str) -> bool {
         store::valid_id(conv)
+            && !self.held(conv)
             && crate::auto_run::is_on(self.store.dir(), conv)
             && self.config.get().auto_continue
             && self.store.meta(conv).is_ok()
@@ -1433,7 +1460,7 @@ impl Engine {
     }
 
     fn audit_outside_turn(self: &Arc<Self>, conv: &str) -> bool {
-        if self.busy(conv) {
+        if self.busy(conv) || self.held(conv) {
             return false;
         }
         let members = self.automatic_members(conv, &self.config.get().members);
@@ -1535,7 +1562,7 @@ impl Engine {
     }
 
     fn auto_continue_once(self: &Arc<Self>, conv: &str) {
-        if self.running_here(conv) {
+        if self.running_here(conv) || self.held(conv) {
             return;
         }
         if self.store.turn_locked(conv) {
@@ -1715,7 +1742,7 @@ impl Engine {
     /// mirror leaves it pending, so the owner's bounded retry can try when the lease is free.
     pub(crate) fn review_peer_item(self: &Arc<Self>, conv: &str, item: &crate::cloud_review::Item) {
         let Some(_guard) = self.continuing.enter(conv) else { return };
-        if self.busy(conv) || !crate::peer_sync::owner_review_authorized(conv, item) { return; }
+        if self.busy(conv) || self.held(conv) || !crate::peer_sync::owner_review_authorized(conv, item) { return; }
         let Ok(events) = self.store.load(conv) else { return };
         let members = self.automatic_members(conv, &self.config.get().members);
         self.review_local_items(conv, &events, &members, Some(item));
@@ -2050,8 +2077,27 @@ impl Engine {
             pending.stopped = true;
             pending.after = Some(pending.after.map_or(cursor, |after| after.max(cursor)));
         }
+        let Some(lock) = self.unless_held(conversation, turn, lock) else { return Ok(true) };
         self.resume_stopped_late_scan(pending, Arc::new(lock))?;
         Ok(true)
+    }
+
+    /// Retires the saved turn when the person stopped the conversation; gives the lock back when
+    /// they did not. Under the turn table, as sends are: a message that lets the AIs go on
+    /// either finds the turn free, or is seen by whoever keeps the lock.
+    fn unless_held(&self, conversation: &str, turn: &str, lock: TurnLock) -> Option<TurnLock> {
+        let _running = self.running.lock().unwrap();
+        if !self.held(conversation) {
+            return Some(lock);
+        }
+        self.journal.finish(conversation, turn);
+        drop(lock);
+        None
+    }
+
+    /// Whether the person stopped the AIs in this conversation and has not let them go on.
+    pub(crate) fn held(&self, conversation: &str) -> bool {
+        crate::held::is_held(self.store.dir(), conversation)
     }
 
     fn retry_stopped_late_scan(self: &Arc<Self>, conversation: &str, turn: &str, unsaved_cursor: Option<u64>) {
@@ -2184,6 +2230,46 @@ impl Engine {
             return self.store.request_stop(id).is_ok();
         }
         false
+    }
+
+    /// The Stop button: stops the AIs in a conversation and keeps them stopped until the person
+    /// writes, approves or runs something (see `held`). Returns whether anyone was answering.
+    pub fn stop_by_person(self: &Arc<Self>, id: &str) -> Result<bool, String> {
+        self.hold_and_stop(id, false).map(|(_, stopping)| stopping)
+    }
+
+    /// Stop all: the same, on every linked computer that has this conversation too.
+    pub fn stop_everywhere(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.hold_and_stop(id, false)?;
+        crate::peer_sync::share_stop(id)?;
+        crate::held::hold(self.store.dir(), id, true).map(|_| ())
+    }
+
+    /// Stop all was pressed on a linked computer. Returns whether that is news here.
+    pub(crate) fn stop_from_linked(self: &Arc<Self>, id: &str) -> Result<bool, String> {
+        self.hold_and_stop(id, true).map(|(news, _)| news)
+    }
+
+    fn hold_and_stop(self: &Arc<Self>, id: &str, everywhere: bool) -> Result<(bool, bool), String> {
+        if !store::valid_id(id) {
+            return Err("unknown conversation".into());
+        }
+        // Saved first, so nothing starts while the turn ends. The turn ends even if saving fails.
+        let news = crate::held::hold(self.store.dir(), id, everywhere);
+        let stopping = self.stop(id);
+        Ok((news?, stopping))
+    }
+
+    /// What the Stop button shows.
+    pub fn stop_state(&self, id: &str) -> crate::held::State {
+        crate::held::state(self.store.dir(), id, crate::peer_sync::linked_with(id))
+    }
+
+    /// The person did something other than writing (Run, or switching an AI on) in a stopped chat.
+    pub(crate) fn let_go(&self, id: &str) {
+        if let Err(error) = crate::held::let_go(self.store.dir(), id) {
+            eprintln!("consilium: couldn't let the AIs go on: {error}");
+        }
     }
 
     /// Stops this process's turn and gives its AIs time to shut down. Its lease remains held
@@ -2343,6 +2429,7 @@ impl Engine {
                     continue;
                 }
             };
+            let Some(lock) = self.unless_held(&p.conversation, &p.turn, lock) else { continue };
             if p.stopped {
                 let (conversation, turn) = (p.conversation.clone(), p.turn.clone());
                 if let Err(error) = self.resume_stopped_late_scan(p, Arc::new(lock)) {
@@ -2538,6 +2625,9 @@ don't repeat changes that are already made.",
             }
         };
         self.ui.event(&event);
+        if self.held(conversation) {
+            return Ok(Some(event));
+        }
 
         let mut running = self.running.lock().unwrap();
         if let Some(active) = running.get(conversation) {
@@ -2579,6 +2669,9 @@ don't repeat changes that are already made.",
         let text = "The saved CI wait expired after 90 minutes without a terminal result from the tracked commit. Recheck the current GitHub checks and continue the task if it is still relevant.";
         let event = self.store.append(conversation, council::CONSILIUM, "system", targets.clone(), text)?;
         self.ui.event(&event);
+        if self.held(conversation) {
+            return Ok(Some(event));
+        }
 
         let mut running = self.running.lock().unwrap();
         if let Some(active) = running.get(conversation) {
@@ -2617,7 +2710,7 @@ don't repeat changes that are already made.",
         let e = self.store.append(conversation, council::CONSILIUM, "system", targets.clone(), text)?;
         self.ui.event(&e);
         let mut running = self.running.lock().unwrap();
-        if targets.is_empty() || running.contains_key(conversation) {
+        if targets.is_empty() || running.contains_key(conversation) || self.held(conversation) {
             return Ok(e);
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(e) };
@@ -2646,7 +2739,7 @@ don't repeat changes that are already made.",
     /// not enable Auto-run here, and cannot wake a stopped, unavailable, or local model.
     pub(crate) fn approve_peer_requests(self: &Arc<Self>, conversation: &str, references: &[(String, usize)]) {
         let Some(_guard) = self.continuing.enter(conversation) else { return };
-        if self.busy(conversation) { return; }
+        if self.busy(conversation) || self.held(conversation) { return; }
         let Ok(events) = self.store.load(conversation) else { return };
         let mut members = self.automatic_members(conversation, &self.config.get().members);
         members.retain(|id| !self.store.is_waiting(conversation, id) && !agents::is_local_id(id));
@@ -2659,7 +2752,7 @@ don't repeat changes that are already made.",
 
     fn admit_idle_approval(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64, peer_owner: bool, review: Option<&crate::cloud_review::Item>) -> Result<bool, String> {
         let mut running = self.running.lock().unwrap();
-        if running.contains_key(conversation) {
+        if running.contains_key(conversation) || self.held(conversation) {
             return Ok(false);
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(false) };
@@ -2689,6 +2782,7 @@ don't repeat changes that are already made.",
             crate::peer_sync::switch_observed_ai(conversation, agent, on)?;
             return Ok(self.switched_off(conversation));
         }
+        if on { self.let_go(conversation); }
         let now_off = self.apply_chat_switch(conversation, agent, on)?;
         crate::peer_sync::share_switched(conversation, agent, on);
         Ok(now_off)
@@ -7087,6 +7181,85 @@ mod tests {
         assert!(!app.busy(&conv));
         assert_eq!(said(&app, &conv).len(), 1);
         assert!(app.config.get().auto_continue, "never change the user's global preference");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_stop_holds_against_everything_that_starts_by_itself_until_the_person_writes() {
+        let (app, term, dir) = pair(60_000);
+        let conv = app.store.create("one press").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.send(&conv, "start", vec!["gpt".into(), "claude".into()], 1).unwrap();
+        // A round already waiting for its turn when Stop is pressed.
+        app.schedule_auto_continue_after(&conv, 0, 1, false);
+        assert!(app.stop_by_person(&conv).unwrap());
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(app.stop_state(&conv), crate::held::State { stopped: true, everywhere: false, linked: 0 });
+
+        let quiet = |what: &str| assert!(!app.busy(&conv), "{what} started the AIs again");
+        app.auto_continue(&conv);
+        term.auto_continue(&conv);
+        quiet("Auto-continue");
+        let suggestion = app.store.append(&conv, "claude", "message", vec![], "```sh\nls\n```").unwrap();
+        app.send_command_result(&conv, &format!("{}@claude's message", crate::autocontinue::RAN), vec!["claude".into()], &suggestion.id).unwrap();
+        quiet("a command's result");
+        app.send(&conv, crate::held::WINDOW_RESULT, vec!["claude".into()], 1).unwrap();
+        quiet("a window-control result");
+        let peer = app.store.append_imported(&conv, "claude", "message", vec![], "@gpt over to you", Some("Mac".into()), None).unwrap();
+        app.from_linked(&conv, &peer, &|| panic!("a stopped chat must not ask"));
+        quiet("a linked computer's AI");
+        app.note_ci(&conv, "The checks failed.", "abc1234", true, true).unwrap();
+        app.note_for_council(&conv, "Look at this.").unwrap();
+        quiet("a note");
+        app.board_changed(Some(&conv));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        quiet("the task board");
+        assert!(app.held(&conv));
+
+        app.send(&conv, "carry on", vec!["gpt".into()], 1).unwrap();
+        assert!(app.busy(&conv), "the person's message lets them go on");
+        assert!(!app.held(&conv) && !term.held(&conv));
+        app.stop_and_wait(&conv).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_chat_stays_stopped_after_a_restart_and_a_linked_person_lets_it_go() {
+        let (app, term, dir) = pair(60_000);
+        let conv = app.store.create("restart").unwrap().id;
+        app.send(&conv, "start", vec!["gpt".into()], 1).unwrap();
+        // Pressed in the other process than the one running the AIs.
+        assert!(term.stop_by_person(&conv).unwrap());
+        until_idle(&[&app, &term], &conv).await;
+        app.journal.begin(Pending::new(&conv, vec!["gpt".into()], 1));
+        drop((app, term));
+
+        let restarted = manual_echo_engine(&dir, Arc::new(Echo { delay: 60_000 }));
+        restarted.resume_interrupted(None);
+        assert!(!restarted.busy(&conv));
+        assert!(!restarted.journal.has_pending(&conv), "nothing is left to resume later");
+        let human = restarted.store.append_imported(&conv, "human", "message", vec![], "Go on please.", Some("Mac".into()), None).unwrap();
+        restarted.from_linked(&conv, &human, &|| true);
+        assert!(restarted.busy(&conv) && !restarted.held(&conv));
+        restarted.stop_and_wait(&conv).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_written_while_the_ais_are_stopping_is_answered() {
+        let (app, term, dir) = pair(300);
+        for _ in 0..5 {
+            let conv = app.store.create("stop then write").unwrap().id;
+            app.send(&conv, "first", vec!["gpt".into()], 1).unwrap();
+            app.stop_by_person(&conv).unwrap();
+            app.send(&conv, "second", vec!["gpt".into()], 1).unwrap();
+            let started = std::time::Instant::now();
+            while !said(&app, &conv).iter().any(|line| line.contains("heard: second")) {
+                assert!(started.elapsed() < Duration::from_secs(30), "the newer message was never answered");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            until_idle(&[&app, &term], &conv).await;
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

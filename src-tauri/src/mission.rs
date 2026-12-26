@@ -637,7 +637,7 @@ impl Engine {
     /// The person ends it: the AIs stop, and the report says how far they came.
     pub async fn stop_mission(self: &Arc<Self>, conversation: &str) -> Result<(), String> {
         let mut mission = active(&self.data, conversation).ok_or("There is no mission to stop here.")?;
-        self.stop(conversation);
+        self.stop_by_person(conversation)?;
         // What the AIs were writing when they were stopped belongs to the report and to its undo.
         for _ in 0..50 {
             if !self.busy(conversation) { break; }

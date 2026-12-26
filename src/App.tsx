@@ -117,6 +117,7 @@ import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
 import { ConversationSearch } from "./ConversationSearch";
 import { ActivityFeed } from "./ActivityFeed";
+import { StopButton, StoppedNote, useStopState } from "./StopButton";
 import { ResearchMenu } from "./ResearchMenu";
 import { MenuButtons, MenuReturn, useSideMenu } from "./SideMenu";
 import "./side-menu.css";
@@ -4011,6 +4012,7 @@ export default function App() {
     window.addEventListener("pointerup", stop, { once: true });
   };
   const busy = turn?.state === "running" && turn.conversation === current;
+  const { state: stopState, stop: stopChat } = useStopState(current, busy, events[events.length - 1]?.id);
   const runningMission = mission.missions.find((item) => item.state === "working");
   // Every AI answers at the same time, so several can be thinking at once.
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
@@ -6482,6 +6484,7 @@ export default function App() {
               {error}
             </div>
           )}
+          <StoppedNote state={stopState} busy={busy} />
           {pendingItems.length > 0 && (council?.auto_run_commands || chatAutoRunFor === current) && (
             <RequestTray
               key={current ?? ""}
@@ -6744,18 +6747,15 @@ export default function App() {
                   📋
                 </button>
               </div>
-              {busy && (
-                <button
-                  className="btn stop"
-                  onClick={() => {
-                    speakerRef.current?.stop();
-                    if (current) api.stop(current);
-                  }}
-                  title="Stop the AIs now"
-                >
-                  Stop
-                </button>
-              )}
+              <StopButton
+                state={stopState}
+                busy={busy}
+                stop={(everywhere) => {
+                  speakerRef.current?.stop();
+                  return stopChat(everywhere);
+                }}
+                onError={(e) => setError(String(e))}
+              />
               <button
                 className="btn primary"
                 onClick={() => void send()}
@@ -7354,10 +7354,13 @@ export default function App() {
             </p>
             <div className="section-label">Demo</div>
             <p className="muted small">
-              Watch Consilium build a 3D T. rex for a video game, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.
+              Watch Consilium build a 3D T. rex for a video game, or make a short anime film, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.
             </p>
             <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "")}>
               ▶ Play the demo
+            </button>{" "}
+            <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "", "anime")}>
+              ▶ Play the anime demo
             </button>
             <div className="section-label">Updates</div>
             <label className="toggle">

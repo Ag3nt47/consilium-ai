@@ -44,10 +44,10 @@ test("every kind of card is either carried or said not to be", () => {
   for (const type of kinds) {
     assert.equal(Object.hasOwn(COMPONENT_OF, type) !== Object.hasOwn(NOT_CARRIED, type), true, type);
   }
-  assert.deepEqual(Object.keys(NOT_CARRIED).sort(), ["dashboard", "diagram", "model"]);
+  assert.deepEqual(Object.keys(NOT_CARRIED).sort(), ["dashboard", "diagram", "film", "model"]);
   assert.equal(Object.keys(COMPONENT_OF).length, 13);
-  // The cards cover all sixteen kinds, so the comparison above leaves none out.
-  assert.deepEqual([...new Set(cards.map((one) => one.type))].sort(), kinds.sort());
+  // The cards cover every kind Aurelia knows, so the comparison above leaves none out. A film is not one of them yet.
+  assert.deepEqual([...new Set(cards.map((one) => one.type))].sort(), kinds.filter((type) => type !== "film").sort());
   // A dashboard is a layout of other cards. It gets no window, and says what to do instead.
   const board = card(envelope("board", "dashboard", { items: ["latency"] }));
   const why = "A dashboard arranges other cards and holds no data of its own: show each of its cards on the HUD by itself.";

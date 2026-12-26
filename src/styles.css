@@ -1000,6 +1000,8 @@ code {
   font-weight: 700;
 }
 
+.stopped-note { padding: 0 2px 4px; }
+
 .btn.wide {
   width: 100%;
 }

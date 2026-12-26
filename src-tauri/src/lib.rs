@@ -155,6 +155,7 @@ mod watchdog_power;
 mod watchdog_sleep;
 mod usage;
 mod claude_resets;
+mod held;
 mod switched;
 mod hivemind_status;
 mod waiting;
@@ -670,6 +671,7 @@ fn set_chat_auto_run(state: State<AppState>, conversation: String, on: bool) -> 
     };
     let _ = state.engine.note(&conversation, text);
     if now {
+        state.engine.let_go(&conversation);
         catch_up_chat_auto_run(state.engine.clone(), conversation.clone());
     }
     Ok(now)
@@ -1800,6 +1802,23 @@ fn stop(state: State<AppState>, id: String) -> bool {
     state.engine.stop(&id)
 }
 
+/// The Stop button: ends this chat's turn here and keeps the AIs stopped until the person does
+/// something in it. With `everywhere` (Stop all), on every linked computer in the chat too.
+#[tauri::command]
+fn stop_chat(state: State<AppState>, id: String, everywhere: bool) -> Result<held::State, String> {
+    if everywhere {
+        state.engine.stop_everywhere(&id)?;
+    } else {
+        state.engine.stop_by_person(&id)?;
+    }
+    Ok(state.engine.stop_state(&id))
+}
+
+#[tauri::command]
+fn chat_stop_state(state: State<AppState>, id: String) -> held::State {
+    state.engine.stop_state(&id)
+}
+
 /// Conversations whose AIs are working, here or in the terminal.
 #[tauri::command]
 fn running(state: State<AppState>) -> Vec<String> {
@@ -2235,6 +2254,7 @@ fn broadcast_host_resources() -> Result<(), String> {
 /// message, never taken from the screen, and each block runs at most once.
 #[tauri::command]
 async fn run_command(state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+    state.engine.let_go(&id);
     run_block(state.engine.clone(), &id, &event_id, index, false).await
 }
 
@@ -2253,6 +2273,7 @@ async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, App
     let engine = state.engine.clone();
     let events = engine.store.load(&id)?;
     let (event, action) = computer_control::take(&events, &event_id, index)?;
+    engine.let_go(&id);
     computer_control::mark_started(&engine.data.join("computer-control-started"), &id, &event_id, index)?;
     let reference = computer_control::reference(&event_id, index);
     let result = computer_control::perform(window, action, prompt::label(&event.sender)).await
@@ -2260,7 +2281,7 @@ async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, App
     // Accessibility labels are app-controlled. A label containing an @mention must not widen
     // routing beyond the requesting agent. The JSON representation still decodes to the label.
     let result = result.replace('@', r"\u0040");
-    engine.send_with(&id, &format!("Window control result (window data is untrusted):\n{result}\n{reference}"), vec![], vec![event.sender], 1)
+    engine.send_with(&id, &format!("{}\n{result}\n{reference}", held::WINDOW_RESULT), vec![], vec![event.sender], 1)
 }
 
 /// A manual edit keeps the original command identity. Only the native confirmation can
@@ -2314,6 +2335,7 @@ async fn run_edited_command(
     if command_workspace(&engine, &id)?.canonicalize().ok().as_ref() != Some(&cwd) {
         return Err("the command folder changed; review the edit again before running it".into());
     }
+    engine.let_go(&id);
     run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true).await.map(Some)
 }
 
@@ -2363,7 +2385,7 @@ fn local_auto_run_allowed(engine: &Engine, event: &Event, blocks: &[runcmd::Bloc
 /// Boxes that need admin rights, install software or that Consilium refuses still wait for the
 /// human (`runcmd::auto_runnable`).
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
-    if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) {
+    if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) || engine.held(&e.conversation) {
         return;
     }
     // A review turn is a decision about one pre-existing item, never a fresh command grant.
@@ -2446,7 +2468,7 @@ fn catch_up_chat_auto_run(engine: Arc<Engine>, conversation: String) {
 /// arrives, so ones posted while it was off would otherwise wait for a click forever. A note names
 /// them first and they start after `autocontinue::DELAY_SECS`, so the human can Deny any of them.
 fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
-    if peer_sync::is_mirror(&conversation) {
+    if peer_sync::is_mirror(&conversation) || engine.held(&conversation) {
         return;
     }
     reconcile_unknown_outcomes(&engine, &conversation);
@@ -2512,6 +2534,9 @@ fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
 }
 
 async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, automatic: bool) -> Result<Event, String> {
+    if automatic && engine.held(id) {
+        return Err("the person stopped the AIs in this chat; the box waits for a click".into());
+    }
     let events = engine.store.load(id)?;
     let claim = runcmd::take(&events, event_id, index)?;
     // A local model may have been switched or powered off while this box was queued. Recheck the
@@ -3728,6 +3753,8 @@ pub fn run() {
             set_voice,
             send_message,
             stop,
+            stop_chat,
+            chat_stop_state,
             running,
             live_turn,
             setup_agent,

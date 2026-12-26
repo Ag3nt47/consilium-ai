@@ -10,10 +10,11 @@ import { cardWindow } from "./card-scene.mjs";
 import { orderConversationEvents } from "./conversation-events.mjs";
 import { clock } from "./fmt";
 import {
-  CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, dashboardCells, editKey, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
+  CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, dashboardCells, editKey, filmCast, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
   type ActionEvent, type ApprovalData, type ChartData, type DashboardData, type DiagramData, type DiffData, type DispatchResult, type ModelData,
   type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
+import type { FilmExports } from "./WidgetFilm";
 import type { ModelExports } from "./WidgetModel";
 import { aureliaLink } from "./SceneChip";
 import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
@@ -21,6 +22,7 @@ import { FormWidget, KanbanWidget, MatrixWidget, PollWidget, StatsWidget, StepsW
 import "./genui.css";
 
 const WorkspaceMermaid = lazy(() => import("./WorkspaceMermaid"));
+const WidgetFilm = lazy(() => import("./WidgetFilm"));
 const WidgetModel = lazy(() => import("./WidgetModel"));
 const WidgetMap = lazy(() => import("./WidgetMap"));
 
@@ -530,10 +532,13 @@ function DiagramWidget({ data }: { data: DiagramData }) {
 // card in the chat shows it as answered too.
 
 /** In place of a second 3D view. Each view is a WebGL context of its own, and a browser allows only a few. */
+/** The cards a dashboard draws one at a time, since each is a 3D view. */
+const THREE_D = new Set(["model", "film"]);
+
 function ModelOnHold({ draw }: { draw: () => void }) {
   return (
     <div className="genui-cell-hold">
-      <span>A dashboard draws one 3D model at a time.</span>
+      <span>A dashboard draws one 3D card at a time.</span>
       <button type="button" className="btn small-btn" onClick={draw}>Draw this one</button>
     </div>
   );
@@ -547,7 +552,7 @@ function DashboardWidget({ data }: { data: DashboardData }) {
   // One 3D model is drawn: the first, or the one the person asked for. It is drawn lazily, as
   // every model card is: only while it is in view.
   const [asked, setAsked] = useState<string | null>(null);
-  const models = cells.filter((cell) => cell.state === "card" && cell.type === "model").map((cell) => cell.widget);
+  const models = cells.filter((cell) => cell.state === "card" && THREE_D.has(cell.type ?? "")).map((cell) => cell.widget);
   const drawnModel = asked !== null && models.includes(asked) ? asked : models[0];
   return (
     <div className="genui-dashboard">
@@ -557,7 +562,7 @@ function DashboardWidget({ data }: { data: DashboardData }) {
           <div key={cell.widget} className="genui-cell" data-span={cell.span} data-height={cell.height}>
             {cell.state === "card"
               ? <WidgetCard key={`${cell.widget}@${cell.version}`} source={cell.source} by={hubNameOf(cell.sender)} at={0}
-                cell={{ holdModel: cell.type === "model" && cell.widget !== drawnModel, drawModel: () => setAsked(cell.widget) }} />
+                cell={{ holdModel: THREE_D.has(cell.type ?? "") && cell.widget !== drawnModel, drawModel: () => setAsked(cell.widget) }} />
               : <div className="genui-cell-empty" role="note" data-cell-state={cell.state}><b>{cell.widget}</b><span>{cell.reason}</span></div>}
           </div>
         ))}
@@ -634,6 +639,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const [saved, setSaved] = useState("");
   const svg = useRef<SVGSVGElement | null>(null);
   const model = useRef<ModelExports | null>(null);
+  const film = useRef<FilmExports | null>(null);
   const body = useId();
   const { note, send } = useActions(widget, by);
   const newest = index.latest.get(widget.id)?.version ?? widget.version;
@@ -642,7 +648,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const sent = index.sent.get(`${widget.id}@${widget.version}`) ?? [];
   const answer = sent.find((taken) => WIDGET_TYPES[widget.type].actions[taken.action]?.once);
   const locked = state !== "ready" && state !== "partial";
-  const visual = widget.type === "chart" || widget.type === "diagram" || widget.type === "model";
+  const visual = widget.type === "chart" || widget.type === "diagram" || widget.type === "model" || widget.type === "film";
   const loading = <div className="genui-skeleton" aria-hidden="true"><i /><i /><i /></div>;
   // The app says why it refused a file (a name with the wrong ending, a folder it may not write to).
   const notSaved = (reason: unknown) => (typeof reason === "string" && reason ? `That could not be saved: ${reason}` : "That could not be saved.");
@@ -665,6 +671,8 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
       (reason) => setSaved(`${notSaved(reason)} The video is kept: press Export video again to save it.`),
     );
   };
+  /** What makes this card's video: a model shows every animation in turn, a film is the film. */
+  const filmed = widget.type === "film" ? film : widget.type === "model" && widget.data && (widget.data as ModelData).animations.length > 0 ? model : null;
   const [recording, setRecording] = useState(false);
   const [videoSize, setVideoSize] = useState<VideoSize>("1080p");
   const here = { id: widget.id, version: widget.version, source, by, at };
@@ -690,7 +698,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const Frame = staged || cell ? Fragment : CardReveal;
 
   return (
-    <div className="genui-card" data-genui-type={widget.type} data-genui-state={state} data-genui-theme={visual ? theme : undefined}
+    <div className="genui-card" data-genui-type={widget.type} data-genui-id={widget.id} data-genui-state={state} data-genui-theme={visual ? theme : undefined}
       data-genui-arriving={arriving ? "true" : undefined} data-genui-minimized={minimized && closed ? "true" : undefined}
       role="group" aria-label={`${WIDGET_TYPES[widget.type].label}: ${widget.title}`}
       onMouseEnter={minimized ? () => rest(true) : undefined} onMouseLeave={minimized ? () => rest(false) : undefined}
@@ -736,6 +744,9 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
                 {widget.type === "model" && (cell?.holdModel
                   ? <ModelOnHold draw={cell.drawModel} />
                   : <Suspense fallback={loading}><WidgetModel data={widget.data} remember={staged ? widget.id : undefined} exports={model} saveFile={exportBytes} /></Suspense>)}
+                {widget.type === "film" && (cell?.holdModel
+                  ? <ModelOnHold draw={cell.drawModel} />
+                  : <Suspense fallback={loading}><WidgetFilm data={widget.data} members={filmCast(widget.data, index)} exports={film} /></Suspense>)}
                 {widget.type === "map" && <Suspense fallback={loading}><WidgetMap data={widget.data} title={widget.title} /></Suspense>}
                 {widget.type === "table" && <TableWidget data={widget.data} />}
                 {widget.type === "kanban" && <KanbanWidget data={widget.data} sent={sent} locked={locked} send={send} />}
@@ -770,24 +781,31 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
                       model.current[format]().then((text) => exportFile(`${fileStem(widget.title)}.${format}`, `${MODEL_FORMATS[format].name} model`, MODEL_FORMATS[format].mime, text), () => setSaved("That could not be exported."));
                     }}>Export {MODEL_FORMATS[format].name}</button>
                 ))}
-                {widget.type === "model" && widget.data && (widget.data as ModelData).animations.length > 0 && (
+                {filmed && (
                   <select className="genui-video-size" aria-label="Video size" value={videoSize} disabled={recording} onChange={(event) => setVideoSize(event.target.value as VideoSize)}>
                     {(Object.keys(VIDEO_SIZES) as VideoSize[]).map((size) => <option key={size} value={size}>{size}</option>)}
                   </select>
                 )}
-                {widget.type === "model" && widget.data && (widget.data as ModelData).animations.length > 0 && (
+                {filmed && (
                   <button type="button" className="btn small-btn" disabled={recording}
-                    data-chat-hint="Make a video of every animation in turn, with its sounds and the music."
+                    data-chat-hint={widget.type === "film" ? "Make one video of the whole film as it is shown here, with its sound." : "Make a video of every animation in turn, with its sounds and the music."}
                     onClick={() => {
                       if (madeVideo.current?.size === videoSize) return saveVideo(madeVideo.current);
-                      if (!model.current) return setSaved("Scroll the model into view first.");
+                      if (!filmed.current) return setSaved(`Scroll the ${widget.type} into view first.`);
                       setRecording(true);
-                      setSaved("Making the video: every animation in turn…");
-                      model.current.video(videoSize, (done, of) => setSaved(`Making the video: ${Math.round((100 * done) / Math.max(1, of))}%`)).then(
+                      setSaved(widget.type === "film" ? "Making the video: every shot in order…" : "Making the video: every animation in turn…");
+                      filmed.current.video(videoSize, (done, of) => setSaved(`Making the video: ${Math.round((100 * done) / Math.max(1, of))}%`)).then(
                         ({ blob, extension }) => saveVideo({ name: `${fileStem(widget.title)}.${extension}`, blob, size: videoSize }),
                         (reason) => setSaved(reason instanceof Error ? reason.message : "That could not be recorded."),
                       ).finally(() => setRecording(false));
                     }}>{recording ? "Making video…" : "Export video"}</button>
+                )}
+                {widget.type === "film" && widget.data && (
+                  <button type="button" className="btn small-btn" disabled={recording} data-chat-hint="Save the moment the film is at as a PNG picture, in the size chosen."
+                    onClick={() => {
+                      if (!film.current) return setSaved("Scroll the film into view first.");
+                      film.current.still(videoSize).then((picture) => exportBytes(`${fileStem(widget.title)}-frame.png`, "PNG picture", picture), (reason) => setSaved(reason instanceof Error ? reason.message : "That picture could not be made."));
+                    }}>Export frame</button>
                 )}
               </div>
             )}
