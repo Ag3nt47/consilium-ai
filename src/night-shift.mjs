@@ -43,6 +43,11 @@ export function jobProof(job, nameOf) {
   return parts.join("; ");
 }
 
+/** A folder as the person knows it: Windows saves it with a prefix only Windows reads. */
+export function folderText(path) {
+  return path.replace(/^\\\\\?\\UNC\\/, "\\\\").replace(/^\\\\\?\\/, "");
+}
+
 /** What the person can do with a job now. */
 export function jobActions(job) {
   if (job.state === "ready") return ["merge", "remove"];

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, onEvent, senderName, type AgentInfo } from "./api";
 import { conditionsOf } from "./mission.mjs";
 import {
-  clockNow, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftText, timeText,
+  clockNow, folderText, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftText, timeText,
   type NightItem, type NightJob, type NightSettings, type NightShift,
 } from "./night-shift.mjs";
 import "./mission.css";
@@ -163,7 +163,7 @@ export function NightShiftPanel({ conversation, workspace, view, failed, agents,
           {!view ? !failed && <p className="muted">Reading…</p> : <>
             <section className="night-now" aria-label="Now">
               <p role="status">{shiftText(view)}</p>
-              {view.project && <p className="muted small">Project: <code>{view.project}</code></p>}
+              {view.project && <p className="muted small">Project: <code>{folderText(view.project)}</code></p>}
               {better && <p className="muted small">Passed at the first try: {better.now}% of the last {better.jobs} jobs{better.before !== null && `, ${better.before}% of those before`}.</p>}
               {view.running
                 ? <button type="button" className="btn small-btn deny" disabled={!!working} onClick={() => void act("stop", () => api.nightRun(false))}>Stop the night shift</button>
@@ -173,7 +173,7 @@ export function NightShiftPanel({ conversation, workspace, view, failed, agents,
             {conversation && !view.running && (
               <details open={!ready}>
                 <summary>Settings</summary>
-                {elsewhere && <p className="small">Saving moves the night shift to this chat's project: <code>{workspace}</code></p>}
+                {elsewhere && <p className="small">Saving moves the night shift to this chat's project: <code>{folderText(workspace)}</code></p>}
                 <SettingsForm key={JSON.stringify(view.settings)} saved={view.settings} working={!!working}
                   onSave={(settings) => void act("save", () => api.nightSettings(conversation, settings, clockNow()))} />
               </details>

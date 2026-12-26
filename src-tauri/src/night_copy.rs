@@ -6,6 +6,7 @@
 //! away. Changes the person has not committed are not in the copy, because Git has not got them.
 
 use crate::restore::{fingerprint, git};
+use crate::worktree::plain;
 use std::path::{Path, PathBuf};
 
 const FOLDER: &str = "night";
@@ -47,7 +48,7 @@ pub fn make(data: &Path, project: &Path, job: &str) -> Result<(PathBuf, String),
     remove_folder(&root)?;
     std::fs::create_dir_all(&root).map_err(|e| format!("couldn't create {}: {e}", root.display()))?;
     let made = (|| {
-        git(&repo, &["clone", "--quiet", "--no-tags", "--", &repo.to_string_lossy(), &copy.to_string_lossy()])?;
+        git(&repo, &["clone", "--quiet", "--no-tags", "--", &plain(&repo).to_string_lossy(), &plain(&copy).to_string_lossy()])?;
         for remote in git(&copy, &["remote"])?.lines() {
             git(&copy, &["remote", "remove", remote])?;
         }
@@ -101,7 +102,7 @@ pub fn state(copy: &Path) -> Result<String, String> {
 /// Brings the job's commits into the project as its own branch. Nothing the person has open changes.
 pub fn deliver(project: &Path, copy: &Path, job: &str, commit: &str) -> Result<(), String> {
     let branch = branch(job);
-    git(&repo_of(project)?, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &copy.to_string_lossy(), &format!("+{commit}:refs/heads/{branch}")])
+    git(&repo_of(project)?, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &plain(copy).to_string_lossy(), &format!("+{commit}:refs/heads/{branch}")])
         .map(|_| ())
         .map_err(|why| format!("The finished work could not be brought back as the branch {branch}: {why}"))
 }

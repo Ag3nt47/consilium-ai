@@ -73,3 +73,23 @@ fn only_one_git_project_can_have_a_night_shift() {
     let plain = data();
     assert!(repo_of(&plain.0).unwrap_err().contains("Git project"));
 }
+
+#[test]
+fn git_is_never_given_a_path_only_windows_reads() {
+    for (saved, read) in [(r"\\?\C:\work\shop", r"C:\work\shop"), (r"\\?\UNC\server\share\shop", r"\\server\share\shop"), (r"C:\work", r"C:\work"), ("/home/you/shop", "/home/you/shop")] {
+        assert_eq!(plain(Path::new(saved)), PathBuf::from(read));
+    }
+}
+
+/// A chosen project folder is saved in its full form, which on Windows begins with `\\?\`.
+#[test]
+fn a_project_saved_in_full_form_can_be_copied_and_delivered() {
+    let (data, project) = (project(), project());
+    let full = std::fs::canonicalize(&project.0).unwrap();
+    let (copy, _) = make(&data.0, &full, "job-full-form").unwrap();
+    let copy = std::fs::canonicalize(copy).unwrap();
+    std::fs::write(copy.join("new.txt"), "x").unwrap();
+    let commit = commit(&copy, "New").unwrap();
+    deliver(&full, &copy, "job-full-form", &commit).unwrap();
+    assert!(git(&full, &["show", &format!("{}:new.txt", branch("job-full-form"))]).is_ok());
+}

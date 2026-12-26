@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftButton, shiftText, timeText } from "../src/night-shift.mjs";
+import { folderText, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftButton, shiftText, timeText } from "../src/night-shift.mjs";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const settings = { on: false, from: 22 * 60, until: 7 * 60 };
@@ -69,4 +69,10 @@ test("every night command the window calls exists", () => {
     assert.match(lib, new RegExp(`async fn ${name}\\(`));
     assert.match(lib, new RegExp(`^            ${name},$`, "m"));
   }
+});
+
+test("a Windows folder is shown the way people write it", () => {
+  assert.equal(folderText("\\\\?\\C:\\work\\shop"), "C:\\work\\shop");
+  assert.equal(folderText("\\\\?\\UNC\\server\\share"), "\\\\server\\share");
+  assert.equal(folderText("/home/you/shop"), "/home/you/shop");
 });

@@ -48,6 +48,7 @@ export function timeText(minutes: number): string;
 export function minutesOf(text: string): number | null;
 export function jobStatus(job: NightJob): { text: string; tone: string };
 export function jobProof(job: NightJob, nameOf: (id: string) => string): string;
+export function folderText(path: string): string;
 export function jobActions(job: NightJob): NightAction[];
 export function removeQuestion(job: NightJob): string | null;
 export function shiftText(view: NightShift): string;

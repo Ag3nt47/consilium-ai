@@ -84,6 +84,20 @@ fn shared_target(repos: &[PathBuf]) -> Option<PathBuf> {
     repos.iter().flat_map(|r| [r.join("target"), r.join("src-tauri").join("target")]).find(|t| t.is_dir())
 }
 
+/// `path` the way other programs read it. Windows itself understands `\\?\C:\...`, which is how a
+/// chosen project folder is saved; Git takes that for the name of a server, and `mklink` and
+/// compilers refuse it.
+pub(crate) fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn link_dir(original: &Path, link: &Path) {
     if !original.is_dir() || link.exists() || link.symlink_metadata().is_ok() {
         return;
@@ -96,8 +110,8 @@ fn link_dir(original: &Path, link: &Path) {
         use std::os::windows::process::CommandExt;
         let _ = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(original)
+            .arg(plain(link))
+            .arg(plain(original))
             .creation_flags(0x0800_0000)
             .output();
     }
@@ -109,7 +123,7 @@ fn share_target(repos: &[PathBuf], root: &Path) {
         let cargo = root.join(".cargo");
         let _ = std::fs::create_dir_all(&cargo);
         // TOML basic string: escape backslashes and quotes (Windows paths).
-        let t = target.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let t = plain(&target).to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
         let _ = std::fs::write(cargo.join("config.toml"), format!("[build]\ntarget-dir = \"{t}\"\n"));
     }
 }
@@ -139,7 +153,7 @@ fn prepare_repo(repo: &Path, copy: &Path, branch: &str) -> Result<(), String> {
     if let Some(parent) = copy.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("couldn't create {}: {e}", parent.display()))?;
     }
-    let copy_s = copy.to_string_lossy().into_owned();
+    let copy_s = plain(copy).to_string_lossy().into_owned();
     let exists = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
     if exists {
         git(repo, &["worktree", "add", "--quiet", &copy_s, branch])?;
@@ -267,7 +281,7 @@ pub fn discard(data: &Path, workspace: &Path, repo: &str, agent: &str) -> Result
     let main = find_repo(workspace, repo)?;
     let copy = agent_root(data, workspace, agent).join(repo);
     if copy.exists() {
-        git(&main, &["worktree", "remove", "--force", &copy.to_string_lossy()])?;
+        git(&main, &["worktree", "remove", "--force", &plain(&copy).to_string_lossy()])?;
     }
     let _ = git(&main, &["worktree", "prune"]);
     let _ = git(&main, &["branch", "-D", &branch(agent)]);
