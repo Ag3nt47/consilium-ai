@@ -5,13 +5,13 @@ import type { FilmStage } from "./film-stage";
 import { parseWidget, type FilmData, type filmCast, type ModelData } from "./genui.mjs";
 import { scheduleFilm } from "./model-audio.mjs";
 import { soundOut } from "./sound-out";
-import { canEncode, encodeVideo, recordScreen, VIDEO_STOPPED } from "./video-encode";
+import { canEncode, encodeVideo, recordScreen, VIDEO_STOPPED, type MadeVideo } from "./video-encode";
 import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 
 /** What a film can be saved as, made when asked for and as the card shows it: sketch or finished, with or without words. */
 export interface FilmExports {
   /** The whole film with its sound, as one video. */
-  video(size: VideoSize, progress: (done: number, of: number) => void): Promise<{ blob: Blob; extension: string }>;
+  video(size: VideoSize, progress: (done: number, of: number) => void): Promise<MadeVideo>;
   /** The moment the card is at, as a PNG picture. */
   still(size: VideoSize): Promise<Blob>;
 }

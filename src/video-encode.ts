@@ -1,6 +1,8 @@
 // One way to make a video, for every card that makes one: each frame is drawn and encoded in its
 // own time, so the video is smooth at any size on any computer, and the sound is rendered beside
 // it rather than recorded. Used where the browser engine has WebCodecs.
+import { brightness, FLASH_HEIGHT, FLASH_WIDTH, flashMeter, flashWarning } from "./flash-check.mjs";
+import { stagedWriter, type MadeFile, type StagedWriter } from "./made-file";
 import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 
 export const VIDEO_FPS = 30;
@@ -35,29 +37,36 @@ export async function canEncode(size: VideoSize): Promise<boolean> {
   return Boolean(await videoConfig(size));
 }
 
+/** How much of the file is gathered before it goes to disk. */
+const DISK_PIECE = 6 * 1024 * 1024;
 const AAC: AudioEncoderConfig = { codec: "mp4a.40.2", sampleRate: 48_000, numberOfChannels: 2, bitrate: 192_000 };
 const OPUS: AudioEncoderConfig = { ...AAC, codec: "opus" };
 
-/** The file being written: MP4 for H.264, WebM for VP9, with the same three steps. */
-async function container(config: VideoEncoderConfig, sound: boolean) {
+/**
+ * The file being written: MP4 for H.264, WebM for VP9, with the same steps. In the app it goes to
+ * disk as it is made; in a browser it is kept in memory until it is downloaded.
+ */
+async function container(config: VideoEncoderConfig, sound: boolean, disk: StagedWriter | null) {
   const [width, height] = [config.width, config.height];
   if (config.codec.startsWith("avc1")) {
-    const { Muxer, ArrayBufferTarget } = await import("mp4-muxer");
-    const target = new ArrayBufferTarget();
+    const { Muxer, ArrayBufferTarget, StreamTarget } = await import("mp4-muxer");
+    const memory = new ArrayBufferTarget();
+    const target = disk ? new StreamTarget({ chunked: true, chunkSize: DISK_PIECE, onData: (bytes, position) => disk.write(bytes, position) }) : memory;
     const aac = Boolean((await AudioEncoder.isConfigSupported(AAC).catch(() => ({ supported: false }))).supported);
     const muxer = new Muxer({
-      target, fastStart: "in-memory", video: { codec: "avc", width, height, frameRate: VIDEO_FPS },
+      target, fastStart: disk ? false : "in-memory", video: { codec: "avc", width, height, frameRate: VIDEO_FPS },
       ...(sound ? { audio: { codec: aac ? "aac" as const : "opus" as const, sampleRate: 48_000, numberOfChannels: 2 } } : {}),
     });
-    return { muxer, target, voice: aac ? AAC : OPUS, type: "video/mp4", extension: "mp4" };
+    return { muxer, memory, voice: aac ? AAC : OPUS, type: "video/mp4", extension: "mp4" };
   }
-  const { Muxer, ArrayBufferTarget } = await import("webm-muxer");
-  const target = new ArrayBufferTarget();
+  const { Muxer, ArrayBufferTarget, StreamTarget } = await import("webm-muxer");
+  const memory = new ArrayBufferTarget();
+  const target = disk ? new StreamTarget({ chunked: true, chunkSize: DISK_PIECE, onData: (bytes, position) => disk.write(bytes, position) }) : memory;
   const muxer = new Muxer({
     target, video: { codec: "V_VP9", width, height, frameRate: VIDEO_FPS },
     ...(sound ? { audio: { codec: "A_OPUS", sampleRate: 48_000, numberOfChannels: 2 } } : {}),
   });
-  return { muxer, target, voice: OPUS, type: "video/webm", extension: "webm" };
+  return { muxer, memory, voice: OPUS, type: "video/webm", extension: "webm" };
 }
 
 export interface VideoJob {
@@ -73,28 +82,28 @@ export interface VideoJob {
   alive(): boolean;
 }
 
-export async function encodeVideo({ canvas, size, seconds, frame, sound, progress, alive }: VideoJob): Promise<{ blob: Blob; extension: string }> {
+export interface MadeVideo {
+  file: MadeFile;
+  extension: string;
+  /** Said to the person when the video flashes faster than is safe; empty when it does not. */
+  warning: string;
+}
+
+export async function encodeVideo({ canvas, size, seconds, frame, sound, progress, alive }: VideoJob): Promise<MadeVideo> {
   const config = await videoConfig(size);
   if (!config) throw new Error("This computer's browser engine cannot make a video of this size.");
-  const { muxer, target, voice: voiceConfig, type, extension } = await container(config, Boolean(sound));
+  const disk = await stagedWriter();
+  const { muxer, memory, voice: voiceConfig, type, extension } = await container(config, Boolean(sound), disk).catch((reason) => { disk?.discard(); throw reason; });
+  const small = document.createElement("canvas");
+  [small.width, small.height] = [FLASH_WIDTH, FLASH_HEIGHT];
+  const look = small.getContext("2d", { willReadFrequently: true });
+  if (look) look.imageSmoothingQuality = "high";
+  const meter = flashMeter(VIDEO_FPS);
   let failed: unknown = null;
   const pictures = new VideoEncoder({ output: (chunk, meta) => muxer.addVideoChunk(chunk, meta), error: (reason) => { failed = reason; } });
   pictures.configure(config);
   try {
-    const frames = Math.round(seconds * VIDEO_FPS);
-    for (let index = 0; index < frames && alive(); index += 1) {
-      const now = index / VIDEO_FPS;
-      frame(now);
-      const picture = new VideoFrame(canvas, { timestamp: Math.round(now * 1e6), duration: Math.round(1e6 / VIDEO_FPS) });
-      pictures.encode(picture, { keyFrame: index % (VIDEO_FPS * 2) === 0 });
-      picture.close();
-      if (failed) throw failed;
-      // Let the encoder catch up, and the page breathe.
-      while (pictures.encodeQueueSize > 2) await new Promise((resolve) => window.setTimeout(resolve, 4));
-      if (index % 5 === 0) { progress(index, frames); await new Promise((resolve) => window.setTimeout(resolve, 0)); }
-    }
-    if (!alive()) throw new Error(VIDEO_STOPPED);
-    await pictures.flush();
+    // The sound goes first: a WebM is woven from both, and would hold every picture until its sound came.
     if (sound) {
       const board = new OfflineAudioContext(2, Math.ceil(48_000 * seconds), 48_000);
       const level = board.createGain();
@@ -117,20 +126,44 @@ export async function encodeVideo({ canvas, size, seconds, frame, sound, progres
       await voice.flush();
       voice.close();
     }
+    const frames = Math.round(seconds * VIDEO_FPS);
+    for (let index = 0; index < frames && alive(); index += 1) {
+      const now = index / VIDEO_FPS;
+      frame(now);
+      const picture = new VideoFrame(canvas, { timestamp: Math.round(now * 1e6), duration: Math.round(1e6 / VIDEO_FPS) });
+      pictures.encode(picture, { keyFrame: index % (VIDEO_FPS * 2) === 0 });
+      picture.close();
+      if (look) {
+        look.fillRect(0, 0, FLASH_WIDTH, FLASH_HEIGHT);
+        look.drawImage(canvas, 0, 0, FLASH_WIDTH, FLASH_HEIGHT);
+        meter.add(brightness(look.getImageData(0, 0, FLASH_WIDTH, FLASH_HEIGHT).data));
+      }
+      if (failed) throw failed;
+      await disk?.room();
+      // Let the encoder catch up, and the page breathe.
+      while (pictures.encodeQueueSize > 2) await new Promise((resolve) => window.setTimeout(resolve, 4));
+      if (index % 5 === 0) { progress(index, frames); await new Promise((resolve) => window.setTimeout(resolve, 0)); }
+    }
+    if (!alive()) throw new Error(VIDEO_STOPPED);
+    await pictures.flush();
     if (failed) throw failed;
     muxer.finalize();
+    const file = disk ? await disk.finish() : new Blob([memory.buffer], { type });
     progress(frames, frames);
+    return { file, extension, warning: flashWarning(meter.worst()) };
+  } catch (reason) {
+    disk?.discard();
+    throw reason;
   } finally {
     if (pictures.state !== "closed") pictures.close();
   }
-  return { blob: new Blob([target.buffer], { type }), extension };
 }
 
 /**
  * The plain way, for an engine that cannot encode by itself: the screen is recorded while
  * `show` plays it. It is only as smooth as this computer can draw at that size.
  */
-export async function recordScreen(canvas: HTMLCanvasElement, sound: MediaStream, size: VideoSize, show: () => Promise<void>): Promise<{ blob: Blob; extension: string }> {
+export async function recordScreen(canvas: HTMLCanvasElement, sound: MediaStream, size: VideoSize, show: () => Promise<void>): Promise<MadeVideo> {
   const type = VIDEO_TYPES.find((name) => MediaRecorder.isTypeSupported(name));
   if (!type) throw new Error("This computer's browser engine cannot record video.");
   const stream = new MediaStream([...canvas.captureStream(VIDEO_FPS).getVideoTracks(), ...sound.getAudioTracks()]);
@@ -145,5 +178,5 @@ export async function recordScreen(canvas: HTMLCanvasElement, sound: MediaStream
     if (recorder.state !== "inactive") recorder.stop();
     await stopped;
   }
-  return { blob: new Blob(chunks, { type }), extension: type.startsWith("video/mp4") ? "mp4" : "webm" };
+  return { file: new Blob(chunks, { type }), extension: type.startsWith("video/mp4") ? "mp4" : "webm", warning: "" };
 }

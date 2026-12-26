@@ -4,11 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-
 const MAX_EXPORTED_BYTES: usize = 512 * 1024;
-/// The most a file a card made may be once decoded.
-const MAX_EXPORTED_BINARY_BYTES: usize = 1024 * 1024 * 1024;
 /// What a card saves: a model, a table's numbers, a picture, a sound, a video. None of them runs.
 const EXPORTED_BINARY_EXTENSIONS: [&str; 9] = [
     "stl", "obj", "gltf", "glb", "csv", "png", "wav", "webm", "mp4",
@@ -93,37 +89,7 @@ pub(crate) fn save_material(path: String, content: String) -> Result<(), String>
     save_file(Path::new(&path), &content)
 }
 
-/// Joins base64 pieces, each decoded on its own, into at most `limit` bytes.
-fn decode_pieces(pieces: &[String], limit: usize) -> Result<Vec<u8>, String> {
-    let too_large = || "The file is larger than 1 GiB.".to_string();
-    // Four characters hold at most three bytes, so anything past this cannot fit.
-    let encoded = pieces
-        .iter()
-        .fold(0usize, |sum, piece| sum.saturating_add(piece.len()));
-    if encoded / 4 > limit / 3 + pieces.len() + 1 {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::with_capacity((encoded / 4 * 3).min(limit));
-    for piece in pieces {
-        STANDARD
-            .decode_vec(piece, &mut bytes)
-            .map_err(|_| "The file could not be read: a piece of it is not valid base64.")?;
-        if bytes.len() > limit {
-            return Err(too_large());
-        }
-    }
-    if bytes.is_empty() {
-        return Err("There is nothing to save: the file is empty.".into());
-    }
-    Ok(bytes)
-}
-
-fn save_bytes_with_replace(
-    path: &Path,
-    pieces: &[String],
-    limit: usize,
-    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), String> {
+fn check_binary_destination(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("Choose an absolute export path.".into());
     }
@@ -133,29 +99,11 @@ fn save_bytes_with_replace(
                 .into(),
         );
     }
-    check_destination(path)?;
-    let bytes = decode_pieces(pieces, limit)?;
-    // As for a material: the same-directory rename commits the whole file or nothing.
-    write_export_atomic_with(path, &bytes, replace)
-        .map_err(|error| format!("Couldn't save the file: {error}"))
+    check_destination(path)
 }
 
-fn save_bytes(path: &Path, pieces: &[String]) -> Result<(), String> {
-    save_bytes_with_replace(path, pieces, MAX_EXPORTED_BINARY_BYTES, |from, to| {
-        fs::rename(from, to)
-    })
-}
-
-/// Saves a file a widget made (a model, a table's numbers, a picture, a sound, a video) after the
-/// human chooses the destination in the system dialog. `pieces` are base64 in the standard alphabet, decoded in order and joined, so
-/// a long video never crosses to the app as one enormous string.
-#[tauri::command]
-pub(crate) async fn save_material_bytes(path: String, pieces: Vec<String>) -> Result<(), String> {
-    // A video can be hundreds of megabytes: decoded and written off the window's thread.
-    tauri::async_runtime::spawn_blocking(move || save_bytes(Path::new(&path), &pieces))
-        .await
-        .map_err(|error| format!("Couldn't save the file: {error}"))?
-}
+#[path = "staged_export.rs"]
+pub(crate) mod staged_export;
 
 /// Validates the one external action a generated material may request. Preview documents stay
 /// offline; the returned HTTPS URL is opened only after a human click in the host UI.
@@ -265,115 +213,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    fn export_directory(label: &str) -> std::path::PathBuf {
-        let directory =
-            std::env::temp_dir().join(format!("consilium-{label}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&directory).unwrap();
-        directory
-    }
-
-    #[test]
-    fn bytes_round_trip_across_pieces_whatever_they_are() {
-        let directory = export_directory("bytes");
-        // Every byte value, so most of it is not UTF-8, cut where a piece ends in padding.
-        let bytes: Vec<u8> = (0..=255u8).chain([0xff, 0xfe, 0x00, 0x80]).collect();
-        let pieces: Vec<String> = [&bytes[..100], &bytes[100..101], &bytes[101..]]
-            .iter()
-            .map(|piece| STANDARD.encode(piece))
-            .collect();
-        assert!(pieces[0].ends_with('=') && pieces[1].ends_with("=="));
-        let sound = directory.join("roar.wav");
-        save_bytes(&sound, &pieces).unwrap();
-        assert_eq!(std::fs::read(&sound).unwrap(), bytes);
-
-        // Saving again replaces the whole file, and leaves no temporary file beside it.
-        let video = directory.join("Walk.WEBM");
-        save_bytes(&video, &[STANDARD.encode([0x1a, 0x45, 0xdf, 0xa3])]).unwrap();
-        save_bytes(&sound, &[STANDARD.encode([7u8, 0, 255])]).unwrap();
-        assert_eq!(std::fs::read(&sound).unwrap(), [7u8, 0, 255]);
-        assert_eq!(std::fs::read(&video).unwrap(), [0x1a, 0x45, 0xdf, 0xa3]);
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn bytes_that_are_not_base64_are_refused_and_nothing_is_written() {
-        let directory = export_directory("bytes-bad");
-        let sound = directory.join("roar.wav");
-        std::fs::write(&sound, "existing").unwrap();
-        let good = STANDARD.encode(b"RIFF");
-        for bad in ["not base64!", "QUJD\n", "QUJ", "QUJD-_8="] {
-            let error = save_bytes(&sound, &[good.clone(), bad.to_string()]).unwrap_err();
-            assert!(error.contains("not valid base64"), "{bad}: {error}");
-        }
-        // Padding ends a piece: two pieces glued into one string are not one piece.
-        assert!(save_bytes(&sound, &[format!("{}{good}", STANDARD.encode(b"R"))]).is_err());
-        assert!(save_bytes(&sound, &[]).unwrap_err().contains("empty"));
-        assert!(save_bytes(&sound, &[String::new()]).unwrap_err().contains("empty"));
-        assert_eq!(std::fs::read_to_string(&sound).unwrap(), "existing");
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn bytes_are_bounded_and_extension_limited() {
-        let directory = export_directory("bytes-bound");
-        let piece = STANDARD.encode([1u8; 6]);
-        let replace = |from: &Path, to: &Path| fs::rename(from, to);
-        let sound = directory.join("roar.wav");
-        // Twelve bytes fit a limit of twelve; one piece more does not.
-        save_bytes_with_replace(&sound, &[piece.clone(), piece.clone()], 12, replace).unwrap();
-        assert_eq!(std::fs::read(&sound).unwrap(), [1u8; 12]);
-        for count in [3, 40] {
-            let error = save_bytes_with_replace(&sound, &vec![piece.clone(); count], 12, replace)
-                .unwrap_err();
-            assert!(error.contains("larger than 1 GiB"), "{count}: {error}");
-        }
-        assert_eq!(std::fs::read(&sound).unwrap(), [1u8; 12]);
-
-        // What a material is saved as stays with `save_material`; nothing that runs is taken.
-        for name in [
-            "active.exe", "page.html", "drawing.svg", "notes.md", "data.json", "notes.txt",
-            "script.js", "run.bat", "roar.wav.exe", "wav", "noextension",
-        ] {
-            let error = save_bytes(&directory.join(name), &[piece.clone()]).unwrap_err();
-            assert!(error.contains(".wav, .webm, or .mp4"), "{name}: {error}");
-            assert!(!directory.join(name).exists(), "{name}");
-        }
-        assert!(save_bytes(Path::new("relative.wav"), &[piece.clone()]).is_err());
-        assert!(save_bytes(&directory.join("missing").join("roar.wav"), &[piece.clone()]).is_err());
-        let saved = [
-            "rex.stl", "rex.obj", "rex.gltf", "rex.glb", "table.csv", "chart.png", "clip.webm",
-            "clip.mp4", "Tail.GLTF",
-        ];
-        for name in saved {
-            save_bytes(&directory.join(name), &[piece.clone()]).unwrap();
-            assert_eq!(std::fs::read(directory.join(name)).unwrap(), [1u8; 6], "{name}");
-        }
-        // Those, and the sound saved first: one of each kind a card may save, and no other file.
-        assert_eq!(EXPORTED_BINARY_EXTENSIONS.len(), 9);
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), saved.len() + 1);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn failed_atomic_replace_preserves_the_existing_bytes() {
-        let directory = export_directory("bytes-fail");
-        let video = directory.join("walk.webm");
-        std::fs::write(&video, "existing").unwrap();
-        let pieces = [STANDARD.encode([0u8, 159, 146, 150])];
-        let error = save_bytes_with_replace(&video, &pieces, 1024, |temporary, destination| {
-            assert_eq!(destination, video);
-            assert_eq!(std::fs::read(temporary).unwrap(), [0u8, 159, 146, 150]);
-            Err(std::io::Error::other("injected replacement failure"))
-        })
-        .unwrap_err();
-        assert!(error.contains("injected replacement failure"));
-        assert_eq!(std::fs::read_to_string(&video).unwrap(), "existing");
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
     #[cfg(unix)]
     #[test]
     fn exports_reject_a_real_symbolic_link_without_changing_its_target() {
@@ -400,18 +239,6 @@ mod tests {
         symlink(&target, &link).unwrap();
 
         let error = save_file(&link, "replace").unwrap_err();
-        assert!(error.contains("symbolic link"));
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
-        assert!(std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-
-        // The same holds for a sound or a video.
-        let sound = directory.join("export.wav");
-        std::fs::rename(&link, &sound).unwrap();
-        let link = sound;
-        let error = save_bytes(&link, &[STANDARD.encode(b"replace")]).unwrap_err();
         assert!(error.contains("symbolic link"));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         assert!(std::fs::symlink_metadata(&link)

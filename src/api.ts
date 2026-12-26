@@ -286,8 +286,12 @@ export interface LocalModelConfig {
 
 // False in a browser, and also while the app plays its demo: for that page it runs on sample data.
 export const IN_APP = IN_SHELL && !DEMO_TOUR;
-/** Saves bytes to a place the person chose. Works during the demo too, so its exports are real files. */
-export const saveBytes = (path: string, pieces: string[]) => invoke<void>("save_material_bytes", { path, pieces });
+// A file a card makes: begun, added to in pieces, then saved to a place the person chose or given
+// up (made-file.ts). Works during the demo too, so its exports are real files.
+export const exportOpen = () => invoke<string>("export_open");
+export const exportWrite = (id: string, position: number, piece: string) => invoke<void>("export_write", { id, position, piece });
+export const exportSave = (id: string, path: string) => invoke<void>("export_save", { id, path });
+export const exportDiscard = (id: string) => invoke<void>("export_discard", { id });
 /** The same for text the app saves as it is: a picture drawn as SVG, a page, notes. */
 export const saveTextFile = (path: string, content: string) => invoke<void>("save_material", { path, content });
 
@@ -1067,8 +1071,6 @@ const appApi = {
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
   saveMaterial: (path: string, content: string) => invoke<void>("save_material", { path, content }),
-  /** Saves bytes a card made (a sound, a video) where the person chose; `pieces` are base64, in order. */
-  saveMaterialBytes: (path: string, pieces: string[]) => invoke<void>("save_material_bytes", { path, pieces }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */

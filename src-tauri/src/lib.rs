@@ -3350,6 +3350,7 @@ pub fn run() {
         // Remembers the window's size, position, maximized and full-screen state across restarts.
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(move |app| {
+            materials::staged_export::tidy();
             #[cfg(windows)]
             {
                 let window = app.get_webview_window("main").ok_or("main profile window is missing")?;
@@ -3749,7 +3750,10 @@ pub fn run() {
             delete_all_conversations,
             export_markdown,
             materials::save_material,
-            materials::save_material_bytes,
+            materials::staged_export::export_open,
+            materials::staged_export::export_write,
+            materials::staged_export::export_save,
+            materials::staged_export::export_discard,
             set_voice,
             send_message,
             stop,

@@ -1,6 +1,7 @@
 import { Component, Fragment, lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, saveBytes, saveTextFile } from "./api";
+import { api, saveTextFile } from "./api";
+import { forget, putInPlace, type MadeFile } from "./made-file";
 import { IN_SHELL } from "./demo-guard.mjs";
 import { CardReveal, nestedRevealStyle } from "./CardReveal";
 import { netrunnerNestedWritingDelay } from "./card-writing.mjs";
@@ -168,9 +169,9 @@ function useActions(widget: Widget, by: string) {
 const TEXT_KINDS = /\.(svg|html|md|json|txt)$/i;
 
 /** Saves what a widget made (a model, a table, a sound, a video) to a place the person chooses. */
-async function saveBlob(filename: string, kind: string, blob: Blob): Promise<string> {
-  if (!IN_SHELL) {
-    const url = URL.createObjectURL(blob);
+async function saveBlob(filename: string, kind: string, file: MadeFile): Promise<string> {
+  if (!IN_SHELL && file instanceof Blob) {
+    const url = URL.createObjectURL(file);
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = filename;
@@ -180,13 +181,9 @@ async function saveBlob(filename: string, kind: string, blob: Blob): Promise<str
   }
   const path = await saveDialog({ title: `Export ${filename}`, defaultPath: filename, filters: [{ name: kind, extensions: [filename.split(".").pop() ?? "bin"] }] });
   if (!path) return "";
-  // Sent to the app in pieces of base64, so a long video never becomes one enormous string.
   // A drawing saved as SVG goes the way the app saves text, which checks it as text.
-  if (TEXT_KINDS.test(filename)) { await saveTextFile(path, await blob.text()); return `Saved ${filename}`; }
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  const pieces: string[] = [];
-  for (let at = 0; at < bytes.length; at += 0x6000) pieces.push(btoa(String.fromCharCode(...bytes.subarray(at, at + 0x6000))));
-  await saveBytes(path, pieces);
+  if (TEXT_KINDS.test(filename) && file instanceof Blob) { await saveTextFile(path, await file.text()); return `Saved ${filename}`; }
+  await putInPlace(file, path);
   return `Saved ${filename}`;
 }
 
@@ -608,6 +605,9 @@ const ARRIVAL_MS = 1500;
 const HOVER_OPEN_MS = 280;
 const HOVER_CLOSE_MS = 380;
 
+/** A finished video, kept until it is saved. */
+interface KeptVideo { name: string; file: MadeFile; size: VideoSize; warning: string; saving: boolean }
+
 /**
  * A card drawn in a cell of a dashboard. It is the same card, compact: nothing to pin, collapse
  * or export, and no arrival of its own. `holdModel` leaves its 3D view undrawn until asked.
@@ -664,15 +664,32 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   };
   // A video takes minutes to make. One whose save was cancelled or refused is kept, so pressing
   // the button again saves it and does not make it a second time.
-  const madeVideo = useRef<{ name: string; blob: Blob; size: VideoSize } | null>(null);
-  const saveVideo = (video: { name: string; blob: Blob; size: VideoSize }) => {
+  const madeVideo = useRef<KeptVideo | null>(null);
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      // Nobody can save it from a card that is closed. One being saved is let go once that is over.
+      const video = madeVideo.current;
+      if (video && !video.saving) { madeVideo.current = null; forget(video.file); }
+    };
+  }, []);
+  const saveVideo = (video: KeptVideo) => {
+    if (madeVideo.current && madeVideo.current.file !== video.file) forget(madeVideo.current.file);
     madeVideo.current = video;
-    saveBlob(video.name, "Video", video.blob).then(
+    video.saving = true;
+    const over = (note: string) => {
+      video.saving = false;
+      if (gone.current && madeVideo.current === video) { madeVideo.current = null; forget(video.file); }
+      setSaved(video.warning ? `${note} ${video.warning}` : note);
+    };
+    saveBlob(video.name, "Video", video.file).then(
       (note) => {
         if (note) madeVideo.current = null;
-        setSaved(note || "The video is made but not saved. Press Export video again to choose where it goes.");
+        over(note ? `${note}.` : "The video is made but not saved. Press Export video again to choose where it goes.");
       },
-      (reason) => setSaved(`${notSaved(reason)} The video is kept: press Export video again to save it.`),
+      (reason) => over(`${notSaved(reason)} The video is kept: press Export video again to save it.`),
     );
   };
   /** What makes this card's video: a model shows every animation in turn, a film is the film. */
@@ -801,7 +818,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
                       setRecording(true);
                       setSaved(isFilm ? "Making the video: every shot in order…" : "Making the video: every animation in turn…");
                       filmed.current.video(videoSize, (done, of) => setSaved(`Making the video: ${Math.round((100 * done) / Math.max(1, of))}%`)).then(
-                        ({ blob, extension }) => saveVideo({ name: `${fileStem(widget.title)}.${extension}`, blob, size: videoSize }),
+                        ({ file, extension, warning }) => saveVideo({ name: `${fileStem(widget.title)}.${extension}`, file, warning, size: videoSize, saving: false }),
                         (reason) => setSaved(reason instanceof Error ? reason.message : "That could not be recorded."),
                       ).finally(() => setRecording(false));
                     }}>{recording ? "Making video…" : "Export video"}</button>
