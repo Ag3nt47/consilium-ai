@@ -2883,6 +2883,12 @@ struct RealHost {
     review_dispatch: bool,
 }
 
+/// What asks `agent` in a trial with a real model (`local_trial_tests`).
+#[cfg(test)]
+pub(crate) fn trial_host(engine: &Engine, conv: &str, agent: &'static agents::Agent) -> impl council::Host {
+    RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1))
+}
+
 impl RealHost {
     fn new(engine: &Engine, pending: &Pending) -> Self {
         RealHost {
@@ -3229,15 +3235,22 @@ impl council::Host for RealHost {
         let mut live = prompt::linked_computers_note(&ctx);
         let specialist_generation = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message")
             .map(|event| event.id.clone());
-        if workspace.is_some() && specialist_generation.is_some() && !reviewing {
+        // A local model rereads all of this on every turn, so on the short instructions it is told
+        // about specialists, memory entries and voices only where its request is about them.
+        let short = focus.as_ref().filter(|_| focused).map(|focus| focus.topic());
+        let mentions = |words: &[&str]| short.as_deref().is_none_or(|topic| words.iter().any(|word| topic.contains(word)));
+        if workspace.is_some() && specialist_generation.is_some() && !reviewing && mentions(&["specialist"]) {
             live.push_str(crate::agent_roster::DELEGATION_PROMPT);
         }
         let memory_query = events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
             .map_or("", |e| e.text.as_str());
-        live.push_str(&crate::scoped_memory::for_prompt(&self.data,
+        let memories = crate::scoped_memory::for_prompt(&self.data,
             workspace.as_deref().filter(|_| settings.project_memory), agent.id, memory_query,
-            if local { 900 } else { 2_800 }));
-        live.push_str(&crate::voice_packs::agent_context(agent.id));
+            if local { 900 } else { 2_800 });
+        live.push_str(if mentions(&["memory", "memories", "remember", "forget"]) { &memories } else { crate::scoped_memory::entries_only(&memories) });
+        if mentions(&["voice", "speak", "read aloud", "narrat"]) {
+            live.push_str(&crate::voice_packs::agent_context(agent.id));
+        }
         if !reviewing {
             live.push_str(&crate::mission::tried(&self.data, conv, &events));
         }

@@ -412,7 +412,7 @@ pub(crate) async fn run_here(
     let model = model_for(agent, name, provider, &key).await?;
     // Fit to the host's context and the same reply-token budget sent in its request body.
     // An unknown local window is bounded too: Ollama may otherwise silently drop instructions.
-    let generation = provider.local.then(|| LocalGeneration::new(&model, window));
+    let generation = provider.local.then(|| LocalGeneration::for_model(provider, &model, window));
     // A model that thinks before it answers cannot do that inside the shape, and some servers do
     // not know the field: both are asked for plain text.
     let plain;
@@ -437,7 +437,7 @@ pub(crate) async fn run_here(
         Err(e) if provider.local && !cancel.is_cancelled() && context_retry_window(&e, reported_window).is_some() => {
             crate::local_work_log::retried("the server refused the request as larger than its window");
             let ctx = context_retry_window(&e, reported_window).unwrap_or(OLLAMA_DEFAULT_WINDOW);
-            let generation = LocalGeneration::new(&model, Some(ctx));
+            let generation = LocalGeneration::for_model(provider, &model, Some(ctx));
             // The refusal also says how many tokens this prompt really was: measure the ratio,
             // so a prompt the estimate let through is cut by enough the second time.
             let chars = system.chars().count() + prompt.chars().count();
@@ -472,7 +472,9 @@ pub(crate) async fn run_here(
             };
             // Keep the retry note inside the same input budget, including when the original
             // prompt filled the context window. Its position preserves it if trimming is needed.
-            let generation = LocalGeneration::new(&model, reported_window);
+            // A model that thought until its room ran out would only do so again.
+            let generation = LocalGeneration::for_model(provider, &model, reported_window);
+            let generation = if e.ends_with("empty reply") { generation.answering_at_once(provider, &model) } else { generation };
             let (system, prompt) = fit_to_window_at(&enhanced, prompt, generation, CHARS_PER_TOKEN as f64);
             let r = ask_once(name, provider, &key, &model, &system, &prompt, Some(generation), cancel, until).await?;
             Ok((r.0, r.1, model))
@@ -507,7 +509,24 @@ struct LocalGeneration {
     context: usize,
     max_tokens: usize,
     temperature: Option<f64>,
+    /// It thinks before it answers.
     reasoning: bool,
+    /// It could, and is asked to answer at once.
+    hushed: bool,
+}
+
+/// Whether local models that can think before they answer do so (`local_thinking` in Settings).
+static THINKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_local_thinking(on: bool) {
+    THINKING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Models that went on thinking, or whose server refused the request, when asked to answer at
+/// once. Each is asked once until Consilium restarts.
+fn heedless() -> &'static Mutex<std::collections::HashSet<(String, String)>> {
+    static HEEDLESS: std::sync::OnceLock<Mutex<std::collections::HashSet<(String, String)>>> = std::sync::OnceLock::new();
+    HEEDLESS.get_or_init(Default::default)
 }
 
 impl LocalGeneration {
@@ -526,7 +545,22 @@ impl LocalGeneration {
             max_tokens: (context / 4).min(if reasoning { 2048 } else { 1024 }),
             temperature: (!reasoning).then_some(0.2),
             reasoning,
+            hushed: false,
         }
+    }
+
+    /// The same model, asked to answer without thinking first: with the settings of one that
+    /// cannot think, because it does not need the room.
+    fn answering_at_once(self, provider: &Provider, model: &str) -> Self {
+        if !self.reasoning || heedless().lock().unwrap().contains(&(provider.base_url.to_string(), model.to_string())) {
+            return self;
+        }
+        Self { max_tokens: self.max_tokens.min(1024), temperature: Some(0.2), reasoning: false, hushed: true, ..self }
+    }
+
+    fn for_model(provider: &Provider, model: &str, window: Option<usize>) -> Self {
+        let generation = Self::new(model, window);
+        if THINKING.load(std::sync::atomic::Ordering::Relaxed) { generation } else { generation.answering_at_once(provider, model) }
     }
 }
 
@@ -709,9 +743,19 @@ async fn ask_once(
         }
         answer = plain;
     }
+    let hushed = generation.is_some_and(|generation| generation.hushed);
+    if hushed && answer.status.is_client_error() && context_from_error(&answer.body).is_none() {
+        // A server that does not know the field: the request without it is the one that counts.
+        body.as_object_mut().map(|body| body.remove("reasoning_effort"));
+        heedless().lock().unwrap().insert((provider.base_url.to_string(), model.to_string()));
+        answer = post(name, provider, key, &body, cancel, until).await?;
+    }
     let crate::api_stream::Answer { status, body: text, .. } = answer;
     if !status.is_success() {
         return Err(http_error(name, status, &text));
+    }
+    if hushed && thinking_of(&text).is_some() {
+        heedless().lock().unwrap().insert((provider.base_url.to_string(), model.to_string()));
     }
     // Before the reasoning is stripped below, and also when the answer was nothing but reasoning.
     if logged {
@@ -834,6 +878,10 @@ fn request_body(name: &str, model: &str, system: &str, prompt: &str, generation:
     let mut body = completion_body(model, system, prompt, generation);
     if generation.is_some() {
         body["stop"] = serde_json::json!(local_stops(name));
+        if generation.is_some_and(|generation| generation.hushed) {
+            // Ollama's name for it, from the chat-completions API; tried with Ollama 0.40.
+            body["reasoning_effort"] = serde_json::json!("none");
+        }
         if crate::local_reply::shell_of(system).is_some() {
             body["response_format"] = crate::local_reply::response_format();
         }

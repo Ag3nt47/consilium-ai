@@ -60,6 +60,8 @@ mod handover_log;
 mod hot_path_cost_tests;
 #[cfg(test)]
 mod seam_faults_tests;
+#[cfg(test)]
+mod local_trial_tests;
 mod local_reply;
 mod local_work_log;
 mod cloud_turn_log;

@@ -237,6 +237,9 @@ pub(crate) fn keywords(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a word can end in and still be the same word: "pager" is not a page.
+const ENDINGS: [&str; 6] = ["", "s", "es", "d", "ed", "ing"];
+
 /// The runbooks that are about `request`, best first: those whose keywords, or the words of
 /// whose name, the request uses. A one-word keyword also matches the word with an ending
 /// ("test" matches "tests" and "testing", never "latest").
@@ -247,7 +250,7 @@ pub fn matching<'a>(skills: &'a [Skill], request: &str) -> Vec<&'a Skill> {
         if keyword.contains(|c: char| !c.is_alphanumeric()) {
             request.contains(keyword)
         } else {
-            words.iter().any(|word| word.strip_prefix(keyword).is_some_and(|ending| ending.len() <= 3))
+            words.iter().any(|word| word.strip_prefix(keyword).is_some_and(|ending| ENDINGS.contains(&ending)))
         }
     };
     let mut scored: Vec<(usize, &Skill)> = skills
