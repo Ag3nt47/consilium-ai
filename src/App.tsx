@@ -86,6 +86,7 @@ import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
 import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
 import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
+import { LocalThinkingSwitch } from "./LocalThinking";
 import { MeaningSearchSettings } from "./MeaningSearch";
 import { ScorecardButton } from "./Scorecard";
 import { RuleBooks } from "./RuleBooks";
@@ -7215,6 +7216,11 @@ export default function App() {
             <LocalWorkLogSwitch
               on={council?.local_work_log ?? true}
               onSaved={(on) => setCouncil((c) => (c ? { ...c, local_work_log: on } : c))}
+              onError={setError}
+            />
+            <LocalThinkingSwitch
+              on={council?.local_thinking ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_thinking: on } : c))}
               onError={setError}
             />
             <LocalShapedRepliesSwitch

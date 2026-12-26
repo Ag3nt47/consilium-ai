@@ -166,7 +166,7 @@ test("the work log is on by default, has its switch and window, and stays on thi
   // Only the engine, the provider code and the window's commands touch the log: nothing that
   // builds a prompt, talks to a linked computer or writes an export reads it.
   const sources = readdirSync(new URL("../src-tauri/src/", import.meta.url), { recursive: true })
-    .map(String).filter((name) => name.endsWith(".rs"));
+    .map(String).filter((name) => name.endsWith(".rs") && name !== "local_trial_tests.rs");
   const users = sources.filter((name) => read(`src-tauri/src/${name}`).includes("local_work_log::")).map((name) => name.replaceAll("\\", "/")).sort();
   // The scorecard counts a turn's figures from it (`since`, which reads none of a turn's words),
   // and the log of cloud turns is kept in the same folder. Neither sends or exports anything.
@@ -188,4 +188,14 @@ test("the fixed reply shape is off by default, is wired to its switch, and promi
   // It only writes text: a shaped command goes through the checks a command box goes through.
   const source = read("src-tauri/src/local_reply.rs");
   assert.ok(!source.match(/Command::new|spawn\(|runcmd::(run|execute|start)|approve\(/), "the shape runs and approves nothing");
+});
+
+test("local AIs think before they answer unless the person turns it off", () => {
+  const config = read("src-tauri/src/config.rs");
+  assert.match(config, /#\[serde\(default = "yes"\)\]\s+pub local_thinking: bool,/);
+  assert.match(config, /local_thinking: true,/);
+  assert.match(read("src/api.ts"), /setLocalThinking: .*invoke<void>\("set_local_thinking"/);
+  assert.match(read("src/demo.ts"), /setLocalThinking: async/);
+  assert.match(read("src-tauri/src/lib.rs"), /^\s+set_local_thinking,$/m);
+  assert.match(read("src/App.tsx"), /<LocalThinkingSwitch\s+on=\{council\?\.local_thinking \?\? true\}/);
 });

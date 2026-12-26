@@ -792,4 +792,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(library);
         let _ = std::fs::remove_dir_all(project);
     }
+
+    #[test]
+    fn a_word_that_only_begins_with_a_keyword_is_not_about_it() {
+        let skill = |name: &str, words: &[&str]| Skill {
+            name: name.into(), summary: String::new(), keywords: words.iter().map(|word| word.to_string()).collect(), path: PathBuf::new(),
+        };
+        let all = [skill("web-ui", &["page", "form", ".css"]), skill("kit-run-tests", &["test"])];
+        let names = |request: &str| matching(&all, request).iter().map(|skill| skill.name.clone()).collect::<Vec<_>>();
+        assert!(names("The pager drops an item; keep the format of the latest list").is_empty());
+        assert_eq!(names("Fix both pages"), ["web-ui"]);
+        assert_eq!(names("Tidy style.css"), ["web-ui"]);
+        assert_eq!(names("It was tested; keep testing"), ["kit-run-tests"]);
+    }
 }

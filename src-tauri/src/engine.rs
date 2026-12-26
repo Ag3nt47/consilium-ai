@@ -3340,6 +3340,9 @@ impl council::Host for RealHost {
         if let Some(w) = workspace.as_deref().filter(|_| !local) {
             live.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
         }
+        if local {
+            crate::apiagent::set_local_thinking(settings.local_thinking);
+        }
         // Last, when everything the model is told is known: the shape is left out when any of it
         // teaches a box the shape has no field for. A review turn answers in its own form.
         if focused && settings.local_shaped_replies && !reviewing {
@@ -5128,6 +5131,21 @@ mod tests {
         assert!(board < focus, "the request comes after the board and the live status");
         assert!(prompt[focus..].contains(TASK));
         assert!(prompt.ends_with("END OF CONVERSATION. Write your next message as focusa now."), "{}", &prompt[focus..]);
+
+        // It rereads all of this every turn, so it is not told about what the request is not about.
+        for unrelated in ["SPECIALIST:", "Voice capabilities", "MEMORY_TOOL:", "Scoped memory"] {
+            assert!(!prompt.contains(unrelated), "{unrelated} in {prompt}");
+        }
+        assert!(!system.contains("from the `frontend-ui` rule book"), "a pager is not a page");
+        assert!(prompt.contains("TASK BOARD (shared): empty."));
+        // It is told when the request is about it.
+        let asked = engine.store.create("Asked").unwrap().id;
+        engine.store.set_workspace(&asked, engine.store.saved_workspace(&conv).unwrap().as_deref()).unwrap();
+        engine.store.append(&asked, "human", "message", vec![], "Ask a specialist, remember what they said, and tell me which voice is installed").unwrap();
+        let (_, told) = ask_local_model(&engine, &asked, "FocusT", vec!["Ready."]).await;
+        for related in ["SPECIALIST:", "Voice capabilities", "MEMORY_TOOL:"] {
+            assert!(told[0].1.contains(related), "{related} in {}", told[0].1);
+        }
 
         // Off the request: sent back once with the reason, and the second answer is the one posted.
         let (reply, prompts) = ask_local_model(&engine, &conv, "FocusB", vec!["```bash\nls -R\n```", search]).await;

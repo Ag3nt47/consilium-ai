@@ -747,8 +747,10 @@ async fn ask_once(
     if hushed && answer.status.is_client_error() && context_from_error(&answer.body).is_none() {
         // A server that does not know the field: the request without it is the one that counts.
         body.as_object_mut().map(|body| body.remove("reasoning_effort"));
-        heedless().lock().unwrap().insert((provider.base_url.to_string(), model.to_string()));
         answer = post(name, provider, key, &body, cancel, until).await?;
+        if answer.status.is_success() {
+            heedless().lock().unwrap().insert((provider.base_url.to_string(), model.to_string()));
+        }
     }
     let crate::api_stream::Answer { status, body: text, .. } = answer;
     if !status.is_success() {
@@ -781,6 +783,14 @@ pub(crate) async fn ask_for_test(
     let generation = provider.local.then(|| LocalGeneration::new(model, Some(4096)));
     let (text, usage) = ask_once(name, provider, key, model, system, prompt, generation, cancel, Instant::now() + Duration::from_secs(120)).await?;
     Ok((text, usage, model.to_string()))
+}
+
+/// One request to a local model asked to answer at once.
+#[cfg(test)]
+pub(crate) async fn ask_at_once_for_test(provider: &Provider, model: &str) -> Result<String, String> {
+    let generation = LocalGeneration::new(model, Some(8192)).answering_at_once(provider, model);
+    ask_once("Test", provider, "", model, "rules", "request", Some(generation), &CancellationToken::new(), Instant::now() + Duration::from_secs(120))
+        .await.map(|(text, _)| text)
 }
 
 /// Sends one request and reads its whole answer, showing it as it arrives when it comes in pieces.

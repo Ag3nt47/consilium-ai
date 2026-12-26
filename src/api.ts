@@ -432,6 +432,8 @@ export interface Council {
   guides_on_demand?: boolean;
   short_history?: boolean;
   local_shaped_replies?: boolean;
+  /** Local models that can think before they answer do so (on unless turned off). */
+  local_thinking?: boolean;
   /** Messages are also found by what they are about, with a model on this computer (off unless turned on). */
   meaning_search?: boolean;
   /** How long each cloud AI's turn took is logged on this computer, for the scorecard (on unless turned off). */
@@ -1151,6 +1153,7 @@ const appApi = {
   setGuidesOnDemand: (on: boolean) => invoke<void>("set_guides_on_demand", { on }),
   setLiveReplies: (on: boolean) => invoke<void>("set_live_replies", { on }),
   setLocalShapedReplies: (on: boolean) => invoke<void>("set_local_shaped_replies", { on }),
+  setLocalThinking: (on: boolean) => invoke<void>("set_local_thinking", { on }),
   /** The newest turns local AIs took, from the log kept on this computer. */
   localWorkLog: () => invoke<LocalWorkLogView>("read_local_work_log"),
   /** Deletes that log. Call only after the human confirmed it. */

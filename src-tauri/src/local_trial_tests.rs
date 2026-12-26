@@ -106,7 +106,6 @@ async fn a_real_local_model_does_small_jobs() {
     let Ok(url) = std::env::var("CONSILIUM_TRIAL_URL") else { return };
     let model = std::env::var("CONSILIUM_TRIAL_MODEL").expect("CONSILIUM_TRIAL_MODEL names the model");
     let on = |name: &str| std::env::var(name).is_ok_and(|value| value == "1");
-    crate::apiagent::set_local_thinking(!on("CONSILIUM_TRIAL_AT_ONCE"));
     let picked = std::env::var("CONSILIUM_TRIAL_JOBS").unwrap_or_default();
     let agent = crate::customai::test_agent(crate::customai::CustomAi {
         id: "trial".into(), name: "Trial".into(), base_url: url, model: model.clone(), local: true, host: None, launcher: None,
@@ -124,6 +123,7 @@ async fn a_real_local_model_does_small_jobs() {
             std::fs::write(folder.join(crate::work_check::PROJECT_CHECKS), format!("{check}\n")).unwrap();
         }
         let engine = Engine::open(&dir.join("data"), Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        engine.config.set_local_thinking(!on("CONSILIUM_TRIAL_AT_ONCE")).unwrap();
         engine.config.set_local_shaped_replies(on("CONSILIUM_TRIAL_SHAPED")).unwrap();
         let conv = engine.store.create(job.name).unwrap().id;
         engine.store.set_workspace(&conv, Some(folder.to_str().unwrap())).unwrap();
