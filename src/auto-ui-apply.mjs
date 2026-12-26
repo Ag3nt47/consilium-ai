@@ -3,6 +3,8 @@
 // Order matters: save the resume point, swap the screen, reload; the new screen reads it and
 // only removes it once the swap is confirmed, so a rollback still restores the draft.
 
+import { mayInterrupt } from "./may-interrupt.mjs";
+
 /** How long the human must leave keyboard and mouse alone before the screen reloads. */
 export const IDLE_MS = 4000;
 /** A saved resume point older than this belongs to some earlier reload and is ignored. */
@@ -11,16 +13,12 @@ export const RESUME_KEY = "consilium.ui-resume.v1";
 
 /**
  * Whether now is a safe moment: automatic apply is on, a screen update is staged, no update is
- * already running, no dialog is open, the human isn't typing in a field whose text a reload
- * would lose (the main draft is saved, so it doesn't count), they aren't scrolled up reading
- * earlier messages, nothing in the composer would be lost (unsent attachments, a recording or
- * transcription in progress), and they've been idle long enough.
+ * already running, they aren't scrolled up reading earlier messages, they've been idle long
+ * enough, and nothing they hold would be lost (may-interrupt.mjs). The main draft is saved
+ * across the reload, so it doesn't count.
  */
-export function readyToApply({ enabled, staged, updating, dialogOpen, editingOther, reading, attachments, capturing, idleMs }) {
-  return Boolean(
-    enabled && staged && !updating && !dialogOpen && !editingOther && !reading &&
-      !(attachments > 0) && !capturing && idleMs >= IDLE_MS,
-  );
+export function readyToApply({ enabled, staged, updating, reading, idleMs, ...held }) {
+  return Boolean(enabled && staged && !updating && !reading && idleMs >= IDLE_MS && mayInterrupt({ ...held, draft: "" }));
 }
 
 /** Saves where the human was, so the reloaded screen opens the same conversation and draft. */

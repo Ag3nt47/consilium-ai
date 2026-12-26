@@ -620,7 +620,13 @@ impl Engine {
             t => t.to_string(),
         };
         let text = text.as_str();
-        let targets = self.addressed(targets, text);
+        let targets = if source_event.is_some() && context.trigger.is_some() {
+            // A linked computer's command report. Its output may quote any handle; only the AI
+            // whose command it was is meant.
+            targets.into_iter().filter(|agent| self.config.is_member(agent)).collect()
+        } else {
+            self.addressed(targets, text)
+        };
         if use_local_fallback && targets.is_empty() {
             let linked_recipient = if request_key.is_some() {
                 self.has_linked_request_recipient(id, text, request_key, enrolled_peers)
@@ -661,6 +667,10 @@ impl Engine {
             mine.insert(event.id.clone());
             event
         };
+        if is_linked_report(&event) && is_passive_report(&event, &self.store.load(id)?) {
+            self.ui.event(&event);
+            return Ok(event);
+        }
         // A human message is always a wake event. Clear this before a new Council is built, or
         // its restart-safe wait filter would correctly (but now stale-ly) omit the addressed AI.
         let _ = crate::waiting::clear_conversation(self.store.dir(), id);
@@ -811,6 +821,9 @@ impl Engine {
     /// `join` and an AI's as `heard`. Otherwise this computer's council members answer it in a
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
+        if is_linked_report(event) {
+            return;
+        }
         // A retried board snapshot reuses its saved Consilium event. Its assigned work is already
         // visible to a running turn, and an answer after the event proves a completed dispatch.
         if event.sender == council::CONSILIUM
@@ -827,7 +840,10 @@ impl Engine {
             .filter(|m| !crate::switched::is_off(self.store.dir(), id, m))
             .collect();
         let human_targets = if event.sender == "human" {
-            let targets = if event.via.is_some() {
+            let targets = if event.trigger.is_some() && is_command_report(event) {
+                // Of a command run here: its output may quote any handle.
+                event.to.clone()
+            } else if event.via.is_some() {
                 prompt::linked_human_mentions(&event.text, &event.to, &prompt::here_slug()).unwrap_or_else(|| members.clone())
             } else {
                 self.addressed(if event.to.is_empty() { members.clone() } else { event.to.clone() }, &event.text)
@@ -1920,7 +1936,11 @@ impl Engine {
     /// The cursor can advance over unrelated events. A queued Signal request keeps its own
     /// dispatch even when another request for the same AI is already waiting.
     fn pending_for_messages(&self, conv: &str, messages: &[Event], rounds: u32) -> Pending {
-        let events = if messages.len() > 1 { self.store.load(conv).unwrap_or_default() } else { vec![] };
+        let events = if messages.len() > 1 || messages.iter().any(is_linked_report) {
+            self.store.load(conv).unwrap_or_default()
+        } else {
+            vec![]
+        };
         let stopped = self.store.stopped_peer_receipts(conv);
         self.pending_for_messages_in(conv, messages, rounds, &events, stopped.as_ref().ok())
     }
@@ -1931,6 +1951,9 @@ impl Engine {
     ) -> Pending {
         let mut pending = Pending::new(conv, vec![], rounds);
         for event in messages {
+            if is_passive_report(event, events) {
+                continue;
+            }
             let dispatch = Dispatch::from(event);
             if dispatch.is_peer_receipt() && !stopped.is_some_and(|receipts| !receipts.contains(&event.id)) {
                 continue;
@@ -2452,7 +2475,8 @@ don't repeat changes that are already made.",
         };
         let off = crate::switched::off(self.store.dir(), &pending.conversation);
         let recovered = pending.recover_dispatches(events, previous, |event, agent, already_dispatched| {
-            !stopped_receipts.contains(&event.id) && (already_dispatched || !mine.contains(&event.id))
+            !stopped_receipts.contains(&event.id) && !is_passive_report(event, events)
+                && (already_dispatched || !mine.contains(&event.id))
                 && self.config.is_member(agent) && !off.iter().any(|id| id == agent)
         });
         (events.last().map_or(0, |event| event.seq), recovered)
@@ -2749,6 +2773,10 @@ don't repeat changes that are already made.",
                 let mut all = true;
                 let mut stopped_receipts = None;
                 for m in messages {
+                    if is_linked_report(&m) && self.store.load(conv).is_ok_and(|events| is_passive_report(&m, &events)) {
+                        *c = m.seq;
+                        continue;
+                    }
                     if Dispatch::from(&m).is_peer_receipt() {
                         let receipts = stopped_receipts.get_or_insert_with(|| self.store.stopped_peer_receipts(conv));
                         match receipts {
@@ -7210,6 +7238,80 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_computers_command_report_wakes_nobody_here() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("a command on the other computer").unwrap().id;
+        let command = uuid::Uuid::new_v4().to_string();
+        let source = format!("ev:peer/{command}");
+        let suggestion = app.store.append_imported_with_trigger(
+            &conv, "gpt", "message", vec![], "Command suggestion", Some("Mac".into()), Some(source.clone()), None, None,
+        ).unwrap();
+        let report = crate::runcmd::report("ChatGPT", &command, 0, &crate::runcmd::Outcome {
+            code: Some(0), output: "checked @claude".into(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        // As a copy of another computer's conversation gets it, now and from an older version.
+        for (source, trigger) in [(Some("ev:peer/copied".to_string()), Some(source.clone())), (None, None)] {
+            let copied = app.store.append_imported_with_trigger(
+                &conv, "human", "message", vec!["gpt".into()], &report, Some("Mac".into()), source, trigger, None,
+            ).unwrap();
+            app.from_linked(&conv, &copied, &|| panic!("a linked computer's report must not start a turn"));
+            assert!(app.pending_for_messages(&conv, std::slice::from_ref(&copied), 1).targets.is_empty());
+        }
+        // As the computer that has the conversation gets it.
+        let relayed = app.send_with_delivery_context(
+            &conv, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/relayed"),
+            DeliveryContext { trigger: Some(suggestion.id.clone()), signal_group: None },
+        ).unwrap();
+        assert!(!app.busy(&conv) && !term.busy(&conv));
+        let events = app.store.load(&conv).unwrap();
+        assert!(events.iter().any(|event| event.id == relayed.id), "the report is still shown");
+        // After a restart nothing brings it back as a question either.
+        let mut again = Pending::new(&conv, vec![], 1);
+        again.dispatch_start = Some(0);
+        app.recover_dispatches_in(&mut again, None, None, &events, &HashSet::new(), &HashSet::new());
+        assert!(again.targets.is_empty() && again.dispatches.values().all(|queue| queue.is_empty()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_here_does_not_take_in_a_linked_computers_command_report() {
+        let (app, term, dir) = pair(300);
+        tokio::spawn(app.clone().watch(false));
+        let conv = app.store.create("a report during a turn").unwrap().id;
+        app.send(&conv, "hello", vec!["claude".into()], 1).unwrap();
+        let command = uuid::Uuid::new_v4().to_string();
+        let report = crate::runcmd::report("ChatGPT", &command, 0, &crate::runcmd::Outcome {
+            code: Some(0), output: "checked".into(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        // Written by the other process of this computer, so the watcher finds it in the log.
+        term.store.append_imported_with_trigger(
+            &conv, "human", "message", vec!["gpt".into()], &report, Some("Mac".into()), Some("ev:peer/late".into()), None, None,
+        ).unwrap();
+        until_idle(&[&app, &term], &conv).await;
+        assert!(app.store.load(&conv).unwrap().iter().all(|event| event.sender != "gpt"), "{:?}", said(&app, &conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_run_here_in_a_copied_conversation_goes_back_only_to_its_ai() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("a copied conversation").unwrap().id;
+        let suggestion = app.store.append(&conv, "gpt", "message", vec![], "Command suggestion").unwrap();
+        let report = crate::runcmd::report("ChatGPT", &suggestion.id, 0, &crate::runcmd::Outcome {
+            code: Some(0), output: "checked @claude".into(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        let saved = app.store.append_imported_with_trigger(
+            &conv, "human", "message", vec!["gpt".into()], &report, None, None, Some(suggestion.id.clone()), None,
+        ).unwrap();
+        app.from_linked(&conv, &saved, &|| true);
+        until_idle(&[&app, &term], &conv).await;
+        let answered: Vec<String> = app.store.load(&conv).unwrap().into_iter()
+            .filter(|event| event.kind == "message" && event.trigger.as_ref() == Some(&saved.id)).map(|event| event.sender).collect();
+        assert_eq!(answered, ["gpt"], "the output's own @claude asks nobody");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn passive_peer_status_only_wakes_an_actionable_owner() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("passive status with owned work").unwrap().id;
@@ -8273,6 +8375,23 @@ fn route(ticked: Vec<String>, mentioned: Vec<String>, is_member: impl Fn(&str) -
         return named;
     }
     ticked.into_iter().filter(|t| is_member(t)).collect()
+}
+
+/// What a command box did, as its runner saved it.
+fn is_command_report(event: &Event) -> bool {
+    crate::signal_chat::signal_text::native_command_receipt_ref(&event.sender, &event.kind, &event.text, event.via.as_deref()).is_some()
+}
+
+/// The report of a command that ran on a linked computer.
+fn is_linked_report(event: &Event) -> bool {
+    event.via.is_some() && is_command_report(event)
+}
+
+/// The computer that ran a command carries on with its own AI, so its report is only shown here
+/// and wakes nobody: the AI it names is that computer's, not the one of the same name here. Only
+/// a command asked for over Signal is answered here, by the computer that has the conversation.
+fn is_passive_report(event: &Event, events: &[Event]) -> bool {
+    is_linked_report(event) && !Dispatch::from(event).comes_from_signal(events)
 }
 
 #[cfg(test)]

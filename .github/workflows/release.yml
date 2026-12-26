@@ -431,6 +431,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           set -euo pipefail
           assets="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
@@ -457,4 +458,7 @@ jobs:
                   echo "::warning::Could not remove the extra Mac file $name from the release." ;;
             esac
           done
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          # A draft left by an earlier run still names that run's commit. Publishing makes the tag
+          # from it, so name the commit these installers were built from. GitHub leaves a tag that
+          # already exists where it is.
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --draft=false --latest
