@@ -58,7 +58,8 @@ and the window loads 1,188.9 kB of code at start where it loaded 1,181.1 kB, par
 0.4.1's card about Ollama.
 
 GitHub's checks, last 200 runs before this release: 121 passed, 18 failed, 60 cancelled. There
-is no figure for errors in use: Consilium sends none.
+is no figure for errors in use: Consilium sends none. One Windows
+test gave PowerShell 20 seconds to start and failed once on this release; it now waits up to 120.
 
 ## 2. Joints and their failure policy
 

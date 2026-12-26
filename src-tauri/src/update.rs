@@ -2576,7 +2576,8 @@ mod tests {
             }
 
             fn wait_for(&self, path: &Path, probe: &mut Probe) {
-                let deadline = Instant::now() + Duration::from_secs(20);
+                // GitHub's Windows machines have taken over 20 seconds to start PowerShell.
+                let deadline = Instant::now() + Duration::from_secs(120);
                 while !path.exists() {
                     if probe.0.as_mut().unwrap().try_wait().unwrap().is_some() {
                         let output = probe.finish();
@@ -2599,7 +2600,7 @@ mod tests {
 
         impl Probe {
             fn finish(&mut self) -> Output {
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline = Instant::now() + Duration::from_secs(120);
                 loop {
                     if self.0.as_mut().unwrap().try_wait().unwrap().is_some() {
                         return self.0.take().unwrap().wait_with_output().unwrap();
@@ -2634,7 +2635,7 @@ mod tests {
             let mut parent = fixture.spawn(&format!(
                 "[IO.File]::WriteAllText({}, 'running')\n\
                  $clock = [Diagnostics.Stopwatch]::StartNew()\n\
-                 while (-not [IO.File]::Exists({}) -and $clock.ElapsedMilliseconds -lt 60000) {{ [Threading.Thread]::Sleep(20) }}",
+                 while (-not [IO.File]::Exists({}) -and $clock.ElapsedMilliseconds -lt 600000) {{ [Threading.Thread]::Sleep(20) }}",
                 ps_quote(&ready), ps_quote(&exit),
             ));
             fixture.wait_for(&ready, &mut parent);
