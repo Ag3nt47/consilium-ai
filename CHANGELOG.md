@@ -1,12 +1,37 @@
 # Changelog
 
-## 0.4.1
+## 0.4.3
 
-- **Linux AppImage:** the 0.4.0 file named `Consilium-Linux-x86_64.AppImage` was a packaging tool, not Consilium. If you downloaded or updated to it, install 0.4.1 again from the README; your conversations and settings are kept in another folder. The release now stops unless each download is Consilium's own file for that version.
 - **Films.** A new `film` card cuts shots together and saves them as one video with sound, at 720p, 1080p or 4K. The AIs design each character and each set as a 3D model card, then the film puts them in shots: who is there, what they do and feel, the camera, the cut, subtitles or bubbles, effects, sounds and music. Play it, step through it, see it as a storyboard, or switch it to a pencil sketch. It is data like every other card, checked against fixed limits: no code, no files, no addresses. See [the film card](docs/GENERATIVE_WIDGETS.md#the-film-card).
 - **An anime look for 3D cards**, with drawn faces: thirteen expressions, blinking, and mouths that follow the words in a film. New for every model: parts that glow or can be seen through, eased animations, lofts that stay level, stars, and coloured light and shade.
 - **A second demo**: Settings, App and updates, **Play the anime demo**. A scripted council takes one prompt to a finished 86-second film, "A Star for the Lighthouse". The cards, buttons and exports in it are the app's own. See [docs/DEMO.md](docs/DEMO.md).
 - The AIs get the instructions for films only when a conversation is about one, or when they ask with `GUIDE: film`. The guide to cards grew by about 50 characters.
+
+## 0.4.2
+
+Repairs only: no new features and no change to how anything is saved. The whole record, with each cause and test, is in [docs/MAINTENANCE_0.4.2.md](docs/MAINTENANCE_0.4.2.md).
+
+- **Your saved data.** A file that could not be read was often taken for an empty one and saved over.
+  - Settings, API keys, custom AIs, messaging and the list of stopped AIs: a damaged file is now set aside beside the new one, and a file that is only busy is left alone.
+  - Deleting a message can no longer bring back earlier deleted ones, and an AI's note can no longer replace a memory file saved in another encoding.
+  - A crash while a message is being saved no longer costs the next message, or hides the whole conversation.
+- **Linked computers.** One damaged line no longer stops everything another computer sends. If the record of shared conversations cannot be read, sync pauses and says why. A command report from a linked computer no longer wakes AIs here.
+- **Commands.**
+  - One that starts a server in the background ends in about 2 seconds, not after 10 minutes.
+  - One that ran out of time shows what it had printed, and one that prints without end no longer fills the memory.
+  - Stop and time limits also end what the command started, on Windows too.
+- **AIs and network.** An answer that breaks off is said to be broken. A local model that ran out of time is not asked again from the start. A paired computer that goes away while its model answers is given up after 90 seconds, not 15 minutes.
+- **The window.**
+  - Delete removes the conversation its dialog was opened for, even if another opened meanwhile.
+  - A screen update or a reconnect no longer moves the window over an unsaved edit, an unsent message or an open dialog.
+  - A message that could not be sent goes back in the box without replacing what you typed since, and two quick clicks send once.
+  - Hidden workspace panes and 3D views stop reading and drawing.
+- **Installing and updating.** The installers check each download and keep the working copy until the new one is in place. The copy made of your projects before an update names any file it could not include.
+- **Cleanup** of finished worktrees keeps any that hold ignored files such as `.env`.
+
+## 0.4.1
+
+- **Linux AppImage:** the 0.4.0 file named `Consilium-Linux-x86_64.AppImage` was a packaging tool, not Consilium. If you downloaded or updated to it, install 0.4.1 again from the README; your conversations and settings are kept in another folder. The release now stops unless each download is Consilium's own file for that version.
 - **While you were away.** Come back after 20 minutes or more and Consilium offers a short briefing: missions that ended, commands that failed and are still not solved, commands cut off partway, tasks done, and what waits for you, across every conversation. It is read from saved records, so no AI is asked and no tokens are used. Nothing opens by itself. "Catch Me Up" in the command palette covers the last 24 hours, and "Brief me on the HUD" has Aurelia tell it in order.
 - **Local models reread less.** In a long conversation, older messages now leave a local model's window in steps instead of one at a time, so the program that runs it can reuse what it has already read. The part that differs from one request to the next went from 11,786 to 4,057 bytes with an 8,192-token window. It has not been timed with a real model.
 - **When Ollama stops** while a local AI is on, a card asks what to do: **Restart Ollama**, **Keep off**, **Troubleshoot** or **Not now**. Troubleshoot shows what Consilium found (its program, memory, disk, the last errors in Ollama's own log) and what to do about it, and **Ask the AIs** sends that to a cloud AI in the conversation. If Ollama comes back by itself, the card offers to turn on again the AIs that were switched off when it stopped.

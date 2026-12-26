@@ -119,15 +119,14 @@ fn a_line_still_being_written_is_neither_read_nor_lost() {
     let (given, _, _) = same_as_a_whole_read(&store, &id, 2, Some(&next), "after it");
     assert!(given.is_empty(), "and not a second time");
 
-    // Cut inside one character: a whole read gives nothing until the rest arrives, and so does
-    // the short one. Nothing is passed over meanwhile.
+    // Cut inside one character: the half line is not an entry yet, and hides none before it.
     let line = line_of(3, "human", "message", "🙂 is four bytes");
     let cut = line.windows(4).position(|bytes| bytes == "🙂".as_bytes()).unwrap() + 2;
     add_bytes(&path, &line[..cut]);
-    assert!(store.load(&id).unwrap().is_empty(), "a whole read of a log that is not all text is empty");
+    assert_eq!(store.load(&id).unwrap().len(), 2);
     let (given, kept, _) = same_as_a_whole_read(&store, &id, 2, Some(&next), "half a character");
     assert!(given.is_empty());
-    assert!(kept.is_none(), "no mark comes from a log that could not be read");
+    assert_eq!(kept.unwrap(), next, "a half-written line does not move the mark");
     add_bytes(&path, &line[cut..]);
     let (given, _, _) = same_as_a_whole_read(&store, &id, 2, Some(&next), "the character finished");
     assert_eq!(given.iter().map(|event| event.seq).collect::<Vec<_>>(), [3]);

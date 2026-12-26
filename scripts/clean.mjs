@@ -469,6 +469,8 @@ export function findCleanableTargets(opts = {}) {
         continue;
       }
       if (wt.state === "main" || wt.state === "missing") continue;
+      // Finished in every other way, so say why it is still there.
+      if (wt.state === "ignored") console.log(`Kept: ${wt.path} (${wt.reason})`);
       // A worktree that stays keeps its source, but a day-old Rust build cache is only disk space.
       const cache = join(wt.path, "src-tauri", "target");
       if (existsSync(cache)) add(cache, "idle worktree build cache", { aged: true, minAge: WORKTREE_MIN_IDLE_MS, buildSensitive: true });
@@ -537,7 +539,7 @@ export function healthReport(opts = {}) {
   if (others.length) {
     const count = (state) => others.filter((wt) => wt.state === state).length;
     const removable = others.filter((wt) => wt.removable).length;
-    lines.push(`Worktrees: ${others.length} (${removable} finished and removable, ${count("dirty")} with uncommitted files, ${count("unmerged")} with commits not on ${others[0].base ?? "the default branch"})`);
+    lines.push(`Worktrees: ${others.length} (${removable} finished and removable, ${count("dirty")} with uncommitted files, ${count("ignored")} with ignored files to keep, ${count("unmerged")} with commits not on ${others[0].base ?? "the default branch"})`);
     if (removable >= 10) warnings.push(`${removable} finished worktrees can be removed with \`npm run clean:long-run\` (their branches are kept).`);
     let cacheBytes = 0;
     for (const wt of others) {
@@ -700,9 +702,10 @@ Options:
 Active AI turns, builds, staged updates, and agent capacity locks are always
 preserved. If the process table cannot be read, cleanup fails safe.
 
-A worktree is removed only when it has no uncommitted or untracked files, all
-of its commits are on the default branch, and it was not used for a day. Its
-branch is kept. Conversations and task boards are never touched.
+A worktree is removed only when it has no uncommitted or untracked files, no
+ignored ones that a build would not make again (such as .env), all of its
+commits are on the default branch, and it was not used for a day. Its branch
+is kept. Conversations and task boards are never touched.
 `);
     process.exit(0);
   }

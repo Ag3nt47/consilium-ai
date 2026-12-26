@@ -378,7 +378,7 @@ pub async fn examine(entry: &CustomAi, data: &Path, ask: bool) -> Findings {
     };
     let Ok(client) = reqwest::Client::builder().user_agent("Consilium").timeout(PROBE_TIMEOUT).build() else { return found };
     let listed = match client.get(format!("{base}/models")).send().await {
-        Ok(response) if response.status().is_success() => response.json::<ModelList>().await.ok(),
+        Ok(response) if response.status().is_success() => crate::web_answer::json::<ModelList>(response).await.ok(),
         _ => None,
     };
     found.server_answers = listed.is_some();
@@ -416,7 +416,8 @@ pub async fn examine(entry: &CustomAi, data: &Path, ask: bool) -> Findings {
         Err(error) => Err(error.without_url().to_string()),
         Ok(response) => {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            // A test answer that broke off is a failed test; what it says then is why.
+            let text = crate::web_answer::refusal(response).await;
             let said = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
                 .and_then(|value| value["choices"][0]["message"].as_object().cloned())
@@ -615,7 +616,7 @@ pub async fn cleanup(data: &Path, busy: &[String], keep: &[String]) -> Cleaned {
     if let Ok(client) = reqwest::Client::builder().user_agent("Consilium").timeout(PROBE_TIMEOUT).build() {
         for endpoint in &endpoints {
             let loaded = match client.get(format!("{endpoint}/api/ps")).send().await {
-                Ok(response) => response.json::<Loaded>().await.map(|loaded| loaded.models).unwrap_or_default(),
+                Ok(response) => crate::web_answer::json::<Loaded>(response).await.map(|loaded| loaded.models).unwrap_or_default(),
                 Err(_) => continue,
             };
             for model in loaded {

@@ -14,16 +14,19 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::one_shot::{self, End};
 use crate::store::Event;
 
 /// Longest a command may run before it is stopped.
 const TIMEOUT: Duration = Duration::from_secs(600);
 /// Output kept for the AI; longer output keeps its start and end.
 const MAX_OUTPUT: usize = 12_000;
+/// Bytes kept of each of a command's two outputs, so one that prints without end does not fill the
+/// memory. All of what is kept goes into the saved output file.
+const OUTPUT_KEPT: usize = 4 * 1024 * 1024;
 const OUTPUT_HEAD_CHARS: usize = MAX_OUTPUT / 3;
 const OUTPUT_TAIL_CHARS: usize = MAX_OUTPUT * 2 / 3;
 const OUTPUT_GAP_START: &str = "\n\u{2026} (";
@@ -725,79 +728,36 @@ async fn run_script(
     let args: Vec<String> = plan.args.iter().map(|a| a.replace("{script}", &path).replace("{applescript}", &applescript)).collect();
 
     let mut cmd = tokio::process::Command::new(&plan.program);
-    cmd.args(&args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.args(&args).current_dir(cwd);
     // The human's current search path, so installed tools are found after an update too.
     if let Some(path) = crate::searchpath::joined() {
         cmd.env("PATH", path);
     }
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     let started = Instant::now();
-    let child = cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", plan.program));
-    let child = match child {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&file);
-            return Err(e);
-        }
-    };
-    let pid = child.id();
-    let stopped = async {
-        match stop {
-            Some(stop) => stop.cancelled().await,
-            None => std::future::pending().await,
-        }
-    };
-    let result = tokio::select! {
-        result = tokio::time::timeout(limit, child.wait_with_output()) => result,
-        _ = stopped => {
-            if let Some(pid) = pid {
-                kill_tree(pid);
-            }
-            let _ = std::fs::remove_file(&file);
-            return Err("stopped".into());
-        }
-    };
+    let result = one_shot::run(cmd, None, one_shot::Limits { time: limit, keep: one_shot::Keep::Ends(OUTPUT_KEPT), stop }).await;
     let _ = std::fs::remove_file(&file);
     let elapsed = started.elapsed();
-    match result {
-        Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-            let err = String::from_utf8_lossy(&out.stderr);
-            if !err.trim().is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&err);
-            }
-            Ok(Outcome { code: out.status.code(), output: clip(&crate::redact::scrub(text.trim_end())), elapsed, timed_out: false })
+    let finished = result.map_err(|e| format!("couldn't start {}: {e}", plan.program))?;
+    let (code, timed_out) = match finished.end {
+        End::Exited(status) => (status.code(), false),
+        End::Stopped => return Err("stopped".into()),
+        End::OutOfTime | End::TooMuch => (None, true),
+    };
+    let mut text = finished.stdout.text();
+    let err = finished.stderr.text();
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
         }
-        Ok(Err(e)) => Err(format!("the command failed to run: {e}")),
-        Err(_) => {
-            if let Some(pid) = pid {
-                kill_tree(pid);
-            }
-            Ok(Outcome { code: None, output: String::new(), elapsed, timed_out: true })
-        }
+        text.push_str(&err);
     }
-}
-
-fn kill_tree(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::killpg(pid as i32, libc::SIGKILL);
+    let mut text = crate::redact::scrub(text.trim_end());
+    let left_out = finished.stdout.left_out + finished.stderr.left_out;
+    if left_out > 0 {
+        // Said at the end too: what is shown of a long output is its start and its end.
+        text.push_str(&format!("\n[Consilium kept the start and the end of this output; {left_out} bytes between them were not kept]"));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(CREATE_NO_WINDOW).status();
-    }
+    Ok(Outcome { code, output: clip(&text), elapsed, timed_out })
 }
 
 /// The human's message reporting a run back to the AI that suggested it.

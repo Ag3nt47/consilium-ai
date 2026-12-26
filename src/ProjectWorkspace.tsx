@@ -134,6 +134,7 @@ function WorkspacePreview({
   pane,
   eco,
   hidden,
+  idle,
   onResolved,
   onObserved,
   onSaved,
@@ -143,6 +144,8 @@ function WorkspacePreview({
   pane: WorkspacePane;
   eco: boolean;
   hidden: boolean;
+  /** Nobody can see it: the pane is put away, or the whole workspace is. */
+  idle: boolean;
   onResolved: (requested: string, resolved: string) => void;
   onObserved: (path: string, revision: string, observedAt: number) => void;
   onSaved: (path: string, revision: string, changedAt: number) => void;
@@ -199,12 +202,13 @@ function WorkspacePreview({
 
   useEffect(() => {
     const scope = editorScope.current;
-    if (!scope) return;
+    // The file is read again as soon as the pane is back in view.
+    if (!scope || idle) return;
     let live = true;
     let running = false;
     const isCurrent = () => live && editorScope.current === scope;
     const refresh = async () => {
-      if (running) return;
+      if (running || document.hidden) return;
       running = true;
       try {
         const next = await api.projectWorkspacePreview(scope.conversation, scope.path, scope.root);
@@ -235,11 +239,13 @@ function WorkspacePreview({
     };
     void refresh();
     const timer = window.setInterval(refresh, eco ? 4000 : 1000);
+    document.addEventListener("visibilitychange", refresh);
     return () => {
       live = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [conversation, eco, onObserved, onResolved, pane.path, root]);
+  }, [conversation, eco, idle, onObserved, onResolved, pane.path, root]);
 
   const save = async () => {
     const scope = editorScope.current;
@@ -489,6 +495,7 @@ function PaneCard({
   agents,
   eco,
   hidden,
+  idle,
   update,
 }: {
   conversation: string;
@@ -498,6 +505,7 @@ function PaneCard({
   agents: readonly AgentInfo[];
   eco: boolean;
   hidden: boolean;
+  idle: boolean;
   update: (change: LayoutUpdate) => void;
 }) {
   const selected = layout.selected === pane.path;
@@ -610,6 +618,7 @@ function PaneCard({
           pane={pane}
           eco={eco}
           hidden={hidden}
+          idle={idle}
           onResolved={resolve}
           onObserved={observe}
           onSaved={saved}
@@ -715,7 +724,7 @@ export function ProjectWorkspacePanel({
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`} style={previewStyle}>
         {layout.panes.map((pane) => (
-          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
+          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} idle={hidden || !visiblePaths.has(pane.path)} update={update} />
         ))}
       </div>
     </section>

@@ -13,7 +13,7 @@ static WRITE: Mutex<()> = Mutex::new(());
 static CACHE: crate::file_cache::FileCache<BTreeMap<String, Vec<String>>> = crate::file_cache::FileCache::new();
 
 fn read(path: &Path) -> BTreeMap<String, Vec<String>> {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    crate::saved::read_to_show(path)
 }
 
 fn load(dir: &Path) -> BTreeMap<String, Vec<String>> {
@@ -70,12 +70,11 @@ fn update(dir: &Path, conversation: &str, change: impl FnOnce(&mut BTreeMap<Stri
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join(FILE);
     // Read from the disk, not from memory: this value is written back.
-    let mut all = read(&path);
+    let mut all = crate::saved::read_to_change(&path)?;
     change(&mut all);
     let now = effective_off(&all, conversation);
-    let tmp = dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    crate::store::replace_file(&tmp, &path).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
+    crate::store::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
     CACHE.forget(&path);
     Ok(now)
 }

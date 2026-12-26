@@ -58,6 +58,8 @@ const MAX_VERSION_ARGS: usize = 4;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 /// What is kept of a version answer. The version is on its first lines.
 const VERSION_OUTPUT_BYTES: usize = 4 * 1024;
+/// A program that prints more than this is not saying its version.
+const VERSION_PRINTED_BYTES: usize = 64 * 1024;
 /// The most the AIs are ever told about apps, whatever is installed and whatever the adapters
 /// say. Apps that do not fit are named or counted in a closing note and stay listed in Settings.
 pub(crate) const MAX_GUIDANCE_CHARS: usize = 2_000;
@@ -730,11 +732,12 @@ fn find(place: &Where, host: &Host) -> Option<Found> {
 }
 
 /// Asks a program its version. Only ever called for a built-in adapter, whose program names and
-/// arguments are compiled in. The program has a few seconds; one that prints more than a pipe
-/// holds never finishes in that time and is stopped, so the answer is small.
+/// arguments are compiled in. The program has a few seconds, and one that prints more than
+/// `VERSION_PRINTED_BYTES` is stopped, so the answer is small.
 fn ask_version(program: &Path, args: &[String]) -> Option<String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = crate::ci::run_with_timeout(program, &std::env::temp_dir(), &args, VERSION_TIMEOUT).ok()?;
+    let keep = crate::one_shot::Keep::Whole(VERSION_PRINTED_BYTES);
+    let output = crate::ci::capped_run_with_timeout(program, &std::env::temp_dir(), &args, VERSION_TIMEOUT, keep).ok()?;
     Some(output.chars().take(VERSION_OUTPUT_BYTES).collect())
 }
 

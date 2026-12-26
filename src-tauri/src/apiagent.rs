@@ -11,11 +11,12 @@
 //!   project folder whatever access level is set.
 
 use crate::store::TokenUsage;
+use crate::web_answer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,10 +75,12 @@ pub fn init(path: PathBuf) {
 }
 
 fn load() -> HashMap<String, Entry> {
-    PATH.get()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    PATH.get().map(|path| crate::saved::read_to_show(path)).unwrap_or_default()
+}
+
+/// The keys as saved, for a change that is written back: an unreadable file is not an empty one.
+fn load_to_change() -> Result<HashMap<String, Entry>, String> {
+    crate::saved::read_to_change(PATH.get().ok_or("key storage isn't ready")?)
 }
 
 fn save(all: &HashMap<String, Entry>) -> Result<(), String> {
@@ -85,22 +88,7 @@ fn save(all: &HashMap<String, Entry>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_string_pretty(all).map_err(|e| e.to_string())?;
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    crate::link::write_private(path, &serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?)
 }
 
 fn key(agent: &str, provider: &Provider) -> Option<String> {
@@ -132,7 +120,7 @@ pub fn set_key(agent: &str, value: &str) -> Result<(), String> {
         return Err("that doesn't look like an API key".into());
     }
     let _g = LOCK.lock().unwrap();
-    let mut all = load();
+    let mut all = load_to_change()?;
     if value.is_empty() {
         all.remove(agent);
     } else {
@@ -158,7 +146,7 @@ pub(crate) fn set_voice_key(engine: &str, key: &str) -> Result<(), String> {
 
 pub(crate) fn set_azure_speech_config(config: Option<(String, String)>) -> Result<(), String> {
     let _guard = LOCK.lock().unwrap();
-    let mut all = load();
+    let mut all = load_to_change()?;
     match config {
         Some((region, key)) => {
             all.insert(AZURE_SPEECH.to_string(), Entry { key, region: Some(region), ..Entry::default() });
@@ -172,7 +160,7 @@ pub(crate) fn set_azure_speech_config(config: Option<(String, String)>) -> Resul
 
 fn remember_model(agent: &str, model: &str) {
     let _g = LOCK.lock().unwrap();
-    let mut all = load();
+    let Ok(mut all) = load_to_change() else { return };
     // A key from the environment has no entry; don't create one holding an empty key.
     if let Some(e) = all.get_mut(agent) {
         if e.model.as_deref() != Some(model) {
@@ -217,10 +205,10 @@ async fn models(name: &str, provider: &Provider, key: &str) -> Result<Vec<String
         .await
         .map_err(|e| format!("{name}: couldn't reach {}: {}", provider.base_url, e.without_url()))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(http_error(name, status, &body));
+        return Err(http_error(name, status, &web_answer::refusal(resp).await));
     }
+    let body = web_answer::text(resp).await.map_err(|why| format!("{name}: {why}"))?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| format!("{name}: unreadable model list"))?;
     Ok(v["data"]
         .as_array()
@@ -440,7 +428,9 @@ pub(crate) async fn run_here(
     };
     let (system, prompt) = (system.as_str(), prompt.as_str());
     let reported_window = generation.map(|generation| generation.context);
-    match ask_once(name, provider, &key, &model, system, prompt, generation, cancel, timeout).await {
+    // One limit for the turn, however often the server is asked in it.
+    let until = Instant::now() + timeout;
+    match ask_once(name, provider, &key, &model, system, prompt, generation, cancel, until).await {
         Ok(r) => Ok((r.0, r.1, model)),
         // The server refused the prompt as oversized: fit to its named or probed window and ask
         // once more with a deliberately denser token estimate.
@@ -455,10 +445,11 @@ pub(crate) async fn run_here(
                 .map(|n| (chars as f64 / n as f64 * 0.9).min(CHARS_PER_TOKEN as f64))
                 .unwrap_or(CHARS_PER_TOKEN as f64 / 2.0);
             let (system, prompt) = fit_to_window_at(system, prompt, generation, cpt);
-            let r = ask_once(name, provider, &key, &model, &system, &prompt, Some(generation), cancel, timeout).await?;
+            let r = ask_once(name, provider, &key, &model, &system, &prompt, Some(generation), cancel, until).await?;
             Ok((r.0, r.1, model))
         }
-        Err(e) if e != "stopped" && provider.local && !cancel.is_cancelled() => {
+        // A model that used up the turn's time would only use it up again.
+        Err(e) if e != "stopped" && provider.local && !cancel.is_cancelled() && !is_out_of_time(&e) => {
             // A local model's turn shouldn't be lost to a hiccup: ask once more, saying why when
             // the answer came back empty. When nothing is listening there is nobody to ask; if
             // it is Ollama that stopped, the person is asked what to do (`ollama_down`).
@@ -483,7 +474,7 @@ pub(crate) async fn run_here(
             // prompt filled the context window. Its position preserves it if trimming is needed.
             let generation = LocalGeneration::new(&model, reported_window);
             let (system, prompt) = fit_to_window_at(&enhanced, prompt, generation, CHARS_PER_TOKEN as f64);
-            let r = ask_once(name, provider, &key, &model, &system, &prompt, Some(generation), cancel, timeout).await?;
+            let r = ask_once(name, provider, &key, &model, &system, &prompt, Some(generation), cancel, until).await?;
             Ok((r.0, r.1, model))
         }
         Err(e) => Err(e),
@@ -572,14 +563,14 @@ pub async fn local_window(provider: &Provider) -> Option<usize> {
     let client = client().ok()?;
     let ask = |path: &str| client.get(format!("{root}{path}")).timeout(Duration::from_secs(3)).send();
     if let Ok(resp) = ask("/props").await {
-        if let Ok(v) = resp.json::<serde_json::Value>().await {
+        if let Ok(v) = web_answer::json::<serde_json::Value>(resp).await {
             let n = v.pointer("/default_generation_settings/n_ctx").or_else(|| v.get("n_ctx")).and_then(|n| n.as_u64());
             if let Some(n) = n.and_then(|n| usize::try_from(n).ok()).filter(|n| *n >= 512) {
                 return Some(n);
             }
         }
     }
-    let ps: serde_json::Value = ask("/api/ps").await.ok()?.json().await.ok()?;
+    let ps: serde_json::Value = web_answer::json(ask("/api/ps").await.ok()?).await.ok()?;
     ollama_window(&ps, provider.prefer.first().copied().unwrap_or_default())
 }
 
@@ -663,9 +654,22 @@ pub(crate) fn is_unreachable(error: &str) -> bool {
     error.contains(UNREACHABLE)
 }
 
+/// Said when the turn's time was used up, for the same reason.
+const OUT_OF_TIME: &str = "timed out before its answer was complete";
+
+fn is_out_of_time(error: &str) -> bool {
+    error.contains(OUT_OF_TIME)
+}
+
 fn request_failed(name: &str, error: reqwest::Error) -> String {
     if error.is_connect() {
         return format!("{name}: {UNREACHABLE}. Is it running?");
+    }
+    if error.is_timeout() {
+        return format!("{name}: {OUT_OF_TIME}");
+    }
+    if error.is_body() || error.is_decode() {
+        return format!("{name}: the connection broke before its answer was complete");
     }
     format!("{name}: {}", error.without_url())
 }
@@ -680,7 +684,7 @@ async fn ask_once(
     prompt: &str,
     generation: Option<LocalGeneration>,
     cancel: &CancellationToken,
-    timeout: Duration,
+    until: Instant,
 ) -> Result<(String, Option<TokenUsage>), String> {
     let mut body = request_body(name, model, system, prompt, generation);
     // Only a turn that shows its answer as it is written asks for it in pieces (`draft`).
@@ -694,12 +698,12 @@ async fn ask_once(
     if logged {
         crate::local_work_log::sent(system.chars().count() + prompt.chars().count());
     }
-    let mut answer = post(name, provider, key, &body, cancel, timeout).await?;
+    let mut answer = post(name, provider, key, &body, cancel, until).await?;
     if live && answer.pieces_unwelcome(|error| context_retry_window(error, Some(OLLAMA_DEFAULT_WINDOW)).is_some()) {
         // Some servers refuse the request itself when asked for pieces. The plain request is the
         // one Consilium has always sent, so its outcome is the one that counts.
         crate::api_stream::ask_for_the_whole(&mut body);
-        let plain = post(name, provider, key, &body, cancel, timeout).await?;
+        let plain = post(name, provider, key, &body, cancel, until).await?;
         if plain.status.is_success() {
             crate::api_stream::note_refusal(provider.base_url);
         }
@@ -731,7 +735,7 @@ pub(crate) async fn ask_for_test(
     name: &str, provider: &Provider, key: &str, model: &str, system: &str, prompt: &str, cancel: &CancellationToken,
 ) -> Result<(String, Option<TokenUsage>, String), String> {
     let generation = provider.local.then(|| LocalGeneration::new(model, Some(4096)));
-    let (text, usage) = ask_once(name, provider, key, model, system, prompt, generation, cancel, Duration::from_secs(120)).await?;
+    let (text, usage) = ask_once(name, provider, key, model, system, prompt, generation, cancel, Instant::now() + Duration::from_secs(120)).await?;
     Ok((text, usage, model.to_string()))
 }
 
@@ -742,7 +746,7 @@ async fn post(
     key: &str,
     body: &serde_json::Value,
     cancel: &CancellationToken,
-    timeout: Duration,
+    until: Instant,
 ) -> Result<crate::api_stream::Answer, String> {
     let failed = |e: reqwest::Error| {
         // The error's own words do not say it was the time limit, so the log is told here.
@@ -751,7 +755,7 @@ async fn post(
         }
         request_failed(name, e)
     };
-    let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key).json(body).timeout(timeout).send();
+    let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key).json(body).timeout(until.saturating_duration_since(Instant::now())).send();
     let resp = tokio::select! {
         r = request => r.map_err(failed)?,
         _ = cancel.cancelled() => return Err("stopped".into()),
@@ -1036,6 +1040,67 @@ mod tests {
                 assert!(prompt.ends_with("LATEST REQUEST"));
             }
         }
+    }
+
+    /// A model server that takes each request and then does what `then` says; counts the requests.
+    async fn broken_server(then: fn(usize) -> Option<&'static str>) -> (Provider, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|end| end == b"\r\n\r\n") && socket.read_buf(&mut head).await.is_ok_and(|read| read > 0) {}
+                let number = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(answer) = then(number) {
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+                held.push(socket);
+            }
+        });
+        let provider = Provider {
+            base_url: Box::leak(base_url.into_boxed_str()), env_var: "", key_page: "",
+            prefer: &["fixture"], family: "", local: true,
+        };
+        (provider, asked)
+    }
+
+    #[tokio::test]
+    async fn a_local_model_that_ran_out_of_time_is_not_asked_again() {
+        let (provider, asked) = broken_server(|_| None).await;
+        let why = run_here("slow-fixture", "Fixture", &provider, "s", "p", &CancellationToken::new(), Duration::from_millis(500), Some(4096)).await.unwrap_err();
+        assert_eq!(why, "Fixture: timed out before its answer was complete");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_second_try_gets_what_is_left_of_the_time() {
+        // Refused at once, then never answered: one limit for both.
+        let (provider, asked) = broken_server(|number| {
+            (number == 0).then_some("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\nconnection: close\r\n\r\noops")
+        }).await;
+        let never = CancellationToken::new();
+        let work = run_here("retry-fixture", "Fixture", &provider, "s", "p", &never, Duration::from_secs(2), Some(4096));
+        let why = tokio::time::timeout(Duration::from_secs(60), work).await.unwrap().unwrap_err();
+        assert!(is_out_of_time(&why), "{why}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_broken_connection_is_named_and_a_local_model_is_asked_once_more() {
+        const CUT: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 5000\r\nconnection: close\r\n\r\n{\"choices\":[";
+        const WHOLE: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"Here.\"}}]}";
+        let (provider, asked) = broken_server(|_| Some(CUT)).await;
+        let why = run_here("cut-fixture", "Fixture", &provider, "s", "p", &CancellationToken::new(), Duration::from_secs(60), Some(4096)).await.unwrap_err();
+        assert_eq!(why, "Fixture: the connection broke before its answer was complete");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let (provider, _) = broken_server(|number| Some(if number == 0 { CUT } else { WHOLE })).await;
+        let (text, ..) = run_here("cut-fixture", "Fixture", &provider, "s", "p", &CancellationToken::new(), Duration::from_secs(60), Some(4096)).await.unwrap();
+        assert_eq!(text, "Here.");
     }
 
     #[tokio::test]

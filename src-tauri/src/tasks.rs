@@ -338,10 +338,8 @@ fn save_pending_reassignment(
     pending: &PendingReassignment,
 ) -> Result<(), String> {
     let path = reassignment_path(conversations, conversation);
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(pending).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    crate::store::replace_file(&tmp, &path).map_err(|e| e.to_string())
+    let text = serde_json::to_vec_pretty(pending).map_err(|e| e.to_string())?;
+    crate::store::write_atomic(&path, &text).map_err(|e| e.to_string())
 }
 
 /// Whether a saved ownership transfer still needs its chat note and dispatch published.
@@ -387,10 +385,13 @@ pub fn load_dispatch_snapshot(conversations: &Path) -> Result<(Board, BTreeMap<u
 }
 
 pub fn load(conversations: &Path, _conversation: &str) -> Board {
-    let Ok(_guard) = lock_board(conversations) else { return Board::default() };
-    load_stored(conversations)
-        .map(|stored| stored.board)
-        .unwrap_or_default()
+    load_checked(conversations).unwrap_or_default()
+}
+
+/// The board, for a decision that rests on what it says: an unreadable board is not an empty one.
+pub fn load_checked(conversations: &Path) -> Result<Board, String> {
+    let _guard = lock_board(conversations)?;
+    load_stored(conversations).map(|stored| stored.board)
 }
 
 /// Inspect the persisted canonical board without migration or repair writes.

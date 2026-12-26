@@ -22,8 +22,6 @@ const USUAL: [&str; 3] = ["http://127.0.0.1:11434", "http://127.0.0.1:1234", "ht
 /// Long enough for a computer without a graphics card to load the model first.
 const EMBED_TIMEOUT: Duration = Duration::from_secs(120);
 const LIST_TIMEOUT: Duration = Duration::from_secs(4);
-/// A reply past this is not a list of vectors for the few texts that were sent.
-const MAX_REPLY: usize = 16 * 1024 * 1024;
 const MAX_MODELS: usize = 64;
 /// Sent to see whether the model answers, how long its vectors are, and whether it is still the
 /// model the index was made with. It says nothing about the person or their conversations.
@@ -207,16 +205,8 @@ impl Embedder {
     }
 }
 
-/// The body of a reply, given up on when it is far larger than any answer to what was asked.
-async fn read(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "the reply broke off".to_string())? {
-        if body.len() + chunk.len() > MAX_REPLY {
-            return Err("the reply was far too large".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+async fn read(response: reqwest::Response) -> Result<Vec<u8>, String> {
+    crate::web_answer::bytes(response, crate::web_answer::MOST).await.map_err(|why| why.to_string())
 }
 
 async fn get(client: &reqwest::Client, url: &str) -> Result<Value, String> {

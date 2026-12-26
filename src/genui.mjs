@@ -1199,13 +1199,14 @@ export function indexWidgets(events) {
   for (const event of events.slice(-NEWEST_EVENTS)) {
     if (event.kind !== "message" || typeof event.text !== "string") continue;
     if (event.sender === "human") {
-      if (!event.text.includes(ACTION_PREFIX)) continue;
-      for (const row of event.text.split("\n")) {
-        const action = readActionLine(row);
-        if (!action) continue;
-        const key = `${action.widget_id}@${action.version}`;
-        sent.set(key, [...(sent.get(key) ?? []), { ...action, at: event.ts }]);
-      }
+      // A click is sent as a message of its own. What a command printed is sent as the person's
+      // too, and people quote; neither is an answer, so the line must be the whole message.
+      const text = event.text.trim();
+      if (!text.startsWith(ACTION_PREFIX) || text.includes("\n")) continue;
+      const action = readActionLine(text);
+      if (!action) continue;
+      const key = `${action.widget_id}@${action.version}`;
+      sent.set(key, [...(sent.get(key) ?? []), { ...action, at: event.ts }]);
       continue;
     }
     if (!event.text.includes("```")) continue;

@@ -180,9 +180,7 @@ fn edit<T>(data: &Path, conversation: &str, change: impl FnOnce(&mut Vec<Mission
     let at = file(data, conversation);
     let fail = |e: std::io::Error| format!("couldn't save the mission: {e}");
     std::fs::create_dir_all(data.join(FOLDER)).map_err(fail)?;
-    let new = at.with_extension("json.new");
-    std::fs::write(&new, serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?).map_err(fail)?;
-    std::fs::rename(&new, &at).map_err(fail)?;
+    crate::store::write_atomic(&at, &serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?).map_err(fail)?;
     Ok(out)
 }
 
@@ -575,9 +573,15 @@ impl Engine {
                     report.gaps.push(format!("Condition {} ({}): {why}", i + 1, one_line(&condition.text, 80)));
                 }
             }
-            let open = open_tasks(&tasks::load(self.store.dir(), conversation), events, mission.started_seq);
-            if !open.is_empty() {
-                report.gaps.push(format!("Tasks of this mission still open: {}", open.join("; ")));
+            match tasks::load_checked(self.store.dir()) {
+                Ok(board) => {
+                    let open = open_tasks(&board, events, mission.started_seq);
+                    if !open.is_empty() {
+                        report.gaps.push(format!("Tasks of this mission still open: {}", open.join("; ")));
+                    }
+                }
+                // Not "no open tasks": nobody knows.
+                Err(error) => report.gaps.push(format!("The task board could not be read, so its open tasks were not checked: {error}")),
             }
         }
         report.checks = match workspace {

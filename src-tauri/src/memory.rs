@@ -40,7 +40,7 @@ impl Memory {
     /// Preserves verification status tags like `[verified]`. Skips exact duplicates.
     pub fn remember(&self, who: &str, date: &str, facts: &[String]) -> Result<Vec<String>, String> {
         let _g = self.lock.lock().unwrap();
-        let mut text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let mut text = crate::saved::text_to_change(&self.path)?;
         let mut added = Vec::new();
         for f in facts {
             let f = &crate::redact::scrub(f);
@@ -72,10 +72,8 @@ impl Memory {
             }
         }
         if !added.is_empty() {
-            // Written to a temporary file and swapped in, so a crash can't leave half a memory file.
-            let tmp = self.path.with_extension("md.tmp");
-            std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
-            crate::store::replace_file(&tmp, &self.path).map_err(|e| e.to_string())?;
+            // Flushed and swapped in, so a crash can't leave half a memory file.
+            crate::store::write_atomic(&self.path, text.as_bytes()).map_err(|e| e.to_string())?;
         }
         Ok(added)
     }
