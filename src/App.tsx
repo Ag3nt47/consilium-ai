@@ -75,10 +75,14 @@ import {
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
-import { LocalWorkLogSwitch } from "./LocalWorkLog";
-import { MissionPanel, useMissions } from "./MissionPanel";
+import { LocalWorkLogSwitch } from "./LocalWorkLogSwitch";
+import "./mission.css";
+import { later } from "./later";
+import "./side-by-side.css";
+import { shiftButton } from "./night-shift.mjs";
 import { missionStatus } from "./mission.mjs";
-import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
+import { ApprovalInboxButton } from "./ApprovalInboxButton";
+import { useMissions, useNightShift, useWaitingApprovals } from "./panel-hooks";
 import { CatchUpButton, CatchUpPanel, useCatchUp } from "./CatchUp";
 import { OllamaCard } from "./OllamaCard";
 import { keepTabInDialog } from "./modal-focus.mjs";
@@ -88,16 +92,12 @@ import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
 import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
 import { LocalThinkingSwitch } from "./LocalThinking";
 import { MeaningSearchSettings } from "./MeaningSearch";
-import { ScorecardButton } from "./Scorecard";
-import { RuleBooks } from "./RuleBooks";
+import { ScorecardButton } from "./ScorecardButton";
 import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, startsInterrupt, voiceOn } from "./voice";
 import { onSpecialistVoice, refreshVoicePacks, VoiceDirector } from "./voice-packs";
-import { VoicePackPrompt, VoicePacksSettings } from "./VoicePacksSettings";
+import { VoicePackPrompt } from "./VoicePackPrompt";
 import { azureSpeechRegion } from "./azure-speech";
-import { VoiceSettings } from "./voicesettings";
-import { TrainingPacks } from "./TrainingPacks";
-import { MemoryInspector } from "./MemoryInspector";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
@@ -123,7 +123,6 @@ import { MenuButtons, MenuReturn, useSideMenu } from "./SideMenu";
 import "./side-menu.css";
 import { messageElementId } from "./conversation-search.mjs";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
-import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
 import { CardReveal, RevealOnArrival, commandRevealOutcomes, commandRevealReceipt, createCardArrivals, nestedRevealStyle, type CardArrivals, type CommandRevealState } from "./CardReveal";
 import { ChatAttachments } from "./ChatAttachments";
@@ -141,12 +140,8 @@ import { TaskBoardPanel } from "./tasks";
 import { WindowBridgeContext } from "./WindowBridge";
 import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
 import { estimate as estimateProgress, liveProgress } from "./live-progress.mjs";
-import { RepoDrawer } from "./repo";
-import { BranchesDrawer } from "./branches";
-import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme, demoTour } from "./demo";
-import { IN_SHELL, playDemo, takeDemoReturn } from "./demo-guard.mjs";
-import { DemoDirector } from "./DemoDirector";
+import { demoData } from "./demo-data";
+import { DEMO_TOUR, IN_SHELL, playDemo, takeDemoReturn } from "./demo-guard.mjs";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
@@ -161,7 +156,24 @@ import {
   slotMinBlockSize,
   type SlotFloorState,
 } from "./explainability-layout.mjs";
+// Last, so that it keeps the last word over the panels' own styles.
+import "./styles.css";
 
+const demoTour = DEMO_TOUR !== null;
+const { demoAddAi = false, demoDraft = "", demoRuleBooks = false, demoSettings = false, demoTheme = null } = demoData() ?? {};
+const ApprovalInbox = later(() => import("./ApprovalInbox").then((module) => module.ApprovalInbox));
+const BranchesDrawer = later(() => import("./branches").then((module) => module.BranchesDrawer));
+const CustomAiForm = later(() => import("./customai").then((module) => module.CustomAiForm));
+const DemoDirector = later(() => import("./DemoDirector").then((module) => module.DemoDirector));
+const MemoryInspector = later(() => import("./MemoryInspector").then((module) => module.MemoryInspector));
+const MissionPanel = later(() => import("./MissionPanel").then((module) => module.MissionPanel));
+const NightShiftPanel = later(() => import("./NightShift").then((module) => module.NightShiftPanel));
+const RepoDrawer = later(() => import("./repo").then((module) => module.RepoDrawer));
+const RuleBooks = later(() => import("./RuleBooks").then((module) => module.RuleBooks));
+const ToolsSettings = later(() => import("./tools").then((module) => module.ToolsSettings));
+const TrainingPacks = later(() => import("./TrainingPacks").then((module) => module.TrainingPacks));
+const VoicePacksSettings = later(() => import("./VoicePacksSettings").then((module) => module.VoicePacksSettings));
+const VoiceSettings = later(() => import("./voicesettings").then((module) => module.VoiceSettings));
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const WINDOW_CONTROL = (OS === "mac" || OS === "windows") && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
@@ -2737,6 +2749,8 @@ export default function App() {
   }, []);
   const [showMission, setShowMission] = useState(false);
   const mission = useMissions(current);
+  const [showNight, setShowNight] = useState(false);
+  const night = useNightShift();
   const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
@@ -5616,6 +5630,7 @@ export default function App() {
     { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
     { id: "catch-up", name: "Catch Me Up", hint: "What finished, failed and changed in the last 24 hours, from saved records", run: () => { inbox.refresh(); setShowCatchUp(true); } },
     { id: "mission", name: "Mission", hint: "Give the council one job, with a checked end, a report and undo", run: () => { if (current) setShowMission(true); } },
+    { id: "night-shift", name: "Night Shift", hint: "A list of jobs the council does while you are away, each checked, reviewed and kept on a branch", run: () => setShowNight(true) },
     { id: "workspace", name: "Workspace", hint: "Open or close the workspace beside the chat: files, web pages, maps, AI-built windows", run: () => { if (current) projectWorkspace.update(toggleWorkspace); } },
     { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
@@ -6540,6 +6555,10 @@ export default function App() {
                 title={runningMission ? runningMission.goal : "Give the council one job and come back to a report of what is proved and what is not"}>
                 {runningMission ? `Mission: ${missionStatus(runningMission, { busy, waiting: waitingHere }).text}` : "Mission"}
               </button>
+            )}
+            {shiftButton(night.view) && (
+              <button type="button" className={`btn small-btn mission-open${night.view?.running ? " on" : ""}`} onClick={() => setShowNight(true)}
+                title="What the council did and does while you are away">{shiftButton(night.view)}</button>
             )}
             {current && (
               <button type="button" className={`btn small-btn workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
@@ -8064,7 +8083,12 @@ export default function App() {
       {showMission && current && (
         <MissionPanel key={current} conversation={current} missions={mission.missions} failed={mission.failed} agents={agents}
           targets={composerTargets().to} workspace={meta?.workspace ?? null} autoRun={autoRunOn} busy={busy} waiting={waitingHere}
-          onRefresh={mission.refresh} onWaiting={() => { setShowMission(false); inbox.refresh(); setShowInbox(true); }} onClose={() => setShowMission(false)} />
+          onRefresh={mission.refresh} onWaiting={() => { setShowMission(false); inbox.refresh(); setShowInbox(true); }}
+          onNight={() => { setShowMission(false); setShowNight(true); }} onClose={() => setShowMission(false)} />
+      )}
+      {showNight && (
+        <NightShiftPanel key={current ?? ""} conversation={current} workspace={meta?.workspace ?? null} view={night.view} failed={night.failed} agents={agents}
+          onRefresh={night.refresh} onOpen={(id) => { setShowNight(false); setCurrent(id); }} onClose={() => setShowNight(false)} />
       )}
       {showSearch && (
         <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />

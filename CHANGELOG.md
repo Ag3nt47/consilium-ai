@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.0
+
+- **Night shift.** Give the council a list of jobs and leave. Each one is done in its own copy of the project, has to pass the project's checks, is reviewed by a second AI, and comes back as a branch for you to merge. In the morning there is a report. You choose the hours and the limits, and nothing starts before you allow commands in those copies. Nothing is pushed or published. See [the night shift](docs/NIGHT_SHIFT.md).
+- **It can improve a project by itself.** If you allow it, it takes open entries from the project's own to-do list, and then looks for one improvement it can measure. What went wrong in one job is given to the next ones.
+- **It knows when to stop.** Stop and Stop all end it. So do three failed jobs in a row, and a job whose AIs keep undoing each other starts again from the project as it was. After a restart it goes on where it was.
+- **Up to three jobs side by side.** One at a time is the default. Each job is told which files the others have changed, and finished jobs that change the same files say so before you merge.
+- **See the changes** of a night-shift job, old and new text side by side, before you merge it.
+- **Local AIs hold more of the conversation.** Ollama loads a model with room for 4,096 tokens by default. On a computer with 16 GB or more, Consilium now asks an Ollama on the same computer for 8,192, unless the model or you chose a size. It uses some more memory, and goes back to the model's own size if Ollama cannot do it.
+- **The window has less to load when it starts**: 974 kB instead of 1,309 kB. The demo and most panels are read when you open them.
+- **Fixed: old failures in a Node project counted against the AI.** The clean copy that failures are compared with had none of the project's installed packages.
+- **Fixed: the AIs called in when a local AI fails now see what the check-up found** in their first round, not the second.
+- **Fixed: a mission could pass with a test it had broken.** If an AI broke a test and committed that, the check compared with the last commit and took the failure for an old one. It now compares with the commit the mission began from. This affected missions since 0.4.0.
+- Mission no longer cuts off its right side in a narrow window.
+
+## 0.4.5
+
+- **Long videos no longer risk the window.** A card's video is written to disk piece by piece while it is made, and moved to where you choose once it is whole. Before, the finished file was copied through the window's memory several times, and saving a 4K film of about 800 MB could crash it and lose the export. If the save is cancelled or refused, the video is kept until you close the card. What an interrupted run leaves behind is removed the next time Consilium starts.
+- **Smaller videos.** Exports are H.264 MP4 where this computer can make one, and WebM where it cannot. Some systems made WebM files about four times larger than asked for.
+- **A warning about flashing.** Consilium measures every frame as it exports. If a video flashes more than three times in one second it says so, and at what time, because that can cause seizures in some people. It is a help and not a certified test, and it does not measure red flashes.
+- **Hand-drawn 2D.** A `drawings` card holds flat characters, places and lettering: ink lines that swell and taper, hard-edged shade, joints, and several drawings of a mouth or an eye. An `anime` card plays them as a film with a camera, effects, sounds, music and subtitles. There is no made-up speech: press **Voices** and choose a recording for each line, and the mouths follow it. See [the anime card](docs/GENERATIVE_WIDGETS.md#drawings-and-the-anime-card).
+- **Project templates.** Mission now starts from a short film, a game with a trailer, a 3D model for a game engine, or an app from idea to release. Answer a few questions and it writes the goal and the "done when" list, which you can change before it starts. A template is only words: it switches nothing on, and commands wait for you as always.
+- The task button no longer covers a dialog's Close button in a narrow window.
+
 ## 0.4.4
 
 - **Stop means stop.** One press ends every AI in the chat and nothing starts them again by itself: not Auto-continue, a command's result, a failed check, a linked computer's AI or a restart. Before, each of those could begin another round, and each needed its own press. Your next message, approval or Run lets them go on, and so does switching an AI or Auto-run on. A command that is already running finishes; its result is kept for when they do.

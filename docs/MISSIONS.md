@@ -3,6 +3,16 @@
 A mission is one job you give the council and then leave. Press **Mission** above the message box,
 say what should be done, and list what must be true at the end, one a line.
 
+## Start from a template
+
+Above the first question are four kinds of project: a **short film**, a **game with a trailer**, a
+**3D model for a game engine**, and an **app, from idea to release**. Choose one, answer its few
+questions and press **Write the mission**. It fills in the job, its steps and the "done when" list,
+and you can change every word before you start.
+
+A template is only words. It switches nothing on and approves nothing, and it asks the AIs for
+original work. A game or an app needs a project folder; a film or a model does not.
+
 ## What happens
 
 1. **Your files are saved first.** If the project folder is a Git repository, or holds some,
@@ -48,3 +58,5 @@ Git does not know yet. The panel says so and gives the reason.
 - The last ten missions of a conversation are kept, with their restore points.
 
 `src-tauri/src/mission.rs` holds the rules and `src-tauri/src/restore.rs` the copies.
+
+To give the council several jobs and leave, see the [night shift](NIGHT_SHIFT.md).

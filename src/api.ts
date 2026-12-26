@@ -1,6 +1,7 @@
 import type { WaitingApprovals } from "./approval-inbox.mjs";
 import type { CatchUp } from "./catch-up.mjs";
 import type { Mission, MissionUndone } from "./mission.mjs";
+import type { NightAction, NightItem, NightSettings, NightShift } from "./night-shift.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
@@ -8,7 +9,7 @@ import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { demoApi, onDemoActivity, onDemoDraft, onDemoEvent, onDemoTurn } from "./demo";
+import { demoData } from "./demo-data";
 import type { SearchOutcome } from "./conversation-search.mjs";
 import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
@@ -286,8 +287,12 @@ export interface LocalModelConfig {
 
 // False in a browser, and also while the app plays its demo: for that page it runs on sample data.
 export const IN_APP = IN_SHELL && !DEMO_TOUR;
-/** Saves bytes to a place the person chose. Works during the demo too, so its exports are real files. */
-export const saveBytes = (path: string, pieces: string[]) => invoke<void>("save_material_bytes", { path, pieces });
+// A file a card makes: begun, added to in pieces, then saved to a place the person chose or given
+// up (made-file.ts). Works during the demo too, so its exports are real files.
+export const exportOpen = () => invoke<string>("export_open");
+export const exportWrite = (id: string, position: number, piece: string) => invoke<void>("export_write", { id, position, piece });
+export const exportSave = (id: string, path: string) => invoke<void>("export_save", { id, path });
+export const exportDiscard = (id: string) => invoke<void>("export_discard", { id });
 /** The same for text the app saves as it is: a picture drawn as SVG, a page, notes. */
 export const saveTextFile = (path: string, content: string) => invoke<void>("save_material", { path, content });
 
@@ -1067,8 +1072,6 @@ const appApi = {
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
   saveMaterial: (path: string, content: string) => invoke<void>("save_material", { path, content }),
-  /** Saves bytes a card made (a sound, a video) where the person chose; `pieces` are base64, in order. */
-  saveMaterialBytes: (path: string, pieces: string[]) => invoke<void>("save_material_bytes", { path, pieces }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
@@ -1119,6 +1122,17 @@ const appApi = {
   /** Everything waiting for the person, in every conversation on this computer. */
   waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
   catchUpSince: (since: number) => invoke<CatchUp>("catch_up_since", { since }),
+  /** Jobs done while the person is away (src-tauri/src/night_shift.rs). `clock`: minutes ahead of UTC. */
+  nightShift: (clock: number) => invoke<NightShift>("night_shift", { clock }),
+  /** What the project's own to-do lists still have open. */
+  nightItems: (id: string) => invoke<NightItem[]>("night_items", { id }),
+  nightSettings: (id: string, settings: NightSettings, clock: number) => invoke<void>("night_settings", { id, settings, clock }),
+  nightAdd: (id: string, title: string, detail: string, doneWhen: string[], key: string | null) => invoke<void>("night_add", { id, title, detail, doneWhen, key }),
+  nightJob: (job: string, action: NightAction) => invoke<void>("night_job", { job, action }),
+  /** What one job changed, as a Git patch. */
+  nightChanges: (job: string) => invoke<{ patch: string; cut: boolean }>("night_changes", { job }),
+  nightRun: (on: boolean) => invoke<void>("night_run", { on }),
+  nightForgetLessons: () => invoke<void>("night_forget_lessons"),
   /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
   missions: (id: string) => invoke<Mission[]>("missions", { id }),
   startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),
@@ -1472,7 +1486,7 @@ export interface UpdateDownloadStatus {
 }
 
 export const api: typeof appApi = IN_APP ? appApi : ({
-  ...demoApi,
+  ...demoData()?.demoApi,
   conversationSyncStatus: async () => ({}),
   inboxReplayResult: async () => [] as string[],
 } as unknown as typeof appApi);
@@ -1532,22 +1546,22 @@ export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Prom
 }
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoEvent(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoEvent(fn));
   return listen<ChatEvent>("consilium://event", (msg) => fn(msg.payload));
 }
 
 export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoTurn(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoTurn(fn));
   return listen<TurnState>("consilium://turn", (msg) => fn(msg.payload));
 }
 
 export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoActivity(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoActivity(fn));
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
 }
 
 export function onDraft(fn: (draft: AgentDraft) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoDraft(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoDraft(fn));
   return listen<AgentDraft>("consilium://draft", (msg) => fn(msg.payload));
 }
 

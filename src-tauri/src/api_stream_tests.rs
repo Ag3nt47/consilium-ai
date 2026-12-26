@@ -93,12 +93,21 @@ async fn ask(base: &'static str, live: bool) -> (Asked, Vec<String>) {
     ask_at(provider, live).await
 }
 
+/// A model on this computer.
+pub(crate) fn local_provider(base: &'static str, model: &'static str) -> Provider {
+    Provider { base_url: base, env_var: "", key_page: "", prefer: vec![model].leak(), family: "", local: true }
+}
+
 async fn ask_at(provider: Provider, live: bool) -> (Asked, Vec<String>) {
+    watched(&provider, "test-model", live).await
+}
+
+pub(crate) async fn watched(provider: &Provider, model: &str, live: bool) -> (Asked, Vec<String>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let into = seen.clone();
     let sink: crate::draft::Sink = Arc::new(move |text| into.lock().unwrap().push(text));
     let cancel = CancellationToken::new();
-    let work = apiagent::ask_for_test("Test", &provider, "key", "test-model", "rules", "request", &cancel);
+    let work = apiagent::ask_for_test("Test", provider, "key", model, "rules", "request", &cancel);
     let answer = crate::draft::shown(live.then_some(sink), work).await;
     let seen = seen.lock().unwrap().clone();
     (answer, seen)

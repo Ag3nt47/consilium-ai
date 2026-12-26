@@ -16,6 +16,7 @@ pub enum Guide {
     Cards,
     Models,
     Film,
+    Drawn,
     Status,
     Files,
     Windows,
@@ -38,7 +39,7 @@ struct Entry {
     marks: &'static [&'static str],
 }
 
-const ENTRIES: [Entry; 9] = [
+const ENTRIES: [Entry; 10] = [
     Entry {
         guide: Guide::Cards,
         name: "cards",
@@ -64,6 +65,14 @@ const ENTRIES: [Entry; 9] = [
         words: &["film", "movie", "anime", "storyboard", "animatic", "cutscene", "trailer"],
         phrases: &["animated short", "short animation"],
         marks: &["\"type\":\"film\"", "\"type\": \"film\""],
+    },
+    Entry {
+        guide: Guide::Drawn,
+        name: "drawn",
+        offers: "hand-drawn 2D characters and backgrounds, and a 2D film played from them with voices the human recorded, exported as one video",
+        words: &["2d", "cel", "inbetween", "keyframe"],
+        phrases: &["hand-drawn", "hand drawn", "2-d", "drawn film", "flat animation"],
+        marks: &["\"type\":\"drawings\"", "\"type\": \"drawings\"", "\"type\":\"anime\"", "\"type\": \"anime\""],
     },
     Entry {
         guide: Guide::Status,
@@ -117,10 +126,10 @@ const ENTRIES: [Entry; 9] = [
     },
 ];
 
-/// What a guide builds on: a 3D model is a card, and a film is made of 3D models.
+/// What a guide builds on: a 3D model is a card, a film is made of 3D models, and drawings are cards.
 fn needs(guide: Guide) -> &'static [Guide] {
     match guide {
-        Guide::Models => &[Guide::Cards],
+        Guide::Models | Guide::Drawn => &[Guide::Cards],
         Guide::Film => &[Guide::Models, Guide::Cards],
         _ => &[],
     }
@@ -244,6 +253,7 @@ pub(crate) mod tests {
         assert_eq!(for_request("Make a 3D T. rex for a video game"), ["cards", "3d", "windows"]);
         assert_eq!(for_request("Animate the logo in Blender"), ["cards", "3d", "files"]);
         assert_eq!(for_request("Make a short anime about a lighthouse"), ["cards", "3d", "film"], "a film is made of 3D models, which are cards");
+        assert_eq!(for_request("Make a hand-drawn cartoon of a night clerk"), ["cards", "drawn"], "flat drawings need no 3D models");
         assert_eq!(for_request("Two polls, please"), ["cards"]);
         assert_eq!(for_request("Install ripgrep"), ["tools"]);
     }

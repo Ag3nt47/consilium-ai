@@ -143,13 +143,40 @@ pub fn keep_warm(config: std::sync::Arc<crate::config::Config>) {
                 .collect();
             targets.dedup();
             for (base, model) in targets {
-                let body = serde_json::json!({ "model": model, "keep_alive": KEEP_ALIVE });
                 // One at a time: loading two models at once on a small GPU only slows both.
-                let _ = client.post(format!("{base}/api/generate")).json(&body).send().await;
+                warm(&client, &base, &model).await;
             }
             tokio::time::sleep(WARM_EVERY).await;
         }
     });
+}
+
+/// Loads `model`, or keeps it loaded. When it turns out to have a window that is too small it
+/// is loaded again right away, so that no prompt has to wait for that.
+async fn warm(client: &reqwest::Client, base: &str, model: &str) {
+    for _ in 0..2 {
+        let window = crate::ollama_window::asked(base, model);
+        let mut body = serde_json::json!({ "model": model, "keep_alive": KEEP_ALIVE });
+        if let Some(window) = window {
+            body["options"] = serde_json::json!({ "num_ctx": window });
+        }
+        let Ok(answer) = client.post(format!("{base}/api/generate")).json(&body).send().await else { return };
+        if crate::ollama_window::refused(base, &body, answer.status()).is_some() {
+            continue; // once more, with its own window
+        }
+        if window.is_some() || !answer.status().is_success() {
+            return;
+        }
+        crate::apiagent::settle_window(base, model).await;
+        if crate::ollama_window::asked(base, model).is_none() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn warm_once(base: &str, model: &str) {
+    warm(&reqwest::Client::new(), base, model).await;
 }
 
 #[cfg(test)]

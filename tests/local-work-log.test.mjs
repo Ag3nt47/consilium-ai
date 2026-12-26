@@ -143,6 +143,7 @@ test("the work log is on by default, has its switch and window, and stays on thi
   const app = read("src/App.tsx");
   const dialog = read("src/LocalAiPreferences.tsx");
   const panel = read("src/LocalWorkLog.tsx");
+  const toggle = read("src/LocalWorkLogSwitch.tsx");
   assert.match(config, /#\[serde\(default = "yes"\)\]\s+pub local_work_log: bool,/);
   assert.match(config, /local_work_log: true,/);
   for (const [call, command] of [
@@ -155,9 +156,9 @@ test("the work log is on by default, has its switch and window, and stays on thi
   }
   // The switch sits with the other local-AI settings and says where the log goes and does not go.
   assert.match(app, /<LocalWorkLogSwitch\s+on=\{council\?\.local_work_log \?\? true\}/);
-  assert.match(panel, /Keep a work log for local AIs/);
-  assert.match(panel, /The log stays on this computer: it is never sent to an AI,\s+never synced to a linked computer, and not part of any export\./);
-  assert.match(panel, /Keys and tokens are masked, and no prompt is saved whole\./);
+  assert.match(toggle, /Keep a work log for local AIs/);
+  assert.match(toggle, /The log stays on this computer: it is never sent to an AI,\s+never synced to a linked computer, and not part of any export\./);
+  assert.match(toggle, /Keys and tokens are masked, and no prompt is saved whole\./);
   // The window is reached from Local AIs, and clearing asks first.
   assert.match(dialog, /if \(showWorkLog\) return <LocalWorkLog onClose=/);
   assert.match(dialog, /Show the work log/);

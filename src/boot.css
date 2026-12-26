@@ -1,0 +1,3 @@
+/* The window's colours for the moment before styles.css is read (netrunner, as in index.html).
+   No font size here: it would change every size given in rem. */
+html { background: #090b0e; color: #d5f7f2; }

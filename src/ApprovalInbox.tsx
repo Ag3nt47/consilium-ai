@@ -1,55 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, onEvent, senderName, type AgentInfo } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { senderName, type AgentInfo } from "./api";
 import {
-  badge, inboxSummary, itemKey, kindName, waitedFor, type WaitingApprovals, type WaitingGroup, type WaitingItem,
+  inboxSummary, itemKey, kindName, waitedFor, type WaitingApprovals, type WaitingGroup, type WaitingItem,
 } from "./approval-inbox.mjs";
 import "./approval-inbox.css";
-
-/** A burst of messages is read once, a moment after it ends. */
-const SETTLE_MS = 700;
-/** Items also leave by themselves: they go stale, or another window answers them. */
-const REFRESH_MS = 60_000;
-
-/** What waits for the person in every conversation, kept up to date while the app is open. */
-export function useWaitingApprovals(): { waiting: WaitingApprovals | null; refresh: () => void; failed: string } {
-  const [waiting, setWaiting] = useState<WaitingApprovals | null>(null);
-  const [failed, setFailed] = useState("");
-  const timer = useRef<number | undefined>(undefined);
-  const newest = useRef(0);
-  const read = useCallback(() => {
-    const mine = ++newest.current;
-    api.waitingApprovals()
-      .then((next) => { if (mine === newest.current) { setWaiting(next); setFailed(""); } })
-      .catch((error) => { if (mine === newest.current) setFailed(String(error)); });
-  }, []);
-  const refresh = useCallback(() => {
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(read, SETTLE_MS);
-  }, [read]);
-  useEffect(() => {
-    read();
-    // Its own function each time: a development remount removes the first subscription after adding the second.
-    const stop = onEvent(() => refresh());
-    const every = window.setInterval(read, REFRESH_MS);
-    return () => {
-      void stop.then((unlisten) => unlisten());
-      window.clearInterval(every);
-      window.clearTimeout(timer.current);
-      newest.current += 1;
-    };
-  }, [read, refresh]);
-  return { waiting, refresh, failed };
-}
-
-export function ApprovalInboxButton({ total, onOpen }: { total: number; onOpen: () => void }) {
-  if (!total) return null;
-  return (
-    <button type="button" className="btn wide approval-inbox-open" onClick={onOpen}
-      title="Requests, commands and tool calls waiting for you, in every conversation">
-      Waiting for you <span className="approval-inbox-badge">{badge(total)}</span>
-    </button>
-  );
-}
 
 function Row({ group, item, agents, busy, error, onDecide, onShow }: {
   group: WaitingGroup;

@@ -605,7 +605,20 @@ pub async fn local_window(provider: &Provider) -> Option<usize> {
         }
     }
     let ps: serde_json::Value = web_answer::json(ask("/api/ps").await.ok()?).await.ok()?;
-    ollama_window(&ps, provider.prefer.first().copied().unwrap_or_default())
+    let model = provider.prefer.first().copied().unwrap_or_default();
+    let window = ollama_window(&ps, model)?;
+    // Which window a model that is not loaded yet will get is not known, so it is left alone.
+    let loaded = ps["models"].as_array().is_some_and(|all| all.iter().any(|entry| same_ollama_model(entry["name"].as_str().unwrap_or_default(), model)));
+    Some(if loaded { crate::ollama_window::settle(base_url, model, window).await } else { crate::ollama_window::asked(base_url, model).unwrap_or(window) })
+}
+
+/// Has the window of a model that was just loaded looked at (`ollama_window`).
+pub(crate) async fn settle_window(base: &str, model: &str) {
+    let Ok(client) = client() else { return };
+    let Ok(answer) = client.get(format!("{base}/api/ps")).timeout(Duration::from_secs(3)).send().await else { return };
+    if let Some(window) = web_answer::json::<serde_json::Value>(answer).await.ok().and_then(|ps| ollama_window(&ps, model)) {
+        crate::ollama_window::settle(base, model, window).await;
+    }
 }
 
 /// The window named in a refusal like llama.cpp's "exceeds the available context size (8192 tokens)".
@@ -809,11 +822,14 @@ async fn post(
         }
         request_failed(name, e)
     };
-    let request = auth(client()?.post(format!("{}/chat/completions", provider.base_url)), key).json(body).timeout(until.saturating_duration_since(Instant::now())).send();
+    let request = auth(crate::ollama_window::request(&client()?, provider.base_url, body), key).timeout(until.saturating_duration_since(Instant::now())).send();
     let resp = tokio::select! {
         r = request => r.map_err(failed)?,
         _ = cancel.cancelled() => return Err("stopped".into()),
     };
+    if let Some(why) = crate::ollama_window::refused(provider.base_url, body, resp.status()) {
+        return Err(format!("{name}: {why}"));
+    }
     tokio::select! {
         answer = crate::api_stream::read(resp) => answer.map_err(|e| match e {
             crate::api_stream::Broken::Connection(e) => failed(e),

@@ -153,6 +153,11 @@ impl Drop for Checking {
     }
 }
 
+/// Whether a claim is being looked at now, which can take as long as the project's checks do.
+pub(crate) fn is_checking(conversation: &str) -> bool {
+    CHECKING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|all| all.contains(conversation))
+}
+
 fn file(data: &Path, conversation: &str) -> PathBuf {
     data.join(FOLDER).join(format!("{conversation}.json"))
 }
@@ -197,6 +202,21 @@ pub fn forget(data: &Path, conversation: &str) {
     if crate::store::valid_id(conversation) {
         let _ = std::fs::remove_file(file(data, conversation));
     }
+}
+
+/// Ends the open mission without a check, because the job it belongs to is over.
+pub(crate) fn give_up(data: &Path, conversation: &str, why: &str) -> Result<(), String> {
+    if active(data, conversation).is_none() {
+        return Ok(());
+    }
+    edit(data, conversation, |all| {
+        for mission in all.iter_mut().filter(|mission| mission.state == State::Working) {
+            mission.state = State::Gaps;
+            mission.ended = Some(crate::store::now_ms());
+            mission.report = Some(Report { gaps: vec![why.to_owned()], checks: "not run, because the job ended".into(), ..Report::default() });
+        }
+        Ok(())
+    })
 }
 
 fn point_name(id: &str, which: &str) -> String {
@@ -593,7 +613,9 @@ impl Engine {
                 let os = std::env::consts::OS;
                 let checks = work_check::plan(&folder, os, &crate::skills::library_dir(&self.data));
                 let stop = tokio_util::sync::CancellationToken::new();
-                match work_check::run(&checks, &folder, &self.data.join("run"), os, &stop, true, |_| {}).await {
+                // The commit the mission began from: its AIs commit their own work as they go.
+                let began = mission.before.iter().find(|point| point.repo == folder).and_then(|point| point.head.as_deref());
+                match work_check::run(&checks, &folder, &self.data.join("run"), os, &stop, began.or(Some(work_check::LAST_COMMIT)), |_| {}).await {
                     Ok(work_check::Verdict::Failed { check, evidence }) => {
                         report.gaps.push(format!("The project's check `{check}` fails:\n{evidence}"));
                         format!("`{check}` fails")

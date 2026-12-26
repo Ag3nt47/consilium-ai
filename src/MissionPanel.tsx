@@ -1,30 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, onEvent, senderName, type AgentInfo } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { api, senderName, type AgentInfo } from "./api";
 import {
   conditionsOf, missionStatus, proofText, tookText, undoneText, undoQuestion, type Mission, type MissionReport,
 } from "./mission.mjs";
+import { ProjectTemplates } from "./ProjectTemplates";
 import "./mission.css";
-
-/** The open conversation's missions, read again when Consilium or the person writes there. */
-export function useMissions(conversation: string | null): { missions: Mission[]; failed: string; refresh: () => Promise<void> } {
-  const [found, setFound] = useState<{ conversation: string | null; missions: Mission[]; failed: string }>({ conversation: null, missions: [], failed: "" });
-  const newest = useRef(0);
-  const refresh = useCallback(async () => {
-    const mine = ++newest.current;
-    if (!conversation) return;
-    const next = await api.missions(conversation).then((missions) => ({ missions, failed: "" }), (error) => ({ missions: [], failed: String(error) }));
-    if (mine === newest.current) setFound({ conversation, ...next });
-  }, [conversation]);
-  useEffect(() => {
-    void refresh();
-    const stop = onEvent((event) => {
-      if (event.conversation === conversation && (event.sender === "human" || event.kind === "system")) void refresh();
-    });
-    return () => { newest.current += 1; void stop.then((unlisten) => unlisten()); };
-  }, [conversation, refresh]);
-  // Never the last conversation's missions while this one's are read.
-  return found.conversation === conversation ? { missions: found.missions, failed: found.failed, refresh } : { missions: [], failed: "", refresh };
-}
 
 function Report({ report, agents }: { report: MissionReport; agents: AgentInfo[] }) {
   return (
@@ -60,7 +40,7 @@ function Report({ report, agents }: { report: MissionReport; agents: AgentInfo[]
   );
 }
 
-export function MissionPanel({ conversation, missions, failed, agents, targets, workspace, autoRun, busy, waiting, onRefresh, onWaiting, onClose }: {
+export function MissionPanel({ conversation, missions, failed, agents, targets, workspace, autoRun, busy, waiting, onRefresh, onWaiting, onNight, onClose }: {
   conversation: string;
   missions: Mission[];
   failed: string;
@@ -73,6 +53,7 @@ export function MissionPanel({ conversation, missions, failed, agents, targets, 
   waiting: number;
   onRefresh: () => Promise<void>;
   onWaiting: () => void;
+  onNight: () => void;
   onClose: () => void;
 }) {
   const [goal, setGoal] = useState("");
@@ -121,9 +102,11 @@ export function MissionPanel({ conversation, missions, failed, agents, targets, 
         <div className="approval-inbox-head"><h2>Mission</h2><button type="button" className="btn small-btn" onClick={onClose}>Close</button></div>
         <div className="mission-scroll">
           {(error || failed) && <p className="error-text" role="alert">{error || failed}</p>}
+          <button type="button" className="btn small-btn mission-night" onClick={onNight}>Night shift: a list of jobs while you are away…</button>
           {!running && (
             <form onSubmit={(event) => { event.preventDefault(); void start(); }}>
               <p className="muted small">Give the council one job and leave it. It plans the work, shares it out, and comes back with one report that says what is proved and what is not.</p>
+              <ProjectTemplates folder={Boolean(workspace)} onFill={(goal, done) => { setGoal(goal); setConditions(done); }} />
               <label>What should be done?
                 <textarea rows={3} value={goal} maxLength={4000} onChange={(event) => setGoal(event.target.value)} placeholder="Build a landing page for the bakery and get it ready to publish" />
               </label>

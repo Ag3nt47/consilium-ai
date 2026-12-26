@@ -135,7 +135,7 @@
       "src-tauri/src/wifi/ethernet.rs": 11,
       "src-tauri/src/wifi/linux_radio.rs": 1,
       "src-tauri/src/windows_update.rs": 15,
-      "src-tauri/src/worktree.rs": 3
+      "src-tauri/src/worktree.rs": 5
     },
     "osFiles": {
       "src-tauri/src/agent_pool.rs": "OS process-group isolation.",
@@ -203,7 +203,7 @@
       "src-tauri/src/wifi/linux_radio.rs": "Linux NetworkManager adapter; pure radio-state policy tests compile on every platform (#4447).",
       "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
-      "src-tauri/src/worktree.rs": "OS path normalization for git worktrees."
+      "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
     }
   }
 }

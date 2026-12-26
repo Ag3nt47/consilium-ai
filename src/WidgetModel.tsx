@@ -6,7 +6,7 @@ import { eventsBetween, musicSeconds, musicWav, scheduleMusic, scheduleSound, so
 import { buildModel, clipOf, degrees, drawnLight, makeInk, rippleCanvas, skyDome, starField } from "./model-build";
 import { prepareSurfaces } from "./model-surfaces";
 import { soundOut } from "./sound-out";
-import { canEncode, encodeVideo, recordScreen, VIDEO_FPS, VIDEO_STOPPED } from "./video-encode";
+import { canEncode, encodeVideo, recordScreen, VIDEO_FPS, VIDEO_STOPPED, type MadeVideo } from "./video-encode";
 import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 
 /** What a model can be saved as, made when asked for. */
@@ -16,7 +16,7 @@ export interface ModelExports {
   /** glTF 2.0 as text, with the joints, the materials and every animation: what a game engine opens. */
   gltf(): Promise<string>;
   /** A video of every animation in turn, with its sounds and the music, at the size asked for. */
-  video(size: VideoSize, progress: (done: number, of: number) => void): Promise<{ blob: Blob; extension: string }>;
+  video(size: VideoSize, progress: (done: number, of: number) => void): Promise<MadeVideo>;
 }
 
 const SPEEDS = [0.25, 0.5, 1, 2];

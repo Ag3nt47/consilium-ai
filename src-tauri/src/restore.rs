@@ -94,7 +94,7 @@ fn git_with(repo: &Path, index: Option<&Path>, input: Option<&[u8]>, args: &[&st
     }
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     git_with(repo, None, None, args).map(|out| String::from_utf8_lossy(&out).trim().to_string())
 }
 
@@ -184,16 +184,26 @@ fn restore_endings(repo: &Path, index: &Path, endings: &Endings, restored: &BTre
     Ok(())
 }
 
+fn written(repo: &Path) -> Result<(Index, String), String> {
+    let index = Index::new(repo)?;
+    git_with(repo, Some(&index.0), None, &["add", "--all", "--", "."])?;
+    let tree = String::from_utf8_lossy(&git_with(repo, Some(&index.0), None, &["write-tree"])?).trim().to_string();
+    Ok((index, tree))
+}
+
+/// A name for exactly what the files of a repository hold now: the same files give the same name.
+pub(crate) fn fingerprint(repo: &Path) -> Result<String, String> {
+    written(repo).map(|(_, tree)| tree)
+}
+
 fn take_one(repo: &Path, name: &str) -> Result<Point, String> {
     let new = paths(&git_with(repo, None, None, &["ls-files", "--others", "--exclude-standard", "-z"])?);
     let size: u64 = new.iter().filter_map(|path| std::fs::symlink_metadata(repo.join(path)).ok()).map(|file| file.len()).sum();
     if size > MAX_NEW_BYTES {
         return Err(format!("{} holds {} MB of files Git does not know yet, too much to keep a copy of", repo.display(), size / 1024 / 1024));
     }
-    let index = Index::new(repo)?;
-    git_with(repo, Some(&index.0), None, &["add", "--all", "--", "."])?;
+    let (index, tree) = written(repo)?;
     let endings = endings(repo, &index.0)?;
-    let tree = String::from_utf8_lossy(&git_with(repo, Some(&index.0), None, &["write-tree"])?).trim().to_string();
     let head = git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().filter(|head| !head.is_empty());
     let mut args = vec!["commit-tree", &tree, "-m", "Consilium restore point"];
     if let Some(head) = &head {
