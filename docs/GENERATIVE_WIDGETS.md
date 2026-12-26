@@ -82,8 +82,12 @@ The limit is 128 KiB for one widget.
   heard. The characters and sets are model cards of the same conversation. You can play it, step
   through it, see it as a storyboard, and save it as one video with sound. See
   [The film card](#the-film-card).
+- **drawings**: hand-drawn characters, places and lettering, with a colour palette, parts that
+  move and cels to swap.
+- **anime**: a hand-drawn film played from those sheets, with voices you recorded. See
+  [Drawings and the anime card](#drawings-and-the-anime-card).
 
-That is seventeen types: fifteen that hold data, the dashboard, which arranges cards, and the film, which is made of model cards.
+That is nineteen types: sixteen that hold data, the dashboard, which arranges cards, the film, which is made of model cards, and the anime card, which is played from drawings.
 
 ## The model card
 
@@ -266,7 +270,7 @@ a turn is longer), and one that plays once from its start to its end. The whole 
 most 90 seconds: each animation gets at most an equal share of that, so a long one is cut.
 Where the browser engine can encode video by itself (WebCodecs), each frame is drawn and encoded in its
 own time and the sound is rendered beside it, so the result does not depend on how fast the
-computer draws. It is then a WebM file. Otherwise the card is recorded live while the
+computer draws. It is then an MP4 file (H.264), or WebM where the engine has no H.264 encoder. Otherwise the card is recorded live while the
 animations play, which is only as smooth as the computer can draw at that size; the file is
 then WebM or MP4, whichever the engine records.
 
@@ -333,6 +337,58 @@ is for a model's animations, not for a film.
 
 A cast member whose card is missing, broken or not a model is left out of the picture, and the
 card says which one and why. A film needs one graphics context, however many cards are in it.
+
+## Drawings and the anime card
+
+A hand-drawn film is made of two kinds of card. A `drawings` card is a sheet of art: a `palette`
+of named colours and up to 40 `drawings`, each made of parts that can be joined, swayed or swapped
+for another cel. An `anime` card plays up to 16 such sheets, shot by shot, on a flat stage of
+1920 by 1080. Both are data: a path may only move, draw lines and draw curves, and a shape has
+colours, a line width and an opacity. Nothing in them is code, a file or an address.
+
+````
+```widget
+{"widget_id":"mia-art","type":"drawings","version":1,"title":"Mia","lifecycle_state":"ready",
+ "source_run_id":"task-9",
+ "data":{"palette":{"skin":"#fbe0cd","ink":"#2a2140"},
+  "drawings":[{"id":"bust","box":[0,0,400,400],"origin":[200,200],
+   "parts":[{"id":"head","shapes":[{"d":"M100 200C100 80 300 80 300 200C300 330 100 330 100 200Z","fill":"skin","ink":"ink","width":6}]},
+            {"id":"mouth","parent":"head","shows":"shut","cels":{
+              "shut":[{"d":"M170 260L230 260","ink":"ink","width":5}],
+              "small":[{"d":"M175 255L225 255L200 275Z","fill":"ink"}],
+              "wide":[{"d":"M165 250L235 250L200 300Z","fill":"ink"}]}}]}]}}
+```
+
+```widget
+{"widget_id":"hello","type":"anime","version":1,"title":"Hello","lifecycle_state":"ready",
+ "source_run_id":"task-9",
+ "data":{"sheets":[{"id":"mia","widget":"mia-art"}],
+  "shots":[{"id":"s1","title":"She says hello","seconds":2,
+   "layers":[{"id":"mia","sheet":"mia","drawing":"bust","keys":[[0,960,600,1.5]],
+     "talk":{"part":"mouth","cels":["shut","small","wide"]}}],
+   "say":[{"id":"m01","at":0.3,"seconds":1.2,"by":"mia","text":"Hello.","subtitle":"Hello."}]}]}}
+```
+````
+
+| In a shot | Meaning |
+| --- | --- |
+| `layers` | Up to 24, drawn in order. `keys` are `[seconds, x, y, size, turn, alpha, stretch]`; `cels` changes a part's drawing at a time; `moves` turns or shifts one part; `blink` and `talk` work by themselves. `depth` says how far a layer follows the camera, and `over` draws it above the effects. |
+| `camera` | `keys` of `[seconds, x, y, zoom, tilt]`, and `shake` as `[from, seconds, amount]`. |
+| `say` | Up to 8 lines: an `id` of its own, when, how long, who says it, the `text`, and a `subtitle`. |
+| `effects`, `sounds` | The same kinds as a film card's. |
+
+`timing` is `even`, `soft`, `out`, `in`, `hold` or `pop`. Characters move on twos and the camera on
+every frame. `songs` are written as a model's music and placed by `music` with `from`, `to` and
+`volume`. A film may have 80 shots and last 300 seconds.
+
+**Voices.** Consilium makes no speech for this card, not even a murmur. **Voices…** asks for
+recordings and matches each file to the line it is named after: `m01.wav` is line `m01`. The mouth
+follows how loud the recording is, and the music steps back while someone speaks. The files stay
+on this computer, are not copied, and are forgotten when the app closes.
+
+**Storyboard**, **Pencil** (the drawings without colour), **Words**, **Sound**, **Export video**
+and **Export frame** work as they do for a film. A sheet that is missing or broken is left out of
+the picture, and the card says which one and why.
 
 ## A dashboard of cards
 

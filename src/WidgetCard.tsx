@@ -10,7 +10,7 @@ import { cardWindow } from "./card-scene.mjs";
 import { orderConversationEvents } from "./conversation-events.mjs";
 import { clock } from "./fmt";
 import {
-  CHANGE_ACTION, WIDGET_TYPES, chartCsv, tableCsv, createActionRouter, dashboardCells, editKey, filmCast, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
+  CHANGE_ACTION, WIDGET_TYPES, animeSheets, chartCsv, tableCsv, createActionRouter, dashboardCells, editKey, filmCast, indexWidgets, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
   type ActionEvent, type ApprovalData, type ChartData, type DashboardData, type DiagramData, type DiffData, type DispatchResult, type ModelData,
   type SentAction, type TableData, type ThemeOverride, type TreeData, type TreeNode, type Widget, type WidgetIndex,
 } from "./genui.mjs";
@@ -22,6 +22,8 @@ import { FormWidget, KanbanWidget, MatrixWidget, PollWidget, StatsWidget, StepsW
 import "./genui.css";
 
 const WorkspaceMermaid = lazy(() => import("./WorkspaceMermaid"));
+const WidgetAnime = lazy(() => import("./WidgetAnime"));
+const WidgetDrawings = lazy(() => import("./WidgetDrawings"));
 const WidgetFilm = lazy(() => import("./WidgetFilm"));
 const WidgetModel = lazy(() => import("./WidgetModel"));
 const WidgetMap = lazy(() => import("./WidgetMap"));
@@ -648,7 +650,9 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const sent = index.sent.get(`${widget.id}@${widget.version}`) ?? [];
   const answer = sent.find((taken) => WIDGET_TYPES[widget.type].actions[taken.action]?.once);
   const locked = state !== "ready" && state !== "partial";
-  const visual = widget.type === "chart" || widget.type === "diagram" || widget.type === "model" || widget.type === "film";
+  const visual = widget.type === "chart" || widget.type === "diagram" || widget.type === "model" || widget.type === "film" || widget.type === "drawings" || widget.type === "anime";
+  /** Both kinds of film are played, saved as a video and saved as one picture in the same way. */
+  const isFilm = widget.type === "film" || widget.type === "anime";
   const loading = <div className="genui-skeleton" aria-hidden="true"><i /><i /><i /></div>;
   // The app says why it refused a file (a name with the wrong ending, a folder it may not write to).
   const notSaved = (reason: unknown) => (typeof reason === "string" && reason ? `That could not be saved: ${reason}` : "That could not be saved.");
@@ -672,7 +676,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
     );
   };
   /** What makes this card's video: a model shows every animation in turn, a film is the film. */
-  const filmed = widget.type === "film" ? film : widget.type === "model" && widget.data && (widget.data as ModelData).animations.length > 0 ? model : null;
+  const filmed = isFilm ? film : widget.type === "model" && widget.data && (widget.data as ModelData).animations.length > 0 ? model : null;
   const [recording, setRecording] = useState(false);
   const [videoSize, setVideoSize] = useState<VideoSize>("1080p");
   const here = { id: widget.id, version: widget.version, source, by, at };
@@ -747,6 +751,8 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
                 {widget.type === "film" && (cell?.holdModel
                   ? <ModelOnHold draw={cell.drawModel} />
                   : <Suspense fallback={loading}><WidgetFilm data={widget.data} members={filmCast(widget.data, index)} exports={film} /></Suspense>)}
+                {widget.type === "drawings" && <Suspense fallback={loading}><WidgetDrawings data={widget.data} /></Suspense>}
+                {widget.type === "anime" && <Suspense fallback={loading}><WidgetAnime id={widget.id} data={widget.data} sheets={animeSheets(widget.data, index)} exports={film} /></Suspense>}
                 {widget.type === "map" && <Suspense fallback={loading}><WidgetMap data={widget.data} title={widget.title} /></Suspense>}
                 {widget.type === "table" && <TableWidget data={widget.data} />}
                 {widget.type === "kanban" && <KanbanWidget data={widget.data} sent={sent} locked={locked} send={send} />}
@@ -788,19 +794,19 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
                 )}
                 {filmed && (
                   <button type="button" className="btn small-btn" disabled={recording}
-                    data-chat-hint={widget.type === "film" ? "Make one video of the whole film as it is shown here, with its sound." : "Make a video of every animation in turn, with its sounds and the music."}
+                    data-chat-hint={isFilm ? "Make one video of the whole film as it is shown here, with its sound." : "Make a video of every animation in turn, with its sounds and the music."}
                     onClick={() => {
                       if (madeVideo.current?.size === videoSize) return saveVideo(madeVideo.current);
-                      if (!filmed.current) return setSaved(`Scroll the ${widget.type} into view first.`);
+                      if (!filmed.current) return setSaved(`Scroll the ${isFilm ? "film" : "model"} into view first.`);
                       setRecording(true);
-                      setSaved(widget.type === "film" ? "Making the video: every shot in order…" : "Making the video: every animation in turn…");
+                      setSaved(isFilm ? "Making the video: every shot in order…" : "Making the video: every animation in turn…");
                       filmed.current.video(videoSize, (done, of) => setSaved(`Making the video: ${Math.round((100 * done) / Math.max(1, of))}%`)).then(
                         ({ blob, extension }) => saveVideo({ name: `${fileStem(widget.title)}.${extension}`, blob, size: videoSize }),
                         (reason) => setSaved(reason instanceof Error ? reason.message : "That could not be recorded."),
                       ).finally(() => setRecording(false));
                     }}>{recording ? "Making video…" : "Export video"}</button>
                 )}
-                {widget.type === "film" && widget.data && (
+                {isFilm && widget.data && (
                   <button type="button" className="btn small-btn" disabled={recording} data-chat-hint="Save the moment the film is at as a PNG picture, in the size chosen."
                     onClick={() => {
                       if (!film.current) return setSaved("Scroll the film into view first.");
