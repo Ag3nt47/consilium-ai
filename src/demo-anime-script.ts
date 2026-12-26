@@ -66,7 +66,7 @@ export function animeScript(): ScriptLine[] {
   return [
     { sender: "human", minutes: 0.2, to: COUNCIL, text: ANIME_PROMPT },
     { sender: "claude", minutes: 0.7, text: `Plan: ten steps. Each character and each set is a 3D card of its own. The film is one more card that puts them together, shot by shot, and we post it again as a newer version after every step. You can stop us anywhere.\n\n${plan(1, (index) => (index === 0 ? "doing" : "todo"))}` },
-    { sender: "claude", minutes: 1.6, text: `**A Star for the Lighthouse.** Emi keeps a lighthouse so that her brother Taku can sail home. One night she finds Pico, a small fallen star who has forgotten how to shine. A storm puts out the lamp while Taku is among the rocks.\n\nWhat it is about: you do not have to be big to be someone's light.\n\n${widget("anime-beats", "table", 1, "Story beats", { columns: ["Beat", "What happens", "Shots", "Seconds"], rows: [
+    { sender: "claude", minutes: 1.6, text: `"A Star for the Lighthouse". Emi keeps a lighthouse so that her brother Taku can sail home. One night she finds Pico, a small fallen star who has forgotten how to shine. A storm puts out the lamp while Taku is among the rocks.\n\nWhat it is about: you do not have to be big to be someone's light.\n\n${widget("anime-beats", "table", 1, "Story beats", { columns: ["Beat", "What happens", "Shots", "Seconds"], rows: [
       ["Beginning", "Emi keeps the light. A star falls. He has forgotten how to shine.", "1 to 7", 26],
       ["What is at stake", "Taku's lantern is out there, and he steers by her light.", "8 to 9", 7.2],
       ["The turn", "Lightning. The lamp dies. Taku is among the rocks.", "10 to 13", 12.2],
