@@ -6,14 +6,58 @@ import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 export const VIDEO_FPS = 30;
 export const VIDEO_STOPPED = "The video was stopped: the card was closed or replaced before it finished.";
 const VIDEO_TYPES = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm", "video/mp4"];
-const CODEC = (size: VideoSize) => (size === "4K" ? "vp09.00.51.08" : "vp09.00.41.08");
+const VP9 = (size: VideoSize) => (size === "4K" ? "vp09.00.51.08" : "vp09.00.41.08");
+const H264 = (size: VideoSize) => (size === "4K" ? "avc1.640033" : "avc1.640028");
 const BITRATE = (size: VideoSize) => (size === "4K" ? 32e6 : size === "1080p" ? 12e6 : 6e6);
+
+const settings = (codec: string, size: VideoSize): VideoEncoderConfig => {
+  const [width, height] = VIDEO_SIZES[size];
+  return { codec, width, height, framerate: VIDEO_FPS, bitrate: BITRATE(size) };
+};
+const supports = async (config: VideoEncoderConfig) => Boolean((await VideoEncoder.isConfigSupported(config).catch(() => ({ supported: false }))).supported);
+
+/**
+ * How this engine should write the video. H.264 first: it plays everywhere and keeps to its rate.
+ * WebKitGTK's VP9 encoder ignores the rate it is given, which made a detailed 4K film four times
+ * the size asked for, all of it held in memory.
+ */
+async function videoConfig(size: VideoSize): Promise<VideoEncoderConfig | null> {
+  for (const codec of [H264(size), VP9(size)]) {
+    const config = settings(codec, size);
+    if (await supports(config)) return config;
+  }
+  return null;
+}
 
 /** Whether this engine can encode a video of this size by itself. */
 export async function canEncode(size: VideoSize): Promise<boolean> {
   if (typeof VideoEncoder === "undefined" || typeof AudioEncoder === "undefined") return false;
-  const [width, height] = VIDEO_SIZES[size];
-  return Boolean((await VideoEncoder.isConfigSupported({ codec: CODEC(size), width, height }).catch(() => ({ supported: false }))).supported);
+  return Boolean(await videoConfig(size));
+}
+
+const AAC: AudioEncoderConfig = { codec: "mp4a.40.2", sampleRate: 48_000, numberOfChannels: 2, bitrate: 192_000 };
+const OPUS: AudioEncoderConfig = { ...AAC, codec: "opus" };
+
+/** The file being written: MP4 for H.264, WebM for VP9, with the same three steps. */
+async function container(config: VideoEncoderConfig, sound: boolean) {
+  const [width, height] = [config.width, config.height];
+  if (config.codec.startsWith("avc1")) {
+    const { Muxer, ArrayBufferTarget } = await import("mp4-muxer");
+    const target = new ArrayBufferTarget();
+    const aac = Boolean((await AudioEncoder.isConfigSupported(AAC).catch(() => ({ supported: false }))).supported);
+    const muxer = new Muxer({
+      target, fastStart: "in-memory", video: { codec: "avc", width, height, frameRate: VIDEO_FPS },
+      ...(sound ? { audio: { codec: aac ? "aac" as const : "opus" as const, sampleRate: 48_000, numberOfChannels: 2 } } : {}),
+    });
+    return { muxer, target, voice: aac ? AAC : OPUS, type: "video/mp4", extension: "mp4" };
+  }
+  const { Muxer, ArrayBufferTarget } = await import("webm-muxer");
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target, video: { codec: "V_VP9", width, height, frameRate: VIDEO_FPS },
+    ...(sound ? { audio: { codec: "A_OPUS", sampleRate: 48_000, numberOfChannels: 2 } } : {}),
+  });
+  return { muxer, target, voice: OPUS, type: "video/webm", extension: "webm" };
 }
 
 export interface VideoJob {
@@ -30,16 +74,12 @@ export interface VideoJob {
 }
 
 export async function encodeVideo({ canvas, size, seconds, frame, sound, progress, alive }: VideoJob): Promise<{ blob: Blob; extension: string }> {
-  const [width, height] = VIDEO_SIZES[size];
-  const { Muxer, ArrayBufferTarget } = await import("webm-muxer");
-  const target = new ArrayBufferTarget();
-  const muxer = new Muxer({
-    target, video: { codec: "V_VP9", width, height, frameRate: VIDEO_FPS },
-    ...(sound ? { audio: { codec: "A_OPUS", sampleRate: 48_000, numberOfChannels: 2 } } : {}),
-  });
+  const config = await videoConfig(size);
+  if (!config) throw new Error("This computer's browser engine cannot make a video of this size.");
+  const { muxer, target, voice: voiceConfig, type, extension } = await container(config, Boolean(sound));
   let failed: unknown = null;
   const pictures = new VideoEncoder({ output: (chunk, meta) => muxer.addVideoChunk(chunk, meta), error: (reason) => { failed = reason; } });
-  pictures.configure({ codec: CODEC(size), width, height, framerate: VIDEO_FPS, bitrate: BITRATE(size) });
+  pictures.configure(config);
   try {
     const frames = Math.round(seconds * VIDEO_FPS);
     for (let index = 0; index < frames && alive(); index += 1) {
@@ -63,7 +103,7 @@ export async function encodeVideo({ canvas, size, seconds, frame, sound, progres
       sound(board, level);
       const mixed = await board.startRendering();
       const voice = new AudioEncoder({ output: (chunk, meta) => muxer.addAudioChunk(chunk, meta), error: (reason) => { failed = reason; } });
-      voice.configure({ codec: "opus", sampleRate: 48_000, numberOfChannels: 2, bitrate: 192_000 });
+      voice.configure(voiceConfig);
       const left = mixed.getChannelData(0), right = mixed.getChannelData(1);
       for (let at = 0; at < mixed.length; at += 4800) {
         const length = Math.min(4800, mixed.length - at);
@@ -83,7 +123,7 @@ export async function encodeVideo({ canvas, size, seconds, frame, sound, progres
   } finally {
     if (pictures.state !== "closed") pictures.close();
   }
-  return { blob: new Blob([target.buffer], { type: "video/webm" }), extension: "webm" };
+  return { blob: new Blob([target.buffer], { type }), extension };
 }
 
 /**

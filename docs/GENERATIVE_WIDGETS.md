@@ -270,7 +270,7 @@ a turn is longer), and one that plays once from its start to its end. The whole 
 most 90 seconds: each animation gets at most an equal share of that, so a long one is cut.
 Where the browser engine can encode video by itself (WebCodecs), each frame is drawn and encoded in its
 own time and the sound is rendered beside it, so the result does not depend on how fast the
-computer draws. It is then a WebM file. Otherwise the card is recorded live while the
+computer draws. It is then an MP4 file (H.264), or WebM where the engine has no H.264 encoder. Otherwise the card is recorded live while the
 animations play, which is only as smooth as the computer can draw at that size; the file is
 then WebM or MP4, whichever the engine records.
 

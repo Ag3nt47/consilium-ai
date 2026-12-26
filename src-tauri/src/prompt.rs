@@ -872,7 +872,7 @@ table {\"columns\":[\"...\"],\"rows\":[[\"cell\",1]],\"caption\":\"...\"}; kanba
 \"required\":true}]} (never ask for a password, key or other secret in a form: it is refused); steps {\"steps\":[{\"id\":\"s1\",\
 \"title\":\"...\",\"state\":\"done|doing|todo|failed|skipped\",\"command\":\"...\",\"output\":\"...\"}]}. To show several cards together, post each as itself, then a dashboard \
 {\"columns\":2,\"items\":[{\"widget\":\"another-widget_id\",\"span\":2,\"height\":\"short|medium|tall\"}],\"note\":\"...\"}: up to 4 columns and 12 cards, \
-never another dashboard, and an edit to a card shows there too. film: see Films below. drawings, anime: `GUIDE: drawn`. A card that arrives is kept beside the \
+never another dashboard, and an edit to a card shows there too. film: see Films below. drawings, anime: see Drawn below. A card that arrives is kept beside the \
 chat until the human sends it back, so prefer updating one card to posting many. Consilium draws the card in the app's theme and shows a payload that fails its checks as plain \
 text. To update a card, post the same widget_id with a higher version; the older card is then marked replaced and takes no more \
 answers. The human's click reaches you as a line `WIDGET-ACTION: {\"widget_id\":\"...\",\"version\":1,\"action\":\"...\",\"payload\":{...}}` \
@@ -917,7 +917,7 @@ anime data: {\"sheets\":[{\"id\":\"mia\",\"widget\":\"the drawings card's widget
 \"blink\":{\"part\":\"eyes\",\"cel\":\"shut\",\"every\":3},\"talk\":{\"part\":\"mouth\",\"cels\":[\"closed\",\"small\",\"wide\"]}}],\"say\":[{\"id\":\"m01\",\"at\":0.3,\"seconds\":1.4,\"by\":\"mia\",\"text\":\"...\",\"subtitle\":\"...\"}],\
 \"effects\":[{\"kind\":\"speed|focus|impact|flash|petals|snow|rain|sparkles|fade\",\"at\":0,\"seconds\":1,\"amount\":0.5}],\"sounds\":[{\"at\":0.5,\"sound\":\"thud\"}]}],\"sounds\":[],\"songs\":[{\"id\":\"theme\",...}],\"music\":[{\"song\":\"theme\",\"from\":0,\"to\":20,\"volume\":0.6}]}. \
 A camera key is [seconds,x,y,zoom,tilt]; a layer key [seconds,x,y,size,turn,alpha,stretch]; a move key [seconds,x,y,turn,wide,high]. timing is even, soft, out, in, hold or pop. depth 0 stays still, 1 follows the camera, null ignores it (lettering); \"over\":true draws above the effects (captions). \
-Sounds and songs are {\"id\":\"thud\",\"layers\":[{\"wave\":\"sine|triangle|square|sawtooth|noise\",\"from\":120,\"to\":40,\"at\":0,\"length\":0.4,\"volume\":0.8}]} and {\"tempo\":120,\"beats\":8,\"tracks\":[{\"voice\":\"pluck\",\"notes\":[[0,\"C4\",1]]}]}; `GUIDE: 3d` has every voice and filter. Up to 80 shots and 300 seconds. \
+Sounds and songs are {\"id\":\"thud\",\"layers\":[{\"wave\":\"sine|triangle|square|sawtooth|noise\",\"from\":120,\"to\":40,\"at\":0,\"length\":0.4,\"volume\":0.8}]} and {\"tempo\":120,\"beats\":8,\"tracks\":[{\"voice\":\"pluck\",\"notes\":[[0,\"C4\",1]]}]}; the `3d` guide has every voice and filter. Up to 80 shots and 300 seconds. \
 There is no made-up speech: the human presses Voices and picks a recording for each line, named after its id (m01.wav), and the mouth follows it. \"pencil\":true shows it uncoloured. \
 Work in stages: character sheets, places, the shots in pencil, then colour, movement, sound. Join every arm to its shoulder, keep captions off faces, at most three flashes in a second, and keep characters, names and designs your own.";
 
@@ -937,7 +937,7 @@ fn guide_text(guide: Guide, given: &Guides) -> String {
     match guide {
         Guide::Files => MATERIALS_GUIDANCE.into(),
         Guide::Status => STATUS_BOX_GUIDANCE.into(),
-        Guide::Cards => widget_guidance(given.has(Guide::Models), given.has(Guide::Film)),
+        Guide::Cards => widget_guidance(given.has(Guide::Models), given.has(Guide::Film), given.has(Guide::Drawn)),
         // Part of the cards.
         Guide::Models => String::new(),
         Guide::Film => FILM_GUIDANCE.into(),
@@ -963,9 +963,12 @@ pub fn guides_added(before: &Guides, now: &Guides) -> String {
 }
 
 /// The card guidance, with the long part about 3D models only when it is wanted, and where to
-/// read about films when that guide is not given.
-fn widget_guidance(models: bool, film: bool) -> String {
-    let guidance = without_models(models);
+/// read about films and hand-drawn 2D when those guides are not given.
+fn widget_guidance(models: bool, film: bool, drawn: bool) -> String {
+    let mut guidance = without_models(models);
+    if !drawn {
+        guidance = guidance.replacen("anime: see Drawn below. ", "anime: `GUIDE: drawn`. ", 1);
+    }
     if film { guidance } else { guidance.replacen("film: see Films below. ", "film: reply `GUIDE: film` for how to write one. ", 1) }
 }
 

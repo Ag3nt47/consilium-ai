@@ -11,9 +11,8 @@ function Sheet({ data, drawing, cels, pencil, wide, moving }: { data: DrawingsDa
     const element = canvas.current, pen = element?.getContext("2d");
     if (!element || !pen) return;
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    let frame = 0;
-    element.width = Math.round(wide * ratio);
-    element.height = Math.round((element.width * height) / width);
+    const sways = moving && drawing.parts.some((part) => part.sway) && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let frame = 0, last = -1;
     const draw = (now: number) => {
       pen.setTransform(1, 0, 0, 1, 0, 0);
       pen.fillStyle = pencil ? PENCIL.paper : data.paper;
@@ -22,15 +21,24 @@ function Sheet({ data, drawing, cels, pencil, wide, moving }: { data: DrawingsDa
       pen.translate(-x, -y);
       drawDrawing(pen, data, drawing, { cels, wind: 1 }, now, ...(pencil ? [PENCIL] : []));
     };
-    draw(0);
-    if (!moving || !drawing.parts.some((part) => part.sway) || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    let last = -1;
-    // Twelve drawings a second, only while it is on screen: an animation frame does not come otherwise.
+    // Twelve drawings a second.
     const tick = (now: number) => { const step = Math.floor(now / 83); if (step !== last) { last = step; draw(step / 12); } frame = requestAnimationFrame(tick); };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
+    // A film has dozens of drawings, and a browser engine keeps only so many pictures: one is made
+    // as it comes into view and let go as it leaves. The frames would not stop by themselves.
+    const observer = new IntersectionObserver((entries) => {
+      cancelAnimationFrame(frame);
+      if (!entries[entries.length - 1].isIntersecting) { element.width = 0; return; }
+      element.width = Math.round(wide * ratio);
+      element.height = Math.round((element.width * height) / width);
+      draw(0);
+      if (sways) frame = requestAnimationFrame(tick);
+    }, { rootMargin: "300px" });
+    observer.observe(element);
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, [data, drawing, cels, pencil, wide, moving, x, y, width, height]);
-  return <canvas ref={canvas} />;
+  // Its size on the page never comes from the picture, which is not always there.
+  const size = moving ? { width: `min(100%, ${wide}px, calc(min(62vh, 600px) * ${width / height}))` } : {};
+  return <canvas ref={canvas} style={{ aspectRatio: `${width} / ${height}`, ...size }} />;
 }
 
 const PLAIN = {};
