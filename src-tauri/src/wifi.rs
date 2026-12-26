@@ -200,7 +200,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     run_with_timeout(program, args, PROBE_TIMEOUT)
 }
 
-/// Runs a tool with stdout captured, killing and reaping it if it outlives `timeout`.
+/// Runs a tool with stdout captured, ending it with all it started if it outlives `timeout`.
 #[allow(dead_code)]
 fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     run_tool(program, args, timeout, None)
@@ -210,45 +210,14 @@ fn run_tool(
     program: &str, args: &[&str], timeout: Duration,
     authorized: Option<&tokio_util::sync::CancellationToken>,
 ) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
     // nmcli state labels must be stable across desktop locales.
     if program == "nmcli" { cmd.env("LC_ALL", "C"); }
     if authorized.is_some_and(|token| token.is_cancelled()) { return None; }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd.spawn().ok()?;
-    // Drain stdout on its own thread so a large report can't fill the pipe and stall the child.
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline && !authorized.is_some_and(|token| token.is_cancelled()) => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    // On timeout the reader is left to finish by itself: a helper the tool spawned could still
-    // hold the pipe open, and joining would block this worker again.
-    let status = status?;
-    let out = reader.join().ok()?;
-    status.success().then(|| String::from_utf8_lossy(&out).into_owned())
+    let limits = crate::one_shot::Limits { time: timeout, keep: crate::one_shot::ANSWER, stop: authorized };
+    let out = crate::one_shot::run_blocking(cmd, limits).ok()?;
+    out.success().then(|| out.stdout.text())
 }
 
 #[cfg(target_os = "macos")]

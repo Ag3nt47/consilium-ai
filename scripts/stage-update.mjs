@@ -6,11 +6,12 @@
 // Usage: npm run update:stage   (from the consilium-ai folder)
 import { execFileSync, execSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { homedir, platform } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { putInPlace } from "./put-in-place.mjs";
 
 const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const ID = "io.github.ag3nt47.consilium";
@@ -158,7 +159,6 @@ if (OS !== "darwin") {
   } catch {
     /* nothing staged, or no stamp */
   }
-  rmSync(STAMP, { force: true });
 }
 
 if (OS === "darwin") {
@@ -189,10 +189,7 @@ if (OS === "darwin") {
   cpSync(exe, join(tmp, OS === "win32" ? "consilium.exe" : "consilium"));
   if (appimage) cpSync(appimage, join(tmp, "Consilium.AppImage"));
   writeFileSync(join(tmp, "VERSION"), `${VERSION}\n`); // written last: the build is complete
-  rmSync(join(UPDATE, "next"), { recursive: true, force: true });
-  renameSync(tmp, join(UPDATE, "next"));
+  // With its stamp. The Mac worker publishes its own under the native lease, never from here.
+  putInPlace(tmp, join(UPDATE, "next"), { path: STAMP, text: `${JSON.stringify(BUILD)}\n` });
 }
-
-// The Mac worker publishes its stamp under the native lease, never as a later JavaScript write.
-if (OS !== "darwin") writeFileSync(STAMP, `${JSON.stringify(BUILD)}\n`);
 console.log(`Staged ${label(BUILD)} for ${OS}. Click Update Now in Consilium.`);

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub const BING_BASE_URL: &str = "https://www.bing.com";
 /// Bing's archive serves today's image (index 0) and the seven days before it.
 pub const BING_MAX_INDEX: u8 = 7;
+/// A picture for one screen is a few megabytes.
+const MAX_IMAGE: usize = 64 * 1024 * 1024;
 /// Cached images kept on disk: one per archive day Bing still serves.
 const CACHE_KEEP: usize = BING_MAX_INDEX as usize + 1;
 
@@ -140,8 +142,7 @@ async fn fetch_from(
         return Err(format!("Bing API returned status {}", resp.status()));
     }
 
-    let bing_data = resp
-        .json::<BingApiResponse>()
+    let bing_data = crate::web_answer::json::<BingApiResponse>(resp)
         .await
         .map_err(|e| format!("failed to parse Bing API response: {e}"))?;
 
@@ -178,8 +179,7 @@ async fn fetch_from(
             return Err(format!("failed to download image: HTTP {}", img_resp.status()));
         }
 
-        let bytes = img_resp
-            .bytes()
+        let bytes = crate::web_answer::bytes(img_resp, MAX_IMAGE)
             .await
             .map_err(|e| format!("failed to read image payload: {e}"))?;
 

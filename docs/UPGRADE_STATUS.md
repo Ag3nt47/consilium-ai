@@ -330,6 +330,16 @@ where the table says so, and are written down as guidance only where it says tha
 | Prompt cache reuse and speculative decoding | 🕓 | The local prompt puts the fixed parts first, which lets a runtime reuse its cache, and council models are kept loaded (`ollama::keep_warm`). Speculative decoding is guidance only (`inference-hardware.md`). |
 | Offline fine-tuning from hand-overs | 🟡 | `handover_log.rs`: an opt-in log (`handover_log`, off by default) of each hand-over and the cloud AI's next reply, in `logs/handovers.jsonl` in the data folder, secrets masked. `scripts/curate-handovers.mjs` builds `sft.jsonl`, `dpo.jsonl` and a held-out `eval.jsonl`; `scripts/shadow-eval.mjs` decides whether a candidate tag may replace the base. Not built: the training run (`docs/local-ai-training/lora-config.example.json` is a dry-run starting point), and neither script has run against a real model. The pending hand-over is kept in memory, so a reply after a restart is not paired. |
 
+## Maintenance review for 0.4.2 (2026-12-26)
+
+Every joint between the app's parts, its files, its programs and other computers was read for
+faults. The findings, measurements and tests are in [MAINTENANCE_0.4.2.md](MAINTENANCE_0.4.2.md).
+
+| Item | Status | Notes |
+|---|---|---|
+| 49 findings in saved data, programs and network, window and scripts | 🟡 | 48 fixed, each at its cause. Not run in the installed app, on real desktops or between two real computers. |
+| `mirrors.json` is rewritten for each received message | 🕓 | Needs a new saved format, so a release of its own |
+
 ## Bug and performance review (2026-12-19)
 
 A review of the local-AI work above and of the code it runs through, read by a second reviewer

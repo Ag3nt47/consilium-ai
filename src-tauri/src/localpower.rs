@@ -481,7 +481,7 @@ async fn answers(base_url: &str) -> bool {
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() else { return false };
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     match client.get(url).send().await {
-        Ok(response) if response.status().is_success() => response.json::<serde_json::Value>().await
+        Ok(response) if response.status().is_success() => crate::web_answer::json::<serde_json::Value>(response).await
             .is_ok_and(|body| body.get("data").is_some_and(serde_json::Value::is_array)),
         _ => false,
     }

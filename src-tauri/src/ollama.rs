@@ -3,6 +3,7 @@
 //! Connects to an Ollama instance (default: `http://127.0.0.1:11434`), probes installed models
 //! via `/api/tags`, and formats them for integration into Consilium's council.
 
+use crate::web_answer;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -78,10 +79,10 @@ async fn query_models(base_url: Option<&str>, route: &str) -> Result<Vec<OllamaT
         .map_err(|e| format!("could not reach Ollama at {url}: {e}"))?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Ollama at {url} returned HTTP {status}: {body}"));
+        return Err(format!("Ollama at {url} returned HTTP {status}: {}", web_answer::refusal(resp).await));
     }
+    let body = web_answer::text(resp).await.map_err(|why| format!("Ollama at {url}: {why}"))?;
 
     let parsed: TagsResponse = serde_json::from_str(&body)
         .map_err(|e| format!("invalid response from Ollama at {url}: {e}"))?;
@@ -154,6 +155,13 @@ pub fn keep_warm(config: std::sync::Arc<crate::config::Config>) {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_model_list_that_breaks_off_is_said_to_have_broken_off() {
+        let base = web_answer::tests::serve(web_answer::tests::BROKEN_OFF, b"{\"models\":[", false).await;
+        let why = list_models(Some(&base)).await.unwrap_err();
+        assert!(why.contains("broke off") && !why.contains("invalid"), "{why}");
+    }
 
     #[test]
     fn ollama_is_started_with_a_larger_window_only_where_that_is_safe() {

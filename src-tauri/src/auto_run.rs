@@ -23,7 +23,7 @@ pub fn is_on(dir: impl AsRef<Path>, conversation: &str) -> bool {
 pub fn set(dir: impl AsRef<Path>, conversation: &str, on: bool) -> Result<bool, String> {
     let dir = dir.as_ref();
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load(dir);
+    let mut all: BTreeSet<String> = crate::saved::read_to_change(&dir.join(FILE))?;
     if on {
         all.insert(conversation.to_string());
     } else {

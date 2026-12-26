@@ -41,6 +41,7 @@ mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
+mod listening;
 mod local_focus;
 mod local_health;
 mod local_scout;
@@ -55,6 +56,10 @@ mod mcp;
 mod mcp_client;
 mod guides;
 mod handover_log;
+#[cfg(test)]
+mod hot_path_cost_tests;
+#[cfg(test)]
+mod seam_faults_tests;
 mod local_reply;
 mod local_work_log;
 mod cloud_turn_log;
@@ -75,6 +80,7 @@ mod offload;
 mod offline_update;
 pub mod ollama;
 mod ollama_down;
+mod one_shot;
 pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
@@ -104,6 +110,7 @@ mod repo;
 mod runcmd;
 mod search;
 mod mission;
+mod saved;
 mod redact;
 mod restore;
 mod resume;
@@ -133,6 +140,8 @@ mod runbooks;
 mod toolbox;
 mod transcription;
 mod update;
+mod utf8_pieces;
+mod web_answer;
 #[cfg(unix)]
 mod unix_handoff;
 mod startup_receipt;
@@ -1429,8 +1438,9 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
     }
     let mut note = format!("Consilium was updated from {before} to {now} and restarted. {WHATS_NEW}");
     if let Some(ledger) = safety::read_latest_ledger(data) {
-        if !ledger.snapshots.is_empty() {
-            note.push_str(&format!(" Session safety snapshot: {}", safety::describe(data, &ledger)));
+        let text = safety::describe(data, &ledger);
+        if !text.is_empty() {
+            note.push_str(&format!(" Session safety snapshot: {text}"));
         }
     }
     for id in ids {
@@ -1440,8 +1450,8 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
 
 /// A newer build staged by `scripts/stage-update.sh`, if any; the window offers Update Now for it.
 #[tauri::command]
-fn update_available() -> Option<update::Staged> {
-    data_dir().and_then(|d| update::staged(&d))
+async fn update_available() -> Result<Option<update::Staged>, String> {
+    ui_request::blocking(|| Ok(data_dir().and_then(|d| update::staged(&d)))).await
 }
 
 /// Live state for the sidebar emblem while an installer downloads from GitHub.
@@ -1487,7 +1497,7 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
     let staged = update::staged(&data).ok_or("no newer build is staged")?;
 
     // Save a snapshot of each project's uncommitted work before closing the app
-    let snapshots = safety::snapshot_all(&data, engine, &staged.version);
+    let snapshot = safety::snapshot_all(&data, engine, &staged.version);
 
     let mut note = format!(
         "Update Now: Consilium is installing {} and restarting in a few seconds. Hold here: work in \
@@ -1495,10 +1505,8 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
          continue from `git status` and `git diff` when you come back.",
         staged.version
     );
-    if !snapshots.is_empty() {
-        if let Some(ledger) = safety::read_latest_ledger(&data) {
-            note.push_str(&format!(" Safety snapshot: {}", safety::describe(&data, &ledger)));
-        }
+    if !snapshot.is_empty() {
+        note.push_str(&format!(" Safety snapshot: {snapshot}"));
     }
     // Start the installer first: if it can't run, nobody is told to stop for an update that won't come.
     let build = update::staged_build(&data);
@@ -1690,8 +1698,8 @@ fn release_check_requested() -> bool {
 
 /// Locally built candidates waiting to be published, or already published after reconnection.
 #[tauri::command]
-fn offline_update_status() -> offline_update::Status {
-    data_dir().map(|data| offline_update::status(&data)).unwrap_or_default()
+async fn offline_update_status() -> Result<offline_update::Status, String> {
+    ui_request::blocking(|| Ok(data_dir().map(|data| offline_update::status(&data)).unwrap_or_default())).await
 }
 
 /// Turns automatic install-and-restart on or off (Settings → Updates).
@@ -1725,9 +1733,8 @@ fn session_safety_restore(repo: Option<String>) -> Result<String, String> {
 
 /// A screen-only update staged by `scripts/stage-ui.mjs` for this engine; applies without a restart.
 #[tauri::command]
-fn ui_update_available() -> Option<liveui::StagedUi> {
-    let data = data_dir()?;
-    LIVE.get()?.staged(&data)
+async fn ui_update_available() -> Result<Option<liveui::StagedUi>, String> {
+    ui_request::blocking(|| Ok(data_dir().zip(LIVE.get()).and_then(|(data, live)| live.staged(&data)))).await
 }
 
 /// Makes the staged page live; the window then reloads itself and calls `ui_loaded`.
@@ -2820,7 +2827,7 @@ fn messaging_config() -> Result<bridge::SetupView, String> {
 #[tauri::command]
 fn messaging_save(change: bridge::SetupChange) -> Result<bridge::SetupView, String> {
     let path = bridge::config_path(None);
-    let current = bridge::BridgeConfig::load(&path).unwrap_or_default();
+    let current: bridge::BridgeConfig = saved::read_to_change(&path)?;
     let next = bridge::apply_change(&current, change)?;
     next.save(&path)?;
     Ok(bridge::view(&next, &path))
@@ -3505,7 +3512,11 @@ pub fn run() {
                     }
                     let _ = LINK.set(l);
                 }
-                Err(e) => eprintln!("link: {e}"),
+                Err(e) => {
+                    eprintln!("link: {e}");
+                    // Without the reason, which can quote a file that holds keys.
+                    saved::problem(&data.join("link"), "Linked computers are off: what Consilium saved about them could not be read. It was left as it is. Restart Consilium to try again.");
+                }
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
             let deleting = app.state::<AppState>().engine.clone();

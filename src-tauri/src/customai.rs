@@ -85,7 +85,7 @@ pub fn init(path: PathBuf) {
 static CACHE: crate::file_cache::FileCache<Vec<CustomAi>> = crate::file_cache::FileCache::new();
 
 fn read(path: &Path) -> Vec<CustomAi> {
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    crate::saved::read_to_show(path)
 }
 
 fn load() -> Vec<CustomAi> {
@@ -93,8 +93,8 @@ fn load() -> Vec<CustomAi> {
 }
 
 /// The list as it is on disk now, for a change that is written back.
-fn load_to_change() -> Vec<CustomAi> {
-    PATH.get().map(|path| read(path)).unwrap_or_default()
+fn load_to_change() -> Result<Vec<CustomAi>, String> {
+    crate::saved::read_to_change(PATH.get().ok_or("settings storage isn't ready")?)
 }
 
 fn save(all: &[CustomAi]) -> Result<(), String> {
@@ -253,7 +253,7 @@ pub fn set_model_host(id: &str, host: Option<&str>) -> Result<(), String> {
         return Err("Choose this computer or a paired computer for the model host.".into());
     }
     let _guard = WRITE.lock().unwrap();
-    let mut all = load_to_change();
+    let mut all = load_to_change()?;
     let model = all.iter_mut().find(|model| model.id == id).ok_or("unknown custom AI")?;
     if !model.local {
         return Err("Only local models can be assigned to another computer.".into());
@@ -306,7 +306,7 @@ pub fn add(name: &str, base_url: &str, model: &str, local: bool) -> Result<Strin
     if crate::agents::builtin(&c.id).is_some() || by_id(&c.id).is_some() {
         return Err(format!("There's already an AI called @{}. Pick another name.", c.id));
     }
-    let mut all = load_to_change();
+    let mut all = load_to_change()?;
     if all.len() >= MAX_AIS {
         return Err(format!("You can add up to {MAX_AIS} AIs of your own. Remove one first."));
     }
@@ -322,7 +322,7 @@ pub fn remove(id: &str) -> Result<(), String> {
     if by_id(id).is_none() {
         return Err("Only AIs you added yourself can be deleted.".into());
     }
-    let mut all = load_to_change();
+    let mut all = load_to_change()?;
     all.retain(|x| x.id != id);
     save(&all)?;
     LIST.write().unwrap().retain(|a| a.id != id);

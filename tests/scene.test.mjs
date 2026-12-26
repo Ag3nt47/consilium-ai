@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  MAX_ACTION_PAYLOAD_CHARS, MAX_STORYLINE_ID, SCENE_ACTION_PREFIX, actionFromAurelia, describeScene, fromWire, indexScenes,
+  MAX_ACTION_PAYLOAD_CHARS, MAX_STORYLINE_ID, SCENE_ACTION_PREFIX, actionFromAurelia, deliverChoice, describeScene, fromWire, indexScenes,
   isSceneLanguage, parseScene, pendingScenes, readSceneActionLine, readUserAction, sceneActionLine, sceneText, toWire, wireStoryline,
 } from "../src/scene.mjs";
 import schema from "../src/aurelia-scene-schema.mjs";
@@ -256,4 +256,21 @@ test("the example in the documentation is a scene Aurelia would accept the shape
   const parsed = parseScene(doc.split("```scene\n")[1].split("\n```")[0]);
   assert.equal(parsed.ok, true, parsed.error);
   assert.equal(describeScene(parsed.messages[0]).links[0].text, "Latency: 09:10 ↔ Related events: Deploy v2.4.1 (causal suspect)");
+});
+
+test("a choice shows as made only while it is on its way or was sent", async () => {
+  const known = { chosen: "", unsent: "" };
+  let fail;
+  const sending = deliverChoice(known, "Propose rollback", () => new Promise((_, reject) => { fail = reject; }));
+  assert.equal(known.chosen, "Propose rollback");
+  fail("no such conversation");
+  assert.equal(await sending, false);
+  assert.equal(known.chosen, "");
+  assert.match(known.unsent, /^Your choice Propose rollback was not sent: no such conversation\./);
+  assert.equal(await deliverChoice(known, "Propose rollback", () => undefined), true, "it can be chosen again");
+  assert.deepEqual(known, { chosen: "Propose rollback", unsent: "" });
+
+  const chip = readFileSync(new URL("../src/SceneChip.tsx", import.meta.url), "utf8");
+  assert.match(chip, /if \(!sent\) \{ answered\.delete\(once\); changed\(\); \}/, "the chip is drawn again with the failure");
+  assert.doesNotMatch(chip, /known\.chosen = readSceneActionLine/);
 });
