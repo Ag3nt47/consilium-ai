@@ -28,8 +28,13 @@ fn the_program() {
     let mark = |name: &str| std::fs::write(folder.join(name), "").unwrap();
     match part.as_str() {
         "endless" => {
+            // Some 64 MB and then silence: were the limit ever lost, the test would fail and not take
+            // the computer's memory with it.
             let line = [b"a line that is printed without end\n".as_slice(); 200].concat();
-            while std::io::stdout().write_all(&line).is_ok() {}
+            for _ in 0..9_000 {
+                let _ = std::io::stdout().write_all(&line);
+            }
+            sleep(200);
         }
         "starts another" => {
             println!("printed before the end");
@@ -103,7 +108,7 @@ fn limits(time: Duration, keep: Keep) -> Limits<'static> {
 #[tokio::test]
 async fn an_endless_printer_fills_no_more_than_its_limit() {
     let folder = Folder::new();
-    let done = run(play("endless", &folder.0).into(), None, limits(Duration::from_secs(4), Keep::Ends(64 * 1024))).await.unwrap();
+    let done = run(play("endless", &folder.0).into(), None, limits(Duration::from_secs(6), Keep::Ends(64 * 1024))).await.unwrap();
     assert_eq!(done.end, End::OutOfTime);
     assert!(done.stdout.left_out > 0);
     assert!(done.stdout.head.len() + done.stdout.tail.len() <= 64 * 1024);
@@ -194,7 +199,7 @@ fn what_is_kept_is_whole_up_to_the_limit_and_cut_between_lines_past_it() {
 #[test]
 fn a_question_with_a_small_limit_ends_an_endless_answer() {
     let started = Instant::now();
-    let why = crate::ci::capped_run_with_timeout(Path::new("yes"), &std::env::temp_dir(), &[], PLENTY, Keep::Whole(64 * 1024)).unwrap_err();
+    let why = crate::ci::capped_run_with_timeout(Path::new("sh"), &std::env::temp_dir(), &["-c", "yes | head -c 64000000; sleep 200"], PLENTY, Keep::Whole(64 * 1024)).unwrap_err();
     assert_eq!(why, "the answer was far too large");
     assert!(started.elapsed() < PLENTY);
 }
@@ -204,8 +209,8 @@ fn a_question_with_a_small_limit_ends_an_endless_answer() {
 #[tokio::test]
 async fn a_command_box_that_prints_without_end_says_what_was_not_kept() {
     let folder = Folder::new();
-    let block = crate::runcmd::fenced_blocks("```bash\necho first\nyes 'more and more'\n```").remove(0);
-    let done = crate::runcmd::run_bounded(&block, &folder.0, &folder.0.join("scratch"), Duration::from_secs(4), &CancellationToken::new()).await.unwrap();
+    let block = crate::runcmd::fenced_blocks("```bash\necho first\nyes 'more and more' | head -c 64000000\nsleep 200\n```").remove(0);
+    let done = crate::runcmd::run_bounded(&block, &folder.0, &folder.0.join("scratch"), Duration::from_secs(8), &CancellationToken::new()).await.unwrap();
     assert!(done.timed_out && done.code.is_none());
     assert!(done.output.starts_with("first\nmore and more"));
     assert!(done.output.ends_with("bytes between them were not kept]"), "{}", &done.output[done.output.len() - 200..]);

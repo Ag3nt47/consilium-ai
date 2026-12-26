@@ -2,7 +2,7 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Answers every request with `head` and `body`, then closes or, with `endless`, sends the body
-/// again and again.
+/// again and again, though not for ever: a lost limit must fail a test, not fill the memory.
 pub(crate) async fn serve(head: &'static str, body: &'static [u8], endless: bool) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -17,7 +17,11 @@ pub(crate) async fn serve(head: &'static str, body: &'static [u8], endless: bool
                     }
                 }
                 let _ = socket.write_all(format!("HTTP/1.1 {head}\r\nconnection: close\r\n\r\n").as_bytes()).await;
-                while socket.write_all(body).await.is_ok() && endless {}
+                for _ in 0..if endless { 10_000 } else { 1 } {
+                    if socket.write_all(body).await.is_err() {
+                        break;
+                    }
+                }
                 // Said and read to the end, so no reset takes back what was already sent.
                 let _ = socket.shutdown().await;
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read_to_end(&mut Vec::new())).await;
