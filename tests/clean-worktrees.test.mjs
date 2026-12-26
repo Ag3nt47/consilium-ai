@@ -208,6 +208,7 @@ test("an ignored file that nothing makes again keeps its worktree, and the reaso
   const f = fixture();
   try {
     const built = f.worktree("built");
+    mkdirSync(join(built, "src-tauri"));
     commit(built, "src-tauri/Cargo.toml", "x\n", "work"); // as in this repository, so git names what is ignored inside it
     git(f.repo, "merge", "-q", "--no-ff", "-m", "merge", "ai/test/built");
     for (const output of ["node_modules/a/i.js", "dist/index.html", "src-tauri/gen/schemas/acl.json", ".build-tmp/x", "test-artifacts/shot.png"]) put(built, output);
