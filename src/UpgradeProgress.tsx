@@ -28,7 +28,7 @@ export default function UpgradeProgress() {
         </tbody>
       </table>
       <details className="small upgrade-plan">
-        <summary>Deferred to-do · Autonomous self-maintenance and local continuation</summary>
+        <summary>Partly built · Autonomous self-maintenance and local continuation</summary>
         <div className="upgrade-plan-document">
           {selfMaintenancePlan.trim().split(/\r?\n\r?\n/).map((block, index) => (
             block.startsWith("# ") ? <h3 key={index}>{block.slice(2)}</h3>

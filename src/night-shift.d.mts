@@ -1,0 +1,55 @@
+export interface NightSettings {
+  on: boolean;
+  from: number;
+  until: number;
+  jobs: number;
+  tokens: number;
+  minutes: number;
+  from_list: boolean;
+  look: boolean;
+  finish: "keep" | "merge";
+  commands: boolean;
+}
+export interface NightJob {
+  id: string;
+  title: string;
+  detail: string;
+  done_when: string[];
+  project: string;
+  source: "you" | "list" | "look";
+  list_file: string | null;
+  state: "waiting" | "working" | "reviewing" | "needs_you" | "ready" | "merged" | "set_aside";
+  added: number;
+  started: number | null;
+  ended: number | null;
+  tries: number;
+  conversation: string | null;
+  copy: string | null;
+  review: { by: string; passed: boolean; said: string } | null;
+  why: string | null;
+  files: number;
+  checks: string | null;
+  tokens: number;
+}
+export interface NightShift {
+  settings: NightSettings;
+  home: string | null;
+  project: string | null;
+  jobs: NightJob[];
+  shift: { started: number; until: number | null; ended: number | null; why: string | null; done: number; set_aside: number; tokens: number } | null;
+  running: boolean;
+  waiting_for: string | null;
+  lessons: { at: number; project: string; job: string; text: string }[];
+}
+export interface NightItem { key: string; title: string; detail: string; file: string; not_alone: string | null }
+export type NightAction = "merge" | "retry" | "remove";
+export function clockNow(now?: Date): number;
+export function timeText(minutes: number): string;
+export function minutesOf(text: string): number | null;
+export function jobStatus(job: NightJob): { text: string; tone: string };
+export function jobProof(job: NightJob, nameOf: (id: string) => string): string;
+export function jobActions(job: NightJob): NightAction[];
+export function removeQuestion(job: NightJob): string | null;
+export function shiftText(view: NightShift): string;
+export function shiftButton(view: NightShift | null): string | null;
+export function progress(jobs: NightJob[]): { now: number; jobs: number; before: number | null } | null;

@@ -103,6 +103,23 @@ fn link_dir(original: &Path, link: &Path) {
     }
 }
 
+/// Points every Rust build below `root` at the main checkout's build folder, if it has one.
+fn share_target(repos: &[PathBuf], root: &Path) {
+    if let Some(target) = shared_target(repos) {
+        let cargo = root.join(".cargo");
+        let _ = std::fs::create_dir_all(&cargo);
+        // TOML basic string: escape backslashes and quotes (Windows paths).
+        let t = target.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = std::fs::write(cargo.join("config.toml"), format!("[build]\ntarget-dir = \"{t}\"\n"));
+    }
+}
+
+/// Lets a copy of `repo` in `copy` (inside `root`) use the packages and builds the project has.
+pub(crate) fn share_builds(repo: &Path, copy: &Path, root: &Path) {
+    link_dir(&repo.join("node_modules"), &copy.join("node_modules"));
+    share_target(&[repo.to_path_buf()], root);
+}
+
 /// Makes or refreshes one repository's copy on the AI's branch.
 fn prepare_repo(repo: &Path, copy: &Path, branch: &str) -> Result<(), String> {
     let head = git(repo, &["rev-parse", "HEAD"])?;
@@ -155,13 +172,7 @@ pub fn prepare(data: &Path, workspace: &Path, agent: &str) -> Result<Option<Isol
         prepare_repo(repo, &copy, &branch)?;
         link_dir(&repo.join("node_modules"), &copy.join("node_modules"));
     }
-    if let Some(target) = shared_target(&found) {
-        let cargo = root.join(".cargo");
-        let _ = std::fs::create_dir_all(&cargo);
-        // TOML basic string: escape backslashes and quotes (Windows paths).
-        let t = target.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-        let _ = std::fs::write(cargo.join("config.toml"), format!("[build]\ntarget-dir = \"{t}\"\n"));
-    }
+    share_target(&found, &root);
     let dir = if found.len() == 1 && found[0] == workspace { root.join(name_of(workspace)) } else { root.clone() };
     let note = format!(
         "ISOLATED COPY: you are working in your own copy of the project at {}, not in the person's \

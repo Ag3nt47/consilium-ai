@@ -1,9 +1,9 @@
 /* Missions (MissionPanel.tsx). */
 .mission-panel { width: min(720px, 94vw); max-height: 88vh; display: flex; flex-direction: column; }
 .mission-panel:focus { outline: none; }
-.mission-scroll { overflow-y: auto; min-height: 0; display: grid; gap: 14px; }
-.mission-panel form { display: grid; gap: 10px; }
-.mission-panel form label { display: grid; gap: 4px; font-size: 13px; }
+.mission-scroll { overflow-y: auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.mission-panel form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.mission-panel form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; font-size: 13px; }
 .mission-panel form textarea { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; }
 .mission-panel form .btn { justify-self: start; }
 .mission-template { display: grid; gap: 8px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
@@ -34,3 +34,24 @@
 .mission-ask p { flex-basis: 100%; margin: 0; }
 .mission-ask .btn { margin: 0; }
 .mission-open.on { border-color: var(--accent); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The night shift (NightShift.tsx). */
+.night-panel h3 { margin: 0 0 8px; font-size: 14px; }
+.night-now { display: grid; gap: 6px; justify-items: start; }
+.night-now p { margin: 0; overflow-wrap: anywhere; }
+.night-panel summary { cursor: pointer; }
+.night-panel details > :not(summary) { margin-top: 10px; }
+.mission-panel form label.night-check { display: flex; align-items: flex-start; gap: 8px; }
+.night-check input[type="checkbox"] { flex: none; margin-top: 2px; }
+.night-check > span { min-width: 0; overflow-wrap: anywhere; }
+.night-check small { display: block; margin-top: 2px; color: var(--muted); }
+.night-settings :is(input:not([type="checkbox"]), select) { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 8px; max-width: 100%; box-sizing: border-box; }
+.night-settings option { color: #111; }
+.night-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+.night-jobs, .night-items { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.night-items { max-height: 260px; overflow: auto; gap: 6px; }
+.night-items li { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.night-items li > div { min-width: 0; overflow-wrap: anywhere; }
+.night-items small { display: block; color: var(--muted); }
+.night-items .btn { flex: none; margin: 0; }
+.mission-night { justify-self: start; }

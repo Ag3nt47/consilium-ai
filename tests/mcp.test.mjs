@@ -228,8 +228,8 @@ test("a server is the person's choice, and a call runs unasked only where every 
   // The server gets a cleared environment with a short list put back, then its own.
   assert.match(client, /command\.env_clear\(\);/);
   // Auto-run: the call is made unasked only inside the branch that runs every command box of a
-  // cloud AI's fresh message in a chat with Auto-run on, and never for a local model.
-  assert.match(lib, /if auto_run::is_on\(engine\.store\.dir\(\), &e\.conversation\) && engine\.config\.is_member\(&e\.sender\) \{[\s\S]*?if !local \{\n\s+mcp::run_unasked\(engine\.clone\(\), e\);\n\s+\}\n\s+run_in_turn\(engine, e, all\);\n\s+return;/);
+  // cloud AI's fresh message in a chat with Auto-run on, and never for a local model or in a night-shift job, where nobody is watching.
+  assert.match(lib, /if auto_run::is_on\(engine\.store\.dir\(\), &e\.conversation\) && engine\.config\.is_member\(&e\.sender\) \{[\s\S]*?let night = night_shift::is_job\([\s\S]*?if !local && !night \{\n\s+mcp::run_unasked\(engine\.clone\(\), e\);\n\s+\}\n\s+run_in_turn\(engine, e, all\);\n\s+return;/);
   assert.equal(lib.match(/mcp::run_unasked\(/g).length, 1);
   // The result goes back as a command's result does, to the AI that asked.
   assert.match(rust, /engine\.send_command_result\(conversation, &text, vec!\[event\.sender\.clone\(\)\], &event\.id\)/);

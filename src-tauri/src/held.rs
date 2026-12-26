@@ -42,6 +42,11 @@ pub fn is_held(dir: &Path, conversation: &str) -> bool {
     find(dir, conversation).is_some()
 }
 
+/// Whether the person pressed Stop all anywhere after `since`.
+pub fn everywhere_since(dir: &Path, since: u64) -> bool {
+    CACHE.get(&dir.join(FILE), crate::saved::read_to_show).values().any(|held| held.everywhere && held.at >= since)
+}
+
 pub fn state(dir: &Path, conversation: &str, linked: usize) -> State {
     let held = find(dir, conversation);
     State { stopped: held.is_some(), everywhere: held.is_some_and(|held| held.everywhere), linked }

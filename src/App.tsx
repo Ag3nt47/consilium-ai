@@ -77,6 +77,8 @@ import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLog";
 import { MissionPanel, useMissions } from "./MissionPanel";
+import { NightShiftPanel, useNightShift } from "./NightShift";
+import { shiftButton } from "./night-shift.mjs";
 import { missionStatus } from "./mission.mjs";
 import { ApprovalInbox, ApprovalInboxButton, useWaitingApprovals } from "./ApprovalInbox";
 import { CatchUpButton, CatchUpPanel, useCatchUp } from "./CatchUp";
@@ -2737,6 +2739,8 @@ export default function App() {
   }, []);
   const [showMission, setShowMission] = useState(false);
   const mission = useMissions(current);
+  const [showNight, setShowNight] = useState(false);
+  const night = useNightShift();
   const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
@@ -5616,6 +5620,7 @@ export default function App() {
     { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
     { id: "catch-up", name: "Catch Me Up", hint: "What finished, failed and changed in the last 24 hours, from saved records", run: () => { inbox.refresh(); setShowCatchUp(true); } },
     { id: "mission", name: "Mission", hint: "Give the council one job, with a checked end, a report and undo", run: () => { if (current) setShowMission(true); } },
+    { id: "night-shift", name: "Night Shift", hint: "A list of jobs the council does while you are away, each checked, reviewed and kept on a branch", run: () => setShowNight(true) },
     { id: "workspace", name: "Workspace", hint: "Open or close the workspace beside the chat: files, web pages, maps, AI-built windows", run: () => { if (current) projectWorkspace.update(toggleWorkspace); } },
     { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
@@ -6540,6 +6545,10 @@ export default function App() {
                 title={runningMission ? runningMission.goal : "Give the council one job and come back to a report of what is proved and what is not"}>
                 {runningMission ? `Mission: ${missionStatus(runningMission, { busy, waiting: waitingHere }).text}` : "Mission"}
               </button>
+            )}
+            {shiftButton(night.view) && (
+              <button type="button" className={`btn small-btn mission-open${night.view?.running ? " on" : ""}`} onClick={() => setShowNight(true)}
+                title="What the council did and does while you are away">{shiftButton(night.view)}</button>
             )}
             {current && (
               <button type="button" className={`btn small-btn workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
@@ -8064,7 +8073,12 @@ export default function App() {
       {showMission && current && (
         <MissionPanel key={current} conversation={current} missions={mission.missions} failed={mission.failed} agents={agents}
           targets={composerTargets().to} workspace={meta?.workspace ?? null} autoRun={autoRunOn} busy={busy} waiting={waitingHere}
-          onRefresh={mission.refresh} onWaiting={() => { setShowMission(false); inbox.refresh(); setShowInbox(true); }} onClose={() => setShowMission(false)} />
+          onRefresh={mission.refresh} onWaiting={() => { setShowMission(false); inbox.refresh(); setShowInbox(true); }}
+          onNight={() => { setShowMission(false); setShowNight(true); }} onClose={() => setShowMission(false)} />
+      )}
+      {showNight && (
+        <NightShiftPanel key={current ?? ""} conversation={current} workspace={meta?.workspace ?? null} view={night.view} failed={night.failed} agents={agents}
+          onRefresh={night.refresh} onOpen={(id) => { setShowNight(false); setCurrent(id); }} onClose={() => setShowNight(false)} />
       )}
       {showSearch && (
         <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />

@@ -1,0 +1,56 @@
+# Night shift
+
+A list of jobs the council works through while you are away. Open it from **Mission**, or with **Night Shift** in the command menu.
+
+## Set it up
+
+1. Open the chat where you work on the project. Its folder has to be one Git project with at least one commit.
+2. Allow commands in the night shift's copies. Without that every job would wait for you, so nothing starts before you do.
+3. Choose limits: jobs, minutes for one job, and tokens a night.
+4. Add jobs, or press **Start now**. With **Start by itself every night** it begins in the hours you choose, once a night.
+
+Consilium has to be open and the computer awake.
+
+## Where jobs come from
+
+- **You.** These go first, in the order you added them.
+- **The project's own to-do list,** if you allow it: `.consilium/todo.md`, `docs/UPGRADE_STATUS.md`, `TODO.md`, `docs/TODO.md`, `ROADMAP.md`, `docs/ROADMAP.md` or `self-improvement/ledger.json`. Entries that need a decision, an account or a device are shown with the reason and never taken by themselves. An entry is taken once.
+- **One idea of the council's own a night,** if you allow it. It has to show the fault or slow spot with a command first, and the improvement with the same command afterwards. "Nothing worth changing" is an accepted answer.
+
+This is also how Consilium can work on itself: point the chat at a clone of its repository and allow the last two.
+
+## What happens to a job
+
+1. It gets a chat of its own and a copy of the project whose links to anywhere else are taken off. A plain `git push` there has nowhere to go. Your uncommitted changes are not in the copy, because Git has not got them.
+2. It runs as a [mission](MISSIONS.md): "done" counts only with proofs, and the project's own checks run.
+3. Consilium commits the result, and an AI other than the one that claimed it reviews the change. What it finds goes back as the reason for a second try.
+4. The finished work comes into your project as a branch, `consilium/night-...`. You merge it, or throw it away. You can also let Consilium merge it, which it does only if a check passed, the review passed, and your project is still at the commit the work began from with nothing uncommitted.
+
+Nothing is pushed or published by the night shift.
+
+## What it learns
+
+A line starting with `LESSON:` in an AI's answer, and the reason each failed try failed, are saved on this computer. The newest eight for a project are given to each new job there, to be checked before they are relied on. You can read them and forget them all. The window also shows how many jobs passed at the first try, and how many did before that, once there are enough to compare.
+
+## When it stops
+
+- **Stop** in a job's chat, or **Stop all** anywhere, ends the shift. The job goes back on the list and goes on in the same copy next time.
+- The night, the jobs or the tokens you allowed are used up. A turn that is running is finished first, so a limit can be passed by one turn. An AI that does not report its tokens is not counted.
+- Three jobs in a row could not be finished.
+
+Before a job starts, it waits while the AIs are at work in your other chats. A job that goes quiet for six minutes is asked to go on, up to three times. If the same files come back a third time, the AIs are undoing each other, and the job starts again from the project as it was. A job that fails twice is set aside with the reason. After a restart of Consilium it goes on where it was.
+
+When it ends, a report is in the chat where you set it up.
+
+## Commands
+
+The permission to run commands holds in the jobs' own chats and ends with the job or the shift. There, every AI is held to the rule for local models: command boxes that install, publish, need administrator rights or may destroy something wait for you, and so do calls to MCP tools. The job then waits for your answer and the next one starts.
+
+**This rule covers command boxes.** An AI with **Full capacity** can also run its own tools without a box, in the night shift as in any chat. The copy keeps your project apart; it is not a sandbox. If that is too much, take Full capacity off before you start.
+
+## Not there yet
+
+- Jobs run one at a time. There is no claiming of files between jobs that run side by side.
+- Nothing is released or pushed by itself. That stays yours.
+- A review is another AI's reading of the change. It finds faults; it does not prove there are none.
+- The night shift has been tested with scripted AIs, and not yet through a whole night with real ones.

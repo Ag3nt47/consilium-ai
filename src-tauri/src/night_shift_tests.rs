@@ -1,0 +1,426 @@
+use super::*;
+use crate::agents::{Agent, AgentReply};
+use crate::council;
+use crate::engine::{AgentActivity, TurnState, Ui};
+use crate::restore::git;
+use crate::restore::tests::{project, Folder};
+use tokio_util::sync::CancellationToken;
+
+struct Quiet;
+impl Ui for Quiet {
+    fn event(&self, _event: &Event) {}
+    fn turn(&self, _turn: TurnState) {}
+    fn activity(&self, _activity: &AgentActivity) {}
+}
+
+/// What an AI does when it is asked: who it is, what was said, and the folder it works in.
+type Script = dyn Fn(&str, &[Event], &Path) -> String + Send + Sync;
+
+struct Played {
+    script: Arc<Script>,
+    folder: PathBuf,
+}
+
+impl council::Host for Played {
+    fn ask(&self, agent: &'static Agent, _answer: u32, _rounds: u32, events: Vec<Event>, _cancel: CancellationToken) -> council::Reply {
+        let text = (self.script)(agent.id, &events, &self.folder);
+        Box::pin(async move { Ok(council::CompletedReply::from(AgentReply { text, usage: None, model: None })) })
+    }
+    fn event(&self, _event: &Event) {}
+    fn thinking(&self, _agents: Vec<String>, _round: u32) {}
+    fn installed(&self, _agent: &'static Agent) -> bool { true }
+    fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> { None }
+}
+
+struct Bench {
+    data: Folder,
+    project: Folder,
+    engine: Arc<Engine>,
+    home: String,
+}
+
+fn commands_allowed() -> Settings {
+    Settings { commands: true, ..Settings::default() }
+}
+
+fn bench(script: impl Fn(&str, &[Event], &Path) -> String + Send + Sync + 'static) -> Bench {
+    let data = Folder(std::env::temp_dir().join(format!("consilium-shift-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&data.0).unwrap();
+    std::fs::write(data.0.join("council.json"), r#"{"members":["claude","gpt"]}"#).unwrap();
+    let project = project();
+    std::fs::create_dir_all(project.0.join(".consilium")).unwrap();
+    // A check of its own, so that a test never depends on what is installed.
+    std::fs::write(project.0.join(".consilium/checks.txt"), "git --version\n").unwrap();
+    git(&project.0, &["add", "--all"]).unwrap();
+    git(&project.0, &["commit", "--quiet", "-m", "Ready for the night"]).unwrap();
+    let engine = open(&data, Arc::new(script));
+    let home = engine.store.create("Site").unwrap().id;
+    engine.store.set_workspace(&home, Some(&project.0.to_string_lossy())).unwrap();
+    engine.night_settings(&home, commands_allowed(), 0).unwrap();
+    Bench { data, project, engine, home }
+}
+
+fn open(data: &Folder, script: Arc<Script>) -> Arc<Engine> {
+    Arc::new(Engine::open(&data.0, Arc::new(Quiet), Box::new(|task| { tokio::spawn(task); })).unwrap().with_host(Box::new(move |engine, pending| {
+        let folder = engine.store.meta(&pending.conversation).ok().and_then(|meta| meta.workspace).map(PathBuf::from).unwrap_or_default();
+        Arc::new(Played { script: script.clone(), folder })
+    })))
+}
+
+impl Bench {
+    fn add(&self, title: &str) -> String {
+        self.engine.night_add(&self.home, title, "", vec!["The page exists".into()], None).unwrap();
+        self.jobs().last().unwrap().id.clone()
+    }
+    fn begin(&self) { self.engine.night_begin(None, now_ms()).unwrap(); }
+    fn jobs(&self) -> Vec<Job> { load(&self.data.0).unwrap().jobs }
+    fn shift(&self) -> Shift { load(&self.data.0).unwrap().shift.unwrap() }
+    fn last_note(&self) -> String { self.engine.store.load(&self.home).unwrap().last().unwrap().text.clone() }
+    /// Lets the night go on until `done`, doing what the engine does by itself after each turn.
+    async fn until(&self, what: &str, done: impl Fn(&Bench) -> bool) {
+        let started = std::time::Instant::now();
+        while !done(self) {
+            assert!(started.elapsed() < Duration::from_secs(40), "never happened: {what}\n{:#?}\n{:#?}\n{}", self.jobs(), self.shift(),
+                self.jobs().iter().filter_map(|job| job.conversation.as_deref()).flat_map(|id| self.engine.store.load(id).unwrap()).map(|event| format!("{} {}: {}\n", event.sender, event.kind, short(&event.text, 200))).collect::<String>());
+            self.engine.night_step(now_ms()).unwrap();
+            for job in self.jobs() {
+                if let Some(conversation) = job.conversation.filter(|_| job.state.at_work()) { self.engine.auto_continue(&conversation); }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+    async fn to_the_end(&self) { self.until("the end of the shift", |bench| bench.shift().ended.is_some()).await; }
+}
+
+fn asked_to_review(events: &[Event]) -> bool {
+    events.iter().rev().find(|event| event.sender == council::CONSILIUM || event.sender == "human").is_some_and(|event| event.text.starts_with(REVIEW))
+}
+
+const DONE: &str = "MISSION: done\nPROOF 1: file page.html";
+
+/// Makes the page and says so; the other AI approves.
+fn good(who: &str, events: &[Event], folder: &Path) -> String {
+    if asked_to_review(events) {
+        return "I read the change.\nREVIEW: pass".into();
+    }
+    if who != "claude" { return "PASS".into(); }
+    std::fs::write(folder.join("page.html"), format!("<h1>{}</h1>\n", events[0].text.lines().next().unwrap())).unwrap();
+    format!("Made it.\nLESSON: Pages live beside the readme.\n{DONE}")
+}
+
+#[tokio::test]
+async fn jobs_are_done_apart_checked_reviewed_and_kept_as_branches() {
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let hear = heard.clone();
+    let bench = bench(move |who, events, folder| { hear.lock().unwrap().push(events[0].text.clone()); good(who, events, folder) });
+    let (first, second) = (bench.add("Make a page"), bench.add("Make another"));
+    let before = git(&bench.project.0, &["rev-parse", "HEAD"]).unwrap();
+    bench.begin();
+    bench.to_the_end().await;
+
+    let jobs = bench.jobs();
+    for (job, id) in jobs.iter().zip([&first, &second]) {
+        assert_eq!((&job.id, job.state, job.files, job.tries), (id, State::Ready, 1, 0), "{job:#?}");
+        assert_eq!(job.review, Some(Review { by: "gpt".into(), passed: true, said: String::new() }), "not by the AI that made it");
+        assert!(job.checks.as_deref().unwrap().contains("`git --version` passed"), "{job:#?}");
+        assert!(git(&bench.project.0, &["show", &format!("{}:page.html", night_copy::branch(id))]).is_ok());
+        let conversation = job.conversation.as_deref().unwrap();
+        assert!(!auto_run::is_on(bench.engine.store.dir(), conversation), "the yes to commands ends with the job");
+        assert!(bench.engine.store.meta(conversation).unwrap().title.starts_with(TITLE_START));
+    }
+    assert_eq!(git(&bench.project.0, &["rev-parse", "HEAD"]).unwrap(), before);
+    assert!(!bench.project.0.join("page.html").exists(), "the person's files are as they were");
+    assert_eq!(std::fs::read_dir(bench.data.0.join("night")).unwrap().count(), 0, "no copies are left");
+    let shift = bench.shift();
+    assert_eq!((shift.done, shift.set_aside, shift.why.as_deref()), (2, 0, Some("There was nothing left to do.")));
+    let note = bench.last_note();
+    assert!(note.starts_with("Night shift report: 2 done, 0 set aside.") && note.contains("**Ready for you to merge**\n- Make a page (1 file,") && note.contains("Nothing was pushed"), "{note}");
+    // What the first job learned reached the second, and only it.
+    assert_eq!(lessons(&bench.data.0).iter().map(|lesson| lesson.text.as_str()).collect::<Vec<_>>(), ["Pages live beside the readme."]);
+    let heard = heard.lock().unwrap();
+    assert!(!heard[0].contains("Pages live") && heard.last().unwrap().contains("Pages live beside the readme."), "{heard:#?}");
+
+    bench.engine.night_job(&first, "merge").unwrap();
+    assert!(bench.project.0.join("page.html").exists());
+    assert_eq!(bench.jobs()[0].state, State::Merged);
+    assert!(bench.engine.night_job(&second, "merge").unwrap_err().contains("nothing was changed"), "both made the same file");
+    bench.engine.night_job(&second, "remove").unwrap();
+    assert!(git(&bench.project.0, &["rev-parse", "--verify", &night_copy::branch(&second)]).is_err());
+}
+
+#[tokio::test]
+async fn what_the_review_finds_is_fixed_before_it_counts() {
+    let bench = bench(|who, events, folder| {
+        let text = |events: &[Event]| std::fs::read_to_string(folder.join("page.html")).unwrap_or_default() + &events.iter().map(|event| event.text.as_str()).collect::<String>();
+        if asked_to_review(events) {
+            // A reviewer that also touches the files: that must not be kept.
+            std::fs::write(folder.join("stray.txt"), "x").unwrap();
+            return if text(events).contains("<title>") { "REVIEW: pass".into() } else { "REVIEW: fix\n- page.html has no title".into() };
+        }
+        if who != "claude" { return "PASS".into(); }
+        let told = events.iter().any(|event| event.text.contains("tried before") && event.text.contains("has no title"));
+        std::fs::write(folder.join("page.html"), if told { "<title>Bread</title>\n" } else { "<h1>Bread</h1>\n" }).unwrap();
+        DONE.into()
+    });
+    let id = bench.add("Make a page");
+    bench.begin();
+    bench.to_the_end().await;
+    let job = bench.jobs().remove(0);
+    assert_eq!((job.state, job.tries), (State::Ready, 1), "{job:#?}");
+    let branch = night_copy::branch(&id);
+    assert!(git(&bench.project.0, &["show", &format!("{branch}:page.html")]).unwrap().contains("<title>"));
+    assert!(git(&bench.project.0, &["show", &format!("{branch}:stray.txt")]).is_err(), "only what was checked is kept");
+    assert!(lessons(&bench.data.0)[0].text.contains("has no title"), "{:?}", lessons(&bench.data.0));
+}
+
+#[tokio::test]
+async fn jobs_that_cannot_be_done_are_set_aside_and_three_in_a_row_end_the_night() {
+    let bench = bench(|_, _, _| "MISSION: done\nPROOF 1: file nowhere.html".into());
+    for title in ["One", "Two", "Three", "Four"] { bench.add(title); }
+    bench.begin();
+    bench.to_the_end().await;
+    let jobs = bench.jobs();
+    assert_eq!(jobs.iter().map(|job| job.state).collect::<Vec<_>>(), [State::SetAside, State::SetAside, State::SetAside, State::Waiting]);
+    assert!(jobs[0].tries == TRIES && jobs[0].why.as_deref().unwrap().contains("nowhere.html"), "{:#?}", jobs[0]);
+    assert!(bench.shift().why.unwrap().contains("in a row"));
+    assert!(git(&bench.project.0, &["branch", "--list", "consilium/*"]).unwrap().is_empty());
+    // It can be put back on the list, from the start.
+    bench.engine.night_job(&jobs[0].id, "retry").unwrap();
+    let again = bench.jobs().remove(0);
+    assert_eq!((again.state, again.tries, again.copy), (State::Waiting, 0, None));
+}
+
+#[tokio::test]
+async fn stop_ends_the_night_and_the_job_goes_on_where_it_was() {
+    let bench = bench(|who, events, folder| {
+        if asked_to_review(events) { return "REVIEW: pass".into(); }
+        if who != "claude" { return "PASS".into(); }
+        if !events.iter().any(|event| event.text.contains("goes on with this job")) {
+            std::fs::write(folder.join("half.txt"), "half\n").unwrap();
+            return "Half of it is there.".into();
+        }
+        assert!(folder.join("half.txt").exists(), "the same copy");
+        std::fs::write(folder.join("page.html"), "whole\n").unwrap();
+        DONE.into()
+    });
+    bench.add("Make a page");
+    bench.begin();
+    bench.engine.night_step(now_ms()).unwrap();
+    let conversation = bench.jobs()[0].conversation.clone().unwrap();
+    let copy = PathBuf::from(bench.jobs()[0].copy.clone().unwrap());
+    let started = std::time::Instant::now();
+    while !copy.join("half.txt").exists() || bench.engine.busy(&conversation) {
+        assert!(started.elapsed() < Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    bench.engine.stop_by_person(&conversation).unwrap();
+    bench.engine.night_step(now_ms()).unwrap();
+    assert_eq!((bench.shift().why.as_deref(), bench.jobs()[0].state, bench.jobs()[0].tries), (Some("You pressed Stop."), State::Waiting, 0));
+    bench.engine.night_step(now_ms()).unwrap();
+    assert_eq!(bench.jobs()[0].state, State::Waiting, "nothing starts after Stop");
+    assert!(bench.engine.held(&conversation));
+
+    bench.begin();
+    bench.to_the_end().await;
+    let job = bench.jobs().remove(0);
+    assert_eq!((job.state, job.files, job.conversation), (State::Ready, 2, Some(conversation)), "nothing was done twice");
+}
+
+#[tokio::test]
+async fn stop_all_anywhere_ends_the_night() {
+    let bench = bench(good);
+    bench.add("Make a page");
+    bench.begin();
+    held::hold(bench.engine.store.dir(), &bench.home, true).unwrap();
+    bench.engine.night_step(now_ms()).unwrap();
+    assert_eq!((bench.shift().why.as_deref(), bench.jobs()[0].conversation.is_none()), (Some("You pressed Stop all."), true));
+}
+
+#[tokio::test]
+async fn it_merges_by_itself_only_where_allowed_and_only_what_was_checked() {
+    let bench = bench(good);
+    bench.engine.night_settings(&bench.home, Settings { finish: Finish::Merge, ..commands_allowed() }, 0).unwrap();
+    bench.add("Make a page");
+    bench.begin();
+    bench.to_the_end().await;
+    assert_eq!(bench.jobs()[0].state, State::Merged, "{:#?}", bench.jobs()[0]);
+    assert!(bench.project.0.join("page.html").exists());
+
+    // The person commits while the next job is at work: it is kept for them.
+    // An AI switched off in the person's chat has no part in the night either, not even as reviewer.
+    crate::switched::set(bench.engine.store.dir(), &bench.home, "gpt", false).unwrap();
+    bench.add("Make another");
+    bench.begin();
+    bench.until("the job at work", |bench| bench.jobs()[1].state.at_work()).await;
+    std::fs::write(bench.project.0.join("day.txt"), "day\n").unwrap();
+    git(&bench.project.0, &["add", "--all"]).unwrap();
+    git(&bench.project.0, &["commit", "--quiet", "-m", "Day"]).unwrap();
+    bench.to_the_end().await;
+    let job = bench.jobs().remove(1);
+    assert!(job.state == State::Ready && job.review.is_none() && job.why.as_deref() == Some("No second AI reviewed it."), "{job:#?}");
+    assert!(night_copy::merge(&bench.project.0, &job.id, &job.title, job.base.as_deref()).unwrap_err().contains("moved on"));
+}
+
+#[tokio::test]
+async fn the_projects_list_is_worked_through_once_and_then_one_idea_is_looked_for() {
+    let bench = bench(|who, events, folder| {
+        if asked_to_review(events) || who != "claude" { return if who == "claude" { "PASS".into() } else { "REVIEW: pass".into() }; }
+        let name = events[0].text.lines().next().unwrap().len();
+        std::fs::write(folder.join(format!("made-{name}.txt")), "x\n").unwrap();
+        let proofs = (1..=6).map(|n| format!("PROOF {n}: file made-{name}.txt")).collect::<Vec<_>>().join("\n");
+        format!("MISSION: done\n{proofs}")
+    });
+    std::fs::write(bench.project.0.join("TODO.md"), "- [ ] Rename the button\n- [ ] Ask about the name (owner decision)\n").unwrap();
+    bench.engine.night_settings(&bench.home, Settings { from_list: true, look: true, ..commands_allowed() }, 0).unwrap();
+    assert_eq!(bench.engine.night_items(&bench.home).unwrap().len(), 2);
+    bench.begin();
+    bench.to_the_end().await;
+    let jobs = bench.jobs();
+    assert_eq!(jobs.iter().map(|job| (job.source, job.state)).collect::<Vec<_>>(), [(Source::List, State::Ready), (Source::Look, State::Ready)], "{jobs:#?}");
+    assert_eq!((jobs[0].title.as_str(), jobs[0].list_file.as_deref()), ("Rename the button", Some("TODO.md")));
+    assert_eq!(bench.engine.night_items(&bench.home).unwrap().len(), 1, "an entry taken is not offered again");
+    // The next night does not repeat it, although the list still has it.
+    bench.engine.night_settings(&bench.home, Settings { from_list: true, ..commands_allowed() }, 0).unwrap();
+    bench.begin();
+    bench.to_the_end().await;
+    assert_eq!(bench.jobs().len(), 2);
+}
+
+#[tokio::test]
+async fn limits_silence_and_going_in_circles_end_a_try() {
+    let bench = bench(|_, _, _| "Thinking about it.".into());
+    bench.engine.night_settings(&bench.home, Settings { minutes: 10, ..commands_allowed() }, 0).unwrap();
+    let id = bench.add("Make a page");
+    bench.begin();
+    bench.engine.night_step(now_ms()).unwrap();
+    let conversation = bench.jobs()[0].conversation.clone().unwrap();
+    let idle = || async { while bench.engine.busy(&conversation) { tokio::time::sleep(Duration::from_millis(20)).await; } };
+    idle().await;
+    // Nobody says anything for a while: somebody is asked to go on.
+    bench.engine.night_step(now_ms() + QUIET + 1000).unwrap();
+    assert_eq!(bench.jobs()[0].nudges, 1);
+    assert!(bench.engine.store.load(&conversation).unwrap().iter().any(|event| event.text.contains("nobody is working on it")));
+    idle().await;
+    bench.engine.night_step(now_ms() + 11 * MINUTE).unwrap();
+    let job = bench.jobs().remove(0);
+    assert!(job.state == State::Waiting && job.tries == 1 && job.why.as_deref().unwrap().contains("longer than the 10 minutes"), "{job:#?}");
+    assert!(mission::active(&bench.data.0, &conversation).is_none(), "its mission is over, so the next try starts one that knows why");
+
+    // The same files a third time.
+    bench.engine.night_step(now_ms()).unwrap();
+    idle().await;
+    let copy = PathBuf::from(bench.jobs()[0].copy.clone().unwrap());
+    for text in ["a", "b", "a", "b", "a"] {
+        std::fs::write(copy.join("back-and-forth.txt"), text).unwrap();
+        bench.engine.night_step(now_ms()).unwrap();
+    }
+    let job = bench.jobs().remove(0);
+    assert!(job.id == id && job.state == State::SetAside && job.why.as_deref().unwrap().contains("undoing each other"), "{job:#?}");
+}
+
+#[tokio::test]
+async fn the_persons_own_work_goes_first_and_tokens_are_counted() {
+    let bench = bench(good);
+    bench.add("Make a page");
+    bench.begin();
+    let lock = bench.engine.store.try_turn_lock(&bench.home).unwrap();
+    bench.engine.night_step(now_ms()).unwrap();
+    assert!(bench.jobs()[0].conversation.is_none());
+    assert!(bench.engine.night_view(None).unwrap().waiting_for.unwrap().contains("Site"));
+    drop(lock);
+    edit(&bench.data.0, |all| { all.shift.as_mut().unwrap().tokens = all.settings.tokens; Ok(()) }).unwrap();
+    bench.engine.night_step(now_ms()).unwrap();
+    assert!(bench.shift().why.unwrap().contains("tokens"));
+}
+
+#[tokio::test]
+async fn a_restart_in_the_middle_goes_on() {
+    let first = bench(|_, _, _| "Still at it.".into());
+    first.add("Make a page");
+    first.begin();
+    // Closed after the conversation was made and before its mission began.
+    let (copy, base) = night_copy::make(&first.data.0, &first.project.0, &first.jobs()[0].id).unwrap();
+    let conversation = first.engine.store.create("Night shift: Make a page").unwrap().id;
+    first.engine.store.set_workspace(&conversation, Some(&copy.to_string_lossy())).unwrap();
+    edit(&first.data.0, |all| {
+        let job = &mut all.jobs[0];
+        (job.state, job.conversation, job.copy, job.base, job.started) = (State::Working, Some(conversation.clone()), Some(copy.to_string_lossy().into_owned()), Some(base), Some(now_ms()));
+        Ok(())
+    }).unwrap();
+    let Bench { data, project, engine, home } = first;
+    drop(engine);
+    let again = Bench { engine: open(&data, Arc::new(good)), data, project, home };
+    again.to_the_end().await;
+    assert_eq!((again.jobs()[0].state, again.jobs()[0].conversation.as_ref()), (State::Ready, Some(&conversation)));
+}
+
+#[tokio::test]
+async fn nothing_starts_without_the_persons_yes_or_twice_a_night() {
+    let bench = bench(good);
+    bench.engine.night_settings(&bench.home, Settings::default(), 0).unwrap();
+    assert!(bench.engine.night_begin(None, now_ms()).unwrap_err().contains("Allow commands"));
+    assert!(bench.engine.night_settings(&bench.home, Settings { on: true, ..Settings::default() }, 0).is_err());
+    // On all day, with nothing to do: it looks once, and not again until the next one.
+    let always = Settings { on: true, from: 0, until: 0, ..commands_allowed() };
+    bench.engine.night_settings(&bench.home, always, 0).unwrap();
+    let now = now_ms();
+    bench.engine.night_step(now).unwrap();
+    bench.engine.night_step(now).unwrap();
+    let first = bench.shift();
+    assert!(first.ended.is_some());
+    bench.engine.night_step(now + MINUTE).unwrap();
+    assert_eq!(bench.shift(), first);
+    bench.engine.night_step(now + 24 * 60 * MINUTE).unwrap();
+    assert_ne!(bench.shift().started, first.started);
+    // A conversation without a Git project has none, and neither has a job's own.
+    let plain = bench.engine.store.create("Plain").unwrap().id;
+    assert!(bench.engine.night_add(&plain, "x", "", vec![], None).unwrap_err().contains("project folder"));
+}
+
+#[tokio::test]
+async fn a_question_waits_for_the_person_without_commands_running_on() {
+    // Installing is never run unasked, whoever asks for it.
+    let bench = bench(|who, _, _| if who == "claude" { format!("```{}\nnpm install left-pad\n```", if cfg!(windows) { "powershell" } else { "bash" }) } else { "PASS".into() });
+    bench.add("Make a page");
+    bench.begin();
+    bench.until("the question", |bench| bench.jobs()[0].state == State::NeedsYou).await;
+    let conversation = bench.jobs()[0].conversation.clone().unwrap();
+    bench.to_the_end().await;
+    assert_eq!(bench.jobs()[0].state, State::NeedsYou);
+    assert!(!auto_run::is_on(bench.engine.store.dir(), &conversation), "the yes was for the shift");
+    assert!(bench.last_note().contains("**Waiting for your answer**\n- Make a page"), "{}", bench.last_note());
+}
+
+#[test]
+fn a_list_that_cannot_be_read_never_loosens_the_rule() {
+    let data = Folder(std::env::temp_dir().join(format!("consilium-shift-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&data.0).unwrap();
+    assert!(!is_job(&data.0, "a"), "nobody set a shift up");
+    std::fs::write(data.0.join(FILE), "{ broken").unwrap();
+    assert!(is_job(&data.0, "a"));
+}
+
+#[test]
+fn a_night_runs_past_midnight_in_the_persons_time() {
+    let settings = Settings { from: 22 * 60, until: 7 * 60, ..Settings::default() };
+    let at = |day: u64, hour: u64, minute: u64| (day * 24 * 60 + hour * 60 + minute) * MINUTE;
+    assert_eq!(night(&settings, 0, at(10, 21, 59)), None);
+    assert_eq!(night(&settings, 0, at(10, 22, 0)), Some((at(10, 22, 0), at(11, 7, 0))));
+    assert_eq!(night(&settings, 0, at(11, 6, 59)), Some((at(10, 22, 0), at(11, 7, 0))));
+    assert_eq!(night(&settings, 0, at(11, 7, 0)), None);
+    // Five hours behind UTC: ten in the evening is three at night there.
+    assert_eq!(night(&settings, -300, at(11, 3, 0)), Some((at(11, 3, 0), at(11, 12, 0))));
+    let day = Settings { from: 9 * 60, until: 17 * 60, ..Settings::default() };
+    assert_eq!(night(&day, 0, at(10, 12, 0)), Some((at(10, 9, 0), at(10, 17, 0))));
+    assert_eq!(night(&day, 0, at(10, 8, 0)), None);
+}
+
+#[test]
+fn a_verdict_is_read_only_where_one_is_given() {
+    assert_eq!(verdict("Fine.\nREVIEW: pass"), Some((true, String::new())));
+    assert_eq!(verdict("**REVIEW: fix**\n- a.rs: off by one"), Some((false, "- a.rs: off by one".into())));
+    assert_eq!(verdict("REVIEW: fix, the test is empty"), Some((false, "the test is empty".into())));
+    assert_eq!(verdict("```\nREVIEW: pass\n```"), None, "a quoted example");
+    assert_eq!((verdict("REVIEW: pass or fix"), verdict("REVIEW: pass/fix")), (None, None), "the question repeated");
+    assert_eq!(verdict("I will review it."), None);
+}

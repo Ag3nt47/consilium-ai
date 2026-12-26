@@ -25,6 +25,7 @@ import { ANIME_DEMO } from "./demo-anime-script.ts";
 import { TREX_DEMO } from "./demo-trex-script.ts";
 import type { CatchUp } from "./catch-up.mjs";
 import type { Mission, MissionReport, MissionUndone } from "./mission.mjs";
+import type { NightAction, NightItem, NightJob, NightSettings, NightShift } from "./night-shift.mjs";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -976,6 +977,27 @@ const demoMcpCall = (eventId: string, index: number): McpCallView => ({
   status: demoMcpCalls.get(`${eventId}#${index}`) ?? "waiting", server: "", tool: "", arguments: "", description: "", problem: null,
 });
 
+// Sample data: no council works in the demo, so a started shift stays at its first job.
+const demoNightJob = (job: Partial<NightJob> & Pick<NightJob, "id" | "title" | "state">): NightJob => ({
+  detail: "", done_when: [], project: "/home/you/bakery", source: "you", list_file: null, added: Date.now(), started: null, ended: null, tries: 0,
+  conversation: null, copy: null, review: null, why: null, files: 0, checks: null, tokens: 0, ...job,
+});
+const demoNight: NightShift = {
+  settings: { on: false, from: 22 * 60, until: 7 * 60, jobs: 5, tokens: 2_000_000, minutes: 90, from_list: false, look: false, finish: "keep", commands: false },
+  home: null, project: "/home/you/bakery", running: false, waiting_for: null,
+  jobs: [
+    demoNightJob({ id: "night-1", title: "Make the search ignore accents", state: "ready", files: 3, checks: "`npm test` passed", review: { by: "gpt", passed: true, said: "" }, ended: 1 }),
+    demoNightJob({ id: "night-2", title: "Speed up the start page", state: "set_aside", source: "list", list_file: "TODO.md", files: 2, tries: 2, copy: "/copy", why: "The review by ChatGPT found: the measurement after the change was never shown", ended: 2 }),
+    demoNightJob({ id: "night-3", title: "Rename the order button", state: "waiting" }),
+  ],
+  shift: { started: Date.now() - 8 * 3_600_000, until: null, ended: Date.now() - 3_600_000, why: "The night is over.", done: 1, set_aside: 1, tokens: 412_000 },
+  lessons: [{ at: 1, project: "/home/you/bakery", job: "Speed up the start page", text: "Measure the start page with the production build; the dev server is ten times slower." }],
+};
+const demoNightItems: NightItem[] = [
+  { key: "a", title: "Show opening hours on phones", detail: "", file: "TODO.md", not_alone: null },
+  { key: "b", title: "Choose a payment provider", detail: "", file: "TODO.md", not_alone: "it needs your decision" },
+];
+
 // Sample data: no council works in the demo, so a mission ends only when it is stopped.
 const demoMissions: Mission[] = [];
 const demoMissionReport = (mission: Mission): MissionReport => ({
@@ -1064,6 +1086,25 @@ export const demoApi = {
   pauseMeaningIndex: async (paused: boolean) => { demoMeaning.paused = paused; },
   deleteMeaningIndex: async () => { Object.assign(demoMeaning, { on: false, indexed: 0 }); },
   searchByMeaning: async (query: string) => demoSearchByMeaning(query),
+  nightShift: async () => structuredClone(demoNight),
+  nightItems: async () => demoNightItems.filter((item) => !demoNight.jobs.some((job) => job.title === item.title)),
+  nightSettings: async (_id: string, settings: NightSettings) => { demoNight.settings = settings; },
+  nightAdd: async (_id: string, title: string, detail: string, doneWhen: string[], key: string | null) => {
+    demoNight.jobs.push(demoNightJob({ id: `night-${Date.now()}`, title, detail, done_when: doneWhen, state: "waiting", ...(key ? { source: "list" as const, list_file: "TODO.md" } : {}) }));
+  },
+  nightJob: async (id: string, action: NightAction) => {
+    const job = demoNight.jobs.find((item) => item.id === id);
+    if (action === "remove") demoNight.jobs = demoNight.jobs.filter((item) => item.id !== id);
+    else if (job) Object.assign(job, action === "merge" ? { state: "merged" } : { state: "waiting", tries: 0, why: null, files: 0 });
+  },
+  nightRun: async (on: boolean) => {
+    demoNight.running = on;
+    if (on) demoNight.shift = { started: Date.now(), until: null, ended: null, why: null, done: 0, set_aside: 0, tokens: 0 };
+    else if (demoNight.shift) Object.assign(demoNight.shift, { ended: Date.now(), why: "You stopped it." });
+    const job = demoNight.jobs.find((item) => item.state === (on ? "waiting" : "working"));
+    if (job) job.state = on ? "working" : "waiting";
+  },
+  nightForgetLessons: async () => { demoNight.lessons = []; },
   missions: async () => [...demoMissions].reverse(),
   startMission: async (_id: string, goal: string, doneWhen: string[]) => {
     const mission: Mission = {

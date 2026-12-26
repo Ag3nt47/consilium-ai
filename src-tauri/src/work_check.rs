@@ -233,8 +233,10 @@ pub fn asks_for_a_passing_check(request: &str) -> bool {
     words.iter().any(|word| about_result.contains(&word.as_str())) || words.windows(3).any(|near| near[0] == "fix" && near.iter().skip(1).any(|word| checks.contains(&word.as_str())))
 }
 
-/// Runs `checks` in `workspace` in order and stops at the first failure. With `compare`, a check
-/// that fails the same way on the project's last commit is named and not counted. `before` is told each
+/// Runs `checks` in `workspace` in order and stops at the first failure. With `before_work`, the
+/// commit the work began from, a check that fails the same way there is named and not counted.
+/// It has to be that commit and not the last one where the AIs commit as they go: a test they
+/// broke and committed would otherwise pass for one that was broken already. `before` is told each
 /// check as it starts. An error only when the turn was stopped.
 pub async fn run(
     checks: &[Check],
@@ -242,7 +244,7 @@ pub async fn run(
     scratch: &Path,
     os: &str,
     stop: &CancellationToken,
-    compare: bool,
+    before_work: Option<&str>,
     mut before: impl FnMut(&Check),
 ) -> Result<Verdict, String> {
     let lang = if os == "windows" { "powershell" } else { "bash" };
@@ -250,7 +252,11 @@ pub async fn run(
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for check in checks {
         before(check);
-        let block = Block { lang: lang.into(), code: check_script(&check.command, os), closed: true };
+        let command = match before_work {
+            Some(base) if check.kind == "cheats" && base != LAST_COMMIT => format!("{} {base}", check.command),
+            _ => check.command.clone(),
+        };
+        let block = Block { lang: lang.into(), code: check_script(&command, os), closed: true };
         let outcome = match runcmd::run_bounded(&block, workspace, scratch, check.limit, stop).await {
             Ok(outcome) => outcome,
             Err(why) if why == "stopped" => return Err(why),
@@ -271,9 +277,11 @@ pub async fn run(
         } else {
             let evidence = evidence(&outcome.output);
             // The model is answerable for what its change broke, not for what was broken already.
-            if compare && check.kind != "cheats" && failed_before(check, workspace, scratch, os, stop, &evidence).await? {
-                skipped.push(format!("`{}` ({ALREADY_FAILING})", check.shown));
-                continue;
+            if let Some(base) = before_work.filter(|_| check.kind != "cheats") {
+                if failed_before(check, workspace, base, scratch, os, stop, &evidence).await? {
+                    skipped.push(format!("`{}` ({ALREADY_FAILING})", check.shown));
+                    continue;
+                }
             }
             return Ok(Verdict::Failed { check: check.shown.clone(), evidence });
         }
@@ -284,6 +292,8 @@ pub async fn run(
     Ok(Verdict::Passed { ran, skipped, took: started.elapsed() })
 }
 
+/// Work that is not committed is compared with the last commit.
+pub const LAST_COMMIT: &str = "HEAD";
 const ALREADY_FAILING: &str = "already failing before this change";
 const GIT_QUICK: Duration = Duration::from_secs(20);
 const GIT_COPY: Duration = Duration::from_secs(180);
@@ -370,15 +380,15 @@ async fn remove_copy(workspace: &Path, copy: &Path) {
     let _ = git(workspace, &["worktree", "prune"], GIT_QUICK).await;
 }
 
-/// Whether `check`, which just failed with `now`, fails the same way on the project's last commit
+/// Whether `check`, which just failed with `now`, fails the same way on the commit `base`,
 /// without the change. Found out by running it once in a clean copy of that commit, outside the
 /// project; the project's files are not touched. False whenever that cannot be told: no Git, no
 /// commit, the copy lacks something the check needs, or it fails there differently.
-async fn failed_before(check: &Check, workspace: &Path, scratch: &Path, os: &str, stop: &CancellationToken, now: &str) -> Result<bool, String> {
+async fn failed_before(check: &Check, workspace: &Path, base: &str, scratch: &Path, os: &str, stop: &CancellationToken, now: &str) -> Result<bool, String> {
     if !has(workspace, ".git") {
         return Ok(false);
     }
-    let Ok(head) = git(workspace, &["rev-parse", "HEAD"], GIT_QUICK).await else { return Ok(false) };
+    let Ok(head) = git(workspace, &["rev-parse", "--verify", &format!("{base}^{{commit}}")], GIT_QUICK).await else { return Ok(false) };
     let copy = baseline_copy(workspace, scratch);
     let key = (workspace.to_path_buf(), head.trim().to_string(), check.command.clone());
     let known = baselines().lock().unwrap().get(&key).cloned();
@@ -389,7 +399,7 @@ async fn failed_before(check: &Check, workspace: &Path, scratch: &Path, os: &str
             if let Some(parent) = copy.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            if git(workspace, &["worktree", "add", "--detach", "--force", &copy.to_string_lossy(), "HEAD"], GIT_COPY).await.is_err() {
+            if git(workspace, &["worktree", "add", "--detach", "--force", &copy.to_string_lossy(), head.trim()], GIT_COPY).await.is_err() {
                 remove_copy(workspace, &copy).await;
                 return Ok(false);
             }
@@ -638,11 +648,11 @@ mod tests {
         let (old_failure, new_failure) = ("git show HEAD:missing.txt", "git diff --exit-code --stat");
 
         std::fs::write(project.join("notes.txt"), "one\ntwo\n").unwrap();
-        match run(&[check(old_failure), check(new_failure)], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap() {
+        match run(&[check(old_failure), check(new_failure)], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap() {
             Verdict::Failed { check, .. } => assert_eq!(check, new_failure, "the change's own failure still counts"),
             other => panic!("{other:?}"),
         }
-        match run(&[check(old_failure), check("git --version")], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap() {
+        match run(&[check(old_failure), check("git --version")], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap() {
             Verdict::Passed { ran, skipped, .. } => {
                 assert_eq!(ran, vec!["git --version".to_string()]);
                 assert_eq!(skipped, vec![format!("`{old_failure}` (already failing before this change)")]);
@@ -650,12 +660,24 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // When the request is to make the check pass, the old failure is the work and counts.
-        assert!(matches!(run(&[check(old_failure)], &project, &run_dir, os, &stop, false, |_| {}).await.unwrap(), Verdict::Failed { .. }));
+        assert!(matches!(run(&[check(old_failure)], &project, &run_dir, os, &stop, None, |_| {}).await.unwrap(), Verdict::Failed { .. }));
         // With nothing else to run the note still says why nothing was held.
-        let only = run(&[check(old_failure)], &project, &run_dir, os, &stop, true, |_| {}).await.unwrap();
+        let only = run(&[check(old_failure)], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap();
         let note = passed_note(&only).unwrap();
         assert!(note.starts_with("[Consilium check] passed: nothing new failed (") && note.ends_with("Not counted: `git show HEAD:missing.txt` (already failing before this change)."), "{note}");
         assert_eq!(recorded(&note), vec![Recorded::Passed]);
+
+        // Committing a broken state does not make it an old failure: what counts is where the work began.
+        let began = git_in(&["rev-parse", "HEAD"]).trim().to_string();
+        let whole = "git grep -q two";
+        git_in(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-am", "two"]);
+        std::fs::write(project.join("notes.txt"), "one\n").unwrap();
+        git_in(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-am", "broken again"]);
+        let two = git_in(&["rev-parse", "HEAD~1"]).trim().to_string();
+        assert!(matches!(run(&[check(whole)], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Passed { .. }), "against the last commit it looks old");
+        assert!(matches!(run(&[check(whole)], &project, &run_dir, os, &stop, Some(&two), |_| {}).await.unwrap(), Verdict::Failed { .. }), "against the commit the work began from it is new");
+        git_in(&["reset", "-q", "--soft", &began]);
+        std::fs::write(project.join("notes.txt"), "one\ntwo\n").unwrap();
 
         // The project is as it was: its change is still there, and no copy or worktree is left.
         assert_eq!(std::fs::read_to_string(project.join("notes.txt")).unwrap(), "one\ntwo\n");
@@ -664,7 +686,7 @@ mod tests {
         // Outside Git nothing can be compared, so the failure counts.
         let plain = dir.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert!(matches!(run(&[check("git no-such-command-consilium")], &plain, &run_dir, os, &stop, true, |_| {}).await.unwrap(), Verdict::Failed { .. }));
+        assert!(matches!(run(&[check("git no-such-command-consilium")], &plain, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Failed { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -704,7 +726,7 @@ mod tests {
         let seen = std::sync::Mutex::new(Vec::new());
 
         let fails = [check("git --version"), check("git no-such-command-consilium"), check("git init never-reached")];
-        let verdict = run(&fails, &dir, &dir.join("scratch"), os, &stop, true, |check| seen.lock().unwrap().push(check.shown.clone())).await.unwrap();
+        let verdict = run(&fails, &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |check| seen.lock().unwrap().push(check.shown.clone())).await.unwrap();
         match verdict {
             Verdict::Failed { check, evidence } => {
                 assert_eq!(check, "git no-such-command-consilium");
@@ -719,7 +741,7 @@ mod tests {
         let mut slow = check(wait);
         slow.limit = Duration::from_millis(500);
         let mixed = [check("git --version"), slow, check("no-such-program-anywhere --version")];
-        match run(&mixed, &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap() {
+        match run(&mixed, &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap() {
             Verdict::Passed { ran, skipped, .. } => {
                 assert_eq!(ran, vec!["git --version".to_string()]);
                 assert_eq!(skipped.len(), 2, "{skipped:?}");
@@ -727,8 +749,8 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(run(&[check("no-such-program-anywhere")], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap(), Verdict::Nothing);
-        assert_eq!(run(&[], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await.unwrap(), Verdict::Nothing);
+        assert_eq!(run(&[check("no-such-program-anywhere")], &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Nothing);
+        assert_eq!(run(&[], &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Nothing);
 
         // Stopping the turn stops the check.
         let stopping = stop.clone();
@@ -737,7 +759,7 @@ mod tests {
             stopping.cancel();
         });
         let started = std::time::Instant::now();
-        assert_eq!(run(&[check(wait)], &dir, &dir.join("scratch"), os, &stop, true, |_| {}).await, Err("stopped".into()));
+        assert_eq!(run(&[check(wait)], &dir, &dir.join("scratch"), os, &stop, Some(LAST_COMMIT), |_| {}).await, Err("stopped".into()));
         assert!(started.elapsed() < Duration::from_secs(15));
         let _ = std::fs::remove_dir_all(&dir);
     }

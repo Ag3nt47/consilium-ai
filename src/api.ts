@@ -1,6 +1,7 @@
 import type { WaitingApprovals } from "./approval-inbox.mjs";
 import type { CatchUp } from "./catch-up.mjs";
 import type { Mission, MissionUndone } from "./mission.mjs";
+import type { NightAction, NightItem, NightSettings, NightShift } from "./night-shift.mjs";
 import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
@@ -1121,6 +1122,15 @@ const appApi = {
   /** Everything waiting for the person, in every conversation on this computer. */
   waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
   catchUpSince: (since: number) => invoke<CatchUp>("catch_up_since", { since }),
+  /** Jobs done while the person is away (src-tauri/src/night_shift.rs). `clock`: minutes ahead of UTC. */
+  nightShift: (clock: number) => invoke<NightShift>("night_shift", { clock }),
+  /** What the project's own to-do lists still have open. */
+  nightItems: (id: string) => invoke<NightItem[]>("night_items", { id }),
+  nightSettings: (id: string, settings: NightSettings, clock: number) => invoke<void>("night_settings", { id, settings, clock }),
+  nightAdd: (id: string, title: string, detail: string, doneWhen: string[], key: string | null) => invoke<void>("night_add", { id, title, detail, doneWhen, key }),
+  nightJob: (job: string, action: NightAction) => invoke<void>("night_job", { job, action }),
+  nightRun: (on: boolean) => invoke<void>("night_run", { on }),
+  nightForgetLessons: () => invoke<void>("night_forget_lessons"),
   /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
   missions: (id: string) => invoke<Mission[]>("missions", { id }),
   startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),

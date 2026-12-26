@@ -74,7 +74,7 @@ fn request_line(event: &Event, index: usize) -> Option<(usize, &str)> {
         .nth(index)
 }
 
-fn items(engine: &Engine, conversation: &str, events: &[Event], now: u64) -> Vec<Item> {
+pub(crate) fn items(engine: &Engine, conversation: &str, events: &[Event], now: u64) -> Vec<Item> {
     let fresh_after = now.saturating_sub(FRESH_MS);
     let mut found: Vec<(usize, usize, Item)> = Vec::new();
     let place = |id: &str| events.iter().position(|event| event.id == id);

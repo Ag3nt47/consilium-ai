@@ -89,6 +89,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.5.0
+
+**Night shift** ([docs/NIGHT_SHIFT.md](docs/NIGHT_SHIFT.md)): give the council a list of jobs and leave. Each is done in its own copy of the project, checked, reviewed by a second AI and kept on a branch for you, with a report in the morning. It can also work through the project's own to-do list, look for one improvement it can measure, and pass on what it learned. Nothing is pushed or published.
+
 ### New in 0.4.5
 
 **Long 4K videos** are written to disk while they are made, so saving one no longer risks the window, and files are smaller. Consilium warns you when a video **flashes too fast**. The AIs can **draw in 2D** and play the drawings as a film with voices you recorded. **Mission** starts from a template: a short film, a game with a trailer, a 3D model or an app. The list is in [CHANGELOG.md](CHANGELOG.md).

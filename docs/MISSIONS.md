@@ -58,3 +58,5 @@ Git does not know yet. The panel says so and gives the reason.
 - The last ten missions of a conversation are kept, with their restore points.
 
 `src-tauri/src/mission.rs` holds the rules and `src-tauri/src/restore.rs` the copies.
+
+To give the council several jobs and leave, see the [night shift](NIGHT_SHIFT.md).

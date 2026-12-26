@@ -61,7 +61,7 @@ function Report({ report, agents }: { report: MissionReport; agents: AgentInfo[]
   );
 }
 
-export function MissionPanel({ conversation, missions, failed, agents, targets, workspace, autoRun, busy, waiting, onRefresh, onWaiting, onClose }: {
+export function MissionPanel({ conversation, missions, failed, agents, targets, workspace, autoRun, busy, waiting, onRefresh, onWaiting, onNight, onClose }: {
   conversation: string;
   missions: Mission[];
   failed: string;
@@ -74,6 +74,7 @@ export function MissionPanel({ conversation, missions, failed, agents, targets, 
   waiting: number;
   onRefresh: () => Promise<void>;
   onWaiting: () => void;
+  onNight: () => void;
   onClose: () => void;
 }) {
   const [goal, setGoal] = useState("");
@@ -122,6 +123,7 @@ export function MissionPanel({ conversation, missions, failed, agents, targets, 
         <div className="approval-inbox-head"><h2>Mission</h2><button type="button" className="btn small-btn" onClick={onClose}>Close</button></div>
         <div className="mission-scroll">
           {(error || failed) && <p className="error-text" role="alert">{error || failed}</p>}
+          <button type="button" className="btn small-btn mission-night" onClick={onNight}>Night shift: a list of jobs while you are away…</button>
           {!running && (
             <form onSubmit={(event) => { event.preventDefault(); void start(); }}>
               <p className="muted small">Give the council one job and leave it. It plans the work, shares it out, and comes back with one report that says what is proved and what is not.</p>

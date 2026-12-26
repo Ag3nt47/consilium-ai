@@ -35,15 +35,15 @@ test("required and additional documents must each have a feasible item", () => {
   assert.throws(() => parseUpgradeProgress(noFeasibleRequired), /at least one feasible item each/);
 });
 
-test("the deferred self-maintenance and local continuation plan is bundled in global Settings", () => {
+test("the self-maintenance and local continuation plan is bundled in global Settings", () => {
   const ledger = readFileSync(new URL("../docs/UPGRADE_STATUS.md", import.meta.url), "utf8");
   const plan = readFileSync(new URL("../docs/SELF_MAINTENANCE_PLAN.md", import.meta.url), "utf8");
   const ui = readFileSync(new URL("../src/UpgradeProgress.tsx", import.meta.url), "utf8");
-  assert.match(ledger, /Phase 26: Consilium self-improvement\s*\|\s*🕓[^\n]*SELF_MAINTENANCE_PLAN\.md/);
-  assert.match(plan, /Status: deferred/);
+  assert.match(ledger, /Phase 26: Consilium self-improvement\s*\|\s*🟡[^\n]*SELF_MAINTENANCE_PLAN\.md/);
+  assert.match(plan, /Status: the first part is built[\s\S]*Not built, or not shown to work yet/);
   assert.match(plan, /without waiting for a human message/);
   assert.match(plan, /cloud usage limits are reached/);
   assert.match(plan, /durable checkpoint/);
   assert.match(ui, /SELF_MAINTENANCE_PLAN\.md\?raw/);
-  assert.match(ui, /Deferred to-do · Autonomous self-maintenance and local continuation/);
+  assert.match(ui, /Partly built · Autonomous self-maintenance and local continuation/);
 });

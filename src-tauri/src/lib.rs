@@ -112,6 +112,9 @@ mod repo;
 mod runcmd;
 mod search;
 mod mission;
+mod night_copy;
+mod night_list;
+mod night_shift;
 mod saved;
 mod redact;
 mod restore;
@@ -1063,6 +1066,50 @@ async fn start_mission(state: State<'_, AppState>, id: String, goal: String, don
 }
 
 #[tauri::command]
+async fn night_shift(state: State<'_, AppState>, clock: i32) -> Result<night_shift::View, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_view(Some(clock))).await
+}
+
+#[tauri::command]
+async fn night_items(state: State<'_, AppState>, id: String) -> Result<Vec<night_list::Item>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_items(&id)).await
+}
+
+#[tauri::command]
+async fn night_settings(state: State<'_, AppState>, id: String, settings: night_shift::Settings, clock: i32) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_settings(&id, settings, clock)).await
+}
+
+#[tauri::command]
+async fn night_add(state: State<'_, AppState>, id: String, title: String, detail: String, done_when: Vec<String>, key: Option<String>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_add(&id, &title, &detail, done_when, key)).await
+}
+
+/// "merge", "retry" or "remove", for one job.
+#[tauri::command]
+async fn night_job(state: State<'_, AppState>, job: String, action: String) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_job(&job, &action)).await
+}
+
+/// Starts a shift now, or ends the one that runs.
+#[tauri::command]
+async fn night_run(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || if on { engine.night_begin(None, store::now_ms()) } else { engine.night_end("You stopped it.") }).await
+}
+
+#[tauri::command]
+async fn night_forget_lessons(state: State<'_, AppState>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_forget_lessons()).await
+}
+
+#[tauri::command]
 async fn stop_mission(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.engine.stop_mission(&id).await
 }
@@ -1121,6 +1168,7 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
         project_workspace::revoke_conversation(&id);
         if deleted.is_ok() {
             mission::forget(&engine.data, &id);
+            night_shift::forget_conversation(&engine.data, &id);
         }
         deleted
     }).await
@@ -2378,7 +2426,7 @@ fn local_auto_run_allowed(engine: &Engine, event: &Event, blocks: &[runcmd::Bloc
     let local = agents::is_local_id(&event.sender);
     let off = local && (!engine.config.is_member(&event.sender)
         || crate::switched::is_off(engine.store.dir(), &event.conversation, &event.sender));
-    local_auto_run_policy(local, off, local && invalid_local_batch(blocks), block)
+    local_auto_run_policy(local || night_shift::is_job(&engine.data, &event.conversation), off, local && invalid_local_batch(blocks), block)
 }
 
 /// Full-capacity AI run without a Run click, one after another, each reporting back as Run does.
@@ -2403,17 +2451,19 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
     // Chat Auto-run retains its cloud behavior; local models wait for approval on risky and
     // publishing boxes just as they do on software installs and administrator commands.
     if auto_run::is_on(engine.store.dir(), &e.conversation) && engine.config.is_member(&e.sender) {
-        let all: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| b.closed && runcmd::check(b).is_ok() && local_auto_run_policy(local, false, false, b)).map(|(i, _)| i).collect();
-        if local {
+        // Nobody is watching a night shift: there, every AI is held to what a local model is.
+        let night = night_shift::is_job(&engine.data, &e.conversation);
+        let all: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| b.closed && runcmd::check(b).is_ok() && local_auto_run_policy(local || night, false, false, b)).map(|(i, _)| i).collect();
+        if local || night {
             let held = blocks.iter().filter(|block| runcmd::check(block).is_ok() && !runcmd::local_auto_runnable(block)).count();
             if held > 0 {
-                let _ = engine.note(&e.conversation, &format!("Auto-run held {held} local command box(es) from {} for review. Run them only after reviewing the action.", prompt::label(&e.sender)));
+                let _ = engine.note(&e.conversation, &format!("Auto-run held {held} command box(es) from {} for review. Run them only after reviewing the action.", prompt::label(&e.sender)));
             }
         }
         // This is the one setting under which every command box of a message runs unasked (a
         // cloud AI the person added, in a chat with Auto-run on), so a tool call does too. A
         // local model's risky boxes wait even here, and so do all of its tool calls.
-        if !local {
+        if !local && !night {
             mcp::run_unasked(engine.clone(), e);
         }
         run_in_turn(engine, e, all);
@@ -3454,6 +3504,8 @@ pub fn run() {
                     }
                 });
             }
+            // Works through the person's list while they are away. Does nothing until it is set up.
+            tauri::async_runtime::spawn(engine.clone().night_shift());
             // Reads each active project's GitHub checks and posts a note when they finish.
             tauri::async_runtime::spawn(ci::watch(engine.clone()));
             // Carries the newest conversation to and from Signal once setup is verified.
@@ -3738,6 +3790,13 @@ pub fn run() {
             catch_up_since,
             missions,
             start_mission,
+            night_shift,
+            night_items,
+            night_settings,
+            night_add,
+            night_job,
+            night_run,
+            night_forget_lessons,
             stop_mission,
             undo_mission,
             new_conversation,

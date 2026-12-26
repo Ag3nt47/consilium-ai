@@ -1002,7 +1002,7 @@ impl Engine {
     /// Strict readiness for unsolicited work. Unlike a direct user ask, an automatic round
     /// must not fall back to uninstalled or out-of-quota owners when nobody can answer.
     /// The Host probe is read-only and uses the same installation contract as Council workers.
-    fn automatic_members(&self, conversation: &str, candidates: &[String]) -> Vec<String> {
+    pub(crate) fn automatic_members(&self, conversation: &str, candidates: &[String]) -> Vec<String> {
         let pending = Pending::new(conversation, vec![], 1);
         let host = (self.make_host)(self, &pending);
         let now = store::now_ms();
@@ -1467,7 +1467,7 @@ impl Engine {
         self.completion_audit(conv, &members)
     }
 
-    fn auto_continue(self: &Arc<Self>, conv: &str) {
+    pub(crate) fn auto_continue(self: &Arc<Self>, conv: &str) {
         // Checked again inside: the turn this call starts makes a later caller see busy().
         let Some(_guard) = self.continuing.enter(conv) else {
             return;
@@ -3483,7 +3483,8 @@ checking what it would remove (list the folder first), so everything else still 
         // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
         // folder rather than running unrestricted where isolation was asked for.
         let mut access = access;
-        if access == Access::Unrestricted && settings.isolate_agents {
+        // A night-shift job already has a copy of its own, and its work has to end up in that one.
+        if access == Access::Unrestricted && settings.isolate_agents && !crate::night_shift::is_job(&self.data, conv) {
             if let Some(ws) = ws_path.clone() {
                 match crate::worktree::prepare(&self.data, &ws, agent.id) {
                     Ok(Some(iso)) => {
@@ -3744,7 +3745,7 @@ checking what it would remove (list the folder first), so everything else still 
             let reply = match (focus.as_ref(), checked_project.as_deref(), reply) {
                 (Some(focus), Some(project), Ok(first)) if focus.reports_finished(&first.text) => {
                     let checks = crate::work_check::plan(project, std::env::consts::OS, &crate::skills::library_dir(&data));
-                    let compare = !crate::work_check::asks_for_a_passing_check(&focus.task);
+                    let compare = (!crate::work_check::asks_for_a_passing_check(&focus.task)).then_some(crate::work_check::LAST_COMMIT);
                     let verdict = crate::work_check::run(&checks, project, &data.join("run"), std::env::consts::OS, &cancel, compare, |check| {
                         activity(agents::ActivitySignal {
                             kind: "thinking".into(),

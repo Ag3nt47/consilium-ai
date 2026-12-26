@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(checks.len(), 1, "{checks:?}");
         let stop = CancellationToken::new();
         let scratch = data.join("run");
-        let run = || crate::work_check::run(&checks, &folder, &scratch, os, &stop, false, |_| {});
+        let run = || crate::work_check::run(&checks, &folder, &scratch, os, &stop, None, |_| {});
         match run().await.unwrap() {
             crate::work_check::Verdict::Failed { evidence, .. } => assert_eq!(evidence, "inventory.txt: total says 11 but the items add up to 12"),
             other => panic!("{other:?}"),
