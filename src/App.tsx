@@ -1,5 +1,5 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
-import { CardWriting, CardWritingView, TypedText, useCardTyping } from "./typed";
+import { CardWriting, CardWritingView, useCardTyping } from "./typed";
 import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
@@ -116,6 +116,7 @@ import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
 import { ConversationSearch } from "./ConversationSearch";
+import { ActivityFeed } from "./ActivityFeed";
 import { ResearchMenu } from "./ResearchMenu";
 import { MenuButtons, MenuReturn, useSideMenu } from "./SideMenu";
 import "./side-menu.css";
@@ -148,7 +149,7 @@ import { DemoDirector } from "./DemoDirector";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
 import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
-import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
+import { activityColorGroup } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
 import { explainabilityRow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeStyled } from "./chat-highlights.mjs";
@@ -4026,6 +4027,7 @@ export default function App() {
       name: senderName(id, agents),
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "thinking",
+      at: activity?.updated_at,
       ...explainabilityRow(task, percent, activity, "Thinking"),
     })),
     ...peerProgress.map(({ id, node, computer, activity, task, percent }) => ({
@@ -4033,6 +4035,7 @@ export default function App() {
       name: `${senderName(id, agents)} (${computer})`,
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "working",
+      at: activity?.updated_at,
       ...explainabilityRow(task, percent, activity, "Working"),
     })),
   ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
@@ -6467,37 +6470,8 @@ export default function App() {
             <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}
               style={leadActivityColor ? ({ "--activity": leadActivityColor } as CSSProperties) : undefined}>
               <span className="pulse" aria-hidden="true" />
-              <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
-                <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityLines.length > 0 ? (
-                  <div className="activity-lines">
-                    {activityLines.map((activity) => {
-                      const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
-                      return (
-                        <span
-                          key={`${current}:${activity.key}`}
-                          className="activity-line"
-                          style={{ "--activity": activity.group.color } as CSSProperties}
-                          title={`${activity.name} · ${activity.group.label} · ${description}`}
-                          role="status"
-                        >
-                          <span className="visually-hidden">{activity.name} · {description}{activity.percent != null && ` · ${activity.percent}%`}</span>
-                          <span className="activity-agent" aria-hidden="true" style={{ color: activity.nameColor }}>{activity.name}</span>
-                          <span aria-hidden="true">{" · "}</span>
-                          <span className="activity-task" aria-hidden="true">
-                            <TypedText text={description} enabled />
-                          </span>{activity.percent != null && <>{" "}<span className="activity-percent" aria-hidden="true">{activity.percent}%</span></>}
-                        </span>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <span role="status"><span className="visually-hidden">Working</span><span aria-hidden="true"><TypedText text="Working" enabled /></span></span>
-                )}
-                {busy && turn && turn.rounds > 1 && (
-                  <div className="activity-round">round {turn.round} of {turn.rounds}</div>
-                )}
-              </div>
+              <ActivityFeed key={current} lines={activityLines}
+                round={busy && turn && turn.rounds > 1 ? `round ${turn.round} of ${turn.rounds}` : null} />
             </div>
           )}
         </div>

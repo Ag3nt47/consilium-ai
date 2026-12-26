@@ -20,9 +20,9 @@ test("every reported activity kind has its own color group", () => {
 test("Explainability has one row per working AI with separate name and task colors", () => {
   assert.match(app, /\.\.\.localProgress\.map\(\(\{ id, activity, task, percent \}\)/);
   assert.match(app, /nameColor: participantColor\(id, agents\)/);
-  assert.match(app, /className="activity-line"\s+style=\{\{ "--activity": activity\.group\.color \} as CSSProperties\}/);
-  assert.match(app, /className="activity-agent" aria-hidden="true" style=\{\{ color: activity\.nameColor \}\}>\{activity\.name\}/);
-  assert.match(app, /className="activity-task" aria-hidden="true">\s*<TypedText text=\{description\} enabled \/>/);
+  const feed = readFileSync(new URL("../src/ActivityFeed.tsx", import.meta.url), "utf8");
+  assert.match(feed, /style=\{\{ "--activity": row\.group\.color \} as CSSProperties\}/);
+  assert.match(feed, /className="activity-agent" aria-hidden="true" style=\{\{ color: row\.nameColor \}\}>\{row\.name\}/);
   assert.match(app, /"--activity": leadActivityColor/);
   assert.match(css, /\.activity-task \{[^}]*color: [^}]*var\(--activity\)/);
   assert.doesNotMatch(app, /\bnativeActivity\b|\bthinkingNames\b|<TypedText text=\{thinking/);

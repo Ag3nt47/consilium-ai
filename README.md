@@ -77,7 +77,7 @@ Small local models wander. Consilium keeps them on the request and checks their 
 
 ### New in 0.4.3
 
-**Local AIs** are sent less that has nothing to do with the request, and a switch in Settings lets models that think first answer at once. **The left menu** can be hidden, or slide out only when the mouse touches the left edge. **Workspace** is now a named button under the chat. Linked computers no longer say "Sync failed" because the AIs are busy, and bold text is drawn as bold. The list is in [CHANGELOG.md](CHANGELOG.md).
+**Local AIs** are sent less that has nothing to do with the request, and a switch in Settings lets models that think first answer at once. **The left menu** can be hidden, or slide out only when the mouse touches the left edge. **Workspace** is now a named button under the chat. **Explainability** is a three-line feed, newest at the bottom. Linked computers no longer say "Sync failed" because the AIs are busy, and bold text is drawn as bold. The list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### New in 0.4.2
 

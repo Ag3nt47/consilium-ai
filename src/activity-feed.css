@@ -1,0 +1,18 @@
+/* The Explainability box (ActivityFeed.tsx): at most three lines, newest at the bottom. */
+.thinking-slot > .thinking { width: 100%; }
+.thinking .thinking-text { --feed-line: 20px; line-height: var(--feed-line); }
+.thinking .activity-lines {
+  gap: 0;
+  justify-content: flex-end;
+  max-block-size: calc(3 * var(--feed-line)); /* FEED_LINES */
+  overflow: hidden;
+}
+.thinking .activity-line { block-size: var(--feed-line); animation: activity-line-in 180ms ease-out; }
+.thinking .activity-line.past { opacity: 0.55; }
+/* The new line makes room for itself, which moves the older ones up. */
+@keyframes activity-line-in { from { block-size: 0; } }
+.thinking .thinking-title { flex: none; margin: 0; text-align: right; line-height: 20px; }
+.thinking .thinking-count { display: block; color: var(--muted); font-weight: 400; letter-spacing: 0; font-variant-numeric: tabular-nums; }
+.with-project-workspace .thinking .thinking-title { max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-effects="off"] .thinking .activity-line { animation: none; }
+@media (prefers-reduced-motion: reduce) { .thinking .activity-line { animation: none; } }

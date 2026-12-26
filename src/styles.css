@@ -2332,7 +2332,6 @@ pre {
 .activity-task { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }
 .activity-agent, .activity-task { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .activity-task .typed { white-space: inherit; }
-.activity-round { margin-top: 4px; font-size: 11px; }
 .agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
 .agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .agent-progress-list:focus-visible,

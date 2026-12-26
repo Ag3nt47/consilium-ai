@@ -44,9 +44,9 @@ test("a new activity replaces the same running AI's previous row and finished wo
   assert.deepEqual(rows(updated, { ...turn, state: "idle" }), []);
 });
 
-test("the panel renders current snapshots directly with stable conversation-scoped keys", () => {
+test("the feed belongs to one conversation, and its rows keep their place while they are typed", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /\{activityLines\.map\(\(activity\)/);
-  assert.match(app, /key=\{`\$\{current\}:\$\{activity\.key\}`\}/);
-  assert.doesNotMatch(app, /activityFeed|shownActivityLines|activityListRef|onActivityScroll/);
+  const feed = readFileSync(new URL("../src/ActivityFeed.tsx", import.meta.url), "utf8");
+  assert.match(app, /<ActivityFeed key=\{current\} lines=\{activityLines\}/);
+  assert.match(feed, /key=\{row\.id\}/);
 });

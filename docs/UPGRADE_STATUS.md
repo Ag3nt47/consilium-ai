@@ -449,5 +449,6 @@ Written from the owner's request and photos of 0.4.2 on Windows and macOS.
 | Local AIs are sent only what the request is about | 🟡 | Scripted four-step job: 22,412 to 15,554 characters read anew (31% less). Not yet timed inside the installed app. |
 | Switch for models that think before answering | 🟡 | One sentence from a 1.7B model on a real Ollama: 169 to 27 tokens. The effect on harder work is not measured, so it is on by default. |
 | Left menu: Hide, Auto-hide, always shown at start | 🟡 | Driven in a browser: edge, keyboard, Escape, lists and dialogs opened from it. Not yet run in the installed app. |
+| Explainability: three lines at most, newest typed at the bottom | 🟡 | Played in a browser with three AIs. Not yet run in the installed app. |
 | Named Workspace button | 🟡 | Driven in a browser at three widths. |
 | "Sync failed" while the AIs are busy | 🟡 | Cause found in the code and tested with two stores in one process. Not yet run between two real computers. |
