@@ -445,6 +445,7 @@ export function buildModel(THREE: ThreeModule, data: ModelData, cleanups: (() =>
   };
   cleanups.push(() => bands.dispose(), () => { for (const line of lines.values()) line.dispose(); });
   const shine = { value: 1 };
+  const lamps: Three.Mesh[] = [];
   let count = 0, drawn = false, sketched = false;
   const showLines = () => { for (const { line, scenery } of outlines) line.visible = drawn && (!scenery || sketched); };
   data.parts.forEach((part, index) => {
@@ -506,6 +507,7 @@ export function buildModel(THREE: ThreeModule, data: ModelData, cleanups: (() =>
     // Ground turned on a lathe takes shadows but throws none: lit from low, it would shade itself in rings.
     mesh.receiveShadow = !part.glow && !part.face;
     mesh.castShadow = !(part.scenery && part.shape === "lathe") && !part.glow && !seeThrough;
+    if (part.glow && !part.scenery && !seeThrough) lamps.push(mesh);
     material.shadowSide = toon.shadowSide = THREE.BackSide;
     mesh.userData.looks = looks;
     if ((!part.scenery || look === "anime") && !seeThrough && !(part.scenery && part.glow)) {
@@ -563,7 +565,11 @@ export function buildModel(THREE: ThreeModule, data: ModelData, cleanups: (() =>
     },
     outlineScenery: (on) => { sketched = on; showLines(); },
     line: (width) => { inkWidth.value = width; },
-    shine: (level) => { shine.value = level; },
+    shine: (level) => {
+      shine.value = level;
+      // A lamp that is out is in the light like anything else, and throws a shadow.
+      for (const solid of lamps) solid.castShadow = level < 0.5;
+    },
     face: (state) => { for (const face of faces) face.show(state); },
   };
 }

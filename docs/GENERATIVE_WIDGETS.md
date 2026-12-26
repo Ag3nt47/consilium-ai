@@ -309,7 +309,7 @@ In a shot:
 | Field | Meaning |
 | --- | --- |
 | `set` | The cast member it is set in. `scene` changes that set's surroundings for this shot only, and `light` its brightness. |
-| `actors` | Up to 8. `who`, `at` (where it stands), `turn` and `tilt` in degrees, `size`, and `glow` (0 to 2: how brightly its glowing parts shine). `on` as `{ "who", "part" }` puts it in another actor's hand. |
+| `actors` | Up to 8. `who`, `at` (where it stands), `turn` and `tilt` in degrees, `size`, and `glow` (0 to 2: how brightly its glowing parts shine; below 0.5 they throw a shadow like any other part). `on` as `{ "who", "part" }` puts it in another actor's hand. |
 | `acts` | Up to 16 for each actor, in order: from second `at` it plays the animation `play` of its model, has the expression `face` and looks towards `look` (`[right, up]`, each -1 to 1). |
 | `camera` | `from` and `to` as positions, `zoom` (5 to 120 degrees, small is close), `roll` and `shake`. |
 | `cut` | How the shot begins: `cut`, `dissolve`, `black`, `white` or `wipe`, over `cut_seconds`. |
