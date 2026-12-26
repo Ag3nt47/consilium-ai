@@ -44,7 +44,7 @@ function fixture() {
   const repo = join(home, "app");
   mkdirSync(repo);
   git(repo, "init", "-q", "-b", "main");
-  writeFileSync(join(repo, ".gitignore"), "node_modules/\ndist/\n.build-tmp/\n/test-artifacts/\nsrc-tauri/target/\n.env\n*.gguf\n");
+  writeFileSync(join(repo, ".gitignore"), "node_modules/\ndist/\n.build-tmp/\n/test-artifacts/\nsrc-tauri/target/\nsrc-tauri/gen/schemas/\n.env\n*.gguf\n");
   git(repo, "add", ".gitignore");
   git(repo, "commit", "-q", "-m", "start");
   const worktree = (name, branch = `ai/test/${name}`) => {
@@ -208,9 +208,9 @@ test("an ignored file that nothing makes again keeps its worktree, and the reaso
   const f = fixture();
   try {
     const built = f.worktree("built");
-    commit(built, "done.txt", "x\n", "work");
+    commit(built, "src-tauri/Cargo.toml", "x\n", "work"); // as in this repository, so git names what is ignored inside it
     git(f.repo, "merge", "-q", "--no-ff", "-m", "merge", "ai/test/built");
-    for (const output of ["node_modules/a/i.js", "dist/index.html", ".build-tmp/x", "test-artifacts/shot.png"]) put(built, output);
+    for (const output of ["node_modules/a/i.js", "dist/index.html", "src-tauri/gen/schemas/acl.json", ".build-tmp/x", "test-artifacts/shot.png"]) put(built, output);
 
     const secret = f.worktree("secret");
     put(secret, ".env", "KEY=1\n");

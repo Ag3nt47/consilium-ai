@@ -20,7 +20,8 @@ import { isAbsolute, join, resolve } from "node:path";
 export const WORKTREE_MIN_IDLE_MS = 24 * 60 * 60 * 1000;
 
 /** Ignored output that a build, a test run or `npm ci` makes again, so it may go with a worktree. */
-const REBUILT = ["node_modules", "dist", "src-tauri/target", ".build-tmp", "test-artifacts"];
+// Git names the folder above when nothing else is in it, so Tauri's schemas are here both ways.
+const REBUILT = ["node_modules", "dist", "src-tauri/target", "src-tauri/gen", "src-tauri/gen/schemas", ".build-tmp", "test-artifacts"];
 
 /**
  * One spelling of a folder, to compare paths from git with paths from the system: links and
