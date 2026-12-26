@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.2
+
+Repairs only: no new features and no change to how anything is saved. The whole record, with each cause and test, is in [docs/MAINTENANCE_0.4.2.md](docs/MAINTENANCE_0.4.2.md).
+
+- **Your saved data.** A file that could not be read was often taken for an empty one and saved over.
+  - Settings, API keys, custom AIs, messaging and the list of stopped AIs: a damaged file is now set aside beside the new one, and a file that is only busy is left alone.
+  - Deleting a message can no longer bring back earlier deleted ones, and an AI's note can no longer replace a memory file saved in another encoding.
+  - A crash while a message is being saved no longer costs the next message, or hides the whole conversation.
+- **Linked computers.** One damaged line no longer stops everything another computer sends. If the record of shared conversations cannot be read, sync pauses and says why. A command report from a linked computer no longer wakes AIs here.
+- **Commands.**
+  - One that starts a server in the background ends in about 2 seconds, not after 10 minutes.
+  - One that ran out of time shows what it had printed, and one that prints without end no longer fills the memory.
+  - Stop and time limits also end what the command started, on Windows too.
+- **AIs and network.** An answer that breaks off is said to be broken. A local model that ran out of time is not asked again from the start. A paired computer that goes away while its model answers is given up after 90 seconds, not 15 minutes.
+- **The window.**
+  - Delete removes the conversation its dialog was opened for, even if another opened meanwhile.
+  - A screen update or a reconnect no longer moves the window over an unsaved edit, an unsent message or an open dialog.
+  - A message that could not be sent goes back in the box without replacing what you typed since, and two quick clicks send once.
+  - Hidden workspace panes and 3D views stop reading and drawing.
+- **Installing and updating.** The installers check each download and keep the working copy until the new one is in place. The copy made of your projects before an update names any file it could not include.
+- **Cleanup** of finished worktrees keeps any that hold ignored files such as `.env`.
+
 ## 0.4.1
 
 - **Linux AppImage:** the 0.4.0 file named `Consilium-Linux-x86_64.AppImage` was a packaging tool, not Consilium. If you downloaded or updated to it, install 0.4.1 again from the README; your conversations and settings are kept in another folder. The release now stops unless each download is Consilium's own file for that version.

@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.4.2
+
+**Repairs only.** Damaged or busy files are no longer mistaken for empty ones, so settings, keys, conversations and links to other computers survive a crash. Commands end when they should and show what they printed. An update or a reconnect no longer moves the window over unsaved work. Every fault, its cause and its test are in [docs/MAINTENANCE_0.4.2.md](docs/MAINTENANCE_0.4.2.md).
+
 ### New in 0.4.1
 
 **While you were away** ([docs/CATCH_UP.md](docs/CATCH_UP.md)): after 20 minutes or more, a short briefing says what finished, what failed and what waits for you. **When Ollama stops**, a card asks whether to restart it, keep it off or find out why. It also repairs the Linux AppImage download of 0.4.0. The list is in [CHANGELOG.md](CHANGELOG.md).

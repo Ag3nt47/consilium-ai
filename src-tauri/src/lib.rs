@@ -3512,7 +3512,11 @@ pub fn run() {
                     }
                     let _ = LINK.set(l);
                 }
-                Err(e) => eprintln!("link: {e}"),
+                Err(e) => {
+                    eprintln!("link: {e}");
+                    // Without the reason, which can quote a file that holds keys.
+                    saved::problem(&data.join("link"), "Linked computers are off: what Consilium saved about them could not be read. It was left as it is. Restart Consilium to try again.");
+                }
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
             let deleting = app.state::<AppState>().engine.clone();
