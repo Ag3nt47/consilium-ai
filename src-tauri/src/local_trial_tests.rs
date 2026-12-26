@@ -129,7 +129,7 @@ async fn a_real_local_model_does_small_jobs() {
         engine.store.set_workspace(&conv, Some(folder.to_str().unwrap())).unwrap();
         crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
         engine.store.append(&conv, "human", "message", vec![], job.ask).unwrap();
-        let (start, mut said, mut end) = (Instant::now(), String::new(), "six turns used");
+        let (start, mut said, mut end, mut clicks) = (Instant::now(), String::new(), "six turns used", 0);
         for _ in 0..6 {
             let events = engine.store.load(&conv).unwrap();
             let host = crate::engine::trial_host(&engine, &conv, agent);
@@ -149,11 +149,13 @@ async fn a_real_local_model_does_small_jobs() {
             if boxes.is_empty() { end = "said it was finished"; break }
             for (index, block) in crate::runcmd::fenced_blocks(&reply).iter().enumerate() {
                 if crate::runcmd::shell_for(&block.lang).is_none() { continue }
-                if !crate::runcmd::local_auto_runnable(block) || !stays_inside(&block.code) { end = "a box was held for the person"; continue }
+                if !stays_inside(&block.code) { end = "a box named a path outside the folder"; continue }
+                // In the app this one waits for a click; here the person says yes, and it is counted.
+                clicks += usize::from(!crate::runcmd::local_auto_runnable(block));
                 let outcome = crate::runcmd::run(block, &folder, &engine.data.join("run")).await.unwrap();
                 engine.store.append(&conv, "human", "message", vec![], &crate::runcmd::report("Trial", &event.id, index, &outcome, false)).unwrap();
             }
-            if end == "a box was held for the person" { break }
+            if end == "a box named a path outside the folder" { break }
         }
         let good = (job.done)(&folder, &said);
         right += usize::from(good);
@@ -163,7 +165,7 @@ async fn a_real_local_model_does_small_jobs() {
         }
         let turns = crate::local_work_log::read(&engine.data, true).entries;
         let sum = |of: fn(&crate::local_work_log::Entry) -> u64| turns.iter().map(of).sum::<u64>();
-        println!("{model} | {} | {} | {end} | {} turns, {} requests, {} tokens read, {} written, {} thinking characters, {:.0} s | sent back: {:?}",
+        println!("{model} | {} | {} | {end} | {clicks} clicks, {} turns, {} requests, {} tokens read, {} written, {} thinking characters, {:.0} s | sent back: {:?}",
             job.name, if good { "DONE" } else { "not done" }, turns.len(), sum(|t| t.requests.into()), sum(|t| t.prompt_tokens.unwrap_or(0)),
             sum(|t| t.reply_tokens.unwrap_or(0)), sum(|t| t.thinking_chars), start.elapsed().as_secs_f64(),
             turns.iter().rev().flat_map(|t| t.corrections.clone()).collect::<Vec<_>>());
