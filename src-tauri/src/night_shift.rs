@@ -224,6 +224,13 @@ pub struct View {
     pub lessons: Vec<Lesson>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct Changes {
+    pub patch: String,
+    /// Whether there is more than was sent.
+    pub cut: bool,
+}
+
 static FILES: Mutex<()> = Mutex::new(());
 static CACHE: crate::file_cache::FileCache<Option<std::collections::HashSet<String>>> = crate::file_cache::FileCache::new();
 static WAITING_FOR: Mutex<Option<String>> = Mutex::new(None);
@@ -954,6 +961,14 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
             all.jobs.push(job);
             Ok(())
         })
+    }
+
+    /// What a job changed, to look at before it is merged or thrown away.
+    pub fn night_changes(&self, id: &str) -> Result<Changes, String> {
+        let job = load(&self.data)?.jobs.into_iter().find(|job| job.id == id).ok_or("That job is no longer on the list.")?;
+        let base = job.base.as_deref().ok_or("Nothing has been changed yet.")?;
+        let (patch, cut) = night_copy::patch(Path::new(&job.project), job.copy.as_deref().map(Path::new), id, base)?;
+        Ok(Changes { patch, cut })
     }
 
     /// The person takes a job off, tries it again, merges it or throws its work away.

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { folderText, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftButton, shiftText, timeText } from "../src/night-shift.mjs";
+import { filesOf } from "../src/side-by-side.mjs";
+import { folderText, hasChanges, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftButton, shiftText, timeText } from "../src/night-shift.mjs";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const settings = { on: false, from: 22 * 60, until: 7 * 60 };
@@ -64,7 +65,7 @@ test("the night never pushes, and its commands are held to the stricter rule", (
 test("every night command the window calls exists", () => {
   const lib = read("src-tauri/src/lib.rs");
   const called = [...read("src/api.ts").matchAll(/invoke<[^>]*(?:\[\])?>\("(night_[a-z_]+)"/g)].map((found) => found[1]);
-  assert.equal(new Set(called).size, 7);
+  assert.equal(new Set(called).size, 8);
   for (const name of called) {
     assert.match(lib, new RegExp(`async fn ${name}\\(`));
     assert.match(lib, new RegExp(`^            ${name},$`, "m"));
@@ -75,4 +76,34 @@ test("a Windows folder is shown the way people write it", () => {
   assert.equal(folderText("\\\\?\\C:\\work\\shop"), "C:\\work\\shop");
   assert.equal(folderText("\\\\?\\UNC\\server\\share"), "\\\\server\\share");
   assert.equal(folderText("/home/you/shop"), "/home/you/shop");
+});
+
+test("a patch becomes old and new lines beside each other", () => {
+  const [changed, added, renamed, image, gone] = filesOf([
+    "diff --git a/a b.js b/a b.js", "index 1..2 100644", "--- a/a b.js\t", "+++ b/a b.js\t", "@@ -10,4 +10,5 @@ function x()",
+    " same", "-old one", "-old two", "+new one", "+new two", "+new three", " end", "\\ No newline at end of file",
+    "diff --git a/n.txt b/n.txt", "new file mode 100644", "--- /dev/null", "+++ b/n.txt", "@@ -0,0 +1 @@", "+--- not a header",
+    "diff --git a/x.txt b/y.txt", "similarity index 100%", "rename from x.txt", "rename to y.txt",
+    "diff --git a/p.png b/p.png", "Binary files a/p.png and b/p.png differ",
+    "diff --git a/z b/z", "deleted file mode 100644", "--- a/z", "+++ /dev/null", "@@ -1 +0,0 @@", "-++ b/looks like a header", "",
+  ].join("\n"));
+  assert.deepEqual([changed.path, changed.how, changed.added, changed.removed], ["a b.js", "changed", 3, 2]);
+  assert.deepEqual(changed.rows, [
+    { gap: "function x()" },
+    { left: { n: 10, text: "same" }, right: { n: 10, text: "same" } },
+    { left: { n: 11, text: "old one" }, right: { n: 11, text: "new one" } },
+    { left: { n: 12, text: "old two" }, right: { n: 12, text: "new two" } },
+    { left: null, right: { n: 13, text: "new three" } },
+    { left: { n: 13, text: "end" }, right: { n: 14, text: "end" } },
+  ]);
+  assert.deepEqual([added.how, added.rows], ["added", [{ left: null, right: { n: 1, text: "--- not a header" } }]]);
+  assert.deepEqual([renamed.path, renamed.from, renamed.how], ["y.txt", "x.txt", "renamed"]);
+  assert.match(image.rows[0].gap, /Not text/);
+  assert.deepEqual([gone.path, gone.how, gone.rows], ["z", "deleted", [{ left: { n: 1, text: "++ b/looks like a header" }, right: null }]]);
+  assert.deepEqual(filesOf(""), []);
+});
+
+test("changes are offered only where they are kept", () => {
+  assert.ok(hasChanges(job("ready")) && hasChanges(job("merged")) && hasChanges(job("set_aside", { copy: "/x" })));
+  assert.ok(!hasChanges(job("set_aside")) && !hasChanges(job("waiting")) && !hasChanges(job("ready", { files: 0 })));
 });

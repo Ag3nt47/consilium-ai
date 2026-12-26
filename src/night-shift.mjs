@@ -48,6 +48,11 @@ export function folderText(path) {
   return path.replace(/^\\\\\?\\UNC\\/, "\\\\").replace(/^\\\\\?\\/, "");
 }
 
+/** Whether there are changes of this job to look at. */
+export function hasChanges(job) {
+  return Boolean(job.files) && (job.state === "ready" || job.state === "merged" || (job.state === "set_aside" && Boolean(job.copy)));
+}
+
 /** What the person can do with a job now. */
 export function jobActions(job) {
   if (job.state === "ready") return ["merge", "remove"];

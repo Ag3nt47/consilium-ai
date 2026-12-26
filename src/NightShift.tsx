@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, onEvent, senderName, type AgentInfo } from "./api";
 import { conditionsOf } from "./mission.mjs";
 import {
-  clockNow, folderText, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftText, timeText,
+  clockNow, folderText, hasChanges, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftText, timeText,
   type NightItem, type NightJob, type NightSettings, type NightShift,
 } from "./night-shift.mjs";
+import { SideBySide } from "./SideBySide";
 import "./mission.css";
 
 /** The night shift as it is now. It also tells Consilium what time it is for the person. */
@@ -77,6 +78,12 @@ function Job({ job, agents, working, onAct, onOpen }: {
   job: NightJob; agents: AgentInfo[]; working: string; onAct: (job: NightJob, action: keyof typeof ACTIONS) => void; onOpen: (conversation: string) => void;
 }) {
   const [asking, setAsking] = useState(false);
+  const [changes, setChanges] = useState<{ patch: string; cut: boolean } | string | null>(null);
+  const look = () => {
+    if (changes !== null) return setChanges(null);
+    setChanges("Reading…");
+    api.nightChanges(job.id).then(setChanges, (failure) => setChanges(String(failure)));
+  };
   const status = jobStatus(job);
   const proof = jobProof(job, (id) => senderName(id, agents));
   return (
@@ -95,6 +102,7 @@ function Job({ job, agents, working, onAct, onOpen }: {
       ) : (
         <div className="mission-ask">
           {job.conversation && <button type="button" className="btn small-btn" onClick={() => onOpen(job.conversation!)}>Open its chat</button>}
+          {hasChanges(job) && <button type="button" className="btn small-btn" aria-expanded={changes !== null} onClick={look}>{changes === null ? "See the changes" : "Hide the changes"}</button>}
           {jobActions(job).map((action) => (
             <button key={action} type="button" className={`btn small-btn${action === "merge" ? " approve" : ""}`} disabled={!!working}
               onClick={() => (action === "remove" && removeQuestion(job) ? setAsking(true) : onAct(job, action))}>
@@ -103,6 +111,7 @@ function Job({ job, agents, working, onAct, onOpen }: {
           ))}
         </div>
       )}
+      {typeof changes === "string" ? <p className="small" role="status">{changes}</p> : changes && <SideBySide patch={changes.patch} cut={changes.cut} />}
     </li>
   );
 }

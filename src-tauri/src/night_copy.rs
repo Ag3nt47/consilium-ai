@@ -95,6 +95,28 @@ pub fn changed(copy: &Path, base: &str, commit: &str) -> Result<usize, String> {
     Ok(git(copy, &["diff", "--name-only", "--no-renames", base, commit])?.lines().count())
 }
 
+/// The most a person can read before merging, and more than a window should be given.
+const PATCH: usize = 600_000;
+
+/// What a job changed, as a patch: from its branch once it is delivered, and until then from its
+/// copy with what is not committed. Whether some was left out goes with it.
+pub fn patch(project: &Path, copy: Option<&Path>, job: &str, base: &str) -> Result<(String, bool), String> {
+    let plain = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--unified=3"];
+    let branch = branch(job);
+    let repo = repo_of(project)?;
+    let delivered = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
+    let text = match copy.filter(|copy| !delivered && copy.join(".git").exists()) {
+        Some(copy) => git(copy, &[&plain[..], &[base]].concat())?,
+        None if delivered => git(&repo, &[&plain[..], &[base, &branch]].concat())?,
+        None => return Err("This job's work is no longer kept.".into()),
+    };
+    if text.len() <= PATCH {
+        return Ok((text, false));
+    }
+    let end = text[..text.floor_char_boundary(PATCH)].rfind('\n').unwrap_or(0);
+    Ok((text[..end].to_owned(), true))
+}
+
 pub fn state(copy: &Path) -> Result<String, String> {
     fingerprint(copy)
 }
@@ -152,11 +174,7 @@ fn remove_folder(root: &Path) -> Result<(), String> {
     }
     // The packages are the project's own, linked: the link goes, never what it points to.
     for copy in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let link = copy.path().join("node_modules");
-        if link.symlink_metadata().is_ok_and(|about| about.file_type().is_symlink()) || (cfg!(windows) && link.read_link().is_ok()) {
-            let gone = if cfg!(windows) { std::fs::remove_dir(&link) } else { std::fs::remove_file(&link) };
-            gone.map_err(|e| format!("couldn't unlink {}: {e}", link.display()))?;
-        }
+        crate::worktree::unlink_packages(&copy.path())?;
     }
     std::fs::remove_dir_all(root).map_err(|e| format!("couldn't remove {}: {e}", root.display()))
 }

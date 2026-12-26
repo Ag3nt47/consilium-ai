@@ -1096,6 +1096,12 @@ async fn night_job(state: State<'_, AppState>, job: String, action: String) -> R
     ui_request::blocking(move || engine.night_job(&job, &action)).await
 }
 
+#[tauri::command]
+async fn night_changes(state: State<'_, AppState>, job: String) -> Result<night_shift::Changes, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.night_changes(&job)).await
+}
+
 /// Starts a shift now, or ends the one that runs.
 #[tauri::command]
 async fn night_run(state: State<'_, AppState>, on: bool) -> Result<(), String> {
@@ -3795,6 +3801,7 @@ pub fn run() {
             night_settings,
             night_add,
             night_job,
+            night_changes,
             night_run,
             night_forget_lessons,
             stop_mission,

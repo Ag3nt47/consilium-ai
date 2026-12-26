@@ -1129,6 +1129,8 @@ const appApi = {
   nightSettings: (id: string, settings: NightSettings, clock: number) => invoke<void>("night_settings", { id, settings, clock }),
   nightAdd: (id: string, title: string, detail: string, doneWhen: string[], key: string | null) => invoke<void>("night_add", { id, title, detail, doneWhen, key }),
   nightJob: (job: string, action: NightAction) => invoke<void>("night_job", { job, action }),
+  /** What one job changed, as a Git patch. */
+  nightChanges: (job: string) => invoke<{ patch: string; cut: boolean }>("night_changes", { job }),
   nightRun: (on: boolean) => invoke<void>("night_run", { on }),
   nightForgetLessons: () => invoke<void>("night_forget_lessons"),
   /** One job with a checked end (src-tauri/src/mission.rs), newest first. */

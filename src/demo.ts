@@ -1097,6 +1097,13 @@ export const demoApi = {
     if (action === "remove") demoNight.jobs = demoNight.jobs.filter((item) => item.id !== id);
     else if (job) Object.assign(job, action === "merge" ? { state: "merged" } : { state: "waiting", tries: 0, why: null, files: 0 });
   },
+  nightChanges: async () => ({ cut: false, patch: [
+    "diff --git a/src/search.js b/src/search.js", "--- a/src/search.js", "+++ b/src/search.js", "@@ -1,6 +1,8 @@",
+    " // Finds breads by name.", "+const plain = (text) => text.normalize(\"NFD\").replace(/\\p{M}/gu, \"\").toLowerCase();", "+",
+    " export function find(breads, words) {", "-  return breads.filter((bread) => bread.name.includes(words));", "+  return breads.filter((bread) => plain(bread.name).includes(plain(words)));", " }",
+    "diff --git a/tests/search.test.js b/tests/search.test.js", "new file mode 100644", "--- /dev/null", "+++ b/tests/search.test.js", "@@ -0,0 +1,3 @@",
+    "+test(\"accents do not matter\", () => {", "+  assert.equal(find([{ name: \"Café roll\" }], \"cafe\").length, 1);", "+});",
+  ].join("\n") }),
   nightRun: async (on: boolean) => {
     demoNight.running = on;
     if (on) demoNight.shift = { started: Date.now(), until: null, ended: null, why: null, done: 0, set_aside: 0, tokens: 0 };

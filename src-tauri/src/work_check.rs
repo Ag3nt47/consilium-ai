@@ -373,6 +373,9 @@ fn baseline_command(command: &str, workspace: &Path, os: &str) -> String {
 }
 
 async fn remove_copy(workspace: &Path, copy: &Path) {
+    if crate::worktree::unlink_packages(copy).is_err() {
+        return; // never risk the project's own packages for a folder that can stay
+    }
     let _ = git(workspace, &["worktree", "remove", "--force", &copy.to_string_lossy()], GIT_QUICK).await;
     if copy.exists() {
         let _ = std::fs::remove_dir_all(copy);
@@ -403,6 +406,8 @@ async fn failed_before(check: &Check, workspace: &Path, base: &str, scratch: &Pa
                 remove_copy(workspace, &copy).await;
                 return Ok(false);
             }
+            // Without its packages every check of a Node project would fail there, and differently.
+            crate::worktree::link_packages(workspace, &copy);
             let lang = if os == "windows" { "powershell" } else { "bash" };
             let block = Block { lang: lang.into(), code: check_script(&baseline_command(&check.command, workspace, os), os), closed: true };
             let outcome = runcmd::run_bounded(&block, &copy, scratch, check.limit, stop).await;
@@ -683,6 +688,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(project.join("notes.txt")).unwrap(), "one\ntwo\n");
         assert!(!baseline_copy(&project, &run_dir).exists());
         assert_eq!(git_in(&["worktree", "list"]).lines().count(), 1);
+        // An old failure inside an installed package, as in a Node project, is found old as well.
+        let tool = project.join("node_modules").join("tool");
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::write(tool.join("a.txt"), "a\n").unwrap();
+        std::fs::write(tool.join("b.txt"), "b\n").unwrap();
+        let packaged = "git diff --no-index --exit-code node_modules/tool/a.txt node_modules/tool/b.txt";
+        assert!(matches!(run(&[check(packaged)], &project, &run_dir, os, &stop, Some(LAST_COMMIT), |_| {}).await.unwrap(), Verdict::Passed { .. }));
+        assert!(tool.join("a.txt").exists() && !baseline_copy(&project, &run_dir).exists(), "the packages stay when the copy goes");
         // Outside Git nothing can be compared, so the failure counts.
         let plain = dir.join("plain");
         std::fs::create_dir_all(&plain).unwrap();

@@ -144,6 +144,8 @@ async fn jobs_are_done_apart_checked_reviewed_and_kept_as_branches() {
     let heard = heard.lock().unwrap();
     assert!(!heard[0].contains("Pages live") && heard.last().unwrap().contains("Pages live beside the readme."), "{heard:#?}");
 
+    let seen = bench.engine.night_changes(&first).unwrap();
+    assert!(!seen.cut && seen.patch.contains("+++ b/page.html") && seen.patch.contains("+<h1>MISSION: Make a page</h1>"), "{}", seen.patch);
     bench.engine.night_job(&first, "merge").unwrap();
     assert!(bench.project.0.join("page.html").exists());
     assert_eq!(bench.jobs()[0].state, State::Merged);
@@ -188,6 +190,7 @@ async fn jobs_that_cannot_be_done_are_set_aside_and_three_in_a_row_end_the_night
     assert!(jobs[0].tries == TRIES && jobs[0].why.as_deref().unwrap().contains("nowhere.html"), "{:#?}", jobs[0]);
     assert!(bench.shift().why.unwrap().contains("in a row"));
     assert!(git(&bench.project.0, &["branch", "--list", "consilium/*"]).unwrap().is_empty());
+    assert!(bench.engine.night_changes(&jobs[3].id).unwrap_err().contains("Nothing has been changed"));
     // It can be put back on the list, from the start.
     bench.engine.night_job(&jobs[0].id, "retry").unwrap();
     let again = bench.jobs().remove(0);
