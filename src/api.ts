@@ -387,7 +387,7 @@ export interface ReconnectFocus {
 export interface ReconnectSyncStatus {
   node: string;
   peer: string;
-  phase: "syncing" | "waiting" | "complete" | "failed";
+  phase: "syncing" | "slow" | "waiting" | "complete" | "failed";
   detail: string;
 }
 

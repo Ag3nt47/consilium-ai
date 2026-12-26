@@ -607,9 +607,9 @@ code {
 
 .agent {
   display: grid;
-  /* dot | name | PC share | state. Fixed columns so the optional PC share can't push the
-     state into the dot column and overlap the rows below. */
-  grid-template-columns: 12px minmax(0, 1fr) 7ch 10ch;
+  /* dot | name | PC share | state. Placed by column, so a missing PC share can't push the state
+     into the dot column; the last two take only what they show, and the name has the rest. */
+  grid-template-columns: 12px minmax(0, 1fr) fit-content(7ch) fit-content(10ch);
   align-items: center;
   column-gap: 8px;
   background: var(--panel);
@@ -1070,7 +1070,7 @@ code {
 }
 
 .project-workspace-address-entry {
-  flex: 1 1 220px;
+  flex: 1 1 130px;
   min-width: 120px;
   max-width: 520px;
   display: flex;
@@ -4275,7 +4275,6 @@ button.attachment {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   min-width: 0;
-  width: 7ch;
   text-align: right;
   transition: color 0.4s ease;
 }
@@ -5564,6 +5563,8 @@ button.attachment {
   gap: 6px;
   flex-wrap: nowrap;
   min-height: 0;
+  /* Without this the bar gives up height to a full page and its contents run off the window. */
+  flex-shrink: 0;
 }
 .topbar .title-block {
   flex-direction: row;
@@ -5780,7 +5781,7 @@ button.attachment {
 
 @container council (max-width: 230px) {
   /* Narrow sidebar: the state drops under the name so the name keeps its room. */
-  .agent { grid-template-columns: 12px minmax(0, 1fr) 7ch; }
+  .agent { grid-template-columns: 12px minmax(0, 1fr) fit-content(7ch); }
   .agent-name, .agent-kind { white-space: normal; overflow-wrap: anywhere; }
   .usage-reset { flex-basis: 100%; }
   .agent-state,
@@ -7653,7 +7654,7 @@ button.attachment {
   white-space: nowrap;
 }
 .reconnect-sync-icon { color: var(--accent); font-size: 14px; line-height: 1; }
-.reconnect-sync-syncing .reconnect-sync-icon { animation: reconnect-sync-spin 1.1s linear infinite; }
+:is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: reconnect-sync-spin 1.1s linear infinite; }
 .reconnect-sync-complete { border-color: color-mix(in srgb, #22c55e 60%, var(--border)); }
 .reconnect-sync-complete .reconnect-sync-icon { color: #22c55e; animation: none; }
 .reconnect-sync-failed { border-color: #ef4444; color: #fecaca; background: color-mix(in srgb, #ef4444 14%, var(--panel-raised)); }
@@ -7686,9 +7687,9 @@ button.attachment {
 }
 [data-theme="retro84"] .reconnect-sync-icon { color: #ffd166; }
 @media (prefers-reduced-motion: reduce) {
-  .reconnect-sync-syncing .reconnect-sync-icon { animation: none; }
+  :is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: none; }
 }
-[data-effects="off"] .reconnect-sync-syncing .reconnect-sync-icon { animation: none; }
+[data-effects="off"] :is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: none; }
 
 /* Netrunner and Retro '84: the project chooser's boxes draw in from a line. The first level's line
    rises up from "Choose GitHub project", then opens leftwards into the box; each deeper level's line

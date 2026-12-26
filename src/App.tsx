@@ -117,6 +117,8 @@ import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
 import { ConversationSearch } from "./ConversationSearch";
 import { ResearchMenu } from "./ResearchMenu";
+import { MenuButtons, MenuReturn, useSideMenu } from "./SideMenu";
+import "./side-menu.css";
 import { messageElementId } from "./conversation-search.mjs";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
 import { ToolsSettings } from "./tools";
@@ -149,7 +151,7 @@ import { autoRunBoxPlace } from "./autorun-box.mjs";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
 import { explainabilityRow } from "./explainability-rows.mjs";
-import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
+import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeStyled } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
   createSlotFloorState,
@@ -416,20 +418,18 @@ function formatTokens(n: number): string {
   return num(n);
 }
 
-/** A line of text with `inline code` spans and @participant mentions rendered cleanly. */
+/** A line of text with `inline code` spans, **bold** and @participant mentions rendered cleanly. */
 type InlineProgress = { visible: number; cursor: boolean };
 
 function Inline({ text, agents = [], writingDelay, progress }: { text: string; agents?: readonly AgentInfo[]; writingDelay?: number; progress?: InlineProgress }) {
-  const tokens = tokenizeInline(text, agents);
-  if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text") {
+  const tokens = tokenizeStyled(text, agents);
+  if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text" && !tokens[0].bold) {
     return <CardWriting text={tokens[0].text} enabled delay={writingDelay} />;
   }
   const render = (length: number) => {
-    let offset = 0;
-    return tokens.map((tok, i) => {
+    const drawn = tokens.map((tok, i) => {
         const codeMark = tok.type === "code" ? 1 : 0;
-        const shown = tok.text.slice(0, Math.max(0, length - offset - codeMark));
-        offset += tok.text.length + 2 * codeMark;
+        const shown = tok.text.slice(0, Math.max(0, length - tok.at - codeMark));
         if (!shown) return null;
         if (tok.type === "code") return <code key={i}>{shown}</code>;
         if (tok.type === "mention") {
@@ -446,6 +446,7 @@ function Inline({ text, agents = [], writingDelay, progress }: { text: string; a
         }
         return shown;
     });
+    return drawn.map((part, i) => part !== null && tokens[i].bold ? <strong key={i}>{part}</strong> : part);
   };
   if (progress && (progress.visible < text.length || progress.cursor)) {
     return <CardWritingView full={render(text.length)} visible={render(progress.visible)} cursor={progress.cursor} />;
@@ -5692,6 +5693,7 @@ export default function App() {
 
   const sidebarRef = useRef<HTMLElement | null>(null);
   useSidebarFit(sidebarRef);
+  const sideMenu = useSideMenu(sidebarRef);
   // The council list rests on the top-most AI that is working, or else on the top-most one that
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
@@ -5713,7 +5715,8 @@ export default function App() {
   const askChips = members.filter((a) => !isLocalOffline(a));
 
   return (
-    <div className="app" data-backdrop={prefs.backdrop.enabled ? prefs.backdrop.mode : undefined}>
+    <div className="app" data-backdrop={prefs.backdrop.enabled ? prefs.backdrop.mode : undefined}
+      data-menu={sideMenu.mode} data-menu-out={sideMenu.out || undefined}>
       <ChatQuickHints key={current ?? ""} />
       {prefs.backdrop.enabled && prefs.backdrop.mode !== "stealth" && (
         <Suspense fallback={null}>
@@ -5738,17 +5741,21 @@ export default function App() {
             </span>
           )}
         </div>
-        <button title="Start a new, empty conversation with the council" className="btn primary wide" onClick={newConversation}>
-          + New conversation
+        <MenuButtons menu={sideMenu} />
+        <div className="menu-pair">
+        <button title="Start a new, empty conversation with the council" aria-label="New conversation" className="btn primary wide" onClick={newConversation}>
+          + New chat
         </button>
         <button
           type="button"
           className="btn wide search-conversations"
           title={`Find a message in any conversation (${searchKeyWords})`}
           onClick={() => setShowSearch(true)}
+          aria-label="Search conversations"
         >
-          Search conversations
+          Search
         </button>
+        </div>
         <CatchUpButton offer={catchUp.offer} onOpen={() => { inbox.refresh(); setShowCatchUp(true); }} onDismiss={catchUp.dismiss} />
         <ApprovalInboxButton total={inbox.waiting?.total ?? 0} onOpen={() => { inbox.refresh(); setShowInbox(true); }} />
         <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
@@ -6073,7 +6080,7 @@ export default function App() {
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, state.on)}>Retry</button>
                     {state.on && <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)}>Stop</button>}
                   </> : <>
-                    <small className="muted">{state?.needs_new_request ? "Pairing changed. Choose a new switch." : state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
+                    <small className={state ? "muted" : "visually-hidden"}>{state?.needs_new_request ? "Pairing changed. Choose a new switch." : state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)} aria-label={`Stop ${agent} on ${computer} in this chat`}>Stop</button>
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, true)} aria-label={`Start ${agent} on ${computer} in this chat`}>Start</button>
                   </>}
@@ -6081,6 +6088,7 @@ export default function App() {
               </div>;
             })}
           </div>}
+          <div className="council-links">
           {council && (
             <button
               type="button"
@@ -6096,6 +6104,7 @@ export default function App() {
           <button type="button" className="link" aria-haspopup="dialog" onClick={() => setShowAgentRoster(true)}>
             Agent Roster
           </button>
+          </div>
         </div>
         <div className="sidebar-foot">
         <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} linkStatus={linkStatus} />
@@ -6105,7 +6114,7 @@ export default function App() {
         )}
         <div className="sidebar-actions">
           <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI or device">
-            Add <span aria-hidden="true">🤖 💻</span>
+            Add
           </button>
           <button
             title="Run installed optional workflows through the council"
@@ -6113,7 +6122,7 @@ export default function App() {
             onClick={() => setShowModules(true)}
             aria-haspopup="dialog"
           >
-            Modules <span aria-hidden="true">◇</span>
+            Modules
           </button>
           <button
             title="Theme, default folder, access level, shared memory, terminal command and updates"
@@ -6138,6 +6147,7 @@ export default function App() {
         style={wallpaper && prefs.bingWallpaper ? ({ "--bing-wallpaper": `url(${wallpaper.data_url})` } as React.CSSProperties) : undefined}
       >
         <header className="topbar">
+          <MenuReturn menu={sideMenu} />
           <div className="title-block">
             {meta
               ? <ConversationTitle key={meta.id} title={meta.title} rename={(title) => void saveTitle(meta.id, title)} />
@@ -6177,7 +6187,7 @@ export default function App() {
                   role="status"
                 >
                   <span className="reconnect-sync-icon" aria-hidden="true">{status.phase === "failed" ? "!" : status.phase === "waiting" ? "…" : "↻"}</span>
-                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "waiting" ? "Waiting to reconnect" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
+                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "slow" ? "Still syncing…" : status.phase === "waiting" ? "Waiting to reconnect" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
                 </span>
               ))}
               <ReleaseBuildBadge onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />
@@ -6588,8 +6598,9 @@ export default function App() {
               }}
               title="Describe a new button or feature and send it to the council to build"
               aria-haspopup="dialog"
+              aria-label="Add Button/Feature"
             >
-              <span aria-hidden="true">＋</span> Add Button/Feature
+              <span aria-hidden="true">＋</span> <span className="roomy">Add Button/</span>Feature
             </button>
             <UpdateMenu
               workspace={meta?.workspace ?? council?.default_workspace ?? null}

@@ -14,6 +14,7 @@ test("reconnect reports device, syncing, completion and retry failure states", (
   assert.match(app, /Waiting to reconnect/);
   assert.match(app, /Sync complete/);
   assert.match(app, /Sync failed/);
+  assert.match(app, /status\.phase === "slow" \? "Still syncing…"/, "slow is not called a failure");
   assert.match(app, /else if \(status\.phase === "failed"\) \{\s*showReconnectToast\(status\.detail, 6500\)/);
   assert.match(app, /status\.phase === "complete" \|\| status\.phase === "waiting"/);
   assert.match(app, /Notification\.permission === "granted"/);

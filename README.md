@@ -75,6 +75,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.4.3
+
+**Local AIs** are sent less that has nothing to do with the request, and a switch in Settings lets models that think first answer at once. **The left menu** can be hidden, or slide out only when the mouse touches the left edge. **Workspace** is now a named button under the chat. Linked computers no longer say "Sync failed" because the AIs are busy, and bold text is drawn as bold. The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.4.2
 
 **Repairs only.** Damaged or busy files are no longer mistaken for empty ones, so settings, keys, conversations and links to other computers survive a crash. Commands end when they should and show what they printed. An update or a reconnect no longer moves the window over unsaved work. Every fault, its cause and its test are in [docs/MAINTENANCE_0.4.2.md](docs/MAINTENANCE_0.4.2.md).
