@@ -5,6 +5,12 @@
 - **Night shift.** Give the council a list of jobs and leave. Each one is done in its own copy of the project, has to pass the project's checks, is reviewed by a second AI, and comes back as a branch for you to merge. In the morning there is a report. You choose the hours and the limits, and nothing starts before you allow commands in those copies. Nothing is pushed or published. See [the night shift](docs/NIGHT_SHIFT.md).
 - **It can improve a project by itself.** If you allow it, it takes open entries from the project's own to-do list, and then looks for one improvement it can measure. What went wrong in one job is given to the next ones.
 - **It knows when to stop.** Stop and Stop all end it. So do three failed jobs in a row, and a job whose AIs keep undoing each other starts again from the project as it was. After a restart it goes on where it was.
+- **Up to three jobs side by side.** One at a time is the default. Each job is told which files the others have changed, and finished jobs that change the same files say so before you merge.
+- **See the changes** of a night-shift job, old and new text side by side, before you merge it.
+- **Local AIs hold more of the conversation.** Ollama loads a model with room for 4,096 tokens by default. On a computer with 16 GB or more, Consilium now asks an Ollama on the same computer for 8,192, unless the model or you chose a size. It uses some more memory, and goes back to the model's own size if Ollama cannot do it.
+- **The window has less to load when it starts**: 974 kB instead of 1,309 kB. The demo and most panels are read when you open them.
+- **Fixed: old failures in a Node project counted against the AI.** The clean copy that failures are compared with had none of the project's installed packages.
+- **Fixed: the AIs called in when a local AI fails now see what the check-up found** in their first round, not the second.
 - **Fixed: a mission could pass with a test it had broken.** If an AI broke a test and committed that, the check compared with the last commit and took the failure for an old one. It now compares with the commit the mission began from. This affected missions since 0.4.0.
 - Mission no longer cuts off its right side in a narrow window.
 

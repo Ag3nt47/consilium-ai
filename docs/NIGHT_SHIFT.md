@@ -24,9 +24,17 @@ This is also how Consilium can work on itself: point the chat at a clone of its 
 1. It gets a chat of its own and a copy of the project whose links to anywhere else are taken off. A plain `git push` there has nowhere to go. Your uncommitted changes are not in the copy, because Git has not got them.
 2. It runs as a [mission](MISSIONS.md): "done" counts only with proofs, and the project's own checks run.
 3. Consilium commits the result, and an AI other than the one that claimed it reviews the change. What it finds goes back as the reason for a second try.
-4. The finished work comes into your project as a branch, `consilium/night-...`. You merge it, or throw it away. You can also let Consilium merge it, which it does only if a check passed, the review passed, and your project is still at the commit the work began from with nothing uncommitted.
+4. The finished work comes into your project as a branch, `consilium/night-...`. **See the changes** shows the old and new text side by side. You merge it, or throw it away. You can also let Consilium merge it, which it does only if a check passed, the review passed, and your project is still at the commit the work began from with nothing uncommitted.
 
 Nothing is pushed or published by the night shift.
+
+## Jobs side by side
+
+One job at a time is the default. With **Jobs at the same time** at two or three, a list is done sooner and your allowance is used as much faster. Each job is told which files the others have changed and to leave them alone. It can still change one when it has to: files are not locked.
+
+When finished jobs change the same files, the panel and the report say which. Merge one, then run the project's checks before merging the other. A merge that conflicts is refused, and your project stays as it was. If Consilium merges by itself, it merges only the first of the jobs that began from the same commit, and leaves the others to you.
+
+A council of only local AIs does one job at a time, and after a job was set aside no second one starts until one has passed.
 
 ## What it learns
 
@@ -50,7 +58,7 @@ The permission to run commands holds in the jobs' own chats and ends with the jo
 
 ## Not there yet
 
-- Jobs run one at a time. There is no claiming of files between jobs that run side by side.
+- Files are not locked between jobs that run side by side.
 - Nothing is released or pushed by itself. That stays yours.
 - A review is another AI's reading of the change. It finds faults; it does not prove there are none.
 - The night shift has been tested with scripted AIs, and not yet through a whole night with real ones.

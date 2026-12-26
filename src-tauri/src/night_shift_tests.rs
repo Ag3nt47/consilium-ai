@@ -293,6 +293,69 @@ async fn the_projects_list_is_worked_through_once_and_then_one_idea_is_looked_fo
     assert_eq!(bench.jobs().len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_side_by_side_know_what_the_others_changed() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (seen, wait) = (told.clone(), hold.clone());
+    let bench = bench(move |who, events, folder| {
+        let goal = events.iter().find(|event| event.text.contains("MISSION: ")).map(|event| event.text.clone()).unwrap_or_default();
+        if goal.contains("MISSION: Second") {
+            seen.lock().unwrap().push(goal);
+            std::fs::write(folder.join("page.html"), "<h1>Second</h1>\n").unwrap();
+        } else {
+            std::fs::write(folder.join("page.html"), "<h1>First</h1>\n").unwrap();
+            // At work for as long as the second one needs to begin.
+            let since = std::time::Instant::now();
+            while wait.load(std::sync::atomic::Ordering::SeqCst) && since.elapsed() < PATIENCE { std::thread::sleep(Duration::from_millis(10)); }
+        }
+        if asked_to_review(events) { return "Looks right.\nREVIEW: pass".into(); }
+        good(who, events, folder)
+    });
+    bench.engine.night_settings(&bench.home, Settings { abreast: 9, ..commands_allowed() }, 0).unwrap();
+    assert_eq!(load(&bench.data.0).unwrap().settings.abreast, ABREAST, "never more than the limit");
+    bench.engine.night_settings(&bench.home, Settings { abreast: 2, ..commands_allowed() }, 0).unwrap();
+    let (first, second, third) = (bench.add("First"), bench.add("Second"), bench.add("Third"));
+    bench.begin();
+    let state = |bench: &Bench, id: &str| bench.jobs().into_iter().find(|job| job.id == id).unwrap().state;
+    bench.until("two at work", |bench| state(bench, &first).at_work() && state(bench, &second) != State::Waiting).await;
+    assert_eq!(state(&bench, &third), State::Waiting, "two at a time");
+    let copies: Vec<_> = bench.jobs().iter().filter_map(|job| job.copy.clone()).collect();
+    assert!(copies.len() == 2 && copies[0] != copies[1]);
+    bench.until("the second is told", |_| !told.lock().unwrap().is_empty()).await;
+    let goal = told.lock().unwrap()[0].clone();
+    assert!(goal.contains("Leave their files alone") && goal.contains("- “First”: "), "{goal}");
+    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    bench.to_the_end().await;
+
+    // Both changed page.html all the same, and the person is told before merging.
+    let view = bench.engine.night_view(None).unwrap();
+    assert_eq!((state(&bench, &first), state(&bench, &second)), (State::Ready, State::Ready), "{:?}", view.jobs);
+    assert!(view.overlaps[&first].contains(&Overlap { title: "Second".into(), files: vec!["page.html".into()] }), "{:?}", view.overlaps);
+    assert!(bench.last_note().contains("Changes the same files as “Second” (page.html)"), "{}", bench.last_note());
+    // Merging both by hand is stopped at the conflict, and leaves the project whole.
+    bench.engine.night_job(&first, "merge").unwrap();
+    assert!(bench.engine.night_job(&second, "merge").is_err());
+    assert_eq!(std::fs::read_to_string(bench.project.0.join("page.html")).unwrap(), "<h1>MISSION: First</h1>\n");
+    assert_eq!(state(&bench, &second), State::Ready);
+}
+
+#[test]
+fn the_list_every_job_brings_up_to_date_is_no_overlap() {
+    let job = |title: &str, names: &[&str]| {
+        let mut job = new_job("/p", title, "", vec![], Source::List);
+        (job.state, job.list_file, job.names) = (State::Ready, Some("TODO.md".into()), names.iter().map(|name| name.to_string()).collect());
+        job
+    };
+    let jobs = [job("a", &["TODO.md", "a.rs"]), job("b", &["TODO.md", "b.rs"]), job("c", &["TODO.md", "b.rs", "a.rs"])];
+    assert_eq!(overlaps(&jobs[0], &jobs), [Overlap { title: "c".into(), files: vec!["a.rs".into()] }]);
+    let mut next = job("d", &[]);
+    next.state = State::Waiting;
+    let text = taken(&next, &jobs);
+    assert!(text.contains("- “b”: b.rs") && !text.contains("TODO.md"), "{text}");
+    assert_eq!(taken(&next, &[]), "");
+}
+
 #[tokio::test]
 async fn limits_silence_and_going_in_circles_end_a_try() {
     let bench = bench(|_, _, _| "Thinking about it.".into());

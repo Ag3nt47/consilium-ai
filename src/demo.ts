@@ -983,8 +983,8 @@ const demoNightJob = (job: Partial<NightJob> & Pick<NightJob, "id" | "title" | "
   conversation: null, copy: null, review: null, why: null, files: 0, checks: null, tokens: 0, ...job,
 });
 const demoNight: NightShift = {
-  settings: { on: false, from: 22 * 60, until: 7 * 60, jobs: 5, tokens: 2_000_000, minutes: 90, from_list: false, look: false, finish: "keep", commands: false },
-  home: null, project: "/home/you/bakery", running: false, waiting_for: null,
+  settings: { on: false, from: 22 * 60, until: 7 * 60, jobs: 5, tokens: 2_000_000, minutes: 90, abreast: 1, from_list: false, look: false, finish: "keep", commands: false },
+  home: null, project: "/home/you/bakery", running: false, waiting_for: null, overlaps: {},
   jobs: [
     demoNightJob({ id: "night-1", title: "Make the search ignore accents", state: "ready", files: 3, checks: "`npm test` passed", review: { by: "gpt", passed: true, said: "" }, ended: 1 }),
     demoNightJob({ id: "night-2", title: "Speed up the start page", state: "set_aside", source: "list", list_file: "TODO.md", files: 2, tries: 2, copy: "/copy", why: "The review by ChatGPT found: the measurement after the change was never shown", ended: 2 }),

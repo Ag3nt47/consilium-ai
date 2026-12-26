@@ -91,7 +91,7 @@ Small local models wander. Consilium keeps them on the request and checks their 
 
 ### New in 0.5.0
 
-**Night shift** ([docs/NIGHT_SHIFT.md](docs/NIGHT_SHIFT.md)): give the council a list of jobs and leave. Each is done in its own copy of the project, checked, reviewed by a second AI and kept on a branch for you, with a report in the morning. It can also work through the project's own to-do list, look for one improvement it can measure, and pass on what it learned. Nothing is pushed or published.
+**Night shift** ([docs/NIGHT_SHIFT.md](docs/NIGHT_SHIFT.md)): give the council a list of jobs and leave. Each is done in its own copy of the project, checked, reviewed by a second AI and kept on a branch for you, with a report in the morning. It can also work through the project's own to-do list, look for one improvement it can measure, and pass on what it learned. Up to three jobs can run side by side, and you can read each one's changes, old beside new, before you merge. Nothing is pushed or published. Local AIs also hold more of a long conversation. The list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### New in 0.4.5
 

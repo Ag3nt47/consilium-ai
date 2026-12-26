@@ -2,12 +2,12 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, IN_APP, type ChatEvent } from "./api";
 import { commandRevealReceipt } from "./CardReveal";
 import { fencedBlocks } from "./commands";
-import { demoProgress } from "./demo";
+import { demoData } from "./demo-data";
 import { followMessages } from "./progress-lines.mjs";
 import { describeCommand, estimate, isVisible, liveProgress, statusText } from "./live-progress.mjs";
 import "./live-progress.css";
 
-if (!IN_APP && demoProgress) {
+if (!IN_APP && demoData()?.demoProgress) {
   localStorage.setItem("consilium.live-progress.collapsed", new URLSearchParams(location.search).get("open") === "1" ? "0" : "1");
   const now = Date.now();
   liveProgress.post({ id: "demo:build", title: "npm run app:build", percent: 72, startedAt: now - 1_542_857 });

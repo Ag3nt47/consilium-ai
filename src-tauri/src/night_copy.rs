@@ -90,9 +90,14 @@ pub fn back_to(copy: &Path, commit: &str) -> Result<(), String> {
     git(copy, &["clean", "--quiet", "-fd"]).map(|_| ())
 }
 
-/// Files that differ between the commit the job began from and `commit`.
-pub fn changed(copy: &Path, base: &str, commit: &str) -> Result<usize, String> {
-    Ok(git(copy, &["diff", "--name-only", "--no-renames", base, commit])?.lines().count())
+/// The files that differ from `base` right now, with what is not committed.
+pub fn touched(copy: &Path, base: &str) -> Result<Vec<String>, String> {
+    let changed = git(copy, &["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", base])?;
+    let new = git(copy, &["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"])?;
+    let mut all: Vec<String> = changed.lines().chain(new.lines()).map(str::to_owned).collect();
+    all.sort();
+    all.dedup();
+    Ok(all)
 }
 
 /// The most a person can read before merging, and more than a window should be given.

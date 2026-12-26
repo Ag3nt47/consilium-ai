@@ -29,7 +29,7 @@ fn a_job_works_apart_and_comes_back_as_a_branch() {
 
     std::fs::write(copy.join("new.txt"), "made\n").unwrap();
     let commit = commit(&copy, "Night work").unwrap();
-    assert_eq!(changed(&copy, &base, &commit).unwrap(), 1);
+    assert_eq!(touched(&copy, &base).unwrap().len(), 1);
     // A reviewer's stray edits go away again.
     std::fs::write(copy.join("new.txt"), "edited\n").unwrap();
     std::fs::write(copy.join("stray.txt"), "x").unwrap();

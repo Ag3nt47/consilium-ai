@@ -135,9 +135,11 @@ library on every start, so it is replaced on update. Add new findings to
 - **A local AI forgets its instructions in a long conversation.** Ollama loads a model with a
   4,096-token window by default and drops the start of a longer prompt. Since 0.3.83 Consilium
   reads the window and cuts the prompt itself, so the rules stay, but a small window still holds
-  little. **Local AIs → Practice run → Show the last result** names the window. To double it, set
-  `OLLAMA_CONTEXT_LENGTH=8192` before Ollama starts, or raise Context length in the Ollama app's
-  settings. Code: `apiagent.rs` `local_window`, `ollama.rs` `serve_window`.
+  little. Since 0.5.0 it asks an Ollama on the same computer for 8,192 tokens when the computer has
+  16 GB or more, unless the model or `OLLAMA_CONTEXT_LENGTH` says otherwise. **Local AIs → Practice
+  run → Show the last result** names the window. To choose it yourself, set `OLLAMA_CONTEXT_LENGTH`
+  before Ollama starts, or Context length in the Ollama app's settings. Code: `ollama_window.rs`,
+  `apiagent.rs` `local_window`, `ollama.rs` `serve_window`.
 - **A check is "not counted: already failing before this change".** It fails the same way on the
   project's last commit, so it is not the local AI's doing. To have it count, ask for it ("make
   the tests pass"). In a Node project an old failure still counts, because the clean copy has no

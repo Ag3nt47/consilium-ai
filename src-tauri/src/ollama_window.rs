@@ -16,13 +16,16 @@ use std::time::Duration;
 
 /// What was settled for each model of each server, until Consilium restarts: the window to ask
 /// for, or that its own is left alone.
-static SETTLED: LazyLock<Mutex<HashMap<(String, String), Option<usize>>>> = LazyLock::new(Default::default);
+static SETTLED: LazyLock<Mutex<HashMap<ServerModel, Option<usize>>>> = LazyLock::new(Default::default);
+
+/// A server's address and the name of a model on it.
+type ServerModel = (String, String);
 
 fn root(base_url: &str) -> &str {
     base_url.trim_end_matches('/').trim_end_matches("/v1").trim_end_matches('/')
 }
 
-fn key(base_url: &str, model: &str) -> (String, String) {
+fn key(base_url: &str, model: &str) -> ServerModel {
     (root(base_url).to_owned(), model.to_owned())
 }
 

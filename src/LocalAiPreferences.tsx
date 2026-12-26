@@ -1,8 +1,10 @@
 import { useId, useRef, useState } from "react";
 import type { AgentInfo, ScoutCandidate, ScoutReport } from "./api";
 import { wrappedFocusIndex } from "./feature-request.mjs";
-import { LocalWorkLog } from "./LocalWorkLog";
+import { later } from "./later";
 import { isLocalOffline } from "./localpower";
+
+const LocalWorkLog = later(() => import("./LocalWorkLog").then((module) => module.LocalWorkLog));
 
 /** Mirrors the priority rule for the Council's local fallback candidates. */
 export function orderLocalAis(agents: AgentInfo[], favorite: string | null, order: string[]): AgentInfo[] {

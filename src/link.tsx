@@ -2,12 +2,14 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, buildCompare, buildLabel, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
-import { LocalModelFit } from "./LocalModelFit";
+import { later } from "./later";
 import { LinkTransferTrial } from "./LinkTransferTrial";
 import { LanNotes } from "./LanNotes";
 import { NativeBluetooth } from "./NativeBluetooth";
 import { NativeBluetoothPairing } from "./NativeBluetoothPairing";
 import { OS } from "./platform";
+
+const LocalModelFit = later(() => import("./LocalModelFit").then((module) => module.LocalModelFit));
 
 /** Topbar status light and button for multi-computer sync (Mac & Windows).
  *  Displays connection health, fastest active route, and opens the sync setup modal on click. */

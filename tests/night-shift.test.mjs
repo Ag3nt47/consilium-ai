@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { filesOf } from "../src/side-by-side.mjs";
-import { folderText, hasChanges, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftButton, shiftText, timeText } from "../src/night-shift.mjs";
+import { folderText, hasChanges, jobActions, jobProof, jobStatus, minutesOf, overlapText, progress, removeQuestion, shiftButton, shiftText, timeText } from "../src/night-shift.mjs";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const settings = { on: false, from: 22 * 60, until: 7 * 60 };
@@ -106,4 +106,10 @@ test("a patch becomes old and new lines beside each other", () => {
 test("changes are offered only where they are kept", () => {
   assert.ok(hasChanges(job("ready")) && hasChanges(job("merged")) && hasChanges(job("set_aside", { copy: "/x" })));
   assert.ok(!hasChanges(job("set_aside")) && !hasChanges(job("waiting")) && !hasChanges(job("ready", { files: 0 })));
+});
+
+test("two finished jobs on the same files are named before one is merged", () => {
+  assert.equal(overlapText({ title: "Search", files: ["a.js"] }), "Changes the same files as “Search”: a.js. Merge one, then run the project's checks before merging the other.");
+  assert.match(overlapText({ title: "Search", files: ["a", "b", "c", "d", "e"] }), /: a, b, c and 2 more\./);
+  assert.match(read("src/NightShift.tsx"), /view\.overlaps\[job\.id\]/);
 });

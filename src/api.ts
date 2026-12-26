@@ -9,7 +9,7 @@ import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { demoApi, onDemoActivity, onDemoDraft, onDemoEvent, onDemoTurn } from "./demo";
+import { demoData } from "./demo-data";
 import type { SearchOutcome } from "./conversation-search.mjs";
 import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
 import type { LocalWorkTurn } from "./local-work-log.mjs";
@@ -1486,7 +1486,7 @@ export interface UpdateDownloadStatus {
 }
 
 export const api: typeof appApi = IN_APP ? appApi : ({
-  ...demoApi,
+  ...demoData()?.demoApi,
   conversationSyncStatus: async () => ({}),
   inboxReplayResult: async () => [] as string[],
 } as unknown as typeof appApi);
@@ -1546,22 +1546,22 @@ export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Prom
 }
 
 export function onEvent(fn: (e: ChatEvent) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoEvent(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoEvent(fn));
   return listen<ChatEvent>("consilium://event", (msg) => fn(msg.payload));
 }
 
 export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoTurn(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoTurn(fn));
   return listen<TurnState>("consilium://turn", (msg) => fn(msg.payload));
 }
 
 export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoActivity(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoActivity(fn));
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
 }
 
 export function onDraft(fn: (draft: AgentDraft) => void): Promise<UnlistenFn> {
-  if (!IN_APP) return Promise.resolve(onDemoDraft(fn));
+  if (!IN_APP) return Promise.resolve(demoData()!.onDemoDraft(fn));
   return listen<AgentDraft>("consilium://draft", (msg) => fn(msg.payload));
 }
 

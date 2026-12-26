@@ -38,6 +38,10 @@ const BREAKER: u32 = 3;
 /// The same files a third time: the AIs are undoing each other.
 const SAME_FILES: usize = 3;
 const MAX_WAITING: usize = 50;
+/// Jobs at work at the same time, at most: each has the whole council.
+const ABREAST: u32 = 3;
+/// Names of changed files that are kept for each job.
+const NAMES: usize = 400;
 const KEPT: usize = 60;
 const LESSONS_GIVEN: usize = 8;
 const LESSONS_SHOWN: usize = 40;
@@ -67,6 +71,8 @@ pub struct Settings {
     pub jobs: u32,
     pub tokens: u64,
     pub minutes: u32,
+    /// Jobs at work at the same time.
+    pub abreast: u32,
     /// Take the next open entry of the project's own to-do list when the person's list is empty.
     pub from_list: bool,
     /// With both lists empty, look for one improvement that can be measured.
@@ -78,7 +84,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { on: false, from: 22 * 60, until: 7 * 60, jobs: 5, tokens: 2_000_000, minutes: 90, from_list: false, look: false, finish: Finish::Keep, commands: false }
+        Self { on: false, from: 22 * 60, until: 7 * 60, jobs: 5, tokens: 2_000_000, minutes: 90, abreast: 1, from_list: false, look: false, finish: Finish::Keep, commands: false }
     }
 }
 
@@ -159,6 +165,9 @@ pub struct Job {
     pub why: Option<String>,
     #[serde(default)]
     pub files: usize,
+    /// Which files its finished work changes.
+    #[serde(default)]
+    pub names: Vec<String>,
     #[serde(default)]
     pub checks: Option<String>,
     #[serde(default)]
@@ -221,7 +230,15 @@ pub struct View {
     pub running: bool,
     /// What the running shift waits for, if it is waiting.
     pub waiting_for: Option<String>,
+    /// For a finished job, the others that change the same files.
+    pub overlaps: std::collections::HashMap<String, Vec<Overlap>>,
     pub lessons: Vec<Lesson>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Overlap {
+    pub title: String,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -304,7 +321,44 @@ fn night(settings: &Settings, clock: i32, now: u64) -> Option<(u64, u64)> {
     (into < long).then(|| (((minute - into) as u64) * MINUTE, ((minute - into + long) as u64) * MINUTE))
 }
 
-fn goal(job: &Job, lessons: &[Lesson]) -> String {
+/// The files both jobs change. Every job from the project's list brings that list up to date,
+/// each in its own entry, so the list itself does not count.
+fn shared_files(one: &Job, other: &Job) -> Vec<String> {
+    let list = [&one.list_file, &other.list_file];
+    one.names.iter().filter(|name| other.names.contains(name) && !list.iter().any(|file| file.as_deref() == Some(name))).cloned().collect()
+}
+
+/// The finished jobs, not merged yet, that change files of `job` too.
+fn overlaps(job: &Job, jobs: &[Job]) -> Vec<Overlap> {
+    if job.state != State::Ready {
+        return Vec::new();
+    }
+    jobs.iter().filter(|other| other.id != job.id && other.project == job.project && other.state == State::Ready)
+        .map(|other| Overlap { title: other.title.clone(), files: shared_files(job, other) }).filter(|overlap| !overlap.files.is_empty()).collect()
+}
+
+/// What the other jobs have changed and nobody has merged yet, for the one that starts now.
+fn taken(job: &Job, jobs: &[Job]) -> String {
+    let mut text = String::new();
+    for other in jobs.iter().filter(|other| other.id != job.id && other.project == job.project) {
+        let now = match (&other.copy, &other.base) {
+            _ if other.state == State::Ready => other.names.clone(),
+            (Some(copy), Some(base)) if other.state.at_work() || other.state == State::NeedsYou => night_copy::touched(Path::new(copy), base).unwrap_or_default(),
+            _ => continue,
+        };
+        let files: Vec<String> = now.into_iter().filter(|file| job.list_file.as_ref() != Some(file)).take(20).collect();
+        if !files.is_empty() || other.state.at_work() {
+            let files = if files.is_empty() { "nothing changed yet".into() } else { files.join(", ") };
+            text.push_str(&format!("\n- “{}”: {files}", short(&other.title, 100)));
+        }
+    }
+    if text.is_empty() {
+        return text;
+    }
+    format!("\n\nOther jobs of this night shift, whose changes are not in your copy. Leave their files alone; if this job cannot be done without one, change as little of it as you can and say so.{text}")
+}
+
+fn goal(job: &Job, jobs: &[Job], lessons: &[Lesson]) -> String {
     let mut text = job.title.clone();
     if !job.detail.is_empty() {
         text.push_str(&format!("\n\n{}", job.detail));
@@ -317,6 +371,7 @@ by itself and say what is left. Read what is there before you change it, and che
     if let Some(file) = &job.list_file {
         text.push_str(&format!(" The job is an entry in `{file}`: bring that entry up to date in the same change, and claim there only what was shown to work."));
     }
+    text.push_str(&taken(job, jobs));
     if let Some(why) = &job.why {
         text.push_str(&format!("\n\nThis was tried before and did not pass: {}", short(why, 700)));
     }
@@ -360,7 +415,7 @@ fn new_job(project: &str, title: &str, detail: &str, done_when: Vec<String>, sou
         done_when: done_when.iter().map(|text| short(text, 300)).filter(|text| !text.is_empty()).take(12).collect(),
         project: project.to_owned(), source, key: None, list_file: None, state: State::Waiting, added: now_ms(), started: None, ended: None,
         tries: 0, nudges: 0, conversation: None, mission: None, copy: None, base: None, commit: None, review_from: 0, reviewer: None,
-        review: None, why: None, files: 0, checks: None, tokens: 0, seen: vec![],
+        review: None, why: None, files: 0, names: vec![], checks: None, tokens: 0, seen: vec![],
     }
 }
 
@@ -401,6 +456,7 @@ fn says_checks_passed(checks: &str) -> bool {
 }
 
 /// What to do about the job at work, worked out from what is there.
+#[derive(PartialEq)]
 enum Next { Wait, Done }
 
 impl Engine {
@@ -440,13 +496,29 @@ impl Engine {
         if held::everywhere_since(self.store.dir(), shift.started) {
             return self.night_end("You pressed Stop all.");
         }
-        if let Some(job) = all.jobs.iter().find(|job| job.state.at_work()).cloned() {
-            set_waiting(None);
-            match self.night_tend(&all, &shift, job, now)? {
-                Next::Wait => return Ok(()),
-                // The next one starts at the next look.
-                Next::Done => return Ok(()),
+        let at_work: Vec<String> = all.jobs.iter().filter(|job| job.state.at_work()).map(|job| job.id.clone()).collect();
+        let (mut moved, mut trouble) = (false, None);
+        for id in &at_work {
+            // Read again for each: the one before may have ended the shift or used up its limits.
+            let all = load(&self.data)?;
+            let Some(shift) = all.shift.clone().filter(|shift| shift.ended.is_none()) else { return Ok(()) };
+            let Some(job) = all.jobs.iter().find(|job| &job.id == id && job.state.at_work()).cloned() else { continue };
+            // Trouble with one job must not keep the others from being looked after.
+            match self.night_tend(&all, &shift, job, now) {
+                Ok(next) => moved |= next == Next::Done,
+                Err(why) => trouble = Some(why),
             }
+        }
+        if let Some(why) = trouble {
+            return Err(why);
+        }
+        let others = !at_work.is_empty();
+        let all = load(&self.data)?;
+        let Some(shift) = all.shift.clone().filter(|shift| shift.ended.is_none()) else { return Ok(()) };
+        if others {
+            set_waiting(None);
+            // The next one starts at the next look.
+            if moved || at_work.len() >= all.settings.abreast as usize { return Ok(()); }
         }
         // Work the person was asked about, and has since answered.
         for job in all.jobs.iter().filter(|job| job.state == State::NeedsYou) {
@@ -458,6 +530,12 @@ impl Engine {
             }
         }
         let limits = &all.settings;
+        if others {
+            let enough = shift.in_a_row > 0 || shift.done + shift.set_aside + at_work.len() as u32 >= limits.jobs || shift.until.is_some_and(|until| now >= until);
+            let members = self.night_members(all.home.as_deref().unwrap_or_default());
+            // Models on this computer would only slow each other down.
+            if enough || members.iter().all(|id| agents::by_id(id).is_none_or(agents::is_local)) { return Ok(()); }
+        }
         if shift.until.is_some_and(|until| now >= until) { return self.night_end("The night is over."); }
         if shift.in_a_row >= BREAKER { return self.night_end(&format!("{BREAKER} jobs in a row could not be finished, so something other than the jobs is wrong.")); }
         if shift.done + shift.set_aside >= limits.jobs { return self.night_end("It did as many jobs as you allowed."); }
@@ -465,7 +543,7 @@ impl Engine {
         // The person's own work goes first.
         if let Some(busy) = self.running_ids().into_iter().find(|id| !all.jobs.iter().any(|job| job.conversation.as_deref() == Some(id))) {
             let title = self.store.meta(&busy).map(|meta| meta.title).unwrap_or_else(|_| "another conversation".into());
-            set_waiting(Some(format!("The AIs are at work in “{title}”. The next job starts when they are done.")));
+            if !others { set_waiting(Some(format!("The AIs are at work in “{title}”. The next job starts when they are done."))); }
             return Ok(());
         }
         if self.night_members(all.home.as_deref().unwrap_or_default()).is_empty() {
@@ -474,8 +552,9 @@ impl Engine {
             return Ok(());
         }
         set_waiting(None);
-        match self.night_next(&all, &shift)? {
+        match self.night_next(&all, &shift, others)? {
             Some(job) => self.night_start(&all, job, now),
+            None if others => Ok(()),
             None => self.night_end("There was nothing left to do."),
         }
     }
@@ -539,7 +618,7 @@ impl Engine {
     }
 
     /// The person's jobs first, then the project's list, then one idea of the council's own.
-    fn night_next(self: &Arc<Self>, all: &Saved, shift: &Shift) -> Result<Option<Job>, String> {
+    fn night_next(self: &Arc<Self>, all: &Saved, shift: &Shift, others: bool) -> Result<Option<Job>, String> {
         if let Some(job) = all.jobs.iter().find(|job| job.state == State::Waiting) {
             return Ok(Some(job.clone()));
         }
@@ -557,7 +636,7 @@ impl Engine {
                     job
                 });
         }
-        if job.is_none() && all.settings.look && !shift.looked {
+        if job.is_none() && all.settings.look && !shift.looked && !others {
             job = Some(own_idea(&project));
         }
         if let Some(job) = &job {
@@ -603,7 +682,8 @@ impl Engine {
 
     /// Starts the job's mission, or goes on with the one it has.
     fn night_mission(self: &Arc<Self>, all: &Saved, id: &str, conversation: &str) -> Result<(), String> {
-        let job = load(&self.data)?.jobs.into_iter().find(|job| job.id == id).ok_or("the job is gone")?;
+        let jobs = load(&self.data)?.jobs;
+        let job = jobs.iter().find(|job| job.id == id).cloned().ok_or("the job is gone")?;
         // The person's yes was given when they set the shift up. It holds in this conversation only.
         if all.settings.commands {
             auto_run::set(self.store.dir(), conversation, true)?;
@@ -619,7 +699,7 @@ impl Engine {
                 crate::switched::set(self.store.dir(), conversation, &id, false)?;
             }
         }
-        match self.start_mission(conversation, &goal(&job, &lessons(&self.data)), &conditions(&job), self.night_members(conversation)) {
+        match self.start_mission(conversation, &goal(&job, &jobs, &lessons(&self.data)), &conditions(&job), self.night_members(conversation)) {
             Ok(view) => edit_job(&self.data, id, |job| job.mission = Some(view.id)),
             Err(why) => self.night_fail(&job, &why, false),
         }
@@ -726,7 +806,9 @@ impl Engine {
     fn night_finished(self: &Arc<Self>, job: &Job, conversation: &str, copy: &Path, report: mission::Report, events: &[Event]) -> Result<(), String> {
         let base = job.base.clone().unwrap_or_default();
         let commit = night_copy::commit(copy, &job.title)?;
-        let files = night_copy::changed(copy, &base, &commit)?;
+        let mut names = night_copy::touched(copy, &base)?;
+        let files = names.len();
+        names.truncate(NAMES);
         self.night_lessons(job, events);
         if files == 0 {
             // An honest "nothing to change" is an answer, and not a failure of the shift.
@@ -741,6 +823,7 @@ impl Engine {
         edit_job(&self.data, &job.id, |job| {
             job.commit = Some(commit);
             job.files = files;
+            job.names = names;
             job.checks = Some(report.checks);
             job.review_from = self.store.last_seq(conversation);
             job.reviewer = reviewer.clone();
@@ -893,11 +976,12 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
             edit(&self.data, |all| { for job in all.jobs.iter_mut().filter(|job| taken.contains(&job.id)) { job.state = State::Merged; } Ok(()) })?;
             for job in all.jobs.iter_mut().filter(|job| taken.contains(&job.id)) { job.state = State::Merged; }
         }
+        let overlaps = all.jobs.iter().map(|job| (job.id.clone(), overlaps(job, &all.jobs))).filter(|(_, with)| !with.is_empty()).collect();
         let mut lessons = lessons(&self.data);
         lessons.reverse();
         lessons.truncate(LESSONS_SHOWN);
         Ok(View {
-            running, settings: all.settings, home: all.home, project: all.project, jobs: all.jobs, shift: all.shift, lessons,
+            running, overlaps, settings: all.settings, home: all.home, project: all.project, jobs: all.jobs, shift: all.shift, lessons,
             waiting_for: running.then(|| WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()).clone()).flatten(),
         })
     }
@@ -911,6 +995,7 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
         settings.from %= 24 * 60;
         settings.until %= 24 * 60;
         settings.jobs = settings.jobs.clamp(1, 50);
+        settings.abreast = settings.abreast.clamp(1, ABREAST);
         settings.minutes = settings.minutes.clamp(10, 12 * 60);
         settings.tokens = settings.tokens.clamp(10_000, 1_000_000_000);
         edit(&self.data, |all| {
@@ -1026,6 +1111,9 @@ fn report(shift: &Shift, jobs: &[Job]) -> String {
             }
             if let Some(why) = &job.why {
                 text.push_str(&format!(": {}", short(why, 300)));
+            }
+            for with in overlaps(job, jobs) {
+                text.push_str(&format!("\n  - Changes the same files as “{}” ({}). Merge one, then try the project again before the other.", short(&with.title, 100), short(&with.files.join(", "), 200)));
             }
         }
     }

@@ -100,3 +100,10 @@ export function progress(jobs) {
   const before = over.slice(-20, -newest.length);
   return { now: share(newest), jobs: newest.length, before: before.length >= 3 ? share(before) : null };
 }
+
+/** Said on a finished job that changes the same files as another one. */
+export function overlapText({ title, files }) {
+  const named = files.slice(0, 3).join(", ");
+  const more = files.length > 3 ? ` and ${files.length - 3} more` : "";
+  return `Changes the same files as “${title}”: ${named}${more}. Merge one, then run the project's checks before merging the other.`;
+}

@@ -1,36 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, onEvent, senderName, type AgentInfo } from "./api";
+import { api, senderName, type AgentInfo } from "./api";
 import { conditionsOf } from "./mission.mjs";
 import {
-  clockNow, folderText, hasChanges, jobActions, jobProof, jobStatus, minutesOf, progress, removeQuestion, shiftText, timeText,
+  clockNow, folderText, hasChanges, jobActions, jobProof, jobStatus, minutesOf, overlapText, progress, removeQuestion, shiftText, timeText,
   type NightItem, type NightJob, type NightSettings, type NightShift,
 } from "./night-shift.mjs";
 import { SideBySide } from "./SideBySide";
 import "./mission.css";
-
-/** The night shift as it is now. It also tells Consilium what time it is for the person. */
-export function useNightShift(): { view: NightShift | null; failed: string; refresh: () => Promise<void> } {
-  const [view, setView] = useState<NightShift | null>(null);
-  const [failed, setFailed] = useState("");
-  const newest = useRef(0);
-  const refresh = useCallback(async () => {
-    const mine = ++newest.current;
-    try {
-      const next = await api.nightShift(clockNow());
-      if (mine === newest.current) { setView(next); setFailed(""); }
-    } catch (error) {
-      if (mine === newest.current) setFailed(String(error));
-    }
-  }, []);
-  useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 60_000);
-    // A job's start, review and end each leave a note.
-    const stop = onEvent((event) => { if (event.kind === "system") void refresh(); });
-    return () => { window.clearInterval(timer); void stop.then((unlisten) => unlisten()); };
-  }, [refresh]);
-  return { view, failed, refresh };
-}
 
 const ACTIONS = { merge: "Merge", retry: "Try again", remove: "Remove" } as const;
 
@@ -55,6 +31,13 @@ function SettingsForm({ saved, working, onSave }: { saved: NightSettings; workin
         <span>When my jobs are done, take the next open entry of the project's own to-do list</span></label>
       <label className="night-check"><input type="checkbox" checked={form.look} onChange={(event) => set({ look: event.target.checked })} />
         <span>Then look for one improvement that can be measured, and make it</span></label>
+      <label>Jobs at the same time
+        <select value={form.abreast} onChange={(event) => set({ abreast: Number(event.target.value) })}>
+          <option value={1}>One</option>
+          <option value={2}>Two</option>
+          <option value={3}>Three</option>
+        </select>
+        <small>Two or three get through a list sooner and use your allowance as much faster. Each job is told which files the others have changed. A council of only local AIs does one at a time.</small></label>
       <label>Finished work
         <select value={form.finish} onChange={(event) => set({ finish: event.target.value as NightSettings["finish"] })}>
           <option value="keep">Keep it on a branch for me to merge</option>
@@ -74,8 +57,8 @@ function SettingsForm({ saved, working, onSave }: { saved: NightSettings; workin
   );
 }
 
-function Job({ job, agents, working, onAct, onOpen }: {
-  job: NightJob; agents: AgentInfo[]; working: string; onAct: (job: NightJob, action: keyof typeof ACTIONS) => void; onOpen: (conversation: string) => void;
+function Job({ job, overlaps, agents, working, onAct, onOpen }: {
+  job: NightJob; overlaps: { title: string; files: string[] }[]; agents: AgentInfo[]; working: string; onAct: (job: NightJob, action: keyof typeof ACTIONS) => void; onOpen: (conversation: string) => void;
 }) {
   const [asking, setAsking] = useState(false);
   const [changes, setChanges] = useState<{ patch: string; cut: boolean } | string | null>(null);
@@ -94,6 +77,7 @@ function Job({ job, agents, working, onAct, onOpen }: {
       {proof && <p className="muted small">{proof}</p>}
       {job.review?.said && job.state !== "waiting" && <p className="muted small">The review said: {job.review.said}</p>}
       {job.why && <p className="small">{job.why}</p>}
+      {overlaps.map((other) => <p key={other.title} className="small">{overlapText(other)}</p>)}
       {asking ? (
         <div className="mission-ask"><p>{removeQuestion(job)}</p>
           <button type="button" className="btn small-btn deny" disabled={!!working} onClick={() => { setAsking(false); onAct(job, "remove"); }}>Remove</button>
@@ -168,7 +152,7 @@ export function NightShiftPanel({ conversation, workspace, view, failed, agents,
         <div className="approval-inbox-head"><h2>Night shift</h2><button type="button" className="btn small-btn" onClick={onClose}>Close</button></div>
         <div className="mission-scroll">
           {(error || failed) && <p className="error-text" role="alert">{error || failed}</p>}
-          <p className="muted small">The council works through a list of jobs while you are away, one at a time, in a separate copy of the project. Each job goes through the project's checks and a second AI's review; a job that had no second AI says so. Nothing is pushed or published.</p>
+          <p className="muted small">The council works through a list of jobs while you are away, each in its own copy of the project. Each job goes through the project's checks and a second AI's review; a job that had no second AI says so. Nothing is pushed or published.</p>
           {!view ? !failed && <p className="muted">Reading…</p> : <>
             <section className="night-now" aria-label="Now">
               <p role="status">{shiftText(view)}</p>
@@ -220,7 +204,7 @@ export function NightShiftPanel({ conversation, workspace, view, failed, agents,
               {view.jobs.length === 0 ? <p className="muted small">None yet.</p> : (
                 <ul className="night-jobs">
                   {[...view.jobs].sort((a, b) => rank(a) - rank(b) || a.added - b.added).map((job) => (
-                    <Job key={job.id} job={job} agents={agents} working={working} onOpen={onOpen}
+                    <Job key={job.id} job={job} overlaps={view.overlaps[job.id] ?? []} agents={agents} working={working} onOpen={onOpen}
                       onAct={(job, action) => void act(`${action} ${job.id}`, () => api.nightJob(job.id, action))} />
                   ))}
                 </ul>

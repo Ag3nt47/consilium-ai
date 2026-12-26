@@ -1,31 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, onEvent, senderName, type AgentInfo } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { api, senderName, type AgentInfo } from "./api";
 import {
   conditionsOf, missionStatus, proofText, tookText, undoneText, undoQuestion, type Mission, type MissionReport,
 } from "./mission.mjs";
 import { ProjectTemplates } from "./ProjectTemplates";
 import "./mission.css";
-
-/** The open conversation's missions, read again when Consilium or the person writes there. */
-export function useMissions(conversation: string | null): { missions: Mission[]; failed: string; refresh: () => Promise<void> } {
-  const [found, setFound] = useState<{ conversation: string | null; missions: Mission[]; failed: string }>({ conversation: null, missions: [], failed: "" });
-  const newest = useRef(0);
-  const refresh = useCallback(async () => {
-    const mine = ++newest.current;
-    if (!conversation) return;
-    const next = await api.missions(conversation).then((missions) => ({ missions, failed: "" }), (error) => ({ missions: [], failed: String(error) }));
-    if (mine === newest.current) setFound({ conversation, ...next });
-  }, [conversation]);
-  useEffect(() => {
-    void refresh();
-    const stop = onEvent((event) => {
-      if (event.conversation === conversation && (event.sender === "human" || event.kind === "system")) void refresh();
-    });
-    return () => { newest.current += 1; void stop.then((unlisten) => unlisten()); };
-  }, [conversation, refresh]);
-  // Never the last conversation's missions while this one's are read.
-  return found.conversation === conversation ? { missions: found.missions, failed: found.failed, refresh } : { missions: [], failed: "", refresh };
-}
 
 function Report({ report, agents }: { report: MissionReport; agents: AgentInfo[] }) {
   return (

@@ -5,6 +5,8 @@ export interface NightSettings {
   jobs: number;
   tokens: number;
   minutes: number;
+  /** Jobs at work at the same time. */
+  abreast: number;
   from_list: boolean;
   look: boolean;
   finish: "keep" | "merge";
@@ -39,6 +41,8 @@ export interface NightShift {
   shift: { started: number; until: number | null; ended: number | null; why: string | null; done: number; set_aside: number; tokens: number } | null;
   running: boolean;
   waiting_for: string | null;
+  /** For a finished job, by its id: the others that change the same files. */
+  overlaps: Record<string, { title: string; files: string[] }[]>;
   lessons: { at: number; project: string; job: string; text: string }[];
 }
 export interface NightItem { key: string; title: string; detail: string; file: string; not_alone: string | null }
@@ -55,3 +59,4 @@ export function removeQuestion(job: NightJob): string | null;
 export function shiftText(view: NightShift): string;
 export function shiftButton(view: NightShift | null): string | null;
 export function progress(jobs: NightJob[]): { now: number; jobs: number; before: number | null } | null;
+export function overlapText(other: { title: string; files: string[] }): string;
