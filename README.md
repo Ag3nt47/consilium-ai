@@ -11,7 +11,7 @@ Consilium puts several AIs to work on one project, on every computer you own. Cl
 
 It is free, open source and local-first. Conversation history stays on your computers, linked Windows, macOS and Linux machines sync over your own network, and local models keep working when the internet is gone.
 
-**Contents:** [Quick start](#quick-start) · [Downloads](#downloads) · [What it does](#what-it-does) · [Tour](#tour) · [Command line](#command-line) · [Modules](#modules) · [Data and permissions](#data-and-permissions) · [Build from source](#build-from-source) · [Project status](#project-status)
+**Contents:** [Quick start](#quick-start) · [Downloads](#downloads) · [Demo projects](#demo-projects) · [What it does](#what-it-does) · [Inside the demo projects](#inside-the-demo-projects) · [Tour](#tour) · [Command line](#command-line) · [Modules](#modules) · [Data and permissions](#data-and-permissions) · [Build from source](#build-from-source) · [Project status](#project-status)
 
 ## Quick start
 
@@ -29,6 +29,20 @@ It is free, open source and local-first. Conversation history stays on your comp
 | Linux (x86-64) | [AppImage](https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-Linux-x86_64.AppImage) · [DEB](https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-Linux-amd64.deb) · [RPM](https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-Linux-x86_64.rpm) |
 
 All files and release notes are on the [releases page](https://github.com/Ag3nt47/consilium-ai/releases/latest). Automatic updates use published releases. The [changelog](CHANGELOG.md) lists what each version changed.
+
+## Demo projects
+
+Seven projects, each showing a different use for Consilium. They use the built-in demo workspace and invented data, and [most of them you can play yourself](#run-the-demo-yourself).
+
+| | Project | Use | What it shows |
+| --- | --- | --- | --- |
+| <a href="#one-prompt-to-a-short-anime-film"><img src="docs/media/anime-still.jpg" width="240" alt="Emi and Pico the star in a frame of the anime film"></a> | [**A short anime film**](#one-prompt-to-a-short-anime-film) | Film and animation | Story, characters, storyboard, acting, sound and music, saved as one video |
+| <a href="#one-prompt-to-an-animated-3d-t-rex"><img src="docs/media/trex-island.jpg" width="240" alt="The T. rex roaring on a beach"></a> | [**An animated 3D T. rex**](#one-prompt-to-an-animated-3d-t-rex) | Game art | A jointed, textured model with seven animations and sound, saved as glTF |
+| <a href="#six-ais-plan-split-and-ship-an-app"><img src="docs/media/netrunner.png" width="240" alt="Six council members at work in the Netrunner theme"></a> | [**An app, planned and shipped**](#six-ais-plan-split-and-ship-an-app) | Software | Six AIs take a track each, review each other and wait for your approval to release |
+| <a href="#cards-commands-and-the-workspace"><img src="docs/media/council.png" width="240" alt="A 3D summit marker pinned beside the chat with charts and a map"></a> | [**A trail guide**](#cards-commands-and-the-workspace) | Data and maps | Charts, maps, tables, a 3D marker and web pages, made and changed in the chat |
+| <a href="#a-local-ai-that-stays-on-the-request"><img src="docs/media/local-ai-focus.png" width="240" alt="A local model's fix and the shared task list"></a> | [**A fix by a local AI**](#a-local-ai-that-stays-on-the-request) | Private, on your computer | One command at a time, and a hand-over for the task it cannot do |
+| <a href="#rule-books-for-local-ais"><img src="docs/media/rule-books-handover.png" width="240" alt="The hand-over note and the new rule book"></a> | [**A failing test**](#rule-books-for-local-ais) | Learning from mistakes | A stuck local AI is stopped, a cloud AI fixes it and writes down the rule |
+| <a href="#from-online-to-offline"><img src="docs/media/online-to-offline-demo.gif" width="240" alt="Cloud agents start a trail map and a local agent finishes it offline"></a> | [**Work that goes offline**](#from-online-to-offline) | Several computers | An illustration: the internet drops and a local AI finishes the job |
 
 ## What it does
 
@@ -131,27 +145,21 @@ Search across every conversation (Ctrl+Shift+F, or Shift+Cmd+F on a Mac), a **Re
 
 Cards, status boxes, the Project Workspace with web pages, maps and AI-built windows, command boxes that fold away when done, the Cloud AIs and Local AIs divider with **Turn on** and **Turn off**, linked-computer process control, and a long run of fixes that keep local AIs on their assigned task. Long conversations also stay smooth, because message cards that are off screen are not drawn (Windows for now), and AI command-line tools are checked for updates at startup.
 
-## Tour
+## Inside the demo projects
 
 Every picture and recording here uses the built-in demo workspace and invented data.
 
-### Cards, commands and the workspace
+### One prompt to a short anime film
 
-<p align="center"><img src="docs/media/council.png" width="860" alt="The Consilium council screen: the council list on the left with usage meters for each AI, the cloud AIs above and the local AI under its own Local AIs heading; a 3D summit marker drawn by Grok pinned beside the chat with Export STL and Export OBJ and a box to ask for a change; and the conversation on the right with a chart card, a map card and Grok's message"></p>
+<p align="center"><a href="docs/media/anime-demo.mp4"><img src="docs/media/anime-demo.gif" width="860" alt="One message asks the council for a short anime film; a character is designed as a live 3D card, a storyboard of twenty-four pencil shots appears, a shot plays in the film card, and then the finished film runs: a girl in a yellow coat, a small fallen star, a lighthouse in a storm, a reunion on the pier and The End"></a></p>
 
-A 3D model card pinned beside the chat, with the conversation continuing in a narrower column.
+One message asks for a short anime film from nothing. The council answers with cards: a plan, the story, three characters with faces and movements, the sets, a storyboard of twenty-four shots, the acting, the light and weather, the sound and music, and the finished cut. A film card holds the shots together and **Export video** saves them as one file with sound, up to 4K.
 
-| A command waiting for your click | A chart card pinned beside the chat |
-| --- | --- |
-| ![A PowerShell box from Claude holding one command, with Run, Edit, Auto-run this chat, Deny and Copy](docs/media/powershell-prompt.png) | ![A bar chart of hikers per month for two years, pinned beside the chat with Palette, Export CSV and Export SVG under it; the conversation continues in a narrower column on the right](docs/media/cards-chart.png) |
+<p align="center"><a href="docs/media/anime-film.mp4"><img src="docs/media/anime-still.jpg" width="860" alt="A frame of the finished film: Emi, a girl with red hair and a yellow coat, smiles on the pier with Pico, a small glowing star, on her shoulder; the subtitle reads I remember now. You shine for someone."></a></p>
 
-| A map card | A route map drawn offline, under its status box |
-| --- | --- |
-| ![A map card pinned beside the chat: an OpenStreetMap view with a marker at the trailhead, its coordinates and an Open in browser link](docs/media/map-card.png) | ![A status box showing Layers drawn at 100% with three steps ticked, and under it a route map material: a dashed loop trail over contour lines with six numbered waypoints, each with its distance and height](docs/media/route-map.png) |
+The film is the card's own work: its picture, animation, effects, murmured voices and music are made by the app, with no video model and no stock files. [Watch the finished film](docs/media/anime-film.mp4) (86 seconds, with sound; made smaller here from the card's 4K export) or [the 50-second cut of how it was made](docs/media/anime-demo.mp4).
 
-<p align="center"><img src="docs/media/workspace.png" width="860" alt="The chat on the left with a sortable table card of waypoints from the local AI and Gemini's WORKSPACE line; on the right the Project Workspace holding task-board.html in Preview, its To do, Doing, Blocked and Done columns filled from the live task list"></p>
-
-The task board starter in the Project Workspace, reading the live task list after one click on **Allow**.
+What is scripted is the conversation: the demo's six AIs are not asked anything, and the story, characters and shots were written for the demo as card data. The narrator in the 50-second cut is a synthetic voice added outside the app. Play the whole thing in the app from **Settings → App and updates → Play the anime demo** ([how the demo works](docs/DEMO.md#the-anime-demo)). It was recorded with software graphics; the installed app has not yet played it on a real desktop.
 
 ### One prompt to an animated 3D T. rex
 
@@ -203,6 +211,28 @@ A cloud council starts a trail-map app across a Windows PC and a Mac. When the i
 
 ![Four scenes showing cloud agents starting a trail map, a local agent taking over offline, and offline tests passing](docs/media/online-to-offline-demo.gif)
 
+## Tour
+
+Every picture and recording here uses the built-in demo workspace and invented data.
+
+### Cards, commands and the workspace
+
+<p align="center"><img src="docs/media/council.png" width="860" alt="The Consilium council screen: the council list on the left with usage meters for each AI, the cloud AIs above and the local AI under its own Local AIs heading; a 3D summit marker drawn by Grok pinned beside the chat with Export STL and Export OBJ and a box to ask for a change; and the conversation on the right with a chart card, a map card and Grok's message"></p>
+
+A 3D model card pinned beside the chat, with the conversation continuing in a narrower column.
+
+| A command waiting for your click | A chart card pinned beside the chat |
+| --- | --- |
+| ![A PowerShell box from Claude holding one command, with Run, Edit, Auto-run this chat, Deny and Copy](docs/media/powershell-prompt.png) | ![A bar chart of hikers per month for two years, pinned beside the chat with Palette, Export CSV and Export SVG under it; the conversation continues in a narrower column on the right](docs/media/cards-chart.png) |
+
+| A map card | A route map drawn offline, under its status box |
+| --- | --- |
+| ![A map card pinned beside the chat: an OpenStreetMap view with a marker at the trailhead, its coordinates and an Open in browser link](docs/media/map-card.png) | ![A status box showing Layers drawn at 100% with three steps ticked, and under it a route map material: a dashed loop trail over contour lines with six numbered waypoints, each with its distance and height](docs/media/route-map.png) |
+
+<p align="center"><img src="docs/media/workspace.png" width="860" alt="The chat on the left with a sortable table card of waypoints from the local AI and Gemini's WORKSPACE line; on the right the Project Workspace holding task-board.html in Preview, its To do, Doing, Blocked and Done columns filled from the live task list"></p>
+
+The task board starter in the Project Workspace, reading the live task list after one click on **Allow**.
+
 ### Run the demo yourself
 
 The demo needs no desktop app and no model. From a source checkout, run `npm ci` and `npm run dev`, then open `http://127.0.0.1:1420/` with one of these:
@@ -212,6 +242,8 @@ The demo needs no desktop app and no model. From a source checkout, run `npm ci`
 | `?scene=cards&step=1&play=2500` | The recording at the top of this page, one message every 2.5 seconds. Click **Run** on the PowerShell box, turn the 3D model, press **Preview** on the route map. The map card needs the internet |
 | `?demo=trex` | The T. rex demo as the app plays it: an opening card, the build beat by beat with its buttons pressed, and a closing card. Press **Start the demo** so the page may make sound |
 | `?scene=trex&step=13` | The finished T. rex conversation, to try the model card yourself |
+| `?demo=anime` | The anime demo as the app plays it. Press **Start the demo** so the page may make sound |
+| `?scene=anime&step=16` | The finished anime conversation, to try the film card yourself |
 | `?scene=build&step=14` | Six AIs building an app |
 | `?scene=local&step=8` | The local-AI walkthrough |
 | `?scene=rules&step=15` | The rule-book walkthrough |
