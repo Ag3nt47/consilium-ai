@@ -6,6 +6,10 @@ use crate::restore::git;
 use crate::restore::tests::{project, Folder};
 use tokio_util::sync::CancellationToken;
 
+/// Only how long a broken night is waited for. A whole one takes seconds here, and over a minute on
+/// a busy Windows machine, where starting Git is slow.
+const PATIENCE: Duration = Duration::from_secs(240);
+
 struct Quiet;
 impl Ui for Quiet {
     fn event(&self, _event: &Event) {}
@@ -80,7 +84,7 @@ impl Bench {
     async fn until(&self, what: &str, done: impl Fn(&Bench) -> bool) {
         let started = std::time::Instant::now();
         while !done(self) {
-            assert!(started.elapsed() < Duration::from_secs(40), "never happened: {what}\n{:#?}\n{:#?}\n{}", self.jobs(), self.shift(),
+            assert!(started.elapsed() < PATIENCE, "never happened: {what}\n{:#?}\n{:#?}\n{}", self.jobs(), self.shift(),
                 self.jobs().iter().filter_map(|job| job.conversation.as_deref()).flat_map(|id| self.engine.store.load(id).unwrap()).map(|event| format!("{} {}: {}\n", event.sender, event.kind, short(&event.text, 200))).collect::<String>());
             self.engine.night_step(now_ms()).unwrap();
             for job in self.jobs() {
@@ -210,7 +214,7 @@ async fn stop_ends_the_night_and_the_job_goes_on_where_it_was() {
     let copy = PathBuf::from(bench.jobs()[0].copy.clone().unwrap());
     let started = std::time::Instant::now();
     while !copy.join("half.txt").exists() || bench.engine.busy(&conversation) {
-        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(started.elapsed() < PATIENCE);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     bench.engine.stop_by_person(&conversation).unwrap();
