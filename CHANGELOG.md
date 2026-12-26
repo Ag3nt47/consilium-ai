@@ -6,6 +6,7 @@
 - **When no AI can work, the job waits.** The wait does not count as the job's time or as a failed try. Before, such a job was given up after a few reminders.
 - **Fixed: a review by an AI that stepped in for the one asked was ignored.** It counts now, except from the AI that did the work. If the reviewer has run out, another AI is asked at once.
 - The report and the job list say which AIs worked on a job. One that only answered PASS is not named.
+- **The project's checks don't run twice on the same files.** When a mission is claimed again and no file has changed, or a local AI's work was checked a moment ago, the pass still counts, for up to 30 minutes. On Consilium's own project the second check went from 9.5 s to 0.01 s. A failed check always runs again, and so does everything after any change to a file Git knows or would add. Files Git ignores, such as installed packages, are not looked at; the 30 minutes are for them.
 - **Discuss rereads far less.** The note that says which round it is stood in front of the whole conversation, so an AI had to read everything anew for each answer. It now stands behind it. In a scripted long discussion, the text read anew over 11 answers went from 443,552 to 36,695 bytes (92% less), and in a new one from 96,140 to 36,126 (62% less). What that saves depends on the provider: it helps where repeated text costs less, and a local model starts its answer sooner. Plain messages and missions have one round and were not affected.
 
 ## 0.5.0
