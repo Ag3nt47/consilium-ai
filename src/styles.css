@@ -1203,11 +1203,14 @@ code {
   min-height: 42px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: color-mix(in srgb, var(--panel) 92%, transparent);
 }
+
+.project-workspace-head .btn { flex: 0 0 auto; white-space: nowrap; }
 
 .project-workspace-head > div:first-child {
   min-width: 0;
@@ -5790,8 +5793,10 @@ button.attachment {
 /* Shared task checklist in the sidebar. */
 /* Shared task checklist: a small clipboard at the top right of the chat. Hovering peeks at it,
    clicking keeps it open, Esc closes it. */
+.workspace-toggle.on { border-color: var(--accent); }
+/* With the workspace open, the task button stays over the chat and off the workspace's own buttons. */
 .task-float-anchor { position: relative; height: 0; z-index: 25; flex-shrink: 0; }
-.task-float { position: absolute; top: 8px; right: 22px; display: flex; flex-direction: column; align-items: flex-end; }
+.task-float { position: absolute; top: 8px; right: calc(var(--beside-workspace, 0%) + 22px); display: flex; flex-direction: column; align-items: flex-end; }
 .task-chip { position: relative; display: flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 999px; border: 1px solid var(--border); background: color-mix(in srgb, var(--bg-2) 82%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); color: inherit; cursor: pointer; font-size: 11.5px; line-height: 1; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25); }
 .task-chip:hover, .task-float.pinned .task-chip { border-color: var(--accent); }
 .task-chip-count { font-variant-numeric: tabular-nums; opacity: 0.85; }

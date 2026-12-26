@@ -29,6 +29,7 @@ import {
   workspaceTarget,
   type WorkspaceLayout,
   type WorkspacePane,
+  toggleWorkspace,
 } from "./workspace-state.mjs";
 
 type LayoutUpdate = WorkspaceLayout | ((layout: WorkspaceLayout) => WorkspaceLayout);
@@ -700,10 +701,10 @@ export function ProjectWorkspacePanel({
           })}>
           Preview: {PREVIEW_SCHEME_LABELS[previewScheme]}
         </button>
-        {root && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
-        <button type="button" className="btn small-btn"
-          onClick={() => update((current) => (current.panes.length ? { ...current, chatOnly: true } : { ...current, launcher: false }))}>
-          Chat full width
+        {root && layout.panes.length > 0 && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
+        <button type="button" className="btn small-btn" title="Close the workspace; what is open in it stays ready"
+          onClick={() => update(toggleWorkspace)}>
+          Close
         </button>
       </header>
       {overflow.length > 0 && (
@@ -720,6 +721,7 @@ export function ProjectWorkspacePanel({
         <div className="project-workspace-empty-box">
           <b>Nothing open yet</b>
           <p>Type a web address or a map point above{root ? ", or open a project file" : ""}. AIs in this conversation can open things here too.</p>
+          {root && <button type="button" className="btn small-btn" onClick={openFile}>Open a project file</button>}
         </div>
       )}
       <div className={`project-workspace-grid tiles-${visible.length}`} style={previewStyle}>

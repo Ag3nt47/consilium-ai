@@ -144,7 +144,7 @@ import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme, demoTour 
 import { IN_SHELL, playDemo, takeDemoReturn } from "./demo-guard.mjs";
 import { DemoDirector } from "./DemoDirector";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
-import { workspaceIsOpen } from "./workspace-state.mjs";
+import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
 import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
@@ -5610,6 +5610,7 @@ export default function App() {
     { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
     { id: "catch-up", name: "Catch Me Up", hint: "What finished, failed and changed in the last 24 hours, from saved records", run: () => { inbox.refresh(); setShowCatchUp(true); } },
     { id: "mission", name: "Mission", hint: "Give the council one job, with a checked end, a report and undo", run: () => { if (current) setShowMission(true); } },
+    { id: "workspace", name: "Workspace", hint: "Open or close the workspace beside the chat: files, web pages, maps, AI-built windows", run: () => { if (current) projectWorkspace.update(toggleWorkspace); } },
     { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
     { id: "branches", name: "AI Branches & Worktrees", hint: "Review, merge or discard isolated copies made by Full-capacity AIs", run: () => setBranchesOpen(true) },
@@ -6167,34 +6168,6 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-actions">
-            {current && (
-              <button
-                type="button"
-                className={`btn ghost compact-action workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
-                onClick={() => {
-                  if (!projectWorkspace.layout.panes.length) {
-                    // Opens or closes the empty box, where a web address, a map or a file is chosen.
-                    projectWorkspace.update((layout) => ({ ...layout, launcher: !layout.launcher, chatOnly: false }));
-                  } else {
-                    projectWorkspace.update((layout) => ({ ...layout, chatOnly: !layout.chatOnly }));
-                  }
-                }}
-                title={!projectWorkspace.layout.panes.length
-                  ? "Open a web page, a map or a project file beside the conversation"
-                  : projectWorkspace.layout.chatOnly
-                  ? "Restore the Project Workspace beside chat"
-                  : "Give chat the full window; keep workspace panes ready"}
-              >
-                <span className="topbar-action-icon" aria-hidden="true">▦</span>
-                <span className="topbar-action-label">
-                  {!projectWorkspace.layout.panes.length
-                    ? "Workspace"
-                    : projectWorkspace.layout.chatOnly
-                    ? `Show workspace (${projectWorkspace.layout.panes.length})`
-                    : `Chat full width (${projectWorkspace.layout.panes.length})`}
-                </span>
-              </button>
-            )}
             <div className="topbar-status">
               {Object.values(reconnectSync).map((status) => (
                 <span
@@ -6319,7 +6292,9 @@ export default function App() {
             }}
           />
         )}
-        <div className="task-float-anchor">
+        <div className="task-float-anchor" style={projectWorkspaceVisible
+          ? ({ "--beside-workspace": `${100 - projectWorkspace.layout.chatPercent}%` } as CSSProperties)
+          : undefined}>
           <TaskBoardPanel
             key={current}
             conversation={current}
@@ -6577,6 +6552,15 @@ export default function App() {
               <button type="button" className={`btn small-btn mission-open${runningMission ? " on" : ""}`} onClick={() => setShowMission(true)}
                 title={runningMission ? runningMission.goal : "Give the council one job and come back to a report of what is proved and what is not"}>
                 {runningMission ? `Mission: ${missionStatus(runningMission, { busy, waiting: waitingHere }).text}` : "Mission"}
+              </button>
+            )}
+            {current && (
+              <button type="button" className={`btn small-btn workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
+                aria-pressed={projectWorkspaceVisible} onClick={() => projectWorkspace.update(toggleWorkspace)}
+                title={projectWorkspaceVisible
+                  ? "Close the workspace; what is open in it stays ready"
+                  : "Open the workspace beside the chat: project files, web pages, maps and windows the AIs build"}>
+                Workspace{projectWorkspace.layout.panes.length > 0 ? ` (${projectWorkspace.layout.panes.length})` : ""}
               </button>
             )}
             <ResearchMenu
