@@ -404,21 +404,41 @@ impl Store {
     /// Tries to take the turn lock, telling "another holder" apart from a passing error (such as
     /// running short of file handles), which is retried a few times before giving up.
     fn probe_turn_lock(&self, id: &str) -> TurnProbe {
+        self.try_turn_file(id, |file| match file.try_lock() {
+            Ok(()) => Some(TurnProbe::Free(TurnLock { file })),
+            // A turn's lock cannot be shared, a check's can (`turn_held`): that one is gone in a moment.
+            Err(std::fs::TryLockError::WouldBlock) => match file.try_lock_shared() {
+                Err(std::fs::TryLockError::WouldBlock) => Some(TurnProbe::Held),
+                _ => None,
+            },
+            Err(std::fs::TryLockError::Error(_)) => None,
+        })
+        .unwrap_or(TurnProbe::Unknown)
+    }
+
+    /// Whether a turn holds the lock; `None` when that can't be told. Checks share the lock, so
+    /// two at the same moment don't take each other for a running turn.
+    fn turn_held(&self, id: &str) -> Option<bool> {
+        self.try_turn_file(id, |file| match file.try_lock_shared() {
+            Ok(()) => Some(false),
+            Err(std::fs::TryLockError::WouldBlock) => Some(true),
+            Err(std::fs::TryLockError::Error(_)) => None,
+        })
+    }
+
+    /// Asks `ask` about the turn lock's file, a few times while it has no answer.
+    fn try_turn_file<T>(&self, id: &str, ask: impl Fn(fs::File) -> Option<T>) -> Option<T> {
         let path = self.turn_lock_path(id);
         for attempt in 0..5 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let Ok(file) = OpenOptions::new().create(true).truncate(false).write(true).open(&path) else {
-                continue;
-            };
-            match file.try_lock() {
-                Ok(()) => return TurnProbe::Free(TurnLock { file }),
-                Err(std::fs::TryLockError::WouldBlock) => return TurnProbe::Held,
-                Err(std::fs::TryLockError::Error(_)) => continue,
+            let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path);
+            if let Some(answer) = file.ok().and_then(&ask) {
+                return Some(answer);
             }
         }
-        TurnProbe::Unknown
+        None
     }
 
     /// Whether some process is running this conversation's AIs. (A process that holds the lock
@@ -426,7 +446,7 @@ impl Store {
     /// really held counts: an error while checking doesn't make the conversation look busy.
     pub fn turn_locked(&self, id: &str) -> bool {
         // No lock file yet means no turn has ever run (and the probe doesn't create one).
-        valid_id(id) && self.turn_lock_path(id).exists() && matches!(self.probe_turn_lock(id), TurnProbe::Held)
+        valid_id(id) && self.turn_lock_path(id).exists() && self.turn_held(id) == Some(true)
     }
 
     /// Like `turn_locked`, but a failed probe is `None` rather than "free", for callers that must
@@ -440,11 +460,7 @@ impl Store {
             Ok(false) => return Some(false),
             Err(_) => return None,
         }
-        match self.probe_turn_lock(id) {
-            TurnProbe::Held => Some(true),
-            TurnProbe::Free(_) => Some(false),
-            TurnProbe::Unknown => None,
-        }
+        self.turn_held(id)
     }
 
     /// Asks whichever process is running this conversation's AIs to stop them (see `take_stop_request`).
@@ -818,7 +834,7 @@ impl Store {
         // long-lived profile into the per-process open-file limit (256 for a macOS app), and the
         // failed opens then read as running conversations on every retry.
         for id in &unique {
-            if !matches!(self.probe_turn_lock(id), TurnProbe::Free(_)) {
+            if self.turn_held(id) != Some(false) {
                 return Err(BUSY.into());
             }
         }
@@ -2082,6 +2098,34 @@ mod tests {
         drop(lock);
         assert!(!b.turn_locked(&c.id));
         assert!(b.try_turn_lock(&c.id).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checks_at_the_same_moment_do_not_take_each_other_for_a_turn() {
+        let (store, dir) = temp_store();
+        let store = std::sync::Arc::new(store);
+        let id = store.create("x").unwrap().id;
+        drop(store.try_turn_lock(&id).expect("free at first"));
+        let checks: Vec<_> = (0..4)
+            .map(|_| {
+                let (store, id) = (store.clone(), id.clone());
+                std::thread::spawn(move || (0..500).filter(|_| store.turn_locked(&id) || store.turn_lock_state(&id) == Some(true)).count())
+            })
+            .collect();
+        let wrong: usize = checks.into_iter().map(|check| check.join().unwrap()).sum();
+        assert_eq!(wrong, 0, "no turn was running");
+
+        // A turn that starts during a check waits for it, instead of finding "another turn".
+        let check = OpenOptions::new().write(true).open(store.turn_lock_path(&id)).unwrap();
+        check.lock_shared().unwrap();
+        assert!(matches!(store.probe_turn_lock(&id), TurnProbe::Unknown), "a check is no turn");
+        assert!(!store.turn_locked(&id));
+        drop(check);
+        let turn = store.try_turn_lock(&id).expect("free once the check is over");
+        assert!(matches!(store.probe_turn_lock(&id), TurnProbe::Held));
+        assert_eq!(store.turn_lock_state(&id), Some(true));
+        drop(turn);
         fs::remove_dir_all(dir).unwrap();
     }
 
