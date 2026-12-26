@@ -5,7 +5,7 @@
 - **A night-shift job goes on when the cloud AIs run out.** A local AI takes the job over in the same copy, with what is already done. A local model you ranked under local AI preferences is switched on for it if it is off.
 - **When no AI can work, the job waits.** The wait does not count as the job's time or as a failed try. Before, such a job was given up after a few reminders.
 - **Fixed: a review by an AI that stepped in for the one asked was ignored.** It counts now, except from the AI that did the work. If the reviewer has run out, another AI is asked at once.
-- The report and the job list say which AIs worked on a job.
+- The report and the job list say which AIs worked on a job. One that only answered PASS is not named.
 - **Discuss rereads far less.** The note that says which round it is stood in front of the whole conversation, so an AI had to read everything anew for each answer. It now stands behind it. In a scripted long discussion, the text read anew over 11 answers went from 443,552 to 36,695 bytes (92% less), and in a new one from 96,140 to 36,126 (62% less). What that saves depends on the provider: it helps where repeated text costs less, and a local model starts its answer sooner. Plain messages and missions have one round and were not affected.
 
 ## 0.5.0

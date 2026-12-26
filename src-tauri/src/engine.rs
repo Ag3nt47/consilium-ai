@@ -996,7 +996,8 @@ impl Engine {
     /// Whether an agent can answer right now: known, installed, and not benched / out of quota.
     pub fn is_available(&self, agent_id: &str) -> bool {
         let Some(a) = crate::agents::by_id(agent_id) else { return false };
-        crate::agents::installed(a) && self.bench.until(agent_id, store::now_ms()).is_none()
+        // Asked of the host, as `automatic_members` does, so that both always agree.
+        (self.make_host)(self, &Pending::new("", vec![], 1)).installed(a) && self.bench.until(agent_id, store::now_ms()).is_none()
     }
 
     /// Strict readiness for unsolicited work. Unlike a direct user ask, an automatic round

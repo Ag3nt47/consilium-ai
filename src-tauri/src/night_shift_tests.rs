@@ -528,7 +528,9 @@ async fn a_local_ai_goes_on_with_the_job_when_the_cloud_ais_run_out() {
             // It gets half way, and its allowance ends with the next answer.
             "claude" if !folder.join("half.txt").exists() => { std::fs::write(folder.join("half.txt"), "half\n").unwrap(); "Half of it is there.".into() }
             "nightlocal" => {
-                if !folder.join("half.txt").exists() { return "PASS".into(); }
+                // It has nothing to add while a cloud AI still can.
+                let ran_out = format!("{} ran out of usage", crate::prompt::label("claude"));
+                if !events.iter().any(|event| event.text.contains(&ran_out)) { return "PASS".into(); }
                 std::fs::write(folder.join("page.html"), "whole\n").unwrap();
                 DONE.into()
             }
@@ -554,6 +556,15 @@ async fn a_local_ai_goes_on_with_the_job_when_the_cloud_ais_run_out() {
     assert!(git(&bench.project.0, &["show", &format!("{}:page.html", night_copy::branch(&id))]).is_ok());
     let note = bench.last_note();
     assert!(note.contains(&format!("by {} and {}", crate::prompt::label("claude"), crate::prompt::label("nightlocal"))), "{note}");
+}
+
+#[test]
+fn an_ai_that_only_passed_did_none_of_the_work() {
+    let said = |seq: u64, who: &str, text: &str| -> Event {
+        serde_json::from_value(serde_json::json!({ "id": format!("e{seq}"), "seq": seq, "ts": 0, "conversation": "c", "sender": who, "kind": "message", "text": text })).unwrap()
+    };
+    let events = [said(1, "human", "Make a page"), said(2, "gpt", "PASS"), said(3, "claude", "Half of it is there."), said(4, "gpt", "pass."), said(5, "claude", "Done.")];
+    assert_eq!(worked(&events), ["claude"]);
 }
 
 #[tokio::test]

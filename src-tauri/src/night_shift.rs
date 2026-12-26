@@ -470,6 +470,16 @@ fn says_checks_passed(checks: &str) -> bool {
 #[derive(PartialEq)]
 enum Next { Wait, Done, Idle }
 
+/// The AIs that did some of the work, first come first. One that only passed did none of it.
+fn worked(events: &[Event]) -> Vec<String> {
+    let mut who: Vec<String> = Vec::new();
+    for event in events.iter().filter(|event| event.kind == "message") {
+        let idle = crate::prompt::is_idle(&event.text) || crate::prompt::is_pass(&event.text);
+        if !idle && agents::by_id(&event.sender).is_some() && !who.contains(&event.sender) { who.push(event.sender.clone()); }
+    }
+    who
+}
+
 impl Engine {
     /// Looks after the night shift for as long as Consilium runs.
     pub async fn night_shift(self: Arc<Self>) {
@@ -866,10 +876,7 @@ impl Engine {
             edit_job(&self.data, &job.id, |job| job.files = 0)?;
             return self.night_over(job, State::SetAside, Some("Nothing was changed. The conversation says why.".into()));
         }
-        let mut who: Vec<String> = Vec::new();
-        for event in events.iter().filter(|event| event.kind == "message" && !crate::prompt::is_idle(&event.text)) {
-            if agents::by_id(&event.sender).is_some() && !who.contains(&event.sender) { who.push(event.sender.clone()); }
-        }
+        let who = worked(events);
         let reviewer = self.night_reviewer(conversation, report.by.as_deref(), &who);
         edit_job(&self.data, &job.id, |job| {
             job.commit = Some(commit);
