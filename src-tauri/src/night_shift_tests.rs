@@ -23,17 +23,28 @@ type Script = dyn Fn(&str, &[Event], &Path) -> String + Send + Sync;
 struct Played {
     script: Arc<Script>,
     folder: PathBuf,
+    /// The models on this computer, best first.
+    locals: Vec<String>,
 }
+
+/// An answer that is the provider refusing because the allowance is used up.
+const LIMIT: &str = "You have hit your usage limit";
 
 impl council::Host for Played {
     fn ask(&self, agent: &'static Agent, _answer: u32, _rounds: u32, events: Vec<Event>, _cancel: CancellationToken) -> council::Reply {
         let text = (self.script)(agent.id, &events, &self.folder);
+        if text == LIMIT { return Box::pin(async move { Err(text) }); }
         Box::pin(async move { Ok(council::CompletedReply::from(AgentReply { text, usage: None, model: None })) })
     }
     fn event(&self, _event: &Event) {}
     fn thinking(&self, _agents: Vec<String>, _round: u32) {}
     fn installed(&self, _agent: &'static Agent) -> bool { true }
     fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> { None }
+    fn local_ai_priority(&self) -> Vec<String> { self.locals.clone() }
+    fn power_on_local(&self, id: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+        crate::localpower::test_power(id, true);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct Bench {
@@ -48,9 +59,22 @@ fn commands_allowed() -> Settings {
 }
 
 fn bench(script: impl Fn(&str, &[Event], &Path) -> String + Send + Sync + 'static) -> Bench {
+    bench_of(r#"{"members":["claude","gpt"]}"#, script)
+}
+
+/// A council that also has a model on this computer, ranked to take over.
+fn bench_with_local(local: &str, script: impl Fn(&str, &[Event], &Path) -> String + Send + Sync + 'static) -> Bench {
+    crate::customai::test_member(crate::customai::CustomAi {
+        id: local.into(), name: local.into(), base_url: "http://127.0.0.1:18080/v1".into(), model: "test".into(), local: true, host: None, launcher: None,
+    });
+    crate::localpower::test_power(local, true);
+    bench_of(&format!(r#"{{"members":["{local}","claude","gpt"],"local_ai_favorite":"{local}"}}"#), script)
+}
+
+fn bench_of(council: &str, script: impl Fn(&str, &[Event], &Path) -> String + Send + Sync + 'static) -> Bench {
     let data = Folder(std::env::temp_dir().join(format!("consilium-shift-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&data.0).unwrap();
-    std::fs::write(data.0.join("council.json"), r#"{"members":["claude","gpt"]}"#).unwrap();
+    std::fs::write(data.0.join("council.json"), council).unwrap();
     let project = project();
     std::fs::create_dir_all(project.0.join(".consilium")).unwrap();
     // A check of its own, so that a test never depends on what is installed.
@@ -67,7 +91,7 @@ fn bench(script: impl Fn(&str, &[Event], &Path) -> String + Send + Sync + 'stati
 fn open(data: &Folder, script: Arc<Script>) -> Arc<Engine> {
     Arc::new(Engine::open(&data.0, Arc::new(Quiet), Box::new(|task| { tokio::spawn(task); })).unwrap().with_host(Box::new(move |engine, pending| {
         let folder = engine.store.meta(&pending.conversation).ok().and_then(|meta| meta.workspace).map(PathBuf::from).unwrap_or_default();
-        Arc::new(Played { script: script.clone(), folder })
+        Arc::new(Played { script: script.clone(), folder, locals: engine.config.get().local_ai_priority() })
     })))
 }
 
@@ -494,4 +518,102 @@ fn a_verdict_is_read_only_where_one_is_given() {
     assert_eq!(verdict("```\nREVIEW: pass\n```"), None, "a quoted example");
     assert_eq!((verdict("REVIEW: pass or fix"), verdict("REVIEW: pass/fix")), (None, None), "the question repeated");
     assert_eq!(verdict("I will review it."), None);
+}
+
+#[tokio::test]
+async fn a_local_ai_goes_on_with_the_job_when_the_cloud_ais_run_out() {
+    let bench = bench_with_local("nightlocal", |who, events, folder| {
+        if asked_to_review(events) { return "REVIEW: pass".into(); }
+        match who {
+            // It gets half way, and its allowance ends with the next answer.
+            "claude" if !folder.join("half.txt").exists() => { std::fs::write(folder.join("half.txt"), "half\n").unwrap(); "Half of it is there.".into() }
+            "nightlocal" => {
+                if !folder.join("half.txt").exists() { return "PASS".into(); }
+                std::fs::write(folder.join("page.html"), "whole\n").unwrap();
+                DONE.into()
+            }
+            _ => LIMIT.into(),
+        }
+    });
+    let id = bench.add("Make a page");
+    bench.begin();
+    // Six quiet minutes pass at once.
+    let started = std::time::Instant::now();
+    while bench.shift().ended.is_none() {
+        assert!(started.elapsed() < PATIENCE, "{:#?}", bench.jobs());
+        let conversation = bench.jobs()[0].conversation.clone();
+        if let Some(id) = &conversation { bench.engine.auto_continue(id); }
+        let busy = conversation.as_deref().is_some_and(|id| bench.engine.busy(id) || mission::is_checking(id));
+        bench.engine.night_step(now_ms() + if busy { 0 } else { QUIET }).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let job = bench.jobs().remove(0);
+    assert_eq!((job.state, job.tries, job.files), (State::Ready, 0, 2), "one try, with what the first AI had done: {job:#?}");
+    assert_eq!((job.by.as_deref(), job.who), (Some("nightlocal"), vec!["claude".to_owned(), "nightlocal".into()]));
+    assert!(job.review.is_none() && job.why.as_deref() == Some("No second AI reviewed it."), "its own word is no review");
+    assert!(git(&bench.project.0, &["show", &format!("{}:page.html", night_copy::branch(&id))]).is_ok());
+    let note = bench.last_note();
+    assert!(note.contains(&format!("by {} and {}", crate::prompt::label("claude"), crate::prompt::label("nightlocal"))), "{note}");
+}
+
+#[tokio::test]
+async fn a_job_waits_while_no_ai_can_work_and_goes_on_when_one_can() {
+    let out = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let used_up = out.clone();
+    let bench = bench(move |who, events, folder| if used_up.load(std::sync::atomic::Ordering::SeqCst) { LIMIT.into() } else { good(who, events, folder) });
+    bench.add("Make a page");
+    bench.begin();
+    bench.engine.night_step(now_ms()).unwrap();
+    let conversation = bench.jobs()[0].conversation.clone().unwrap();
+    let ran_out = || ["claude", "gpt"].iter().all(|id| bench.engine.bench.until(id, now_ms()).is_some()) && !bench.engine.busy(&conversation);
+    let started = std::time::Instant::now();
+    while !ran_out() {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Longer than a job may take, looked at many times.
+    let begun = now_ms();
+    for look in 0..40 { bench.engine.night_step(begun + look * QUIET).unwrap(); }
+    let job = bench.jobs().remove(0);
+    assert_eq!((job.state, job.tries, job.nudges, job.idle_since), (State::Working, 0, 0, Some(begun)), "{job:#?}");
+    assert_eq!(bench.engine.night_view(None).unwrap().waiting_for.as_deref(), Some(NOBODY));
+
+    out.store(false, std::sync::atomic::Ordering::SeqCst);
+    for id in ["claude", "gpt"] { bench.engine.bench.clear(id); }
+    let later = begun + 40 * QUIET;
+    bench.engine.night_step(later).unwrap();
+    let job = bench.jobs().remove(0);
+    assert!(job.idle_since.is_none() && later - job.started.unwrap() < MINUTE, "the wait is not the job's time: {job:#?}");
+    bench.to_the_end().await;
+    let job = bench.jobs().remove(0);
+    assert_eq!((job.state, job.tries), (State::Ready, 0), "{job:#?}");
+}
+
+#[tokio::test]
+async fn the_review_of_an_ai_that_took_the_reviewers_turn_counts() {
+    let bench = bench_of(r#"{"members":["claude","gpt","gemini"]}"#, |who, events, folder| {
+        if asked_to_review(events) { return if who == "gpt" { LIMIT.into() } else { "REVIEW: pass".into() }; }
+        good(who, events, folder)
+    });
+    bench.add("Make a page");
+    bench.begin();
+    bench.to_the_end().await;
+    let job = bench.jobs().remove(0);
+    assert_eq!((job.state, job.by.as_deref(), job.review.map(|review| review.by).as_deref()), (State::Ready, Some("claude"), Some("gemini")));
+}
+
+#[tokio::test]
+async fn a_ranked_model_that_is_off_is_switched_on_for_the_night() {
+    let bench = bench_with_local("nightasleep", |who, events, folder| {
+        if who != "nightasleep" { return LIMIT.into(); }
+        good("claude", events, folder)
+    });
+    crate::localpower::test_power("nightasleep", false);
+    for id in ["claude", "gpt"] { bench.engine.bench.bench(id, now_ms() + 60 * MINUTE, true); }
+    bench.add("Make a page");
+    bench.begin();
+    bench.to_the_end().await;
+    let job = bench.jobs().remove(0);
+    assert_eq!((job.state, job.by.as_deref()), (State::Ready, Some("nightasleep")), "{job:#?}");
+    assert!(!crate::localpower::is_powered_off("nightasleep"));
 }

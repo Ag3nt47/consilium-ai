@@ -96,6 +96,21 @@ fn with_power<R>(f: impl FnOnce(&mut Power) -> R) -> R {
     with_power_in(&POWER, f)
 }
 
+/// Marks a test's made-up model as on, as if the person ran its server themselves, or as off.
+#[cfg(test)]
+pub(crate) fn test_power(id: &str, on: bool) {
+    with_power(|power| {
+        let key = format!("test:{id}");
+        if on {
+            power.servers.insert(key.clone(), Server { child: None, _registered: None, users: vec![id.into()] });
+            power.members.insert(id.into(), key);
+        } else {
+            power.members.remove(id);
+            power.servers.remove(&key);
+        }
+    });
+}
+
 fn with_power_in<R>(lock: &Mutex<Option<Power>>, f: impl FnOnce(&mut Power) -> R) -> R {
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let power = guard.get_or_insert_with(Power::default);

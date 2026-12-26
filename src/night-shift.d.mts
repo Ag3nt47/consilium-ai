@@ -28,6 +28,8 @@ export interface NightJob {
   conversation: string | null;
   copy: string | null;
   review: { by: string; passed: boolean; said: string } | null;
+  /** The AIs that worked on it, in the order they began. */
+  who?: string[];
   why: string | null;
   files: number;
   checks: string | null;

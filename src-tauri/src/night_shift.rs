@@ -49,6 +49,8 @@ const TITLE: usize = 160;
 const DETAIL: usize = 1_200;
 const TITLE_START: &str = "Night shift: ";
 const REVIEW: &str = "Night shift review";
+const GOES_ON: &str = "The night shift goes on with this job. Look at what is already done here, then finish it.";
+const NOBODY: &str = "No AI can work just now. The night shift goes on when one can.";
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -158,6 +160,15 @@ pub struct Job {
     pub review_from: u64,
     #[serde(default)]
     pub reviewer: Option<String>,
+    /// The AI that said it was done, whose own word is no review.
+    #[serde(default)]
+    pub by: Option<String>,
+    /// The AIs that worked on it, in the order they began.
+    #[serde(default)]
+    pub who: Vec<String>,
+    /// Since when no AI could work on it. That time does not count as the job's.
+    #[serde(default)]
+    pub idle_since: Option<u64>,
     #[serde(default)]
     pub review: Option<Review>,
     /// What went wrong, or what it waits for.
@@ -415,7 +426,7 @@ fn new_job(project: &str, title: &str, detail: &str, done_when: Vec<String>, sou
         done_when: done_when.iter().map(|text| short(text, 300)).filter(|text| !text.is_empty()).take(12).collect(),
         project: project.to_owned(), source, key: None, list_file: None, state: State::Waiting, added: now_ms(), started: None, ended: None,
         tries: 0, nudges: 0, conversation: None, mission: None, copy: None, base: None, commit: None, review_from: 0, reviewer: None,
-        review: None, why: None, files: 0, names: vec![], checks: None, tokens: 0, seen: vec![],
+        by: None, who: vec![], idle_since: None, review: None, why: None, files: 0, names: vec![], checks: None, tokens: 0, seen: vec![],
     }
 }
 
@@ -457,7 +468,7 @@ fn says_checks_passed(checks: &str) -> bool {
 
 /// What to do about the job at work, worked out from what is there.
 #[derive(PartialEq)]
-enum Next { Wait, Done }
+enum Next { Wait, Done, Idle }
 
 impl Engine {
     /// Looks after the night shift for as long as Consilium runs.
@@ -497,7 +508,7 @@ impl Engine {
             return self.night_end("You pressed Stop all.");
         }
         let at_work: Vec<String> = all.jobs.iter().filter(|job| job.state.at_work()).map(|job| job.id.clone()).collect();
-        let (mut moved, mut trouble) = (false, None);
+        let (mut moved, mut idle, mut trouble) = (false, false, None);
         for id in &at_work {
             // Read again for each: the one before may have ended the shift or used up its limits.
             let all = load(&self.data)?;
@@ -505,7 +516,7 @@ impl Engine {
             let Some(job) = all.jobs.iter().find(|job| &job.id == id && job.state.at_work()).cloned() else { continue };
             // Trouble with one job must not keep the others from being looked after.
             match self.night_tend(&all, &shift, job, now) {
-                Ok(next) => moved |= next == Next::Done,
+                Ok(next) => { moved |= next == Next::Done; idle |= next == Next::Idle; }
                 Err(why) => trouble = Some(why),
             }
         }
@@ -516,7 +527,8 @@ impl Engine {
         let all = load(&self.data)?;
         let Some(shift) = all.shift.clone().filter(|shift| shift.ended.is_none()) else { return Ok(()) };
         if others {
-            set_waiting(None);
+            set_waiting(idle.then(|| NOBODY.to_owned()));
+            if idle { return Ok(()); }
             // The next one starts at the next look.
             if moved || at_work.len() >= all.settings.abreast as usize { return Ok(()); }
         }
@@ -525,7 +537,7 @@ impl Engine {
             let Some(conversation) = &job.conversation else { continue };
             if !self.busy(conversation) && !self.night_waits_for_person(conversation, now) {
                 auto_run::set(self.store.dir(), conversation, all.settings.commands)?;
-                edit_job(&self.data, &job.id, |job| { job.state = State::Working; job.why = None; job.nudges = 0; job.started = Some(now); })?;
+                edit_job(&self.data, &job.id, |job| { job.state = State::Working; job.why = None; job.nudges = 0; job.idle_since = None; job.started = Some(now); })?;
                 return Ok(());
             }
         }
@@ -547,8 +559,8 @@ impl Engine {
             return Ok(());
         }
         if self.night_members(all.home.as_deref().unwrap_or_default()).is_empty() {
-            // Usage limits end and programs start: no reason to give up on a job.
-            set_waiting(Some("No AI is ready to work just now. The next job starts when one is.".into()));
+            set_waiting(Some(NOBODY.to_owned()));
+            if let Some(home) = &all.home { self.night_wake(home); }
             return Ok(());
         }
         set_waiting(None);
@@ -670,7 +682,7 @@ impl Engine {
                 job.copy = folder.or_else(|| Some(copy.to_string_lossy().into_owned()));
                 job.base = Some(base);
                 job.started = Some(now);
-                job.nudges = 0;
+                (job.nudges, job.idle_since) = (0, None);
             })?;
             Ok::<_, String>(conversation)
         })();
@@ -691,7 +703,7 @@ impl Engine {
         self.let_go(conversation);
         if let Some(open) = mission::active(&self.data, conversation) {
             edit_job(&self.data, id, |job| job.mission = Some(open.id))?;
-            return self.night_ask(conversation, "The night shift goes on with this job. Look at what is already done here, then finish it.");
+            return self.night_ask(conversation, GOES_ON);
         }
         // An AI the person switched off where they set this up stays off here.
         if let Some(home) = &all.home {
@@ -711,8 +723,27 @@ impl Engine {
         self.hand_back(conversation, text, vec![who]).map(|_| ())
     }
 
+    /// Who can work now: the cloud AIs first, then the models on this computer, best first.
     fn night_members(&self, conversation: &str) -> Vec<String> {
-        self.automatic_members(conversation, &self.config.get().members)
+        let config = self.config.get();
+        let priority = config.local_ai_priority();
+        let mut ready = self.automatic_members(conversation, &config.members);
+        ready.sort_by_key(|id| agents::is_local_id(id).then(|| crate::task_balance::local_rank(&priority, id)));
+        ready
+    }
+
+    /// Nobody can work: a model on this computer that the person ranked for this is switched on.
+    fn night_wake(self: &Arc<Self>, conversation: &str) {
+        if self.busy(conversation) || self.held(conversation) { return; }
+        let woken = self.store.load(conversation).and_then(|events| self.wake_ranked_local(conversation, &events, true));
+        if let Err(why) = woken { eprintln!("night shift: {why}"); }
+    }
+
+    /// Somebody other than the AI that says it is done, and rather one that did none of the work.
+    fn night_reviewer(&self, conversation: &str, by: Option<&str>, who: &[String]) -> Option<String> {
+        let mut others = self.night_members(conversation);
+        others.retain(|id| Some(id.as_str()) != by);
+        others.iter().find(|id| !who.contains(id)).or(others.first()).cloned()
     }
 
     fn night_tend(self: &Arc<Self>, all: &Saved, shift: &Shift, job: Job, now: u64) -> Result<Next, String> {
@@ -740,6 +771,26 @@ impl Engine {
         }
         if shift.tokens + used.saturating_sub(job.tokens) >= all.settings.tokens {
             return self.night_end("It used the tokens you allowed. The job it was on goes on next time.").map(|_| Next::Done);
+        }
+        // Usage limits end and programs start: no reason to give up on a job, or to count it as tried.
+        if !self.busy(&conversation) && self.night_members(&conversation).is_empty() {
+            if job.idle_since.is_none() {
+                edit_job(&self.data, &id, |job| job.idle_since = Some(now))?;
+            }
+            self.night_wake(&conversation);
+            return Ok(Next::Idle);
+        }
+        if let Some(since) = job.idle_since {
+            edit_job(&self.data, &id, |job| {
+                job.idle_since = None;
+                job.started = job.started.map(|started| (started + now.saturating_sub(since)).min(now));
+            })?;
+            // Whoever was asked last had no allowance left, so somebody is asked now.
+            if !self.busy(&conversation) && job.state == State::Working && mission::active(&self.data, &conversation).is_some()
+                && !self.night_waits_for_person(&conversation, now) {
+                self.night_ask(&conversation, GOES_ON)?;
+            }
+            return Ok(Next::Wait);
         }
         if now.saturating_sub(job.started.unwrap_or(now)) >= u64::from(all.settings.minutes) * MINUTE {
             return self.night_fail(&job, &format!("It took longer than the {} minutes you allow one job.", all.settings.minutes), false).map(|_| Next::Done);
@@ -815,11 +866,11 @@ impl Engine {
             edit_job(&self.data, &job.id, |job| job.files = 0)?;
             return self.night_over(job, State::SetAside, Some("Nothing was changed. The conversation says why.".into()));
         }
-        let by = report.by.clone().unwrap_or_default();
-        let members = self.night_members(conversation);
-        // Not the one that claimed it, and rather one that did none of the work.
-        let wrote = |id: &String| events.iter().any(|event| &event.sender == id && event.kind == "message" && !crate::prompt::is_idle(&event.text));
-        let reviewer = members.iter().find(|id| **id != by && !wrote(id)).or_else(|| members.iter().find(|id| **id != by)).cloned();
+        let mut who: Vec<String> = Vec::new();
+        for event in events.iter().filter(|event| event.kind == "message" && !crate::prompt::is_idle(&event.text)) {
+            if agents::by_id(&event.sender).is_some() && !who.contains(&event.sender) { who.push(event.sender.clone()); }
+        }
+        let reviewer = self.night_reviewer(conversation, report.by.as_deref(), &who);
         edit_job(&self.data, &job.id, |job| {
             job.commit = Some(commit);
             job.files = files;
@@ -827,6 +878,7 @@ impl Engine {
             job.checks = Some(report.checks);
             job.review_from = self.store.last_seq(conversation);
             job.reviewer = reviewer.clone();
+            (job.by, job.who) = (report.by, who);
             job.review = None;
             job.nudges = 0;
             job.state = State::Reviewing;
@@ -850,22 +902,29 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
         let (Some(commit), Some(conversation)) = (job.commit.as_deref(), job.conversation.as_deref()) else {
             return self.night_fail(job, "Its finished work could not be found.", true).map(|_| Next::Done);
         };
-        let said = job.reviewer.as_ref().and_then(|reviewer| {
-            events.iter().rev().filter(|event| event.seq > job.review_from && &event.sender == reviewer && event.kind == "message").find_map(|event| verdict(&event.text))
-        });
+        // Another AI may have taken the reviewer's turn. Only the one whose work it is does not count.
+        let said = events.iter().rev()
+            .filter(|event| event.seq > job.review_from && event.kind == "message" && Some(&event.sender) != job.by.as_ref() && agents::by_id(&event.sender).is_some())
+            .find_map(|event| verdict(&event.text).map(|(passed, said)| Review { by: event.sender.clone(), passed, said }));
         if said.is_none() && job.reviewer.is_some() {
-            if !quiet {
+            // Not waited for when the AI asked has run out since.
+            let gone = job.reviewer.as_ref().is_some_and(|reviewer| !self.night_members(conversation).contains(reviewer));
+            if !quiet && !gone {
                 return Ok(Next::Wait);
             }
             if job.nudges == 0 {
-                edit_job(&self.data, &job.id, |job| job.nudges += 1)?;
-                self.night_ask_review(conversation, job.reviewer.as_deref().unwrap_or_default(), &job.title, job.base.as_deref().unwrap_or_default())?;
+                // The one asked first may have no allowance left.
+                let reviewer = self.night_reviewer(conversation, job.by.as_deref(), &job.who);
+                edit_job(&self.data, &job.id, |job| { job.nudges += 1; job.reviewer = reviewer.clone(); })?;
+                if let Some(reviewer) = reviewer {
+                    self.night_ask_review(conversation, &reviewer, &job.title, job.base.as_deref().unwrap_or_default())?;
+                }
                 return Ok(Next::Wait);
             }
         }
         // Whatever a reviewer did to the files, what was checked is what is kept.
         night_copy::back_to(copy, commit)?;
-        let review = said.map(|(passed, said)| Review { by: job.reviewer.clone().unwrap_or_default(), passed, said });
+        let review = said;
         edit_job(&self.data, &job.id, |job| job.review = review.clone())?;
         if let Some(review) = review.as_ref().filter(|review| !review.passed) {
             return self.night_fail(job, &format!("The review by {} found: {}", crate::prompt::label(&review.by), review.said), false).map(|_| Next::Done);
@@ -1107,7 +1166,8 @@ fn report(shift: &Shift, jobs: &[Job]) -> String {
             text.push_str(&format!("\n- {}", job.title));
             if matches!(state, State::Ready | State::Merged) {
                 let review = job.review.as_ref().map_or("not reviewed by a second AI".into(), |review| format!("reviewed by {}", crate::prompt::label(&review.by)));
-                text.push_str(&format!(" ({} {}, checks: {}, {review}, branch `{}`)", job.files, if job.files == 1 { "file" } else { "files" }, job.checks.as_deref().unwrap_or("none"), night_copy::branch(&job.id)));
+                let who = if job.who.is_empty() { String::new() } else { format!(", by {}", job.who.iter().map(|id| crate::prompt::label(id)).collect::<Vec<_>>().join(" and ")) };
+                text.push_str(&format!(" ({} {}{who}, checks: {}, {review}, branch `{}`)", job.files, if job.files == 1 { "file" } else { "files" }, job.checks.as_deref().unwrap_or("none"), night_copy::branch(&job.id)));
             }
             if let Some(why) = &job.why {
                 text.push_str(&format!(": {}", short(why, 300)));

@@ -1517,9 +1517,19 @@ impl Engine {
             }
             _ => return Ok(false),
         }
+        self.wake_ranked_local(conv, &events, false)
+    }
+
+    /// Switches on the best local model of the person's ranking that is off, in a turn of its own
+    /// in `conv`. True when one is starting, or was tried a moment ago. A night shift the person
+    /// started asks for it whatever Auto-continue is set to.
+    pub(crate) fn wake_ranked_local(self: &Arc<Self>, conv: &str, events: &[Event], for_the_night: bool) -> Result<bool, String> {
+        let config = self.config.get();
+        let priority = config.local_ai_priority();
+        let now = store::now_ms();
         let probe = Pending::new(conv, vec![], 1);
         let host = (self.make_host)(self, &probe);
-        let blocked = council::policy_blocks(&events);
+        let blocked = council::policy_blocks(events);
         let mut deferred = false;
         let candidate = priority.iter().find(|id| {
             if !config.members.contains(id) || blocked.contains(*id)
@@ -1544,7 +1554,7 @@ impl Engine {
         let Some(lock) = self.store.try_turn_lock(conv) else { return Ok(false); };
         let through = events.last().map_or(0, |event| event.seq);
         let latest = self.config.get();
-        if self.store.last_seq(conv) != through || !latest.auto_continue || self.store.meta(conv).is_err()
+        if self.store.last_seq(conv) != through || !(latest.auto_continue || for_the_night) || self.store.meta(conv).is_err()
             || !latest.members.contains(id) || !latest.local_ai_priority().contains(id)
             || crate::switched::is_chat_off(self.store.dir(), conv, id) {
             return Ok(false);

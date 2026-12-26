@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A night-shift job goes on when the cloud AIs run out.** A local AI takes the job over in the same copy, with what is already done. A local model you ranked under local AI preferences is switched on for it if it is off.
+- **When no AI can work, the job waits.** The wait does not count as the job's time or as a failed try. Before, such a job was given up after a few reminders.
+- **Fixed: a review by an AI that stepped in for the one asked was ignored.** It counts now, except from the AI that did the work. If the reviewer has run out, another AI is asked at once.
+- The report and the job list say which AIs worked on a job.
+
 ## 0.5.0
 
 - **Night shift.** Give the council a list of jobs and leave. Each one is done in its own copy of the project, has to pass the project's checks, is reviewed by a second AI, and comes back as a branch for you to merge. In the morning there is a report. You choose the hours and the limits, and nothing starts before you allow commands in those copies. Nothing is pushed or published. See [the night shift](docs/NIGHT_SHIFT.md).
