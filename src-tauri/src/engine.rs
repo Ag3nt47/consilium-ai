@@ -3302,11 +3302,11 @@ impl council::Host for RealHost {
         };
         let mut system = if focused {
             crate::local_focus::system(
-                agent.id, answer, rounds, &ctx, focus.as_ref(), std::env::consts::OS,
+                agent.id, &ctx, focus.as_ref(), std::env::consts::OS,
                 crate::auto_run::is_on(self.store.dir(), conv),
             )
         } else {
-            prompt::system_with(agent.id, answer, rounds, &ctx, &guides)
+            prompt::system_with(agent.id, &ctx, &guides)
         };
         system.push_str(&crate::mission::guidance(&self.data, conv));
         // Small local contexts retain the start of the system prompt if it must be shortened.
@@ -3337,6 +3337,7 @@ impl council::Host for RealHost {
         // Values that change between turns go after the transcript (see prompt::with_live_status),
         // so the system prompt and transcript prefix stay cacheable from one turn to the next.
         let mut live = prompt::linked_computers_note(&ctx);
+        live.push_str(&prompt::discussion_round(agent.id, answer, rounds, &ctx));
         let specialist_generation = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message")
             .map(|event| event.id.clone());
         // A local model rereads all of this on every turn, so on the short instructions it is told
@@ -4654,6 +4655,104 @@ mod tests {
             let prepared = start.elapsed();
             future.await.unwrap();
             println!("read the conversation {loaded:?}, instructions {:?}, the rest until the answer {:?}", prepared - loaded, start.elapsed() - prepared);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Providers charge about a tenth for the beginning they have just read. So whatever changes
+    /// from one answer to the next, the round of a discussion included, stands behind the history.
+    #[tokio::test]
+    async fn the_history_an_ai_has_read_is_sent_the_same_again() {
+        let dir = std::env::temp_dir().join(format!("consilium-same-start-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Pager").unwrap().id;
+        const KEY: &str = "CONSILIUM_TEST_SAME_START_KEY";
+        std::env::set_var(KEY, "test");
+        for (id, local) in [("samestartcloud", false), ("samestartlocal", true)] {
+            let (base_url, sent) = scripted_local_model(vec!["Done."; 3]).await;
+            let agent: &'static agents::Agent = Box::leak(Box::new(agents::Agent {
+                id, name: id, company: "Test", kind: agents::Kind::CustomApi,
+                provider: Some(Box::leak(Box::new(crate::apiagent::Provider {
+                    base_url: Box::leak(base_url.into_boxed_str()), env_var: if local { "" } else { KEY }, key_page: "", prefer: &["qwen-test"], family: "", local,
+                }))),
+            }));
+            engine.store.append(&conv, "human", "message", vec![], "Why is the last page missing?").unwrap();
+            for round in 1..=3 {
+                engine.store.append(&conv, "gpt", "message", vec![], &format!("Finding {round}: the count is rounded down.")).unwrap();
+                let host = RealHost::new(&engine, &Pending::new(&conv, vec![id.into()], 3));
+                council::Host::ask(&host, agent, round, 3, engine.store.load(&conv).unwrap(), CancellationToken::new()).await.unwrap();
+            }
+            let sent = sent.lock().unwrap();
+            let part = |request: usize, at: usize| sent[request]["messages"][at]["content"].as_str().unwrap().to_owned();
+            for request in 1..3 {
+                assert_eq!(part(request, 0), part(0, 0), "{id}: the instructions changed between two answers");
+                let read = part(request - 1, 1);
+                let read = &read[..read.find(&format!("Finding {request}")).unwrap()];
+                assert!(part(request, 1).starts_with(read), "{id}: what was read before changed");
+                assert!(part(request, 1).contains(&format!("round {} of 3", request + 1)), "{id}: it still hears which round it is");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a cloud AI has to read anew at each step of one job. A provider that has just read the
+    /// same beginning charges about a tenth for it, so what counts is where two requests in a row
+    /// first differ. By hand:
+    ///
+    ///   cargo test --lib measure_what_a_cloud_ai_rereads -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measurement, not a check"]
+    async fn measure_what_a_cloud_ai_rereads_in_one_job() {
+        let dir = std::env::temp_dir().join(format!("consilium-reread-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"default_access":"own"}"#).unwrap();
+        let project = crate::restore::tests::project();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        const KEY: &str = "CONSILIUM_TEST_REREAD_KEY";
+        std::env::set_var(KEY, "test");
+        let (base_url, sent) = scripted_local_model(vec!["Done."; 400]).await;
+        let provider = Box::leak(Box::new(crate::apiagent::Provider {
+            base_url: Box::leak(base_url.into_boxed_str()), env_var: KEY, key_page: "", prefer: &["big-model"], family: "", local: false,
+        }));
+        let agent: &'static agents::Agent = Box::leak(Box::new(agents::Agent {
+            id: "reread", name: "reread", company: "Test", kind: agents::Kind::CustomApi, provider: Some(provider),
+        }));
+        const TALK: [&str; 6] = [
+            "The pager rounds the page count down, so the last page is lost.",
+            "Please also chart the build times once this works.",
+            "I read the file and changed one line.",
+            "What does the test say now?",
+            "The test passes; the count is right for 0, 1, 10 and 11 entries.",
+            "Go on with the next file, and hand the review to @gpt.",
+        ];
+        for (name, older, rounds) in [("a new chat", 0, 1), ("a new discussion", 0, 3), ("a long chat", 160, 1), ("a long discussion", 160, 3)] {
+            let conv = engine.store.create(name).unwrap().id;
+            engine.store.set_workspace(&conv, Some(&project.0.to_string_lossy())).unwrap();
+            engine.store.append(&conv, "human", "message", vec![], "Fix the off-by-one error in src/pager.rs so the last page is shown, then check the other lists").unwrap();
+            let say = |step: usize| {
+                let sender = ["gpt", "claude", "gpt", "human", "claude", "gpt"][step % 6];
+                engine.store.append(&conv, sender, "message", vec![], &format!("{step}. {}", TALK[step % 6].repeat(1 + step % 9))).unwrap();
+            };
+            (0..older).for_each(say);
+            sent.lock().unwrap().clear();
+            for step in 0..12 {
+                let host = RealHost::new(&engine, &Pending::new(&conv, vec![agent.id.into()], rounds));
+                council::Host::ask(&host, agent, 1 + step % rounds, rounds, engine.store.load(&conv).unwrap(), CancellationToken::new()).await.unwrap();
+                (0..3).for_each(|n| say(older + step as usize * 3 + n));
+            }
+            let requests: Vec<String> = sent.lock().unwrap().iter()
+                .map(|request| format!("{}\u{1}{}", request["messages"][0]["content"].as_str().unwrap(), request["messages"][1]["content"].as_str().unwrap())).collect();
+            let (mut all, mut anew) = (0, 0);
+            for (at, pair) in requests.windows(2).enumerate() {
+                let same = pair[0].bytes().zip(pair[1].bytes()).take_while(|(a, b)| a == b).count();
+                let system = pair[1].find('\u{1}').unwrap();
+                all += pair[1].len();
+                anew += pair[1].len() - same;
+                let from = pair[1].char_indices().map(|(i, _)| i).take_while(|i| *i + 60 <= same).last().unwrap_or(0);
+                let around: String = pair[1][from..].chars().take(120).collect();
+                println!("{name}, step {:>2}: {:>6} bytes, instructions {system:>6}, same start {same:>6}; differs at {:?}", at + 2, pair[1].len(), around);
+            }
+            println!("{name}: {all} bytes sent, {anew} read anew ({:.0}%), about {:.0} at full price\n", 100.0 * anew as f64 / all as f64, anew as f64 + 0.1 * (all - anew) as f64);
         }
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1037,12 +1037,12 @@ pub(crate) fn may_prepare_offline_update(local: bool, ctx: &Context) -> bool {
 
 /// The instructions with every feature explained in full, as the tests of their wording read them.
 #[cfg(test)]
-pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
-    system_with(me, round, rounds, ctx, &Guides::all())
+pub fn system(me: &str, ctx: &Context) -> String {
+    system_with(me, ctx, &Guides::all())
 }
 
 /// The instructions with only `guides` explained in full and a short list of the rest.
-pub fn system_with(me: &str, round: u32, rounds: u32, ctx: &Context, guides: &Guides) -> String {
+pub fn system_with(me: &str, ctx: &Context, guides: &Guides) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
@@ -1228,7 +1228,6 @@ someone explicitly @mentions you, or the 90-minute safety deadline expires. PR, 
 are rejected because the watcher cannot report them. Only `ci` waits are supported; never use `WAIT:` for a \
 release, PR, timer, reset, or any other event.",
     );
-    s.push_str(&discussion_round(me, round, rounds, ctx));
     s
 }
 
@@ -1999,8 +1998,8 @@ mod tests {
     fn the_system_prompt_is_stable_across_turns() {
         let members = vec!["claude".to_string(), "gpt".to_string()];
         let ctx = Context { members: &members, workspace: Some("/p"), access: Access::Unrestricted, memory: Some("m"), project_notes: None, read_attachments: false };
-        let first = system("claude", 1, 1, &ctx);
-        assert_eq!(first, system("claude", 1, 1, &ctx));
+        let first = system("claude", &ctx);
+        assert_eq!(first, system("claude", &ctx));
         assert!(!first.contains("LINKED COMPUTERS"));
         assert!(!first.contains("checked"));
     }
@@ -2087,12 +2086,12 @@ mod tests {
             project_notes: None,
             read_attachments: false,
         };
-        let without_read = system("claude", 1, 1, &ctx);
+        let without_read = system("claude", &ctx);
         assert!(without_read.contains("You have no tools of your own here"));
         assert!(!without_read.contains("Use the Read tool only"));
 
         ctx.read_attachments = true;
-        let with_read = system("claude", 1, 1, &ctx);
+        let with_read = system("claude", &ctx);
         assert!(with_read.contains("Use the Read tool only for exact paths named in attachment markers"));
         assert!(with_read.contains("ask the human to attach any additional files you need"));
         assert!(!with_read.contains("You have no tools of your own here"));
@@ -2157,8 +2156,8 @@ mod tests {
         for access in [Access::Chat, Access::Read, Access::Edit, Access::Own, Access::Unrestricted] {
             let workspace = (access != Access::Chat).then_some("/tmp/project");
             let ctx = Context { members: &members, workspace, access, memory: None, project_notes: None, read_attachments: false };
-            let full = system("claude", 1, 1, &ctx);
-            let plain = system_with("claude", 1, 1, &ctx, &said("Fix the off-by-one error in the pager"));
+            let full = system("claude", &ctx);
+            let plain = system_with("claude", &ctx, &said("Fix the off-by-one error in the pager"));
             println!("SIZE {access:?}: {} of {}", plain.len(), full.len());
             assert!(plain.len() * 100 < full.len() * 65, "{access:?}: {} of {}", plain.len(), full.len());
             for rule in ["REQUEST:", "[HUMAN_ONLY]", "never save passwords, keys or other secrets", "Do not retry that action", "REMEMBER:", "WAIT: ci", "Put slow commands"] {
@@ -2166,11 +2165,11 @@ mod tests {
             }
             assert_eq!(plain.contains("needs one exact request first"), full.contains("needs one exact request first"), "the install rule always stands");
             assert!(plain.contains("GUIDE: <name>") && !full.contains("GUIDE:"));
-            let cards = system_with("claude", 1, 1, &ctx, &said("Chart the last ten builds"));
+            let cards = system_with("claude", &ctx, &said("Chart the last ten builds"));
             assert!(cards.contains("`widget` fence") && cards.contains("GUIDE: 3d") && !cards.contains("lathe"));
-            let horse = system_with("claude", 1, 1, &ctx, &said("Make a 3D horse"));
+            let horse = system_with("claude", &ctx, &said("Make a 3D horse"));
             assert!(horse.contains("lathe") && horse.contains("GUIDE: film") && !horse.contains("Films: a `film` card"));
-            let film = system_with("claude", 1, 1, &ctx, &said("Make a short anime about a lighthouse"));
+            let film = system_with("claude", &ctx, &said("Make a short anime about a lighthouse"));
             assert!(film.contains("lathe") && film.contains("Films: a `film` card") && film.contains("see Films below") && !film.contains("GUIDE: film"));
         }
     }
@@ -2186,7 +2185,7 @@ mod tests {
             read_attachments: false,
             project_notes: None,
         };
-        let s = system("gemini", 1, 1, &ctx);
+        let s = system("gemini", &ctx);
         assert!(s.contains("Working rules across computers and tasks:"));
         assert!(s.contains("one field per line: Status:, Files:, Artifacts:, Tests:, Blocker:, Next:"));
         assert!(s.contains("Git worktrees:"));
@@ -2243,7 +2242,7 @@ mod tests {
             project_notes: None,
         };
         let skill = include_str!("../../docs/local-skills/kit-task-handoff.md");
-        let cloud = system("gpt", 1, 1, &ctx(Access::Unrestricted, Some("/tmp/consilium")));
+        let cloud = system("gpt", &ctx(Access::Unrestricted, Some("/tmp/consilium")));
         for field in [
             "HANDOFF #", "Workspace:", "Branch:", "Changed files:",
             "Completed work:", "Remaining steps:", "Next command:",
@@ -2255,7 +2254,7 @@ mod tests {
         }
         // A local AI gets the format only with a task it owns (RealHost::reserve_work).
         for (access, workspace) in [(Access::Read, Some("/tmp/consilium")), (Access::Chat, None)] {
-            let local = crate::local_focus::system("qwencoder", 1, 1, &ctx(access, workspace), None, "windows", true);
+            let local = crate::local_focus::system("qwencoder", &ctx(access, workspace), None, "windows", true);
             assert!(!local.contains("HANDOFF #"));
         }
     }
@@ -2271,7 +2270,7 @@ mod tests {
             read_attachments: false,
             project_notes: None,
         };
-        let s = system("gpt", 1, 1, &ctx);
+        let s = system("gpt", &ctx);
         assert!(s.contains("when you want the human to run a command"));
         assert!(!s.contains("Command boxes are only for an administrator command or when your own tools failed"));
     }
@@ -2882,10 +2881,10 @@ mod tests {
     fn system_prompt_names_members_and_round_rules() {
         let m = members(&["gpt", "claude", "gemini"]);
         let ctx = Context { members: &m, workspace: None, access: Access::Chat, memory: None, project_notes: None, read_attachments: false };
-        let s = system("gpt", 2, 3, &ctx);
+        assert!(discussion_round("gpt", 2, 3, &ctx).contains("round 2 of 3"));
+        let s = system("gpt", &ctx);
         assert!(s.contains("You are ChatGPT"));
         assert!(s.contains("Claude (@claude), Gemini (@gemini)"));
-        assert!(s.contains("round 2 of 3"));
         assert!(s.contains("WAIT: ci <commit SHA>") && s.contains("90-minute safety deadline"));
         assert!(s.contains("PR, superseded, and no-check commits") && s.contains("Only `ci` waits are supported"));
         assert!(s.contains("no tools of your own") && s.contains("command box"));
@@ -2896,14 +2895,14 @@ mod tests {
         // A single answer is told nothing about rounds. The word is looked for whole: the model
         // widget's "ground" field has the same letters.
         assert!(discussion_round("gpt", 1, 1, &ctx).is_empty());
-        assert!(!system("gpt", 1, 1, &ctx).contains(" round"));
+        assert!(!system("gpt", &ctx).contains(" round"));
         let m = members(&["gpt", "claude"]);
-        let two = system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Chat, memory: None, project_notes: None, read_attachments: false });
+        let two = system("gpt", &Context { members: &m, workspace: None, access: Access::Chat, memory: None, project_notes: None, read_attachments: false });
         assert!(two.contains("The other participants are: the Human, and Claude (@claude)."));
         assert!(two.contains("ADD_AI:") && two.contains("Gemini (@gemini)"), "lists AIs that can be added");
         assert!(two.contains("human, who must approve"), "participant additions require human approval");
         let all = members(&["gpt", "claude", "gemini", "grok", "deepseek"]);
-        let full = system("gpt", 1, 1, &Context { members: &all, workspace: None, access: Access::Chat, memory: None, project_notes: None, read_attachments: false });
+        let full = system("gpt", &Context { members: &all, workspace: None, access: Access::Chat, memory: None, project_notes: None, read_attachments: false });
         assert!(!full.contains("ADD_AI"), "no ADD_AI hint once every AI is a participant");
         assert!(full.contains("@mention them: they see it and answer"));
         assert!(full.contains("at the same time") && full.contains("[Consilium]"));
@@ -2912,7 +2911,7 @@ mod tests {
         assert_eq!(full.contains("empty, writable, non-password edit field"), std::env::consts::OS == "windows");
         let (local_system, _) = crate::apiagent::fit_to_window(&full, &"Older conversation. ".repeat(700), 4096);
         assert_eq!(local_system.contains("Auto-run cannot approve it."), crate::computer_control::AVAILABLE);
-        let with = system("gpt", 1, 1, &Context { members: &all, workspace: None, access: Access::Chat, memory: Some("- Use Tauri 2"), project_notes: Some("Run cargo test"), read_attachments: false });
+        let with = system("gpt", &Context { members: &all, workspace: None, access: Access::Chat, memory: Some("- Use Tauri 2"), project_notes: Some("Run cargo test"), read_attachments: false });
         assert!(with.contains("COUNCIL MEMORY") && with.contains("Use Tauri 2"));
         assert!(with.contains("PROJECT NOTES") && with.contains("Run cargo test"));
         assert!(with.contains("REMEMBER:"));
@@ -2929,22 +2928,22 @@ mod tests {
             read_attachments: false,
             project_notes: None,
         };
-        assert!(system("gpt", 3, 4, &ctx).contains("ADVERSARIAL REVIEW ROLE"));
+        assert!(discussion_round("gpt", 3, 4, &ctx).contains("ADVERSARIAL REVIEW ROLE"));
         assert!(
-            system("claude", 3, 4, &ctx).contains("ChatGPT is the designated adversarial reviewer")
+            discussion_round("claude", 3, 4, &ctx).contains("ChatGPT is the designated adversarial reviewer")
         );
-        assert!(system("claude", 4, 4, &ctx).contains("ADVERSARIAL REVIEW ROLE"));
-        assert!(!system("gpt", 2, 4, &ctx).contains("ADVERSARIAL REVIEW ROLE"));
+        assert!(discussion_round("claude", 4, 4, &ctx).contains("ADVERSARIAL REVIEW ROLE"));
+        assert!(!discussion_round("gpt", 2, 4, &ctx).contains("ADVERSARIAL REVIEW ROLE"));
     }
 
     #[test]
     fn system_prompt_describes_workspace_access() {
         let m = members(&["gpt"]);
-        let edit = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Edit, memory: None, project_notes: None, read_attachments: false });
+        let edit = system("gpt", &Context { members: &m, workspace: Some("/p"), access: Access::Edit, memory: None, project_notes: None, read_attachments: false });
         assert!(edit.contains("may read and edit") && edit.contains("/p"));
         assert!(edit.contains("full capacity"));
-        assert!(!system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Edit, memory: None, project_notes: None, read_attachments: false }).contains("full capacity"));
-        let read = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Read, memory: None, project_notes: None, read_attachments: false });
+        assert!(!system("gpt", &Context { members: &m, workspace: None, access: Access::Edit, memory: None, project_notes: None, read_attachments: false }).contains("full capacity"));
+        let read = system("gpt", &Context { members: &m, workspace: Some("/p"), access: Access::Read, memory: None, project_notes: None, read_attachments: false });
         assert!(read.contains("cannot change files"));
     }
 
@@ -2952,7 +2951,7 @@ mod tests {
     fn api_prompt_profile_omits_native_tool_inventory_and_install_protocol() {
         let m = members(&["deepseek"]);
         let api_access = agents::prompt_access(agents::Kind::DeepSeekApi, Access::Unrestricted);
-        let api = system("deepseek", 1, 1, &Context {
+        let api = system("deepseek", &Context {
             members: &m,
             workspace: Some("/project"),
             access: api_access,
@@ -3097,10 +3096,10 @@ mod tests {
     #[test]
     fn full_capacity_prompt_offers_tool_seeking() {
         let m = members(&["gpt"]);
-        let full = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Unrestricted, memory: None, project_notes: None, read_attachments: false });
+        let full = system("gpt", &Context { members: &m, workspace: Some("/p"), access: Access::Unrestricted, memory: None, project_notes: None, read_attachments: false });
         assert!(full.contains("seek out what you need") && full.contains("INSTALL_COMMAND_JSON"));
         assert!(full.contains("REQUEST: [HUMAN_ONLY] <question>"));
-        let edit = system("gpt", 1, 1, &Context { members: &m, workspace: Some("/p"), access: Access::Edit, memory: None, project_notes: None, read_attachments: false });
+        let edit = system("gpt", &Context { members: &m, workspace: Some("/p"), access: Access::Edit, memory: None, project_notes: None, read_attachments: false });
         assert!(!edit.contains("INSTALL_COMMAND_JSON"));
     }
 }
