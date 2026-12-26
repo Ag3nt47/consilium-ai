@@ -38,7 +38,8 @@ export function jobStatus(job) {
 /** What stands behind a finished job, in one line. */
 export function jobProof(job, nameOf) {
   if (!["ready", "merged", "reviewing"].includes(job.state) || !job.files) return "";
-  const parts = [`${job.files} ${job.files === 1 ? "file" : "files"} changed`, `checks: ${job.checks ?? "none"}`];
+  const by = job.who?.length ? ` by ${job.who.map(nameOf).join(" and ")}` : "";
+  const parts = [`${job.files} ${job.files === 1 ? "file" : "files"} changed${by}`, `checks: ${job.checks ?? "none"}`];
   if (job.state !== "reviewing") parts.push(job.review ? `reviewed by ${nameOf(job.review.by)}` : "not reviewed by a second AI");
   return parts.join("; ");
 }

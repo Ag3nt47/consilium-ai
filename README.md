@@ -89,6 +89,10 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
+### New in 0.5.1
+
+**Finished work is read for plain faults** before it counts as done, also in projects without tests: code that does not parse, missing pictures and pages, half-finished merges and parts an AI left out. **The night shift** goes on with a local AI when the cloud AIs run out, and waits when none can work. **Discuss** rereads far less text. Fixed: a night-shift job set to merge by itself could do so with none of the project's own checks run. The list is in [CHANGELOG.md](CHANGELOG.md).
+
 ### New in 0.5.0
 
 **Night shift** ([docs/NIGHT_SHIFT.md](docs/NIGHT_SHIFT.md)): give the council a list of jobs and leave. Each is done in its own copy of the project, checked, reviewed by a second AI and kept on a branch for you, with a report in the morning. It can also work through the project's own to-do list, look for one improvement it can measure, and pass on what it learned. Up to three jobs can run side by side, and you can read each one's changes, old beside new, before you merge. Nothing is pushed or published. Local AIs also hold more of a long conversation. The list is in [CHANGELOG.md](CHANGELOG.md).

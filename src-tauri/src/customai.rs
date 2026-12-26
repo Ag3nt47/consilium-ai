@@ -113,7 +113,22 @@ pub fn list() -> Vec<&'static Agent> {
 }
 
 pub fn by_id(id: &str) -> Option<&'static Agent> {
-    LIST.read().unwrap().iter().copied().find(|a| a.id == id)
+    let found = LIST.read().unwrap().iter().copied().find(|a| a.id == id);
+    #[cfg(test)]
+    let found = found.or_else(|| KNOWN_BY_ID.read().unwrap().iter().copied().find(|a| a.id == id));
+    found
+}
+
+/// Members a test's whole engine can find by id. They are in no list, so tests running at the same
+/// time do not meet them.
+#[cfg(test)]
+static KNOWN_BY_ID: RwLock<Vec<&'static Agent>> = RwLock::new(Vec::new());
+
+#[cfg(test)]
+pub fn test_member(c: CustomAi) -> &'static Agent {
+    let agent = leak(&c);
+    KNOWN_BY_ID.write().unwrap().push(agent);
+    agent
 }
 
 /// Builds an in-memory custom AI without adding it to the process-wide catalogue. Routing tests

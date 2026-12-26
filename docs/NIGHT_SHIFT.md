@@ -34,6 +34,8 @@ One job at a time is the default. With **Jobs at the same time** at two or three
 
 When finished jobs change the same files, the panel and the report say which. Merge one, then run the project's checks before merging the other. A merge that conflicts is refused, and your project stays as it was. If Consilium merges by itself, it merges only the first of the jobs that began from the same commit, and leaves the others to you.
 
+When the cloud AIs run out of their allowance, a job goes on with a local AI in the council, in the same copy. If you ranked local models under local AI preferences and all of them are off, the best one is switched on. If nobody can work, the job waits: that time does not count towards its minutes, and it is no failed try. Cloud AIs are asked first again as soon as they are back. A job finished by the only AI left has no second AI to review it, so it is never merged by itself.
+
 A council of only local AIs does one job at a time, and after a job was set aside no second one starts until one has passed.
 
 ## What it learns

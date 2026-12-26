@@ -166,6 +166,9 @@ mod waiting;
 pub mod wallpaper;
 mod practice;
 mod work_check;
+mod file_check;
+#[cfg(test)]
+mod file_check_tests;
 #[cfg(windows)]
 mod windows_taskbar;
 mod worktree;

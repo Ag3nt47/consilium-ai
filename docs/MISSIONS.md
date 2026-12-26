@@ -28,8 +28,10 @@ original work. A game or an app needs a project folder; a film or a model does n
    under the rules Auto-run always has.
 4. **“Done” is checked.** An AI claims the end with a proof for each condition: a command that
    succeeded in a command box, or a file. Consilium looks for each in its own records. It also looks
-   for tasks of this job still open and, with Auto-run on, runs the project's own checks. What is
-   missing is sent back. After three looks the mission ends and the report names what is missing.
+   for tasks of this job still open and, with Auto-run on, reads the changed files for plain faults
+   (a file that does not parse, a page that asks for a file nobody wrote) and runs the project's own
+   checks. What is missing is sent back. After three looks the mission ends and the report names
+   what is missing.
 5. **You get one report:** each condition with its proof, the files and commits, the checks, the
    commands, the time and the tokens. A condition with only the AI's word behind it says **Not
    checked**.

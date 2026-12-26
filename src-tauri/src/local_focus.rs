@@ -1708,7 +1708,7 @@ fn surveys(pipeline: &[Vec<String>], windows: bool) -> bool {
 /// reply works, and how to act through command boxes. A capability's instructions are added only
 /// when the current request is about it, so a small context window holds the request and not a
 /// manual.
-pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
+pub fn system(me: &str, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
@@ -1796,7 +1796,6 @@ REMEMBER:. One short sentence; never a password or key.",
     if let Some(memory) = ctx.memory {
         s.push_str(&format!("\n\nCOUNCIL MEMORY (notes kept across conversations; newest last):\n{memory}"));
     }
-    s.push_str(&prompt::discussion_round(me, round, rounds, ctx));
     s
 }
 
@@ -2471,7 +2470,7 @@ Shall I proceed with these changes?",
             read_attachments: false,
         };
         let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
-        let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
+        let s = system("qwen", &ctx, Some(&f), "linux", true);
         assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
         assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n with the actual file and line range"));
         assert!(!s.contains("fix-login") && !s.contains("path/to/file"));
@@ -2483,21 +2482,20 @@ Shall I proceed with these changes?",
         }
         // Small models reach for REQUEST: first when it is offered, so nothing they read offers it.
         assert!(!f.brief().contains("REQUEST:") && !Drift::Asking(1).correction().contains("REQUEST:"));
-        let full = prompt::system("qwen", 1, 1, &ctx);
+        let full = prompt::system("qwen", &ctx);
         assert!(s.chars().count() * 2 < full.chars().count(), "{} of {} characters", s.chars().count(), full.chars().count());
         assert!(s.chars().count() < 3_600, "{} characters", s.chars().count());
         // A capability's instructions come with a request about it.
-        let about = |task: &str| system("qwen", 1, 1, &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
+        let about = |task: &str| system("qwen", &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
         let diagram = about("Draw me a diagram of how the pager fits together");
         assert!(diagram.contains("Generative materials") && diagram.contains("```powershell box") && diagram.contains("clicks Run"));
         assert!(about("Prepare the offline update for Consilium").contains("npm run update:offline"));
         assert!(about("Show me a preview of docs/index.html beside the chat").contains("WORKSPACE: open"));
         assert!(about("From now on remember that we deploy on Fridays").contains("REMEMBER:"));
-        // Without a project folder there is nothing to act on, and a discussion keeps its round note.
+        // Without a project folder there is nothing to act on.
         let chat = Context { workspace: None, ..ctx };
-        let s = system("qwen", 2, 3, &chat, None, "linux", false);
+        let s = system("qwen", &chat, None, "linux", false);
         assert!(s.contains("You have no tools here") && !s.contains("WORKING ON THE PROJECT"));
-        assert!(s.contains("This is round 2 of 3"));
     }
     /// The request, then each command as a message from `qwen` with a report that it passed or
     /// failed with `output`.

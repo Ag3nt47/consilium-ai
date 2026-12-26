@@ -18,6 +18,7 @@ test("times survive the time field, and nonsense is refused", () => {
 test("work nobody reviewed is never shown as reviewed", () => {
   assert.match(jobProof(job("ready"), String), /not reviewed by a second AI/);
   assert.match(jobProof(job("ready", { review: { by: "gpt" } }), () => "ChatGPT"), /reviewed by ChatGPT/);
+  assert.match(jobProof(job("ready", { who: ["claude", "qwen"] }), (id) => id.toUpperCase()), /changed by CLAUDE and QWEN;/);
   assert.equal(jobProof(job("set_aside"), String), "");
 });
 
