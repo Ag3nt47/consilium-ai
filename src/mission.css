@@ -6,6 +6,12 @@
 .mission-panel form label { display: grid; gap: 4px; font-size: 13px; }
 .mission-panel form textarea { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; }
 .mission-panel form .btn { justify-self: start; }
+.mission-template { display: grid; gap: 8px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.mission-template p { margin: 0; }
+.mission-template .btn { justify-self: start; }
+.mission-template :is(input, select) { width: 100%; box-sizing: border-box; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; }
+.mission-template option { color: #111; }
+.mission-templates [aria-pressed="true"] { border-color: var(--accent); }
 .mission-notes { margin: 0; padding-left: 18px; }
 .mission-card { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; }
 .mission-card-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); }

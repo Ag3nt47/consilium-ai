@@ -3,6 +3,7 @@ import { api, onEvent, senderName, type AgentInfo } from "./api";
 import {
   conditionsOf, missionStatus, proofText, tookText, undoneText, undoQuestion, type Mission, type MissionReport,
 } from "./mission.mjs";
+import { ProjectTemplates } from "./ProjectTemplates";
 import "./mission.css";
 
 /** The open conversation's missions, read again when Consilium or the person writes there. */
@@ -124,6 +125,7 @@ export function MissionPanel({ conversation, missions, failed, agents, targets, 
           {!running && (
             <form onSubmit={(event) => { event.preventDefault(); void start(); }}>
               <p className="muted small">Give the council one job and leave it. It plans the work, shares it out, and comes back with one report that says what is proved and what is not.</p>
+              <ProjectTemplates folder={Boolean(workspace)} onFill={(goal, done) => { setGoal(goal); setConditions(done); }} />
               <label>What should be done?
                 <textarea rows={3} value={goal} maxLength={4000} onChange={(event) => setGoal(event.target.value)} placeholder="Build a landing page for the bakery and get it ready to publish" />
               </label>
