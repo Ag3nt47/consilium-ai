@@ -1445,8 +1445,8 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
 
 /// A newer build staged by `scripts/stage-update.sh`, if any; the window offers Update Now for it.
 #[tauri::command]
-fn update_available() -> Option<update::Staged> {
-    data_dir().and_then(|d| update::staged(&d))
+async fn update_available() -> Result<Option<update::Staged>, String> {
+    ui_request::blocking(|| Ok(data_dir().and_then(|d| update::staged(&d)))).await
 }
 
 /// Live state for the sidebar emblem while an installer downloads from GitHub.
@@ -1693,8 +1693,8 @@ fn release_check_requested() -> bool {
 
 /// Locally built candidates waiting to be published, or already published after reconnection.
 #[tauri::command]
-fn offline_update_status() -> offline_update::Status {
-    data_dir().map(|data| offline_update::status(&data)).unwrap_or_default()
+async fn offline_update_status() -> Result<offline_update::Status, String> {
+    ui_request::blocking(|| Ok(data_dir().map(|data| offline_update::status(&data)).unwrap_or_default())).await
 }
 
 /// Turns automatic install-and-restart on or off (Settings → Updates).
@@ -1728,9 +1728,8 @@ fn session_safety_restore(repo: Option<String>) -> Result<String, String> {
 
 /// A screen-only update staged by `scripts/stage-ui.mjs` for this engine; applies without a restart.
 #[tauri::command]
-fn ui_update_available() -> Option<liveui::StagedUi> {
-    let data = data_dir()?;
-    LIVE.get()?.staged(&data)
+async fn ui_update_available() -> Result<Option<liveui::StagedUi>, String> {
+    ui_request::blocking(|| Ok(data_dir().zip(LIVE.get()).and_then(|(data, live)| live.staged(&data)))).await
 }
 
 /// Makes the staged page live; the window then reloads itself and calls `ui_loaded`.
