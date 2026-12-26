@@ -336,7 +336,8 @@ async fn jobs_side_by_side_know_what_the_others_changed() {
     // Merging both by hand is stopped at the conflict, and leaves the project whole.
     bench.engine.night_job(&first, "merge").unwrap();
     assert!(bench.engine.night_job(&second, "merge").is_err());
-    assert_eq!(std::fs::read_to_string(bench.project.0.join("page.html")).unwrap(), "<h1>MISSION: First</h1>\n");
+    // Git on Windows writes its own line endings when it merges.
+    assert_eq!(std::fs::read_to_string(bench.project.0.join("page.html")).unwrap().trim_end(), "<h1>MISSION: First</h1>");
     assert_eq!(state(&bench, &second), State::Ready);
 }
 
