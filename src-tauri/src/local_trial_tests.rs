@@ -96,7 +96,8 @@ const JOBS: [Job; 6] = [
 ];
 
 /// The person's yes to a box that stays inside the folder of the trial.
-fn stays_inside(code: &str) -> bool {
+fn stays_inside(code: &str, dir: &Path) -> bool {
+    let code = code.replace(dir.to_str().unwrap(), "here");
     !code.contains("..") && !code.contains('~') && !code.contains("$HOME") && !code.split(|c: char| c.is_whitespace() || "'\"(=<>".contains(c)).any(|word| word.strip_prefix('/').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic())) && !word.starts_with("/dev/null"))
 }
 
@@ -149,7 +150,7 @@ async fn a_real_local_model_does_small_jobs() {
             if boxes.is_empty() { end = "said it was finished"; break }
             for (index, block) in crate::runcmd::fenced_blocks(&reply).iter().enumerate() {
                 if crate::runcmd::shell_for(&block.lang).is_none() { continue }
-                if !stays_inside(&block.code) { end = "a box named a path outside the folder"; continue }
+                if !stays_inside(&block.code, &dir) { end = "a box named a path outside the folder"; continue }
                 // In the app this one waits for a click; here the person says yes, and it is counted.
                 clicks += usize::from(!crate::runcmd::local_auto_runnable(block));
                 let outcome = crate::runcmd::run(block, &folder, &engine.data.join("run")).await.unwrap();
