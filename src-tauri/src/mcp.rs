@@ -1661,6 +1661,7 @@ pub(crate) fn run_unasked(engine: Arc<Engine>, event: &Event) {
     let (conversation, event_id) = (event.conversation.clone(), event.id.clone());
     tauri::async_runtime::spawn(async move {
         for index in calls {
+            if engine.held(&conversation) { return; }
             if let Err(error) = run_call(&engine, &conversation, &event_id, index).await {
                 eprintln!("consilium: auto-run skipped the tool call {event_id}#{index}: {error}");
             }
@@ -1737,6 +1738,7 @@ pub async fn mcp_call(state: tauri::State<'_, crate::AppState>, id: String, even
 /// The person clicked Run on a tool call.
 #[tauri::command]
 pub async fn run_mcp_call(state: tauri::State<'_, crate::AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+    state.engine.let_go(&id);
     run_call(&state.engine.clone(), &id, &event_id, index).await
 }
 

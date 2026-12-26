@@ -301,6 +301,8 @@ pub struct Sync {
     owner_approval: OnceLock<OwnerApproval>,
     owner_review: OnceLock<OwnerReview>,
     switch_changed: OnceLock<SwitchChanged>,
+    /// Stops a conversation here for a linked computer; says whether that was news.
+    stop_linked: OnceLock<StopLinked>,
     switch_member: OnceLock<SwitchMember>,
     switch_send: Mutex<()>,
     /// Per conversation: the human message the AIs here last started a turn of their own to react
@@ -386,6 +388,8 @@ pub fn set_workspace_notifier(
 
 /// Packet kind for "the human deleted this message". Older builds ignore it.
 const RETRACT_KIND: &str = "retract";
+/// "Stop all": stops every AI in one conversation. Sent as Consilium, so an older version ignores it.
+const STOP_KIND: &str = "stop_v1";
 /// Only explicit, locally journaled ordinary automatic approvals use this control frame.
 const AUTO_APPROVAL_KIND: &str = "auto_approval_v1";
 const AUTO_APPROVAL_REQUEST_KIND: &str = "auto_approval_request_v1";
@@ -736,6 +740,7 @@ type Wake = Box<dyn Fn(&str, &Event, &dyn Fn() -> bool) + Send + std::marker::Sy
 type OwnerApproval = Box<dyn Fn(&str, &[(String, usize)]) + Send + std::marker::Sync>;
 type OwnerReview = Box<dyn Fn(&str, &crate::cloud_review::Item) + Send + std::marker::Sync>;
 type SwitchChanged = Box<dyn Fn(&str, &str, bool) + Send + std::marker::Sync>;
+type StopLinked = Box<dyn Fn(&str) -> Result<bool, String> + Send + std::marker::Sync>;
 type SwitchMember = Box<dyn Fn(&str) -> bool + Send + std::marker::Sync>;
 type BoardChange = Box<dyn Fn() + Send + std::marker::Sync>;
 type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
@@ -774,6 +779,7 @@ impl Sync {
             owner_approval: OnceLock::new(),
             owner_review: OnceLock::new(),
             switch_changed: OnceLock::new(),
+            stop_linked: OnceLock::new(),
             switch_member: OnceLock::new(),
             switch_send: Mutex::new(()),
             reacted: Mutex::new(HashMap::new()),
@@ -1963,6 +1969,52 @@ impl Sync {
         let note = format!("Council: {agent_name} was {state_str} on {computer}.");
         let event = self.store.append_imported(&local_conv, crate::council::CONSILIUM, "system", vec![], &note, None, None)?;
         Ok(Some(event))
+    }
+
+    fn stop_packet(&self, conversation: &str) -> Option<Value> {
+        let (conversation, owner) = match self.origin(conversation) {
+            Some((owner, remote)) => (remote, Some(owner)),
+            None => {
+                let mirrors = self.mirrors.lock().unwrap();
+                if !(mirrors.backfilled.contains(conversation) || mirrors.shared_with.contains_key(conversation)) { return None; }
+                (conversation.to_string(), None)
+            }
+        };
+        Some(serde_json::json!({ "conversation": conversation, "owner": owner, "title": "", "id": uuid::Uuid::new_v4().to_string(),
+            "sender": crate::council::CONSILIUM, "kind": STOP_KIND, "text": "stop" }))
+    }
+
+    /// "Stop all" on a linked computer. Only ever stops: letting go takes the person's next message.
+    fn take_stop(&self, packet: &PeerPacket, shared: &Shared, computer: &str) -> Result<Option<Event>, String> {
+        if shared.sender != crate::council::CONSILIUM || self.mirrors.lock().unwrap().filed.contains(&packet.id) { return Ok(None); }
+        let (local, owned) = if let Some(owner) = &shared.owner {
+            if *owner != *self.me.lock().unwrap() || self.store.meta(&shared.conversation).is_err() || self.is_mirror(&shared.conversation) { return Ok(None); }
+            let mirrors = self.mirrors.lock().unwrap();
+            if !mirrors.backfilled.contains(&shared.conversation)
+                && !mirrors.shared_with.get(&shared.conversation).is_some_and(|peers| peers.contains(&packet.node_id)) { return Ok(None); }
+            (shared.conversation.clone(), true)
+        } else {
+            let mirrors = self.mirrors.lock().unwrap();
+            let Some(local) = mirrors.map.get(&format!("{}/{}", packet.node_id, shared.conversation)).filter(|id| self.store.meta(id).is_ok()).cloned() else { return Ok(None) };
+            (local, false)
+        };
+        // Delivered late, after the person here asked for something newer: that stands.
+        if self.store.load(&local)?.iter().rev().any(|event| event.sender == "human" && event.via.is_none()
+            && event.ts > packet.timestamp_ms && crate::held::lets_go(event.trigger.as_deref(), &event.text)) {
+            self.take_control_once(packet)?;
+            return Ok(None);
+        }
+        let news = match self.stop_linked.get() { Some(stop) => stop(&local)?, None => false };
+        self.take_control_once(packet)?;
+        if owned {
+            // The other computers with a copy hear it from the owner.
+            if let Some(link) = crate::link_handle().filter(|link| link.enabled() && link.has_peers()) {
+                if let Some(payload) = self.stop_packet(&local) { let _ = link.send(PacketKind::Chat, payload); }
+            }
+        }
+        if !news { return Ok(None); }
+        let note = format!("Stopped from {computer}. The AIs here wait until someone writes or approves something.");
+        self.store.append_imported(&local, crate::council::CONSILIUM, "system", vec![], &note, None, None).map(Some)
     }
 
     fn linked_switch_packet<T: Serialize>(owner: &str, conversation: &str, id: &str, kind: &str, content: &T) -> Result<Value, String> {
@@ -3578,6 +3630,9 @@ impl Sync {
             if self.take_control_once(packet)? { crate::process_actions::take_response(packet, &shared.text); }
             return Ok(None);
         }
+        if shared.kind == STOP_KIND {
+            return self.take_stop(packet, &shared, computer);
+        }
         if shared.kind == "switched" {
             return self.take_switched(packet, shared, computer);
         }
@@ -4141,6 +4196,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
     let _ = s.switch_changed.set(Box::new(move |conversation, agent, on| {
         switching.chat_switch_changed(conversation, agent, on);
     }));
+    let stopping = engine.clone();
+    let _ = s.stop_linked.set(Box::new(move |conversation| stopping.stop_from_linked(conversation)));
     let membership = engine.clone();
     let _ = s.switch_member.set(Box::new(move |agent| {
         crate::agents::by_id(agent).is_some() && membership.config.is_member(agent)
@@ -4696,6 +4753,23 @@ pub(crate) fn switch_observed_ai(conversation: &str, agent: &str, on: bool) -> R
         .map(|peer| peer.node_id).collect();
     let [node] = nodes.as_slice() else { return Err("No unique authenticated linked AI; choose the computer explicitly.".into()) };
     set_linked_ai_on(conversation, node, agent, on)
+}
+
+/// How many linked computers' AIs may be working in `conversation` too.
+pub fn linked_with(conversation: &str) -> usize {
+    let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) else { return 0 };
+    if !link.enabled() || !link.has_peers() || s.stop_packet(conversation).is_none() { return 0; }
+    link.status().peers.len()
+}
+
+/// Asks every linked computer with this conversation to stop its AIs there. Queued durably.
+pub fn share_stop(conversation: &str) -> Result<(), String> {
+    let (Some(s), Some(link)) = (SYNC.get(), crate::link_handle()) else { return Ok(()) };
+    if !link.enabled() || !link.has_peers() { return Ok(()); }
+    match s.stop_packet(conversation) {
+        Some(payload) => link.send(PacketKind::Chat, payload).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 /// Sends an AI's switched on/off state in `conversation` to linked computers.
@@ -5719,6 +5793,47 @@ mod tests {
         assert!(!crate::switched::is_off(a.store.dir(), &conv.id, "claude"), "claude is now on in owner");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stop_all_reaches_the_other_computers_copy_and_never_undoes_a_newer_request() {
+        let root = std::env::temp_dir().join(format!("stop-all-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *a.me.lock().unwrap() = "node-a".into();
+        *b.me.lock().unwrap() = "node-b".into();
+        for sync in [&a, &b] {
+            let dir = sync.store.dir().to_owned();
+            assert!(sync.stop_linked.set(Box::new(move |conversation| crate::held::hold(&dir, conversation, true))).is_ok());
+        }
+        let conv = a.store.create("Plans").unwrap().id;
+        assert!(a.stop_packet(&conv).is_none(), "nobody else has this chat");
+        let typed = a.store.append(&conv, "human", "message", vec![], "hello").unwrap();
+        let copy = b.file(&packet("node-a", "p1", a.outgoing(&typed).unwrap()), "MacBook").unwrap().unwrap().conversation;
+        a.mirrors.lock().unwrap().backfilled.insert(conv.clone());
+        let at = |id: &str, node: &str, payload: &Value, ts: u64| PeerPacket { timestamp_ms: ts, ..packet(node, id, payload.clone()) };
+        let now = crate::store::now_ms() + 1_000;
+
+        // From the owner to the copy.
+        let stop = a.stop_packet(&conv).unwrap();
+        let note = b.file(&at("s1", "node-a", &stop, now), "MacBook").unwrap().expect("the chat says why");
+        assert!(note.text.starts_with("Stopped from MacBook"));
+        assert!(crate::held::is_held(b.store.dir(), &copy));
+        assert!(b.file(&at("s2", "node-a", &stop, now), "MacBook").unwrap().is_none(), "said once");
+        assert!(b.file(&at("s3", "node-x", &stop, now), "Stranger").unwrap().is_none());
+
+        // And back, from the copy to the owner.
+        let back = b.stop_packet(&copy).unwrap();
+        a.file(&at("s5", "node-b", &back, now), "MSI").unwrap();
+        assert!(crate::held::is_held(a.store.dir(), &conv));
+
+        // Delivered late: the person at the copy has asked for something since.
+        crate::held::let_go(b.store.dir(), &copy).unwrap();
+        b.store.append(&copy, "human", "message", vec![], "do this instead").unwrap();
+        assert!(b.file(&at("s6", "node-a", &stop, 1), "MacBook").unwrap().is_none());
+        assert!(!crate::held::is_held(b.store.dir(), &copy));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

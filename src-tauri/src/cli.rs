@@ -597,7 +597,7 @@ async fn follow_turn(engine: &Arc<Engine>, feed: &mut Feed, p: Paint) {
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             _ = tokio::signal::ctrl_c() => {
                 print(&p.c("2", "· Stopping the AIs…\n"));
-                engine.stop(&conv);
+                stop_here(engine, &conv);
             }
         }
         feed.poll(engine, p);
@@ -682,9 +682,16 @@ fn new(engine: &Engine, o: Opts) -> Result<i32, String> {
     Ok(0)
 }
 
+fn stop_here(engine: &Arc<Engine>, conversation: &str) -> bool {
+    engine.stop_by_person(conversation).unwrap_or_else(|error| {
+        print(&format!("! {error}\n"));
+        false
+    })
+}
+
 async fn stop(engine: &Arc<Engine>, o: Opts) -> Result<i32, String> {
     let meta = conversation(engine, &o)?;
-    if !engine.stop(&meta.id) {
+    if !stop_here(engine, &meta.id) {
         print(&format!("Nobody is answering in \"{}\".\n", meta.title));
         return Ok(0);
     }
@@ -862,7 +869,7 @@ async fn chat(engine: &Arc<Engine>, term: &Arc<Term>, o: Opts, p: Paint) -> Resu
                             print(&p.c("2", "· One answer each\n"));
                         }
                         "stop" => {
-                            if !engine.stop(&meta.id) {
+                            if !stop_here(engine, &meta.id) {
                                 print(&p.c("2", "· Nobody is answering\n"));
                             }
                         }
@@ -956,7 +963,7 @@ async fn chat(engine: &Arc<Engine>, term: &Arc<Term>, o: Opts, p: Paint) -> Resu
                 let again = last_interrupt.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                 if engine.busy(&meta.id) && !again {
                     print(&p.c("2", "· Stopping the AIs… (Ctrl-C again to leave)\n"));
-                    engine.stop(&meta.id);
+                    stop_here(engine, &meta.id);
                     last_interrupt = Some(std::time::Instant::now());
                 } else {
                     break;

@@ -985,6 +985,8 @@ const demoMissionReport = (mission: Mission): MissionReport => ({
   checks: "not run, because the mission was stopped", commands: 3, commands_failed: 1, gaps: [],
 });
 
+let demoStop: import("./api").StopState = { stopped: false, everywhere: false, linked: 1 };
+
 export const demoApi = {
   modulesCatalog: async () => ({
     directory: "~/Library/Application Support/io.github.ag3nt47.consilium/modules",
@@ -1142,8 +1144,14 @@ export const demoApi = {
   setVoice: async (_id: string, on: boolean) =>
     ev("consilium", on ? "Voice chat is on." : "Voice chat is off.", 6, "system"),
   // The demo has no engine: a sent message simply appears, so a widget's action shows in the chat.
-  send: async (_id?: string, text?: string) => (text ? demoLive.say("human", text) : state.events[0]),
+  send: async (_id?: string, text?: string) => ((demoStop = { ...demoStop, stopped: false, everywhere: false }), text ? demoLive.say("human", text) : state.events[0]),
   stop: async () => true,
+  stopChat: async (_id: string, everywhere: boolean) => {
+    demoStop = { stopped: true, everywhere, linked: 1 };
+    demoLive.turn({ state: "idle" });
+    return demoStop;
+  },
+  stopState: async () => demoStop,
   running: async () => (activeState.thinking ? [ACTIVE_CONV] : []),
   liveTurn: async (id: string) => (demoTurn && id === demoTurn.conversation ? { turn: demoTurn, activities: [], drafts: [] } : null),
   setup: async () => "Demo",

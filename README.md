@@ -77,7 +77,7 @@ Small local models wander. Consilium keeps them on the request and checks their 
 
 ### New in 0.4.4
 
-**Films:** the AIs can design characters and sets, cut shots together and save one video with sound, up to 4K, with an anime look and drawn faces. Watch it in Settings, App and updates, **Play the anime demo**. The list is in [CHANGELOG.md](CHANGELOG.md).
+**Stop** ends every AI in the chat with one press and keeps them stopped until you write, approve or run something. Then it becomes **Stop all**, which does the same on your linked computers. **Films:** the AIs can design characters and sets, cut shots together and save one video with sound, up to 4K, with an anime look and drawn faces. Watch it in Settings, App and updates, **Play the anime demo**. The list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### New in 0.4.3
 
