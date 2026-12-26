@@ -29,6 +29,12 @@ use tokio_util::sync::CancellationToken;
 pub const MARK: &str = "[Consilium check]";
 const FAILED: &str = " failed after this change, so the work is not done yet:";
 const PASSED: &str = " passed: ";
+const CHEAT_CHECK: &str = "cheat-check";
+const FILE_CHECK: &str = "file-check";
+/// The two that read the change itself. They say nothing about whether the project works.
+pub fn is_consiliums_own(shown: &str) -> bool {
+    [CHEAT_CHECK, FILE_CHECK].contains(&shown)
+}
 /// A project's own list of checks, relative to the project folder.
 pub const PROJECT_CHECKS: &str = ".consilium/checks.txt";
 const QUICK: Duration = Duration::from_secs(60);
@@ -41,7 +47,8 @@ const MOST_PROJECT_CHECKS: usize = 6;
 /// One check: what it is called in notes, and what runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
-    /// "cheats", "types", "lint", "tests" or "project" (from the project's own list).
+    /// "cheats" and "files" (Consilium's own), "types", "lint", "tests" or "project" (from the
+    /// project's own list).
     pub kind: &'static str,
     /// The command as a person would type it; for `cheat-check`, its name.
     pub shown: String,
@@ -50,6 +57,11 @@ pub struct Check {
 }
 
 impl Check {
+    /// Whether it says something about the project itself, and not only about how it was changed.
+    fn is_the_projects(&self) -> bool {
+        !matches!(self.kind, "cheats" | "files")
+    }
+
     fn new(kind: &'static str, command: &str, limit: Duration) -> Self {
         Self { kind, shown: command.to_string(), command: command.to_string(), limit }
     }
@@ -78,7 +90,7 @@ fn script<'a>(scripts: &'a [(String, String)], name: &str) -> Option<&'a str> {
 
 /// The project's checks in one line, so that an AI needn't look for them. Empty when none is known.
 pub fn known(workspace: &Path, os: &str, library: &Path) -> String {
-    let checks: Vec<String> = plan(workspace, os, library).into_iter().filter(|check| check.kind != "cheats").map(|check| format!("`{}`", check.shown)).collect();
+    let checks: Vec<String> = plan(workspace, os, library).into_iter().filter(Check::is_the_projects).map(|check| format!("`{}`", check.shown)).collect();
     if checks.is_empty() {
         return String::new();
     }
@@ -92,10 +104,11 @@ pub fn plan(workspace: &Path, os: &str, library: &Path) -> Vec<Check> {
     if has(workspace, ".git") {
         checks.push(Check {
             kind: "cheats",
-            shown: "cheat-check".into(),
-            command: crate::skills::tool_command(library, os, "cheat-check"),
+            shown: CHEAT_CHECK.into(),
+            command: crate::skills::tool_command(library, os, CHEAT_CHECK),
             limit: QUICK,
         });
+        checks.push(Check::new("files", FILE_CHECK, QUICK));
     }
     if let Ok(list) = std::fs::read_to_string(workspace.join(PROJECT_CHECKS)) {
         let own: Vec<Check> = list
@@ -256,6 +269,15 @@ pub async fn run(
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for check in checks {
         before(check);
+        if check.kind == "files" {
+            match read_files(workspace, before_work, os).await {
+                Some(faults) if faults.is_empty() => ran.push(check.shown.clone()),
+                Some(faults) => return Ok(Verdict::Failed { check: check.shown.clone(), evidence: evidence(&faults.join("\n")) }),
+                None => skipped.push(format!("`{}` (nothing to compare with)", check.shown)),
+            }
+            if stop.is_cancelled() { return Err("stopped".into()); }
+            continue;
+        }
         let command = match before_work {
             Some(base) if check.kind == "cheats" && base != LAST_COMMIT => format!("{} {base}", check.command),
             _ => check.command.clone(),
@@ -301,6 +323,13 @@ pub async fn run(
         passes.extend(state.map(|state| (state, Pass { at: std::time::Instant::now(), ran: ran.clone(), skipped: skipped.clone() })));
     }
     Ok(Verdict::Passed { ran, skipped, took: started.elapsed() })
+}
+
+/// The faults in the changed files (see `file_check`); None when there is nothing to compare with.
+async fn read_files(workspace: &Path, before_work: Option<&str>, os: &str) -> Option<Vec<String>> {
+    let (folder, base) = (workspace.to_path_buf(), before_work.unwrap_or(LAST_COMMIT).to_owned());
+    let python = if os == "windows" { "python" } else { "python3" };
+    tokio::task::spawn_blocking(move || crate::file_check::faults(&folder, &base, python)).await.ok()?.ok()
 }
 
 const NOT_FINISHED: &str = "not finished after";
@@ -576,6 +605,7 @@ mod tests {
             shown(&checks),
             vec![
                 ("cheats", "cheat-check".to_string()),
+                ("files", "file-check".to_string()),
                 ("types", "cargo check --quiet".to_string()),
                 ("types", "npm run --silent typecheck".to_string()),
                 ("lint", "npm run --silent lint".to_string()),
@@ -603,7 +633,7 @@ mod tests {
         std::fs::write(dir.join(PROJECT_CHECKS), "# our checks\nmake lint\n\nrm -rf target\nmake test\n").unwrap();
         assert_eq!(
             shown(&plan(&dir, "linux", library)),
-            vec![("cheats", "cheat-check".to_string()), ("project", "make lint".to_string()), ("project", "make test".to_string())]
+            vec![("cheats", "cheat-check".to_string()), ("files", "file-check".to_string()), ("project", "make lint".to_string()), ("project", "make test".to_string())]
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&py);

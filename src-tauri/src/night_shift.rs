@@ -462,8 +462,9 @@ fn tokens_of(events: &[Event]) -> u64 {
     events.iter().filter_map(|event| event.usage.as_ref()).map(|usage| usage.total_tokens).sum()
 }
 
+/// Whether at least one check of the project's own passed, by what a mission's report says.
 fn says_checks_passed(checks: &str) -> bool {
-    checks.contains(" passed")
+    checks.split_once(" passed").is_some_and(|(passed, _)| passed.split(", ").any(|name| !crate::work_check::is_consiliums_own(name.trim_matches('`'))))
 }
 
 /// What to do about the job at work, worked out from what is there.

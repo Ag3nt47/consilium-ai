@@ -558,6 +558,17 @@ async fn a_local_ai_goes_on_with_the_job_when_the_cloud_ais_run_out() {
     assert!(note.contains(&format!("by {} and {}", crate::prompt::label("claude"), crate::prompt::label("nightlocal"))), "{note}");
 }
 
+/// Work is merged by itself only where the project's own checks passed, and Consilium's reading of
+/// the change is not one of them.
+#[test]
+fn consiliums_own_reading_is_no_check_of_the_project() {
+    assert!(says_checks_passed("`cheat-check`, `file-check`, `npm test --silent` passed"));
+    assert!(says_checks_passed("`cargo check --quiet` passed; not counted: `npm test --silent` (its program is not installed)"));
+    for own in ["`cheat-check` passed", "`cheat-check`, `file-check` passed; not counted: `npm test --silent` (not finished after 7 minutes)", "none could run", "`npm test` fails", "none"] {
+        assert!(!says_checks_passed(own), "{own}");
+    }
+}
+
 #[test]
 fn an_ai_that_only_passed_did_none_of_the_work() {
     let said = |seq: u64, who: &str, text: &str| -> Event {
