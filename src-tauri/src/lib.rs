@@ -1433,8 +1433,9 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
     }
     let mut note = format!("Consilium was updated from {before} to {now} and restarted. {WHATS_NEW}");
     if let Some(ledger) = safety::read_latest_ledger(data) {
-        if !ledger.snapshots.is_empty() {
-            note.push_str(&format!(" Session safety snapshot: {}", safety::describe(data, &ledger)));
+        let text = safety::describe(data, &ledger);
+        if !text.is_empty() {
+            note.push_str(&format!(" Session safety snapshot: {text}"));
         }
     }
     for id in ids {
@@ -1491,7 +1492,7 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
     let staged = update::staged(&data).ok_or("no newer build is staged")?;
 
     // Save a snapshot of each project's uncommitted work before closing the app
-    let snapshots = safety::snapshot_all(&data, engine, &staged.version);
+    let snapshot = safety::snapshot_all(&data, engine, &staged.version);
 
     let mut note = format!(
         "Update Now: Consilium is installing {} and restarting in a few seconds. Hold here: work in \
@@ -1499,10 +1500,8 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
          continue from `git status` and `git diff` when you come back.",
         staged.version
     );
-    if !snapshots.is_empty() {
-        if let Some(ledger) = safety::read_latest_ledger(&data) {
-            note.push_str(&format!(" Safety snapshot: {}", safety::describe(&data, &ledger)));
-        }
+    if !snapshot.is_empty() {
+        note.push_str(&format!(" Safety snapshot: {snapshot}"));
     }
     // Start the installer first: if it can't run, nobody is told to stop for an update that won't come.
     let build = update::staged_build(&data);
