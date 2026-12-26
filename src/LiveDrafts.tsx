@@ -1,5 +1,6 @@
-import { memo, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { Fragment, memo, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { api, onDraft, onEvent, onTurn, senderName, type AgentInfo } from "./api";
+import { tokenizeStyled } from "./chat-highlights.mjs";
 import { draftParts, draftsOfTurn, withDraft, withoutDraft, type Drafts } from "./live-drafts.mjs";
 import "./live-drafts.css";
 
@@ -53,11 +54,21 @@ export function LiveDrafts({ conversation, agents, colorOf }: {
   }, [conversation]);
 
   return Object.keys(drafts).sort().map((agent) => (
-    <Draft key={agent} agent={agent} name={senderName(agent, agents)} color={colorOf(agent, agents)} text={drafts[agent]} />
+    <Draft key={agent} agent={agent} name={senderName(agent, agents)} color={colorOf(agent, agents)} text={drafts[agent]} agents={agents} />
   ));
 }
 
-const Draft = memo(function Draft({ agent, name, color, text }: { agent: string; name: string; color: string; text: string }) {
+/** One line with its code, bold and names drawn. Only the line being written is worked out again. */
+const DraftLine = memo(function DraftLine({ text, agents }: { text: string; agents: AgentInfo[] }) {
+  return tokenizeStyled(text, agents).map((token, index) => {
+    const drawn = token.type === "code" ? <code key={index}>{token.text}</code>
+      : token.type === "mention" ? <span key={index} className={`mention mention-${token.id}`} style={{ "--mention-color": token.color } as CSSProperties}>{token.text}</span>
+      : token.text;
+    return token.bold ? <strong key={index}>{drawn}</strong> : drawn;
+  });
+});
+
+const Draft = memo(function Draft({ agent, name, color, text, agents }: { agent: string; name: string; color: string; text: string; agents: AgentInfo[] }) {
   const parts = useMemo(() => draftParts(text), [text]);
   return (
     // Not announced as it grows: a screen reader would start over with every word. The
@@ -68,7 +79,9 @@ const Draft = memo(function Draft({ agent, name, color, text }: { agent: string;
         <span className="live-draft-mark">writing…</span>
       </div>
       <div className="body">
-        {parts.map((part, index) => part.kind === "text" ? <div key={index} className="live-draft-text">{part.text}</div>
+        {parts.map((part, index) => part.kind === "text" ? <div key={index} className="live-draft-text">
+            {part.text.split("\n").map((line, at) => <Fragment key={at}>{at > 0 && "\n"}<DraftLine text={line} agents={agents} /></Fragment>)}
+          </div>
           : part.kind === "code" ? <pre key={index}><code>{part.text}</code></pre>
           : <div key={index} className="live-draft-drawn">{part.text}{part.closed ? "" : "…"}</div>)}
       </div>

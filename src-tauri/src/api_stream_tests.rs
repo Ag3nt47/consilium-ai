@@ -219,3 +219,39 @@ async fn a_local_model_is_asked_in_pieces_too_and_its_name_tag_is_left_out() {
     let sent = sent.await.unwrap();
     assert!(sent[0]["stop"].is_array() && sent[0]["max_tokens"].is_number(), "what a local request carries is unchanged");
 }
+
+fn thinker(base_url: &'static str) -> Provider {
+    Provider { base_url, env_var: "", key_page: "", prefer: &["qwen3:4b"], family: "", local: true }
+}
+
+#[tokio::test]
+async fn a_thinking_model_is_asked_to_answer_at_once_and_one_that_cannot_think_is_not() {
+    let (base, sent) = server(vec![reply("200 OK", WHOLE, &[&whole("Ready.")]), reply("200 OK", WHOLE, &[&whole("Ready.")])]).await;
+    assert_eq!(apiagent::ask_at_once_for_test(&thinker(base), "qwen3:4b").await.unwrap(), "Ready.");
+    assert_eq!(apiagent::ask_at_once_for_test(&thinker(base), "llama3.2").await.unwrap(), "Ready.");
+    let sent = sent.await.unwrap();
+    assert_eq!(sent[0]["reasoning_effort"], "none");
+    assert!(sent[1].get("reasoning_effort").is_none(), "nothing new for a model without the choice");
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_the_wish_is_asked_as_before_and_not_asked_again() {
+    let refusal = r#"{"error":{"message":"unknown field reasoning_effort"}}"#;
+    let (base, sent) = server(vec![
+        reply("400 Bad Request", WHOLE, &[refusal]), reply("200 OK", WHOLE, &[&whole("Ready.")]), reply("200 OK", WHOLE, &[&whole("Again.")]),
+    ]).await;
+    assert_eq!(apiagent::ask_at_once_for_test(&thinker(base), "qwen3:4b").await.unwrap(), "Ready.");
+    assert_eq!(apiagent::ask_at_once_for_test(&thinker(base), "qwen3:4b").await.unwrap(), "Again.");
+    let sent = sent.await.unwrap();
+    assert_eq!(sent.iter().map(|body| body.get("reasoning_effort").is_some()).collect::<Vec<_>>(), [true, false, false]);
+    assert_eq!(sent[2]["max_tokens"], 2048, "it keeps the room a thinking model needs");
+}
+
+#[tokio::test]
+async fn a_model_that_thinks_all_the_same_gets_its_room_back_on_the_next_request() {
+    let (base, sent) = server(vec![reply("200 OK", WHOLE, &[&whole("<think>Hm.</think>Ready.")]), reply("200 OK", WHOLE, &[&whole("Again.")])]).await;
+    assert_eq!(apiagent::ask_at_once_for_test(&thinker(base), "qwen3:4b").await.unwrap(), "Ready.");
+    apiagent::ask_at_once_for_test(&thinker(base), "qwen3:4b").await.unwrap();
+    let sent = sent.await.unwrap();
+    assert_eq!((&sent[0]["max_tokens"], &sent[1]["max_tokens"]), (&json!(1024), &json!(2048)));
+}

@@ -123,6 +123,10 @@ pub struct Council {
     /// by default: it has not been measured whether a given model works better with it.
     #[serde(default)]
     pub local_shaped_replies: bool,
+    /// Let local models that can think before they answer do so. Off, their server is asked for
+    /// the answer at once (see `apiagent`); a model that cannot be hushed is left as it is.
+    #[serde(default = "yes")]
+    pub local_thinking: bool,
     /// Find messages by what they are about, with an embedding model on this computer (see
     /// `meaning`). Off unless the person turns it on, and it does nothing until they also choose
     /// a model. The address is checked again wherever it is used: this file can be edited.
@@ -186,6 +190,7 @@ impl Default for Council {
             guides_on_demand: true,
             short_history: true,
             local_shaped_replies: false,
+            local_thinking: true,
             meaning_search: false,
             meaning_server: String::new(),
             meaning_model: String::new(),
@@ -512,6 +517,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.local_shaped_replies = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_thinking(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_thinking = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

@@ -11,7 +11,7 @@ const packages = readFileSync(new URL("../src-tauri/src/module_packages.rs", imp
 const panel = readFileSync(new URL("../src/ModulesPanel.tsx", import.meta.url), "utf8");
 
 test("Modules is a first-class sidebar dialog backed by a registered typed command", () => {
-  assert.match(app, />\s*Modules <span aria-hidden="true">◇<\/span>/);
+  assert.match(app, />\s*Modules\s*<\/button>/);
   assert.match(app, /<ModulesPanel conversation=\{current\} launch=\{launchModule\}/);
   assert.match(api, /modulesCatalog: \(\) => invoke<ModuleCatalog>\("modules_catalog"\)/);
   assert.match(backend, /modules::modules_catalog,/);

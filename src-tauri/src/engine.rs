@@ -2883,6 +2883,12 @@ struct RealHost {
     review_dispatch: bool,
 }
 
+/// What asks `agent` in a trial with a real model (`local_trial_tests`).
+#[cfg(test)]
+pub(crate) fn trial_host(engine: &Engine, conv: &str, agent: &'static agents::Agent) -> impl council::Host {
+    RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1))
+}
+
 impl RealHost {
     fn new(engine: &Engine, pending: &Pending) -> Self {
         RealHost {
@@ -3229,15 +3235,22 @@ impl council::Host for RealHost {
         let mut live = prompt::linked_computers_note(&ctx);
         let specialist_generation = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message")
             .map(|event| event.id.clone());
-        if workspace.is_some() && specialist_generation.is_some() && !reviewing {
+        // A local model rereads all of this on every turn, so on the short instructions it is told
+        // about specialists, memory entries and voices only where its request is about them.
+        let short = focus.as_ref().filter(|_| focused).map(|focus| focus.topic());
+        let mentions = |words: &[&str]| short.as_deref().is_none_or(|topic| words.iter().any(|word| topic.contains(word)));
+        if workspace.is_some() && specialist_generation.is_some() && !reviewing && mentions(&["specialist"]) {
             live.push_str(crate::agent_roster::DELEGATION_PROMPT);
         }
         let memory_query = events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
             .map_or("", |e| e.text.as_str());
-        live.push_str(&crate::scoped_memory::for_prompt(&self.data,
+        let memories = crate::scoped_memory::for_prompt(&self.data,
             workspace.as_deref().filter(|_| settings.project_memory), agent.id, memory_query,
-            if local { 900 } else { 2_800 }));
-        live.push_str(&crate::voice_packs::agent_context(agent.id));
+            if local { 900 } else { 2_800 });
+        live.push_str(if mentions(&["memory", "memories", "remember", "forget"]) { &memories } else { crate::scoped_memory::entries_only(&memories) });
+        if mentions(&["voice", "speak", "read aloud", "narrat"]) {
+            live.push_str(&crate::voice_packs::agent_context(agent.id));
+        }
         if !reviewing {
             live.push_str(&crate::mission::tried(&self.data, conv, &events));
         }
@@ -3326,6 +3339,9 @@ impl council::Host for RealHost {
         // The projects' GitHub checks, as last read by the background watcher.
         if let Some(w) = workspace.as_deref().filter(|_| !local) {
             live.push_str(&crate::ci::for_prompt(std::path::Path::new(w)));
+        }
+        if local {
+            crate::apiagent::set_local_thinking(settings.local_thinking);
         }
         // Last, when everything the model is told is known: the shape is left out when any of it
         // teaches a box the shape has no field for. A review turn answers in its own form.
@@ -5115,6 +5131,21 @@ mod tests {
         assert!(board < focus, "the request comes after the board and the live status");
         assert!(prompt[focus..].contains(TASK));
         assert!(prompt.ends_with("END OF CONVERSATION. Write your next message as focusa now."), "{}", &prompt[focus..]);
+
+        // It rereads all of this every turn, so it is not told about what the request is not about.
+        for unrelated in ["SPECIALIST:", "Voice capabilities", "MEMORY_TOOL:", "Scoped memory"] {
+            assert!(!prompt.contains(unrelated), "{unrelated} in {prompt}");
+        }
+        assert!(!system.contains("from the `frontend-ui` rule book"), "a pager is not a page");
+        assert!(prompt.contains("TASK BOARD (shared): empty."));
+        // It is told when the request is about it.
+        let asked = engine.store.create("Asked").unwrap().id;
+        engine.store.set_workspace(&asked, engine.store.saved_workspace(&conv).unwrap().as_deref()).unwrap();
+        engine.store.append(&asked, "human", "message", vec![], "Ask a specialist, remember what they said, and tell me which voice is installed").unwrap();
+        let (_, told) = ask_local_model(&engine, &asked, "FocusT", vec!["Ready."]).await;
+        for related in ["SPECIALIST:", "Voice capabilities", "MEMORY_TOOL:"] {
+            assert!(told[0].1.contains(related), "{related} in {}", told[0].1);
+        }
 
         // Off the request: sent back once with the reason, and the second answer is the one posted.
         let (reply, prompts) = ask_local_model(&engine, &conv, "FocusB", vec!["```bash\nls -R\n```", search]).await;

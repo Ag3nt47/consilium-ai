@@ -40,6 +40,7 @@ export function workspacePaneLabel(path: string): string;
 export function workspaceMapEmbedUrl(target: { latitude: number; longitude: number; zoom: number }): string;
 export function workspaceAddressFromEntry(raw: unknown): string | null;
 export function workspaceIsOpen(layout: WorkspaceLayout): boolean;
+export function toggleWorkspace(layout: WorkspaceLayout): WorkspaceLayout;
 export function workspaceHasFiles(layout: WorkspaceLayout): boolean;
 export function normalizeWorkspacePath(raw: unknown): string | null;
 export function parseWorkspaceCommands(text: string): WorkspaceCommand[];

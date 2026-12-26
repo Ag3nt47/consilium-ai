@@ -2187,6 +2187,9 @@ pub fn for_prompt_excluding_reserved(board: &Board, agent: &str, compact: bool,
 
 fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<u32>,
     reserved: &HashSet<u32>) -> String {
+    if compact && board.tasks.is_empty() {
+        return "\n\nTASK BOARD (shared): empty. `TASK: add <title>` only for new work the human asked for.".into();
+    }
     // A local model works one task at a time: it gets the few actions that needs, in a few words.
     let mut s = String::from(if compact {
         "\n\nTASK BOARD (shared). Use existing task numbers first. Change your or unassigned tasks: `TASK: take #n`, `TASK: done #n` after checks, `TASK: blocked #n - <why>`, `TASK: add <title>` for direct new work only. Completed tasks stay done."

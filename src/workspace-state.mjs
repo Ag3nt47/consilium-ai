@@ -404,6 +404,13 @@ export function workspaceIsOpen(layout) {
   return layout.panes.length > 0 || Boolean(layout.launcher);
 }
 
+/** What the Workspace button does: opens the workspace, or puts it away with its panes kept. */
+export function toggleWorkspace(layout) {
+  const visible = workspaceIsOpen(layout) && !layout.chatOnly;
+  if (!layout.panes.length) return { ...layout, launcher: !visible, chatOnly: false };
+  return { ...layout, chatOnly: visible };
+}
+
 /** Whether any pane is a project file, which needs the conversation's project folder. */
 export function workspaceHasFiles(layout) {
   return layout.panes.some((pane) => workspaceTarget(pane.path).kind === "file");

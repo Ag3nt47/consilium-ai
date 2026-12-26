@@ -427,9 +427,12 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             }
         }
     }
+    let newest = events.last().map(|event| event.id.as_str());
     focus.latest_receipt = events[at + 1..].iter().rev().find_map(|event| {
         let (header, output, reference) = prompt::command_output(event)?;
         if !own_references.contains(reference) { return None; }
+        // The newest message stands whole just above; its output is not said twice.
+        if newest == Some(event.id.as_str()) { return Some(clipped(header, 150)); }
         Some(format!("{} {}", clipped(header, 150), clipped(&crate::redact::scrub(output), 280)))
     });
     focus.failed_checks = failing.iter().filter(|stuck| checks.contains(&stuck.command)).map(|stuck| (stuck.command.clone(), stuck.times)).collect();

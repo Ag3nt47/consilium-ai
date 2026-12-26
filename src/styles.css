@@ -607,9 +607,9 @@ code {
 
 .agent {
   display: grid;
-  /* dot | name | PC share | state. Fixed columns so the optional PC share can't push the
-     state into the dot column and overlap the rows below. */
-  grid-template-columns: 12px minmax(0, 1fr) 7ch 10ch;
+  /* dot | name | PC share | state. Placed by column, so a missing PC share can't push the state
+     into the dot column; the last two take only what they show, and the name has the rest. */
+  grid-template-columns: 12px minmax(0, 1fr) fit-content(7ch) fit-content(10ch);
   align-items: center;
   column-gap: 8px;
   background: var(--panel);
@@ -1070,7 +1070,7 @@ code {
 }
 
 .project-workspace-address-entry {
-  flex: 1 1 220px;
+  flex: 1 1 130px;
   min-width: 120px;
   max-width: 520px;
   display: flex;
@@ -1203,11 +1203,14 @@ code {
   min-height: 42px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: color-mix(in srgb, var(--panel) 92%, transparent);
 }
+
+.project-workspace-head .btn { flex: 0 0 auto; white-space: nowrap; }
 
 .project-workspace-head > div:first-child {
   min-width: 0;
@@ -2329,7 +2332,6 @@ pre {
 .activity-task { color: color-mix(in srgb, var(--activity) 55%, var(--text)); }
 .activity-agent, .activity-task { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .activity-task .typed { white-space: inherit; }
-.activity-round { margin-top: 4px; font-size: 11px; }
 .agent-progress { min-width: 0; min-height: 0; max-block-size: 197px; display: flex; flex-direction: column; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius); padding: 8px 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
 .agent-progress-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .agent-progress-list:focus-visible,
@@ -4272,7 +4274,6 @@ button.attachment {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   min-width: 0;
-  width: 7ch;
   text-align: right;
   transition: color 0.4s ease;
 }
@@ -5561,6 +5562,8 @@ button.attachment {
   gap: 6px;
   flex-wrap: nowrap;
   min-height: 0;
+  /* Without this the bar gives up height to a full page and its contents run off the window. */
+  flex-shrink: 0;
 }
 .topbar .title-block {
   flex-direction: row;
@@ -5777,7 +5780,7 @@ button.attachment {
 
 @container council (max-width: 230px) {
   /* Narrow sidebar: the state drops under the name so the name keeps its room. */
-  .agent { grid-template-columns: 12px minmax(0, 1fr) 7ch; }
+  .agent { grid-template-columns: 12px minmax(0, 1fr) fit-content(7ch); }
   .agent-name, .agent-kind { white-space: normal; overflow-wrap: anywhere; }
   .usage-reset { flex-basis: 100%; }
   .agent-state,
@@ -5790,8 +5793,10 @@ button.attachment {
 /* Shared task checklist in the sidebar. */
 /* Shared task checklist: a small clipboard at the top right of the chat. Hovering peeks at it,
    clicking keeps it open, Esc closes it. */
+.workspace-toggle.on { border-color: var(--accent); }
+/* With the workspace open, the task button stays over the chat and off the workspace's own buttons. */
 .task-float-anchor { position: relative; height: 0; z-index: 25; flex-shrink: 0; }
-.task-float { position: absolute; top: 8px; right: 22px; display: flex; flex-direction: column; align-items: flex-end; }
+.task-float { position: absolute; top: 8px; right: calc(var(--beside-workspace, 0%) + 22px); display: flex; flex-direction: column; align-items: flex-end; }
 .task-chip { position: relative; display: flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 999px; border: 1px solid var(--border); background: color-mix(in srgb, var(--bg-2) 82%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); color: inherit; cursor: pointer; font-size: 11.5px; line-height: 1; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25); }
 .task-chip:hover, .task-float.pinned .task-chip { border-color: var(--accent); }
 .task-chip-count { font-variant-numeric: tabular-nums; opacity: 0.85; }
@@ -7648,7 +7653,7 @@ button.attachment {
   white-space: nowrap;
 }
 .reconnect-sync-icon { color: var(--accent); font-size: 14px; line-height: 1; }
-.reconnect-sync-syncing .reconnect-sync-icon { animation: reconnect-sync-spin 1.1s linear infinite; }
+:is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: reconnect-sync-spin 1.1s linear infinite; }
 .reconnect-sync-complete { border-color: color-mix(in srgb, #22c55e 60%, var(--border)); }
 .reconnect-sync-complete .reconnect-sync-icon { color: #22c55e; animation: none; }
 .reconnect-sync-failed { border-color: #ef4444; color: #fecaca; background: color-mix(in srgb, #ef4444 14%, var(--panel-raised)); }
@@ -7681,9 +7686,9 @@ button.attachment {
 }
 [data-theme="retro84"] .reconnect-sync-icon { color: #ffd166; }
 @media (prefers-reduced-motion: reduce) {
-  .reconnect-sync-syncing .reconnect-sync-icon { animation: none; }
+  :is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: none; }
 }
-[data-effects="off"] .reconnect-sync-syncing .reconnect-sync-icon { animation: none; }
+[data-effects="off"] :is(.reconnect-sync-syncing, .reconnect-sync-slow) .reconnect-sync-icon { animation: none; }
 
 /* Netrunner and Retro '84: the project chooser's boxes draw in from a line. The first level's line
    rises up from "Choose GitHub project", then opens leftwards into the box; each deeper level's line

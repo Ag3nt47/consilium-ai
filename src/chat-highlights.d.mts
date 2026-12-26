@@ -45,6 +45,7 @@ export function participantColor(idOrHandle: string, agents?: readonly Participa
 export function resolveActorColor(displayName: string, agents?: readonly ParticipantRef[]): string | null;
 
 export function tokenizeInline(text: string, agents?: readonly ParticipantRef[]): InlineToken[];
+export function tokenizeStyled(text: string, agents?: readonly ParticipantRef[]): (InlineToken & { bold: boolean; at: number })[];
 
 export function parseTaskLine(line: string): ParsedTaskLine | null;
 

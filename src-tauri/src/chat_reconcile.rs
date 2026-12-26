@@ -206,7 +206,7 @@ pub struct ReconnectFocus {
 pub struct ReconnectSyncStatus {
     pub node: String,
     pub peer: String,
-    /// `syncing`, `waiting`, `complete`, or `failed`.
+    /// `syncing`, `slow` (still syncing, past its limit), `waiting`, `complete`, or `failed`.
     pub phase: String,
     pub detail: String,
 }
@@ -216,6 +216,34 @@ struct ReconnectSession {
     peer: String,
     phase: String,
     started: Instant,
+    caught_up: CaughtUp,
+}
+
+/// What has been seen current at least once since the computer came back. A chat the AIs keep
+/// writing in, or a task list they keep changing, is behind again a moment later; asking for all
+/// of it to be current in the same instant meant a busy council never finished catching up.
+#[derive(Default)]
+struct CaughtUp {
+    chats: HashSet<String>,
+    board: bool,
+}
+
+impl CaughtUp {
+    /// What is left, for the person: `None` once everything has been current once.
+    fn left(&self, chats: &[String]) -> Option<String> {
+        let behind = chats.iter().filter(|chat| !self.chats.contains(*chat)).count();
+        let chats = match behind {
+            0 => None,
+            1 => Some("1 chat".to_string()),
+            many => Some(format!("{many} chats")),
+        };
+        match (chats, self.board) {
+            (None, true) => None,
+            (Some(chats), true) => Some(chats),
+            (None, false) => Some("the task list".into()),
+            (Some(chats), false) => Some(format!("{chats} and the task list")),
+        }
+    }
 }
 
 fn remove_disconnected_reconnects(
@@ -227,7 +255,7 @@ fn remove_disconnected_reconnects(
         if connected.contains(node) {
             return true;
         }
-        if session.phase == "syncing" {
+        if matches!(session.phase.as_str(), "syncing" | "slow") {
             interrupted.push(ReconnectSyncStatus {
                 node: node.clone(),
                 peer: session.peer.clone(),
@@ -245,7 +273,7 @@ fn remove_disconnected_reconnects(
 fn reconnect_terminal(
     status: &ReconnectSession,
     board_error: Option<&str>,
-    synced: bool,
+    left: Option<&str>,
     elapsed: Duration,
     limit: Duration,
 ) -> Option<(&'static str, String)> {
@@ -254,12 +282,12 @@ fn reconnect_terminal(
     }
     if let Some(error) = board_error {
         Some(("failed", format!("Task sync failed: {error}. Consilium will retry.")))
-    } else if synced {
-        Some(("complete", String::new()))
-    } else if elapsed >= limit {
-        Some(("failed", "Sync is taking longer than expected. Consilium is still retrying.".into()))
     } else {
-        None
+        match left {
+            None => Some(("complete", String::new())),
+            Some(left) if elapsed >= limit => Some(("slow", format!("Still syncing: {left} left to check. Nothing is lost, and Consilium keeps trying."))),
+            Some(_) => None,
+        }
     }
 }
 
@@ -616,11 +644,8 @@ fn peer_conversations(sync: &Sync, node: &str) -> Vec<String> {
     conversations
 }
 
-fn peer_chats_synced(sync: &Sync, link: &crate::link::Link, node: &str, session: u64) -> bool {
-    if !link.peer_queue_idle(node) {
-        return false;
-    }
-    let conversations = peer_conversations(sync, node);
+/// The chats among `conversations` that are current with `node` right now.
+fn current_chats(sync: &Sync, conversations: &[String], node: &str, session: u64) -> Vec<String> {
     let epochs: HashMap<_, _> = conversations
         .iter()
         .map(|local| (local.clone(), sync.reconciliation.epoch(local)))
@@ -635,30 +660,30 @@ fn peer_chats_synced(sync: &Sync, link: &crate::link::Link, node: &str, session:
     };
     let pending_replies = sync.sent.lock().unwrap().clone();
     let progress = sync.reconciliation.progress.lock().unwrap();
-    conversations.iter().all(|local| {
+    conversations.iter().filter(|local| {
         unsent
-            .get(local)
+            .get(*local)
             .is_none_or(HashSet::is_empty)
             && pending
-                .get(local)
+                .get(*local)
                 .is_none_or(HashSet::is_empty)
             && uncertain
-                .get(local)
+                .get(*local)
                 .is_none_or(HashSet::is_empty)
             && !pending_replies
                 .iter()
-                .any(|(conversation, _)| conversation == local)
-            && progress.get(&(local.clone(), node.to_string())).is_some_and(|receipt| {
+                .any(|(conversation, _)| conversation == *local)
+            && progress.get(&((*local).clone(), node.to_string())).is_some_and(|receipt| {
                 receipt.verified
                     && receipt.session == session
-                    && epochs.get(local) == Some(&receipt.epoch)
+                    && epochs.get(*local) == Some(&receipt.epoch)
             })
-    })
+    }).cloned().collect()
 }
 
 /// Publishes exactly one reconnect notice, a persistent syncing state, and one terminal state for
-/// each authenticated transport generation. Completion requires both every known chat and the
-/// current universal task-board fingerprint to have drained through the peer's durable queue.
+/// each authenticated transport generation. Completion requires every known chat and the universal
+/// task board to have been current once in this generation (`CaughtUp`).
 /// The task-change note for a completed reconnect and the chat it belongs in: directly under the
 /// peer's newest reconciled chat from this session (the older copy has just received its missed
 /// messages there), else the peer chat updated most recently. None when no task changed.
@@ -732,6 +757,7 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
                     peer: peer.clone(),
                     phase: "syncing".into(),
                     started: Instant::now(),
+                    caught_up: CaughtUp::default(),
                 },
             );
             notices.push(ReconnectSyncStatus {
@@ -747,13 +773,19 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
         let board_error = sync.board_error.lock().unwrap().clone()
             .or_else(|| sync.board_receive_errors.lock().unwrap().get(&node).cloned())
             .or_else(|| sync.board_peer_errors.lock().unwrap().get(&node).cloned());
-        let synced = sync.board_synced_with(link, &node).unwrap_or(false)
-            && peer_chats_synced(sync, link, &node, generation);
+        // A finished reconnect stays finished; there is nothing left to work out for it.
+        if status.phase == "complete" { continue; }
+        let chats = peer_conversations(sync, &node);
+        if link.peer_queue_idle(&node) {
+            status.caught_up.chats.extend(current_chats(sync, &chats, &node, generation));
+        }
+        status.caught_up.board |= sync.board_synced_with(link, &node).unwrap_or(false);
+        let left = status.caught_up.left(&chats);
         let limit = reconnect_limit(reconnect_conversations(sync, &node));
-        let terminal = reconnect_terminal(status, board_error.as_deref(), synced, status.started.elapsed(), limit)
+        let terminal = reconnect_terminal(status, board_error.as_deref(), left.as_deref(), status.started.elapsed(), limit)
             .map(|(phase, detail)| {
                 if phase != "complete" { return (phase, detail); }
-                let chats = peer_conversations(sync, &node).len();
+                let chats = chats.len();
                 let tasks = crate::tasks::load(sync.store.dir(), "").tasks.len();
                 ("complete", format!("Sync complete: {chats} chats and {tasks} tasks are current."))
             });
@@ -1544,12 +1576,13 @@ mod tests {
             peer: "PC".into(),
             phase: "complete".into(),
             started: Instant::now(),
+            caught_up: CaughtUp::default(),
         };
         assert_eq!(
             reconnect_terminal(
                 &completed,
                 Some("a later background packet is still queued"),
-                false,
+                Some("1 chat"),
                 Duration::from_secs(181),
                 RECONNECT_LIMIT,
             ),
@@ -1561,9 +1594,10 @@ mod tests {
             peer: "PC".into(),
             phase: "failed".into(),
             started: Instant::now(),
+            caught_up: CaughtUp::default(),
         };
         assert_eq!(
-            reconnect_terminal(&failed, None, true, Duration::from_secs(181), RECONNECT_LIMIT),
+            reconnect_terminal(&failed, None, None, Duration::from_secs(181), RECONNECT_LIMIT),
             Some(("complete", String::new())),
             "a failed attempt may still recover once both peers confirm convergence",
         );
@@ -1576,9 +1610,11 @@ mod tests {
             peer: "Linked computer".into(),
             phase: phase.into(),
             started: Instant::now(),
+            caught_up: CaughtUp::default(),
         };
         let mut sessions = HashMap::from([
             ("lost".into(), session("syncing")),
+            ("late".into(), session("slow")),
             ("live".into(), session("syncing")),
             ("finished".into(), session("complete")),
             ("failed".into(), session("failed")),
@@ -1586,8 +1622,8 @@ mod tests {
         let connected = HashSet::from(["live".into()]);
 
         let notices = remove_disconnected_reconnects(&mut sessions, &connected);
-        assert_eq!(notices.len(), 1);
-        assert_eq!((&notices[0].node[..], &notices[0].phase[..]), ("lost", "waiting"));
+        let told: HashSet<_> = notices.iter().map(|notice| (&notice.node[..], &notice.phase[..])).collect();
+        assert_eq!(told, HashSet::from([("lost", "waiting"), ("late", "waiting")]));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions["live"].phase, "syncing");
         assert!(remove_disconnected_reconnects(&mut sessions, &connected).is_empty());
@@ -2412,21 +2448,21 @@ mod tests {
     fn a_reconnect_is_given_one_turn_of_the_list_before_it_is_called_slow() {
         let every = CATCH_UP_EVERY;
         let batch = CATCH_UP;
-        let syncing = ReconnectSession { generation: 7, peer: "PC".into(), phase: "syncing".into(), started: Instant::now() };
-        let slow = Some(("failed", "Sync is taking longer than expected. Consilium is still retrying.".to_string()));
+        let syncing = ReconnectSession { generation: 7, peer: "PC".into(), phase: "syncing".into(), started: Instant::now(), caught_up: CaughtUp::default() };
+        let slow = Some(("slow", "Still syncing: 1 chat left to check. Nothing is lost, and Consilium keeps trying.".to_string()));
         for conversations in [0, 1, batch, 6 * batch, 6 * batch + 1, 200, 1000, 50_000] {
             // The last batch is checked a whole turn after the first; it is not slow before then.
             let turn = every * conversations.div_ceil(batch).max(1) as u32;
             let limit = reconnect_limit(conversations);
             assert!(limit > turn && limit >= RECONNECT_LIMIT, "{conversations} conversations");
-            assert_eq!(reconnect_terminal(&syncing, None, false, turn, limit), None, "{conversations} conversations");
-            assert_eq!(reconnect_terminal(&syncing, None, false, limit, limit), slow, "{conversations} conversations");
+            assert_eq!(reconnect_terminal(&syncing, None, Some("1 chat"), turn, limit), None, "{conversations} conversations");
+            assert_eq!(reconnect_terminal(&syncing, None, Some("1 chat"), limit, limit), slow, "{conversations} conversations");
         }
         // A short list keeps the limit it always had.
         assert_eq!(reconnect_limit(1), Duration::from_secs(180));
         assert_eq!(reconnect_limit(4 * batch), Duration::from_secs(180));
         // 300 conversations take fifteen checks, 30 seconds apart: 181 seconds in is not slow.
-        assert_eq!(reconnect_terminal(&syncing, None, false, Duration::from_secs(181), reconnect_limit(300)), None);
+        assert_eq!(reconnect_terminal(&syncing, None, Some("1 chat"), Duration::from_secs(181), reconnect_limit(300)), None);
         assert_eq!(reconnect_limit(usize::MAX), every.saturating_mul(u32::MAX));
 
         // The list counted is the longer of this computer's own and the linked computer's.
@@ -2579,6 +2615,37 @@ mod tests {
         assert!(restarted.outgoing(&answer).is_none(), "showing it in the window does not send it again");
         assert!(verified(&restarted, &local, "owner-node"));
         assert_eq!(restarted.store.load(&local).unwrap().len(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_chat_the_ais_keep_writing_in_does_not_hold_up_a_reconnect() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        let quiet = owner.store.create("Quiet").unwrap().id;
+        owner.store.append(&quiet, "human", "message", vec![], "Hello").unwrap();
+        let chats = peer_conversations(&owner, "mirror-node");
+        assert!(chats.contains(&conversation) && chats.contains(&quiet));
+        let session = |sync: &Sync, chat: &str| sync.reconciliation.progress.lock().unwrap()
+            .get(&(chat.to_string(), "mirror-node".to_string())).map(|receipt| receipt.session);
+        let mut caught_up = CaughtUp { board: true, ..CaughtUp::default() };
+
+        // The busy chat is checked, then written in again before the quiet one has its turn.
+        repair(&owner, &mirror, &conversation);
+        let generation = session(&owner, &conversation).unwrap();
+        caught_up.chats.extend(current_chats(&owner, &chats, "mirror-node", generation));
+        assert_eq!(caught_up.left(&chats).as_deref(), Some("1 chat"));
+        owner.reconciliation.changed(&conversation);
+        repair(&owner, &mirror, &quiet);
+        let now = current_chats(&owner, &chats, "mirror-node", generation);
+        assert_eq!(now, [quiet.clone()], "the two are never current in the same instant");
+        caught_up.chats.extend(now);
+        assert_eq!(caught_up.left(&chats), None, "each has been current since the reconnect");
+
+        // A check from an earlier connection is not proof about this one.
+        assert!(current_chats(&owner, &chats, "mirror-node", generation + 1).is_empty());
+        assert_eq!(CaughtUp::default().left(&[]).as_deref(), Some("the task list"));
+        assert_eq!(CaughtUp::default().left(&chats).as_deref(), Some("2 chats and the task list"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

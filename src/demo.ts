@@ -1267,6 +1267,7 @@ export const demoApi = {
   setShortHistory: async (_on: boolean) => {},
   setLiveReplies: async (_on: boolean) => {},
   setLocalShapedReplies: async (_on: boolean) => {},
+  setLocalThinking: async (_on: boolean) => {},
   localWorkLog: async (): Promise<LocalWorkLogView> => {
     demoLocalWork ??= demoLocalWorkTurns();
     return { on: demoLocalWorkLogOn, kept: demoLocalWork.length, entries: demoLocalWork, detailed: 100 };

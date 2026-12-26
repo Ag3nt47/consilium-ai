@@ -60,6 +60,8 @@ mod handover_log;
 mod hot_path_cost_tests;
 #[cfg(test)]
 mod seam_faults_tests;
+#[cfg(test)]
+mod local_trial_tests;
 mod local_reply;
 mod local_work_log;
 mod cloud_turn_log;
@@ -739,6 +741,12 @@ fn set_live_replies(state: State<AppState>, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_local_shaped_replies(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_shaped_replies(on).map(|_| ())
+}
+
+/// Whether local models that can think before they answer do so (see `apiagent`).
+#[tauri::command]
+fn set_local_thinking(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_thinking(on).map(|_| ())
 }
 
 /// "Search by meaning" (see `meaning`): the switch.
@@ -3815,6 +3823,7 @@ pub fn run() {
             set_guides_on_demand,
             set_short_history,
             set_local_shaped_replies,
+            set_local_thinking,
             set_meaning_search,
             meaning_status,
             find_meaning_models,

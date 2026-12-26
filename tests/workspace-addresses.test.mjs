@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   applyWorkspaceEvents, closeWorkspacePane, emptyWorkspaceLayout, normalizeWorkspacePath, openWorkspacePane,
   parseWorkspaceCommands, sanitizeWorkspaceLayout, workspaceAddress, workspaceAddressFromEntry, workspaceHasFiles,
-  workspaceIsOpen, workspaceMapEmbedUrl, workspacePaneLabel, workspaceTarget,
+  toggleWorkspace, workspaceIsOpen, workspaceMapEmbedUrl, workspacePaneLabel, workspaceTarget,
 } from "../src/workspace-state.mjs";
 
 test("a pane can be named by a secure web address, kept exactly as one spelling", () => {
@@ -145,4 +145,17 @@ test("AIs are told how to open a web page, a map and a window of their own, and 
   for (const example of ["https://example.com/a", "map 48.85,2.35", "map 48.85,2.35,14"]) {
     assert.ok(normalizeWorkspacePath(example), `${example} must open as the guidance says`);
   }
+});
+
+test("the Workspace button opens an empty workspace, and puts one with panes away without losing them", () => {
+  const empty = emptyWorkspaceLayout();
+  const opened = toggleWorkspace(empty);
+  assert.ok(workspaceIsOpen(opened) && !opened.chatOnly);
+  assert.equal(workspaceIsOpen(toggleWorkspace(opened)), false);
+  const map = openWorkspacePane(opened, "map:48.85,2.35,12", "human");
+  const away = toggleWorkspace(map);
+  assert.deepEqual([away.chatOnly, away.panes], [true, map.panes]);
+  assert.equal(toggleWorkspace(away).chatOnly, false);
+  // The last pane was closed while the workspace was away: the button still opens it.
+  assert.ok(workspaceIsOpen(toggleWorkspace({ ...empty, chatOnly: true })) && !toggleWorkspace({ ...empty, chatOnly: true }).chatOnly);
 });

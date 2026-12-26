@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.3
+
+- **Local AIs read less and answer sooner.**
+  - A local AI is told about voice, saving memories and specialist helpers only when the request is about them. An empty task list takes one line, and a command's output is not repeated when it is already the newest message.
+  - Rule books are matched on whole words, so a request about "pager.py" no longer brings the rules for web pages.
+  - In a scripted four-step job, the text a local model has to read anew went from 22,412 to 15,554 characters (31% less).
+  - **Let local AIs think before answering** in Settings can be turned off for models that think first. One small model used 27 tokens instead of 169 for a one-sentence answer. It stays on by default, because thinking can help on harder work.
+  - A local model that thinks and then says nothing is asked again without thinking.
+- **The left menu can get out of the way.** **Hide** puts it away until you press **Menu** at the top left. **Auto-hide** slides it out when the mouse touches the left edge, and away again when the mouse goes back to the chat. It is always there when Consilium starts. The menu also takes less height, and AI names are no longer cut to a letter or two in a narrow window.
+- **Explainability is three lines at most.** What changed last is typed in at the bottom and older lines move up, dimmed once they are no longer true. The heading says how many AIs are working; point at it to see all of them.
+- **A Workspace button** under the chat opens and closes the workspace beside it. The small unlabelled icon it replaces is gone. With the workspace open, the buttons under the chat take fewer rows, and the task badge no longer covers the workspace's own buttons.
+- **"Sync failed" between linked computers** no longer appears only because the AIs are busy. A conversation they kept writing in was never counted as caught up, so after three minutes a working sync was called failed. Each conversation now has to match once after a reconnect. If that takes long, the badge says "Still syncing…" and what is left.
+- **The top bar** is no longer cut off at the top of the window when the conversation is long.
+- **Bold text** in messages is drawn as bold instead of showing its asterisks, and answers still being written show code, bold and names as the finished message does.
+
 ## 0.4.2
 
 Repairs only: no new features and no change to how anything is saved. The whole record, with each cause and test, is in [docs/MAINTENANCE_0.4.2.md](docs/MAINTENANCE_0.4.2.md).
