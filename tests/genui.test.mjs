@@ -45,6 +45,8 @@ const GOOD = {
   steps: { steps: [{ id: "a", title: "Install", state: "done", command: "npm ci" }, { id: "b", title: "Build", state: "failed", output: "error TS2339" }] },
   dashboard: { columns: 2, note: "The last hour.", items: [{ widget: "latency", span: 2 }, { widget: "errors" }, { widget: "todo", height: "tall" }] },
   film: { cast: [{ id: "mia", widget: "mia" }], shots: [{ id: "s1", seconds: 2, actors: [{ who: "mia" }], camera: { from: [0, 1, 3], to: [0, 1, 0] }, say: [{ at: 0.5, who: "mia", text: "Hello." }] }] },
+  drawings: { palette: { ink: "#2a2140" }, drawings: [{ id: "dot", parts: [{ id: "all", shapes: [{ d: "M0 0L9 0L9 9Z", fill: "ink" }] }] }] },
+  anime: { sheets: [{ id: "mia", widget: "mia" }], shots: [{ id: "s1", seconds: 2, layers: [{ id: "mia", sheet: "mia", drawing: "dot", keys: [[0, 960, 540]] }], say: [{ id: "m01", at: 0.5, text: "Hello." }] }] },
 };
 
 test("every registered type draws from a good payload and says itself in text", () => {
@@ -537,7 +539,8 @@ test("the AI guidance gives the model's fields and limits as the checks have the
   // A dashboard costs 281: its name among the types, one sentence and its shape. It saves posting
   // cards a second time to show them side by side, and an edit to one of them then updates both.
   // A film costs 28 here, its name and a pointer: its own guide is sent only when it is wanted.
-  assert.ok(guidance.length <= 6360, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
+  // Drawings and the anime card cost 48 together, in the same way.
+  assert.ok(guidance.length <= 6376, `the guidance is sent with every request, so it stays short: ${guidance.length} characters`);
   assert.ok(guidance.includes('To show several cards together, post each as itself, then a dashboard {"columns":2,"items":[{"widget":"another-widget_id","span":2,"height":"short|medium|tall"}],"note":"..."}: up to 4 columns and 12 cards, never another dashboard, and an edit to a card shows there too. film: see Films below. '));
   // The limits an AI is told are the ones the check has, the shape it is shown draws, and every type the checks know is named.
   const checks = read("../src/genui.mjs");
@@ -576,10 +579,10 @@ test("the widget document's own examples draw, and it gives the model's limits a
   assert.deepEqual(drawn.find((made) => made.id === "overview").data, { columns: 2, note: "The last hour.", items: [{ widget: "latency", span: 2, height: "auto" }, { widget: "errors", span: 1, height: "auto" }, { widget: "todo", span: 1, height: "tall" }] });
   for (const said of [
     "| `columns` | 1 to 4. 2 when left out. |", "1 to 12 items", "No card is named twice", "1 (the default) up to `columns`", "`short` (200 px), `medium` (320 px) or `tall` (480 px)",
-    "more than 4 columns or 12 items", "a dashboard that names itself", "That is seventeen types", "**The cards still appear in the chat as themselves.**", "sent to the AI that drew *that card*",
+    "more than 4 columns or 12 items", "a dashboard that names itself", "That is nineteen types", "**The cards still appear in the chat as themselves.**", "sent to the AI that drew *that card*",
     "four columns become two when the dashboard is narrower than 960 px, three become two under 720 px, and under 480 px there is one", "A dashboard draws the first model it names, and only while that cell is in view",
   ]) assert.ok(plain.includes(said), said);
-  assert.equal(Object.keys(WIDGET_TYPES).length, 17);
+  assert.equal(Object.keys(WIDGET_TYPES).length, 19);
   assert.match(plain, /Nothing an AI sends makes the card load anything\. A surface pattern is drawn by Consilium .* A sound is made by Consilium from numbers\. No field of a model holds a file or an address/);
   // Every pattern the checks accept is named, and none that they do not.
   const row = document.split("\n").find((line) => line.startsWith("| `pattern` |"));

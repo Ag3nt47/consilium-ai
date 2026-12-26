@@ -20,6 +20,9 @@
 // is one `WIDGET-ACTION:` line to the AI that drew the widget (`actionLine`). An AI updates a
 // widget by posting the same `widget_id` again with a higher `version`.
 
+import { animeSheets, celChecks } from "./cel-check.mjs";
+export { animeSheets };
+
 export const WIDGET_LANGUAGES = new Set(["widget", "genui"]);
 export const MAX_WIDGET_BYTES = 128 * 1024;
 export const LIFECYCLE_STATES = ["loading", "partial", "ready", "stale", "error"];
@@ -902,6 +905,8 @@ const dashboardText = (data) => [
  * What each type is. `actions` are the only events a widget of that type may send; an action
  * marked `once` answers the widget, so no second answer is taken for the same version.
  */
+const cel = celChecks({ isObject, line, number, within, hex, bad, ID, idList, soundEffects, music, effects: FILM_EFFECTS });
+
 export const WIDGET_TYPES = {
   chart: { label: "Chart", check: chart, text: chartText, actions: {} },
   diff: { label: "Proposed changes", check: diff, text: diffText, actions: { apply_changes: { once: true } } },
@@ -920,6 +925,8 @@ export const WIDGET_TYPES = {
   steps: { label: "Steps", check: steps, text: stepsText, actions: { retry_step: {} } },
   dashboard: { label: "Dashboard", check: dashboard, text: dashboardText, actions: {} },
   film: { label: "Film", check: film, text: filmText, actions: {} },
+  drawings: { label: "Drawings", check: cel.drawings, text: cel.drawingsText, actions: {} },
+  anime: { label: "Anime", check: cel.anime, text: cel.animeText, actions: {} },
 };
 
 // ---------------------------------------------------------------------------------------------

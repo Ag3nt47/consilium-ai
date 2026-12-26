@@ -1,6 +1,6 @@
 export type LifecycleState = "loading" | "partial" | "ready" | "stale" | "error";
 export type ThemeOverride = "app" | "light" | "dark";
-export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps" | "dashboard" | "film";
+export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps" | "dashboard" | "film" | "drawings" | "anime";
 
 export interface ChartData {
   kind: "line" | "area" | "bar" | "scatter";
@@ -115,6 +115,17 @@ export type DashboardCell = DashboardItem & (
 );
 export interface StepsData { steps: { id: string; title: string; state: "done" | "doing" | "todo" | "failed" | "skipped"; command: string; output: string; seconds: number | null }[] }
 
+/** One flat shape of a drawing: a filled path, an inked line, or a soft dab. */
+export interface CelShape { d?: string; fill: string; ink: string; width: number; taper: number; alpha: number; blend: string; rims: { ink: string; width: number }[]; inside: CelShape[]; soft?: { x: number; y: number; rx: number; ry: number; turn: number } }
+export interface DrawingPart { id: string; parent: string | null; pivot: number[]; sway: { degrees: number; seconds: number; phase: number } | null; shapes: CelShape[] | null; cels: Record<string, CelShape[]> | null; shows: string }
+export interface Drawing { id: string; name: string; note: string; box: number[]; origin: number[]; parts: DrawingPart[] }
+export type CelColour = string | { from: number[]; to?: number[]; radius?: number; stops: (number | string)[][] };
+export interface DrawingsData { note: string; paper: string; palette: Record<string, CelColour>; drawings: Drawing[] }
+export interface AnimeLayer { id: string; sheet: string; drawing: string; origin: number[] | null; from: number; until: number; depth: number | null; flip: 1 | -1; smooth: boolean; over: boolean; blend: string; wind: number; timing: string; keys: number[][]; cels: [number, string, string][]; moves: Record<string, { keys: number[][]; timing: string }>; blink: { part: string; cel: string; every: number; offset: number } | null; talk: { part: string; cels: string[] } | null }
+export interface AnimeSay { id: string; at: number; seconds: number; by: string; text: string; en: string }
+export interface AnimeShot { id: string; title: string; note: string; seconds: number; paper: string; camera: { keys: number[][]; timing: string; shake: number[][] }; layers: AnimeLayer[]; say: AnimeSay[]; effects: FilmShot["effects"]; sounds: { at: number; sound: string; volume: number }[] }
+export interface AnimeData { note: string; pencil: boolean; seconds: number; sheets: { id: string; widget: string }[]; shots: AnimeShot[]; sounds: ModelSound[]; songs: (ModelMusic & { id: string })[]; music: { song: string; from: number; to: number; volume: number }[] }
+
 interface WidgetBase { id: string; version: number; title: string; state: LifecycleState; run: string; theme: ThemeOverride; message: string }
 export type Widget =
   | (WidgetBase & { type: "chart"; data: ChartData | null })
@@ -133,7 +144,9 @@ export type Widget =
   | (WidgetBase & { type: "form"; data: FormData | null })
   | (WidgetBase & { type: "steps"; data: StepsData | null })
   | (WidgetBase & { type: "dashboard"; data: DashboardData | null })
-  | (WidgetBase & { type: "film"; data: FilmData | null });
+  | (WidgetBase & { type: "film"; data: FilmData | null })
+  | (WidgetBase & { type: "drawings"; data: DrawingsData | null })
+  | (WidgetBase & { type: "anime"; data: AnimeData | null });
 
 export interface ActionEvent { widget_id: string; version: number; action: string; payload: Record<string, unknown>; key: string }
 export interface SentAction extends ActionEvent { at: number }
@@ -164,6 +177,8 @@ export const FILM_EFFECTS: readonly string[];
 export const FILM_WORDS: readonly string[];
 /** Each cast member with the source of its model card, or why there is none. */
 export function filmCast(data: FilmData, index: WidgetIndex): (FilmMember & { source: string; reason: string })[];
+/** The cards of drawings a film is played from, with the source of each or why there is none. */
+export function animeSheets(data: AnimeData, index: WidgetIndex): { id: string; widget: string; source: string; reason: string }[];
 export function dashboardCells(data: DashboardData, index: WidgetIndex): DashboardCell[];
 export const WIDGET_TYPES: Record<WidgetType, { label: string; actions: Record<string, { once?: boolean }> }>;
 export function isWidgetLanguage(language: unknown): boolean;
