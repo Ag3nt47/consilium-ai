@@ -38,7 +38,8 @@ export function speechAt(shot, at, voices) {
 
 /** What one layer's drawing shows at a moment. */
 export function poseAt(layer, at, speech) {
-  const cels = {}, parts = {};
+  // Without a prototype, a part may have any name, also one every object already has.
+  const cels = Object.create(null), parts = Object.create(null);
   for (const [when, part, cel] of layer.cels) if (when <= at + 1e-6) cels[part] = cel;
   for (const [part, move] of Object.entries(layer.moves)) {
     const [x, y, turn, sx, sy] = keyed(move.keys, at, move.timing);

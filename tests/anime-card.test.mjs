@@ -44,7 +44,7 @@ test("a sheet of drawings is checked and every shape is written out in full", ()
 });
 
 test("a path can draw and do nothing else, and a colour is one of the palette's", () => {
-  for (const d of ["url(#x)", "M0 0A5 5 0 0 1 9 9", "m0 0l9 9", "", "M0 0<script>", 7]) refused("drawings", art((data) => { data.drawings[0].parts[0].shapes[0].d = d; }), /needs a path/);
+  for (const d of ["url(#x)", "M0 0A5 5 0 0 1 9 9", "m0 0l9 9", "", "M0 0<script>", 7, "M", "M0 0L1.2.3 4", "M0 0L5", "M0 0C1 2 3 4 5", "M0 0L--1 2", "M0 0L1,,2 3", "M0 0Z4", "M0 0L99999999 1"]) refused("drawings", art((data) => { data.drawings[0].parts[0].shapes[0].d = d; }), /needs a path/);
   refused("drawings", art((data) => { data.drawings[0].parts[0].shapes[0].inside[0].d = "javascript:1"; }), /needs a path/);
   for (const fill of ["hair", "constructor", "__proto__", "url(x)"]) refused("drawings", art((data) => { data.drawings[0].parts[0].shapes[0].fill = fill; }), /not in the palette/);
   refused("drawings", art((data) => { data.palette.skin = "expression(1)"; }), /palette's "skin"/);

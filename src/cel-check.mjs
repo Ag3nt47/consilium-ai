@@ -7,6 +7,18 @@ const TIMINGS = ["even", "soft", "out", "in", "hold", "pop"];
 const FAR = 20_000;
 const MAX = { colours: 120, drawings: 40, parts: 40, cels: 24, shapes: 260, all: 4000, path: 12_000, shots: 80, layers: 24, seconds: 300, says: 8, songs: 8, cues: 48 };
 
+const NEEDS = { M: 2, L: 2, C: 6, Q: 4, Z: 0 };
+/** Whether every command of a path has the numbers it needs. One bad number and the canvas refuses the whole drawing. */
+function drawable(d) {
+  if (typeof d !== "string" || d.length > MAX.path || !PATH.test(d)) return false;
+  for (const [, command, rest] of d.matchAll(/([MLCQZ])([^MLCQZ]*)/g)) {
+    const numbers = rest.trim() ? rest.trim().split(/\s*,\s*|\s+/) : [], needs = NEEDS[command];
+    if (needs ? !numbers.length || numbers.length % needs : numbers.length) return false;
+    if (!numbers.every((each) => /^-?(\d+\.?\d*|\.\d+)$/.test(each) && Math.abs(Number(each)) <= FAR)) return false;
+  }
+  return true;
+}
+
 /** `kit` is genui.mjs's own small readers, so both files read a number, a name and a colour the same way. */
 export function celChecks(kit) {
   const { isObject, line, number, within, hex, bad, ID, idList, soundEffects, music, effects: EFFECTS } = kit;
@@ -47,7 +59,7 @@ export function celChecks(kit) {
         if (!at || !(rx > 0 && rx <= FAR) || !(ry > 0 && ry <= FAR) || !out.fill || typeof palette[out.fill] === "object") { wrong ||= `${where} has a soft dab that needs x, y, rx, ry and a plain colour.`; return null; }
         return { ...out, soft: { x: at[0], y: at[1], rx, ry, turn: within(s.turn, -360, 360, 0) } };
       }
-      if (typeof raw.d !== "string" || raw.d.length > MAX.path || !PATH.test(raw.d) || (!out.fill && !out.ink)) { wrong ||= `${where} needs a path \`d\` of M, L, C, Q and Z with plain numbers, and a \`fill\` or an \`ink\`.`; return null; }
+      if (!drawable(raw.d) || (!out.fill && !out.ink)) { wrong ||= `${where} needs a path \`d\` of M, L, C, Q and Z, each with all its numbers parted by spaces or commas, and a \`fill\` or an \`ink\`.`; return null; }
       out.d = raw.d;
       for (const rim of Array.isArray(raw.rims) ? raw.rims.slice(0, 3) : []) { const ink = known(rim?.ink), width = number(rim?.width); if (ink && width > 0 && width <= 200) out.rims.push({ ink, width }); }
       if (Array.isArray(raw.inside) && deep < 3) for (const each of raw.inside) { const made = shape(each, where, deep + 1); if (!made) return null; out.inside.push(made); }
