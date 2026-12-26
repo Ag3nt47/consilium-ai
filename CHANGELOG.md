@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.4
+
+- **Films.** A new `film` card cuts shots together and saves them as one video with sound, at 720p, 1080p or 4K. The AIs design each character and each set as a 3D model card, then the film puts them in shots: who is there, what they do and feel, the camera, the cut, subtitles or bubbles, effects, sounds and music. Play it, step through it, see it as a storyboard, or switch it to a pencil sketch. It is data like every other card, checked against fixed limits: no code, no files, no addresses. See [the film card](docs/GENERATIVE_WIDGETS.md#the-film-card).
+- **An anime look for 3D cards**, with drawn faces: thirteen expressions, blinking, and mouths that follow the words in a film. New for every model: parts that glow or can be seen through, eased animations, lofts that stay level, stars, and coloured light and shade.
+- **A second demo**: Settings, App and updates, **Play the anime demo**. A scripted council takes one prompt to a finished 86-second film, "A Star for the Lighthouse". The cards, buttons and exports in it are the app's own. See [docs/DEMO.md](docs/DEMO.md).
+- The AIs get the instructions for films only when a conversation is about one, or when they ask with `GUIDE: film`. The guide to cards grew by about 50 characters.
+- **Painting a 3D model's skin no longer holds up the window** the first time it is drawn. It is done in short steps, in a little over half the time, and looks exactly the same.
+
 ## 0.4.3
 
 - **Local AIs read less and answer sooner.**

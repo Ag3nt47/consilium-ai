@@ -1,6 +1,6 @@
 export type LifecycleState = "loading" | "partial" | "ready" | "stale" | "error";
 export type ThemeOverride = "app" | "light" | "dark";
-export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps" | "dashboard";
+export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps" | "dashboard" | "film";
 
 export interface ChartData {
   kind: "line" | "area" | "bar" | "scatter";
@@ -21,12 +21,23 @@ type Triple = [number, number, number];
 interface PartBase {
   id: string; name: string; parent: string | null; scenery: boolean; position: Triple; rotation: Triple; offset: Triple; scale: Triple; color: string;
   color2: string; pattern: "none" | "stripes" | "spots" | "scales" | "checker" | "hide" | "noise"; patternScale: number; roughness: number; metalness: number;
+  glow: boolean; opacity: number; face: FaceStyle | null;
+}
+export type FaceMood = "neutral" | "gentle" | "happy" | "joy" | "sad" | "crying" | "worried" | "afraid" | "surprised" | "determined" | "angry" | "awe" | "calm";
+export const FACE_MOODS: readonly FaceMood[];
+/** The shape of a mouth that is speaking. */
+export type SpokenShape = "a" | "i" | "u" | "e" | "o" | "m";
+export interface FaceStyle {
+  skin: string; eyes: string; glint: string; lines: string; brows: string; blush: string; shape: "round" | "soft" | "sharp" | "bead";
+  size: number; gap: number; height: number; mouth: number; brow: number; freckles: boolean;
 }
 /** Keys of `[seconds, x, y, z]`. */
 export type ModelKeys = [number, number, number, number][];
 export interface ModelClip {
   id: string; name: string; duration: number; loop: boolean;
-  tracks: { part: string; rotation: ModelKeys | null; position: ModelKeys | null }[];
+  /** Slow away from each key and slow into the next. */
+  ease: boolean;
+  tracks: { part: string; rotation: ModelKeys | null; position: ModelKeys | null; scale: ModelKeys | null }[];
   events: { at: number; sound: string }[];
 }
 export type SoundWave = "sine" | "square" | "sawtooth" | "triangle" | "noise";
@@ -37,8 +48,8 @@ export interface SoundLayer {
 }
 export interface ModelSound { id: string; name: string; duration: number; layers: SoundLayer[] }
 export interface ModelMusic {
-  name: string; tempo: number; beats: number; volume: number;
-  tracks: { wave: Exclude<SoundWave, "noise"> | "kick" | "snare" | "hat"; volume: number; notes: { beat: number; midi: number; beats: number }[] }[];
+  name: string; tempo: number; beats: number; volume: number; echo: number;
+  tracks: { wave: Exclude<SoundWave, "noise"> | "kick" | "snare" | "hat"; volume: number; attack: number; release: number; pluck: boolean; notes: { beat: number; midi: number; beats: number }[] }[];
 }
 export function noteNumber(value: unknown): number | null;
 export type ModelPart = PartBase & (
@@ -50,15 +61,37 @@ export type ModelPart = PartBase & (
   | { shape: "torus"; radius: number; tube: number }
   | { shape: "lathe"; profile: [number, number][] }
   | { shape: "extrude"; outline: [number, number][]; depth: number }
-  | { shape: "loft"; path: [number, number, number, number, number][] }
+  | { shape: "loft"; path: [number, number, number, number, number][]; side?: [number, number, number]; level?: boolean }
 );
 export interface ModelData {
   units: string; note: string; parts: ModelPart[];
   detail: "low" | "medium" | "high"; shading: "smooth" | "flat"; ground: boolean;
-  style: "realistic" | "cartoon";
-  scene: { sky: [string, string] | null; sun: Triple | null; shadows: boolean; water: { level: number; color: string } | null; haze: number; light: number } | null;
+  style: ModelStyle;
+  scene: Surroundings | null;
   camera: { from: Triple; to: Triple } | null;
   animations: ModelClip[]; sounds: ModelSound[]; music: ModelMusic | null;
+}
+export type ModelStyle = "realistic" | "cartoon" | "anime";
+/** The world around a model or a shot. An empty colour is one that was not given. */
+export interface Surroundings {
+  sky: [string, string] | null; sun: Triple | null; shadows: boolean; water: { level: number; color: string } | null; haze: number; light: number;
+  sunColor: string; shade: string; stars: number; disc: boolean;
+}
+/** Keys of `[seconds, ...value]` within a shot. */
+export type FilmKeys = number[][];
+export interface FilmAct { at: number; play: string | null; speed: number; from: number; face: FaceMood | null; look: [number, number] | null; shut: boolean }
+export interface FilmActor { who: string; at: FilmKeys; turn: FilmKeys; tilt: Triple; size: FilmKeys; glow: FilmKeys; on: { who: string; part: string } | null; acts: FilmAct[] }
+export interface FilmSay { at: number; seconds: number; who: string | null; text: string; as: "subtitle" | "bubble" | "title" | "caption"; quiet: boolean }
+export interface FilmEffect { kind: "speed" | "focus" | "impact" | "flash" | "petals" | "snow" | "rain" | "sparkles" | "fade"; at: number; seconds: number; color: string; amount: number; x: number; y: number; angle: number }
+export interface FilmShot {
+  id: string; title: string; seconds: number; set: string | null; scene: Partial<Surroundings>; light: FilmKeys; actors: FilmActor[];
+  camera: { from: FilmKeys; to: FilmKeys; zoom: FilmKeys; roll: FilmKeys; shake: number; ease: boolean };
+  cut: "cut" | "dissolve" | "black" | "white" | "wipe"; cutSeconds: number; say: FilmSay[]; effects: FilmEffect[]; sounds: { at: number; sound: string; volume: number }[]; note: string;
+}
+export interface FilmMember { id: string; widget: string; name: string; color: string; voice: number | null }
+export interface FilmData {
+  note: string; style: ModelStyle; sketch: boolean; twos: boolean; glow: number; seconds: number;
+  cast: FilmMember[]; shots: FilmShot[]; sounds: ModelSound[]; music: ModelMusic | null;
 }
 export interface MapData { latitude: number; longitude: number; zoom: number; label: string }
 
@@ -99,7 +132,8 @@ export type Widget =
   | (WidgetBase & { type: "poll"; data: PollData | null })
   | (WidgetBase & { type: "form"; data: FormData | null })
   | (WidgetBase & { type: "steps"; data: StepsData | null })
-  | (WidgetBase & { type: "dashboard"; data: DashboardData | null });
+  | (WidgetBase & { type: "dashboard"; data: DashboardData | null })
+  | (WidgetBase & { type: "film"; data: FilmData | null });
 
 export interface ActionEvent { widget_id: string; version: number; action: string; payload: Record<string, unknown>; key: string }
 export interface SentAction extends ActionEvent { at: number }
@@ -125,6 +159,11 @@ export const LIFECYCLE_STATES: readonly LifecycleState[];
 export const THEME_OVERRIDES: readonly ThemeOverride[];
 export const ACTION_PREFIX: string;
 export const DASHBOARD_HEIGHTS: readonly DashboardHeight[];
+export const FILM_CUTS: readonly string[];
+export const FILM_EFFECTS: readonly string[];
+export const FILM_WORDS: readonly string[];
+/** Each cast member with the source of its model card, or why there is none. */
+export function filmCast(data: FilmData, index: WidgetIndex): (FilmMember & { source: string; reason: string })[];
 export function dashboardCells(data: DashboardData, index: WidgetIndex): DashboardCell[];
 export const WIDGET_TYPES: Record<WidgetType, { label: string; actions: Record<string, { once?: boolean }> }>;
 export function isWidgetLanguage(language: unknown): boolean;

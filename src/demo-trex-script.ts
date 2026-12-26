@@ -5,8 +5,7 @@
 // The browser demo plays it as scene=trex, and Settings → App and updates → Play the demo plays it
 // in the app (DemoDirector.tsx).
 import { trexStages, type TrexStage } from "./demo-trex.ts";
-
-export interface ScriptLine { sender: string; text: string; minutes: number; to?: string[] }
+import type { DemoTour, ScriptLine, TourBeat } from "./demo-tour.ts";
 
 /** Who speaks in the demo. The names are the council's usual ones; nobody is asked anything. */
 export const TREX_CAST = [
@@ -111,15 +110,6 @@ export const TREX_TASKS: [string, string, number, number][] = [
   ["Files for the engine", "llama", 2, 10],
 ];
 
-/** A press of one of the pinned model card's own buttons, and how long to watch the result. */
-export interface TourPress { press: string; seconds: number; say?: string; voice?: number }
-/**
- * One beat of the demo as it plays by itself: what the caption says (the video's voice reads the
- * same words), which line of the script arrives, and which buttons are pressed afterwards.
- * `voice` is how long those words take to say, so the demo never runs ahead of them.
- */
-export interface TourBeat { id: string; say: string; voice: number; line: number; type?: boolean; pin?: boolean; presses?: TourPress[]; point?: string[]; listen?: boolean }
-
 export const TREX_INTRO = {
   title: "CONSILIUM",
   kicker: "A demo of what the app can do",
@@ -149,7 +139,7 @@ export const TREX_TOUR: TourBeat[] = [
   { id: "prompt", line: 0, type: true, voice: 3.4, say: "It starts with one message, sent to the whole council." },
   { id: "plan", line: 1, voice: 5.9, say: "Claude splits the job into eight steps, one owner each, and posts the plan as a card." },
   { id: "concept", line: 2, voice: 4.7, say: "First, the concept: how big it is, how it stands, and what it has to do." },
-  { id: "blockout", line: 3, pin: true, voice: 11, say: "Gemini blocks it out in twenty boxes. This is a live 3D card: you can turn it, zoom it, and pin it beside the chat, where it stays while the work goes on." },
+  { id: "blockout", line: 3, pin: "trex", voice: 11, say: "Gemini blocks it out in twenty boxes. This is a live 3D card: you can turn it, zoom it, and pin it beside the chat, where it stays while the work goes on." },
   { id: "sculpt", line: 4, voice: 11.6, presses: [{ press: "Wireframe", seconds: 5.5 }, { press: "Wireframe", seconds: 1 }],
     say: "Grok sculpts it. The boxes become smooth solids, each one hung from the part it grows out of. Wireframe shows the polygons: about forty thousand triangles." },
   { id: "movement", line: 5, voice: 5.2, listen: true,
@@ -174,3 +164,5 @@ export const TREX_TOUR: TourBeat[] = [
   { id: "cartoon", line: 12, voice: 6.2, listen: true, presses: [{ press: "Walk", seconds: 4.8 }, { press: "Roar", seconds: 4.2 }, { press: "Idle", seconds: 2 }, { press: "Music", seconds: 0.4 }],
     say: "Same joints, same animations, same sounds, now drawn as a cartoon for the kids' build." },
 ];
+
+export const TREX_DEMO: DemoTour = { title: TREX_TITLE, workspace: "/projects/island-hunt", prompt: TREX_PROMPT, script: trexScript, tasks: TREX_TASKS, intro: TREX_INTRO, outro: TREX_OUTRO, tour: TREX_TOUR };
