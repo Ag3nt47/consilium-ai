@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 - **A night-shift job goes on when the cloud AIs run out.** A local AI takes the job over in the same copy, with what is already done. A local model you ranked under local AI preferences is switched on for it if it is off.
 - **When no AI can work, the job waits.** The wait does not count as the job's time or as a failed try. Before, such a job was given up after a few reminders.
