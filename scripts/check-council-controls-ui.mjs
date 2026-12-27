@@ -26,8 +26,10 @@ ${mockReleaseRuns}
 <script type="module">
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { demoApi } from "/src/demo";
+import { loadDemo } from "/src/demo-data";
 import "/src/styles.css";
+await loadDemo();
+const { demoApi } = await import("/src/demo");
 const count = Number(new URLSearchParams(location.search).get("members") || 6);
 const autoContinue = new URLSearchParams(location.search).get("auto_continue") !== "off";
 const ids = ["gpt", "claude", "gemini", "grok", "deepseek", "llama"].slice(0, count);
@@ -78,8 +80,10 @@ ${mockReleaseRuns}
 <script type="module">
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { demoApi } from "/src/demo";
+import { loadDemo } from "/src/demo-data";
 import "/src/styles.css";
+await loadDemo();
+const { demoApi } = await import("/src/demo");
 localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
 window.lowMemoryChecks = [];
 window.lowMemoryRace = null;
@@ -123,13 +127,13 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import { demoApi } from "/src/demo";
 import "/src/styles.css";
 
 localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
 const state = window.voiceFixture = {toggles:[], submissions:[], captures:0, releases:0};
 const events = [];
 mockWindows("main");
+const { demoApi } = await import("/src/demo");
 mockIPC(async (command, args) => {
   switch (command) {
     case "agents_status": return demoApi.agents();

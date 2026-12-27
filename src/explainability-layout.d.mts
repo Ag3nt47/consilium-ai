@@ -15,3 +15,8 @@ export function nextSlotFloor(
 ): SlotFloorState;
 
 export function slotMinBlockSize(floor: number): string;
+
+export function observeExplainabilitySlot(
+  element: HTMLElement,
+  apply: () => void,
+): () => void;
