@@ -8566,9 +8566,18 @@ mod tests {
         let auto = vec!["big".to_string()];
         assert_eq!(step(&|id| id == "gpt", &all, &all, &auto, true), FallbackStep::PowerOff(auto.clone()));
         assert_eq!(step(&|id| id == "gpt", &all, &all, &auto, false), FallbackStep::Nothing);
-        // No ranking means the human hasn't opted in.
+        // No ranking means the human hasn't opted in: release anything this loop started,
+        // otherwise do nothing.
         assert_eq!(
             local_fallback_step(&members, &[], is_local, none, none, all, &[]),
+            FallbackStep::Nothing
+        );
+        assert_eq!(
+            local_fallback_step(&members, &[], is_local, none, all, all, &auto),
+            FallbackStep::PowerOff(auto.clone())
+        );
+        assert_eq!(
+            local_fallback_step(&members, &[], is_local, none, all, all, &[]),
             FallbackStep::Nothing
         );
     }
@@ -8663,9 +8672,10 @@ enum FallbackStep {
 }
 
 /// When every cloud AI in the council is out and no local model is ready, power on the
-/// top-ranked local model that is off. Once a cloud AI is back, power off `releasable`: the
-/// models this fallback started itself, never ones the human switched on. The caller passes
-/// none while any conversation is running, so a model is never switched off mid-answer.
+/// top-ranked local model that is off. Once a cloud AI is back (or automatic backup is
+/// turned off), power off `releasable`: the models this fallback started itself, never ones
+/// the human switched on. The caller passes none while any conversation is running, so a
+/// model is never switched off mid-answer.
 fn local_fallback_step(
     members: &[String],
     priority: &[String],
@@ -8675,17 +8685,21 @@ fn local_fallback_step(
     can_power_on: impl Fn(&str) -> bool,
     releasable: &[String],
 ) -> FallbackStep {
-    // Without a local ranking the human hasn't opted into local fallback.
-    if priority.is_empty() {
-        return FallbackStep::Nothing;
-    }
-    let (local, cloud): (Vec<&String>, Vec<&String>) = members.iter().partition(|id| is_local(id));
-    if cloud.iter().any(|id| cloud_ready(id)) {
-        return if !releasable.is_empty() {
+    let release = || {
+        if !releasable.is_empty() {
             FallbackStep::PowerOff(releasable.to_vec())
         } else {
             FallbackStep::Nothing
-        };
+        }
+    };
+    // Without a local ranking the human hasn't opted into local fallback, so release any
+    // models this loop started automatically.
+    if priority.is_empty() {
+        return release();
+    }
+    let (local, cloud): (Vec<&String>, Vec<&String>) = members.iter().partition(|id| is_local(id));
+    if cloud.iter().any(|id| cloud_ready(id)) {
+        return release();
     }
     // A local-only council, or a local model already ready: nothing to switch on.
     if cloud.is_empty() || local.iter().any(|id| local_ready(id)) {
@@ -8791,7 +8805,12 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
                     let result = tokio::task::spawn_blocking(move || crate::localpower::turn_off(&off))
                         .await
                         .map_err(|e| e.to_string());
-                    say(&format!("A cloud AI is back, so Consilium turned off local model {name}, which it had turned on as a fallback."));
+                    let reason = if priority.is_empty() {
+                        format!("Automatic backup is off, so Consilium turned off local model {name}, which it had turned on as a fallback.")
+                    } else {
+                        format!("A cloud AI is back, so Consilium turned off local model {name}, which it had turned on as a fallback.")
+                    };
+                    say(&reason);
                     if result.is_ok() {
                         pause.on.remove(&id);
                         auto_on.retain(|other| other != &id);
