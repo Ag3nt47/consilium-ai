@@ -8,6 +8,7 @@ import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { createRequestTrayExpansion, requestTrayExpansionState, type RequestTrayExpansionController } from "./request-tray-expansion.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
 import { rememberCardHeights } from "./card-height-memory.mjs";
 import { createHoverExpand } from "./hover-expand.mjs";
@@ -1338,15 +1339,57 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   writing: boolean;
   netrunner: boolean;
 }) {
-  const [collapsed, setCollapsed] = useState(autoRun);
+  const [expansion, setExpansion] = useState(() => requestTrayExpansionState(autoRun));
+  const expansionController = useRef<RequestTrayExpansionController | null>(null);
+  if (!expansionController.current) {
+    expansionController.current = createRequestTrayExpansion({
+      collapsed: autoRun,
+      changed: setExpansion,
+      later: (run, ms) => window.setTimeout(run, ms),
+      cancel: (timer) => window.clearTimeout(timer as number),
+      now: () => performance.now(),
+    });
+  }
+  const controller = expansionController.current;
+  const tray = useRef<HTMLDivElement>(null);
   // Follow auto-run when it is switched on or off; the ▴/▾ button still overrides it until then.
-  useEffect(() => setCollapsed(autoRun), [autoRun]);
+  useEffect(() => controller.reset(autoRun), [autoRun, controller]);
+  useEffect(() => () => controller.stop(), [controller]);
+  useEffect(() => {
+    let lastX = NaN;
+    let lastY = NaN;
+    const move = (event: PointerEvent) => {
+      // Layout movement can put a different element under a still pointer. Only the person's real
+      // mouse movement opens or closes the tray, which prevents an expand/collapse loop.
+      if (event.pointerType !== "mouse" || (event.screenX === lastX && event.screenY === lastY)) return;
+      lastX = event.screenX;
+      lastY = event.screenY;
+      controller.move(event.target instanceof Node && Boolean(tray.current?.contains(event.target)));
+    };
+    document.addEventListener("pointermove", move, { passive: true });
+    return () => document.removeEventListener("pointermove", move);
+  }, [controller]);
   const item = items[index];
   if (!item) return null;
   const from = senderName(item.event.sender, agents);
   const many = items.length > 1;
   return (
-    <div className={`request-tray${collapsed ? " collapsed" : ""}`} role="region" aria-label="Waiting requests">
+    <div ref={tray} className={`request-tray${expansion.open ? "" : " collapsed"}`} role="region" aria-label="Waiting requests"
+      data-hover-open={expansion.hover ? "true" : undefined}
+      onFocusCapture={() => controller.focus(true)}
+      onBlurCapture={(event) => {
+        const next = event.relatedTarget;
+        if (!(next instanceof Node) || !event.currentTarget.contains(next)) controller.focus(false);
+      }}
+      onClickCapture={(event) => {
+        // Keyboard activation has detail 0 and is deliberate. A pointer click just after hover-open
+        // may land on a button that moved under it, so hold only those pointer actions briefly.
+        if (event.detail !== 0 && controller.blocksAction()
+          && event.target instanceof Element && event.target.closest(".request-actions button")) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}>
       <div className="request-tray-head">
         <span className="request-tray-count" aria-live="polite">
           {items.length} waiting
@@ -1358,12 +1401,12 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index - 1)} title="Previous waiting request" aria-label="Previous request">‹</button>
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index + 1)} title="Next waiting request" aria-label="Next request">›</button>
         <button type="button" className="btn small-btn" onClick={() => onShow(item)} title="Scroll the chat to this request so you can read the message around it">Show in chat</button>
-        <button type="button" className="btn small-btn" onClick={() => setCollapsed((c) => !c)} title={collapsed ? "Show the request" : "Hide the request; the count stays"} aria-expanded={!collapsed}>
-          {collapsed ? "▴" : "▾"}
+        <button type="button" className="btn small-btn" onClick={() => controller.toggle()} title={expansion.open ? "Hide the request; the count stays" : "Show the request"} aria-expanded={expansion.open}>
+          {expansion.open ? "▾" : "▴"}
         </button>
       </div>
-      <div className="request-tray-expansion" data-open={!collapsed ? "true" : "false"} aria-hidden={collapsed}>
-        <div className="request-tray-expansion-inner" inert={collapsed ? true : undefined}>
+      <div className="request-tray-expansion" data-open={expansion.open ? "true" : "false"} aria-hidden={!expansion.open}>
+        <div className="request-tray-expansion-inner" inert={!expansion.open ? true : undefined}>
           {item.kind === "request" && (
             <div className="request request-tray-body">
               <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>

@@ -8,8 +8,8 @@ const backend = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url)
 const engine = readFileSync(new URL("../src-tauri/src/engine.rs", import.meta.url), "utf8");
 
 test("the request tray starts minimized and follows auto-run", () => {
-  assert.match(app, /const \[collapsed, setCollapsed\] = useState\(autoRun\);/);
-  assert.match(app, /useEffect\(\(\) => setCollapsed\(autoRun\), \[autoRun\]\);/);
+  assert.match(app, /requestTrayExpansionState\(autoRun\)/);
+  assert.match(app, /useEffect\(\(\) => controller\.reset\(autoRun\), \[autoRun, controller\]\);/);
   assert.match(app, /autoRun=\{!!council\?\.auto_run_commands \|\| chatAutoRun\}/);
 });
 
