@@ -14,7 +14,8 @@
   --rv-surface: var(--panel);
   --rv-radius: var(--radius);
   --rv-border: var(--border);
-  --rv-shadow: none;
+  /* A shadow that draws nothing, not `none`, so the hover highlight can add to it. */
+  --rv-shadow: 0 0 #0000;
   --rv-backdrop: none;
   --rv-shape: none;
   position: relative;
@@ -224,3 +225,23 @@ body:has(.chat-quick-hint) .hover-tip { display: none; }
 
 [data-effects="off"] .card-writing-reserve { opacity: 1; }
 [data-effects="off"] .card-writing-overlay { display: none; }
+
+/* Hover highlight. A revealed card hands its border and shadow to .reveal-surface (see the top
+   of this file), so the glow on the card itself that styles.css asks for never showed. It is
+   drawn on the surface here instead: paint only, so nothing in the chat moves. A card that holds
+   the card or control under the pointer stays quiet, and so does one still arriving. */
+@media (hover: hover) {
+  :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"]) > .reveal-decoration > .reveal-aperture > .reveal-surface {
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  :is([data-reveal="message"], [data-reveal="command"], [data-reveal="module"]):hover:not([data-reveal-active="true"], [data-reveal-waiting="true"]):not(:has(:is([data-reveal], .btn, .chip, .request, .task-pill, a, button, textarea, input, select):hover)) > .reveal-decoration > .reveal-aperture > .reveal-surface {
+    border-color: var(--accent);
+    box-shadow: var(--rv-shadow),
+      0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent),
+      0 0 14px color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface { transition: none; }
+}
+[data-effects="off"] [data-reveal] > .reveal-decoration > .reveal-aperture > .reveal-surface { transition: none; }

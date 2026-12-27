@@ -7,7 +7,7 @@
 //! the AIs were working. The newest update of each kind is kept here and handed to the window
 //! when it asks (`live_turn` in `lib.rs`).
 
-use crate::engine::{AgentActivity, TurnState};
+use crate::engine::{AgentActivity, AgentDraft, TurnState};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,6 +18,8 @@ pub struct LiveTurn {
     pub turn: TurnState,
     /// The newest activity of each AI still answering.
     pub activities: Vec<AgentActivity>,
+    /// What each of them has written so far, where it says.
+    pub drafts: Vec<AgentDraft>,
 }
 
 #[derive(Default)]
@@ -25,6 +27,7 @@ struct Live {
     turn: Option<TurnState>,
     /// Keyed by agent id.
     activities: HashMap<String, AgentActivity>,
+    drafts: HashMap<String, AgentDraft>,
 }
 
 #[derive(Default)]
@@ -43,6 +46,7 @@ impl LiveTurns {
         }
         let live = turns.entry(t.conversation.clone()).or_default();
         live.activities.retain(|agent, _| t.agents.contains(agent));
+        live.drafts.retain(|agent, _| t.agents.contains(agent));
         live.turn = Some(t.clone());
     }
 
@@ -50,6 +54,25 @@ impl LiveTurns {
     pub fn activity(&self, a: &AgentActivity) {
         let mut turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         turns.entry(a.conversation.clone()).or_default().activities.insert(a.agent.clone(), a.clone());
+    }
+
+    /// Records how far one AI's answer has got; an empty text forgets it.
+    pub fn draft(&self, d: &AgentDraft) {
+        let mut turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(live) = turns.get_mut(&d.conversation) else { return };
+        if d.text.is_empty() {
+            live.drafts.remove(&d.agent);
+        } else {
+            live.drafts.insert(d.agent.clone(), d.clone());
+        }
+    }
+
+    /// Forgets the draft of an answer that has been recorded.
+    pub fn answered(&self, conversation: &str, agent: &str) {
+        let mut turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(live) = turns.get_mut(conversation) {
+            live.drafts.remove(agent);
+        }
     }
 
     /// The running turn in `conversation`, if the window was told of one that hasn't ended.
@@ -60,7 +83,9 @@ impl LiveTurns {
         let mut activities: Vec<AgentActivity> =
             live.activities.values().filter(|a| turn.agents.contains(&a.agent)).cloned().collect();
         activities.sort_by(|a, b| a.agent.cmp(&b.agent));
-        Some(LiveTurn { turn, activities })
+        let mut drafts: Vec<AgentDraft> = live.drafts.values().filter(|d| turn.agents.contains(&d.agent)).cloned().collect();
+        drafts.sort_by(|a, b| a.agent.cmp(&b.agent));
+        Some(LiveTurn { turn, activities, drafts })
     }
 
     /// A bounded snapshot for paired computers. Only activities belonging to an AI in a
@@ -110,6 +135,31 @@ mod tests {
             updated_at: 2,
             progress: None,
         }
+    }
+
+    #[test]
+    fn a_draft_is_kept_only_while_its_answer_is_being_written() {
+        let live = LiveTurns::default();
+        let draft = |agent: &str, text: &str| AgentDraft { conversation: "c".into(), agent: agent.into(), text: text.into() };
+        let texts = || live.get("c").map(|turn| turn.drafts.into_iter().map(|d| d.text).collect::<Vec<_>>());
+        live.draft(&draft("gpt", "before any turn"));
+        assert_eq!(texts(), None);
+        live.turn(&running("c", &["gpt", "claude"], 1));
+        live.draft(&draft("gpt", "The loop"));
+        live.draft(&draft("gpt", "The loop stops"));
+        live.draft(&draft("claude", "I agree"));
+        assert_eq!(texts().unwrap(), ["I agree", "The loop stops"]);
+        // Recorded, taken back, and no longer working: each ends its draft.
+        live.answered("c", "gpt");
+        assert_eq!(texts().unwrap(), ["I agree"]);
+        live.draft(&draft("claude", ""));
+        assert!(texts().unwrap().is_empty());
+        live.draft(&draft("claude", "Again"));
+        live.turn(&running("c", &["gpt"], 1));
+        assert!(texts().unwrap().is_empty());
+        live.draft(&draft("gpt", "Last"));
+        live.turn(&TurnState::idle("c"));
+        assert_eq!(texts(), None);
     }
 
     #[test]

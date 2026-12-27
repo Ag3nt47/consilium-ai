@@ -1,0 +1,7 @@
+{
+  "type": "USER_ACTION",
+  "storyline_id": "story_cache_change",
+  "source_window": "card_ask",
+  "action_id": "approve_once",
+  "version": 3
+}

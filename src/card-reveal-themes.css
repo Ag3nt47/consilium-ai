@@ -84,7 +84,7 @@
   clip-path: polygon(5px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
 }
 
-[data-theme="netrunner"] [data-reveal="module"] > .reveal-content > .material-head {
+[data-theme="netrunner"] [data-reveal="module"] > .reveal-content > :is(.material-head, .genui-head) {
   padding-block-start: 16px;
 }
 

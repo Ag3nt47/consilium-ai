@@ -1,0 +1,5 @@
+{
+  "type": "WELCOME",
+  "protocol": "aurelia.scene/1",
+  "hud_online": true
+}

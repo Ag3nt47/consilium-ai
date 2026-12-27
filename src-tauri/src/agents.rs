@@ -13,7 +13,7 @@
 //! conversation has no project folder, it runs in a fresh empty temporary folder with tools off.
 //! Higher levels run it in the project folder with the matching permissions.
 
-use crate::{config::Access, store::TokenUsage};
+use crate::{config::Access, one_shot, store::TokenUsage, utf8_pieces};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "run_deadline.rs"]
 mod run_deadline;
+#[path = "cli_draft.rs"]
+mod cli_draft;
 use run_deadline::RunDeadline;
 
 #[cfg(test)]
@@ -115,6 +117,9 @@ pub struct AgentInfo {
     /// Whether `benched_until` came from the AI itself (not Consilium's retry guess).
     #[serde(default)]
     pub reset_known: bool,
+    /// The reported shared quota remains unchanged while the lowest Gemini model gets a trial.
+    #[serde(default)]
+    pub gemini_lowest_retry: bool,
     /// The model chosen in its council box (#29), or None for the CLI's own default.
     pub model: Option<String>,
     /// For a local model on this computer: "on", "off" or "starting" (see `localpower`).
@@ -381,31 +386,25 @@ pub(crate) fn command(path: &Path) -> Command {
 
 /// Runs a short status command and returns its combined output, or None.
 async fn probe(path: &Path, args: &[&str]) -> Option<String> {
-    let _lease = crate::cli_updates::try_shared().ok()?;
-    let mut cmd = command(path);
-    cmd.args(args);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
-    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
-    Some(s.trim().to_string())
+    probe_with(path, args, None).await
 }
 
 /// Runs a short machine-readable command whose request is supplied on stdin.
 async fn probe_input(path: &Path, args: &[&str], input: &str) -> Option<String> {
+    probe_with(path, args, Some(input.as_bytes().to_vec())).await
+}
+
+async fn probe_with(path: &Path, args: &[&str], input: Option<Vec<u8>>) -> Option<String> {
     let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
-    cmd.args(args).stdin(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    stdin.write_all(input.as_bytes()).await.ok()?;
-    stdin.shutdown().await.ok()?;
-    drop(stdin);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    cmd.args(args);
+    let limits = one_shot::Limits { time: PROBE_TIMEOUT, keep: one_shot::ANSWER, stop: None };
+    let out = one_shot::run(cmd, input, limits).await.ok()?;
+    if !matches!(out.end, one_shot::End::Exited(_)) {
+        return None;
+    }
+    let mut s = out.stdout.text();
+    s.push_str(&out.stderr.text());
     Some(s.trim().to_string())
 }
 
@@ -568,7 +567,7 @@ fn codex_configured_model() -> Option<String> {
 }
 
 /// Codex exposes plan limits through its documented newline-delimited app-server protocol.
-async fn codex_usage(path: &Path) -> Option<UsageStatus> {
+async fn codex_usage(path: &Path, selected_model: Option<&str>) -> Option<UsageStatus> {
     let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
     cmd.args(["app-server"]).stdin(Stdio::piped()).stderr(Stdio::null());
@@ -603,7 +602,8 @@ async fn codex_usage(path: &Path) -> Option<UsageStatus> {
             }
         }
         let limits = limits?;
-        codex_usage_from(&limits, &models.unwrap_or_default(), codex_configured_model().as_deref())
+        let configured = selected_model.map(str::to_string).or_else(codex_configured_model);
+        codex_usage_from(&limits, &models.unwrap_or_default(), configured.as_deref())
     };
     let result = tokio::time::timeout(PROBE_TIMEOUT, exchange).await.ok().flatten();
     // `kill` also waits for the process to exit, so repeated refreshes cannot leave app-server
@@ -639,7 +639,11 @@ fn claude_usage_from_output(output: &str, model: Option<String>) -> Option<Usage
                         other => other.replace('_', " "),
                     };
                     overall.extend(window_from_used(label, used, resets));
-                } else if row["is_active"].as_bool() == Some(true) {
+                } else if model.as_deref().map_or_else(
+                    || row["is_active"].as_bool() == Some(true),
+                    |selected| row["scope"]["model"]["display_name"].as_str()
+                        .is_some_and(|name| claude_family(name) == claude_family(selected)),
+                ) {
                     // A model's own limit counts only for the model currently selected.
                     active = row["scope"]["model"]["display_name"].as_str().map(str::to_string);
                     let label = if kind.starts_with("weekly") { "Weekly limit".to_string() } else { kind.replace('_', " ") };
@@ -662,6 +666,12 @@ fn claude_usage_from_output(output: &str, model: Option<String>) -> Option<Usage
         }
     }
     None
+}
+
+/// Match Claude's aliases and versioned display names to the same usage family.
+fn claude_family(model: &str) -> String {
+    model.trim().to_ascii_lowercase().trim_start_matches("claude-").trim_start_matches("claude ")
+        .split([' ', '-', '[']).next().unwrap_or_default().to_string()
 }
 
 /// The model chosen in Claude Code's settings, if any.
@@ -690,7 +700,7 @@ async fn claude_usage(path: &Path, last_model: Option<&str>) -> Option<UsageStat
         request,
     )
     .await?;
-    let model = claude_configured_model().or_else(|| last_model.map(model_name));
+    let model = last_model.map(model_name).or_else(claude_configured_model);
     claude_usage_from_output(&output, model)
 }
 
@@ -724,7 +734,7 @@ fn antigravity_usage_from_output(output: &str) -> Option<UsageStatus> {
 
 async fn usage(path: &Path, kind: Kind, last_model: Option<&str>) -> Option<UsageStatus> {
     match kind {
-        Kind::Codex => codex_usage(path).await,
+        Kind::Codex => codex_usage(path, last_model).await,
         Kind::ClaudeCode => claude_usage(path, last_model).await,
         Kind::Antigravity => {
             let output = probe(path, &["-p", "/usage", "--output-format", "json"]).await?;
@@ -853,6 +863,7 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         hint: install_hint.into(),
         benched_until: None,
         reset_known: false,
+        gemini_lowest_retry: false,
         model: None,
         local_power: None,
     };
@@ -939,6 +950,7 @@ async fn api_status(
         },
         benched_until: None,
         reset_known: false,
+        gemini_lowest_retry: false,
         model: None,
         local_power: power.map(str::to_string),
     };
@@ -1192,22 +1204,99 @@ pub struct ModelChoice {
     pub name: String,
 }
 
-/// The models an AI's CLI offers, for the picker. Empty means only the CLI's default is known
-/// (API agents, the Gemini CLI, and Codex until its `model/list` is wired in).
+/// The models an AI's CLI offers, for the picker. Empty means only the CLI's default is known.
 pub async fn list_models(agent: &Agent) -> Vec<ModelChoice> {
     if provider_of(agent).is_some() {
         return Vec::new();
     }
     match effective_kind(agent) {
-        Kind::ClaudeCode => [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
-            .map(|(id, name)| ModelChoice { id: id.into(), name: name.into() })
-            .to_vec(),
+        Kind::Codex => {
+            let offered = match find(Kind::Codex) {
+                Some(path) => codex_model_choices(&path).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            codex_picker_choices(offered)
+        }
+        Kind::ClaudeCode => claude_model_choices(),
         Kind::Antigravity => match find(Kind::Antigravity) {
             Some(path) => parse_agy_models(&probe(&path, &["models"]).await.unwrap_or_default()),
             None => Vec::new(),
         },
         _ => Vec::new(),
     }
+}
+
+fn claude_model_choices() -> Vec<ModelChoice> {
+    [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+        .map(|(id, name)| ModelChoice { id: id.into(), name: name.into() })
+        .to_vec()
+}
+
+fn codex_picker_choices(mut choices: Vec<ModelChoice>) -> Vec<ModelChoice> {
+    // Older or unavailable catalogs must not make an explicit model override impossible.
+    // This is not an entitlement claim; the installed CLI and signed-in account decide access.
+    if !choices.iter().any(|m| m.id == "gpt-6.3-astra") {
+        choices.insert(0, ModelChoice {
+            id: "gpt-6.3-astra".into(),
+            name: "GPT-6.3 Astra (requires access)".into(),
+        });
+    }
+    choices
+}
+
+fn append_codex_models(reply: &serde_json::Value, choices: &mut Vec<ModelChoice>) -> Option<()> {
+    for row in reply["result"]["data"].as_array()? {
+        if row["hidden"].as_bool() == Some(true) { continue; }
+        let Some(id) = row["model"].as_str().or_else(|| row["id"].as_str()) else { continue };
+        if id.is_empty() || id.starts_with('-') || id.chars().any(char::is_whitespace)
+            || choices.iter().any(|m| m.id == id) { continue; }
+        let name = row["displayName"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(id);
+        choices.push(ModelChoice { id: id.into(), name: name.into() });
+    }
+    Some(())
+}
+
+/// Read the installed Codex CLI's model catalog without prompting a model or spending usage.
+async fn codex_model_choices(path: &Path) -> Option<Vec<ModelChoice>> {
+    let _lease = crate::cli_updates::try_shared().ok()?;
+    let mut cmd = command(path);
+    cmd.args(["app-server"]).stdin(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let exchange = async {
+        stdin.write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"consilium\",\"version\":\"0.1.0\"}}}\n").await.ok()?;
+        loop {
+            let line = lines.next_line().await.ok()??;
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if v["id"].as_i64() == Some(1) {
+                v.get("result")?;
+                break;
+            }
+        }
+        stdin.write_all(b"{\"method\":\"initialized\"}\n").await.ok()?;
+        let mut choices = Vec::new();
+        let mut cursor: Option<String> = None;
+        for id in 2..=21 {
+            let mut params = serde_json::json!({ "includeHidden": false });
+            if let Some(cursor) = &cursor { params["cursor"] = serde_json::json!(cursor); }
+            let request = serde_json::json!({ "id": id, "method": "model/list", "params": params });
+            stdin.write_all(format!("{request}\n").as_bytes()).await.ok()?;
+            let reply = loop {
+                let line = lines.next_line().await.ok()??;
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                if v["id"].as_i64() == Some(id) { break v; }
+            };
+            append_codex_models(&reply, &mut choices)?;
+            let next = reply["result"]["nextCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            if next.is_none() || next == cursor { break; }
+            cursor = next;
+        }
+        Some(choices)
+    };
+    let result = tokio::time::timeout(PROBE_TIMEOUT, exchange).await.ok().flatten();
+    let _ = child.kill().await;
+    result
 }
 
 /// `agy models` prints a status line, then `id<TAB>name` for every model it serves, including
@@ -1328,6 +1417,15 @@ pub async fn run_with_files_observed(
     .await
 }
 
+/// Set when the installed Claude Code turned out not to know `cli_draft::PARTIAL`; it is asked
+/// again after Consilium restarts, as it may have been updated.
+static CLAUDE_KNOWS_NO_PIECES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this run asks Claude Code to send its answer in pieces, for a live draft.
+fn asks_for_pieces(kind: Kind) -> bool {
+    kind == Kind::ClaudeCode && crate::draft::wanted() && !CLAUDE_KNOWS_NO_PIECES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_observed_at(
     path: &Path,
@@ -1348,12 +1446,23 @@ async fn run_observed_at(
     // so one retry after a short pause is side-effect free. Turns carrying elevation grants are
     // never retried, so a grant can't be presented twice.
     let retry_allowed = kind == Kind::Codex && elevated_commands.is_empty();
+    let in_pieces = asks_for_pieces(kind);
     let first = run_at_with_usage(
         path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
-        activity.clone(), elevated_commands, model,
+        activity.clone(), elevated_commands.clone(), model,
     )
     .await;
     match first {
+        // The other exception: a Claude Code too old to know the option that asks for pieces
+        // stops while reading its options, before it has been given anything to do.
+        Err(error) if in_pieces && cli_draft::does_not_know_partial(&error) && !cancel.is_cancelled() => {
+            CLAUDE_KNOWS_NO_PIECES.store(true, std::sync::atomic::Ordering::Relaxed);
+            run_at_with_usage(
+                path, kind, access, workspace, system, prompt, files, cancel, RUN_TIMEOUT,
+                activity, elevated_commands, model,
+            )
+            .await
+        }
         Err(error) if retry_allowed && is_codex_pre_turn_connect_error(&error) && !cancel.is_cancelled() => {
             tokio::select! {
                 _ = cancel.cancelled() => return Err("stopped".to_string()),
@@ -1444,7 +1553,11 @@ async fn run_at_with_usage(
         _ => (empty.clone(), Access::Chat),
     };
     let reply_file = work.join("reply.txt");
-    let plan = with_model(plan_with_files(kind, access, &dir, &reply_file, system, prompt, files), kind, model);
+    let mut plan = with_model(plan_with_files(kind, access, &dir, &reply_file, system, prompt, files), kind, model);
+    if asks_for_pieces(kind) {
+        let after = plan.args.iter().position(|arg| arg == "--verbose").map_or(0, |at| at + 1);
+        plan.args.insert(after, cli_draft::PARTIAL.into());
+    }
     // Antigravity in a real project folder: the next process starts as soon as this one is done
     // (see `take_spare`). Not for Chat, whose folder is this run's own temporary one.
     let warm_args = (kind == Kind::Antigravity && access != Access::Chat).then(|| plan.args.clone());
@@ -1497,7 +1610,7 @@ struct Spare {
     key: String,
     child: tokio::process::Child,
     born: std::time::Instant,
-    _cli_lease: Option<std::fs::File>,
+    _cli_lease: Option<crate::cli_updates::Lease>,
 }
 
 static SPARES: std::sync::Mutex<Vec<Spare>> = std::sync::Mutex::new(Vec::new());
@@ -1615,15 +1728,24 @@ async fn execute(
     // output remains on ordinary pipes (a PTY would corrupt JSON framing), while a surprise
     // interactive prompt is caught before it can leave a turn apparently frozen for 15 minutes.
     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel();
-    let (out_buf, out_task) = drain(stdout, chunk_tx.clone(), OutputPipe::Stdout);
-    let (err_buf, err_task) = drain(stderr, chunk_tx.clone(), OutputPipe::Stderr);
+    let (out_kept, out_task) = drain(stdout, chunk_tx.clone(), OutputPipe::Stdout);
+    let (err_kept, err_task) = drain(stderr, chunk_tx.clone(), OutputPipe::Stderr);
     drop(chunk_tx);
     let mut recent_output = String::new();
     let mut activity_output = String::new();
+    // One for each pipe: a read can end inside a letter, and the next one brings the rest of it.
+    let (mut stdout_letters, mut stderr_letters) = (utf8_pieces::Decoder::default(), utf8_pieces::Decoder::default());
     let mut watch_output = true;
     let mut activity_tracker = ActivityTracker::default();
+    let mut draft_reader = cli_draft::Reader::default();
 
     let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<bool, String> {
+        if draft_reader.line(kind, line) {
+            // A piece of a message. The finished message follows, and is what the checks below
+            // read; until then, writing it is progress.
+            watchdog.progress(std::time::Instant::now(), "Writing");
+            return Ok(false);
+        }
         // Read access only reads files; plan mode isn't documented to block shell tools, so stop here.
         if access == Access::Read && kind == Kind::Antigravity && streamed_command(kind, line).is_some() {
             return Err("Consilium stopped a command because Antigravity has read-only access.".into());
@@ -1706,17 +1828,25 @@ async fn execute(
 
     let mut process_chunk = |pipe: OutputPipe, chunk: &[u8], watchdog: &mut RunDeadline| -> Result<bool, String> {
         let mut completed = false;
-        recent_output.push_str(&String::from_utf8_lossy(chunk));
+        let text = match pipe {
+            OutputPipe::Stdout => stdout_letters.decode(chunk),
+            OutputPipe::Stderr => stderr_letters.decode(chunk),
+        };
+        recent_output.push_str(&text);
         keep_tail(&mut recent_output, 8_192);
         // Parse progress even without a UI sink (terminal turns and tests). Arbitrary stderr,
         // keepalives and provider retry notices must not extend the inactivity deadline.
         if pipe == OutputPipe::Stdout {
             // Keep complete stdout records: a single tool result can exceed 32 KiB. Stderr
             // diagnostics must not split JSON records or supply apparent provider progress.
-            activity_output.push_str(&String::from_utf8_lossy(chunk));
-            while let Some(end) = activity_output.find('\n') {
+            // What waits here holds no line end, so only what is new is searched.
+            let mut from = activity_output.len();
+            activity_output.push_str(&text);
+            while let Some(at) = activity_output[from..].find('\n') {
+                let end = from + at;
                 let line = activity_output[..end].trim_end_matches('\r').to_string();
                 activity_output.drain(..=end);
+                from = 0;
                 completed |= check_stream(&line, watchdog)?;
             }
         }
@@ -1807,8 +1937,9 @@ async fn execute(
             return Err(why);
         }
     }
-    let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).to_string();
-    let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).to_string();
+    drop(chunk_rx);
+    let stdout = String::from_utf8_lossy(&out_kept.take()).to_string();
+    let stderr = String::from_utf8_lossy(&err_kept.take()).to_string();
 
     let succeeded = status.as_ref().is_some_and(std::process::ExitStatus::success);
     let usage = token_usage_from_output(kind, &stdout);
@@ -2228,31 +2359,46 @@ enum OutputPipe {
     Stderr,
 }
 
-/// Reads a pipe into a shared buffer in the background, so what has arrived can be used even if
-/// the pipe never closes.
+/// What a pipe has brought so far. Nothing more is kept once it is taken, or dropped with the turn.
+struct PipeKept(Arc<std::sync::Mutex<Option<Vec<u8>>>>);
+
+impl PipeKept {
+    fn take(&self) -> Vec<u8> {
+        self.0.lock().unwrap().take().unwrap_or_default()
+    }
+}
+
+impl Drop for PipeKept {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
+
+/// Reads a pipe in the background, so what has arrived can be used even if the pipe never closes.
+/// A program the AI left running can hold it open for days: it is read on, because a full or
+/// closed pipe would end that program, but after the turn what it prints is dropped.
 fn drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut r: R,
     chunks: mpsc::UnboundedSender<(OutputPipe, Vec<u8>)>,
     pipe: OutputPipe,
-) -> (
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    tokio::task::JoinHandle<()>,
-) {
-    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let b = buf.clone();
+) -> (PipeKept, tokio::task::JoinHandle<()>) {
+    let kept = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+    let shared = kept.clone();
     let task = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
         loop {
             match r.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    b.lock().unwrap().extend_from_slice(&chunk[..n]);
-                    let _ = chunks.send((pipe, chunk[..n].to_vec()));
+                    if let Some(kept) = shared.lock().unwrap().as_mut() {
+                        kept.extend_from_slice(&chunk[..n]);
+                        let _ = chunks.send((pipe, chunk[..n].to_vec()));
+                    }
                 }
             }
         }
     });
-    (buf, task)
+    (PipeKept(kept), task)
 }
 
 fn tool_name(kind: Kind) -> &'static str {
@@ -2332,17 +2478,31 @@ fn streamed_command(kind: Kind, line: &str) -> Option<String> {
             .map(str::to_string),
         Kind::Antigravity if v["event"] == "step_update" => {
             let step = &v["step_update"];
+            // Antigravity 1.6.4 repeats the complete command in its DONE update. Only ACTIVE is
+            // pre-execution; checking DONE would consume a one-use grant twice after the command
+            // already ran. Older stream events had no state and remain supported below.
+            if step["state"].as_str().is_some_and(|state| state != "ACTIVE") {
+                return None;
+            }
             let tool = step["tool_name"]
                 .as_str()
                 .or_else(|| step["display_name"].as_str())
                 .or_else(|| step["tool"]["name"].as_str())?
                 .to_ascii_lowercase();
             (tool.contains("command") || tool.contains("terminal"))
-                .then(|| step["command"].as_str().map(str::to_string))
+                .then(|| antigravity_command(step).map(str::to_string))
                 .flatten()
         }
         _ => None,
     }
+}
+
+/// Antigravity 1.6.4 puts the command in `tool_info.parameters.CommandLine`, while older
+/// stream fixtures used a top-level `command` field on the step. Both are pre-execution events.
+fn antigravity_command(step: &serde_json::Value) -> Option<&str> {
+    step["tool_info"]["parameters"]["CommandLine"]
+        .as_str()
+        .or_else(|| step["command"].as_str())
 }
 
 /// Whether a command crosses the OS administrator/root boundary. Full capacity deliberately does
@@ -2863,7 +3023,125 @@ fn destructive_command(command: &str) -> bool {
 /// The first shell segment that trips the brake, so the stop message can name it even when the
 /// full command is longer than the activity-detail limit.
 fn destructive_part(command: &str) -> Option<String> {
-    shell_segments(command).into_iter().find(|segment| destructive_segment(segment.clone()))
+    shell_segments(&without_inert_heredocs(command))
+        .into_iter()
+        .find(|segment| destructive_segment(segment.clone()))
+}
+
+/// Drops here-document bodies that are only data or another language's source, so a Python line
+/// such as `"format", "version"` isn't read as the `format` command. Anything uncertain is kept
+/// and scanned: a body with command substitution, an unknown reader, a missing end marker, or a
+/// command that also names a shell which could run the body.
+fn without_inert_heredocs(command: &str) -> String {
+    const READERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "cat", "tee", "git", "gh"];
+    const SHELLS: &[&str] = &[
+        "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "source", ".", "eval",
+        "exec", "xargs", "ssh", "chmod", "tcsh", "csh", "ash", "busybox", "$SHELL", "${SHELL}",
+    ];
+    let lines: Vec<&str> = command.split('\n').collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped = false;
+    let mut quote = None;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        kept.push(line);
+        index += 1;
+        let Some((reader, marker, literal, tabs)) = heredoc_start(line, &mut quote) else { continue };
+        if !READERS.contains(&reader.as_str()) {
+            continue;
+        }
+        let ends = |line: &&str| {
+            let line = line.trim_end_matches('\r');
+            (if tabs { line.trim_start_matches('\t') } else { line }) == marker
+        };
+        let Some(length) = lines[index..].iter().position(ends) else { continue };
+        let body = &lines[index..index + length];
+        if !literal && body.iter().any(|line| line.contains("$(") || line.contains('`')) {
+            continue;
+        }
+        index += length + 1;
+        dropped = true;
+    }
+    let outside = kept.join("\n");
+    let names_shell = outside
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`' | '\'' | '"'))
+        .any(|word| SHELLS.contains(&word.rsplit('/').next().unwrap_or(word)));
+    if dropped && !names_shell { outside } else { command.to_string() }
+}
+
+/// The reading program, end marker, whether the marker is quoted (no expansion) and whether tabs
+/// are stripped, when this line opens exactly one here-document. `quote` carries across lines.
+fn heredoc_start(line: &str, quote: &mut Option<char>) -> Option<(String, String, bool, bool)> {
+    let mut starts = Vec::new();
+    let mut segment = 0;
+    let mut piped = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if let Some(open) = *quote {
+            if ch == open {
+                *quote = None;
+            } else if ch == '\\' && open == '"' {
+                chars.next();
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => *quote = Some(ch),
+            '\\' => {
+                chars.next();
+            }
+            ';' | '&' => segment = at + 1,
+            '|' => {
+                if chars.peek().is_some_and(|(_, next)| *next == '|') {
+                    chars.next();
+                    segment = at + 2;
+                } else {
+                    segment = at + 1;
+                    // Whatever reads the pipe could run the body, whichever program that is.
+                    piped |= !starts.is_empty();
+                }
+            }
+            '<' if line[at..].starts_with("<<") => {
+                let mut width = 0;
+                while chars.peek().is_some_and(|(_, next)| *next == '<') {
+                    chars.next();
+                    width += 1;
+                }
+                if width == 1 {
+                    starts.push((segment, at));
+                }
+            }
+            _ => {}
+        }
+    }
+    let [(segment, at)] = starts[..] else { return None };
+    if piped {
+        return None;
+    }
+    let reader = line[segment..at].split_whitespace().next()?;
+    let reader = reader.rsplit('/').next().unwrap_or(reader).to_string();
+    let after = &line[at + 2..];
+    let tabs = after.starts_with('-');
+    let after = after.strip_prefix('-').unwrap_or(after).trim_start();
+    let (marker, rest, literal) = match after.chars().next()? {
+        mark @ ('\'' | '"') => {
+            let (marker, rest) = after[1..].split_once(mark)?;
+            (marker, rest, true)
+        }
+        _ => {
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], &after[end..], false)
+        }
+    };
+    // A marker glued to more text (`<<'EOF'x`, `<<END-1`) ends on another line than this reads.
+    let glued = rest
+        .chars()
+        .next()
+        .is_some_and(|c| !(c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')')));
+    (!marker.is_empty() && !glued).then(|| (reader, marker.to_string(), literal, tabs))
 }
 
 fn shell_segments(command: &str) -> Vec<String> {
@@ -2911,6 +3189,7 @@ fn shell_segments(command: &str) -> Vec<String> {
 }
 
 fn destructive_segment(segment: String) -> bool {
+    let raw: Vec<&str> = segment.split_whitespace().collect();
     let words: Vec<String> = segment
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | '(' | ')')).to_ascii_lowercase())
@@ -2939,7 +3218,21 @@ fn destructive_segment(segment: String) -> bool {
                     && args.iter().any(|a| a.starts_with('-') && a.contains('f')))
         }
         "diskutil" => args.first().is_some_and(|a| a.starts_with("erase")),
-        "mkfs" | "fdisk" | "format" | "shutdown" | "reboot" | "halt" | "poweroff" => true,
+        // One ordinary word decides these, and the same word opens lines of prose, data and other
+        // languages' source (`format = 1`, `"format", "version"`, `shutdown the server first`).
+        "mkfs" | "fdisk" => invoked_as_command(&raw[start..]),
+        "format" => {
+            invoked_as_command(&raw[start..])
+                && args.iter().any(|a| {
+                    windows_volume(a) || matches!(a.as_str(), "/q" | "/y" | "/x") || a.starts_with("/fs:")
+                })
+        }
+        "shutdown" | "reboot" | "halt" | "poweroff" => {
+            invoked_as_command(&raw[start..])
+                && (args.first().is_none_or(|a| ends_arguments(a))
+                    || args.iter().any(|a| a.len() > 1 && a.starts_with(['-', '/']))
+                    || shutdown_time(&args[0]))
+        }
         "dd" => args.iter().any(|a| a.starts_with("of=/dev/")),
         "find" => args.iter().any(|a| a == "-delete") && args.first().is_some_and(|a| dangerous_target(a)),
         "remove-item" => {
@@ -2958,6 +3251,39 @@ fn destructive_segment(segment: String) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the words from the program onward read as a program being run, not as a line of data
+/// or source that begins with its name: `"format",`, `format: json`, `halt()`, `reboot = True`.
+fn invoked_as_command(words: &[&str]) -> bool {
+    let Some(program) = words.first().map(|word| word.trim_start_matches('(')) else { return false };
+    let assigned = words.get(1).is_some_and(|next| {
+        *next == ":" || (next.contains('=') && next.chars().all(|c| c.is_ascii_punctuation()))
+    });
+    !assigned && !program.ends_with([',', ':']) && !program.contains(['=', '('])
+}
+
+/// Shell syntax after the last argument: `reboot &`, `reboot >/dev/null`, `reboot 2>&1`,
+/// `poweroff | cat`, `reboot # now`. The program still runs without arguments.
+fn ends_arguments(word: &str) -> bool {
+    word.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['&', '|', '>', '<', '#'])
+}
+
+/// A drive (`d:`, `d:\`), a folder a volume is mounted on (`c:\mount`) or a volume name
+/// (`\\?\volume{...}`), which is what Windows `format` needs before it erases anything.
+fn windows_volume(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    arg.starts_with(r"\\?\")
+        || (bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes.get(2).is_none_or(|next| matches!(next, b'\\' | b'/')))
+}
+
+/// `now`, `+5`, `0` or `23:30`: when to stop, as the first word after `shutdown` or `halt`.
+fn shutdown_time(arg: &str) -> bool {
+    let digits = arg.strip_prefix('+').unwrap_or(arg);
+    arg == "now" || (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == ':'))
 }
 
 fn dangerous_target(target: &str) -> bool {
@@ -3236,7 +3562,7 @@ fn antigravity_activity(v: &serde_json::Value) -> Option<ActivitySignal> {
             if let Some(tool) = tool {
                 let detail = step["description"]
                     .as_str()
-                    .or_else(|| step["command"].as_str())
+                    .or_else(|| antigravity_command(step))
                     .or_else(|| step["query"].as_str())
                     .unwrap_or_default();
                 let lower = tool.to_ascii_lowercase();
@@ -3317,7 +3643,16 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
         Access::Chat | Access::Own => None,
         Access::Read => Some(vec!["read_file(*)"]),
         Access::Edit => Some(vec!["read_file(*)", "edit_file(*)", "write_file(*)"]),
-        Access::Unrestricted => Some(vec!["read_file(*)", "write_file(*)", "edit_file(*)", "run_command(*)"]),
+        // Antigravity 1.6.4 authorizes its shell tool as `command`, although its stream still
+        // names that tool `run_command`. Retain the legacy permission spelling too; 1.6.4 was
+        // live-probed with this exact pair.
+        Access::Unrestricted => Some(vec![
+            "read_file(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "run_command(*)",
+            "command(*)",
+        ]),
     }
 }
 
@@ -3435,10 +3770,30 @@ fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> 
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
-    if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
-        return Err(claude_denial_message(access, denials));
-    }
     let text = result["result"].as_str().unwrap_or_default().to_string();
+    if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
+        let note = claude_denial_message(access, denials);
+        // A blocked file read doesn't make the rest of the answer unsafe, so keep that answer
+        // with a note. Any other denied tool, an error, or a reply with command boxes (which could
+        // retry the denied action through the human's terminal) still discards the reply.
+        let only_reads = denials.iter().all(|denial| {
+            matches!(denial["tool_name"].as_str(), Some("Read" | "Grep" | "Glob"))
+        });
+        // A cloud review must be exactly one decision line, so a note would make it unreadable. The
+        // decision goes through the engine's own checks; nothing here ran the denied tool.
+        if only_reads
+            && result["is_error"].as_bool() != Some(true)
+            && matches!(access, Access::Chat | Access::Read)
+            && crate::cloud_review::is_plain_decision(&text)
+        {
+            return Ok(text);
+        }
+        let has_command_box = text.contains("```") || text.contains("~~~");
+        if only_reads && result["is_error"].as_bool() != Some(true) && !text.trim().is_empty() && !has_command_box {
+            return Ok(format!("{note}\n\n{text}"));
+        }
+        return Err(note);
+    }
     if result["is_error"].as_bool() == Some(true) {
         return Err(tail(if text.is_empty() { stderr } else { &text }));
     }
@@ -3493,6 +3848,30 @@ pub(crate) async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Chil
 }
 
 #[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    /// A program the AI left running prints on after the turn.
+    #[tokio::test]
+    async fn after_the_turn_a_pipe_is_read_on_and_nothing_more_is_kept() {
+        let (mut program, pipe) = tokio::io::duplex(1024);
+        let (chunks, mut seen) = mpsc::unbounded_channel();
+        let (kept, reader) = drain(pipe, chunks, OutputPipe::Stdout);
+        program.write_all(b"the reply").await.unwrap();
+        assert_eq!(seen.recv().await.unwrap().1, b"the reply");
+        assert_eq!(kept.take(), b"the reply");
+        let held = kept.0.clone();
+        drop(kept);
+        // Far more than the pipe holds: it is still being read, or this would wait for ever.
+        tokio::time::timeout(Duration::from_secs(60), program.write_all(&vec![b'x'; 1024 * 1024])).await.unwrap().unwrap();
+        drop(program);
+        reader.await.unwrap();
+        assert!(held.lock().unwrap().is_none(), "nothing was kept after the turn");
+        assert!(seen.recv().await.is_none(), "nor passed on");
+    }
+}
+
+#[cfg(test)]
 mod plan_tests {
     use super::*;
 
@@ -3511,6 +3890,24 @@ mod plan_tests {
     fn pct(m: &Option<UsageMeter>) -> (String, u8, bool) {
         let m = m.as_ref().expect("a meter");
         (m.label.clone(), m.remaining_percent, m.shared)
+    }
+
+    #[test]
+    fn council_model_choices_include_fable_and_codex_catalog() {
+        assert_eq!(claude_model_choices().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["fable", "opus", "sonnet", "haiku"]);
+        let reply = serde_json::json!({"result":{"data":[
+            {"id":"internal", "model":"gpt-6.3-astra", "displayName":"GPT-6.3 Astra"},
+            {"id":"gpt-6.2-sol", "displayName":"GPT-6.2 Sol"},
+            {"model":"gpt-6.3-astra"},
+            {"model":"hidden-model", "hidden":true},
+            {"model":"--bad"}
+        ]}});
+        let mut choices = Vec::new();
+        append_codex_models(&reply, &mut choices).unwrap();
+        assert_eq!(codex_picker_choices(choices).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        assert_eq!(codex_picker_choices(vec![])[0].id, "gpt-6.3-astra");
     }
 
     #[test]
@@ -3808,6 +4205,23 @@ mod plan_tests {
             .as_deref(),
             Some("shutdown -h now")
         );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            )
+            .as_deref(),
+            Some("git reset --hard"),
+            "Antigravity 1.6.4 nests the command under tool_info.parameters.CommandLine"
+        );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            ),
+            None,
+            "the repeated DONE event is after execution and must not re-enter the guard"
+        );
     }
 
     #[test]
@@ -3838,6 +4252,109 @@ mod plan_tests {
         ] {
             assert!(!destructive_command(command), "should allow: {command}");
         }
+    }
+
+    #[test]
+    fn destructive_guard_ignores_heredoc_data_but_not_shell_input() {
+        for command in [
+            "python3 - <<'PY'\nFIELDS = (\n    \"format\", \"version\",\n)\nformat = 1\nPY",
+            "cd x && git worktree add -q ../y -b z && cat > y.py <<'EOF'\nformat = 'json'\nEOF\ngit status",
+            "cat > notes.md <<EOF\ngit reset --hard\nEOF",
+            "git commit -F - <<-'END'\n\tshutdown handling\n\tEND",
+        ] {
+            assert!(!destructive_command(command), "should allow: {command}");
+        }
+        for command in [
+            "bash <<'EOF'\nrm -rf /\nEOF",
+            "/bin/sh -s <<EOF\nrm -rf ~\nEOF",
+            "ssh host <<'EOF'\nshutdown now\nEOF",
+            "cat <<'EOF' | bash\nrm -rf /\nEOF",
+            "cat > x.sh <<'EOF'\nrm -rf /\nEOF\nbash x.sh",
+            "cat > x <<'EOF'\nrm -rf /\nEOF\nchmod +x x && ./x",
+            "cat <<EOF\n$(\nrm -rf /\n)\nEOF",
+            "cat <<'EOF'\ntext\nEOF\nrm -rf /",
+            "cat <<'EOF'\nrm -rf /",
+            "echo \"cat <<'E'\"\nrm -rf /\nE",
+        ] {
+            assert!(destructive_command(command), "should block: {command}");
+        }
+    }
+
+    #[test]
+    fn single_word_rules_need_the_shape_of_a_command() {
+        for command in [
+            // Data and source that only begin with the word, where no heredoc was dropped.
+            "cat > x.py <<'EOF'\nFORMAT = \"aurelia.noca-provider\"\nEOF\nchmod +x x.py",
+            "source .venv/bin/activate && python3 - <<'PY'\nFIELDS = (\n    \"format\", \"version\",\n)\nPY",
+            "cat > notes.md <<EOF\nuse `x`\nformat the output as JSON\nshutdown the server first\nEOF",
+            "@'\n# don't reformat\nformat = 1\nhalt()\nreboot: false\n'@ | Set-Content x.py",
+            "bash -c 'printf ok'\ncat > a.yml <<'EOF'\nformat: json\nhalt = False\nEOF",
+            "format /tmp/report.json",
+        ] {
+            assert!(!destructive_command(command), "should allow: {command}");
+        }
+        for command in [
+            "format d: /fs:ntfs /q",
+            r"format D:\ /y",
+            r"format \\?\Volume{4c1b02c1-d990-11dc-99ae-806e6f6e6963}\ /q",
+            "shutdown -h now",
+            "shutdown /s /t 0",
+            "shutdown now",
+            "shutdown +5",
+            "sudo reboot",
+            "(cd /tmp && reboot)",
+            "halt -p",
+            "poweroff",
+            "\"shutdown\" -r now",
+            "reboot &",
+            "sudo reboot >/dev/null 2>&1 &",
+            "reboot 2>&1",
+            "poweroff | cat",
+            "reboot # now",
+            "format $drive /q",
+            "format %1 /fs:ntfs",
+            "cat > x <<'EOF'\nrm -rf /\nEOF\ntcsh x",
+            "cat > x <<'EOF'\nrm -rf /\nEOF\n\"$SHELL\" x",
+            "cat > x.sh <<'EOF'\nshutdown -h now\nEOF\nbash x.sh",
+        ] {
+            assert!(destructive_command(command), "should block: {command}");
+        }
+    }
+
+    #[test]
+    fn a_heredoc_piped_onward_or_with_a_glued_marker_is_still_scanned() {
+        for command in [
+            "cat <<'EOF' | $SHELL\nrm -rf /\nEOF",
+            "cat <<'EOF' | tcsh\nrm -rf /\nEOF",
+            "cat <<'EOF'x\ntext\nEOFx\nrm -rf /\nEOF",
+            "cat <<END-1\ntext\nEND-1\nrm -rf /\nEND",
+        ] {
+            assert!(destructive_command(command), "should block: {command}");
+        }
+        for command in [
+            "cat > x.py <<'EOF' || exit 1\nformat = 1\ngit reset --hard\nEOF",
+            "printf x | cat - /dev/stdin <<'EOF' > notes.md\ngit reset --hard\nEOF",
+        ] {
+            assert!(!destructive_command(command), "should allow: {command}");
+        }
+    }
+
+    #[test]
+    fn a_denied_read_keeps_a_cloud_review_decision_intact() {
+        let reply = |text: &str, tool: &str, access| {
+            let out = serde_json::json!({
+                "type": "result", "is_error": false, "result": text,
+                "permission_denials": [{"tool_name": tool}],
+            })
+            .to_string();
+            claude_reply(&out, "", true, access)
+        };
+        let deny = r#"LOCAL_REVIEW: {"action":"deny","reason":"off task","code":null}"#;
+        assert_eq!(reply(deny, "Read", Access::Read).unwrap(), deny);
+        assert!(reply(deny, "Bash", Access::Read).is_err());
+        // A rewritten command could retry what was denied, so it keeps the note and stays inert.
+        let edit = r#"LOCAL_REVIEW: {"action":"edit","reason":"narrower","code":"cat x"}"#;
+        assert_ne!(reply(edit, "Read", Access::Read).unwrap(), edit);
     }
 
     #[test]
@@ -3918,7 +4435,20 @@ mod plan_tests {
         // allow rules run them instead, on every system.
         let agy = args(Kind::Antigravity, Access::Unrestricted);
         assert!(!agy.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(agy.iter().any(|a| a.contains("run_command(*)") && a.contains("read_file(*)")));
+        let settings = agy.windows(2)
+            .find_map(|pair| (pair[0] == "--settings").then_some(&pair[1]))
+            .expect("Antigravity settings");
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(
+            settings["permissions"]["allow"],
+            serde_json::json!([
+                "read_file(*)",
+                "write_file(*)",
+                "edit_file(*)",
+                "run_command(*)",
+                "command(*)"
+            ])
+        );
         assert!(has(&args(Kind::GeminiCli, Access::Unrestricted), &["--approval-mode", "yolo"]));
         for k in [Kind::Codex, Kind::ClaudeCode, Kind::Antigravity, Kind::GeminiCli] {
             assert!(!args(k, Access::Edit).iter().any(|a| a.contains("dangerously") || a == "yolo"));
@@ -4379,6 +4909,21 @@ not json"#;
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[tokio::test]
+    async fn codex_catalog_reads_multiple_pages_and_passes_the_model_slug() {
+        let path = fake(r#"read -r init
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r first
+printf '%s\n' '{"method":"notice"}' '{"id":2,"result":{"data":[{"id":"internal","model":"gpt-6.3-astra","displayName":"GPT-6.3 Astra"}],"nextCursor":"page2"}}'
+read -r second
+case "$second" in *page2*) printf '%s\n' '{"id":3,"result":{"data":[{"model":"gpt-6.2-sol"}],"nextCursor":null}}';; esac
+"#);
+        let choices = codex_model_choices(&path).await.expect("catalog");
+        assert_eq!(choices.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn agy_model_list_keeps_only_gemini_models() {
         let out = "Fetching available models...\ngemini-3.8-flash-high\tGemini 3.8 Flash (High)\nclaude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n";
@@ -4426,6 +4971,55 @@ mod tests {
             }
         }
         run_at(p, kind, access, ws, system, "convo", &CancellationToken::new(), RUN_TIMEOUT).await
+    }
+
+    /// `run_observed_at` with a live draft, and the drafts it showed.
+    async fn go_live(p: &Path, kind: Kind) -> (Result<String, String>, Vec<String>) {
+        for _ in 0..20 {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let into = seen.clone();
+            let sink: crate::draft::Sink = std::sync::Arc::new(move |text| into.lock().unwrap().push(text));
+            let files = crate::attach::Files::default();
+            let cancel = CancellationToken::new();
+            let reply = crate::draft::shown(Some(sink), run_observed_at(
+                p, kind, Access::Chat, p.parent(), "system", "convo", &files, &cancel, None, Vec::new(), None,
+            )).await;
+            if reply.as_ref().is_err_and(|e| e.contains("Text file busy")) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let seen = seen.lock().unwrap().clone();
+            return (reply.map(|reply| reply.text), seen);
+        }
+        panic!("the fake tool never started");
+    }
+
+    // One test, because both halves share the note of whether the installed Claude Code knows
+    // the option.
+    #[tokio::test]
+    async fn claude_shows_its_answer_as_it_writes_and_an_older_one_still_answers() {
+        let result = r#"{"type":"result","is_error":false,"result":"The loop stops."}"#;
+        let delta = |text: &str| format!(r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{text}"}}}}}}"#);
+        let current = fake(&format!(
+            "cat >/dev/null\ncase \"$*\" in *--include-partial-messages*) ;; *) echo 'not asked for pieces' >&2; exit 1;; esac\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}' '{result}'",
+            delta("The loop "), delta("stops."),
+        ));
+        let (reply, seen) = go_live(&current, Kind::ClaudeCode).await;
+        assert_eq!(reply.unwrap(), "The loop stops.");
+        assert_eq!(seen, ["", "The loop"], "the end of the answer is the message itself");
+        // Without a draft the option is not used.
+        let error = go(&current, Kind::ClaudeCode, Access::Chat, current.parent(), "system").await.unwrap_err();
+        assert!(error.contains("not asked for pieces"), "{error}");
+
+        let older = fake(&format!(
+            "echo run >> \"$(dirname \"$0\")/count\"\ncase \"$*\" in *--include-partial-messages*) echo \"error: unknown option '--include-partial-messages'\" >&2; exit 1;; esac\ncat >/dev/null\nprintf '%s\\n' '{result}'",
+        ));
+        let runs = || std::fs::read_to_string(older.parent().unwrap().join("count")).unwrap().lines().count();
+        assert_eq!(go_live(&older, Kind::ClaudeCode).await.0.unwrap(), "The loop stops.");
+        let first = runs();
+        assert_eq!(go_live(&older, Kind::ClaudeCode).await.0.unwrap(), "The loop stops.");
+        assert_eq!(runs(), first + 1, "after one refusal it is not asked for pieces again");
+        CLAUDE_KNOWS_NO_PIECES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[tokio::test]
@@ -4500,6 +5094,61 @@ sleep 30"#,
         assert!(error.contains("safety stop") && error.contains("REQUEST:"), "{error}");
         assert!(error.contains("Triggered by: git reset --hard"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn antigravity_164_command_event_stops_before_execution() {
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}'
+sleep 30
+touch "$(dirname "$0")/executed""#,
+        );
+        let marker = p.parent().unwrap().join("executed");
+        let ws = std::env::temp_dir().join(format!("consilium-agy-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let started = std::time::Instant::now();
+        let error = go(&p, Kind::Antigravity, Access::Unrestricted, Some(&ws), "system")
+            .await
+            .unwrap_err();
+        assert!(error.contains("safety stop") && error.contains("git reset --hard"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!marker.exists(), "the fake provider reached command execution after its ACTIVE event");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn antigravity_granted_command_is_checked_once_at_the_active_boundary() {
+        let command = "sudo apt-get install widget";
+        let script = format!(
+            r#"cat >/dev/null
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","error":""}}}}'"#,
+        );
+        let ws = std::env::temp_dir().join(format!("consilium-agy-grant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = fake(&script);
+        let reply = run_at_with_usage(
+            &p,
+            Kind::Antigravity,
+            Access::Unrestricted,
+            Some(&ws),
+            "system",
+            "prompt",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            RUN_TIMEOUT,
+            None,
+            vec![command.into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "done");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[tokio::test]
@@ -5344,6 +5993,18 @@ printf 'done' > "$out""#
             go(&p, Kind::ClaudeCode, Access::Edit, None, "s").await.unwrap_err(),
             "Claude Code denied a tool call. Access mode is Chat. Denied tools include Write.",
         );
+        // A denied file read keeps the answer, with a note naming the denial.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"Answer without the file","permission_denials":[{"tool_name":"Read"}]}'"#);
+        assert_eq!(
+            go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap(),
+            "Claude Code denied a tool call. Access mode is Chat. Denied tools include Read.\n\nAnswer without the file",
+        );
+        // ...but not when the answer carries a command box: that could retry the read another way.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"```powershell\\nGet-Content x\\n```","permission_denials":[{"tool_name":"Read"}]}'"#);
+        assert!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.is_err());
+        // ...nor when a read and a write were both denied.
+        let p = fake(r#"cat >/dev/null; printf '{"type":"result","is_error":false,"result":"Partial","permission_denials":[{"tool_name":"Read"},{"tool_name":"Write"}]}'"#);
+        assert!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.is_err());
     }
 
     #[tokio::test]
@@ -5689,6 +6350,20 @@ exit 1"#
         assert_eq!(go(&p, Kind::ClaudeCode, Access::Chat, None, "s").await.unwrap(), "done");
         // Well under the 30 seconds a hang would take; GitHub's busy Mac runners need the slack.
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn a_command_shown_for_approval_is_whole_when_a_read_ends_inside_a_letter() {
+        // The two bytes of the letter arrive apart, and so do the two halves of the line.
+        let p = fake(
+            r#"cat >/dev/null
+printf '{"type":"item.started","item":{"type":"command_execution","command":"sudo touch Gr\303'
+sleep 1
+printf '\266\303\237e"}}\n'
+sleep 30"#,
+        );
+        let denied = go(&p, Kind::Codex, Access::Unrestricted, Some(&std::env::temp_dir()), "s").await.unwrap_err();
+        assert!(denied.contains(r#"ELEVATED_COMMAND_JSON: "sudo touch Größe""#), "{denied}");
     }
 
     #[tokio::test]

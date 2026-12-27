@@ -15,6 +15,15 @@ const LOCAL_RETRY_MS: u64 = 60 * 1000;
 /// Reset times further away than this are capped, so a misread number can't bench an AI for good.
 const MAX_COOLDOWN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// One bounded lowest-tier allowance attempt. The provider, not this marker, decides whether
+/// the model accepts the request. Keep the reported quota unchanged.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct GeminiRetry {
+    model: String,
+    until: u64,
+    denied: bool,
+}
+
 #[derive(Default)]
 pub struct Bench {
     /// Agent id → time (ms since the epoch) its usage limit resets.
@@ -30,6 +39,7 @@ pub struct Bench {
     /// reading. The saved reading may still show them used up, so it mustn't bench them again
     /// until a new reading arrives.
     cleared: Mutex<HashSet<String>>,
+    gemini_retry: Mutex<Option<GeminiRetry>>,
 }
 
 impl Bench {
@@ -41,7 +51,64 @@ impl Bench {
     /// A bench that also reads each AI's own usage reading, so an AI whose plan is used up until
     /// a later reset (a weekly limit) isn't shown as back after the short default cooldown.
     pub fn with_usage(data: PathBuf) -> Self {
-        Self { data: Some(data), ..Self::default() }
+        let gemini_retry = std::fs::read_to_string(data.join("gemini-lowest-retry.json")).ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        Self { data: Some(data), gemini_retry: Mutex::new(gemini_retry), ..Self::default() }
+    }
+
+    fn save_gemini_retry(&self, retry: Option<&GeminiRetry>) {
+        let Some(data) = &self.data else { return };
+        let path = data.join("gemini-lowest-retry.json");
+        let temp = data.join("gemini-lowest-retry.json.tmp");
+        if let Ok(bytes) = serde_json::to_vec(&retry) {
+            if std::fs::write(&temp, bytes).is_ok() {
+                let _ = crate::store::replace_file(&temp, &path);
+            }
+        }
+    }
+
+    fn gemini_retry_state(&self, now: u64) -> Option<GeminiRetry> {
+        let retry = self.gemini_retry.lock().unwrap().as_ref()
+            .filter(|r| r.until > now).cloned()?;
+        // A user changing the model in another process must not inherit the lowest tier's grace.
+        self.data.as_ref().is_none_or(|data| {
+            std::fs::read_to_string(data.join("council.json")).ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|c| c["models"]["gemini"].as_str() == Some(retry.model.as_str()))
+        }).then_some(retry)
+    }
+
+    pub(crate) fn gemini_retry_active(&self, now: u64) -> bool {
+        self.gemini_retry_state(now).is_some_and(|r| !r.denied)
+    }
+
+    pub(crate) fn can_try_gemini(&self, model: &str, now: u64) -> bool {
+        self.gemini_retry.lock().unwrap().as_ref().is_none_or(|r| r.model != model || r.until <= now)
+    }
+
+    /// The selected lowest model may receive real work even while a shared quota meter is 0%.
+    pub(crate) fn arm_gemini_retry(&self, model: &str, now: u64, until: u64) -> bool {
+        let mut state = self.gemini_retry.lock().unwrap();
+        if state.as_ref().is_some_and(|r| r.model == model && r.until > now) { return false; }
+        *state = Some(GeminiRetry { model: model.into(), until: until.clamp(now + 60_000, now + MAX_COOLDOWN_MS), denied: false });
+        self.save_gemini_retry(state.as_ref());
+        drop(state);
+        self.clear("gemini");
+        true
+    }
+
+    /// A real refusal is authoritative; subsequent quota refreshes must not reopen the same trial.
+    pub(crate) fn deny_gemini_retry(&self, model: &str, now: u64, until: u64) {
+        let mut state = self.gemini_retry.lock().unwrap();
+        let until = state.as_ref().filter(|r| r.model == model).map_or(until, |r| r.until.max(until));
+        *state = Some(GeminiRetry { model: model.into(), until: until.clamp(now + 60_000, now + MAX_COOLDOWN_MS), denied: true });
+        self.save_gemini_retry(state.as_ref());
+    }
+
+    pub(crate) fn reset_gemini_retry(&self) {
+        let mut state = self.gemini_retry.lock().unwrap();
+        *state = None;
+        self.save_gemini_retry(None);
     }
 
     /// Bench `agent` until `until_ms`. `reported` says the time came from the AI's own error
@@ -50,6 +117,10 @@ impl Bench {
         let now = crate::store::now_ms();
         let later = self.data.as_ref().and_then(|d| exhausted_until(&crate::usage::load(d), agent, now));
         let until = later.map_or(until_ms, |t| t.max(until_ms));
+        if agent == "gemini" {
+            let model = self.gemini_retry.lock().unwrap().as_ref().map(|r| r.model.clone());
+            if let Some(model) = model { self.deny_gemini_retry(&model, now, until); }
+        }
         self.until.lock().unwrap().insert(agent.to_string(), until);
         self.cleared.lock().unwrap().remove(agent);
         let known = reported || later.is_some();
@@ -74,6 +145,10 @@ impl Bench {
         self.cleared.lock().unwrap().clear();
         let mut map = self.until.lock().unwrap();
         for (agent, u) in &snapshot.agents {
+            if agent == "gemini" && self.gemini_retry_active(now) {
+                map.remove(agent);
+                continue;
+            }
             match exhausted_until(snapshot, agent, now) {
                 Some(t) => {
                     let entry = map.entry(agent.clone()).or_insert(t);
@@ -94,6 +169,11 @@ impl Bench {
 
     /// When the agent's limit resets, if it is still benched at `now`.
     pub fn until(&self, agent: &str, now: u64) -> Option<u64> {
+        if agent == "gemini" {
+            if let Some(retry) = self.gemini_retry_state(now) {
+                return retry.denied.then_some(retry.until);
+            }
+        }
         let mut map = self.until.lock().unwrap();
         match map.get(agent) {
             Some(&t) if t > now => Some(t),
@@ -128,6 +208,7 @@ impl Bench {
     }
 
     pub(crate) fn measured_exhausted(&self, agent: &str, now: u64) -> bool {
+        if agent == "gemini" && self.gemini_retry_active(now) { return false; }
         self.data.as_ref().is_some_and(|data| {
             crate::usage::capacity(&crate::usage::load(data), agent, now) == Some(0)
         })
@@ -288,6 +369,43 @@ mod tests {
         assert_eq!(usage_limit("quota exceeded", NOW), Some(NOW + DEFAULT_COOLDOWN_MS));
         // At least a minute, at most a week.
         assert_eq!(usage_limit("rate limit, retry after 2 seconds", NOW), Some(NOW + 60_000));
+    }
+
+    #[test]
+    fn gemini_lowest_trial_survives_zero_reading_and_refusal_stops_it() {
+        let now = crate::store::now_ms();
+        let reset = now + 3_600_000;
+        let dir = std::env::temp_dir().join(format!("consilium-gemini-trial-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = "gemini-3.8-flash-low";
+        std::fs::write(dir.join("council.json"), serde_json::json!({"models":{"gemini":model}}).to_string()).unwrap();
+        let mut snap = usage(0, 0, reset);
+        let mut gemini = snap.agents.remove("gpt").unwrap();
+        gemini.overall.as_mut().unwrap().windows.last_mut().unwrap().resets_at = Some(reset);
+        snap.agents.insert("gemini".into(), gemini);
+        snap.at = now;
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&snap).unwrap()).unwrap();
+
+        let b = Bench::with_usage(dir.clone());
+        b.update_from(&snap, now);
+        assert_eq!(b.until("gemini", now), Some(reset));
+        assert!(b.arm_gemini_retry(model, now, reset));
+        b.update_from(&snap, now);
+        assert!(b.gemini_retry_active(now));
+        assert_eq!(b.until("gemini", now), None);
+        assert!(!b.measured_exhausted("gemini", now));
+        assert!(!b.arm_gemini_retry(model, now, reset), "no repeated trial in the same window");
+
+        let b = Bench::with_usage(dir.clone());
+        assert!(b.gemini_retry_active(now), "eligibility survives restart");
+        b.bench("gemini", reset, true);
+        assert!(!b.gemini_retry_active(now));
+        assert_eq!(b.until("gemini", now), Some(reset));
+        let b = Bench::with_usage(dir.clone());
+        assert_eq!(b.until("gemini", now), Some(reset), "refusal survives restart");
+        assert!(!b.can_try_gemini(model, now));
+        assert!(b.can_try_gemini(model, reset));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

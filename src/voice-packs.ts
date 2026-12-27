@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { IN_APP, type ChatEvent } from "./api";
+import { liveProgress } from "./live-progress.mjs";
 import { mediaPlayback } from "./media-playback-spectrum.mjs";
 import { DEFAULT_PHONETICS, fallbackBriefing, isNoise, limitBriefing, sanitizeForSpeech, speechPriority } from "./speech-briefing.mjs";
 import { loadVoiceChoices, Speaker, type PackPlayback, type VoicePlaybackState } from "./voice";
@@ -89,7 +90,29 @@ async function command(name: string, args?: Record<string, unknown>) {
   if (!IN_APP) throw new Error("Voice packs are available in the desktop app.");
   state = await invoke<VoicePackState>(name, args);
   for (const listener of observers) listener(state);
+  postDownloads(state);
   return state;
+}
+
+const downloading = new Set<string>();
+let downloadPoll: number | undefined;
+
+/** Shows pack downloads in the live progress box, and keeps reading them after Settings closes. */
+function postDownloads(status: VoicePackState) {
+  for (const item of status.packs) {
+    const id = `voice-pack:${item.pack.id}`;
+    if (item.state === "Downloading") {
+      downloading.add(id);
+      liveProgress.post({
+        id, title: `${item.pack.name} download`, staleAfterMs: 60_000,
+        percent: item.total_bytes > 0 ? (100 * item.downloaded_bytes) / item.total_bytes : null,
+      });
+    } else if (downloading.delete(id)) {
+      liveProgress.finish(id, readyState(item) ? "success" : "ended");
+    }
+  }
+  window.clearTimeout(downloadPoll);
+  if (downloading.size) downloadPoll = window.setTimeout(() => void refreshVoicePacks().catch(() => undefined), 2_000);
 }
 
 export const refreshVoicePacks = () => command("voice_pack_status");

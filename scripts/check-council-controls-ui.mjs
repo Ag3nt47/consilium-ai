@@ -26,8 +26,10 @@ ${mockReleaseRuns}
 <script type="module">
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { demoApi } from "/src/demo";
+import { loadDemo } from "/src/demo-data";
 import "/src/styles.css";
+await loadDemo();
+const { demoApi } = await import("/src/demo");
 const count = Number(new URLSearchParams(location.search).get("members") || 6);
 const autoContinue = new URLSearchParams(location.search).get("auto_continue") !== "off";
 const ids = ["gpt", "claude", "gemini", "grok", "deepseek", "llama"].slice(0, count);
@@ -43,6 +45,10 @@ const agents = ids.map((id, index) => ({...sample, id, name:names[index], compan
 }));
 window.fixture = {count, ids, settings:[], commands:[], on:false, failEnable:false, forecastCalls:0};
 demoApi.agents = async () => agents;
+demoApi.listModels = async (id) => id === "gpt"
+  ? [{id:"gpt-6.3-astra",name:"GPT-6.3 Astra"},{id:"gpt-6.2-sol",name:"GPT-6.2 Sol"}]
+  : id === "claude" ? [{id:"fable",name:"Fable"},{id:"opus",name:"Opus"},{id:"sonnet",name:"Sonnet"},{id:"haiku",name:"Haiku"}] : [];
+demoApi.setModel = async (id, model) => { agents.find(agent => agent.id === id).model = model; };
 demoApi.usage = async () => Object.fromEntries(agents.map(agent => [agent.id, agent.usage]));
 demoApi.getCouncil = async () => ({members:ids,access:{},default_workspace:"/projects",default_access:"edit",auto_run_commands:false,auto_continue:autoContinue});
 demoApi.load = async () => [];
@@ -74,8 +80,10 @@ ${mockReleaseRuns}
 <script type="module">
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { demoApi } from "/src/demo";
+import { loadDemo } from "/src/demo-data";
 import "/src/styles.css";
+await loadDemo();
+const { demoApi } = await import("/src/demo");
 localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
 window.lowMemoryChecks = [];
 window.lowMemoryRace = null;
@@ -119,13 +127,13 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import { demoApi } from "/src/demo";
 import "/src/styles.css";
 
 localStorage.setItem("consilium.prefs", JSON.stringify({autoUpdate:false, bingWallpaper:false}));
 const state = window.voiceFixture = {toggles:[], submissions:[], captures:0, releases:0};
 const events = [];
 mockWindows("main");
+const { demoApi } = await import("/src/demo");
 mockIPC(async (command, args) => {
   switch (command) {
     case "agents_status": return demoApi.agents();
@@ -590,6 +598,22 @@ try {
     await key("Escape", 27);
     await until("!document.querySelector('.council-control-panel')");
     return { activatedWithEnterAndSpace: true, focusReturned: true, pickerDismissedFirst: true };
+  });
+
+  await check("select-current-codex-and-claude-models", async () => {
+    for (const [id, label, model] of [["gpt", "GPT-6.3 Astra", "gpt-6.3-astra"], ["claude", "Fable", "fable"]]) {
+      await move(await center(".agent-" + id + " .dot"));
+      await until("document.querySelector('.council-control-panel')");
+      await click(".council-control-action.model-picker-btn");
+      await until("Array.from(document.querySelectorAll('.model-popover .picker-option')).some(b => b.textContent.includes(" + literal(label) + "))");
+      await evaluate("Array.from(document.querySelectorAll('.model-popover .picker-option')).find(b => b.textContent.includes(" + literal(label) + ")).click()");
+      await until("!document.querySelector('.model-popover')");
+      await until("document.querySelector('.council-control-action.model-picker-btn')?.textContent.includes(" + literal(model) + ")");
+      await key("Escape", 27);
+      await move({x:970,y:40});
+      await until("!document.querySelector('.council-control-panel')");
+    }
+    return { codex: "gpt-6.3-astra", claude: "fable" };
   });
 
   await check("escape-returns-focus-after-tabbing-into-a-hovered-council-panel", async () => {

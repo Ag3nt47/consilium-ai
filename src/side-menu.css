@@ -1,0 +1,42 @@
+/* The left menu's Hide and Auto-hide (SideMenu.tsx). */
+.menu-buttons { display: flex; gap: 6px; flex-shrink: 0; }
+.menu-buttons .btn { flex: 1 1 0; min-width: 0; white-space: nowrap; }
+.menu-buttons .btn.on { border-color: var(--accent); color: var(--accent); }
+.topbar .menu-return { flex: 0 0 auto; padding: 2px 8px; font-size: 11.5px; white-space: nowrap; }
+.app.app:is([data-menu="hidden"], [data-menu="hover"]) { grid-template-columns: minmax(0, 1fr); }
+.app.app[data-menu="hidden"] > .sidebar { display: none; }
+.app.app[data-menu="hover"] > .sidebar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 18; /* over the chat, under every dialog */
+  width: clamp(220px, 21vw, 320px);
+  box-shadow: 0 0 40px rgba(0, 0, 0, 0.55);
+  transition: translate 160ms ease-out, visibility 0s;
+}
+/* A see-through menu would be unreadable over the chat. */
+.app.app[data-menu="hover"] > .sidebar::before { content: ""; position: absolute; inset: 0; z-index: -1; background: var(--bg-2); }
+.app.app[data-menu="hover"]:not([data-menu-out]) > .sidebar {
+  translate: -102% 0;
+  visibility: hidden;
+  transition: translate 160ms ease-in, visibility 0s 160ms;
+}
+.menu-edge { position: fixed; inset: 0 auto 0 0; width: 8px; z-index: 17; border-left: 2px solid var(--accent); opacity: 0.45; }
+@media (prefers-reduced-motion: reduce) {
+  .app.app[data-menu="hover"] > .sidebar, .app.app[data-menu="hover"]:not([data-menu-out]) > .sidebar { transition: none; }
+}
+
+/* Less height for the same things, so the council has more of it. */
+.menu-pair { display: flex; gap: 6px; flex-shrink: 0; }
+.sidebar .menu-pair .btn.wide { width: auto; min-width: 0; flex: 1 1 auto; padding-inline: 8px; }
+.sidebar .menu-pair .search-conversations { flex: 0 0 auto; }
+.council-links { display: flex; justify-content: space-between; gap: 8px; flex-shrink: 0; }
+.linked-council-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.linked-council-row > div:first-child { flex: 1 1 90px; min-width: 0; }
+.linked-council-row .linked-council-actions { flex: 0 1 auto; }
+.linked-council-row .btn { padding: 2px 7px; }
+.sidebar .sidebar-actions { display: flex; gap: 5px; }
+.sidebar .sidebar-actions .btn { flex: 1 1 auto; padding-inline: 6px; font-size: 12px; }
+
+/* Beside the workspace the chat is narrow: its buttons take fewer rows. */
+.with-project-workspace .composer :is(.small-btn, .btn.small) { padding: 2px 7px; font-size: 11.5px; letter-spacing: 0; }
+.with-project-workspace .composer .roomy, .with-project-workspace .composer .spacer { display: none; }

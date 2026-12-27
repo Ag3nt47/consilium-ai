@@ -11,7 +11,7 @@ short: every line here is paid for in every message. Put detail in the other rul
 - Read the lines you will change before changing them. Change only what the request needs.
 - Never invent an API, flag, file path or command. Check it in the project or with `--help` first.
 - Local AIs: follow the assigned or claimed task; verify the real worktree and branch. Wait for receipts; never copy examples or repeat denied boxes.
-- Local AIs: one executable command box per reply. When unassigned, wait; use REQUEST only for one specific necessary human decision.
+- Local AIs: one executable command box per reply. When unassigned, wait. Don't ask for permission; hand over a decision you cannot make with BEYOND.
 - Names say what a thing is. Booleans start with is, has, can or should. No one-letter names outside loops.
 - Declare types. No `any`, no unchecked cast, no empty `catch`, no ignored error, no deprecated API.
 - Never write a secret (key, token, password) into code, tests, logs or a command.

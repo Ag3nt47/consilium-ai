@@ -53,7 +53,16 @@ function run(program, args, options = {}) {
     stdio: options.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
     timeout: options.timeout || 15_000,
     env: process.env,
+    shell: options.shell || false,
   })?.trim?.() ?? "";
+}
+
+/**
+ * How to start npm: `[program, args, options]` for execFileSync. On Windows npm is a script
+ * (npm.cmd), which Node starts only through the shell. The arguments are fixed words of this file.
+ */
+export function npmCall(args, os = OS) {
+  return os === "win32" ? [["npm", ...args].join(" "), [], { shell: true }] : ["npm", args, {}];
 }
 
 function git(args, options = {}) {
@@ -172,10 +181,10 @@ function argument(name) {
   return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
-function check(name, program, args, timeout) {
+function check(name, [program, args, options], timeout) {
   const started = Date.now();
   console.log(`\n== ${name}`);
-  run(program, args, { inherit: true, timeout });
+  run(program, args, { ...options, inherit: true, timeout });
   return { name, ok: true, completed_at_ms: Date.now(), duration_ms: Date.now() - started };
 }
 
@@ -198,10 +207,10 @@ function prepare() {
   const title = (argument("--title") || git(["show", "-s", "--format=%s", commit])).trim().slice(0, 120);
   if (!title || /[\r\n]/.test(title)) fail("The offline update title must be one non-empty line.");
   const checks = [
-    check("Secret scan", "npm", ["run", "check:secrets"], 5 * 60_000),
-    check("Cross-OS Update Match", "npm", ["run", "update:match"], 5 * 60_000),
-    check("Frontend and workflow tests", "npm", ["test"], 30 * 60_000),
-    check("Offline desktop build and staging", "node", ["scripts/stage-update.mjs"], 2 * 60 * 60_000),
+    check("Secret scan", npmCall(["run", "check:secrets"]), 5 * 60_000),
+    check("Cross-OS Update Match", npmCall(["run", "update:match"]), 5 * 60_000),
+    check("Frontend and workflow tests", npmCall(["test"]), 30 * 60_000),
+    check("Offline desktop build and staging", [process.execPath, ["scripts/stage-update.mjs"], {}], 2 * 60 * 60_000),
   ];
   const after = git(["status", "--porcelain", "--untracked-files=all"]);
   if (after) fail("A validation or build step changed the worktree; the staged build was not queued for publication.");

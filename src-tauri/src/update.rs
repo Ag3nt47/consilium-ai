@@ -816,6 +816,9 @@ fn release_download_client(read_timeout: Duration) -> Result<reqwest::Client, St
         .map_err(|e| format!("HTTP client error: {e}"))
 }
 
+/// Several times the largest installer there has been; its checksum is known only at the end.
+const MAX_INSTALLER: usize = 512 * 1024 * 1024;
+
 async fn stage_from_url_inner(data: &Path, version: &str, url: &str, want: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let client = release_download_client(Duration::from_secs(45))?;
@@ -823,7 +826,7 @@ async fn stage_from_url_inner(data: &Path, version: &str, url: &str, want: &str)
     if !resp.status().is_success() {
         return Err(format!("download returned HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("read failed: {e}"))?;
+    let bytes = crate::web_answer::bytes(resp, MAX_INSTALLER).await.map_err(|why| format!("read failed: {why}"))?;
     let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if got != want {
         return Err("the downloaded update didn't match GitHub's checksum, so it was thrown away".into());
@@ -1230,6 +1233,19 @@ mod macos_publication {
             assert!(claim_macos_staging(&data.0).is_ok());
         }
 
+        /// A process started by another test can briefly hold a copy of a lock that was just
+        /// released, so this retries. A handle that was never closed still fails at the deadline.
+        fn assert_lease_is_released(data: &std::path::Path) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while let Err(error) = claim_macos_staging(data) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the released lease is still held: {error}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
         #[test]
         fn an_unlock_error_still_closes_the_owned_staging_handle() {
             let data = Scratch::new();
@@ -1241,7 +1257,7 @@ mod macos_publication {
             assert!(result.is_err());
             assert!(lease.file.is_none());
             drop(lease);
-            assert!(claim_macos_staging(&data.0).is_ok());
+            assert_lease_is_released(&data.0);
             assert!(data.0.join("update/staging.lock").is_file());
         }
 
@@ -1260,7 +1276,7 @@ mod macos_publication {
                 "a failed unlock must not bypass a still-inherited lock"
             );
             drop(inherited);
-            assert!(claim_macos_staging(&data.0).is_ok());
+            assert_lease_is_released(&data.0);
         }
 
         #[cfg(unix)]
@@ -2560,7 +2576,8 @@ mod tests {
             }
 
             fn wait_for(&self, path: &Path, probe: &mut Probe) {
-                let deadline = Instant::now() + Duration::from_secs(20);
+                // GitHub's Windows machines have taken over 20 seconds to start PowerShell.
+                let deadline = Instant::now() + Duration::from_secs(120);
                 while !path.exists() {
                     if probe.0.as_mut().unwrap().try_wait().unwrap().is_some() {
                         let output = probe.finish();
@@ -2583,7 +2600,7 @@ mod tests {
 
         impl Probe {
             fn finish(&mut self) -> Output {
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline = Instant::now() + Duration::from_secs(120);
                 loop {
                     if self.0.as_mut().unwrap().try_wait().unwrap().is_some() {
                         return self.0.take().unwrap().wait_with_output().unwrap();
@@ -2618,7 +2635,7 @@ mod tests {
             let mut parent = fixture.spawn(&format!(
                 "[IO.File]::WriteAllText({}, 'running')\n\
                  $clock = [Diagnostics.Stopwatch]::StartNew()\n\
-                 while (-not [IO.File]::Exists({}) -and $clock.ElapsedMilliseconds -lt 60000) {{ [Threading.Thread]::Sleep(20) }}",
+                 while (-not [IO.File]::Exists({}) -and $clock.ElapsedMilliseconds -lt 600000) {{ [Threading.Thread]::Sleep(20) }}",
                 ps_quote(&ready), ps_quote(&exit),
             ));
             fixture.wait_for(&ready, &mut parent);

@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { BridgedFrame } from "./WindowBridge";
+import { PREVIEW_SCHEME_KEY, PREVIEW_SCHEME_LABELS, nextPreviewScheme, previewColorScheme, readPreviewScheme, type PreviewScheme } from "./preview-scheme.mjs";
 import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
 import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, stageScopedWorkspaceDraft, workspacePreviewUrl } from "./project-workspace-actions.mjs";
+import WorkspaceAddressPane from "./WorkspaceAddressPane";
 import WorkspaceMermaid from "./WorkspaceMermaid";
 import WorkspaceModel from "./WorkspaceModel";
 import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
@@ -19,9 +23,13 @@ import {
   resolveWorkspacePane,
   saveWorkspaceLayout,
   visibleWorkspacePanes,
+  workspaceAddressFromEntry,
   workspaceOverflowPanes,
+  workspacePaneLabel,
+  workspaceTarget,
   type WorkspaceLayout,
   type WorkspacePane,
+  toggleWorkspace,
 } from "./workspace-state.mjs";
 
 type LayoutUpdate = WorkspaceLayout | ((layout: WorkspaceLayout) => WorkspaceLayout);
@@ -83,13 +91,13 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
 }
 
 function previewDocument(preview: ProjectWorkspacePreview, content = preview.content): string | null {
-  // The browser demo can render synthetic HTML passively, without a native project token.
-  // Desktop HTML always uses the isolated custom protocol, including unsaved drafts.
-  if (preview.kind !== "markdown" && (preview.kind !== "html" || IN_APP)) return null;
+  // HTML is never drawn from its text in the app: desktop HTML always uses the isolated custom
+  // protocol, including unsaved drafts. The browser demo runs its own synthetic windows.
+  if (preview.kind !== "markdown") return null;
   const material: MaterialDocument = {
     version: 1,
     title: preview.name,
-    format: preview.kind === "html" ? "html" : "markdown",
+    format: "markdown",
     content,
     height: 640,
     filename: preview.name,
@@ -127,6 +135,7 @@ function WorkspacePreview({
   pane,
   eco,
   hidden,
+  idle,
   onResolved,
   onObserved,
   onSaved,
@@ -136,6 +145,8 @@ function WorkspacePreview({
   pane: WorkspacePane;
   eco: boolean;
   hidden: boolean;
+  /** Nobody can see it: the pane is put away, or the whole workspace is. */
+  idle: boolean;
   onResolved: (requested: string, resolved: string) => void;
   onObserved: (path: string, revision: string, observedAt: number) => void;
   onSaved: (path: string, revision: string, changedAt: number) => void;
@@ -192,12 +203,13 @@ function WorkspacePreview({
 
   useEffect(() => {
     const scope = editorScope.current;
-    if (!scope) return;
+    // The file is read again as soon as the pane is back in view.
+    if (!scope || idle) return;
     let live = true;
     let running = false;
     const isCurrent = () => live && editorScope.current === scope;
     const refresh = async () => {
-      if (running) return;
+      if (running || document.hidden) return;
       running = true;
       try {
         const next = await api.projectWorkspacePreview(scope.conversation, scope.path, scope.root);
@@ -228,11 +240,13 @@ function WorkspacePreview({
     };
     void refresh();
     const timer = window.setInterval(refresh, eco ? 4000 : 1000);
+    document.addEventListener("visibilitychange", refresh);
     return () => {
       live = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [conversation, eco, onObserved, onResolved, pane.path, root]);
+  }, [conversation, eco, idle, onObserved, onResolved, pane.path, root]);
 
   const save = async () => {
     const scope = editorScope.current;
@@ -416,17 +430,24 @@ function WorkspacePreview({
             </section>
           )}
           {showPreview && !hidden && preview.kind === "html" && IN_APP && (htmlPreviewUrl ? (
-            <iframe
+            <BridgedFrame
               key={`${preview.path}:${preview.kind}`}
+              windowKey={`${conversation}:${pane.path}`}
               name="consilium-project-workspace-preview"
               title={`Live HTML preview: ${preview.name}`}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
               src={htmlPreviewUrl}
             />
           ) : (
             <div className="project-workspace-state" role="status">{htmlDraftError || "Updating HTML preview…"}</div>
           ))}
+          {showPreview && !hidden && preview.kind === "html" && !IN_APP && (
+            <BridgedFrame
+              key={`${preview.path}:${preview.kind}`}
+              windowKey={`${conversation}:${pane.path}`}
+              title={`Demo window: ${preview.name}`}
+              srcDoc={renderedDraft}
+            />
+          )}
           {showPreview && liveDocument && (
             <iframe
               key={`${preview.path}:${preview.kind}`}
@@ -444,12 +465,11 @@ function WorkspacePreview({
     <div className="project-workspace-preview" data-kind={preview.kind}>
       {error && <div className="project-workspace-stale" role="status">Preview refresh failed: {error}</div>}
       {linked && preview.kind === "html" && protocolPreviewUrl && (
-        <iframe
+        <BridgedFrame
           key={preview.revision}
+          windowKey={`${conversation}:${pane.path}`}
           name="consilium-project-workspace-preview"
           title={`Live project preview: ${preview.name}`}
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
           src={protocolPreviewUrl}
         />
       )}
@@ -476,21 +496,26 @@ function PaneCard({
   agents,
   eco,
   hidden,
+  idle,
   update,
 }: {
   conversation: string;
-  root: string;
+  root: string | null;
   pane: WorkspacePane;
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
   eco: boolean;
   hidden: boolean;
+  idle: boolean;
   update: (change: LayoutUpdate) => void;
 }) {
   const selected = layout.selected === pane.path;
   const maximized = layout.maximized === pane.path;
+  const target = workspaceTarget(pane.path);
+  const label = pane.title || workspacePaneLabel(pane.path);
   const [sharing, setSharing] = useState(false);
   const [shareNotice, setShareNotice] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const resolve = useCallback((requested: string, resolved: string) => {
     update((current) => resolveWorkspacePane(current, requested, resolved));
   }, [update]);
@@ -500,6 +525,26 @@ function PaneCard({
   const saved = useCallback((path: string, revision: string, changedAt: number) => {
     update((current) => recordWorkspaceRevision(current, path, revision, "human", changedAt));
   }, [update]);
+  const exportCopy = async (from: string) => {
+    const name = pane.path.split(/[\\/]/).pop() || label;
+    const extension = /\.([^.]+)$/.exec(name)?.[1];
+    setExporting(true);
+    setShareNotice(null);
+    try {
+      const destination = await saveDialog({
+        title: `Export ${name}`,
+        defaultPath: name,
+        filters: extension ? [{ name: `${extension.toUpperCase()} file`, extensions: [extension] }] : undefined,
+      });
+      if (!destination) return;
+      await api.projectWorkspaceExport(conversation, pane.path, from, destination);
+      setShareNotice(`Exported ${destination.split(/[\\/]/).pop()}`);
+    } catch (reason) {
+      setShareNotice(String(reason));
+    } finally {
+      setExporting(false);
+    }
+  };
   return (
     <article
       hidden={hidden}
@@ -508,8 +553,8 @@ function PaneCard({
     >
       <header>
         <div className="project-workspace-pane-title" title={pane.path}>
-          <b>{pane.title || pane.path.split("/").pop()}</b>
-          <small>{pane.path}</small>
+          <b>{label}</b>
+          {target.kind === "file" && <small>{pane.path}</small>}
           {pane.lastActor && (
             <small className="project-workspace-change" title={pane.lastChangedAt ? new Date(pane.lastChangedAt).toLocaleString() : undefined}>
               Changed by {ownerName(pane.lastActor, agents)} {changeTime(pane.lastChangedAt)}
@@ -526,7 +571,16 @@ function PaneCard({
           {pane.owners.length > 1 && <em>shared</em>}
         </div>
         <div className="project-workspace-pane-actions">
-          {!pane.path.startsWith("@linked/") && (
+          {IN_APP && root && target.kind === "file" && (
+            <button type="button" className="link" disabled={exporting}
+              title="Save a copy of this file somewhere else. Unsaved edits are not included."
+              aria-label={`Export a copy of ${pane.path}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                void exportCopy(root);
+              }}>{exporting ? "Exporting…" : "Export"}</button>
+          )}
+          {root && target.kind === "file" && !pane.path.startsWith("@linked/") && (
             <button type="button" className="link" disabled={sharing}
               title="Share this bounded file bundle with linked computers"
               aria-label={`Share ${pane.path} with linked computers`}
@@ -556,16 +610,23 @@ function PaneCard({
             onClick={(event) => { event.stopPropagation(); update((current) => closeWorkspacePane(current, pane.path)); }}>×</button>
         </div>
       </header>
-      <WorkspacePreview
-        conversation={conversation}
-        root={root}
-        pane={pane}
-        eco={eco}
-        hidden={hidden}
-        onResolved={resolve}
-        onObserved={observe}
-        onSaved={saved}
-      />
+      {target.kind !== "file" ? (
+        <WorkspaceAddressPane target={target} title={label} hidden={hidden} />
+      ) : root ? (
+        <WorkspacePreview
+          conversation={conversation}
+          root={root}
+          pane={pane}
+          eco={eco}
+          hidden={hidden}
+          idle={idle}
+          onResolved={resolve}
+          onObserved={observe}
+          onSaved={saved}
+        />
+      ) : (
+        <p className="project-workspace-needs-folder">This file needs the conversation's project folder. Choose one for this conversation to show it.</p>
+      )}
     </article>
   );
 }
@@ -581,7 +642,7 @@ export function ProjectWorkspacePanel({
   openFile,
 }: {
   conversation: string;
-  root: string;
+  root: string | null;
   layout: WorkspaceLayout;
   agents: readonly AgentInfo[];
   eco: boolean;
@@ -589,20 +650,61 @@ export function ProjectWorkspacePanel({
   update: (change: LayoutUpdate) => void;
   openFile: () => void;
 }) {
+  const [previewScheme, setPreviewScheme] = useState<PreviewScheme>(() => {
+    try { return readPreviewScheme(localStorage.getItem(PREVIEW_SCHEME_KEY)); } catch { return "native"; }
+  });
   const visible = visibleWorkspacePanes(layout);
   const visiblePaths = new Set(visible.map((pane) => pane.path));
   const overflow = workspaceOverflowPanes(layout);
+  const [entry, setEntry] = useState("");
+  const [entryError, setEntryError] = useState(false);
+  const openEntry = () => {
+    const address = workspaceAddressFromEntry(entry);
+    setEntryError(!address);
+    if (!address) return;
+    update((current) => openWorkspacePane(current, address, "human"));
+    setEntry("");
+  };
+  // What is shown in the workspace keeps its own colours; this only tells a page that has both
+  // a light and a dark palette which one to use (preview-scheme.mjs).
+  const previewStyle = { "--workspace-preview-scheme": previewColorScheme(previewScheme, getComputedStyle(document.documentElement).colorScheme) } as CSSProperties;
   return (
     <section className="project-workspace" aria-label="Project Workspace" hidden={hidden}>
       <header className="project-workspace-head">
         <div>
           <strong>Project Workspace</strong>
-          <small title={root}>{root.split(/[\\/]/).filter(Boolean).pop()}</small>
+          {root && <small title={root}>{root.split(/[\\/]/).filter(Boolean).pop()}</small>}
         </div>
-        <span className="project-workspace-live"><i /> {eco ? "Eco live" : "Live"}</span>
-        <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>
-        <button type="button" className="btn small-btn" onClick={() => update((current) => ({ ...current, chatOnly: true }))}>
-          Chat full width
+        <form className="project-workspace-address-entry" onSubmit={(event) => { event.preventDefault(); openEntry(); }}>
+          <input
+            type="text"
+            value={entry}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            aria-label="Web address or map point to open"
+            aria-invalid={entryError}
+            placeholder="Web address, or map 48.85, 2.35"
+            onChange={(event) => { setEntry(event.target.value); setEntryError(false); }}
+          />
+          <button type="submit" className="btn small-btn" disabled={!entry.trim()}>Open</button>
+          {entryError && <small role="alert">Enter a secure web address (https) or map latitude, longitude.</small>}
+        </form>
+        {root && <span className="project-workspace-live"><i /> {eco ? "Eco live" : "Live"}</span>}
+        <button type="button" className="btn small-btn project-workspace-scheme"
+          data-chat-hint="Which palette a page with both a light and a dark one uses here: Native (this computer's setting), Match app theme, Light or Dark. Pages keep their own colours either way."
+          aria-label={`Preview colours: ${PREVIEW_SCHEME_LABELS[previewScheme]}. Press to change.`}
+          onClick={() => setPreviewScheme((current) => {
+            const next = nextPreviewScheme(current);
+            try { localStorage.setItem(PREVIEW_SCHEME_KEY, next); } catch { /* the choice lasts until the app closes */ }
+            return next;
+          })}>
+          Preview: {PREVIEW_SCHEME_LABELS[previewScheme]}
+        </button>
+        {root && layout.panes.length > 0 && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
+        <button type="button" className="btn small-btn" title="Close the workspace; what is open in it stays ready"
+          onClick={() => update(toggleWorkspace)}>
+          Close
         </button>
       </header>
       {overflow.length > 0 && (
@@ -610,14 +712,21 @@ export function ProjectWorkspacePanel({
           {overflow.map((pane) => (
             <button key={pane.path} type="button" role="tab" aria-selected={visible.some((item) => item.path === pane.path)}
               onClick={() => update((current) => ({ ...current, selected: pane.path, maximized: null }))}>
-              {pane.title || pane.path.split("/").pop()}
+              {pane.title || workspacePaneLabel(pane.path)}
             </button>
           ))}
         </div>
       )}
-      <div className={`project-workspace-grid tiles-${visible.length}`}>
+      {layout.panes.length === 0 && (
+        <div className="project-workspace-empty-box">
+          <b>Nothing open yet</b>
+          <p>Type a web address or a map point above{root ? ", or open a project file" : ""}. AIs in this conversation can open things here too.</p>
+          {root && <button type="button" className="btn small-btn" onClick={openFile}>Open a project file</button>}
+        </div>
+      )}
+      <div className={`project-workspace-grid tiles-${visible.length}`} style={previewStyle}>
         {layout.panes.map((pane) => (
-          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
+          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} idle={hidden || !visiblePaths.has(pane.path)} update={update} />
         ))}
       </div>
     </section>

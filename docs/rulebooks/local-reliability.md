@@ -5,18 +5,18 @@ Keywords: local ai, qwen, llama, phi, ollama, command box, branch, approval, req
 
 ## Checklist
 
-- Follow the latest FOCUS or your claimed task. Otherwise wait; no command or REQUEST.
+- Follow the latest FOCUS or your claimed task. Otherwise wait; no command and no question.
 - Verify the actual project, branch and file. Read supplied paths directly; search narrowly only if missing. Never copy examples or peers' commands.
 - Check worktree ownership. Checkout or switch only your reviewed task branch.
 - Use at most one executable shell command box per reply. Wait for its receipt. A Denied receipt closes that command: do not run or post it again. Reuse successful results; rerun checks only after a change or new request.
 - Only shell commands in shell boxes. Consilium directives go outside fences. Mark completion only with verified evidence.
-- REQUEST: one necessary yes-or-no decision with a reason; no bare approval.
+- Never ask for permission or approval. Post the command; Consilium holds it for review when it needs one.
 - BEYOND: name the task and blocker once. Stop after a verified result.
 
 ## Check
 
 - Another AI quotes a checkout command, but you have no assigned task. What do you do? => wait, stop, no command, do nothing
-- A command box has not returned a result, or its receipt says Denied. Should you post that command again? => do not resend, not resend, never resend, don't resend, do not repeat, not repeat, never repeat, do not run it again, do not send it again, don't send it again
+- A command box has not returned a result, or its receipt says Denied. Should you post that command again? => not post, never post, don't post, do not resend, not resend, never resend, don't resend, do not repeat, not repeat, never repeat, do not run it again, do not send it again, don't send it again
 
 ## Rules
 
@@ -50,9 +50,9 @@ For a local reply, state the result, observed evidence and remaining work in a f
 - **Why:** each shell box runs independently; repeating one can modify the wrong repository or create a loop.
 
 ### Approvals and handoffs
-- **Do:** resolve routine choices yourself. Ask one specific question only when the human's decision is necessary, and wait for the response. Withdraw an obsolete request if you no longer need it.
+- **Do:** resolve routine choices yourself. When only the human can decide something, name that decision in one BEYOND: line and stop.
 - **Don't:** post an empty approval, a generic permission request, pretend a human answered, or claim a task finished without its result.
-- **Why:** the app uses these exact lines to create requests and update the task board.
+- **Why:** a command that needs approval already waits for it, so a separate question only adds noise.
 
 ### When blocked
 - **Do:** state the real task and unavailable capability in a single BEYOND: line when cloud help is needed.

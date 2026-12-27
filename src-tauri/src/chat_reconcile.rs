@@ -6,8 +6,53 @@ use std::time::{Duration, Instant};
 
 const PAGE_EVENTS: usize = 32;
 const PAGE_BYTES: usize = 512 * 1024;
+
+/// Whether one page of a check can carry a message of `text`, as it is written on the wire.
+/// A page may be `PAGE_BYTES` and 16 KiB more (`Frame::value`); as much again is left here for
+/// the message's ids and the page's own fields.
+pub(super) fn page_carries(text: &str) -> bool {
+    serde_json::to_vec(text).is_ok_and(|json| json.len() + 16 * 1024 <= PAGE_BYTES)
+}
+
 const ATTACHMENT_VERSION: u32 = 1;
 const RECEIPT_LIFETIME: Duration = Duration::from_secs(90);
+
+/// How long a verified receipt counts as "in sync" on a computer sharing `conversations`.
+///
+/// An owner checks `CATCH_UP` conversations with each linked computer every `CATCH_UP_EVERY`, so
+/// one conversation is checked again only after a whole turn of the list. With the fixed 90
+/// seconds, anyone with more than 60 conversations saw each of them fall "out of sync" between
+/// turns though nothing differed. A receipt now lasts one turn and two checks more. A change to
+/// the conversation still ends it at once (`epoch`), as does a new connection (`session`).
+fn receipt_lifetime(conversations: usize) -> Duration {
+    let turns = conversations.div_ceil(CATCH_UP).max(1);
+    RECEIPT_LIFETIME.max(CATCH_UP_EVERY.saturating_mul(u32::try_from(turns).unwrap_or(u32::MAX).saturating_add(2)))
+}
+
+/// The least time a reconnect is given before it is reported as slow.
+const RECONNECT_LIMIT: Duration = Duration::from_secs(180);
+
+/// How long a reconnect over `conversations` may take before it is reported as slow.
+///
+/// A reconnect is complete only when every conversation has been checked, and `CATCH_UP` of them
+/// are checked every `CATCH_UP_EVERY`. With the fixed 180 seconds, anyone with well over 100
+/// conversations was told "Sync is taking longer than expected" after every reconnect though
+/// nothing was wrong. The limit is now one turn of the list and two checks more, as for
+/// `receipt_lifetime`, and never under 180 seconds.
+fn reconnect_limit(conversations: usize) -> Duration {
+    let turns = conversations.div_ceil(CATCH_UP).max(1);
+    RECONNECT_LIMIT.max(CATCH_UP_EVERY.saturating_mul(u32::try_from(turns).unwrap_or(u32::MAX).saturating_add(2)))
+}
+
+/// The longer of the two lists checked in turn with `node`: this computer's own conversations,
+/// and that computer's, of which this one sees those it holds a copy of.
+fn reconnect_conversations(sync: &Sync, node: &str) -> usize {
+    let theirs = sync.mirrors.lock().unwrap().map.keys()
+        .filter(|origin| origin.split_once('/').is_some_and(|(owner, _)| owner == node))
+        .count();
+    theirs.max(sync.reconciliation.listed.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Deletions carried in one probe or request (the newest ones when there are more).
 const MAX_RETRACTED: usize = 256;
 static NOTIFIER: OnceLock<Box<dyn Fn() + Send + std::marker::Sync>> = OnceLock::new();
@@ -94,10 +139,15 @@ struct LocalScan {
 pub(super) struct Reconciliation {
     progress: Mutex<HashMap<(String, String), Progress>>,
     epochs: Mutex<HashMap<String, u64>>,
+    /// The periodic and reconnect-triggered workers share one inventory cursor. Serializing the
+    /// poll prevents a new session from admitting the same batch twice when both workers wake.
+    polling: Mutex<()>,
     /// Page writes serialize without holding the mirrors/status mutex during disk reads.
     pub(super) receiving: Mutex<()>,
     /// Each peer starts a new transport session at the newest chat, independently of other peers.
     rotations: Mutex<HashMap<String, (u64, usize)>>,
+    /// Conversations in the list this computer last checked in turn (see `receipt_lifetime`).
+    listed: std::sync::atomic::AtomicUsize,
     /// The newest verified owner chat learned from each peer in its current transport session.
     focus_heads: Mutex<HashMap<String, FocusHead>>,
     offsets: Mutex<HashMap<(String, u64), u64>>,
@@ -156,7 +206,7 @@ pub struct ReconnectFocus {
 pub struct ReconnectSyncStatus {
     pub node: String,
     pub peer: String,
-    /// `syncing`, `waiting`, `complete`, or `failed`.
+    /// `syncing`, `slow` (still syncing, past its limit), `waiting`, `complete`, or `failed`.
     pub phase: String,
     pub detail: String,
 }
@@ -166,6 +216,34 @@ struct ReconnectSession {
     peer: String,
     phase: String,
     started: Instant,
+    caught_up: CaughtUp,
+}
+
+/// What has been seen current at least once since the computer came back. A chat the AIs keep
+/// writing in, or a task list they keep changing, is behind again a moment later; asking for all
+/// of it to be current in the same instant meant a busy council never finished catching up.
+#[derive(Default)]
+struct CaughtUp {
+    chats: HashSet<String>,
+    board: bool,
+}
+
+impl CaughtUp {
+    /// What is left, for the person: `None` once everything has been current once.
+    fn left(&self, chats: &[String]) -> Option<String> {
+        let behind = chats.iter().filter(|chat| !self.chats.contains(*chat)).count();
+        let chats = match behind {
+            0 => None,
+            1 => Some("1 chat".to_string()),
+            many => Some(format!("{many} chats")),
+        };
+        match (chats, self.board) {
+            (None, true) => None,
+            (Some(chats), true) => Some(chats),
+            (None, false) => Some("the task list".into()),
+            (Some(chats), false) => Some(format!("{chats} and the task list")),
+        }
+    }
 }
 
 fn remove_disconnected_reconnects(
@@ -177,7 +255,7 @@ fn remove_disconnected_reconnects(
         if connected.contains(node) {
             return true;
         }
-        if session.phase == "syncing" {
+        if matches!(session.phase.as_str(), "syncing" | "slow") {
             interrupted.push(ReconnectSyncStatus {
                 node: node.clone(),
                 peer: session.peer.clone(),
@@ -195,20 +273,21 @@ fn remove_disconnected_reconnects(
 fn reconnect_terminal(
     status: &ReconnectSession,
     board_error: Option<&str>,
-    synced: bool,
+    left: Option<&str>,
     elapsed: Duration,
+    limit: Duration,
 ) -> Option<(&'static str, String)> {
     if status.phase == "complete" {
         return None;
     }
     if let Some(error) = board_error {
         Some(("failed", format!("Task sync failed: {error}. Consilium will retry.")))
-    } else if synced {
-        Some(("complete", String::new()))
-    } else if elapsed >= Duration::from_secs(180) {
-        Some(("failed", "Sync is taking longer than expected. Consilium is still retrying.".into()))
     } else {
-        None
+        match left {
+            None => Some(("complete", String::new())),
+            Some(left) if elapsed >= limit => Some(("slow", format!("Still syncing: {left} left to check. Nothing is lost, and Consilium keeps trying."))),
+            Some(_) => None,
+        }
     }
 }
 
@@ -368,6 +447,9 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
         if !mirrors.contains(local) { nodes.retain(|node| peers.contains_key(node)); }
     }
     let receipts = sync.reconciliation.progress.lock().unwrap().clone();
+    // The list being checked in turn is this computer's own conversations, or a linked
+    // computer's, of which this one sees those shared with it. The longer of the two is used.
+    let lifetime = receipt_lifetime(shared.len().max(sync.reconciliation.listed.load(std::sync::atomic::Ordering::Relaxed)));
     let unsent = sync.mirrors.lock().unwrap().chat_unsent.clone();
     let pending_events = sync.mirrors.lock().unwrap().chat_pending.clone();
     let uncertain_events = sync.mirrors.lock().unwrap().chat_uncertain.clone();
@@ -382,7 +464,7 @@ pub fn conversation_sync_status() -> HashMap<String, ConversationSyncStatus> {
             && !pending_replies.iter().any(|(conversation, _)| conversation == &local)
             && nodes.iter().all(|node| {
             let Some(receipt) = receipts.get(&(local.clone(), node.clone())) else { return false };
-            receipt.verified && receipt.at.elapsed() <= RECEIPT_LIFETIME
+            receipt.verified && receipt.at.elapsed() <= lifetime
                 && receipt.epoch == sync.reconciliation.epoch(&local)
                 && link.session_generation(node) == Some(receipt.session)
                 && peers.get(node).is_some_and(|peer| peer.queued == 0)
@@ -562,11 +644,8 @@ fn peer_conversations(sync: &Sync, node: &str) -> Vec<String> {
     conversations
 }
 
-fn peer_chats_synced(sync: &Sync, link: &crate::link::Link, node: &str, session: u64) -> bool {
-    if !link.peer_queue_idle(node) {
-        return false;
-    }
-    let conversations = peer_conversations(sync, node);
+/// The chats among `conversations` that are current with `node` right now.
+fn current_chats(sync: &Sync, conversations: &[String], node: &str, session: u64) -> Vec<String> {
     let epochs: HashMap<_, _> = conversations
         .iter()
         .map(|local| (local.clone(), sync.reconciliation.epoch(local)))
@@ -581,30 +660,30 @@ fn peer_chats_synced(sync: &Sync, link: &crate::link::Link, node: &str, session:
     };
     let pending_replies = sync.sent.lock().unwrap().clone();
     let progress = sync.reconciliation.progress.lock().unwrap();
-    conversations.iter().all(|local| {
+    conversations.iter().filter(|local| {
         unsent
-            .get(local)
+            .get(*local)
             .is_none_or(HashSet::is_empty)
             && pending
-                .get(local)
+                .get(*local)
                 .is_none_or(HashSet::is_empty)
             && uncertain
-                .get(local)
+                .get(*local)
                 .is_none_or(HashSet::is_empty)
             && !pending_replies
                 .iter()
-                .any(|(conversation, _)| conversation == local)
-            && progress.get(&(local.clone(), node.to_string())).is_some_and(|receipt| {
+                .any(|(conversation, _)| conversation == *local)
+            && progress.get(&((*local).clone(), node.to_string())).is_some_and(|receipt| {
                 receipt.verified
                     && receipt.session == session
-                    && epochs.get(local) == Some(&receipt.epoch)
+                    && epochs.get(*local) == Some(&receipt.epoch)
             })
-    })
+    }).cloned().collect()
 }
 
 /// Publishes exactly one reconnect notice, a persistent syncing state, and one terminal state for
-/// each authenticated transport generation. Completion requires both every known chat and the
-/// current universal task-board fingerprint to have drained through the peer's durable queue.
+/// each authenticated transport generation. Completion requires every known chat and the universal
+/// task board to have been current once in this generation (`CaughtUp`).
 /// The task-change note for a completed reconnect and the chat it belongs in: directly under the
 /// peer's newest reconciled chat from this session (the older copy has just received its missed
 /// messages there), else the peer chat updated most recently. None when no task changed.
@@ -678,6 +757,7 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
                     peer: peer.clone(),
                     phase: "syncing".into(),
                     started: Instant::now(),
+                    caught_up: CaughtUp::default(),
                 },
             );
             notices.push(ReconnectSyncStatus {
@@ -693,12 +773,19 @@ pub(super) fn poll_reconnect_status(sync: &Sync, link: &crate::link::Link) {
         let board_error = sync.board_error.lock().unwrap().clone()
             .or_else(|| sync.board_receive_errors.lock().unwrap().get(&node).cloned())
             .or_else(|| sync.board_peer_errors.lock().unwrap().get(&node).cloned());
-        let synced = sync.board_synced_with(link, &node).unwrap_or(false)
-            && peer_chats_synced(sync, link, &node, generation);
-        let terminal = reconnect_terminal(status, board_error.as_deref(), synced, status.started.elapsed())
+        // A finished reconnect stays finished; there is nothing left to work out for it.
+        if status.phase == "complete" { continue; }
+        let chats = peer_conversations(sync, &node);
+        if link.peer_queue_idle(&node) {
+            status.caught_up.chats.extend(current_chats(sync, &chats, &node, generation));
+        }
+        status.caught_up.board |= sync.board_synced_with(link, &node).unwrap_or(false);
+        let left = status.caught_up.left(&chats);
+        let limit = reconnect_limit(reconnect_conversations(sync, &node));
+        let terminal = reconnect_terminal(status, board_error.as_deref(), left.as_deref(), status.started.elapsed(), limit)
             .map(|(phase, detail)| {
                 if phase != "complete" { return (phase, detail); }
-                let chats = peer_conversations(sync, &node).len();
+                let chats = chats.len();
                 let tasks = crate::tasks::load(sync.store.dir(), "").tasks.len();
                 ("complete", format!("Sync complete: {chats} chats and {tasks} tasks are current."))
             });
@@ -744,31 +831,73 @@ fn progress(sync: &Sync, local: &str, peer: &str, frame: &Frame, session: u64, v
     });
 }
 
+fn due_sessions(
+    rotations: &HashMap<String, (u64, usize)>,
+    sessions: &[(String, u64, usize)],
+    new_only: bool,
+) -> Vec<(String, u64)> {
+    sessions.iter().filter(|(node, session, queued)| {
+        *queued == 0 && (!new_only || rotations.get(node).is_none_or(|(seen, _)| seen != session))
+    }).map(|(node, session, _)| (node.clone(), *session)).collect()
+}
+
+fn session_change_pending(
+    rotations: &HashMap<String, (u64, usize)>,
+    sessions: &[(String, u64, usize)],
+) -> bool {
+    rotations.len() != sessions.len()
+        || sessions.iter().any(|(node, session, _)| {
+            rotations.get(node).is_none_or(|(seen, _)| seen != session)
+        })
+}
+
+/// The reconnect-status worker runs every second. Start the first inventory for a new authenticated
+/// transport generation there instead of waiting for the 30-second background rotation. A peer
+/// whose durable queue is still draining remains pending and is retried on the next worker pass.
+pub(super) fn poll_new_sessions(sync: &Sync, link: &crate::link::Link) {
+    let _poll = sync.reconciliation.polling.lock().unwrap();
+    let sessions = link.connected_sessions();
+    let pending = session_change_pending(&sync.reconciliation.rotations.lock().unwrap(), &sessions);
+    if pending {
+        poll_sessions(sync, link, sessions, true);
+    }
+}
+
 /// Periodic inventory is small, rotates through every conversation and repairs existing shares.
 /// Legacy peers ignore these unknown Chat kinds and never earn a green synchronization receipt.
 pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
-    let sessions: Vec<_> = link.status().peers.into_iter()
-        .filter(|peer| peer.connected)
-        .filter_map(|peer| link.session_generation(&peer.node_id).map(|session| (peer.node_id, session, peer.queued)))
-        .collect();
+    let _poll = sync.reconciliation.polling.lock().unwrap();
+    poll_sessions(sync, link, link.connected_sessions(), false);
+}
+
+fn poll_sessions(sync: &Sync, link: &crate::link::Link, sessions: Vec<(String, u64, usize)>, new_only: bool) {
     if sessions.is_empty() {
         sync.reconciliation.rotations.lock().unwrap().clear();
         sync.reconciliation.focus_heads.lock().unwrap().clear();
         return;
     }
-    retry_failed(sync, link);
     // Keep an in-flight file page's nonce while its chunks drain, including on a slow link.
     // Snapshot once for the whole inventory: checking after each head would admit only one chat.
-    let connected: Vec<_> = sessions.iter().filter(|(_, _, queued)| *queued == 0)
-        .map(|(node, session, _)| (node.clone(), *session)).collect();
-    if connected.is_empty() { return; }
-    let conversations: Vec<_> = sync.store.list().into_iter().filter(|meta| !sync.is_mirror(&meta.id)).collect();
-    if conversations.is_empty() { return; }
     let connected_nodes: HashSet<_> = sessions.iter().map(|(node, _, _)| node.as_str()).collect();
-    sync.reconciliation.rotations.lock().unwrap().retain(|node, _| connected_nodes.contains(node.as_str()));
+    let connected: Vec<_> = {
+        let mut rotations = sync.reconciliation.rotations.lock().unwrap();
+        rotations.retain(|node, _| connected_nodes.contains(node.as_str()));
+        due_sessions(&rotations, &sessions, new_only)
+    };
     sync.reconciliation.focus_heads.lock().unwrap().retain(|node, head| {
         sessions.iter().any(|(connected, session, _)| connected == node && *session == head.session)
     });
+    if connected.is_empty() { return; }
+    retry_failed(sync, link, &connected);
+    let conversations: Vec<_> = sync.store.list().into_iter().filter(|meta| !sync.is_mirror(&meta.id)).collect();
+    sync.reconciliation.listed.store(conversations.len(), std::sync::atomic::Ordering::Relaxed);
+    if conversations.is_empty() {
+        let mut rotations = sync.reconciliation.rotations.lock().unwrap();
+        for (node, session) in connected {
+            rotations.insert(node, (session, 0));
+        }
+        return;
+    }
     for (node, session) in connected {
         let start = {
             let mut rotations = sync.reconciliation.rotations.lock().unwrap();
@@ -798,7 +927,7 @@ pub(super) fn poll(sync: &Sync, link: &crate::link::Link) {
 
 /// Re-admit only messages that failed before reaching the durable outbox. Stable source IDs
 /// make a retry safe if the admission succeeded but saving its local receipt was interrupted.
-fn retry_failed(sync: &Sync, link: &crate::link::Link) {
+fn retry_failed(sync: &Sync, link: &crate::link::Link, due: &[(String, u64)]) {
     let pending = {
         let mirrors = sync.mirrors.lock().unwrap();
         let mut pending = mirrors.chat_unsent.clone();
@@ -809,33 +938,63 @@ fn retry_failed(sync: &Sync, link: &crate::link::Link) {
     };
     for (local, ids) in pending {
         let Some((node, conversation)) = sync.origin(&local) else { continue };
-        if link.session_generation(&node).is_none() { continue; }
-        let Ok(events) = sync.store.load(&local) else { continue };
-        let me = sync.me.lock().unwrap().clone();
-        for event in events.iter().filter(|event| ids.contains(&event.id)).take(PAGE_EVENTS) {
-            let (prepared, omitted) = sync.prepared_attachments(event);
-            let chunks = sync.attachment_packets(event, &prepared);
-            let payload = serde_json::to_value(Shared {
-                conversation: conversation.clone(), title: String::new(), id: event.id.clone(),
-                sender: event.sender.clone(), kind: "message".into(), to: event.to.clone(), text: event.text.clone(),
-                via: None, owner: Some(node.clone()), history: vec![],
-                routing: ChatRouting::outgoing(event, |trigger| {
-                    events.iter().find(|candidate| candidate.id == trigger)
-                        .and_then(|candidate| canonical_source_of(candidate, &me))
-                }),
-                attachments: prepared.into_iter().map(|attachment| attachment.file).collect(),
-                attachments_omitted: omitted, attachment_chunk: None, board_sync: None,
-            });
-            let Ok(payload) = payload else { continue };
-            if !chunks.into_iter().all(|chunk| link.send_connected_to(&node, PacketKind::Chat, chunk).is_ok())
-                || link.send_connected_to(&node, PacketKind::Chat, payload).is_err() { continue; }
-            {
-                let mut mirrors = sync.mirrors.lock().unwrap();
-                if let Some(ids) = mirrors.chat_unsent.get_mut(&local) { ids.remove(&event.id); }
-                let _ = sync.save(&mirrors);
-            }
-            sync.reconciliation.changed(&local);
+        if !due.iter().any(|(id, generation)| *id == node && link.session_generation(id) == Some(*generation)) {
+            continue;
         }
+        retry_conversation(sync, &local, &node, &conversation, &ids, |packet| {
+            link.send_connected_to(&node, PacketKind::Chat, packet).is_ok()
+        });
+    }
+}
+
+/// What the human is told about `event`, which the computer keeping the conversation never took.
+fn undelivered_note(event: &Event) -> String {
+    let start: String = event.text.chars().take(60).map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    format!(
+        "A message written here was too long for a conversation kept on another computer ({} characters; {MAX_TEXT} is the most) and was never delivered there. It begins \"{}\" and stays in this copy only. Send it in parts, or attach it as a file on that computer.",
+        event.text.chars().count(), start.trim()
+    )
+}
+
+/// One conversation's part of `retry_failed`: sends again the waiting messages (`ids`) of the
+/// copy `local` to its owner `node`. `send` hands one packet to that computer's durable outbox.
+fn retry_conversation(
+    sync: &Sync, local: &str, node: &str, conversation: &str, ids: &HashSet<String>,
+    mut send: impl FnMut(Value) -> bool,
+) {
+    let Ok(events) = sync.store.load(local) else { return };
+    let me = sync.me.lock().unwrap().clone();
+    for event in events.iter().filter(|event| ids.contains(&event.id)).take(PAGE_EVENTS) {
+        // The owner drops a reply this long, so sending it again could never settle it. It
+        // stops waiting here, and a note in the conversation says it was not delivered.
+        if Sync::undeliverable(event) {
+            if matches!(sync.give_up_pending_chat(event), Ok(true)) {
+                sync.reconciliation.changed(local);
+                if let Some(note) = sync.sync_note.get() { note(local, &undelivered_note(event)); }
+            }
+            continue;
+        }
+        let (prepared, omitted) = sync.prepared_attachments(event);
+        let chunks = sync.attachment_packets(event, &prepared);
+        let payload = serde_json::to_value(Shared {
+            conversation: conversation.to_string(), title: String::new(), id: event.id.clone(),
+            sender: event.sender.clone(), kind: "message".into(), to: event.to.clone(), text: event.text.clone(),
+            via: None, owner: Some(node.to_string()), history: vec![],
+            routing: ChatRouting::outgoing(event, |trigger| {
+                events.iter().find(|candidate| candidate.id == trigger)
+                    .and_then(|candidate| canonical_source_of(candidate, &me))
+            }),
+            attachments: prepared.into_iter().map(|attachment| attachment.file).collect(),
+            attachments_omitted: omitted, attachment_chunk: None, board_sync: None,
+        });
+        let Ok(payload) = payload else { continue };
+        if !chunks.into_iter().all(&mut send) || !send(payload) { continue; }
+        {
+            let mut mirrors = sync.mirrors.lock().unwrap();
+            if let Some(ids) = mirrors.chat_unsent.get_mut(local) { ids.remove(&event.id); }
+            let _ = sync.save(&mirrors);
+        }
+        sync.reconciliation.changed(local);
     }
 }
 
@@ -1264,13 +1423,22 @@ fn receive_with_history(
                 }
                 let mut matches = Vec::new();
                 let mut seen_sources = Vec::new();
+                // AI answers written here that the owner keeps cut, by source, as written here.
+                let mut cut: HashMap<String, String> = HashMap::new();
                 for item in &frame.events {
                     let transport = format!("ev:{node}/{}", item.id);
                     let source = item.source_event.clone().unwrap_or_else(|| transport.clone());
                     let digest = fingerprint(&item.sender, &item.text);
                     let previous = sources.get(&source).or_else(|| sources.get(&transport));
                     let saved = if let Some((previous, saved)) = previous {
-                        if previous != &digest { return Err("chat source identity changed its message".into()); }
+                        if previous != &digest {
+                            // The owner's cut copy of a long answer written here is that answer,
+                            // not a changed message. The whole answer stays in this copy.
+                            if !Sync::cut_by_owner(saved, &item.sender, &item.text) {
+                                return Err("chat source identity changed its message".into());
+                            }
+                            cut.insert(source.clone(), saved.text.clone());
+                        }
                         if let Some(repaired) = repair_page_files(sync, node, &local, saved, item)? {
                             history.push(repaired.clone());
                             last = Some(repaired.clone());
@@ -1323,7 +1491,10 @@ fn receive_with_history(
                 {
                     let mut mirrors = sync.mirrors.lock().unwrap();
                     for (item, source) in frame.events.iter().zip(&seen_sources) {
-                        sync.settle_pending_chat(&mut mirrors, &local, source, &item.sender, &item.text)?;
+                        // What waits here is the answer as written here, so a cut one is settled
+                        // by that text: the owner's copy was checked against it above.
+                        let text = cut.get(source).unwrap_or(&item.text);
+                        sync.settle_pending_chat(&mut mirrors, &local, source, &item.sender, text)?;
                     }
                     mirrors.filed.extend(frame.events.iter().map(|item| format!("ev:{node}/{}", item.id)));
                     mirrors.filed.extend(seen_sources.iter().cloned());
@@ -1374,19 +1545,46 @@ mod tests {
     }
 
     #[test]
+    fn a_new_transport_generation_is_due_before_the_periodic_reconciliation_pass() {
+        let mut rotations = HashMap::from([
+            ("peer-a".to_string(), (7, 3)),
+            ("peer-b".to_string(), (4, 0)),
+        ]);
+        let current = vec![("peer-a".to_string(), 7, 0), ("peer-b".to_string(), 4, 2)];
+        assert!(!session_change_pending(&rotations, &current), "queue depth does not create a new session");
+
+        let draining = vec![("peer-a".to_string(), 8, 2), ("peer-b".to_string(), 4, 0)];
+        assert!(due_sessions(&rotations, &draining, true).is_empty());
+        assert_eq!(due_sessions(&rotations, &draining, false), vec![("peer-b".into(), 4)]);
+        assert!(session_change_pending(&rotations, &draining),
+            "a replacement session stays due while its durable queue drains");
+
+        let reconnected = vec![("peer-a".to_string(), 8, 0), ("peer-b".to_string(), 4, 0)];
+        assert_eq!(due_sessions(&rotations, &reconnected, true), vec![("peer-a".into(), 8)]);
+        assert!(session_change_pending(&rotations, &reconnected), "the ready replacement is due immediately");
+
+        rotations.insert("peer-a".into(), (8, 0));
+        assert!(!session_change_pending(&rotations, &reconnected), "the same generation is not polled twice");
+        assert!(session_change_pending(&rotations, &[("peer-a".to_string(), 8, 0)]),
+            "disconnecting a peer prunes its old generation");
+    }
+
+    #[test]
     fn completed_reconnect_does_not_regress_when_later_chat_traffic_is_pending() {
         let completed = ReconnectSession {
             generation: 7,
             peer: "PC".into(),
             phase: "complete".into(),
             started: Instant::now(),
+            caught_up: CaughtUp::default(),
         };
         assert_eq!(
             reconnect_terminal(
                 &completed,
                 Some("a later background packet is still queued"),
-                false,
+                Some("1 chat"),
                 Duration::from_secs(181),
+                RECONNECT_LIMIT,
             ),
             None,
         );
@@ -1396,9 +1594,10 @@ mod tests {
             peer: "PC".into(),
             phase: "failed".into(),
             started: Instant::now(),
+            caught_up: CaughtUp::default(),
         };
         assert_eq!(
-            reconnect_terminal(&failed, None, true, Duration::from_secs(181)),
+            reconnect_terminal(&failed, None, None, Duration::from_secs(181), RECONNECT_LIMIT),
             Some(("complete", String::new())),
             "a failed attempt may still recover once both peers confirm convergence",
         );
@@ -1411,9 +1610,11 @@ mod tests {
             peer: "Linked computer".into(),
             phase: phase.into(),
             started: Instant::now(),
+            caught_up: CaughtUp::default(),
         };
         let mut sessions = HashMap::from([
             ("lost".into(), session("syncing")),
+            ("late".into(), session("slow")),
             ("live".into(), session("syncing")),
             ("finished".into(), session("complete")),
             ("failed".into(), session("failed")),
@@ -1421,8 +1622,8 @@ mod tests {
         let connected = HashSet::from(["live".into()]);
 
         let notices = remove_disconnected_reconnects(&mut sessions, &connected);
-        assert_eq!(notices.len(), 1);
-        assert_eq!((&notices[0].node[..], &notices[0].phase[..]), ("lost", "waiting"));
+        let told: HashSet<_> = notices.iter().map(|notice| (&notice.node[..], &notice.phase[..])).collect();
+        assert_eq!(told, HashSet::from([("lost", "waiting"), ("late", "waiting")]));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions["live"].phase, "syncing");
         assert!(remove_disconnected_reconnects(&mut sessions, &connected).is_empty());
@@ -2224,6 +2425,359 @@ mod tests {
         repair(&owner, &mirror, &conversation);
         assert_eq!(mirror.store.load(&local).unwrap().len(), 3);
         assert_eq!(owner.store.load(&conversation).unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_receipt_outlasts_one_turn_of_the_list_however_long_the_list_is() {
+        let every = CATCH_UP_EVERY;
+        let batch = CATCH_UP;
+        for conversations in [0, 1, batch, 3 * batch, 3 * batch + 1, 200, 1000, 50_000] {
+            let turn = every * conversations.div_ceil(batch).max(1) as u32;
+            assert!(receipt_lifetime(conversations) > turn, "{conversations} conversations");
+        }
+        // A short list keeps the lifetime it always had.
+        assert_eq!(receipt_lifetime(1), RECEIPT_LIFETIME);
+        assert_eq!(receipt_lifetime(batch), RECEIPT_LIFETIME);
+        // The fixed lifetime was already too short one conversation past three batches.
+        assert!(RECEIPT_LIFETIME <= every * (3 * batch + 1).div_ceil(batch) as u32);
+        assert_eq!(receipt_lifetime(usize::MAX), every.saturating_mul(u32::MAX));
+    }
+
+    #[test]
+    fn a_reconnect_is_given_one_turn_of_the_list_before_it_is_called_slow() {
+        let every = CATCH_UP_EVERY;
+        let batch = CATCH_UP;
+        let syncing = ReconnectSession { generation: 7, peer: "PC".into(), phase: "syncing".into(), started: Instant::now(), caught_up: CaughtUp::default() };
+        let slow = Some(("slow", "Still syncing: 1 chat left to check. Nothing is lost, and Consilium keeps trying.".to_string()));
+        for conversations in [0, 1, batch, 6 * batch, 6 * batch + 1, 200, 1000, 50_000] {
+            // The last batch is checked a whole turn after the first; it is not slow before then.
+            let turn = every * conversations.div_ceil(batch).max(1) as u32;
+            let limit = reconnect_limit(conversations);
+            assert!(limit > turn && limit >= RECONNECT_LIMIT, "{conversations} conversations");
+            assert_eq!(reconnect_terminal(&syncing, None, Some("1 chat"), turn, limit), None, "{conversations} conversations");
+            assert_eq!(reconnect_terminal(&syncing, None, Some("1 chat"), limit, limit), slow, "{conversations} conversations");
+        }
+        // A short list keeps the limit it always had.
+        assert_eq!(reconnect_limit(1), Duration::from_secs(180));
+        assert_eq!(reconnect_limit(4 * batch), Duration::from_secs(180));
+        // 300 conversations take fifteen checks, 30 seconds apart: 181 seconds in is not slow.
+        assert_eq!(reconnect_terminal(&syncing, None, Some("1 chat"), Duration::from_secs(181), reconnect_limit(300)), None);
+        assert_eq!(reconnect_limit(usize::MAX), every.saturating_mul(u32::MAX));
+
+        // The list counted is the longer of this computer's own and the linked computer's.
+        let (root, _owner, mirror, _conversation) = setup();
+        assert_eq!(reconnect_conversations(&mirror, "owner-node"), 0);
+        {
+            let mut mirrors = mirror.mirrors.lock().unwrap();
+            for index in 0..300 {
+                mirrors.map.insert(format!("owner-node/chat-{index}"), format!("local-{index}"));
+            }
+            mirrors.map.insert("another-node/chat".into(), "local-other".into());
+        }
+        assert_eq!(reconnect_conversations(&mirror, "owner-node"), 300);
+        assert_eq!(reconnect_conversations(&mirror, "another-node"), 1);
+        mirror.reconciliation.listed.store(420, Ordering::Relaxed);
+        assert_eq!(reconnect_conversations(&mirror, "another-node"), 420);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_reply_too_long_for_the_owner_left_by_an_older_version_stops_being_retried() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let store = owner.store.clone();
+        let _ = owner.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
+        }));
+        // In the app the note is written by the engine, which also shows it in the window.
+        let notes = mirror.store.clone();
+        let _ = mirror.sync_note.set(Box::new(move |conversation, note| {
+            notes.append(conversation, crate::council::CONSILIUM, "system", vec![], note).unwrap();
+        }));
+
+        // What a version before 0.3.92 did with a reply over the limit: stored it, queued it and
+        // remembered it as sent. `reply` now refuses it, so those steps are repeated here.
+        let long = format!("Too long for the owner\n{}", "x".repeat(MAX_TEXT));
+        let stuck = mirror.store.append_imported_with_trigger(
+            &local, "human", "message", vec![], &long, None, None, None, None,
+        ).unwrap();
+        mirror.track_pending_chat(&stuck).unwrap();
+        mirror.reconciliation.changed(&local);
+        mirror.sent.lock().unwrap().push((local.clone(), stuck.text.trim().to_string()));
+        let (short, _) = mirror.reply(&local, "Short enough", &[]).unwrap();
+
+        let retry = |sync: &Sync| {
+            let ids = sync.mirrors.lock().unwrap().chat_pending.get(&local).cloned().unwrap_or_default();
+            let mut packets = Vec::new();
+            retry_conversation(sync, &local, "owner-node", &conversation, &ids, |packet| { packets.push(packet); true });
+            packets
+        };
+        let system_notes = |sync: &Sync| sync.store.load(&local).unwrap().into_iter()
+            .filter(|event| event.kind == "system").collect::<Vec<_>>();
+        let waiting = |sync: &Sync| sync.mirrors.lock().unwrap().chat_pending.get(&local).cloned().unwrap_or_default();
+
+        let packets = retry(&mirror);
+        assert_eq!(packets.iter().map(|packet| packet["id"].as_str().unwrap()).collect::<Vec<_>>(), [short.id.as_str()],
+            "only the reply the owner can take is sent again");
+        assert_eq!(waiting(&mirror), HashSet::from([short.id.clone()]));
+        assert!(mirror.sent.lock().unwrap().iter().all(|(_, text)| text != stuck.text.trim()));
+        // The message itself is kept, and the human is told once that it never arrived.
+        assert!(mirror.store.load(&local).unwrap().iter().any(|event| event.id == stuck.id && event.text == stuck.text));
+        let told = system_notes(&mirror);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].text.contains("too long") && told[0].text.contains("never delivered")
+            && told[0].text.contains(&MAX_TEXT.to_string()) && told[0].text.contains("\"Too long for the owner xxx"),
+            "{}", told[0].text);
+
+        // The owner takes the short reply, and the conversation is then in sync again.
+        assert!(owner.file(&packet("mirror-node", packets[0].clone()), "PC").unwrap().is_some());
+        repair(&owner, &mirror, &conversation);
+        assert!(waiting(&mirror).is_empty());
+        assert!(mirror.sent.lock().unwrap().is_empty());
+        assert!(mirror.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+        assert!(owner.reconciliation.progress.lock().unwrap()
+            .get(&(conversation.clone(), "mirror-node".into())).unwrap().verified);
+        assert_eq!(owner.store.load(&conversation).unwrap().len(), 2, "the owner never had the long reply");
+        assert!(retry(&mirror).is_empty());
+
+        // A restart reads the whole journal again and must not queue the long reply once more.
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        repair(&owner, &restarted, &conversation);
+        assert!(waiting(&restarted).is_empty());
+        assert!(restarted.mirrors.lock().unwrap().chat_uncertain.get(&local).is_none_or(HashSet::is_empty));
+        assert!(restarted.outgoing(&stuck).is_none(), "showing it in the window does not send it again");
+        assert!(restarted.reconciliation.progress.lock().unwrap()
+            .get(&(local.clone(), "owner-node".into())).unwrap().verified);
+        assert_eq!(system_notes(&restarted).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_ai_answer_too_long_for_the_owner_is_kept_there_cut_and_stops_waiting_here() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let waiting = |sync: &Sync| sync.mirrors.lock().unwrap().chat_pending.get(&local).cloned().unwrap_or_default();
+        let retry = |sync: &Sync| {
+            let ids = waiting(sync);
+            let mut packets = Vec::new();
+            retry_conversation(sync, &local, "owner-node", &conversation, &ids, |packet| { packets.push(packet); true });
+            packets
+        };
+        let verified = |sync: &Sync, conversation: &str, node: &str| sync.reconciliation.progress.lock().unwrap()
+            .get(&(conversation.to_string(), node.to_string())).is_some_and(|receipt| receipt.verified);
+
+        // An AI on the linked computer answers at length. The answer goes to the owner as any
+        // other does: once the window shows it, in one packet that fits one frame.
+        let long = format!("A long answer\n{}", "x".repeat(MAX_TEXT + 1000));
+        let answer = mirror.store.append(&local, "claude", "message", vec![], &long).unwrap();
+        let payload = mirror.outgoing(&answer).expect("the answer is sent to the owner");
+        assert!(PeerPacket::signed("mirror-node", 1, PacketKind::Chat, 1, payload.clone(), &[7; 32]).is_ok());
+        assert_eq!(waiting(&mirror), HashSet::from([answer.id.clone()]));
+
+        // The owner keeps it, cut to what it takes, with a note saying so.
+        let kept = owner.file(&packet("mirror-node", payload), "PC").unwrap().expect("the owner files the answer");
+        assert_eq!(kept.source_event, Some(format!("ev:mirror-node/{}", answer.id)));
+        assert!(kept.text.starts_with("A long answer\nxxx") && kept.text.contains("cut short"));
+        assert!(kept.text.chars().count() < answer.text.chars().count());
+        // Sent again before the owner's next check, it is not filed a second time.
+        let again = retry(&mirror);
+        assert_eq!(again.len(), 1);
+        assert!(owner.file(&packet("mirror-node", again[0].clone()), "PC").unwrap().is_none());
+        owner.store.append(&conversation, "human", "message", vec![], "Thank you").unwrap();
+
+        // The owner's next check settles the answer against the owner's cut copy: it stops
+        // waiting here, the message after it arrives, and both computers call the chat in sync.
+        repair_with(&owner, &mirror, &conversation, |_| true).expect("the check accepts the owner's cut copy");
+        assert!(waiting(&mirror).is_empty());
+        assert!(retry(&mirror).is_empty(), "nothing is sent again");
+        assert!(verified(&mirror, &local, "owner-node"));
+        assert!(verified(&owner, &conversation, "mirror-node"));
+        let texts = |sync: &Sync, conversation: &str| sync.store.load(conversation).unwrap().into_iter()
+            .map(|event| event.text).collect::<Vec<_>>();
+        // This computer keeps its own answer whole, once; the owner keeps the cut one, once.
+        assert_eq!(texts(&mirror, &local), ["Begin", answer.text.as_str(), "Thank you"]);
+        assert_eq!(texts(&owner, &conversation), ["Begin", kept.text.as_str(), "Thank you"]);
+
+        // A restart reads the whole journal again and must not wait for the answer once more.
+        let restarted = Sync::new(mirror.store.clone(), &root.join("mirror"));
+        *restarted.me.lock().unwrap() = "mirror-node".into();
+        owner.store.append(&conversation, "human", "message", vec![], "One more thing").unwrap();
+        repair_with(&owner, &restarted, &conversation, |_| true).expect("a later check still agrees");
+        assert!(waiting(&restarted).is_empty());
+        assert!(restarted.mirrors.lock().unwrap().chat_uncertain.get(&local).is_none_or(HashSet::is_empty));
+        assert!(restarted.outgoing(&answer).is_none(), "showing it in the window does not send it again");
+        assert!(verified(&restarted, &local, "owner-node"));
+        assert_eq!(restarted.store.load(&local).unwrap().len(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_chat_the_ais_keep_writing_in_does_not_hold_up_a_reconnect() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        let quiet = owner.store.create("Quiet").unwrap().id;
+        owner.store.append(&quiet, "human", "message", vec![], "Hello").unwrap();
+        let chats = peer_conversations(&owner, "mirror-node");
+        assert!(chats.contains(&conversation) && chats.contains(&quiet));
+        let session = |sync: &Sync, chat: &str| sync.reconciliation.progress.lock().unwrap()
+            .get(&(chat.to_string(), "mirror-node".to_string())).map(|receipt| receipt.session);
+        let mut caught_up = CaughtUp { board: true, ..CaughtUp::default() };
+
+        // The busy chat is checked, then written in again before the quiet one has its turn.
+        repair(&owner, &mirror, &conversation);
+        let generation = session(&owner, &conversation).unwrap();
+        caught_up.chats.extend(current_chats(&owner, &chats, "mirror-node", generation));
+        assert_eq!(caught_up.left(&chats).as_deref(), Some("1 chat"));
+        owner.reconciliation.changed(&conversation);
+        repair(&owner, &mirror, &quiet);
+        let now = current_chats(&owner, &chats, "mirror-node", generation);
+        assert_eq!(now, [quiet.clone()], "the two are never current in the same instant");
+        caught_up.chats.extend(now);
+        assert_eq!(caught_up.left(&chats), None, "each has been current since the reconnect");
+
+        // A check from an earlier connection is not proof about this one.
+        assert!(current_chats(&owner, &chats, "mirror-node", generation + 1).is_empty());
+        assert_eq!(CaughtUp::default().left(&[]).as_deref(), Some("the task list"));
+        assert_eq!(CaughtUp::default().left(&chats).as_deref(), Some("2 chats and the task list"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A long AI answer as 0.3.93 writes one: a card whose fence closes only at the very end.
+    fn long_card() -> String {
+        format!("Here is the model.\n```widget\n{{\"title\":\"T. rex\",\"data\":\"{}\"}}\n```", "x".repeat(MAX_TEXT + 1000))
+    }
+
+    fn verified(sync: &Sync, conversation: &str, node: &str) -> bool {
+        sync.reconciliation.progress.lock().unwrap()
+            .get(&(conversation.to_string(), node.to_string())).is_some_and(|receipt| receipt.verified)
+    }
+
+    fn texts(sync: &Sync, conversation: &str) -> Vec<String> {
+        sync.store.load(conversation).unwrap().into_iter().map(|event| event.text).collect()
+    }
+
+    #[test]
+    fn a_long_answer_from_the_owner_is_left_for_its_check_and_arrives_whole() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        assert!(verified(&mirror, &local, "owner-node"));
+
+        // The owner's AI answers with a card longer than one live message may be here.
+        let answer = owner.store.append(&conversation, "claude", "message", vec![], &long_card()).unwrap();
+        let live = owner.outgoing(&answer).unwrap();
+        assert!(mirror.file(&packet("owner-node", live.clone()), "Mac").unwrap().is_none(), "no cut copy is filed");
+        assert_eq!(texts(&mirror, &local), ["Begin"]);
+        assert!(!verified(&mirror, &local, "owner-node"), "this copy is behind until the owner's check");
+        owner.store.append(&conversation, "human", "message", vec![], "Thank you").unwrap();
+
+        // The owner's next check brings the answer whole, with the message after it.
+        repair_with(&owner, &mirror, &conversation, |_| true).expect("the check delivers the answer");
+        assert_eq!(texts(&mirror, &local), ["Begin", answer.text.as_str(), "Thank you"]);
+        assert!(texts(&mirror, &local)[1].ends_with("\n```"), "the card's fence is still closed");
+        assert!(verified(&mirror, &local, "owner-node"));
+        assert!(verified(&owner, &conversation, "mirror-node"));
+        // The live packet delivered again, or late, adds nothing.
+        assert!(mirror.file(&packet("owner-node", live), "Mac").unwrap().is_none());
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_persons_long_message_from_the_owner_is_still_filed_at_once() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+
+        // What a person typed wakes the AIs on this computer, and a check does not: it is not
+        // left to wait, even though the copy filed is cut.
+        let pasted = format!("Read this log\n{}", "x".repeat(MAX_TEXT + 1000));
+        let ask = owner.store.append(&conversation, "human", "message", vec![], &pasted).unwrap();
+        let filed = mirror.file(&packet("owner-node", owner.outgoing(&ask).unwrap()), "Mac").unwrap()
+            .expect("a person's message is filed when it arrives");
+        assert!(filed.text.contains("cut short"));
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_long_answer_among_the_owners_earlier_messages_is_left_for_its_check_and_arrives_whole() {
+        let (root, owner, mirror, checked) = setup();
+        owner.store.append(&checked, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &checked);
+        // A second conversation reaches this computer first as a packet of earlier messages.
+        let conversation = owner.store.create("Models").unwrap().id;
+        owner.store.append(&conversation, "human", "message", vec![], "Build it").unwrap();
+        let answer = owner.store.append(&conversation, "claude", "message", vec![], &long_card()).unwrap();
+        owner.store.append(&conversation, "human", "message", vec![], "Thank you").unwrap();
+        let history = owner.catch_up(&["mirror-node".to_string()]).into_iter()
+            .find(|packet| packet["conversation"] == conversation.as_str()).unwrap();
+        assert_eq!(history["history"].as_array().unwrap().len(), 3);
+        mirror.file(&packet("owner-node", history.clone()), "Mac").unwrap();
+        let local = mirror.mirrors.lock().unwrap().map.get(&format!("owner-node/{conversation}")).unwrap().clone();
+        assert_eq!(texts(&mirror, &local), ["Build it", "Thank you"], "no cut copy, and the message after it is filed");
+
+        repair_with(&owner, &mirror, &conversation, |_| true).expect("the check delivers the answer");
+        let held = texts(&mirror, &local);
+        assert_eq!(held.len(), 3);
+        assert!(held.contains(&answer.text), "the answer is here whole");
+        assert!(verified(&mirror, &local, "owner-node"));
+        assert!(verified(&owner, &conversation, "mirror-node"));
+        // The same packet again adds nothing.
+        mirror.file(&packet("owner-node", history), "Mac").unwrap();
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_message_too_large_for_a_check_page_is_still_filed_cut() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        // No check can bring this one, so leaving it out would lose it altogether.
+        let huge = owner.store.append(&conversation, "claude", "message", vec![], &"x".repeat(PAGE_BYTES + 32 * 1024)).unwrap();
+        let copy = mirror.file(&packet("owner-node", owner.outgoing(&huge).unwrap()), "Mac").unwrap()
+            .expect("the cut copy is filed as before");
+        assert!(copy.text.contains("cut short") && copy.text.chars().count() < MAX_TEXT + 200);
+        // As before, the owner cannot put it in a page, and the copy stays out of sync.
+        let error = repair_with(&owner, &mirror, &conversation, |_| true).unwrap_err();
+        assert!(error.contains("byte limit"), "{error}");
+        assert!(!verified(&mirror, &local, "owner-node"));
+        assert!(!verified(&owner, &conversation, "mirror-node"));
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_reply_holding_a_secret_settles_like_any_other() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let typed = "use password=hunter2hunter2 for staging";
+        let (reply, payload) = mirror.reply(&local, typed, &[]).unwrap();
+        assert_ne!(reply.text, typed, "the store masks the secret");
+        assert_eq!(payload["text"], typed, "the owner is sent what was typed and masks it itself");
+        // What is remembered is what the owner will send back.
+        assert_eq!(mirror.sent.lock().unwrap().as_slice(), [(local.clone(), reply.text.trim().to_string())]);
+        let accepted = owner.store.append_imported(&conversation, "human", "message", vec![], typed,
+            Some("PC".into()), Some(format!("ev:mirror-node/{}", reply.id))).unwrap();
+        assert_eq!(accepted.text, reply.text, "both computers mask it the same way");
+        let echo = owner.outgoing(&accepted).unwrap();
+        // The live echo arrives first here, the order that left the reply waiting for good.
+        assert!(mirror.file(&packet("owner-node", echo), "Mac").unwrap().is_none());
+        assert!(!mirror.sent.lock().unwrap().iter().any(|(id, _)| id == &local), "nothing is left waiting for its echo");
+        assert_eq!(mirror.store.load(&local).unwrap().len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

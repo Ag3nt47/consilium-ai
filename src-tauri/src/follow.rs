@@ -100,6 +100,18 @@ pub fn staged_matches_peer(staged: &Build, peer: &Build) -> bool {
     s.starts_with(p) || p.starts_with(s)
 }
 
+/// Asks GitHub about a release, for at most `limit` a question. The installer itself is fetched by
+/// `update::stage_from_url`.
+#[cfg(any(windows, test))]
+fn github_client(limit: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("Consilium-AutoFollow")
+        .connect_timeout(limit.min(Duration::from_secs(15)))
+        .timeout(limit)
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
 #[cfg(windows)]
 async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &Path) -> Result<bool, String> {
     let now = current_time_ms();
@@ -117,10 +129,7 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
     }
 
     let tag = format!("v{}", build.version.trim_start_matches(['v', 'V']));
-    let client = reqwest::Client::builder()
-        .user_agent("Consilium-AutoFollow")
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = github_client(Duration::from_secs(30))?;
 
     let ref_url = format!("{API_REPO}/git/ref/tags/{tag}");
     let ref_resp = client.get(&ref_url)
@@ -138,7 +147,7 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         return Err(format!("GitHub tag query returned HTTP {}", ref_resp.status()));
     }
 
-    let ref_json: serde_json::Value = ref_resp.json().await.map_err(|e| format!("parse ref: {e}"))?;
+    let ref_json: serde_json::Value = crate::web_answer::json(ref_resp).await.map_err(|e| format!("parse ref: {e}"))?;
     let obj = ref_json.get("object").ok_or("missing object in ref response")?;
     let obj_type = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let obj_sha = obj.get("sha").and_then(|s| s.as_str()).unwrap_or("");
@@ -153,7 +162,7 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         if !tag_resp.status().is_success() {
             return Err(format!("dereference returned HTTP {}", tag_resp.status()));
         }
-        let tag_json: serde_json::Value = tag_resp.json().await.map_err(|e| format!("parse annotated tag: {e}"))?;
+        let tag_json: serde_json::Value = crate::web_answer::json(tag_resp).await.map_err(|e| format!("parse annotated tag: {e}"))?;
         tag_json.get("object").and_then(|o| o.get("sha")).and_then(|s| s.as_str()).unwrap_or("").to_string()
     } else {
         obj_sha.to_string()
@@ -180,7 +189,7 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         return Err(format!("release fetch returned HTTP {}", rel_resp.status()));
     }
 
-    let rel_json: serde_json::Value = rel_resp.json().await.map_err(|e| format!("parse release: {e}"))?;
+    let rel_json: serde_json::Value = crate::web_answer::json(rel_resp).await.map_err(|e| format!("parse release: {e}"))?;
     let (url, digest) = pick_windows_asset(&rel_json)
         .ok_or_else(|| format!("release {tag} missing Windows -setup.exe asset or digest"))?;
 
@@ -834,7 +843,7 @@ async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit
     } else {
         tokio::process::Command::new(program)
     };
-    cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.args(args);
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
@@ -846,18 +855,22 @@ async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit
         }
     }
     cmd.env("CONSILIUM_DATA", &data).env("CARGO_TARGET_DIR", data.join("update").join("target"));
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let out = tokio::time::timeout(limit, cmd.output())
+    use crate::one_shot;
+    /// Of each of the step's two outputs: a build prints a lot, and the log needs its start and end.
+    const LOG_KEPT: usize = 4 * 1024 * 1024;
+    let limits = one_shot::Limits { time: limit, keep: one_shot::Keep::Ends(LOG_KEPT), stop: None };
+    let out = one_shot::run(cmd, None, limits)
         .await
-        .map_err(|_| format!("`{program} {}` took too long", args.join(" ")))?
         .map_err(|e| format!("couldn't run {program} ({e}); it's needed to build updates on this computer"))?;
-    append(log, &String::from_utf8_lossy(&out.stdout));
-    append(log, &String::from_utf8_lossy(&out.stderr));
-    if out.status.success() {
+    let stderr = out.stderr.text();
+    append(log, &out.stdout.text());
+    append(log, &stderr);
+    if out.success() {
         Ok(())
+    } else if !matches!(out.end, one_shot::End::Exited(_)) {
+        Err(format!("`{program} {}` took too long", args.join(" ")))
     } else {
-        let last = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
+        let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
         Err(format!("`{program} {}` failed{}", args.first().unwrap_or(&""), if last.is_empty() { String::new() } else { format!(": {last}") }))
     }
 }
@@ -865,6 +878,15 @@ async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit
 #[cfg(test)]
 mod tests {
     use crate::build_id::Build;
+
+    #[tokio::test]
+    async fn a_silent_github_is_given_up() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/git/ref/tags/v1", silent.local_addr().unwrap());
+        let ask = super::github_client(std::time::Duration::from_millis(300)).unwrap().get(url).send();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(60), ask).await.expect("it ends by itself");
+        assert!(answer.unwrap_err().is_timeout());
+    }
 
     #[test]
     fn repeated_follow_passes_request_release_checks_at_most_every_five_minutes() {

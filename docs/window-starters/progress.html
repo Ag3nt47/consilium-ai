@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Progress</title>
+<style>
+  :root { color-scheme: light dark; font: 13px/1.4 system-ui, sans-serif; }
+  body { margin: 0; padding: 12px; background: Canvas; color: CanvasText; display: grid; gap: 12px; align-content: start; }
+  h1 { margin: 0; font-size: 15px; }
+  h2 { margin: 0 0 6px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; opacity: .75; }
+  #note { opacity: .7; }
+  .card { border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); border-radius: 8px; padding: 10px; margin-bottom: 8px; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; align-items: baseline; }
+  .card .title { font-weight: 600; overflow-wrap: anywhere; }
+  .card .percent { font-size: 22px; font-variant-numeric: tabular-nums; grid-row: span 2; align-self: center; }
+  .card small { opacity: .7; overflow-wrap: anywhere; }
+  .bar { grid-column: 1 / -1; height: 8px; border-radius: 4px; background: color-mix(in srgb, CanvasText 14%, transparent); margin-top: 6px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: Highlight; transition: width .6s ease; }
+  .bar.unknown i { width: 35%; animation: slide 1.6s ease-in-out infinite alternate; }
+  @keyframes slide { from { margin-left: 0; } to { margin-left: 65%; } }
+  @media (prefers-reduced-motion: reduce) { .bar i { transition: none; } .bar.unknown i { animation: none; width: 100%; opacity: .4; } }
+  .card.failed { border-color: color-mix(in srgb, red 60%, CanvasText); }
+  .card.done .percent, .card.failed .percent { font-size: 13px; }
+  [hidden] { display: none !important; }
+  .card button { font: inherit; padding: 3px 8px; margin-top: 6px; justify-self: start; }
+</style>
+<h1>Progress</h1>
+<div id="note">Waiting for Consilium…</div>
+<div><h2>Running now</h2><small id="nothing">Nothing is running.</small><div id="running"></div></div>
+<div id="finished-part" hidden><h2>Finished</h2><div id="finished"></div></div>
+<script>
+  // A starter an AI can copy and change. It shows what Consilium says is running: how far along
+  // each item is, about how long it has left and how long it has taken. Consilium sends the
+  // list again every few seconds; between those the times count on by themselves.
+  const send = (message) => parent.postMessage({ consilium: 1, ...message }, "*");
+  let items = [];
+  let heardAt = Date.now();
+
+  const el = (tag, text, className) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; };
+  const span = (seconds) => seconds >= 5400 ? `${(seconds / 3600).toFixed(1)} h` : seconds >= 90 ? `${Math.round(seconds / 60)} min` : `${Math.max(0, Math.round(seconds))} s`;
+  const leftNow = (item) => item.secondsLeft === null ? null : Math.max(0, item.secondsLeft - (Date.now() - heardAt) / 1000);
+
+  // One card per item, kept between updates and changed in place, so a button is never
+  // swapped out from under the pointer while Consilium's next list arrives.
+  const cards = new Map();
+
+  function card(item) {
+    let parts = cards.get(item.id);
+    if (!parts) {
+      parts = { node: el("div"), title: el("div", undefined, "title"), percent: el("div", undefined, "percent"), facts: el("small"), bar: el("div"), fill: el("i"), ask: el("button", "Ask how it is going") };
+      parts.bar.append(parts.fill);
+      parts.ask.addEventListener("click", () => send({ say: `How is "${parts.title.textContent}" going, and is anything holding it up?` }));
+      parts.node.append(parts.title, parts.percent, parts.facts, parts.bar, parts.ask);
+      cards.set(item.id, parts);
+    }
+    const running = item.state === "running";
+    parts.node.className = `card ${item.state}`;
+    parts.title.textContent = item.title || "Untitled";
+    parts.percent.textContent = item.state === "failed" ? "Failed" : item.state === "done" ? "Done" : item.percent === null ? "…" : `${item.percent}%`;
+    parts.bar.className = item.percent === null ? "bar unknown" : "bar";
+    parts.fill.style.width = item.percent === null ? "" : `${item.percent}%`;
+    parts.bar.hidden = parts.ask.hidden = !running;
+    times(item, parts);
+    return parts.node;
+  }
+
+  function times(item, parts) {
+    const left = leftNow(item);
+    const facts = [];
+    if (item.detail) facts.push(item.detail);
+    if (item.state === "running" && left !== null) facts.push(left < 1 ? "finishing" : `about ${span(left)} left`);
+    if (item.startedAt) facts.push(`${item.state === "running" ? "running for" : "took"} ${span((Date.now() - item.startedAt) / 1000)}`);
+    parts.facts.textContent = facts.join(" · ");
+  }
+
+  function place(list, nodes) {
+    nodes.forEach((node, index) => { if (list.children[index] !== node) list.insertBefore(node, list.children[index] ?? null); });
+    while (list.children.length > nodes.length) list.lastChild.remove();
+  }
+
+  function tick() {
+    const running = items.filter((item) => item.state === "running");
+    for (const item of running) times(item, cards.get(item.id));
+    const next = running.map(leftNow).filter((left) => left !== null).sort((a, b) => a - b)[0];
+    document.title = running.length ? `Progress · ${running.length} running` : "Progress";
+    document.getElementById("note").textContent = !running.length ? "Live from Consilium."
+      : `${running.length} running${next === undefined ? "" : ` · next one done in about ${span(next)}`}`;
+  }
+
+  function draw() {
+    const soonest = (a, b) => (leftNow(a) ?? Infinity) - (leftNow(b) ?? Infinity);
+    const running = items.filter((item) => item.state === "running").sort(soonest);
+    const finished = items.filter((item) => item.state !== "running");
+    for (const id of [...cards.keys()]) if (!items.some((item) => item.id === id)) cards.delete(id);
+    const nothing = document.getElementById("nothing");
+    nothing.hidden = running.length > 0;
+    place(document.getElementById("running"), running.map(card));
+    place(document.getElementById("finished"), finished.map(card));
+    document.getElementById("finished-part").hidden = finished.length === 0;
+    tick();
+  }
+
+  addEventListener("message", (event) => {
+    const message = event.data;
+    if (!message || message.consilium !== 1) return;
+    if (message.topic === "running") { items = Array.isArray(message.data) ? message.data : []; heardAt = Date.now(); draw(); }
+    else if (message.ok === false) document.getElementById("note").textContent = message.error;
+  });
+  setInterval(tick, 1000);
+  send({ watch: ["running"] });
+</script>

@@ -11,6 +11,8 @@ export type Fence = { lang: string; code: string; start: number; end: number; cl
 /** Every fenced block in `text`, in order, with the line range it covers (end inclusive). */
 export function fencedBlocks(text: string): Fence[] {
   const out: Fence[] = [];
+  // Most messages have no fence at all, and every message is asked again for each one that arrives.
+  if (!text.includes("```")) return out;
   const lines = text.split("\n");
   let open: { lang: string; body: string[]; start: number } | null = null;
   lines.forEach((line, i) => {

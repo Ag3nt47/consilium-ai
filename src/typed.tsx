@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { CARD_WRITING_STEP_MS, commonWritingPrefix, nextCardWritingFrame } from "./card-writing.mjs";
+import { CARD_WRITING_STEP_MS, advanceCardWriting, commonWritingPrefix, writingStepsDue } from "./card-writing.mjs";
 
 function reduceMotion(): boolean {
   return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
@@ -40,8 +40,13 @@ export function TypedText({ text, enabled }: { text: string; enabled: boolean })
     let at = common;
     shownRef.current = text.slice(0, at);
     setShown(shownRef.current);
+    // A busy window runs this timer late and drops the turns it missed. Each turn therefore
+    // types every frame that is due by the clock, so the line still finishes on time.
+    let due = performance.now() + 35;
     const timer = window.setInterval(() => {
-      at = Math.min(text.length, at + step);
+      const frames = writingStepsDue(due, performance.now(), 35);
+      due += frames * 35;
+      at = Math.min(text.length, at + step * frames);
       shownRef.current = text.slice(0, at);
       setShown(shownRef.current);
       if (at >= text.length) window.clearInterval(timer);
@@ -60,6 +65,8 @@ export function useCardTyping(text: string, enabled: boolean, delay: number) {
   const target = useRef(text);
   const deadline = useRef<number | null>(null);
   const timer = useRef<number | undefined>(undefined);
+  // When the next frame of the 31 ms cadence is due, so a late timer can draw what it missed.
+  const due = useRef(0);
 
   function paint(value: string) {
     visible.current = value;
@@ -87,12 +94,20 @@ export function useCardTyping(text: string, enabled: boolean, delay: number) {
     }
     // Don't cancel a pending frame as tokens arrive faster than its cadence.
     if (timer.current !== undefined || visible.current === text) return;
+    // The writing keeps to the clock. On a window too busy to run every 31 ms timer, a late
+    // frame draws all the characters due by then; taking one timer for each frame made the text
+    // outlast its card's reveal, which then replaced the half-written text with the whole.
     const tick = () => {
       timer.current = undefined;
-      paint(nextCardWritingFrame(visible.current, target.current));
-      if (visible.current !== target.current) timer.current = window.setTimeout(tick, CARD_WRITING_STEP_MS);
+      const now = performance.now();
+      const next = advanceCardWriting(visible.current, target.current, due.current, now);
+      due.current = next.dueAt;
+      paint(next.shown);
+      if (visible.current !== target.current) timer.current = window.setTimeout(tick, Math.max(0, due.current - now));
     };
-    timer.current = window.setTimeout(tick, Math.max(CARD_WRITING_STEP_MS, deadline.current - performance.now()));
+    const wait = Math.max(CARD_WRITING_STEP_MS, deadline.current - performance.now());
+    due.current = performance.now() + wait;
+    timer.current = window.setTimeout(tick, wait);
   }, [text, enabled, delay]);
 
   useLayoutEffect(() => {

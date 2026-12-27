@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "libreoffice",
+  "name": "LibreOffice",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": [
+        "%ProgramFiles%\\LibreOffice\\program\\soffice.com",
+        "%ProgramFiles(x86)%\\LibreOffice\\program\\soffice.com"
+      ]
+    },
+    "macos": {
+      "names": ["soffice"],
+      "locations": [
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        "~/Applications/LibreOffice.app/Contents/MacOS/soffice"
+      ]
+    },
+    "linux": {
+      "names": ["soffice", "libreoffice"],
+      "locations": [
+        "/snap/bin/libreoffice",
+        "/var/lib/flatpak/exports/bin/org.libreoffice.LibreOffice",
+        "~/.local/share/flatpak/exports/bin/org.libreoffice.LibreOffice"
+      ]
+    }
+  },
+  "version": { "args": [] },
+  "can": ["turn documents, sheets, slides and drawings into PDF or another format"],
+  "hand_over": {
+    "args": ["--headless", "--convert-to", "pdf", "--outdir", "{output}", "{input}"],
+    "script": "no script: {output} is a folder, and pdf can be another ending such as docx, xlsx or png"
+  },
+  "result": "A file in the folder {output} with the name of {input} and the new ending.",
+  "cautions": [
+    "It ends with exit code 0 even when nothing was converted: check that the file is there.",
+    "A file in the folder with the same name is replaced."
+  ]
+}

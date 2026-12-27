@@ -61,6 +61,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("kit-github.md", include_str!("../../docs/local-skills/kit-github.md")),
     ("kit-run-tests.md", include_str!("../../docs/local-skills/kit-run-tests.md")),
     ("kit-start-a-project.md", include_str!("../../docs/local-skills/kit-start-a-project.md")),
+    ("kit-task-handoff.md", include_str!("../../docs/local-skills/kit-task-handoff.md")),
     ("kit-toolbox.md", include_str!("../../docs/local-skills/kit-toolbox.md")),
     ("kit-web-resources.md", include_str!("../../docs/local-skills/kit-web-resources.md")),
     ("kit-work-loop.md", include_str!("../../docs/local-skills/kit-work-loop.md")),
@@ -188,6 +189,8 @@ fn is_runbook(path: &Path) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
+static INDEXED: crate::file_cache::FileCache<(String, Vec<String>)> = crate::file_cache::FileCache::new();
+
 /// The runbooks in `dir` (`*.md`, by name), each with its summary: the first line of text that
 /// isn't a heading, or the first heading when there is none.
 pub fn index(dir: &Path) -> Vec<Skill> {
@@ -198,8 +201,12 @@ pub fn index(dir: &Path) -> Vec<Skill> {
         .filter(|path| is_runbook(path))
         .filter_map(|path| {
             let name = path.file_stem()?.to_string_lossy().into_owned();
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            Some(Skill { summary: summary(&text), keywords: keywords(&text), name, path })
+            // Every local request lists the runbooks; one is read again only when it changes.
+            let (summary, keywords) = INDEXED.get(&path, |path| {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                (summary(&text), keywords(&text))
+            });
+            Some(Skill { summary, keywords, name, path })
         })
         .collect();
     out.sort_by_key(|s| s.name.to_lowercase());
@@ -230,6 +237,9 @@ pub(crate) fn keywords(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a word can end in and still be the same word: "pager" is not a page.
+const ENDINGS: [&str; 6] = ["", "s", "es", "d", "ed", "ing"];
+
 /// The runbooks that are about `request`, best first: those whose keywords, or the words of
 /// whose name, the request uses. A one-word keyword also matches the word with an ending
 /// ("test" matches "tests" and "testing", never "latest").
@@ -240,7 +250,7 @@ pub fn matching<'a>(skills: &'a [Skill], request: &str) -> Vec<&'a Skill> {
         if keyword.contains(|c: char| !c.is_alphanumeric()) {
             request.contains(keyword)
         } else {
-            words.iter().any(|word| word.strip_prefix(keyword).is_some_and(|ending| ending.len() <= 3))
+            words.iter().any(|word| word.strip_prefix(keyword).is_some_and(|ending| ENDINGS.contains(&ending)))
         }
     };
     let mut scored: Vec<(usize, &Skill)> = skills
@@ -437,6 +447,7 @@ mod tests {
             ("The app crashes with a traceback when the list is empty, debug it", "kit-debug"),
             ("It says cannot find module express, install the dependencies", "kit-dependencies"),
             ("Which ready-made tools come with Consilium?", "kit-toolbox"),
+            ("Resume a numbered task from a handoff", "kit-task-handoff"),
         ] {
             assert_eq!(first(request), kit, "{request}");
         }
@@ -672,7 +683,12 @@ mod tests {
         assert!(!ok && said.contains("No such file: missing.html"), "{said}");
         let (said, ok) = run_tool(&library, &project, "page-check", &[], "");
         assert!(!ok && said.contains("Usage: page-check FILE.html"), "{said}");
-        let (said, ok) = run_tool(&library, &project, "page-check", &["list.html"], "");
+        // A browser's first start on a busy CI machine can outlast page-check's own limit, so that
+        // one answer is asked for once more. Any other answer is judged as it is.
+        let (mut said, mut ok) = run_tool(&library, &project, "page-check", &["list.html"], "");
+        if said.contains("The browser did not finish loading") {
+            (said, ok) = run_tool(&library, &project, "page-check", &["list.html"], "");
+        }
         if said.contains("No browser that can run without a window was found") {
             assert!(!ok, "{said}");
         } else {
@@ -775,5 +791,18 @@ mod tests {
         assert!(!ok && (said.contains("not on github.com") || said.contains("gh) is not installed")), "{said}");
         let _ = std::fs::remove_dir_all(library);
         let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn a_word_that_only_begins_with_a_keyword_is_not_about_it() {
+        let skill = |name: &str, words: &[&str]| Skill {
+            name: name.into(), summary: String::new(), keywords: words.iter().map(|word| word.to_string()).collect(), path: PathBuf::new(),
+        };
+        let all = [skill("web-ui", &["page", "form", ".css"]), skill("kit-run-tests", &["test"])];
+        let names = |request: &str| matching(&all, request).iter().map(|skill| skill.name.clone()).collect::<Vec<_>>();
+        assert!(names("The pager drops an item; keep the format of the latest list").is_empty());
+        assert_eq!(names("Fix both pages"), ["web-ui"]);
+        assert_eq!(names("Tidy style.css"), ["web-ui"]);
+        assert_eq!(names("It was tested; keep testing"), ["kit-run-tests"]);
     }
 }

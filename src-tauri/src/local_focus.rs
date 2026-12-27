@@ -204,7 +204,7 @@ impl Drift {
                 } else {
                     "It asks the human instead of doing the request.".to_string()
                 },
-                "Choose the most sensible option yourself, say in one line which you chose, and carry on. If the request is already done, say what you did and stop. Only when you cannot go on at all without the human, send one line starting REQUEST: with that single question.".to_string(),
+                "Choose the most sensible option yourself, say in one line which you chose, and carry on. If the request is already done, say what you did and stop. Only when you cannot go on at all, write one line starting BEYOND: that says what decision or fact is missing.".to_string(),
             ),
             Drift::Rambling(words) => (
                 format!("It is about {words} words of plan and explanation, and it changes nothing."),
@@ -266,6 +266,53 @@ fn evidence(report: &str) -> String {
         has_any(&line, &["error", "failed", "panicked", "assert", "exception", "not found", "cannot ", "can't "])
     });
     clipped(telling.or(output.last()).copied().unwrap_or("no output"), EVIDENCE_CHARS)
+}
+
+/// Replaces command references that name no box in this chat. A shortened id of at least eight
+/// characters counts, and a message copied from a linked computer keeps its original id too.
+/// Text inside a fence is left alone, so a command is never changed.
+pub(crate) fn replace_unknown_command_refs(text: &str, events: &[Event]) -> Option<(String, usize)> {
+    const OPENS: &str = "command ref ";
+    let known = |id: &str, index: usize| {
+        let matches = |full: &str| full == id || (id.len() >= 8 && full.starts_with(id));
+        events.iter().any(|event| {
+            let original = event.source_event.as_deref().and_then(|source| source.rsplit('/').next());
+            (matches(&event.id) || original.is_some_and(matches))
+                && runcmd::fenced_blocks(&event.text)
+                    .into_iter()
+                    .nth(index)
+                    .is_some_and(|block| runcmd::closed_shell_box(&block))
+        })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut fenced = false;
+    let mut count = 0;
+    for line in text.split_inclusive('\n') {
+        if fenced {
+            fenced = !runcmd::fenced_block_end(line);
+            out.push_str(line);
+            continue;
+        }
+        fenced = runcmd::fenced_block_start(line).is_some();
+        let mut rest = line;
+        while let Some(at) = rest.find(OPENS) {
+            let after = &rest[at + OPENS.len()..];
+            let end = after.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '#')).unwrap_or(after.len());
+            let unknown = after[..end].split_once('#')
+                .and_then(|(id, index)| Some((id, index.parse::<usize>().ok()?)))
+                .is_some_and(|(id, index)| !known(id, index));
+            if unknown {
+                out.push_str(&rest[..at]);
+                out.push_str("unknown command reference");
+                count += 1;
+            } else {
+                out.push_str(&rest[..at + OPENS.len() + end]);
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+    }
+    (count > 0).then_some((out, count))
 }
 
 /// The command boxes these messages report as run, each as `runcmd::reference` writes it, with
@@ -344,8 +391,24 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     // Those of them that are Consilium's own checks.
     let mut checks: HashSet<String> = HashSet::new();
     let mut own_references = HashSet::new();
+    // Tasks this AI has closed since the request, so closing one twice counts once.
+    let mut closed: HashSet<String> = HashSet::new();
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
+        // A closed task ends that piece of work, and the next one gets its own share of looking.
+        // Without this, a model that read its way to an answer was held on its very next task,
+        // until the human wrote again. Only a task not closed before counts, so writing the
+        // same line again buys nothing, and what was already read still counts as read (`seen`).
+        let closes_one = crate::tasks::task_lines(&e.text).into_iter().any(|op| match op {
+            crate::tasks::Op::Done { task } | crate::tasks::Op::Block { task, .. } | crate::tasks::Op::Hand { task, .. } => {
+                closed.insert(task.trim().to_lowercase())
+            }
+            _ => false,
+        });
+        if closes_one {
+            focus.looks = 0;
+            focus.recent.clear();
+        }
         // What was handed over is no longer this model's to count.
         if says_beyond(&e.text) {
             failing.clear();
@@ -411,9 +474,12 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             }
         }
     }
+    let newest = events.last().map(|event| event.id.as_str());
     focus.latest_receipt = events[at + 1..].iter().rev().find_map(|event| {
         let (header, output, reference) = prompt::command_output(event)?;
         if !own_references.contains(reference) { return None; }
+        // The newest message stands whole just above; its output is not said twice.
+        if newest == Some(event.id.as_str()) { return Some(clipped(header, 150)); }
         Some(format!("{} {}", clipped(header, 150), clipped(&crate::redact::scrub(output), 280)))
     });
     focus.failed_checks = failing.iter().filter(|stuck| checks.contains(&stuck.command)).map(|stuck| (stuck.command.clone(), stuck.times)).collect();
@@ -466,6 +532,11 @@ impl Focus {
     pub fn in_mode(mut self, chosen: Mode) -> Self {
         self.mode = asked_mode(&self.task).unwrap_or(chosen);
         self
+    }
+
+    /// How it works on this request: the mode from Settings, or the one the request named.
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// A command box the mode does not allow: in plan mode one that changes, builds or runs
@@ -634,7 +705,7 @@ be run until something has been seen to fail.",
             ),
         }
         s.push_str(
-            "\n- Decide small details yourself and say in one line what you chose. Ask with REQUEST: only when you cannot go on without the human, and ask one question at most.",
+            "\n- Decide small details yourself and say in one line what you chose. Don't ask for permission: a command that needs approval waits for it by itself.",
         );
         if self.can_act {
             s.push_str("\n- One step per message: one command box, or the finished answer.");
@@ -780,15 +851,7 @@ be run until something has been seen to fail.",
     pub fn settle(&self, first: AgentReply, second: Result<AgentReply, String>) -> Result<AgentReply, String> {
         let mut reply = match second {
             Ok(mut second) => {
-                second.usage = match (first.usage, second.usage) {
-                    (Some(mut total), Some(again)) => {
-                        let rate = again.output_rate_milli.or(total.output_rate_milli);
-                        total.add(again);
-                        total.output_rate_milli = rate;
-                        Some(total)
-                    }
-                    (first, second) => second.or(first),
-                };
+                second.usage = crate::store::usage_of_both(first.usage, second.usage);
                 second
             }
             Err(error) if error == "stopped" => return Err(error),
@@ -1010,7 +1073,61 @@ pub(crate) fn hold_local_denied_commands(local: bool, reply: &str, events: &[Eve
 /// Bare approval words do not describe an action. Keep real questions and explicit human-only
 /// requests unmodified.
 fn bare_request(line: &str) -> bool {
-    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(bare_request_text)
+    store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:").is_some_and(untargeted_local_request_text)
+}
+
+/// A local model's request must name what it is about: a task number (`#123`) or a quoted
+/// command, path or reference in backticks. Small models otherwise flood the human with generic
+/// questions ("Is it okay to proceed?", "Is the task board up-to-date?") that no answer can act on.
+pub(crate) fn untargeted_local_request_text(request: &str) -> bool {
+    if bare_request_text(request) { return true; }
+    let body = request.trim_start();
+    let body = store::strip_prefix_ignore_ascii_case(body, "[HUMAN_ONLY]").unwrap_or(body);
+    let names_task = body.as_bytes().windows(2).any(|pair| pair[0] == b'#' && pair[1].is_ascii_digit());
+    let mut spans = body.split('`');
+    let quotes_target = spans.next().is_some() && spans.next().is_some_and(|span| !span.trim().is_empty()) && spans.next().is_some();
+    !(names_task || quotes_target)
+}
+
+/// The normalized text of a request, for comparing a new local request with ones already decided.
+fn request_key(request: &str) -> String {
+    let body = request.trim_start();
+    let body = store::strip_prefix_ignore_ascii_case(body, "[HUMAN_ONLY]").unwrap_or(body);
+    body.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_lowercase()
+}
+
+/// Drop a local model's REQUEST lines that repeat one already asked, approved or denied in this
+/// chat, or asked earlier in the same reply, so the same question cannot fill the tray.
+pub(crate) fn hold_decided_local_requests(local: bool, reply: &str, events: &[Event]) -> Option<(String, usize)> {
+    if !local { return None; }
+    let mut seen: HashSet<String> = HashSet::new();
+    for event in events.iter().filter(|event| event.kind == "message") {
+        if event.sender == "human" {
+            let text = event.text.lines().next().unwrap_or_default();
+            let decided = store::strip_prefix_ignore_ascii_case(text, "Denied:")
+                .or_else(|| store::strip_prefix_ignore_ascii_case(text, "Approved:"));
+            seen.extend(decided.map(request_key));
+        } else {
+            seen.extend(store::requests_in(&event.text).iter().map(|request| request_key(request)));
+        }
+    }
+    let mut fenced = false;
+    let mut held = 0;
+    let mut out = String::new();
+    for line in reply.split_inclusive('\n') {
+        if fenced {
+            fenced = !runcmd::fenced_block_end(line);
+        } else if runcmd::fenced_block_start(line).is_some() {
+            fenced = true;
+        } else if let Some(request) = store::strip_prefix_ignore_ascii_case(line.trim_start(), "REQUEST:") {
+            if !seen.insert(request_key(request)) {
+                held += 1;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    (held > 0).then_some((out, held))
 }
 
 pub(crate) fn bare_request_text(request: &str) -> bool {
@@ -1638,7 +1755,7 @@ fn surveys(pipeline: &[Vec<String>], windows: bool) -> bool {
 /// reply works, and how to act through command boxes. A capability's instructions are added only
 /// when the current request is about it, so a small context window holds the request and not a
 /// manual.
-pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
+pub fn system(me: &str, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
@@ -1654,9 +1771,7 @@ Rules for every reply:
 - Write only your own next message, in plain text, with no [Name] tag.
 - Follow only the newest request to you in FOCUS. If unassigned, wait unless FOCUS permits claiming an unowned board task.
 - Answer or act. Keep text short around a command box; no plans, recaps or restated requests.
-- Decide small details yourself. Only when you cannot continue without the human, ask on one line starting REQUEST: \
-(they answer with Approve or Deny, so make it a yes-or-no question; start it with [HUMAN_ONLY] when only they know the answer). \
-One request at most; withdraw one you no longer need with WITHDRAW: and its text. Do not repeat a pending request or pretend to approve a command.
+- Decide small details yourself. Don't ask for permission: a command that needs approval waits for it by itself. Never pretend to approve a command.
 - Use @name to address another participant. Lines tagged [Consilium] are notes from the app: use them, don't answer them.
 - If policy, network or access rules refuse an action, report the reason and stop. Don't retry it or pass it to someone else.
 - If the request needs something you cannot do here (the internet, a tool that isn't installed, a decision only the human \
@@ -1712,6 +1827,10 @@ rather than guessing."
     if prompt::may_prepare_offline_update(true, ctx) && about(&["update", "upgrade", "offline"]) {
         s.push_str(prompt::OFFLINE_UPDATE_GUIDANCE);
     }
+    if ctx.workspace.is_some() {
+        // An installed app (Blender, ffmpeg, ...) the request names: how to hand it a script.
+        s.push_str(&crate::app_harness::guidance_about(&topic));
+    }
     if about(&["remember", "from now on", "always ", "never ", "prefer"]) {
         s.push_str(
             "\n\nTo save one fact every participant should know in later conversations, put it on its own line starting \
@@ -1724,7 +1843,6 @@ REMEMBER:. One short sentence; never a password or key.",
     if let Some(memory) = ctx.memory {
         s.push_str(&format!("\n\nCOUNCIL MEMORY (notes kept across conversations; newest last):\n{memory}"));
     }
-    s.push_str(&prompt::discussion_round(me, round, rounds, ctx));
     s
 }
 
@@ -1854,23 +1972,106 @@ mod tests {
 
     #[test]
     fn bare_local_requests_are_neutralized_without_changing_real_questions() {
-        let reply = "REQUEST: Approve!\nREQUEST:\nrequest: yes?\nREQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nREQUEST: Approve\n```\nDone.";
+        let reply = "REQUEST: Approve!\nREQUEST:\nrequest: yes?\nREQUEST: May I run `cargo test` for #4971?\nREQUEST: [HUMAN_ONLY] Install the driver for #12?\n```text\nREQUEST: Approve\n```\nDone.";
         let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
         assert_eq!(count, 4);
-        assert_eq!(kept, "REQUEST: May I run the test?\nREQUEST: [HUMAN_ONLY] Install the driver?\n```text\nExample: REQUEST: Approve\n```\nDone.");
-        assert_eq!(store::requests_in(&kept), vec!["May I run the test?", "[HUMAN_ONLY] Install the driver?"]);
+        assert_eq!(kept, "REQUEST: May I run `cargo test` for #4971?\nREQUEST: [HUMAN_ONLY] Install the driver for #12?\n```text\nExample: REQUEST: Approve\n```\nDone.");
+        assert_eq!(store::requests_in(&kept), vec!["May I run `cargo test` for #4971?", "[HUMAN_ONLY] Install the driver for #12?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
-        assert!(hold_bare_local_requests(true, "REQUEST: Approve the installation?").is_none());
+        assert!(hold_bare_local_requests(true, "REQUEST: Approve installing `ripgrep`?").is_none());
+    }
+
+    #[test]
+    fn only_command_refs_without_a_box_in_the_chat_are_replaced() {
+        let fence = "`".repeat(3);
+        let boxed = format!("Run this:\n{fence}powershell\nGet-Date\n{fence}");
+        let mut copied = ev("local-copy", "claude", &boxed);
+        copied.source_event = Some("ev:node/689fd4d5-8d27-462d-80dc-752f1bcf8f94".into());
+        let prose = format!("An example:\n{fence}text\nnot a command\n{fence}");
+        let unfinished = format!("Run this:\n{fence}bash\necho unfinished");
+        let events = [
+            ev("40e57c2a-1111-4222-8333-444455556666", "claude", &boxed),
+            copied,
+            ev("prose-ref", "claude", &prose),
+            ev("unfinished-ref", "claude", &unfinished),
+        ];
+        for real in [
+            "(command ref 40e57c2a-1111-4222-8333-444455556666#0)",
+            "command ref 40e57c2a#0",
+            "command ref 689fd4d5#0",
+            "see the command ref above",
+        ] {
+            assert_eq!(replace_unknown_command_refs(real, &events), None, "{real}");
+        }
+        for invented in [
+            "(command ref 12345678#0)",
+            "(command ref 40e57c2a#3)",
+            "(command ref 40e5#0)",
+            "(command ref prose-ref#0)",
+            "(command ref unfinished-ref#0)",
+        ] {
+            assert_eq!(
+                replace_unknown_command_refs(invented, &events),
+                Some(("(unknown command reference)".into(), 1)),
+                "{invented}"
+            );
+        }
+        let command = format!("{fence}bash\ngrep 'command ref 12345678#0' chat.log\n{fence}\n");
+        assert_eq!(replace_unknown_command_refs(&command, &events), None, "a command is never changed");
+        assert_eq!(
+            replace_unknown_command_refs(&format!("{command}See command ref 12345678#0."), &events),
+            Some((format!("{command}See unknown command reference."), 1)),
+        );
+    }
+
+    #[test]
+    fn untargeted_local_requests_are_held() {
+        for generic in [
+            "Is it okay to proceed?",
+            "Is the task board up-to-date?",
+            "[HUMAN_ONLY] Should I continue with the request or should I wait for the human?",
+            "Is the Windows parser audit at seq 2759 still unresolved?",
+            "Do you want me to turn off Qwen Coder?",
+            "Is ` ` fine?",
+        ] {
+            assert!(untargeted_local_request_text(generic), "{generic}");
+        }
+        for targeted in ["What blocks #4401?", "May I run `git status`?", "[HUMAN_ONLY] Merge PR #646?"] {
+            assert!(!untargeted_local_request_text(targeted), "{targeted}");
+        }
+        let (kept, count) = hold_bare_local_requests(true, "Checked.\nREQUEST: Is the request already done?\n").unwrap();
+        assert_eq!((kept.as_str(), count), ("Checked.\n", 1));
+    }
+
+    #[test]
+    fn local_requests_the_human_already_decided_are_held() {
+        let events = vec![
+            ev("d1", "human", "Denied: Is #4401 blocked?"),
+            ev("a1", "human", "Approved: [HUMAN_ONLY] Merge PR #646?"),
+            ev("g1", "gpt", "Denied: May I run `ls` for #7?"),
+        ];
+        let reply = "REQUEST: is  #4401 blocked\nREQUEST: Merge PR #646?\nREQUEST: May I run `ls` for #7?\n```text\nREQUEST: Is #4401 blocked?\n```\n";
+        let (kept, count) = hold_decided_local_requests(true, reply, &events).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(kept, "REQUEST: May I run `ls` for #7?\n```text\nREQUEST: Is #4401 blocked?\n```\n");
+        assert!(hold_decided_local_requests(false, reply, &events).is_none());
+        assert!(hold_decided_local_requests(true, "REQUEST: Run #9?", &events).is_none());
+
+        // A question still waiting for an answer, or asked twice in one reply, is held too.
+        let asked = vec![ev("q1", "qwen", "REQUEST: May I run `cargo test` for #12?")];
+        let reply = "REQUEST: [HUMAN_ONLY] may I run `cargo test` for #12\nREQUEST: Run #9?\nREQUEST: run #9\n";
+        let (kept, count) = hold_decided_local_requests(true, reply, &asked).unwrap();
+        assert_eq!((kept.as_str(), count), ("REQUEST: Run #9?\n", 2));
     }
 
     #[test]
     fn a_bare_request_in_a_runnable_shell_fence_holds_the_entire_fence() {
-        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test?";
+        let reply = "Before.\n```bash\necho before\nREQUEST: yes\necho after\n```\nREQUEST: May I run the test for #12?";
         let (kept, count) = hold_bare_local_requests(true, reply).unwrap();
         assert_eq!(count, 1);
-        assert_eq!(kept, "Before.\nREQUEST: May I run the test?");
+        assert_eq!(kept, "Before.\nREQUEST: May I run the test for #12?");
         assert!(runcmd::fenced_blocks(&kept).is_empty());
-        assert_eq!(store::requests_in(&kept), vec!["May I run the test?"]);
+        assert_eq!(store::requests_in(&kept), vec!["May I run the test for #12?"]);
         assert!(hold_bare_local_requests(false, reply).is_none());
     }
 
@@ -2108,6 +2309,42 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_task_starts_the_count_of_looks_again_once() {
+        let commands = ["git status --short", "ls src", "cat src/pager.rs", "cat src/lib.rs", "cat src/main.rs", "ls tests"];
+        let next = boxed("cat docs/paging.md");
+        let mut events = worked(TASK, &commands);
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // An answer in words alone does not: look, talk, look would have no end.
+        events.push(ev("a-talk", "qwen", "Still reading; the bound looks wrong somewhere."));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Taking a task does not either: a task can be taken again and again.
+        events.push(ev("a-take", "qwen", "TASK: take #4"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Closing one does, and the next task has its own six.
+        events.push(ev("a-done", "qwen", "The bound on line 44 is one short.\nTASK: done #4"));
+        let f = focus(&events, "qwen", true).unwrap();
+        assert_eq!(f.looks, 0);
+        assert_eq!(f.review(&next), None);
+        assert!(f.review(&boxed("cat src/pager.rs")).is_some(), "what was read before the task closed is still a repeat");
+        // The same line again buys nothing.
+        let more = ["cat a.md", "cat b.md", "cat c.md", "cat d.md", "cat e.md", "cat f.md"];
+        for (n, command) in more.iter().enumerate() {
+            let id = format!("b{n}");
+            events.push(ev(&id, "qwen", &boxed(command)));
+            events.push(ev(&format!("r{n}"), "human", &format!("Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\nok\n```\n{}", runcmd::reference(&id, 0))));
+        }
+        assert_eq!(focus(&events, "qwen", true).unwrap().looks, 6);
+        events.push(ev("a-again", "qwen", "TASK: done #4"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // A line inside a code block is an example, not a closed task.
+        events.push(ev("a-fenced", "qwen", "```text\nTASK: done #5\n```"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Handing a different task on closes it for this AI.
+        events.push(ev("a-hand", "qwen", "TASK: hand #5 to @claude"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), None);
+    }
+
+    #[test]
     fn looking_without_end_is_sent_back_and_then_held() {
         let commands = ["git status --short", "ls src", "cat src/pager.rs", "cat src/lib.rs", "cat src/main.rs", "ls tests"];
         let f = focus(&worked(TASK, &commands[..5]), "qwen", true).unwrap();
@@ -2323,31 +2560,32 @@ Shall I proceed with these changes?",
             read_attachments: false,
         };
         let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
-        let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
+        let s = system("qwen", &ctx, Some(&f), "linux", true);
         assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
         assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n with the actual file and line range"));
         assert!(!s.contains("fix-login") && !s.contains("path/to/file"));
         assert!(s.contains("never switch another AI's dirty worktree"));
         assert!(s.contains("Build with npm run build.") && s.contains("The human prefers small commits"));
         assert!(s.contains("BEYOND:") && f.brief().contains("BEYOND:"));
-        for absent in ["Generative materials", "WAIT: ci", "ADD_AI", "Offline Consilium updates", "WORKSPACE: open", "REMEMBER:", "Window control"] {
+        for absent in ["REQUEST:", "WITHDRAW:", "Generative materials", "WAIT: ci", "ADD_AI", "Offline Consilium updates", "WORKSPACE: open", "REMEMBER:", "Window control"] {
             assert!(!s.contains(absent), "{absent} is not part of this request");
         }
-        let full = prompt::system("qwen", 1, 1, &ctx);
+        // Small models reach for REQUEST: first when it is offered, so nothing they read offers it.
+        assert!(!f.brief().contains("REQUEST:") && !Drift::Asking(1).correction().contains("REQUEST:"));
+        let full = prompt::system("qwen", &ctx);
         assert!(s.chars().count() * 2 < full.chars().count(), "{} of {} characters", s.chars().count(), full.chars().count());
         assert!(s.chars().count() < 3_600, "{} characters", s.chars().count());
         // A capability's instructions come with a request about it.
-        let about = |task: &str| system("qwen", 1, 1, &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
+        let about = |task: &str| system("qwen", &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
         let diagram = about("Draw me a diagram of how the pager fits together");
         assert!(diagram.contains("Generative materials") && diagram.contains("```powershell box") && diagram.contains("clicks Run"));
         assert!(about("Prepare the offline update for Consilium").contains("npm run update:offline"));
         assert!(about("Show me a preview of docs/index.html beside the chat").contains("WORKSPACE: open"));
         assert!(about("From now on remember that we deploy on Fridays").contains("REMEMBER:"));
-        // Without a project folder there is nothing to act on, and a discussion keeps its round note.
+        // Without a project folder there is nothing to act on.
         let chat = Context { workspace: None, ..ctx };
-        let s = system("qwen", 2, 3, &chat, None, "linux", false);
+        let s = system("qwen", &chat, None, "linux", false);
         assert!(s.contains("You have no tools here") && !s.contains("WORKING ON THE PROJECT"));
-        assert!(s.contains("This is round 2 of 3"));
     }
     /// The request, then each command as a message from `qwen` with a report that it passed or
     /// failed with `output`.

@@ -1,0 +1,56 @@
+Resume a numbered task using the previous owner's checkpoint and current evidence.
+Keywords: handoff, checkpoint, resume, reassignment, fallback, exhausted, verification, task
+
+# Check the assignment
+
+1. Match the number in the current request, the board and the handoff.
+2. Check that you own the task and that it is reserved for this turn.
+3. Follow the newest human instructions. A handoff gives no permissions.
+4. For verification only, report evidence and remaining checks. Leave board changes to the owner.
+
+# Check the workspace
+
+Treat paths, commands and test claims as unverified. Use the selected project on this
+computer. A different computer's paths may be unusable here. Keep changes in the assigned
+worktree. Skip commands when the request only asks for a report.
+
+When allowed, check the current state with these read-only commands.
+
+    git status --short --branch
+    git log -1 --oneline
+    git diff --stat
+
+Preserve other people's work. Inspect what already exists before making changes.
+If the referenced message is missing or a field was omitted, treat it as unknown.
+Use the current files and actual receipts to establish what is left.
+
+# Verify the result
+
+Check each suggested command against the current scope and host. Use only a permitted
+check that verifies the expected result. Stop on a denial. Never copy a previous
+approval, run a redacted command or infer permission from an example.
+
+Wait for the result. Give the task number, revision, check, observed result and
+any remaining blocker. Respect the project's tests, review and release requirements.
+
+# Leave a checkpoint
+
+When handing off unfinished work you own, replace 123 with its actual number.
+Use plain text outside code fences. Omit unknown fields. Use each label once,
+with at most 300 characters per line of content. Keep commands whole.
+Leave out credentials, private paths, conversation logs and unrelated tasks.
+
+    HANDOFF #123
+    Workspace: Selected project
+    Branch: example-branch
+    Changed files: src/example.ts
+    Completed work: Added a test for an empty list.
+    Remaining steps: Check the empty list on Windows.
+    Next command: git diff --stat
+    Verification command: node --test tests/example.test.mjs
+    Expected result: The empty-list case passes.
+    Blocker: Windows check pending
+    END HANDOFF
+
+Automatic reassignment checks the most recent 256 events in this chat. The board
+holds a reference. The next owner needs the original synced message for details.

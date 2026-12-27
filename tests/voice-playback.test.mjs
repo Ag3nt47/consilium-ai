@@ -8,6 +8,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import vm from "node:vm";
 import * as picker from "../src/voice-pick.mjs";
 import * as briefing from "../src/speech-briefing.mjs";
+import { liveProgress } from "../src/live-progress.mjs";
 import { createMediaPlaybackHub } from "../src/media-playback-spectrum.mjs";
 
 const source = await readFile(new URL("../src/voice.ts", import.meta.url), "utf8");
@@ -257,6 +258,7 @@ async function packPlayback({ decode = async () => ({ duration: 1 }) } = {}) {
       if (id === "./voice") return api;
       if (id === "./api") return { IN_APP: true };
       if (id === "./speech-briefing.mjs") return briefing;
+      if (id === "./live-progress.mjs") return { liveProgress };
       if (id === "@tauri-apps/api/core") return { invoke, Channel: class {} };
       if (id === "@tauri-apps/api/event" || id === "./media-playback-spectrum.mjs") return {};
       throw new Error("Unexpected pack import " + id);

@@ -781,7 +781,11 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 match command.spawn() {
-                    Ok(child) => return OwnedChild(child),
+                    Ok(child) => {
+                        let child = OwnedChild(child);
+                        process_control_native::wait_for_exec(child.0.id(), image);
+                        return child;
+                    }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::ExecutableFileBusy
                             && Instant::now() < deadline =>

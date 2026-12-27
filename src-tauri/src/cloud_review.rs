@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 const INVITATION: &str = "Cloud review invitation: ";
 const ACCEPTED: &str = "Cloud review response accepted: ";
-const OUTCOME: &str = "Cloud review outcome: ";
+pub(crate) const OUTCOME: &str = "Cloud review outcome: ";
 const RESPONSE: &str = "LOCAL_REVIEW: ";
 pub(crate) const MAX_AGE: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const MAX_PROPOSAL: usize = 16 * 1024;
@@ -258,7 +258,7 @@ pub(crate) fn next_invitation_where(
             reviewer: reviewer.into(),
             workspace: workspace.clone(),
             deny_only: off(&event.sender)
-                || crate::local_focus::bare_request_text(text)
+                || crate::local_focus::untargeted_local_request_text(text)
                 || invalid_batch(event),
         };
         return Some((invite, text.to_owned()));
@@ -350,6 +350,11 @@ pub(crate) fn is_review_reply(events: &[Event], reply: &Event) -> bool {
         .trigger
         .as_deref()
         .is_some_and(|id| events.iter().any(|e| e.id == id && invitation(e).is_some()))
+}
+
+/// A valid decision that carries no rewritten command.
+pub(crate) fn is_plain_decision(text: &str) -> bool {
+    parse_response(text).is_some_and(|response| !matches!(response.action, Action::Edit))
 }
 
 fn parse_response(text: &str) -> Option<Response> {
@@ -477,6 +482,16 @@ pub(crate) fn request_pending(events: &[Event], item: &Item) -> bool {
                 && *i == item.index
                 && !crate::prompt::requires_human_approval(text)
         })
+}
+
+/// Every command box a completed review denied, in one pass. `command_denied` for many boxes.
+pub(crate) fn denied_commands(events: &[Event]) -> std::collections::HashSet<(String, usize)> {
+    events
+        .iter()
+        .filter_map(receipt)
+        .filter(|r| r.completed && r.action == Action::Deny && r.item.kind == Kind::Command)
+        .map(|r| (r.item.event_id, r.item.index))
+        .collect()
 }
 
 pub(crate) fn command_denied(events: &[Event], event_id: &str, index: usize) -> bool {
@@ -660,9 +675,9 @@ mod tests {
             1,
             "local-fixture",
             "message",
-            "REQUEST: Continue the focused task?",
+            "REQUEST: Continue the focused task #12?",
         );
-        source.requests.push("Continue the focused task?".into());
+        source.requests.push("Continue the focused task #12?".into());
         let (invite, _) = next_invitation(
             &[source],
             2,
@@ -738,8 +753,27 @@ mod tests {
         assert!(command_denied(&events, "e1", 0));
         assert!(!command_denied(&events, "e1", 1));
         assert!(next_decision(&events, 16).is_none());
+        // The one-pass form used for many boxes gives the same answers as asking box by box.
+        events.push(event(6, 16, "human", "message", &format!("Ran it.\n{} and {}", runcmd::reference("e7", 2), runcmd::reference("a)b", 0))));
+        events.push(event(7, 17, CONSILIUM, "system", &runcmd::unknown_outcome_note("e8", 1)));
+        events.push(event(8, 18, "gpt", "message", &format!("{}\n{}", runcmd::reference("e9", 0), runcmd::unknown_outcome_note("e9", 3))));
+        events.push(event(9, 19, CONSILIUM, "system", &format!(" {}", runcmd::unknown_outcome_note("e10", 0))));
+        events.push(event(10, 20, "human", "message", "(command ref e11#0 without its end, then (command ref e12#4)"));
+        let asked = [("e1", 0), ("e1", 1), ("e7", 2), ("e7", 0), ("a)b", 0), ("a", 0), ("e8", 1), ("e8", 0), ("e9", 0), ("e9", 3), ("e10", 0), ("e11", 0), ("e12", 4), ("e12", 40), ("e", 0)];
+        let check = |events: &[Event]| {
+            let index = runcmd::Handled::of(events);
+            asked.map(|(id, i)| {
+                assert_eq!(index.has(id, i), runcmd::handled(events, id, i), "{id}#{i}");
+                index.has(id, i)
+            })
+        };
+        let found = check(&events);
+        assert_eq!(found.iter().filter(|yes| **yes).count(), 5, "e1#0 denied, e7#2 and a)b#0 ran, e8#1 unknown, e12#4 ran");
+        assert_eq!(denied_commands(&events), [("e1".to_string(), 0)].into_iter().collect());
         events[4].sender = "gpt".into();
         assert!(!command_denied(&events, "e1", 0));
+        assert!(denied_commands(&events).is_empty());
+        check(&events);
     }
 
     #[test]

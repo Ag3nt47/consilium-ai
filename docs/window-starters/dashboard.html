@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Dashboard</title>
+<style>
+  :root { color-scheme: light dark; font: 13px/1.4 system-ui, sans-serif; }
+  body { margin: 0; padding: 12px; background: Canvas; color: CanvasText; display: grid; gap: 12px; }
+  h1 { margin: 0; font-size: 15px; }
+  h2 { margin: 0 0 6px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; opacity: .75; }
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .tile, .row { border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); border-radius: 8px; padding: 8px; }
+  .tile b { display: block; font-size: 20px; }
+  .row { margin-bottom: 6px; }
+  .row small { opacity: .7; }
+  .bar { height: 6px; border-radius: 3px; background: color-mix(in srgb, CanvasText 14%, transparent); margin-top: 6px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: Highlight; }
+  button { font: inherit; padding: 3px 8px; margin-top: 6px; }
+  #note { opacity: .7; }
+</style>
+<h1>Dashboard</h1>
+<div id="note">Waiting for Consilium…</div>
+<div class="tiles" id="tiles"></div>
+<div><h2>Running now</h2><div id="running"></div></div>
+<div><h2>AIs</h2><div id="ais"></div></div>
+<script>
+  const send = (message) => parent.postMessage({ consilium: 1, ...message }, "*");
+  const state = { tasks: [], ais: [], running: [], computer: null };
+  const el = (tag, text, className) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; };
+  const tile = (label, value) => { const node = el("div", undefined, "tile"); node.append(el("b", String(value)), el("span", label)); return node; };
+  const left = (seconds) => seconds === null ? "" : seconds >= 90 ? ` · about ${Math.round(seconds / 60)} min left` : ` · about ${seconds} s left`;
+
+  function draw() {
+    const open = state.tasks.filter((task) => task.status !== "done").length;
+    const blocked = state.tasks.filter((task) => task.status === "blocked").length;
+    document.getElementById("tiles").replaceChildren(
+      tile("open tasks", open), tile("blocked", blocked),
+      tile("processor", state.computer ? `${state.computer.cpu}%` : "–"),
+      tile("memory", state.computer ? `${state.computer.memory}%` : "–"));
+    document.getElementById("running").replaceChildren(...(state.running.length ? state.running.map((item) => {
+      const row = el("div", undefined, "row");
+      row.append(el("div", item.title), el("small", `${item.state}${item.percent === null ? "" : ` · ${item.percent}%`}${left(item.secondsLeft)}`));
+      if (item.percent !== null) { const bar = el("div", undefined, "bar"); const fill = el("i"); fill.style.width = `${item.percent}%`; bar.append(fill); row.append(bar); }
+      return row;
+    }) : [el("small", "Nothing is running.")]));
+    document.getElementById("ais").replaceChildren(...state.ais.map((ai) => {
+      const row = el("div", undefined, "row");
+      row.append(el("div", ai.name), el("small", ai.working ? ai.doing || "Working" : "Idle"));
+      if (ai.working) {
+        const ask = el("button", "Ask for a status");
+        ask.addEventListener("click", () => send({ say: `${ai.name}, what are you doing right now, and how far along is it?` }));
+        row.append(ask);
+      }
+      return row;
+    }));
+  }
+
+  addEventListener("message", (event) => {
+    const message = event.data;
+    if (!message || message.consilium !== 1) return;
+    if (message.topic in state) { state[message.topic] = message.data; document.getElementById("note").textContent = "Live from Consilium."; draw(); }
+    else if (message.ok === false) document.getElementById("note").textContent = message.error;
+  });
+  send({ watch: ["tasks", "ais", "running", "computer"] });
+</script>

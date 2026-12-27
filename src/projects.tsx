@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useId, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { IN_APP } from "./api";
+import { liveProgress } from "./live-progress.mjs";
 
 export interface ProjectVersion {
   name: string;
@@ -194,6 +195,32 @@ function ciTitle(list: CiStatus[]) {
     .join("\n");
 }
 
+/** The commit whose checks were last seen running, per project. */
+const watchedChecks = new Map<string, string>();
+
+function postChecks(list: CiStatus[], firstLook: boolean) {
+  for (const status of list) {
+    const id = `checks:${status.path}`;
+    const commit = status.commit ?? "";
+    const watched = watchedChecks.get(status.path);
+    if (status.state === "running") {
+      if (watched !== undefined && watched !== commit) liveProgress.remove(id);
+      const posted = liveProgress.getSnapshot().some((item) => item.id === id && item.state === "running");
+      liveProgress.post({
+        id, title: `${status.project}: GitHub checks`, detail: commit ? `${status.branch} @${commit}` : status.branch,
+        historyKey: id, staleAfterMs: 180_000,
+        // The start is unknown when they were already running at the first look, or after a gap in updates.
+        startedAt: !posted && (firstLook || watched === commit) ? null : undefined,
+      });
+      watchedChecks.set(status.path, commit);
+    } else if (watched !== undefined && status.state !== "error") {
+      watchedChecks.delete(status.path);
+      if (watched !== commit || status.state === "none") liveProgress.remove(id);
+      else liveProgress.finish(id, status.state === "pass" ? "success" : "failed");
+    }
+  }
+}
+
 /** Title-bar light beside the versions tab: green when GitHub's checks pass on the newest commit,
  *  red when they fail, amber while they run. Clicking opens the run on GitHub. */
 export function CiBadge({ workspace }: { workspace: string | null }) {
@@ -202,6 +229,7 @@ export function CiBadge({ workspace }: { workspace: string | null }) {
   useEffect(() => {
     let live = true;
     let checking = false;
+    let firstLook = true;
     const check = async () => {
       if (!workspace) return setList([]);
       if (!IN_APP) {
@@ -218,7 +246,11 @@ export function CiBadge({ workspace }: { workspace: string | null }) {
       checking = true;
       try {
         const found = await invoke<CiStatus[]>("ci_status", { workspace });
-        if (live) setList(found);
+        if (live) {
+          setList(found);
+          postChecks(found, firstLook);
+          firstLook = false;
+        }
       } catch {
         if (live) setList([]);
       } finally {

@@ -116,7 +116,7 @@ pub struct Task {
     pub priority: Priority,
     #[serde(default, skip_serializing_if = "Effort::is_normal")]
     pub effort: Effort,
-    /// Why it's blocked, if it is.
+    /// Blocker, or a reference to an explicit handoff while work is in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Who changed it last, and when (ms since the epoch).
@@ -312,6 +312,47 @@ pub(crate) fn retain_numbered_ops(ops: &mut Vec<Op>, scope: &HashSet<u32>) -> us
     before - ops.len()
 }
 
+/// Local models pick up only light work by themselves. A task the human named by number, or one
+/// the model already owns, is exempt. Effort changes and handing normal work to a local AI are held too,
+/// since either would get around the limit.
+pub(crate) fn retain_light_ops(ops: &mut Vec<Op>, board: &Board, who: &str, named: &HashSet<u32>) -> usize {
+    retain_light_ops_with(ops, board, who, named, is_local_owner)
+}
+
+/// Includes local AIs on linked computers, whose names carry a computer suffix.
+fn is_local_owner(id: &str) -> bool {
+    match crate::agents::by_id(id) {
+        Some(agent) => crate::agents::is_local(agent),
+        None => split_remote(id).is_some_and(|(agent, _)| crate::agents::is_local_id(agent)),
+    }
+}
+
+fn retain_light_ops_with(
+    ops: &mut Vec<Op>, board: &Board, who: &str, named: &HashSet<u32>, local_owner: impl Fn(&str) -> bool,
+) -> usize {
+    let before = ops.len();
+    let task = |reference: &str| board.find(reference).map(|index| &board.tasks[index]);
+    let assigned = |task: &Task| named.contains(&task.id) || task.owner.as_deref() == Some(who);
+    let is_self = |name: &str| name.trim().trim_start_matches('@').to_lowercase() == who;
+    let is_local = |name: &str| {
+        let id = name.trim().trim_start_matches('@').to_lowercase();
+        id == who || local_owner(&id)
+    };
+    ops.retain(|op| match op {
+        Op::Add { owner, .. } => owner.as_deref().is_none_or(|owner| !is_local(owner)),
+        // Blocking or finishing an unowned task also makes the sender its owner.
+        Op::Take { task: reference } | Op::Done { task: reference } | Op::Block { task: reference, .. } => task(reference).is_some_and(|t| t.effort == Effort::Light || assigned(t)),
+        Op::Hand { task: reference, to } => {
+            !is_local(to) || task(reference).is_some_and(|t| {
+                t.effort == Effort::Light || named.contains(&t.id) || (is_self(to) && assigned(t))
+            })
+        }
+        Op::Effort { task: reference, .. } => task(reference).is_some_and(|t| named.contains(&t.id)),
+        _ => true,
+    });
+    before - ops.len()
+}
+
 pub fn path(conversations: &Path, _conversation: &str) -> PathBuf {
     conversations.join(NETWORK_BOARD_FILE)
 }
@@ -338,10 +379,8 @@ fn save_pending_reassignment(
     pending: &PendingReassignment,
 ) -> Result<(), String> {
     let path = reassignment_path(conversations, conversation);
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(pending).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    crate::store::replace_file(&tmp, &path).map_err(|e| e.to_string())
+    let text = serde_json::to_vec_pretty(pending).map_err(|e| e.to_string())?;
+    crate::store::write_atomic(&path, &text).map_err(|e| e.to_string())
 }
 
 /// Whether a saved ownership transfer still needs its chat note and dispatch published.
@@ -387,10 +426,13 @@ pub fn load_dispatch_snapshot(conversations: &Path) -> Result<(Board, BTreeMap<u
 }
 
 pub fn load(conversations: &Path, _conversation: &str) -> Board {
-    let Ok(_guard) = lock_board(conversations) else { return Board::default() };
-    load_stored(conversations)
-        .map(|stored| stored.board)
-        .unwrap_or_default()
+    load_checked(conversations).unwrap_or_default()
+}
+
+/// The board, for a decision that rests on what it says: an unreadable board is not an empty one.
+pub fn load_checked(conversations: &Path) -> Result<Board, String> {
+    let _guard = lock_board(conversations)?;
+    load_stored(conversations).map(|stored| stored.board)
 }
 
 /// Inspect the persisted canonical board without migration or repair writes.
@@ -506,16 +548,24 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
 pub fn reassign_unavailable(
     conversations: &Path, conversation: &str, unavailable: &[String], ready: &[String],
 ) -> Result<Option<String>, String> {
-    reassign_with_capacity(conversations, conversation, unavailable, ready, &std::collections::HashMap::new())
+    reassign_with_capacity(conversations, conversation, unavailable, ready, &Default::default(), Some(&[]))
 }
 
+pub(crate) mod handoff;
+
+/// `events` is `None` when the caller saw a saved transfer and so did not load the chat. If that
+/// transfer is gone once the board is locked, nothing moves: a new transfer made without the chat
+/// would lose the previous owner's handoff. The next attempt loads it.
 pub fn reassign_with_capacity(
     conversations: &Path,
     conversation: &str,
     unavailable: &[String],
     ready: &[String],
     capacity: &std::collections::HashMap<String, u8>,
+    events: Option<&[crate::store::Event]>,
 ) -> Result<Option<String>, String> {
+    // Parse once before taking the shared board lock, even for large batch transfers.
+    let references = events.map(|events| handoff::references(events, conversation, unavailable));
     let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
     let ready: Vec<&str> = ready
@@ -564,6 +614,9 @@ pub fn reassign_with_capacity(
         std::fs::remove_file(reassignment_path(conversations, conversation)).map_err(|e| e.to_string())?;
         return Ok(None);
     }
+    let Some(references) = references else {
+        return Ok(None);
+    };
     if unavailable.is_empty() || ready.is_empty() {
         return Ok(None);
     }
@@ -601,7 +654,7 @@ pub fn reassign_with_capacity(
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
         if task.status != Status::Blocked {
             task.status = Status::Doing;
-            task.note = None;
+            task.note = references.get(&(task.id, previous.clone())).cloned();
         }
         task.by = "consilium".into();
         task.updated = now.saturating_add(offset as u64);
@@ -1458,6 +1511,65 @@ pub(crate) fn apply_with_additions(
     )), held))
 }
 
+/// One change named in the note `apply` posts, as the scorecard counts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotedChange {
+    Took(u32),
+    Finished(u32),
+    Blocked(u32),
+    /// Given to the AI or person of this name.
+    Handed { task: u32, to: String },
+    Reopened(u32),
+}
+
+/// Who changed the board and what they did, read back from the note `apply` posts in the chat
+/// (`Tasks: Claude took #3 Fix the pager; finished #2 Write the test. Progress: …`). The board
+/// keeps only where each task stands now, so these notes are the one record of who took,
+/// finished, handed on or reopened what, and only of changes that were really applied. `who`
+/// is the name as written. None for any other note, including Consilium's own board upkeep.
+pub(crate) fn noted_changes(note: &str) -> Option<(&str, Vec<NotedChange>)> {
+    const VERBS: [&str; 9] = ["added", "took", "finished", "is blocked on", "handed", "reopened", "removed", "set", "merged duplicate"];
+    let body = note.strip_prefix("Tasks: ")?;
+    // The progress sentence always closes the note; a title can hold the same words earlier.
+    let end = body.rfind(". Progress: ").or_else(|| body.rfind(". The task list is empty."))?;
+    let body = &body[..end];
+    let change = |piece: &str| VERBS.iter().any(|verb| piece.strip_prefix(verb).is_some_and(|rest| rest.starts_with(" #")));
+    let start = VERBS.iter().filter_map(|verb| body.find(&format!(" {verb} #"))).min()?;
+    let who = &body[..start];
+    // A title can hold "; " itself: a piece that starts with no change belongs to the one before.
+    let mut pieces: Vec<String> = Vec::new();
+    for piece in body[start + 1..].split("; ") {
+        match pieces.last_mut() {
+            Some(last) if !change(piece) => {
+                last.push_str("; ");
+                last.push_str(piece);
+            }
+            _ => pieces.push(piece.to_string()),
+        }
+    }
+    let changes = pieces
+        .iter()
+        .filter_map(|piece| {
+            let (verb, rest) = VERBS.iter().find_map(|verb| Some((*verb, piece.strip_prefix(verb)?.strip_prefix(" #")?)))?;
+            let task = rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()?;
+            match verb {
+                "took" => Some(NotedChange::Took(task)),
+                "finished" => Some(NotedChange::Finished(task)),
+                "is blocked on" => Some(NotedChange::Blocked(task)),
+                "reopened" => Some(NotedChange::Reopened(task)),
+                "handed" => rest.rsplit_once(" to ").map(|(_, to)| NotedChange::Handed { task, to: to.to_string() }),
+                _ => None,
+            }
+        })
+        .collect();
+    Some((who, changes))
+}
+
+/// The name a board note gives `id`, so a note's name can be matched back to the AI.
+pub(crate) fn noted_name(id: &str) -> String {
+    name(id)
+}
+
 /// Preserve both records before removing a reviewed duplicate. The normal board transaction
 /// then creates a replica tombstone, so an offline computer cannot restore the duplicate.
 fn archive_merge(conversations: &Path, source: &Task, target: &Task, who: &str, now: u64) -> Result<(), String> {
@@ -2116,6 +2228,9 @@ pub fn for_prompt_excluding_reserved(board: &Board, agent: &str, compact: bool,
 
 fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<u32>,
     reserved: &HashSet<u32>) -> String {
+    if compact && board.tasks.is_empty() {
+        return "\n\nTASK BOARD (shared): empty. `TASK: add <title>` only for new work the human asked for.".into();
+    }
     // A local model works one task at a time: it gets the few actions that needs, in a few words.
     let mut s = String::from(if compact {
         "\n\nTASK BOARD (shared). Use existing task numbers first. Change your or unassigned tasks: `TASK: take #n`, `TASK: done #n` after checks, `TASK: blocked #n - <why>`, `TASK: add <title>` for direct new work only. Completed tasks stay done."
@@ -2218,6 +2333,60 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_models_take_only_light_owned_or_named_tasks() {
+        let mut board = Board::default();
+        for (title, owner) in [
+            ("Tidy the changelog", None),
+            ("Rewrite the scheduler", None),
+            ("Measure startup memory", Some("qwen".to_string())),
+            ("Port the audio driver", None),
+        ] {
+            board.apply("human", &Op::Add { title: title.into(), owner, priority: Priority::Normal }, 1).unwrap();
+        }
+        assert_eq!(board.tasks.len(), 4);
+        board.tasks[0].effort = Effort::Light;
+        let ids: Vec<u32> = board.tasks.iter().map(|t| t.id).collect();
+        let named = HashSet::from([ids[3]]);
+        let held = |op: Op| retain_light_ops(&mut vec![op], &board, "qwen", &named) == 1;
+        let take = |id: u32| Op::Take { task: format!("#{id}") };
+        let hand = |id: u32, to: &str| Op::Hand { task: format!("#{id}"), to: to.into() };
+        let light = |id: u32| Op::Effort { task: format!("#{id}"), effort: Effort::Light };
+
+        assert!(!held(take(ids[0])), "light");
+        assert!(held(take(ids[1])), "not light");
+        assert!(!held(take(ids[2])), "already theirs");
+        assert!(!held(take(ids[3])), "named by the human");
+        assert!(held(Op::Take { task: "Invent a brand new subsystem".into() }), "new title");
+        assert!(held(hand(ids[1], "@Qwen")), "handed to itself");
+        assert!(!held(hand(ids[1], "claude")), "handed to someone else");
+        assert!(held(light(ids[1])), "relabelled as light");
+        assert!(!held(light(ids[3])), "effort of a named task");
+        let block = |task: String| Op::Block { task, note: None };
+        let done = |task: String| Op::Done { task };
+        let add = |owner: Option<&str>| Op::Add {
+            title: "Another new subsystem".into(), owner: owner.map(str::to_string), priority: Priority::Normal,
+        };
+        assert!(!held(block(format!("#{}", ids[2]))), "blocks its own task");
+        assert!(!held(done(format!("#{}", ids[2]))), "finishes its own task");
+        assert!(held(done(format!("#{}", ids[1]))), "finishes an unowned normal task");
+        assert!(held(block("Invent a blocked subsystem".into())), "blocked new title");
+        assert!(held(done("Invent a finished subsystem".into())), "finished new title");
+        assert!(held(add(Some("qwen"))), "adds a task for itself");
+        assert!(!held(add(None)), "adds an unowned task");
+        let held_with_lite = |op: Op| {
+            retain_light_ops_with(&mut vec![op], &board, "qwen", &named, |id: &str| id == "qwen-lite") == 1
+        };
+        assert!(held_with_lite(hand(ids[1], "@Qwen-Lite")), "hands a normal task to a local AI");
+        assert!(held_with_lite(hand(ids[2], "qwen-lite")), "hands its own normal task to a local AI");
+        assert!(!held_with_lite(hand(ids[0], "qwen-lite")), "hands a light task to a local AI");
+        assert!(!held_with_lite(hand(ids[3], "qwen-lite")), "hands a named task to a local AI");
+        assert!(held_with_lite(add(Some("@Qwen-Lite"))), "adds a task for a local AI");
+        assert!(!held_with_lite(add(Some("claude"))), "adds a task for a cloud AI");
+        let mut claim = vec![block(format!("#{}", ids[1])), take(ids[1])];
+        assert_eq!(retain_light_ops(&mut claim, &board, "qwen", &named), 2, "blocks, then takes");
+    }
+
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "consilium-tasks-{}-{}",
@@ -2226,6 +2395,44 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_board_note_is_read_back_as_who_changed_what() {
+        use NotedChange::*;
+        let d = dir();
+        // The notes are the ones `apply` writes, so the reader cannot drift from the writer.
+        let note = apply(&d, "c", "claude", &[
+            Op::Take { task: "Fix the pager; then tidy up".into() },
+            Op::Take { task: "Write the test".into() },
+            Op::Done { task: "#2".into() },
+            Op::Block { task: "Publish the notes".into(), note: Some("needs the signing key".into()) },
+        ]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("claude").as_str(), vec![Took(1), Took(2), Finished(2), Blocked(3)])), "{note}");
+        let note = apply(&d, "c", "claude", &[Op::Hand { task: "#1".into(), to: "@gpt".into() }]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("claude").as_str(), vec![Handed { task: 1, to: noted_name("gpt") }])), "{note}");
+        let note = apply(&d, "c", "human", &[
+            Op::Reopen { task: "#2".into() },
+            Op::Priority { task: "#2".into(), priority: Priority::High },
+            Op::Add { title: "Something new".into(), owner: None, priority: Priority::Normal },
+        ]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("human").as_str(), vec![Reopened(2)])), "{note}");
+        // Every task finished, so the note closes with the other progress sentence.
+        let alone = dir();
+        let note = apply(&alone, "c", "gpt", &[Op::Done { task: "Only one. Progress: none".into() }]).unwrap().unwrap();
+        assert_eq!(noted_changes(&note), Some((noted_name("gpt").as_str(), vec![Finished(1)])), "{note}");
+        apply(&alone, "c", "gpt", &[Op::Drop { task: "#1".into() }]).unwrap();
+        // Notes that name no change by anyone, and text that is not a board note.
+        for other in [
+            "Tasks: Consilium reassigned #3 Fix the pager from Claude to ChatGPT because the previous owner is unavailable. Progress: 0 of 1 done (0%).",
+            "Tasks: The human staged 3 unassigned tasks. Progress: 0 of 3 done (0%).",
+            "Tasks: the shared board was updated on PC.",
+            "Claude took #4 elsewhere. Progress: 1 of 2 done (50%).",
+        ] {
+            assert_eq!(noted_changes(other), None, "{other}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(alone);
     }
 
     #[test]

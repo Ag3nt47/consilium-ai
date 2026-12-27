@@ -5,6 +5,7 @@
 // That stays well inside GitHub's 60 anonymous requests an hour alongside the update checks.
 import { useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { liveProgress } from "./live-progress.mjs";
 import { activeReleaseRun, buildProgress, typicalBuildMs, type BuildProgress, type ReleaseJob, type ReleaseRun } from "./release-build.mjs";
 import { expectedRelease, REPO } from "./updates";
 
@@ -13,6 +14,7 @@ const ACTIVE_POLL_MS = 3 * 60 * 1000;
 const TICK_MS = 15 * 1000;
 const MIN_GAP_MS = 60 * 1000;
 const TIMEOUT_MS = 15 * 1000;
+const PROGRESS_ID = "release-build";
 const API = `https://api.github.com/repos/${REPO}/actions`;
 
 async function getJson(url: string): Promise<unknown> {
@@ -82,6 +84,7 @@ export function ReleaseBuildBadge({ onFinished }: { onFinished?: () => void }) {
             } else if (ended.status === "completed" && previous.run.status !== "completed") {
               if (ended.conclusion === "success" || ended.conclusion === "skipped") {
                 if (!stopped) show(null);
+                if (ended.conclusion === "success") liveProgress.finish(PROGRESS_ID);
                 finished.current?.();
               } else {
                 const jobs = await jobsOf(ended.id!);
@@ -118,9 +121,24 @@ export function ReleaseBuildBadge({ onFinished }: { onFinished?: () => void }) {
   }, [seen]);
 
   const progress: BuildProgress | null = seen ? buildProgress(seen.run, seen.jobs, seen.typicalMs, now) : null;
-  if (!seen || !progress) return null;
   const version = expectedRelease();
   const name = `Consilium ${version ? `v${version.replace(/^v/i, "")}` : "update"}`;
+  // The same build in the live progress box, where it sits beside the other running work.
+  const percent = progress?.percent;
+  const stage = progress?.stage;
+  const started = Date.parse(seen?.run.run_started_at || seen?.run.created_at || "");
+  const endsAt = seen && Number.isFinite(started) ? started + seen.typicalMs : undefined;
+  useEffect(() => {
+    if (percent === undefined) return liveProgress.remove(PROGRESS_ID, "running");
+    if (stage === "failed") return liveProgress.finish(PROGRESS_ID, "failed");
+    liveProgress.post({
+      id: PROGRESS_ID, title: `${name} release build`, detail: stage === "publishing" ? "publishing" : undefined,
+      percent, endsAt, startedAt: Number.isFinite(started) ? started : null,
+    });
+  }, [percent, stage, name, endsAt, started]);
+  useEffect(() => () => liveProgress.remove(PROGRESS_ID), []);
+
+  if (!seen || !progress) return null;
   const title = progress.stage === "failed"
     ? `${name} release build failed on GitHub: ${progress.label}. Click to open the run.`
     : `${name} is being built on GitHub: ${progress.label}. Click to open the build.`;

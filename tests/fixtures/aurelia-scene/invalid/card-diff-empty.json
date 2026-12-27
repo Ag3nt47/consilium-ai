@@ -1,0 +1,19 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "diff",
+      "title": "A card",
+      "payload": {
+        "changes": [
+          {
+            "id": "c1",
+            "heading": "Nothing"
+          }
+        ]
+      }
+    }
+  ]
+}
