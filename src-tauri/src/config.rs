@@ -42,6 +42,15 @@ pub struct Council {
     /// Local model IDs in the order they should take over automatic work.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_ai_fallback_order: Vec<String>,
+    /// Allow Consilium to start ranked local AIs automatically as backup when cloud AIs cannot answer.
+    #[serde(default = "yes")]
+    pub auto_local_backup: bool,
+    /// Minimum free memory (MiB) kept on this computer in addition to a backup model's weights.
+    #[serde(default = "default_local_backup_min_free_ram_mb")]
+    pub local_backup_min_free_ram_mb: u64,
+    /// Activate local backup when every ready cloud AI is out or at/below this remaining % (0 = only when all cloud AIs are out).
+    #[serde(default)]
+    pub local_backup_cloud_below_percent: u8,
     #[serde(default)]
     pub access: HashMap<String, Access>,
     /// Model per AI, chosen in its council box (#29). An AI without one uses its CLI's default.
@@ -156,6 +165,22 @@ impl Council {
         }
         priority
     }
+
+    /// Ranked local AIs available for automatic backup when automatic backup is enabled.
+    pub fn auto_local_backup_priority(&self) -> Vec<String> {
+        if self.auto_local_backup {
+            self.local_ai_priority()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+pub const MAX_BACKUP_FREE_RAM_MB: u64 = 65_536;
+pub const MAX_BACKUP_CLOUD_BELOW_PERCENT: u8 = 99;
+
+pub fn default_local_backup_min_free_ram_mb() -> u64 {
+    crate::localpower::HEADROOM_MB
 }
 
 fn yes() -> bool {
@@ -169,6 +194,9 @@ impl Default for Council {
             local_joined: Vec::new(),
             local_ai_favorite: None,
             local_ai_fallback_order: Vec::new(),
+            auto_local_backup: true,
+            local_backup_min_free_ram_mb: default_local_backup_min_free_ram_mb(),
+            local_backup_cloud_below_percent: 0,
             access: HashMap::new(),
             models: HashMap::new(),
             default_workspace: None,
@@ -353,10 +381,31 @@ impl Config {
     pub fn set_local_ai_preferences(
         &self,
         favorite: Option<String>,
+        order: Vec<String>,
+    ) -> Result<Council, String> {
+        self.set_local_ai_backup_preferences(favorite, order, None, None, None)
+    }
+
+    pub fn set_local_ai_backup_preferences(
+        &self,
+        favorite: Option<String>,
         mut order: Vec<String>,
+        auto_backup: Option<bool>,
+        min_free_ram_mb: Option<u64>,
+        cloud_below_percent: Option<u8>,
     ) -> Result<Council, String> {
         if favorite.iter().chain(&order).any(|id| !crate::agents::is_local_id(id)) {
             return Err("Local AI preferences require known local models.".into());
+        }
+        if let Some(ram_mb) = min_free_ram_mb {
+            if ram_mb > MAX_BACKUP_FREE_RAM_MB {
+                return Err("Minimum free RAM reserve must be 64 GB or less.".into());
+            }
+        }
+        if let Some(pct) = cloud_below_percent {
+            if pct > MAX_BACKUP_CLOUD_BELOW_PERCENT {
+                return Err("Cloud backup threshold must be between 0% and 99%.".into());
+            }
         }
         let mut seen = HashSet::new();
         order.retain(|id| seen.insert(id.clone()));
@@ -365,6 +414,15 @@ impl Config {
         let mut next = current.clone();
         next.local_ai_favorite = favorite;
         next.local_ai_fallback_order = order;
+        if let Some(enabled) = auto_backup {
+            next.auto_local_backup = enabled;
+        }
+        if let Some(ram_mb) = min_free_ram_mb {
+            next.local_backup_min_free_ram_mb = ram_mb;
+        }
+        if let Some(pct) = cloud_below_percent {
+            next.local_backup_cloud_below_percent = pct;
+        }
         if next != *current {
             self.save(&next)?;
             *current = next;
@@ -701,6 +759,57 @@ mod tests {
         preferences.local_ai_favorite = Some("fallback-b".into());
         preferences.local_ai_fallback_order = vec!["favorite-a".into(), "fallback-b".into()];
         assert_eq!(preferences.local_ai_priority(), ["fallback-b", "favorite-a"]);
+    }
+
+    #[test]
+    fn local_backup_settings_default_validate_and_disable_auto_priority() {
+        let local_one = crate::customai::test_member(crate::customai::CustomAi {
+            id: "backupcfg1".into(),
+            name: "BackupCfg1".into(),
+            base_url: "http://127.0.0.1:18081/v1".into(),
+            model: "test-local".into(),
+            local: true,
+            host: None,
+            launcher: None,
+        });
+        let local_two = crate::customai::test_member(crate::customai::CustomAi {
+            id: "backupcfg2".into(),
+            name: "BackupCfg2".into(),
+            base_url: "http://127.0.0.1:18082/v1".into(),
+            model: "test-local".into(),
+            local: true,
+            host: None,
+            launcher: None,
+        });
+        let p = temp();
+        std::fs::write(&p, r#"{"members":["gpt"]}"#).unwrap();
+        let c = Config::load(p.clone());
+        let loaded = c.get();
+        assert!(loaded.auto_local_backup);
+        assert_eq!(loaded.local_backup_min_free_ram_mb, default_local_backup_min_free_ram_mb());
+        assert_eq!(loaded.local_backup_cloud_below_percent, 0);
+
+        let updated = c.set_local_ai_backup_preferences(
+            Some(local_one.id.into()),
+            vec![local_two.id.into()],
+            Some(false),
+            Some(4096),
+            Some(15),
+        ).unwrap();
+        assert!(!updated.auto_local_backup);
+        assert_eq!(updated.local_ai_priority(), [local_one.id, local_two.id]);
+        assert!(updated.auto_local_backup_priority().is_empty());
+        assert_eq!(updated.local_backup_min_free_ram_mb, 4096);
+        assert_eq!(updated.local_backup_cloud_below_percent, 15);
+
+        let reloaded = Config::load(p.clone()).get();
+        assert_eq!(reloaded.local_backup_min_free_ram_mb, 4096);
+        assert_eq!(reloaded.local_backup_cloud_below_percent, 15);
+        assert!(!reloaded.auto_local_backup);
+
+        assert!(c.set_local_ai_backup_preferences(None, vec![], None, Some(MAX_BACKUP_FREE_RAM_MB + 1), None).is_err());
+        assert!(c.set_local_ai_backup_preferences(None, vec![], None, None, Some(100)).is_err());
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]

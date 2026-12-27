@@ -3343,6 +3343,9 @@ export default function App() {
             ...nextCouncil,
             local_ai_favorite: current.local_ai_favorite,
             local_ai_fallback_order: current.local_ai_fallback_order,
+            auto_local_backup: current.auto_local_backup,
+            local_backup_min_free_ram_mb: current.local_backup_min_free_ram_mb,
+            local_backup_cloud_below_percent: current.local_backup_cloud_below_percent,
           };
         });
         // Usage probes take several seconds; they update the meters when done without holding up
@@ -4072,20 +4075,31 @@ export default function App() {
   const members = useMemo(() => agents.filter((a) => a.member), [agents]);
   const localAiFavorite = council?.local_ai_favorite ?? null;
   const localAiOrder = council?.local_ai_fallback_order ?? [];
+  const autoLocalBackup = council?.auto_local_backup ?? true;
+  const localBackupMinFreeRamMb = council?.local_backup_min_free_ram_mb ?? 768;
+  const localBackupCloudBelowPercent = council?.local_backup_cloud_below_percent ?? 0;
   const orderedLocalAis = orderLocalAis(members.filter((agent) => agent.local_model), localAiFavorite, localAiOrder);
   const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
 
-  async function saveLocalAiPreferences(favorite: string | null, order: string[]) {
+  async function saveLocalAiPreferences(
+    favorite: string | null,
+    order: string[],
+    options?: { autoBackup?: boolean; minFreeRamMb?: number; cloudBelowPercent?: number },
+  ) {
     const knownLocalAis = new Set(agents.filter((agent) => agent.local_model).map((agent) => agent.id));
     const next = await api.setLocalAiPreferences(
       favorite && knownLocalAis.has(favorite) ? favorite : null,
       order.filter((id) => knownLocalAis.has(id)),
+      options,
     );
     localAiPreferencesRevision.current += 1;
     setCouncil((current) => current ? {
       ...current,
       local_ai_favorite: next.local_ai_favorite,
       local_ai_fallback_order: next.local_ai_fallback_order,
+      auto_local_backup: next.auto_local_backup,
+      local_backup_min_free_ram_mb: next.local_backup_min_free_ram_mb,
+      local_backup_cloud_below_percent: next.local_backup_cloud_below_percent,
     } : next);
   }
 
@@ -6948,6 +6962,9 @@ export default function App() {
           favorite={localAiFavorite}
           order={localAiOrder}
           customOrder={localAiOrder.length > 0}
+          autoBackup={autoLocalBackup}
+          minFreeRamMb={localBackupMinFreeRamMb}
+          cloudBelowPercent={localBackupCloudBelowPercent}
           onSave={saveLocalAiPreferences}
           onScout={() => api.scoutLocalModels()}
           onAdopt={adoptLocalModel}

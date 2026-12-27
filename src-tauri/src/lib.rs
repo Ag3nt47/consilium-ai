@@ -991,8 +991,17 @@ fn set_local_ai_preferences(
     state: State<AppState>,
     favorite: Option<String>,
     order: Vec<String>,
+    auto_backup: Option<bool>,
+    min_free_ram_mb: Option<u64>,
+    cloud_below_percent: Option<u8>,
 ) -> Result<config::Council, String> {
-    state.engine.config.set_local_ai_preferences(favorite, order)
+    state.engine.config.set_local_ai_backup_preferences(
+        favorite,
+        order,
+        auto_backup,
+        min_free_ram_mb,
+        cloud_below_percent,
+    )
 }
 
 #[tauri::command]

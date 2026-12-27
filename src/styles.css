@@ -3486,6 +3486,32 @@ pre {
   border-top: 1px solid var(--border);
 }
 
+.local-ai-backup-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.local-ai-backup-fields {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 6px;
+}
+
+.local-ai-backup-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.local-ai-backup-field select {
+  max-width: 17rem;
+}
+
 .local-ai-practice-result {
   margin: 0;
   white-space: pre-wrap;

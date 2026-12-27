@@ -657,7 +657,7 @@ impl Engine {
         // If the human message didn't explicitly @mention any agent, apply AI tiering:
         // Tier 1 flagship models take the work first; Tier 2 local models act as standby fallback.
         let targets = if prompt::mentioned_agents(text).is_empty() {
-            let priority = if rank_fallback { config.local_ai_priority() } else { Vec::new() };
+            let priority = if rank_fallback { config.auto_local_backup_priority() } else { Vec::new() };
             self.tier_targets_with(&targets, &priority)
         } else {
             targets
@@ -928,7 +928,12 @@ impl Engine {
                 let capacity = crate::task_balance::capacities(
                     &crate::usage::load(&self.data), &eligible.woken, store::now_ms());
                 let config = self.config.get();
-                let local_priority = config.local_ai_priority();
+                let local_priority = config.auto_local_backup_priority();
+                let capacity = if local_priority.is_empty() {
+                    capacity
+                } else {
+                    effective_backup_capacity(capacity, config.local_backup_cloud_below_percent)
+                };
                 let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
                 let dispatch = match crate::task_balance::dispatch_snapshot(
                     &self.data, self.store.dir(), &ready, &capacity) {
@@ -1008,9 +1013,11 @@ impl Engine {
         let host = (self.make_host)(self, &pending);
         let now = store::now_ms();
         let blocked = council::policy_blocks(&self.store.load(conversation).unwrap_or_default());
-        let ranked = !self.config.get().local_ai_priority().is_empty();
+        let config = self.config.get();
+        let ranked = !config.auto_local_backup_priority().is_empty();
+        let threshold = if ranked { config.local_backup_cloud_below_percent } else { 0 };
         candidates.iter().filter(|id| {
-            (!ranked || ranked_provider_ready(&self.bench, id, now))
+            (!ranked || ranked_provider_ready(&self.bench, id, threshold, now))
                 && !blocked.contains(*id) && agents::by_id(id).is_some_and(|agent| host.installed(agent))
                 && self.bench.until(id, now).is_none()
                 && !crate::switched::is_off(self.store.dir(), conversation, id)
@@ -1058,7 +1065,12 @@ impl Engine {
         ready.retain(|owner| !unavailable.contains(owner));
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, store::now_ms());
         let config = self.config.get();
-        let local_priority = config.local_ai_priority();
+        let local_priority = config.auto_local_backup_priority();
+        let capacity = if local_priority.is_empty() {
+            capacity
+        } else {
+            effective_backup_capacity(capacity, config.local_backup_cloud_below_percent)
+        };
         let ready = crate::task_balance::new_work_owners(&ready, &capacity, &local_priority);
         if ready.is_empty() && !pending {
             return Ok(None);
@@ -1095,13 +1107,14 @@ impl Engine {
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
     /// as silent standby fallback when all active flagship models exhaust their quota or rate limits.
     pub fn tier_targets(&self, candidates: &[String]) -> Vec<String> {
-        self.tier_targets_with(candidates, &self.config.get().local_ai_priority())
+        self.tier_targets_with(candidates, &self.config.get().auto_local_backup_priority())
     }
 
     fn tier_targets_with(&self, candidates: &[String], local_priority: &[String]) -> Vec<String> {
         let now = store::now_ms();
+        let threshold = if local_priority.is_empty() { 0 } else { self.config.get().local_backup_cloud_below_percent };
         select_tier_targets(candidates, agents::is_local_id, |id| {
-            self.is_available(id) && (local_priority.is_empty() || ranked_provider_ready(&self.bench, id, now))
+            self.is_available(id) && (local_priority.is_empty() || ranked_provider_ready(&self.bench, id, threshold, now))
         }, local_priority)
     }
 
@@ -1480,13 +1493,16 @@ impl Engine {
     /// ready owner. Keep the activation in the same durable turn journal as normal answers.
     fn prepare_idle_fallback(self: &Arc<Self>, conv: &str, events: &[Event], board: &crate::tasks::Board) -> Result<bool, String> {
         let config = self.config.get();
-        let priority = config.local_ai_priority();
+        let priority = config.auto_local_backup_priority();
         if priority.is_empty() {
             return Ok(false);
         }
         let now = store::now_ms();
         let ready = self.ready_task_owners(conv);
-        let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, now);
+        let capacity = effective_backup_capacity(
+            crate::task_balance::capacities(&crate::usage::load(&self.data), &ready, now),
+            config.local_backup_cloud_below_percent,
+        );
         if !crate::task_balance::new_work_owners(&ready, &capacity, &priority).is_empty() {
             return Ok(false);
         }
@@ -1526,7 +1542,7 @@ impl Engine {
     /// started asks for it whatever Auto-continue is set to.
     pub(crate) fn wake_ranked_local(self: &Arc<Self>, conv: &str, events: &[Event], for_the_night: bool) -> Result<bool, String> {
         let config = self.config.get();
-        let priority = config.local_ai_priority();
+        let priority = config.auto_local_backup_priority();
         let now = store::now_ms();
         let probe = Pending::new(conv, vec![], 1);
         let host = (self.make_host)(self, &probe);
@@ -1556,7 +1572,7 @@ impl Engine {
         let through = events.last().map_or(0, |event| event.seq);
         let latest = self.config.get();
         if self.store.last_seq(conv) != through || !(latest.auto_continue || for_the_night) || self.store.meta(conv).is_err()
-            || !latest.members.contains(id) || !latest.local_ai_priority().contains(id)
+            || !latest.members.contains(id) || !latest.auto_local_backup_priority().contains(id)
             || crate::switched::is_chat_off(self.store.dir(), conv, id) {
             return Ok(false);
         }
@@ -1600,8 +1616,9 @@ impl Engine {
             self.audit_outside_turn(conv);
             return;
         }
-        let local_priority = config.local_ai_priority();
+        let local_priority = config.auto_local_backup_priority();
         let ranked = !local_priority.is_empty();
+        let cloud_threshold = if ranked { config.local_backup_cloud_below_percent } else { 0 };
         let all_members = &config.members;
         let now = crate::store::now_ms();
         let members = self.automatic_members(conv, all_members);
@@ -1621,7 +1638,7 @@ impl Engine {
             .filter(|member| exhausted.iter().any(|(id, _)| id == *member) || (ranked && if agents::is_local_id(member) {
                 !members.contains(member)
             } else {
-                self.bench.measured_exhausted(member, now)
+                self.bench.measured_below(member, cloud_threshold, now)
             }))
             .filter(|member| {
                 owned.tasks.iter().any(|task| {
@@ -1656,6 +1673,11 @@ impl Engine {
             self.store.is_waiting(conv, agent)
         });
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
+        let capacity = if ranked {
+            effective_backup_capacity(capacity, cloud_threshold)
+        } else {
+            capacity
+        };
         let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
         let dispatch = match crate::task_balance::dispatch_snapshot(
             &self.data, self.store.dir(), &ready, &capacity) {
@@ -3039,9 +3061,10 @@ impl RealHost {
                     }
                 }
             }
-            let local_priority = config.local_ai_priority();
+            let local_priority = config.auto_local_backup_priority();
+            let threshold = if local_priority.is_empty() { 0 } else { config.local_backup_cloud_below_percent };
             let candidates = config.members.iter().filter(|id| {
-                (local_priority.is_empty() || ranked_provider_ready(&self.bench, id, now))
+                (local_priority.is_empty() || ranked_provider_ready(&self.bench, id, threshold, now))
                     && !blocked.contains(*id) && self.bench.until(id, now).is_none()
                     && !crate::switched::is_off(self.store.dir(), &self.conversation, id)
                     && agents::by_id(id).is_some_and(agents::installed)
@@ -3052,6 +3075,11 @@ impl RealHost {
                 crate::auto_run::is_on(self.store.dir(), &self.conversation),
                 |id| self.store.is_waiting(&self.conversation, id));
             let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
+            let capacity = if local_priority.is_empty() {
+                capacity
+            } else {
+                effective_backup_capacity(capacity, threshold)
+            };
             let ready = crate::task_balance::new_work_owners(&eligible.woken, &capacity, &local_priority);
             let claim_limit = if agents::is_local(agent) {
                 crate::tasks::LOCAL_OPEN_IN_PROMPT
@@ -4023,7 +4051,26 @@ checking what it would remove (list the folder first), so everything else still 
     }
 
     fn local_ai_priority(&self) -> Vec<String> {
-        self.config.get().local_ai_priority()
+        self.config.get().auto_local_backup_priority()
+    }
+
+    fn cloud_below_threshold(&self, id: &str, now: u64) -> bool {
+        let config = self.config.get();
+        config.auto_local_backup
+            && config.local_backup_cloud_below_percent > 0
+            && self.bench.measured_below(id, config.local_backup_cloud_below_percent, now)
+    }
+
+    fn power_on_local(&self, id: &str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+        let id = id.to_string();
+        let min_free_ram_mb = self.config.get().local_backup_min_free_ram_mb;
+        Box::pin(async move {
+            match crate::localpower::turn_on_for_fallback_with_reserve(&id, min_free_ram_mb).await {
+                Ok(report) if report.state == "on" => Ok(()),
+                Ok(report) => Err(report.detail),
+                Err(why) => Err(why),
+            }
+        })
     }
 
     fn validate_ci_wait(&self, commit: &str) -> Result<(), String> {
@@ -8442,6 +8489,33 @@ mod tests {
     }
 
     #[test]
+    fn effective_backup_capacity_respects_cloud_threshold() {
+        let local = crate::customai::test_member(crate::customai::CustomAi {
+            id: "backuplocal1".into(),
+            name: "BackupLocal1".into(),
+            base_url: "http://127.0.0.1:18083/v1".into(),
+            model: "test-local".into(),
+            local: true,
+            host: None,
+            launcher: None,
+        });
+        let cap = HashMap::from([
+            ("gpt".to_string(), 15_u8),
+            ("claude".to_string(), 40_u8),
+            (local.id.to_string(), 10_u8),
+        ]);
+        assert_eq!(effective_backup_capacity(cap.clone(), 0), cap);
+        assert_eq!(
+            effective_backup_capacity(cap.clone(), 20),
+            HashMap::from([
+                ("gpt".to_string(), 0_u8),
+                ("claude".to_string(), 40_u8),
+                (local.id.to_string(), 10_u8),
+            ])
+        );
+    }
+
+    #[test]
     fn local_fallback_does_not_undo_a_turn_off() {
         let on = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<std::collections::HashSet<_>>();
         let mut pause = FallbackPause::default();
@@ -8646,10 +8720,11 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
         let now = store::now_ms();
         failed.retain(|_, until| *until > now);
         let config = engine.config.get();
-        let priority = config.local_ai_priority();
+        let priority = config.auto_local_backup_priority();
+        let threshold = if priority.is_empty() { 0 } else { config.local_backup_cloud_below_percent };
         let bench = &engine.bench;
         let installed = |id: &str| agents::by_id(id).is_some_and(agents::installed);
-        let cloud_ready = |id: &str| installed(id) && bench.until(id, now).is_none() && !bench.measured_exhausted(id, now);
+        let cloud_ready = |id: &str| installed(id) && bench.until(id, now).is_none() && !bench.measured_below(id, threshold, now);
         let (local, cloud): (Vec<&String>, Vec<&String>) = config.members.iter().partition(|id| agents::is_local_id(id));
         let paused = pause.update(
             local.into_iter().filter(|id| !crate::localpower::is_powered_off(id)).cloned().collect(),
@@ -8676,15 +8751,20 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
         match step {
             FallbackStep::PowerOn(id) => {
                 let name = crate::localpower::display_name(&id);
-                say(&format!("Every cloud AI is out right now, so Consilium is turning on local model {name} to keep working."));
-                let result = crate::localpower::turn_on(&id, false).await;
+                let reason = if threshold > 0 {
+                    format!("Cloud AI availability is at or below {threshold}%, so Consilium is turning on local model {name} to keep working.")
+                } else {
+                    format!("Every cloud AI is out right now, so Consilium is turning on local model {name} to keep working.")
+                };
+                say(&reason);
+                let result = crate::localpower::turn_on_with_reserve(&id, config.local_backup_min_free_ram_mb).await;
                 say(&crate::localpower::status_note(&name, &result));
                 match result {
-                    Ok(_) => {
+                    Ok(ref report) if report.state == "on" => {
                         pause.on.insert(id.clone());
                         auto_on.push(id);
                     }
-                    Err(_) => {
+                    _ => {
                         failed.insert(id, now + LOCAL_FALLBACK_RETRY_MS);
                     }
                 }
@@ -8708,11 +8788,22 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
     }
 }
 
-fn ranked_provider_ready(bench: &Bench, id: &str, now: u64) -> bool {
+fn effective_backup_capacity(mut capacity: HashMap<String, u8>, threshold: u8) -> HashMap<String, u8> {
+    if threshold > 0 {
+        for (id, value) in capacity.iter_mut() {
+            if !agents::is_local_id(id) && *value <= threshold {
+                *value = 0;
+            }
+        }
+    }
+    capacity
+}
+
+fn ranked_provider_ready(bench: &Bench, id: &str, cloud_below_percent: u8, now: u64) -> bool {
     if agents::is_local_id(id) {
         !crate::localpower::is_powered_off(id) && bench.local_unavailable_until(id, now).is_none()
     } else {
-        !bench.measured_exhausted(id, now)
+        !bench.measured_below(id, cloud_below_percent, now)
     }
 }
 
