@@ -142,6 +142,78 @@ async fn share_refresh(
     snapshot
 }
 
+/// Lower tiers only, so repeated exhaustion cannot cycle back to a depleted premium model.
+fn model_rank(kind: agents::Kind, model: &str) -> Option<usize> {
+    let model = model.to_ascii_lowercase();
+    let families: &[&str] = match kind {
+        agents::Kind::ClaudeCode => &["fable", "opus", "sonnet", "haiku"],
+        agents::Kind::Codex => &["astra", "sol", "terra", "luna"],
+        // Gemini currently reports shared group limits, so this ordering is only used if
+        // its CLI ever supplies distinct model and plan allowances.
+        agents::Kind::GeminiCli | agents::Kind::Antigravity => {
+            if model.contains("flash-lite") || model.contains("flash lite") { return Some(3); }
+            if model.contains("flash-low") || model.contains("flash (low)") { return Some(2); }
+            &["pro", "flash"]
+        }
+        _ => return None,
+    };
+    families.iter().position(|family| model.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == *family))
+}
+
+fn model_only_exhausted(usage: &UsageStatus) -> bool {
+    usage.overall.as_ref().is_some_and(|m| m.remaining_percent > 0)
+        && usage.model.as_ref().is_some_and(|m| !m.shared && m.remaining_percent == 0)
+}
+
+fn lower_models(kind: agents::Kind, current: &str, mut offered: Vec<agents::ModelChoice>) -> Vec<agents::ModelChoice> {
+    let Some(from) = model_rank(kind, current) else { return Vec::new() };
+    offered.retain(|m| model_rank(kind, &m.id).is_some_and(|rank| rank > from));
+    offered.sort_by_key(|m| model_rank(kind, &m.id));
+    offered
+}
+
+/// Verify allowance on each lower model before saving a switch. Do not treat an unknown
+/// model/plan reading, a shared exhausted plan, or elapsed reset time as available quota.
+pub(crate) async fn fallback_model(
+    config: &crate::config::Config,
+    agent: &agents::Agent,
+    expected: Option<&str>,
+    reading: &UsageStatus,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<(String, UsageStatus, String)> {
+    if !model_only_exhausted(reading) || cancel.is_cancelled() { return None; }
+    let previous = reading.model.as_ref()?.label.clone();
+    let kind = agents::effective_kind(agent);
+    let current = expected.unwrap_or(&previous);
+    if model_rank(kind, current).is_none() || model_rank(kind, current) != model_rank(kind, &previous) {
+        return None;
+    }
+    let offered = tokio::select! {
+        choices = agents::list_models(agent) => choices,
+        _ = cancel.cancelled() => return None,
+    };
+    for candidate in lower_models(kind, current, offered) {
+        let usage = tokio::select! {
+            usage = agents::usage_of(agent, Some(&candidate.id)) => usage,
+            _ = cancel.cancelled() => return None,
+        };
+        let Some(usage) = usage else { continue };
+        match usage.overall.as_ref().map(|m| m.remaining_percent) {
+            Some(0) => return None,
+            None => continue,
+            Some(_) => {}
+        }
+        if !usage.model.as_ref().is_some_and(|m| m.remaining_percent > 0
+            && model_rank(kind, &m.label) == model_rank(kind, &candidate.id)) { continue; }
+        if cancel.is_cancelled() || !config.set_model_if_current(agent.id, expected, &candidate.id).ok()? {
+            return None;
+        }
+        let note = format!("Model fallback: {} switched from {} to {} because its model-specific usage ran out. Your provider plan still has usage left.", agent.name, previous, candidate.name);
+        return Some((candidate.id, usage, note));
+    }
+    None
+}
+
 async fn sample(engine: &Engine, skip_if_fresh: bool) -> Snapshot {
     let before = load(&engine.data);
     if skip_if_fresh && now_ms().saturating_sub(before.at) < STALE_MS {
@@ -150,12 +222,32 @@ async fn sample(engine: &Engine, skip_if_fresh: bool) -> Snapshot {
     let last = engine.last_models();
     let mut tasks = tokio::task::JoinSet::new();
     for agent in agents::all().into_iter().filter(|a| engine.config.is_member(a.id)) {
-        let model = last.get(agent.id).cloned();
-        tasks.spawn(async move { (agent.id.to_string(), agents::usage_of(agent, model.as_deref()).await) });
+        let expected = engine.config.model(agent.id);
+        let model = expected.clone().or_else(|| last.get(agent.id).cloned());
+        let config = engine.config.clone();
+        tasks.spawn(async move {
+            let mut reading = agents::usage_of(agent, model.as_deref()).await;
+            let mut note = None;
+            if let Some(usage) = &reading {
+                if let Some((_, replacement, notification)) = fallback_model(
+                    &config, agent, expected.as_deref(), usage, &tokio_util::sync::CancellationToken::new(),
+                ).await {
+                    reading = Some(replacement);
+                    note = Some(notification);
+                }
+            }
+            (agent.id.to_string(), reading, note)
+        });
     }
     let mut snapshot = Snapshot { at: now_ms(), ..Snapshot::default() };
     while let Some(r) = tasks.join_next().await {
-        if let Ok((id, Some(usage))) = r {
+        if let Ok((id, Some(usage), note)) = r {
+            if let Some(note) = note {
+                engine.bench.clear(&id);
+                if let Some(chat) = engine.store.list().into_iter().next() {
+                    let _ = engine.note(&chat.id, &note);
+                }
+            }
             snapshot.agents.insert(id, usage);
         }
     }
@@ -554,6 +646,24 @@ mod capacity_tests {
             model: Some(meter(20, false)), resets_available: None,
         })]), ..Snapshot::default() }
     }
+    #[test]
+    fn fallback_uses_lower_tiers_only_and_never_shared_plan_exhaustion() {
+        let options = |ids: &[&str]| ids.iter().map(|id| agents::ModelChoice { id: (*id).into(), name: (*id).into() }).collect();
+        let ids = |choices: Vec<agents::ModelChoice>| choices.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(lower_models(agents::Kind::ClaudeCode, "Claude Fable 5.2", options(&["haiku", "sonnet", "fable", "opus"]))), ["opus", "sonnet", "haiku"]);
+        assert_eq!(ids(lower_models(agents::Kind::ClaudeCode, "opus", options(&["fable", "sonnet", "haiku"]))), ["sonnet", "haiku"]);
+        assert_eq!(ids(lower_models(agents::Kind::Codex, "gpt-6.3-astra", options(&["gpt-6.1-terra", "gpt-6.3-astra", "gpt-6.2-sol"]))), ["gpt-6.2-sol", "gpt-6.1-terra"]);
+        assert!(lower_models(agents::Kind::ClaudeCode, "haiku", options(&["fable", "opus"])).is_empty());
+        assert_eq!(ids(lower_models(agents::Kind::Antigravity, "gemini-3.8-pro", options(&["gemini-3.8-flash-low", "gemini-3.8-flash-high", "gemini-3.8-pro"]))), ["gemini-3.8-flash-high", "gemini-3.8-flash-low"]);
+        let mut reading = sample().agents.remove("gpt").unwrap();
+        reading.model.as_mut().unwrap().remaining_percent = 0;
+        assert!(model_only_exhausted(&reading));
+        reading.overall.as_mut().unwrap().remaining_percent = 0;
+        assert!(!model_only_exhausted(&reading));
+        reading.overall = None;
+        assert!(!model_only_exhausted(&reading));
+    }
+
     #[test]
     fn fresh_selected_model_and_plan_limits_both_apply() {
         let mut snapshot = sample();

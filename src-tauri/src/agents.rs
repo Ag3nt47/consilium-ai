@@ -564,7 +564,7 @@ fn codex_configured_model() -> Option<String> {
 }
 
 /// Codex exposes plan limits through its documented newline-delimited app-server protocol.
-async fn codex_usage(path: &Path) -> Option<UsageStatus> {
+async fn codex_usage(path: &Path, selected_model: Option<&str>) -> Option<UsageStatus> {
     let _lease = crate::cli_updates::try_shared().ok()?;
     let mut cmd = command(path);
     cmd.args(["app-server"]).stdin(Stdio::piped()).stderr(Stdio::null());
@@ -599,7 +599,8 @@ async fn codex_usage(path: &Path) -> Option<UsageStatus> {
             }
         }
         let limits = limits?;
-        codex_usage_from(&limits, &models.unwrap_or_default(), codex_configured_model().as_deref())
+        let configured = selected_model.map(str::to_string).or_else(codex_configured_model);
+        codex_usage_from(&limits, &models.unwrap_or_default(), configured.as_deref())
     };
     let result = tokio::time::timeout(PROBE_TIMEOUT, exchange).await.ok().flatten();
     // `kill` also waits for the process to exit, so repeated refreshes cannot leave app-server
@@ -635,7 +636,11 @@ fn claude_usage_from_output(output: &str, model: Option<String>) -> Option<Usage
                         other => other.replace('_', " "),
                     };
                     overall.extend(window_from_used(label, used, resets));
-                } else if row["is_active"].as_bool() == Some(true) {
+                } else if model.as_deref().map_or_else(
+                    || row["is_active"].as_bool() == Some(true),
+                    |selected| row["scope"]["model"]["display_name"].as_str()
+                        .is_some_and(|name| claude_family(name) == claude_family(selected)),
+                ) {
                     // A model's own limit counts only for the model currently selected.
                     active = row["scope"]["model"]["display_name"].as_str().map(str::to_string);
                     let label = if kind.starts_with("weekly") { "Weekly limit".to_string() } else { kind.replace('_', " ") };
@@ -658,6 +663,12 @@ fn claude_usage_from_output(output: &str, model: Option<String>) -> Option<Usage
         }
     }
     None
+}
+
+/// Match Claude's aliases and versioned display names to the same usage family.
+fn claude_family(model: &str) -> String {
+    model.trim().to_ascii_lowercase().trim_start_matches("claude-").trim_start_matches("claude ")
+        .split([' ', '-', '[']).next().unwrap_or_default().to_string()
 }
 
 /// The model chosen in Claude Code's settings, if any.
@@ -686,7 +697,7 @@ async fn claude_usage(path: &Path, last_model: Option<&str>) -> Option<UsageStat
         request,
     )
     .await?;
-    let model = claude_configured_model().or_else(|| last_model.map(model_name));
+    let model = last_model.map(model_name).or_else(claude_configured_model);
     claude_usage_from_output(&output, model)
 }
 
@@ -720,7 +731,7 @@ fn antigravity_usage_from_output(output: &str) -> Option<UsageStatus> {
 
 async fn usage(path: &Path, kind: Kind, last_model: Option<&str>) -> Option<UsageStatus> {
     match kind {
-        Kind::Codex => codex_usage(path).await,
+        Kind::Codex => codex_usage(path, last_model).await,
         Kind::ClaudeCode => claude_usage(path, last_model).await,
         Kind::Antigravity => {
             let output = probe(path, &["-p", "/usage", "--output-format", "json"]).await?;
@@ -1188,22 +1199,99 @@ pub struct ModelChoice {
     pub name: String,
 }
 
-/// The models an AI's CLI offers, for the picker. Empty means only the CLI's default is known
-/// (API agents, the Gemini CLI, and Codex until its `model/list` is wired in).
+/// The models an AI's CLI offers, for the picker. Empty means only the CLI's default is known.
 pub async fn list_models(agent: &Agent) -> Vec<ModelChoice> {
     if provider_of(agent).is_some() {
         return Vec::new();
     }
     match effective_kind(agent) {
-        Kind::ClaudeCode => [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
-            .map(|(id, name)| ModelChoice { id: id.into(), name: name.into() })
-            .to_vec(),
+        Kind::Codex => {
+            let offered = match find(Kind::Codex) {
+                Some(path) => codex_model_choices(&path).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            codex_picker_choices(offered)
+        }
+        Kind::ClaudeCode => claude_model_choices(),
         Kind::Antigravity => match find(Kind::Antigravity) {
             Some(path) => parse_agy_models(&probe(&path, &["models"]).await.unwrap_or_default()),
             None => Vec::new(),
         },
         _ => Vec::new(),
     }
+}
+
+fn claude_model_choices() -> Vec<ModelChoice> {
+    [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+        .map(|(id, name)| ModelChoice { id: id.into(), name: name.into() })
+        .to_vec()
+}
+
+fn codex_picker_choices(mut choices: Vec<ModelChoice>) -> Vec<ModelChoice> {
+    // Older or unavailable catalogs must not make an explicit model override impossible.
+    // This is not an entitlement claim; the installed CLI and signed-in account decide access.
+    if !choices.iter().any(|m| m.id == "gpt-6.3-astra") {
+        choices.insert(0, ModelChoice {
+            id: "gpt-6.3-astra".into(),
+            name: "GPT-6.3 Astra (requires access)".into(),
+        });
+    }
+    choices
+}
+
+fn append_codex_models(reply: &serde_json::Value, choices: &mut Vec<ModelChoice>) -> Option<()> {
+    for row in reply["result"]["data"].as_array()? {
+        if row["hidden"].as_bool() == Some(true) { continue; }
+        let Some(id) = row["model"].as_str().or_else(|| row["id"].as_str()) else { continue };
+        if id.is_empty() || id.starts_with('-') || id.chars().any(char::is_whitespace)
+            || choices.iter().any(|m| m.id == id) { continue; }
+        let name = row["displayName"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(id);
+        choices.push(ModelChoice { id: id.into(), name: name.into() });
+    }
+    Some(())
+}
+
+/// Read the installed Codex CLI's model catalog without prompting a model or spending usage.
+async fn codex_model_choices(path: &Path) -> Option<Vec<ModelChoice>> {
+    let _lease = crate::cli_updates::try_shared().ok()?;
+    let mut cmd = command(path);
+    cmd.args(["app-server"]).stdin(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let exchange = async {
+        stdin.write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"consilium\",\"version\":\"0.1.0\"}}}\n").await.ok()?;
+        loop {
+            let line = lines.next_line().await.ok()??;
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if v["id"].as_i64() == Some(1) {
+                v.get("result")?;
+                break;
+            }
+        }
+        stdin.write_all(b"{\"method\":\"initialized\"}\n").await.ok()?;
+        let mut choices = Vec::new();
+        let mut cursor: Option<String> = None;
+        for id in 2..=21 {
+            let mut params = serde_json::json!({ "includeHidden": false });
+            if let Some(cursor) = &cursor { params["cursor"] = serde_json::json!(cursor); }
+            let request = serde_json::json!({ "id": id, "method": "model/list", "params": params });
+            stdin.write_all(format!("{request}\n").as_bytes()).await.ok()?;
+            let reply = loop {
+                let line = lines.next_line().await.ok()??;
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                if v["id"].as_i64() == Some(id) { break v; }
+            };
+            append_codex_models(&reply, &mut choices)?;
+            let next = reply["result"]["nextCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            if next.is_none() || next == cursor { break; }
+            cursor = next;
+        }
+        Some(choices)
+    };
+    let result = tokio::time::timeout(PROBE_TIMEOUT, exchange).await.ok().flatten();
+    let _ = child.kill().await;
+    result
 }
 
 /// `agy models` prints a status line, then `id<TAB>name` for every model it serves, including
@@ -3777,6 +3865,24 @@ mod plan_tests {
     }
 
     #[test]
+    fn council_model_choices_include_fable_and_codex_catalog() {
+        assert_eq!(claude_model_choices().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["fable", "opus", "sonnet", "haiku"]);
+        let reply = serde_json::json!({"result":{"data":[
+            {"id":"internal", "model":"gpt-6.3-astra", "displayName":"GPT-6.3 Astra"},
+            {"id":"gpt-6.2-sol", "displayName":"GPT-6.2 Sol"},
+            {"model":"gpt-6.3-astra"},
+            {"model":"hidden-model", "hidden":true},
+            {"model":"--bad"}
+        ]}});
+        let mut choices = Vec::new();
+        append_codex_models(&reply, &mut choices).unwrap();
+        assert_eq!(codex_picker_choices(choices).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        assert_eq!(codex_picker_choices(vec![])[0].id, "gpt-6.3-astra");
+    }
+
+    #[test]
     fn codex_usage_reports_unused_reset_credits() {
         let models: serde_json::Value = serde_json::from_str(r#"{"id":3,"result":{"data":[]}}"#).unwrap();
         let with = |credits: &str| -> serde_json::Value {
@@ -4745,6 +4851,21 @@ not json"#;
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[tokio::test]
+    async fn codex_catalog_reads_multiple_pages_and_passes_the_model_slug() {
+        let path = fake(r#"read -r init
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r first
+printf '%s\n' '{"method":"notice"}' '{"id":2,"result":{"data":[{"id":"internal","model":"gpt-6.3-astra","displayName":"GPT-6.3 Astra"}],"nextCursor":"page2"}}'
+read -r second
+case "$second" in *page2*) printf '%s\n' '{"id":3,"result":{"data":[{"model":"gpt-6.2-sol"}],"nextCursor":null}}';; esac
+"#);
+        let choices = codex_model_choices(&path).await.expect("catalog");
+        assert_eq!(choices.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn agy_model_list_keeps_only_gemini_models() {
         let out = "Fetching available models...\ngemini-3.8-flash-high\tGemini 3.8 Flash (High)\nclaude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n";

@@ -3257,8 +3257,7 @@ impl council::Host for RealHost {
         // to the AI and in any denial, rather than letting a higher setting fail silently.
         let lowered_from = (workspace.is_none() && configured_access != Access::Chat).then_some(configured_access);
         let review_lowered_from = (reviewing && workspace.is_some() && configured_access != access).then_some(configured_access);
-        // The model chosen in this AI's council box (#29), read fresh like the folder.
-        let chosen_model = settings.models.get(agent.id).cloned();
+        // The model choice is read after admission, immediately before dispatch.
         // Keep project notes and shared memory compact for local models' smaller context windows.
         let local = agents::is_local(agent);
         let notes = workspace.as_deref().and_then(|w| memory::project_notes(std::path::Path::new(w), local));
@@ -3650,21 +3649,51 @@ checking what it would remove (list the folder first), so everything else still 
             // A cloud AI's turn is timed for the scorecard, when the person has that log on. A
             // local model's turn is timed by its work log instead.
             let cloud_turn = (!local && settings.cloud_turn_log).then(crate::cloud_turn_log::Clock::start);
-            let reply = work_log.ask(system_chars + transcript.chars().count(), crate::draft::shown(draft.clone(), agents::run_with_files_observed(
-                agent,
-                access,
-                ws_path.as_deref(),
-                &system,
-                &transcript,
-                &files,
-                &cancel,
-                Some(activity.clone()),
-                elevated_commands.clone(),
-                chosen_model.as_deref(),
-                local_window,
-            )))
-            .await
-            .map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
+            // A model can reach its own limit between background usage samples. Keep the same
+            // turn and access, but only retry after a fresh provider reading confirms the limit.
+            let mut chosen_model = workload_host.config.model(agent.id);
+            let mut retry_context = transcript.clone();
+            let mut attempts = 0;
+            let reply = loop {
+                let result = work_log.ask(system_chars + retry_context.chars().count(), crate::draft::shown(draft.clone(), agents::run_with_files_observed(
+                    agent,
+                    access,
+                    ws_path.as_deref(),
+                    &system,
+                    &retry_context,
+                    &files,
+                    &cancel,
+                    Some(activity.clone()),
+                    elevated_commands.clone(),
+                    chosen_model.as_deref(),
+                    local_window,
+                )))
+                .await;
+                let Err(error) = &result else { break result };
+                if attempts >= 3 || cancel.is_cancelled()
+                    || local
+                    || agents::is_codex_policy_block(error)
+                    || crate::bench::usage_limit(error, store::now_ms()).is_none() {
+                    break result;
+                }
+                let reading = tokio::select! {
+                    reading = agents::usage_of(agent, chosen_model.as_deref()) => reading,
+                    _ = cancel.cancelled() => return Err("stopped".into()),
+                };
+                let Some(reading) = reading else { break result };
+                let Some((next, _, notice)) = crate::usage::fallback_model(
+                    &workload_host.config, agent, chosen_model.as_deref(), &reading, &cancel,
+                ).await else { break result };
+                chosen_model = Some(next);
+                attempts += 1;
+                workload_host.bench.clear(agent.id);
+                if let Ok(event) = workload_host.store.append(&workload_host.conversation, council::CONSILIUM, "system", vec![], &notice) {
+                    workload_host.ui.event(&event);
+                }
+                // Native CLI tools may have completed work before the rate-limit response.
+                // Carry that fact into the replacement model instead of blindly replaying actions.
+                retry_context.push_str("\n\n[Consilium] The previous model ran out of model-specific usage partway through this turn. Continue the original request from the current state. Inspect existing work before acting; do not repeat completed edits, commands, or other side effects.");
+            }.map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
             // An AI that asked how a feature works, or to read older messages again, is answered,
             // and writes its message now. If that fails, what it said besides asking stands.
             let without_asking = |text: &str| crate::recall::without_asking(&crate::guides::without_asking(text));

@@ -3515,6 +3515,10 @@ export default function App() {
       if (e.kind === "message" && e.sender !== "human") pollStaged();
       // A note from Consilium (an AI ran out of usage, or is back, or council on/off changed) changes the AIs' status.
       if (e.sender === "consilium") {
+        if (e.kind === "system" && e.text.startsWith("Model fallback:")) {
+          setToast(e.text);
+          setTimeout(() => setToast((current) => current === e.text ? null : current), 8000);
+        }
         refreshAgents();
         if (currentRef.current) api.switchedOff(currentRef.current).then(setOffHere).catch(() => setOffHere([]));
       }
@@ -4182,7 +4186,8 @@ export default function App() {
       setOpenModelPicker(id);
       setOpenAccessPicker(null);
       setPickerAnchorRect(el.getBoundingClientRect());
-      if (!modelChoices[id]) {
+      // Refresh after a CLI update, account change or a failed/empty catalog read.
+      if (!loadingModels[id]) {
         setLoadingModels((prev) => ({ ...prev, [id]: true }));
         api.listModels(id)
           .then((choices) => setModelChoices((prev) => ({ ...prev, [id]: choices })))
@@ -4232,7 +4237,9 @@ export default function App() {
         setPickerAnchorRect(null);
       }
     }
-    function handleScrollOrResize() {
+    function handleScrollOrResize(e: Event) {
+      // A live Codex catalog can overflow the model menu; scrolling its choices must not close it.
+      if (e.type === "scroll" && e.target instanceof Element && e.target.closest(".picker-popover")) return;
       setOpenModelPicker(null);
       setOpenAccessPicker(null);
       setPickerAnchorRect(null);
@@ -5944,7 +5951,7 @@ export default function App() {
                           left: pickerAnchorRect.right + 8 + 240 <= window.innerWidth
                             ? pickerAnchorRect.right + 8
                             : Math.max(10, pickerAnchorRect.left - 240),
-                          top: Math.max(10, Math.min(pickerAnchorRect.top - 10, window.innerHeight - 280)),
+                          top: Math.max(10, Math.min(pickerAnchorRect.top - 10, window.innerHeight - Math.min(460, window.innerHeight - 20) - 10)),
                           zIndex: 1000,
                           background: "var(--panel, #1e1e24)",
                           border: "1px solid var(--border, #333)",
@@ -5953,6 +5960,8 @@ export default function App() {
                           padding: "8px",
                           minWidth: "180px",
                           maxWidth: "240px",
+                          maxHeight: "min(460px, calc(100vh - 20px))",
+                          overflowY: "auto",
                           display: "flex",
                           flexDirection: "column",
                           gap: "4px",
@@ -5969,6 +5978,7 @@ export default function App() {
                           style={{
                             display: "flex",
                             alignItems: "center",
+                                flexShrink: 0,
                             justifyContent: "space-between",
                             padding: "4px 6px",
                             borderRadius: "4px",
@@ -5995,6 +6005,7 @@ export default function App() {
                               style={{
                                 display: "flex",
                                 alignItems: "center",
+                                flexShrink: 0,
                                 justifyContent: "space-between",
                                 padding: "4px 6px",
                                 borderRadius: "4px",

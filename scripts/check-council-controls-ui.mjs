@@ -43,6 +43,10 @@ const agents = ids.map((id, index) => ({...sample, id, name:names[index], compan
 }));
 window.fixture = {count, ids, settings:[], commands:[], on:false, failEnable:false, forecastCalls:0};
 demoApi.agents = async () => agents;
+demoApi.listModels = async (id) => id === "gpt"
+  ? [{id:"gpt-6.3-astra",name:"GPT-6.3 Astra"},{id:"gpt-6.2-sol",name:"GPT-6.2 Sol"}]
+  : id === "claude" ? [{id:"fable",name:"Fable"},{id:"opus",name:"Opus"},{id:"sonnet",name:"Sonnet"},{id:"haiku",name:"Haiku"}] : [];
+demoApi.setModel = async (id, model) => { agents.find(agent => agent.id === id).model = model; };
 demoApi.usage = async () => Object.fromEntries(agents.map(agent => [agent.id, agent.usage]));
 demoApi.getCouncil = async () => ({members:ids,access:{},default_workspace:"/projects",default_access:"edit",auto_run_commands:false,auto_continue:autoContinue});
 demoApi.load = async () => [];
@@ -590,6 +594,22 @@ try {
     await key("Escape", 27);
     await until("!document.querySelector('.council-control-panel')");
     return { activatedWithEnterAndSpace: true, focusReturned: true, pickerDismissedFirst: true };
+  });
+
+  await check("select-current-codex-and-claude-models", async () => {
+    for (const [id, label, model] of [["gpt", "GPT-6.3 Astra", "gpt-6.3-astra"], ["claude", "Fable", "fable"]]) {
+      await move(await center(".agent-" + id + " .dot"));
+      await until("document.querySelector('.council-control-panel')");
+      await click(".council-control-action.model-picker-btn");
+      await until("Array.from(document.querySelectorAll('.model-popover .picker-option')).some(b => b.textContent.includes(" + literal(label) + "))");
+      await evaluate("Array.from(document.querySelectorAll('.model-popover .picker-option')).find(b => b.textContent.includes(" + literal(label) + ")).click()");
+      await until("!document.querySelector('.model-popover')");
+      await until("document.querySelector('.council-control-action.model-picker-btn')?.textContent.includes(" + literal(model) + ")");
+      await key("Escape", 27);
+      await move({x:970,y:40});
+      await until("!document.querySelector('.council-control-panel')");
+    }
+    return { codex: "gpt-6.3-astra", claude: "fable" };
   });
 
   await check("escape-returns-focus-after-tabbing-into-a-hovered-council-panel", async () => {

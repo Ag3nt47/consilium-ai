@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2
+
+- **Council model settings:** ChatGPT now discovers selectable models from the installed Codex CLI, including GPT-6.3 Astra when available; Claude includes Fable. If Astra is missing from the catalog, an explicit override is available, subject to CLI/account access. Model lists refresh when reopened and long lists scroll.
+- **Model quota fallback:** When the provider reports that the selected model alone is exhausted, Consilium checks lower tiers for usable allowance, saves the first eligible choice, and announces the switch in the chat and an app notification. Claude descends Fable → Opus → Sonnet → Haiku; ChatGPT descends Astra → Sol → Terra → Luna. A confirmed model-specific failure during a turn can retry on a lower model. Shared or unknown quotas (including Gemini's current shared group limits and API providers that do not report separate usage) retain existing council stand-in behavior; no independent quota is assumed.
+
 ## 0.5.1
 
 - **A night-shift job goes on when the cloud AIs run out.** A local AI takes the job over in the same copy, with what is already done. A local model you ranked under local AI preferences is switched on for it if it is off.

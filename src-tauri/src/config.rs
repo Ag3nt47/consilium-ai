@@ -281,6 +281,19 @@ impl Config {
         Ok(next)
     }
 
+    /// A quota fallback must not overwrite a model the user changed during the usage probe.
+    pub(crate) fn set_model_if_current(&self, agent: &str, expected: Option<&str>, model: &str) -> Result<bool, String> {
+        let mut c = self.current();
+        if c.models.get(agent).map(String::as_str) != expected || !c.members.iter().any(|id| id == agent) {
+            return Ok(false);
+        }
+        let mut next = c.clone();
+        next.models.insert(agent.into(), model.into());
+        self.save(&next)?;
+        *c = next;
+        Ok(true)
+    }
+
     /// Sets the council-wide default and clears per-AI settings, so every AI uses it.
     pub fn set_default_access(&self, access: Access) -> Result<Council, String> {
         let mut c = self.current();
