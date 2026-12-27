@@ -278,7 +278,10 @@ pub(crate) fn replace_unknown_command_refs(text: &str, events: &[Event]) -> Opti
         events.iter().any(|event| {
             let original = event.source_event.as_deref().and_then(|source| source.rsplit('/').next());
             (matches(&event.id) || original.is_some_and(matches))
-                && runcmd::fenced_blocks(&event.text).into_iter().nth(index).is_some()
+                && runcmd::fenced_blocks(&event.text)
+                    .into_iter()
+                    .nth(index)
+                    .is_some_and(|block| runcmd::closed_shell_box(&block))
         })
     };
     let mut out = String::with_capacity(text.len());
@@ -1965,7 +1968,14 @@ mod tests {
         let boxed = format!("Run this:\n{fence}powershell\nGet-Date\n{fence}");
         let mut copied = ev("local-copy", "claude", &boxed);
         copied.source_event = Some("ev:node/689fd4d5-8d27-462d-80dc-752f1bcf8f94".into());
-        let events = [ev("40e57c2a-1111-4222-8333-444455556666", "claude", &boxed), copied];
+        let prose = format!("An example:\n{fence}text\nnot a command\n{fence}");
+        let unfinished = format!("Run this:\n{fence}bash\necho unfinished");
+        let events = [
+            ev("40e57c2a-1111-4222-8333-444455556666", "claude", &boxed),
+            copied,
+            ev("prose-ref", "claude", &prose),
+            ev("unfinished-ref", "claude", &unfinished),
+        ];
         for real in [
             "(command ref 40e57c2a-1111-4222-8333-444455556666#0)",
             "command ref 40e57c2a#0",
@@ -1974,7 +1984,13 @@ mod tests {
         ] {
             assert_eq!(replace_unknown_command_refs(real, &events), None, "{real}");
         }
-        for invented in ["(command ref 12345678#0)", "(command ref 40e57c2a#3)", "(command ref 40e5#0)"] {
+        for invented in [
+            "(command ref 12345678#0)",
+            "(command ref 40e57c2a#3)",
+            "(command ref 40e5#0)",
+            "(command ref prose-ref#0)",
+            "(command ref unfinished-ref#0)",
+        ] {
             assert_eq!(
                 replace_unknown_command_refs(invented, &events),
                 Some(("(unknown command reference)".into(), 1)),
