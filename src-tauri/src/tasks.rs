@@ -791,10 +791,29 @@ pub(crate) fn reassign_with_capacity(
             descriptions.push(describe(task, &change.from, &change.to));
         }
 
-        // Unrelated progress must not change an outstanding publication.
-        // A corrected display number requires a corrected receipt.
+        // A legacy receipt uses its original text as its journal identity.
+        // Check that identity under the board lock before changing the text.
+        // A journal read failure must leave both receipt and board untouched.
         if renumbered {
-            pending.note = summary(&preview, &descriptions);
+            let published_legacy = if pending.receipt_id.is_none() {
+                let original = pending.publication_key();
+                let store = crate::store::Store::new(conversations.to_path_buf())
+                    .map_err(|error| error.to_string())?;
+                store
+                    .load(conversation)?
+                    .iter()
+                    .any(|event| original.matches_event(conversation, event))
+            } else {
+                false
+            };
+            if !published_legacy {
+                // Give an unpublished legacy transfer its own durable identity
+                // before replacing the old display numbers in its summary.
+                pending
+                    .receipt_id
+                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                pending.note = summary(&preview, &descriptions);
+            }
             save_pending_reassignment(conversations, conversation, &pending)?;
         }
         if preview != stored.board {
@@ -2696,6 +2715,60 @@ mod tests {
             assert_eq!(retry.event.text, first.event.text);
             assert_eq!(load_dispatch_snapshot(&d).unwrap(), advanced);
             std::fs::remove_dir_all(d).unwrap();
+        }
+
+        fn check_legacy_renumber_recovery(published: bool) {
+            let (d, store, c, mut pending) = fixture();
+            pending.receipt_id = None;
+            pending.changes[0].task = 1;
+            pending.note = "Tasks: original transfer of #1".into();
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+
+            let original = published.then(|| {
+                store
+                    .append_note_about(&c, crate::council::CONSILIUM, &pending.note, vec![])
+                    .unwrap()
+            });
+            let before = events(&store, &c).len();
+
+            reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+            let recovered = load_pending_reassignment(&d, &c).unwrap().unwrap();
+            assert_eq!(recovered.changes[0].task, 2);
+            let key = recovered.publication_key();
+
+            let first = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            if let Some(old) = original {
+                assert!(!first.appended);
+                assert_eq!(first.event.id, old.id);
+                assert_eq!(first.event.text, old.text);
+            } else {
+                assert!(recovered.receipt_id.is_some());
+                assert!(first.appended);
+                assert!(key.matches_event(&c, &first.event));
+                assert!(first.event.text.contains("#2"), "{}", first.event.text);
+            }
+
+            let reopened = Store::new(d.clone()).unwrap();
+            let retry_key = reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+            assert_eq!(retry_key, key);
+            let replay = retry_key.publish_reassignment(&reopened, &c).unwrap().unwrap();
+            assert!(!replay.appended);
+            assert_eq!(replay.event.id, first.event.id);
+            assert_eq!(
+                events(&store, &c).len(),
+                before + if published { 0 } else { 1 }
+            );
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn legacy_renumber_preserves_published_event() {
+            check_legacy_renumber_recovery(true);
+        }
+
+        #[test]
+        fn legacy_renumber_publishes_current_number_once() {
+            check_legacy_renumber_recovery(false);
         }
 
         #[test]
