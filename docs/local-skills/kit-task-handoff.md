@@ -36,11 +36,18 @@ any remaining blocker. Respect the project's tests, review and release requireme
 # Leave a checkpoint
 
 When handing off unfinished work you own, replace 123 with its actual number.
-Use plain text outside code fences. Omit unknown fields. Use each label once,
+Copy the exact `Handoff binding #123` supplied for your current task reservation into
+`Task binding:`. This opaque binding distinguishes tasks whose display numbers change
+after linked computers reconcile their boards. Never guess or reuse a binding from
+another task. If no binding was supplied, leave a human-readable checkpoint with no
+automatic attachment.
+
+Use unindented plain text outside code fences. Omit unknown fields. Use each label once,
 with at most 300 characters per line of content. Keep commands whole.
 Leave out credentials, private paths, conversation logs and unrelated tasks.
 
     HANDOFF #123
+    Task binding: copy-the-current-granted-binding-here
     Workspace: Selected project
     Branch: example-branch
     Changed files: src/example.ts
@@ -52,5 +59,7 @@ Leave out credentials, private paths, conversation logs and unrelated tasks.
     Blocker: Windows check pending
     END HANDOFF
 
-Automatic reassignment checks the most recent 256 events in this chat. The board
-holds a reference. The next owner needs the original synced message for details.
+Automatic reassignment checks the most recent 256 events in this chat. The number,
+current previous owner and exact stable task binding must all match. Missing or
+changed display numbers are left for human review. The board holds a reference,
+and the next owner needs the original synced message for details.

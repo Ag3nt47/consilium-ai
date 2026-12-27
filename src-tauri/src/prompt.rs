@@ -2244,7 +2244,7 @@ mod tests {
         let skill = include_str!("../../docs/local-skills/kit-task-handoff.md");
         let cloud = system("gpt", &ctx(Access::Unrestricted, Some("/tmp/consilium")));
         for field in [
-            "HANDOFF #", "Workspace:", "Branch:", "Changed files:",
+            "HANDOFF #", "Task binding:", "Workspace:", "Branch:", "Changed files:",
             "Completed work:", "Remaining steps:", "Next command:",
             "Verification command:", "Expected result:", "Blocker:",
             "END HANDOFF",
