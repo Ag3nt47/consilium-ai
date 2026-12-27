@@ -1197,6 +1197,7 @@ fn model_memory(
     (identity, additional)
 }
 
+#[cfg(test)]
 fn shared_memory_plan(
     model: &str, on_models: &[String], tags: &[crate::ollama::OllamaTagModel], loaded: &[crate::ollama::OllamaTagModel], default_need: u64,
 ) -> (u64, u64) {
