@@ -20,9 +20,47 @@ pub struct Claim {
 /// Dropping the last owner releases the OS lock, including on cancellation,
 /// failed launches and process termination. The next admission removes stale files.
 #[derive(Debug)]
+struct LockGuard {
+    file: Option<File>,
+    creator_pid: u32,
+}
+
+impl LockGuard {
+    fn new(file: File) -> Self {
+        Self {
+            file: Some(file),
+            creator_pid: std::process::id(),
+        }
+    }
+
+    fn release_with(&mut self, unlock: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let result = if self.creator_pid == std::process::id() {
+            unlock(&file)
+        } else {
+            // A forked child owns its descriptor, not its parent's shared lease.
+            Ok(())
+        };
+        drop(file);
+        result
+    }
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        // A parallel fork can retain the descriptor until exec, even with CLOEXEC.
+        // End this lease explicitly; closing only our descriptor need not release it.
+        // If unlocking fails, close our handle anyway and leave exclusion fail-closed.
+        let _ = self.release_with(File::unlock);
+    }
+}
+
+#[derive(Debug)]
 pub struct Lease {
     claims: Vec<Claim>,
-    _file: File,
+    _guard: LockGuard,
 }
 
 impl Lease {
@@ -97,6 +135,7 @@ pub fn reserve(
     if !locked(&gate)? {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
+    let _gate = LockGuard::new(gate);
 
     let mut active = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -116,8 +155,9 @@ pub fn reserve(
             Err(error) => return Err(error),
         };
         if locked(&file)? {
+            let stale = LockGuard::new(file);
             fs::remove_file(&record)?;
-            drop(file);
+            drop(stale);
             fs::remove_file(&lock_path)?;
         } else {
             active.extend(decode(&fs::read_to_string(&record)?)?);
@@ -151,6 +191,7 @@ pub fn reserve(
     if !locked(&file)? {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
+    let guard = LockGuard::new(file);
     let mut record = OpenOptions::new().create_new(true)
         .write(true).open(dir.join(format!("{name}.record")))?;
     record.write_all(b"reservation-v1\n")?;
@@ -159,7 +200,7 @@ pub fn reserve(
             claim.provider, claim.effort)?;
     }
     record.flush()?;
-    Ok(Some(Lease { claims, _file: file }))
+    Ok(Some(Lease { claims, _guard: guard }))
 }
 
 #[cfg(test)]
@@ -278,5 +319,168 @@ mod tests {
         let error = reserve(&dir.0, |_| Ok(vec![claim(Some("task"), 1)]))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    /// A process started by another test can briefly hold a copy of a lock whose explicit
+    /// unlock failed, so this retries. An unclosed handle still fails at the deadline.
+    fn assert_lease_released(dir: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(next) = take(dir, "task").unwrap() {
+                drop(next);
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the released lease is still held"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_unlock_error_still_closes_the_owned_handle() {
+        let dir = Temp::new();
+        let mut lease = take(&dir.0, "task").unwrap().unwrap();
+        let result = lease._guard.release_with(|file| {
+            assert!(file.metadata().is_ok(), "unlock precedes descriptor closure");
+            Err(io::Error::other("injected unlock failure"))
+        });
+        assert!(result.is_err());
+        assert!(lease._guard.file.is_none());
+        drop(lease);
+        assert_lease_released(&dir.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unlock_error_keeps_an_inherited_lease_fail_closed() {
+        let dir = Temp::new();
+        let mut lease = take(&dir.0, "task").unwrap().unwrap();
+        let inherited = lease._guard.file.as_ref().unwrap().try_clone().unwrap();
+        assert!(lease
+            ._guard
+            .release_with(|_| Err(io::Error::other("injected unlock failure")))
+            .is_err());
+        drop(lease);
+        assert!(
+            take(&dir.0, "task").unwrap().is_none(),
+            "a failed unlock must not bypass a still-inherited lock"
+        );
+        drop(inherited);
+        assert_lease_released(&dir.0);
+    }
+
+    #[cfg(unix)]
+    fn assert_forked_lease_lifetime(drop_in_child: bool) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::time::{Duration, Instant};
+
+        fn pipe() -> (OwnedFd, OwnedFd) {
+            let mut descriptors = [0; 2];
+            assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+            unsafe {
+                (
+                    OwnedFd::from_raw_fd(descriptors[0]),
+                    OwnedFd::from_raw_fd(descriptors[1]),
+                )
+            }
+        }
+
+        struct Child {
+            pid: libc::pid_t,
+            release: Option<OwnedFd>,
+        }
+        impl Drop for Child {
+            fn drop(&mut self) {
+                drop(self.release.take());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut status = 0;
+                loop {
+                    let state = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+                    if state == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if state != 0 {
+                        return;
+                    }
+                    if Instant::now() >= deadline {
+                        unsafe {
+                            libc::kill(self.pid, libc::SIGKILL);
+                            while libc::waitpid(self.pid, &mut status, 0) == -1
+                                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                            {}
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        let dir = Temp::new();
+        let lease = take(&dir.0, "task").unwrap().unwrap();
+        let (ready_read, ready_write) = pipe();
+        let (release_read, release_write) = pipe();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
+        if pid == 0 {
+            if drop_in_child {
+                // Only drop the OS lock guard; avoid heap deallocation after fork().
+                drop(lease._guard);
+            }
+            unsafe {
+                libc::close(ready_read.as_raw_fd());
+                libc::close(release_write.as_raw_fd());
+                let mut byte = 1_u8;
+                libc::write(ready_write.as_raw_fd(), (&byte as *const u8).cast(), 1);
+                libc::read(release_read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        let child = Child {
+            pid,
+            release: Some(release_write),
+        };
+        drop(ready_write);
+        drop(release_read);
+        let mut ready = libc::pollfd {
+            fd: ready_read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 2000) }, 1);
+        let mut byte = 0_u8;
+        assert_eq!(
+            unsafe { libc::read(ready_read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) },
+            1
+        );
+        assert_eq!(byte, 1);
+        assert!(
+            take(&dir.0, "task").unwrap().is_none(),
+            "dropping an inherited lease must not unlock the parent's live lease"
+        );
+        drop(lease);
+        let next = take(&dir.0, "task")
+            .unwrap()
+            .expect("the parent's lease ends while its forked descriptor remains open");
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }, 0);
+        drop(child);
+        assert!(take(&dir.0, "task").unwrap().is_none());
+        drop(next);
+        assert!(take(&dir.0, "task").unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_cannot_extend_the_parent_lease() {
+        assert_forked_lease_lifetime(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_forked_lease_cannot_release_the_parent_lease() {
+        assert_forked_lease_lifetime(true);
     }
 }
