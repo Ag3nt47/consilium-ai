@@ -3629,7 +3629,16 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
         Access::Chat | Access::Own => None,
         Access::Read => Some(vec!["read_file(*)"]),
         Access::Edit => Some(vec!["read_file(*)", "edit_file(*)", "write_file(*)"]),
-        Access::Unrestricted => Some(vec!["read_file(*)", "write_file(*)", "edit_file(*)", "run_command(*)"]),
+        // Antigravity 1.6.4 reports and authorizes its shell tool as `command`; older releases
+        // used `run_command`. Keep both spellings so an automatic CLI update cannot silently
+        // take shell access away from an otherwise unrestricted council member.
+        Access::Unrestricted => Some(vec![
+            "read_file(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "run_command(*)",
+            "command(*)",
+        ]),
     }
 }
 
@@ -4395,7 +4404,15 @@ mod plan_tests {
         // allow rules run them instead, on every system.
         let agy = args(Kind::Antigravity, Access::Unrestricted);
         assert!(!agy.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(agy.iter().any(|a| a.contains("run_command(*)") && a.contains("read_file(*)")));
+        let settings = agy.windows(2)
+            .find_map(|pair| (pair[0] == "--settings").then_some(&pair[1]))
+            .expect("Antigravity settings");
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        let allowed = settings["permissions"]["allow"].as_array().expect("permission rules");
+        let allows = |rule| allowed.iter().any(|entry| entry.as_str() == Some(rule));
+        assert!(allows("read_file(*)"));
+        assert!(allows("run_command(*)"));
+        assert!(allows("command(*)"));
         assert!(has(&args(Kind::GeminiCli, Access::Unrestricted), &["--approval-mode", "yolo"]));
         for k in [Kind::Codex, Kind::ClaudeCode, Kind::Antigravity, Kind::GeminiCli] {
             assert!(!args(k, Access::Edit).iter().any(|a| a.contains("dangerously") || a == "yolo"));
