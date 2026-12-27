@@ -578,9 +578,9 @@ async function checkExplainabilityBounds(page) {
       visual.querySelectorAll(".visually-hidden").forEach(node => node.remove());
       const accessible = row.querySelector(":scope > .visually-hidden");
       return {
-        text: visual.textContent,
+        text: Array.from(visual.children, child => child.textContent).join(" "),
         accessible: accessible?.textContent,
-        statusRole: row.getAttribute("role"),
+        logRole: region.querySelector(".activity-lines")?.getAttribute("role"),
         accessibleClipped: accessible?.getBoundingClientRect().width <= 1 && accessible?.getBoundingClientRect().height <= 1,
         agent: agent.textContent,
         task: task.textContent,
@@ -591,7 +591,8 @@ async function checkExplainabilityBounds(page) {
         expectedTaskColor: paint(row, "color-mix(in srgb, " + entry.color + " 55%, var(--text))"),
       };
     });
-    return { rows, text: rows.map(row => row.text).join("\n"), chips: region.querySelectorAll(".activity-chip").length };
+    const title = region.closest(".thinking")?.querySelector(".thinking-title")?.getAttribute("title") ?? "";
+    return { rows, title, text: rows.map(row => row.text).join("\n"), chips: region.querySelectorAll(".activity-chip").length };
   }, activityFixtures);
   assert.equal(explainability.chips, 0, "Explainability uses text rows without pills");
   assert.equal(explainability.rows.length, activityFixtures.length);
@@ -601,8 +602,10 @@ async function checkExplainabilityBounds(page) {
     assert.equal(row.task, "Reported task " + activityDetail);
     assert.equal(row.taskLines, 1, "long task text stays on one visual line");
     assert.equal(row.text, name + " · " + row.task + " " + (completed * 100 / 4) + "%");
-    assert.equal(row.accessible, name + " · " + row.task + " · " + (completed * 100 / 4) + "%");
-    assert.equal(row.statusRole, "status", "the fully written status is announced independently of typing");
+    assert.equal(row.accessible, name + " · " + row.task);
+    assert.ok(explainability.title.includes(name + " · " + row.task + " · " + (completed * 100 / 4) + "%"),
+      "full status and percentage remain in the Explainability hover summary");
+    assert.equal(row.logRole, "log", "activity rows live in an accessible log");
     assert.equal(row.accessibleClipped, true, "assistive status text does not duplicate the visual row");
     assert.equal(explainability.text.split(name).length - 1, 1, "each AI name occurs once");
     assert.equal(explainability.text.split(label).length - 1, 0, "a reported plan task replaces the activity label");
@@ -643,43 +646,58 @@ async function checkCurrentExplainabilityRows(page) {
   const agents = [...activityFixtures.map(({ id }) => id), "grok", "deepseek"];
   await page.evaluate(({ conversation, agents, updated }) => {
     const fixture = window.cardRevealFixture;
-    fixture.originalActivityRow = document.querySelector(".activity-line");
     fixture.turnCallback({ conversation, state: "running", agent: "gpt", agents, round: 1, rounds: 2 });
     const stamp = Date.now() + 1000;
     for (const id of ["gpt", "grok", "deepseek"]) {
       fixture.activityCallback({ conversation, agent: id, kind: "running", label: id === "gpt" ? updated : "Running current checks", detail: "", started_at: stamp, updated_at: stamp });
     }
   }, { conversation, agents, updated });
-  await page.waitForFunction(({ count, updated }) => document.querySelectorAll(".activity-line").length === count
-    && document.querySelector(".activity-line .activity-task")?.textContent === updated,
-  { count: agents.length, updated });
-  const live = await page.evaluate(() => {
-    const fixture = window.cardRevealFixture;
+  await page.waitForFunction(({ count, updated }) => {
+    const rows = Array.from(document.querySelectorAll(".activity-line"));
+    return document.querySelector(".thinking-count")?.textContent?.includes(count + " working")
+      && rows.some(row => row.querySelector(".activity-agent")?.textContent === "ChatGPT"
+        && row.querySelector(".activity-task")?.textContent === updated);
+  }, { count: agents.length, updated });
+  const live = await page.evaluate(updatedText => {
     const lines = document.querySelector(".activity-lines");
     const rows = Array.from(lines.querySelectorAll(".activity-line"));
+    const gptRow = rows.find(row => row.querySelector(".activity-agent")?.textContent === "ChatGPT"
+      && row.querySelector(".activity-task")?.textContent === updatedText);
+    const title = document.querySelector(".thinking-title")?.getAttribute("title") ?? "";
+    const countText = document.querySelector(".thinking-count")?.textContent ?? "";
+    const linesRect = lines.getBoundingClientRect();
+    const visibleRows = rows.slice(-3);
     return {
-      stableRow: fixture.originalActivityRow === rows[0],
-      firstTask: rows[0].querySelector(".activity-task").textContent,
-      firstStatus: rows[0].querySelector(".visually-hidden").textContent,
+      gptTask: gptRow?.querySelector(".activity-task")?.textContent,
+      gptStatus: gptRow?.querySelector(".visually-hidden")?.textContent,
+      gptPast: gptRow?.classList.contains("past") ?? true,
       count: rows.length,
+      countText,
+      title,
       overflow: getComputedStyle(lines).overflowY,
-      scrollHeight: lines.scrollHeight,
-      clientHeight: lines.clientHeight,
-      allVisible: rows.every(row => row.getBoundingClientRect().bottom <= lines.getBoundingClientRect().bottom + 1),
+      visibleFit: visibleRows.length === 3 && visibleRows.every(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.top >= linesRect.top - 1 && rect.bottom <= linesRect.bottom + 1;
+      }),
     };
-  });
-  assert.equal(live.stableRow, true, "current activity replaces its existing worker row");
-  assert.equal(live.firstTask, updated);
-  assert.equal(live.firstStatus, "ChatGPT · " + updated);
-  assert.equal(live.count, agents.length, "there is still one row per active worker");
-  assert.equal(live.overflow, "visible", "the current rows do not scroll");
-  assert.ok(live.scrollHeight <= live.clientHeight + 1 && live.allVisible, "all five workers fit without clipping");
+  }, updated);
+  assert.equal(live.gptTask, updated);
+  assert.equal(live.gptStatus, "ChatGPT · " + updated);
+  assert.equal(live.gptPast, false, "the updated worker row is active");
+  assert.equal(live.count, 4, "the rolling feed retains at most one hidden exiting row above the three shown");
+  assert.equal(live.overflow, "hidden", "the three-line feed clips scrolled-out rows");
+  assert.equal(live.visibleFit, true, "the newest three activity rows fit without clipping");
+  assert.equal(live.countText, `${agents.length} working · round 1 of 2`);
+  for (const label of ["ChatGPT", "Claude", "Gemini", "Grok", "DeepSeek"]) {
+    assert.ok(live.title.includes(label), `Explainability hover summary includes active worker ${label}`);
+  }
   await page.evaluate(conversation => {
     const stamp = Date.now() + 2000;
     window.cardRevealFixture.activityCallback({ conversation, agent: "claude", kind: "completed", label: "Finished", detail: "", started_at: stamp, updated_at: stamp });
   }, conversation);
-  await page.waitForFunction(count => document.querySelectorAll(".activity-line").length === count, agents.length - 1);
-  assert.deepEqual(await page.locator(".activity-agent").filter({ hasText: "Claude" }).count(), 0, "a completed worker's row disappears");
+  await page.waitForFunction(count => document.querySelector(".thinking-count")?.textContent?.includes(count + " working"), agents.length - 1);
+  const afterComplete = await page.evaluate(() => document.querySelector(".thinking-title")?.getAttribute("title") ?? "");
+  assert.equal(afterComplete.includes("Claude"), false, "a completed worker leaves the active Explainability summary");
   await page.evaluate(conversation => window.cardRevealFixture.turnCallback({ conversation, state: "idle", agent: null, agents: [], round: 1, rounds: 2 }), conversation);
   await page.locator(".activity-lines").waitFor({ state: "detached" });
   return { ...live, completedRowRemoved: true, idlePanelRemoved: true };
