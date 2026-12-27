@@ -8591,11 +8591,12 @@ mod tests {
         let none = |_: &str| false;
         let all = |_: &str| true;
         let releasable = || {
-            local_fallback_releasable(
-                &members,
-                crate::localpower::is_on,
-                |member| crate::auto_power::global().owns(member),
-            )
+            let owned: Vec<String> = crate::auto_power::global()
+                .owned_ids()
+                .into_iter()
+                .filter(|owned_id| owned_id == id)
+                .collect();
+            local_fallback_releasable(&owned, crate::localpower::is_on)
         };
 
         // Fallback starts the model and owns it while it remains automatic.
@@ -8636,6 +8637,59 @@ mod tests {
         assert!(crate::localpower::turn_off_if_auto_idle(id).is_none());
         assert!(crate::localpower::is_on(id));
 
+        crate::localpower::turn_off(id);
+        assert!(!crate::localpower::is_on(id));
+    }
+
+    #[test]
+    fn local_fallback_releases_removed_council_member() {
+        let id = "engine-fallback-removed-member-fixture";
+        let remaining = vec!["gpt".to_string()];
+        let priority = vec![id.to_string()];
+        let is_local = |member: &str| member == id;
+        let none = |_: &str| false;
+        let all = |_: &str| true;
+        let releasable = || {
+            let owned: Vec<String> = crate::auto_power::global()
+                .owned_ids()
+                .into_iter()
+                .filter(|owned_id| owned_id == id)
+                .collect();
+            local_fallback_releasable(&owned, crate::localpower::is_on)
+        };
+
+        // Fallback starts `id`, then the human removes `id` from `config.members`.
+        crate::localpower::test_fallback_power(id);
+        assert!(crate::auto_power::global().owned_ids().iter().any(|owned_id| owned_id == id));
+        assert_eq!(releasable(), vec![id.to_string()]);
+
+        // Releasable set comes from `auto_power::global().owned_ids()`, so removing the model
+        // from council members still turns it off whether cloud stays out, recovers, or auto
+        // backup is turned off.
+        assert_eq!(
+            local_fallback_step(&remaining, &priority, is_local, none, all, all, &releasable()),
+            FallbackStep::PowerOff(vec![id.to_string()])
+        );
+        assert_eq!(
+            local_fallback_step(&remaining, &priority, is_local, |member| member == "gpt", all, all, &releasable()),
+            FallbackStep::PowerOff(vec![id.to_string()])
+        );
+        assert_eq!(
+            local_fallback_step(&remaining, &[], is_local, none, all, all, &releasable()),
+            FallbackStep::PowerOff(vec![id.to_string()])
+        );
+        assert!(crate::localpower::turn_off_if_auto_idle(id).is_some());
+        assert!(!crate::localpower::is_on(id));
+        assert!(!crate::auto_power::global().owns(id));
+
+        // If the human took manual ownership before removing it, fallback still leaves it on.
+        crate::localpower::test_fallback_power(id);
+        crate::localpower::test_power(id, true);
+        assert!(releasable().is_empty());
+        assert_eq!(
+            local_fallback_step(&remaining, &priority, is_local, |member| member == "gpt", all, all, &releasable()),
+            FallbackStep::Nothing
+        );
         crate::localpower::turn_off(id);
         assert!(!crate::localpower::is_on(id));
     }
@@ -8759,6 +8813,10 @@ fn local_fallback_step(
     if cloud.iter().any(|id| cloud_ready(id)) {
         return release();
     }
+    let removed: Vec<String> = releasable.iter().filter(|id| !members.contains(id)).cloned().collect();
+    if !removed.is_empty() {
+        return FallbackStep::PowerOff(removed);
+    }
     // A local-only council, or a local model already ready: nothing to switch on.
     if cloud.is_empty() || local.iter().any(|id| local_ready(id)) {
         return FallbackStep::Nothing;
@@ -8796,14 +8854,13 @@ impl FallbackPause {
 }
 
 fn local_fallback_releasable(
-    members: &[String],
+    owned_ids: &[String],
     is_on: impl Fn(&str) -> bool,
-    owns: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for id in members {
-        if is_on(id) && owns(id) && seen.insert(id.as_str()) {
+    for id in owned_ids {
+        if is_on(id) && seen.insert(id.as_str()) {
             out.push(id.clone());
         }
     }
@@ -8830,13 +8887,11 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
             cloud.into_iter().any(|id| cloud_ready(id)),
         );
         // Only models still owned by `auto_power` and switched on may be released, so turning a
-        // model off and manually back on between polls transfers ownership to the human.
+        // model off and manually back on between polls transfers ownership to the human, and
+        // removing a fallback-started model from the council still lets it be turned off.
         let releasable = if engine.running_ids().is_empty() {
-            local_fallback_releasable(
-                &config.members,
-                crate::localpower::is_on,
-                |id| crate::auto_power::global().owns(id),
-            )
+            let owned = crate::auto_power::global().owned_ids();
+            local_fallback_releasable(&owned, crate::localpower::is_on)
         } else {
             Vec::new()
         };
@@ -8889,6 +8944,8 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
                     if switched.is_some() {
                         let reason = if priority.is_empty() {
                             format!("Automatic backup is off, so Consilium turned off local model {name}, which it had turned on as a fallback.")
+                        } else if !config.members.contains(&id) {
+                            format!("Local model {name} is no longer in the council, so Consilium turned it off, which it had turned on as a fallback.")
                         } else {
                             format!("A cloud AI is back, so Consilium turned off local model {name}, which it had turned on as a fallback.")
                         };
