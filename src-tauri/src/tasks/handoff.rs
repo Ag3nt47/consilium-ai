@@ -30,6 +30,7 @@ const BINDING_LEN: usize = 32;
 
 /// The same immutable, board-namespaced key used by task reservations, without
 /// exposing the replica identity to a model. Display numbers can be remapped.
+#[cfg(test)]
 pub(crate) fn task_binding(stable_key: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"consilium-task-handoff-v1\0");
