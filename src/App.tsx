@@ -1366,10 +1366,20 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
       lastY = event.screenY;
       controller.move(event.target instanceof Node && Boolean(tray.current?.contains(event.target)));
     };
+    const leaveWindow = () => controller.move(false);
     document.addEventListener("pointermove", move, { passive: true });
-    return () => document.removeEventListener("pointermove", move);
+    document.documentElement.addEventListener("mouseleave", leaveWindow);
+    window.addEventListener("blur", leaveWindow);
+    return () => {
+      document.removeEventListener("pointermove", move);
+      document.documentElement.removeEventListener("mouseleave", leaveWindow);
+      window.removeEventListener("blur", leaveWindow);
+    };
   }, [controller]);
   const item = items[index];
+  // Answering the focused request can unmount its control without dispatching blur. Reconcile the
+  // controller with the real focus owner whenever the displayed request changes.
+  useEffect(() => controller.focus(Boolean(tray.current?.contains(document.activeElement))), [controller, item?.key]);
   if (!item) return null;
   const from = senderName(item.event.sender, agents);
   const many = items.length > 1;
@@ -1401,8 +1411,10 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index - 1)} title="Previous waiting request" aria-label="Previous request">‹</button>
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index + 1)} title="Next waiting request" aria-label="Next request">›</button>
         <button type="button" className="btn small-btn" onClick={() => onShow(item)} title="Scroll the chat to this request so you can read the message around it">Show in chat</button>
-        <button type="button" className="btn small-btn" onClick={() => controller.toggle()} title={expansion.open ? "Hide the request; the count stays" : "Show the request"} aria-expanded={expansion.open}>
-          {expansion.open ? "▾" : "▴"}
+        <button type="button" className="btn small-btn" onClick={() => controller.toggle()}
+          title={expansion.collapsed ? (expansion.open ? "Keep the request open" : "Show the request") : "Hide the request; the count stays"}
+          aria-expanded={expansion.open}>
+          {expansion.collapsed ? "▴" : "▾"}
         </button>
       </div>
       <div className="request-tray-expansion" data-open={expansion.open ? "true" : "false"} aria-hidden={!expansion.open}>

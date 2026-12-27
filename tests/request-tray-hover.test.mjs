@@ -96,6 +96,20 @@ test("a new pending item does not recreate or collapse an open tray", () => {
     "changing the displayed or queued request must not reset expansion state");
 });
 
+test("the disclosure describes pinning a temporary opening and collapsing a pinned opening", () => {
+  const source = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const tray = source.slice(source.indexOf("function RequestTray("), source.indexOf("function agentState", source.indexOf("function RequestTray(")));
+  assert.match(tray, /title=\{expansion\.collapsed \? \(expansion\.open \? "Keep the request open" : "Show the request"\) : "Hide the request; the count stays"\}/);
+  assert.match(tray, /\{expansion\.collapsed \? "▴" : "▾"\}/);
+});
+
+test("changing the displayed request reconciles focus after its focused action unmounts", () => {
+  const source = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const tray = source.slice(source.indexOf("function RequestTray("), source.indexOf("function agentState", source.indexOf("function RequestTray(")));
+  assert.match(tray, /controller\.focus\(Boolean\(tray\.current\?\.contains\(document\.activeElement\)\)\)/);
+  assert.match(tray, /\[controller, item\?\.key\]/);
+});
+
 test("only real mouse movement controls hover and post-hover pointer actions are intercepted", () => {
   const source = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const tray = source.slice(source.indexOf("function RequestTray("), source.indexOf("function agentState", source.indexOf("function RequestTray(")));
@@ -104,4 +118,6 @@ test("only real mouse movement controls hover and post-hover pointer actions are
   assert.match(tray, /event\.target\.closest\("\.request-actions button"\)/);
   assert.match(tray, /onFocusCapture=\{\(\) => controller\.focus\(true\)\}/);
   assert.match(tray, /event\.currentTarget\.contains\(next\)\) controller\.focus\(false\)/);
+  assert.match(tray, /document\.documentElement\.addEventListener\("mouseleave", leaveWindow\)/);
+  assert.match(tray, /window\.addEventListener\("blur", leaveWindow\)/);
 });
