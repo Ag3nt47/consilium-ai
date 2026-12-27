@@ -351,14 +351,78 @@ pub(crate) fn powershell_command_flag(arg: &str) -> bool {
     !rest.is_empty() && "command".starts_with(rest)
 }
 
-/// Whether one shell segment installs software system-wide (outside the project).
-pub fn install_segment(segment: &str) -> bool {
-    install_words(words(segment)) || install_words(quoted_words(segment))
+/// Whether `executable` points inside a relative project-local virtual environment
+/// (for example `.venv/bin/python`, `venv/bin/pip`, or `.venv\Scripts\python.exe`)
+/// without escaping the workspace via absolute paths, `~`, or `..`.
+fn is_project_venv_executable(executable: &str) -> bool {
+    if executable.starts_with(['/', '\\', '~']) || executable.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = executable
+        .split(['/', '\\'])
+        .filter(|part| *part != ".")
+        .collect();
+    if parts.len() < 3 || parts.iter().any(|part| part.is_empty() || *part == "..") {
+        return false;
+    }
+    let bin_dir = parts[parts.len() - 2];
+    let venv_dir = parts[parts.len() - 3];
+    matches!(bin_dir, "bin" | "scripts")
+        && (matches!(venv_dir, ".venv" | "venv" | ".virtualenv" | "virtualenv")
+            || venv_dir.contains("venv"))
 }
 
-fn install_words(words: Vec<String>) -> bool {
+fn targets_outside_venv(pip_args: &[String]) -> bool {
+    let mut iter = pip_args.iter();
+    while let Some(arg) = iter.next() {
+        let flag = arg.split('=').next().unwrap_or(arg.as_str());
+        if matches!(flag, "--user" | "--system" | "--break-system-packages" | "--root" | "--prefix") {
+            return true;
+        }
+        if flag == "--python" {
+            let target = arg
+                .split_once('=')
+                .map(|(_, value)| value)
+                .or_else(|| iter.next().map(String::as_str));
+            if target.is_some_and(|path| !is_project_venv_executable(path)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn activates_project_venv(segment: &str) -> bool {
+    let w = words(segment);
+    let q = quoted_words(segment);
+    [w, q].into_iter().all(|tokens| {
+        tokens.len() == 2
+            && matches!(tokens[0].as_str(), "." | "source")
+            && is_project_venv_executable(&tokens[1])
+            && tokens[1].rsplit(['/', '\\']).next().is_some_and(|f| f.starts_with("activate"))
+    })
+}
+
+fn resets_venv_context(segment: &str) -> bool {
+    words(segment).first().is_some_and(|w| matches!(w.as_str(), "deactivate" | "cd"))
+}
+
+/// Whether one shell segment installs software system-wide (outside the project).
+pub fn install_segment(segment: &str) -> bool {
+    install_segment_with_venv(segment, false)
+}
+
+fn install_segment_with_venv(segment: &str, venv_active: bool) -> bool {
+    install_words(words(segment), venv_active) || install_words(quoted_words(segment), venv_active)
+}
+
+fn install_words(words: Vec<String>, venv_active: bool) -> bool {
     let mut start = 0;
+    let mut used_privilege_wrapper = false;
     while start < words.len() && matches!(words[start].as_str(), "sudo" | "doas" | "env" | "command" | "gsudo") {
+        if matches!(words[start].as_str(), "sudo" | "doas" | "gsudo") {
+            used_privilege_wrapper = true;
+        }
         start += 1;
         while start < words.len() && (words[start].starts_with('-') || words[start].contains('=')) {
             start += 1;
@@ -384,8 +448,16 @@ fn install_words(words: Vec<String>) -> bool {
             } else {
                 args
             };
-            pip_args.first().is_some_and(|a| a == "install")
-                && !pip_args.iter().any(|a| matches!(a.as_str(), "-r" | "--requirement" | "-e" | "--editable" | "--target" | "-t"))
+            if !pip_args.first().is_some_and(|a| a == "install") {
+                return false;
+            }
+            let in_project_venv = !used_privilege_wrapper
+                && (venv_active || is_project_venv_executable(first))
+                && !targets_outside_venv(pip_args);
+            if in_project_venv {
+                return false;
+            }
+            !pip_args.iter().any(|a| matches!(a.as_str(), "-r" | "--requirement" | "-e" | "--editable" | "--target" | "-t"))
         }
         "pipx" => matches!(sub, "install" | "inject" | "upgrade"),
         "uv" => sub == "tool" && args.iter().any(|a| a == "install"),
@@ -414,7 +486,33 @@ fn install_words(words: Vec<String>) -> bool {
 }
 
 fn install_command_inner(command: &str) -> bool {
-    command.split(['&', ';', '\n', '|']).any(install_segment)
+    let mut venv_active = false;
+    let mut rest = command;
+    while !rest.is_empty() {
+        let split_at = rest.find(['&', ';', '\n', '|']);
+        let (segment, sep, next) = match split_at {
+            Some(idx) => {
+                let tail = &rest[idx..];
+                let sep_len = if tail.starts_with("&&") || tail.starts_with("||") { 2 } else { 1 };
+                (&rest[..idx], &tail[..sep_len], &tail[sep_len..])
+            }
+            None => (rest, "", ""),
+        };
+        if install_segment_with_venv(segment, venv_active) {
+            return true;
+        }
+        if sep == "&&" {
+            if activates_project_venv(segment) {
+                venv_active = true;
+            } else if resets_venv_context(segment) {
+                venv_active = false;
+            }
+        } else {
+            venv_active = false;
+        }
+        rest = next;
+    }
+    false
 }
 
 /// Whether a Python process on the right of a pipe executes the bytes arriving on stdin.
@@ -572,6 +670,15 @@ mod tests {
             "npm i --global typescript",
             "pip3 install requests",
             "python3 -m pip install frida-tools",
+            "/opt/python-3.11/bin/python3 -m pip install pytest",
+            "/tmp/.venv/bin/python -m pip install pytest",
+            "../../.venv/bin/python -m pip install pytest",
+            ".venv/bin/python -m pip install --user requests",
+            ".venv/bin/pip install --break-system-packages requests",
+            ".venv/bin/pip install --python /usr/bin/python3 requests",
+            "source .venv/bin/activate; pip install requests",
+            "source .venv/bin/activate && deactivate && pip install requests",
+            "source .venv/bin/activate && cd /tmp && pip install requests",
             "pipx install poetry",
             "uv tool install ruff",
             "cargo install ripgrep",
@@ -606,6 +713,15 @@ mod tests {
             "cargo build --release",
             "pip install -r requirements.txt",
             "pip install -e .",
+            "/opt/python-3.11/bin/python3 -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check --only-binary=:all: 'pytest>=8' 'pydantic>=2.7' 'websockets>=13'",
+            ".venv/bin/pip install pytest pydantic",
+            "./.venv/bin/pip3 install pytest",
+            r".venv\Scripts\python.exe -m pip install pytest",
+            r".\.venv\Scripts\pip.exe install pytest",
+            "packages/noca/venv/bin/python -m pip install pytest",
+            "python3 -m venv .venv && . .venv/bin/activate && python -m pip install pytest",
+            "source .venv/bin/activate && pip install pytest",
+            "bash -lc \"python3 -m venv .venv && .venv/bin/python -m pip install 'pytest>=8'\"",
             "brew search ghidra",
             "brew info jadx",
             "winget search Git",
