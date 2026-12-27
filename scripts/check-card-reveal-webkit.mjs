@@ -892,7 +892,14 @@ try {
         ];
         for (const [signature, key] of subscriptions) {
           assert.ok(source.includes(signature), "the app exposes the actual " + key + " subscription");
-          source = source.replace(signature, signature + "\n  const fixture = (window as any).cardRevealFixture;\n  if (fixture) { fixture." + key + " = fn; return Promise.resolve(() => { if (fixture." + key + " === fn) fixture." + key + " = null; }); }\n");
+          source = source.replace(signature, signature
+            + "\n  const fixture = (window as any).cardRevealFixture;"
+            + "\n  if (fixture) {"
+            + "\n    const listeners = fixture." + key + "Listeners ??= new Set();"
+            + "\n    listeners.add(fn);"
+            + "\n    fixture." + key + " = (payload: any) => { for (const listener of [...listeners]) listener(payload); };"
+            + "\n    return Promise.resolve(() => { listeners.delete(fn); if (!listeners.size) fixture." + key + " = null; });"
+            + "\n  }\n");
         }
         return source;
       },
