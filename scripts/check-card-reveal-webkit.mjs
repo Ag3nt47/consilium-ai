@@ -49,9 +49,11 @@ const fixture = '<!doctype html><html lang="en"><meta charset="utf-8"><link rel=
   + '"><div id="root"></div><script type="module">' + [
   'import React from "react";',
   'import { createRoot } from "react-dom/client";',
-  'import { api } from "/src/api";',
-  'import App from "/src/App";',
   'import { CARD_WRITING_STEP_MS } from "/src/card-writing.mjs";',
+  'import { loadDemo } from "/src/demo-data";',
+  'await loadDemo();',
+  'const { api } = await import("/src/api");',
+  'const { default: App } = await import("/src/App");',
   "const event = " + JSON.stringify(event) + ";",
   "const replyText = " + JSON.stringify(replyText) + ";",
   "const historyText = " + JSON.stringify(historyText) + ";",
