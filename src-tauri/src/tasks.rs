@@ -95,7 +95,7 @@ impl ReassignmentKey {
         conversation: &str,
     ) -> Result<Option<ReassignmentPublication>, String> {
         self.with_pending(store.dir(), conversation, |note| {
-            let events = store.load(conversation)?;
+            let events = store.load_for_reassignment(conversation)?;
             if let Some(event) = events
                 .into_iter()
                 .rev()
@@ -800,7 +800,7 @@ pub(crate) fn reassign_with_capacity(
                 let store = crate::store::Store::new(conversations.to_path_buf())
                     .map_err(|error| error.to_string())?;
                 store
-                    .load(conversation)?
+                    .load_for_reassignment(conversation)?
                     .iter()
                     .any(|event| original.matches_event(conversation, event))
             } else {
@@ -2759,6 +2759,96 @@ mod tests {
                 before + if published { 0 } else { 1 }
             );
             std::fs::remove_dir_all(d).unwrap();
+        }
+
+        fn check_reassignment_journal_failure(legacy: bool) {
+            use std::fs;
+
+            let (d, store, c, mut pending) = fixture();
+            if legacy {
+                pending.receipt_id = None;
+                pending.changes[0].task = 1;
+                pending.note = "Tasks: original transfer of #1".into();
+                save_pending_reassignment(&d, &c, &pending).unwrap();
+            }
+
+            let key = pending.publication_key();
+            let original = store
+                .append_note_about(&c, crate::council::CONSILIUM, &pending.note, key.seen())
+                .unwrap();
+            let journal = d.join(format!("{c}.jsonl"));
+            let board = crate::tasks::path(&d, &c);
+            let receipt = crate::tasks::reassignment_path(&d, &c);
+            let good = fs::read(&journal).unwrap();
+            let board_before = fs::read(&board).unwrap();
+            let receipt_before = fs::read(&receipt).unwrap();
+            assert_eq!(good.last(), Some(&b'\n'));
+
+            let check = |reason: &str| {
+                for _ in 0..2 {
+                    if legacy {
+                        assert!(
+                            reassign_unavailable(&d, &c, &[], &[]).is_err(),
+                            "{reason}"
+                        );
+                    } else {
+                        assert!(
+                            key.publish_reassignment(&store, &c).is_err(),
+                            "{reason}"
+                        );
+                    }
+                    assert_eq!(fs::read(&board).unwrap(), board_before, "{reason}");
+                    assert_eq!(fs::read(&receipt).unwrap(), receipt_before, "{reason}");
+                }
+            };
+
+            // A directory at the log path produces a real read error even
+            // when tests run with permission to read ordinary files.
+            let saved = journal.with_extension("jsonl.saved");
+            fs::rename(&journal, &saved).unwrap();
+            check("missing journal");
+            assert!(!journal.exists());
+            fs::create_dir(&journal).unwrap();
+            check("unreadable journal");
+            fs::remove_dir(&journal).unwrap();
+            fs::rename(&saved, &journal).unwrap();
+
+            let mut damaged = good.clone();
+            damaged.extend_from_slice(b"invalid json\n");
+            let mut invalid_utf8 = good.clone();
+            invalid_utf8.extend_from_slice(&[0xff, b'\n']);
+
+            for (reason, bytes) in [
+                ("malformed journal", b"invalid json\n".to_vec()),
+                ("malformed after matching event", damaged),
+                ("invalid UTF-8 after matching event", invalid_utf8),
+                ("unterminated final event", good[..good.len() - 1].to_vec()),
+            ] {
+                fs::write(&journal, &bytes).unwrap();
+                check(reason);
+                assert_eq!(fs::read(&journal).unwrap(), bytes, "{reason}");
+            }
+
+            fs::write(&journal, &good).unwrap();
+            for _ in 0..2 {
+                let reopened = Store::new(d.clone()).unwrap();
+                let recovered = reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+                let replay = recovered.publish_reassignment(&reopened, &c).unwrap().unwrap();
+                assert!(!replay.appended);
+                assert_eq!(replay.event.id, original.id);
+                assert_eq!(fs::read(&journal).unwrap(), good);
+            }
+            fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn legacy_renumber_preserves_state_on_journal_failure() {
+            check_reassignment_journal_failure(true);
+        }
+
+        #[test]
+        fn marked_publication_preserves_state_on_journal_failure() {
+            check_reassignment_journal_failure(false);
         }
 
         #[test]
