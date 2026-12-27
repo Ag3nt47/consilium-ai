@@ -2484,11 +2484,19 @@ fn streamed_command(kind: Kind, line: &str) -> Option<String> {
                 .or_else(|| step["tool"]["name"].as_str())?
                 .to_ascii_lowercase();
             (tool.contains("command") || tool.contains("terminal"))
-                .then(|| step["command"].as_str().map(str::to_string))
+                .then(|| antigravity_command(step).map(str::to_string))
                 .flatten()
         }
         _ => None,
     }
+}
+
+/// Antigravity 1.6.4 puts the command in `tool_info.parameters.CommandLine`, while older
+/// stream fixtures used a top-level `command` field on the step. Both are pre-execution events.
+fn antigravity_command(step: &serde_json::Value) -> Option<&str> {
+    step["tool_info"]["parameters"]["CommandLine"]
+        .as_str()
+        .or_else(|| step["command"].as_str())
 }
 
 /// Whether a command crosses the OS administrator/root boundary. Full capacity deliberately does
@@ -3548,7 +3556,7 @@ fn antigravity_activity(v: &serde_json::Value) -> Option<ActivitySignal> {
             if let Some(tool) = tool {
                 let detail = step["description"]
                     .as_str()
-                    .or_else(|| step["command"].as_str())
+                    .or_else(|| antigravity_command(step))
                     .or_else(|| step["query"].as_str())
                     .unwrap_or_default();
                 let lower = tool.to_ascii_lowercase();
@@ -3629,9 +3637,9 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
         Access::Chat | Access::Own => None,
         Access::Read => Some(vec!["read_file(*)"]),
         Access::Edit => Some(vec!["read_file(*)", "edit_file(*)", "write_file(*)"]),
-        // Antigravity 1.6.4 reports and authorizes its shell tool as `command`; older releases
-        // used `run_command`. Keep both spellings so an automatic CLI update cannot silently
-        // take shell access away from an otherwise unrestricted council member.
+        // Antigravity 1.6.4 authorizes its shell tool as `command`, although its stream still
+        // names that tool `run_command`. Retain the legacy permission spelling too; 1.6.4 was
+        // live-probed with this exact pair.
         Access::Unrestricted => Some(vec![
             "read_file(*)",
             "write_file(*)",
@@ -4191,6 +4199,15 @@ mod plan_tests {
             .as_deref(),
             Some("shutdown -h now")
         );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            )
+            .as_deref(),
+            Some("git reset --hard"),
+            "Antigravity 1.6.4 nests the command under tool_info.parameters.CommandLine"
+        );
     }
 
     #[test]
@@ -4408,11 +4425,16 @@ mod plan_tests {
             .find_map(|pair| (pair[0] == "--settings").then_some(&pair[1]))
             .expect("Antigravity settings");
         let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
-        let allowed = settings["permissions"]["allow"].as_array().expect("permission rules");
-        let allows = |rule| allowed.iter().any(|entry| entry.as_str() == Some(rule));
-        assert!(allows("read_file(*)"));
-        assert!(allows("run_command(*)"));
-        assert!(allows("command(*)"));
+        assert_eq!(
+            settings["permissions"]["allow"],
+            serde_json::json!([
+                "read_file(*)",
+                "write_file(*)",
+                "edit_file(*)",
+                "run_command(*)",
+                "command(*)"
+            ])
+        );
         assert!(has(&args(Kind::GeminiCli, Access::Unrestricted), &["--approval-mode", "yolo"]));
         for k in [Kind::Codex, Kind::ClaudeCode, Kind::Antigravity, Kind::GeminiCli] {
             assert!(!args(k, Access::Edit).iter().any(|a| a.contains("dangerously") || a == "yolo"));
@@ -5058,6 +5080,28 @@ sleep 30"#,
         assert!(error.contains("safety stop") && error.contains("REQUEST:"), "{error}");
         assert!(error.contains("Triggered by: git reset --hard"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn antigravity_164_command_event_stops_before_execution() {
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}'
+sleep 30
+touch "$(dirname "$0")/executed""#,
+        );
+        let marker = p.parent().unwrap().join("executed");
+        let ws = std::env::temp_dir().join(format!("consilium-agy-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let started = std::time::Instant::now();
+        let error = go(&p, Kind::Antigravity, Access::Unrestricted, Some(&ws), "system")
+            .await
+            .unwrap_err();
+        assert!(error.contains("safety stop") && error.contains("git reset --hard"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!marker.exists(), "the fake provider reached command execution after its ACTIVE event");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[tokio::test]
