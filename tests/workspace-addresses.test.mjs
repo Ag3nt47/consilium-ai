@@ -134,6 +134,51 @@ test("only the web pane may run a page with its own origin, and it can never tak
   assert.match(pane, /\{!hidden && \(target\.kind === "web"\s*\? <WebPageView[^\n]*\n\s*: frame\)\}/, "a hidden pane's page is not kept running");
 });
 
+test("files reach a web pane only through its system file picker", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const source = readFileSync(new URL("../src-tauri/src/web_panes.rs", import.meta.url), "utf8");
+  const guard = /const NO_DROPPED_FILES: &str = r#"([\s\S]*?)"#;/.exec(source)?.[1] ?? "";
+  assert.doesNotThrow(() => new Function(guard));
+  class Event {
+    preventDefault() { this.prevented = true; }
+    stopImmediatePropagation() { this.stopped = true; }
+  }
+  class DataTransfer {
+    constructor(types, files = []) { this._types = types; this._files = files; }
+    get types() { return this._types; }
+    get files() { return this._files; }
+    set dropEffect(value) { this.effect = value; }
+  }
+  class DragEvent extends Event {
+    constructor(transfer) { super(); this.transfer = transfer; }
+    get dataTransfer() { return this.transfer; }
+  }
+  class ClipboardEvent extends Event {
+    constructor(transfer) { super(); this.transfer = transfer; }
+    get clipboardData() { return this.transfer; }
+  }
+  const listeners = new Map();
+  const window = { addEventListener: (kind, run, capture) => {
+    assert.equal(capture, true);
+    listeners.set(kind, run);
+  } };
+  runInNewContext(guard, { window, Event, DataTransfer, DragEvent, ClipboardEvent });
+
+  const textDrag = new DragEvent(new DataTransfer(["text/plain"]));
+  listeners.get("drop")(textDrag);
+  assert.equal(textDrag.prevented, undefined, "ordinary page dragging still works");
+  const fileDrag = new DragEvent(new DataTransfer(["Files"], [{}]));
+  listeners.get("dragover")(fileDrag);
+  assert.deepEqual([fileDrag.prevented, fileDrag.stopped, fileDrag.transfer.effect], [true, true, "none"]);
+  const textPaste = new ClipboardEvent(new DataTransfer(["text/plain"]));
+  listeners.get("paste")(textPaste);
+  assert.equal(textPaste.prevented, undefined, "ordinary text paste still works");
+  const filePaste = new ClipboardEvent(new DataTransfer(["image/png"], [{}]));
+  listeners.get("paste")(filePaste);
+  assert.deepEqual([filePaste.prevented, filePaste.stopped], [true, true]);
+});
+
 test("AIs are told how to open a web page, a map and a window of their own, and what they cannot do", async () => {
   const { readFileSync } = await import("node:fs");
   const prompt = readFileSync(new URL("../src-tauri/src/prompt.rs", import.meta.url), "utf8");

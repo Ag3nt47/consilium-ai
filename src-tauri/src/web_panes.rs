@@ -35,27 +35,37 @@ const MAX_POPUPS: usize = 4;
 pub(crate) const POPUP_PREFIX: &str = "web-popup-";
 
 /// Runs before a page's own scripts, in every frame, and keeps files dragged onto the page from
-/// reaching it. Dragging things about inside the page still works. The page cannot undo this by
-/// replacing the functions it uses, because they are taken first.
+/// or pasted into it from reaching the page. Dragging things about inside the page and ordinary
+/// text paste still work. The page cannot undo this by replacing the functions the guard uses,
+/// because they are taken first.
 const NO_DROPPED_FILES: &str = r#"(() => {
   const call = Function.prototype.call;
   const taken = (run) => call.bind(run);
   const getter = (type, name) => taken(Object.getOwnPropertyDescriptor(type.prototype, name).get);
-  const data = getter(DragEvent, "dataTransfer"), types = getter(DataTransfer, "types");
+  const dragged = getter(DragEvent, "dataTransfer"), pasted = getter(ClipboardEvent, "clipboardData");
+  const types = getter(DataTransfer, "types"), files = getter(DataTransfer, "files");
   const effect = taken(Object.getOwnPropertyDescriptor(DataTransfer.prototype, "dropEffect").set);
   const refuse = taken(Event.prototype.preventDefault), stop = taken(Event.prototype.stopImmediatePropagation);
-  const refuseFiles = (event) => {
-    const dragged = data(event);
-    const kinds = dragged ? types(dragged) : [];
+  const carriesFiles = (transfer) => {
+    if (!transfer) return false;
+    const selected = files(transfer);
+    if (selected && selected.length) return true;
+    const kinds = types(transfer);
     for (let i = 0; i < kinds.length; i++) {
-      if (kinds[i] !== "Files") continue;
-      refuse(event);
-      stop(event);
-      effect(dragged, "none");
-      return;
+      if (kinds[i] === "Files") return true;
     }
+    return false;
   };
-  for (const kind of ["dragenter", "dragover", "drop"]) window.addEventListener(kind, refuseFiles, true);
+  const refuseFiles = (event, transfer, isDrag) => {
+    if (!carriesFiles(transfer)) return;
+    refuse(event);
+    stop(event);
+    if (isDrag) effect(transfer, "none");
+  };
+  for (const kind of ["dragenter", "dragover", "drop"]) {
+    window.addEventListener(kind, (event) => refuseFiles(event, dragged(event), true), true);
+  }
+  window.addEventListener("paste", (event) => refuseFiles(event, pasted(event), false), true);
 })();"#;
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
