@@ -816,7 +816,7 @@ mod tests {
         let workspace = std::env::temp_dir().join(format!("consilium-project-venv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).unwrap();
         make_test_venv(&workspace, ".venv", "bin", &["python", "python3.12", "pip3"]);
-        make_test_venv(&workspace, "venv", "Scripts", &["python.exe", "pip.exe"]);
+        make_test_venv(&workspace, "venv", "scripts", &["python.exe", "pip.exe"]);
 
         for command in [
             ".venv/bin/python -m pip install pytest==8.3.5 pydantic==2.10.6",
