@@ -2478,17 +2478,31 @@ fn streamed_command(kind: Kind, line: &str) -> Option<String> {
             .map(str::to_string),
         Kind::Antigravity if v["event"] == "step_update" => {
             let step = &v["step_update"];
+            // Antigravity 1.6.4 repeats the complete command in its DONE update. Only ACTIVE is
+            // pre-execution; checking DONE would consume a one-use grant twice after the command
+            // already ran. Older stream events had no state and remain supported below.
+            if step["state"].as_str().is_some_and(|state| state != "ACTIVE") {
+                return None;
+            }
             let tool = step["tool_name"]
                 .as_str()
                 .or_else(|| step["display_name"].as_str())
                 .or_else(|| step["tool"]["name"].as_str())?
                 .to_ascii_lowercase();
             (tool.contains("command") || tool.contains("terminal"))
-                .then(|| step["command"].as_str().map(str::to_string))
+                .then(|| antigravity_command(step).map(str::to_string))
                 .flatten()
         }
         _ => None,
     }
+}
+
+/// Antigravity 1.6.4 puts the command in `tool_info.parameters.CommandLine`, while older
+/// stream fixtures used a top-level `command` field on the step. Both are pre-execution events.
+fn antigravity_command(step: &serde_json::Value) -> Option<&str> {
+    step["tool_info"]["parameters"]["CommandLine"]
+        .as_str()
+        .or_else(|| step["command"].as_str())
 }
 
 /// Whether a command crosses the OS administrator/root boundary. Full capacity deliberately does
@@ -3548,7 +3562,7 @@ fn antigravity_activity(v: &serde_json::Value) -> Option<ActivitySignal> {
             if let Some(tool) = tool {
                 let detail = step["description"]
                     .as_str()
-                    .or_else(|| step["command"].as_str())
+                    .or_else(|| antigravity_command(step))
                     .or_else(|| step["query"].as_str())
                     .unwrap_or_default();
                 let lower = tool.to_ascii_lowercase();
@@ -3629,7 +3643,16 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
         Access::Chat | Access::Own => None,
         Access::Read => Some(vec!["read_file(*)"]),
         Access::Edit => Some(vec!["read_file(*)", "edit_file(*)", "write_file(*)"]),
-        Access::Unrestricted => Some(vec!["read_file(*)", "write_file(*)", "edit_file(*)", "run_command(*)"]),
+        // Antigravity 1.6.4 authorizes its shell tool as `command`, although its stream still
+        // names that tool `run_command`. Retain the legacy permission spelling too; 1.6.4 was
+        // live-probed with this exact pair.
+        Access::Unrestricted => Some(vec![
+            "read_file(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "run_command(*)",
+            "command(*)",
+        ]),
     }
 }
 
@@ -4182,6 +4205,23 @@ mod plan_tests {
             .as_deref(),
             Some("shutdown -h now")
         );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            )
+            .as_deref(),
+            Some("git reset --hard"),
+            "Antigravity 1.6.4 nests the command under tool_info.parameters.CommandLine"
+        );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            ),
+            None,
+            "the repeated DONE event is after execution and must not re-enter the guard"
+        );
     }
 
     #[test]
@@ -4395,7 +4435,20 @@ mod plan_tests {
         // allow rules run them instead, on every system.
         let agy = args(Kind::Antigravity, Access::Unrestricted);
         assert!(!agy.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(agy.iter().any(|a| a.contains("run_command(*)") && a.contains("read_file(*)")));
+        let settings = agy.windows(2)
+            .find_map(|pair| (pair[0] == "--settings").then_some(&pair[1]))
+            .expect("Antigravity settings");
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(
+            settings["permissions"]["allow"],
+            serde_json::json!([
+                "read_file(*)",
+                "write_file(*)",
+                "edit_file(*)",
+                "run_command(*)",
+                "command(*)"
+            ])
+        );
         assert!(has(&args(Kind::GeminiCli, Access::Unrestricted), &["--approval-mode", "yolo"]));
         for k in [Kind::Codex, Kind::ClaudeCode, Kind::Antigravity, Kind::GeminiCli] {
             assert!(!args(k, Access::Edit).iter().any(|a| a.contains("dangerously") || a == "yolo"));
@@ -5041,6 +5094,61 @@ sleep 30"#,
         assert!(error.contains("safety stop") && error.contains("REQUEST:"), "{error}");
         assert!(error.contains("Triggered by: git reset --hard"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn antigravity_164_command_event_stops_before_execution() {
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}'
+sleep 30
+touch "$(dirname "$0")/executed""#,
+        );
+        let marker = p.parent().unwrap().join("executed");
+        let ws = std::env::temp_dir().join(format!("consilium-agy-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let started = std::time::Instant::now();
+        let error = go(&p, Kind::Antigravity, Access::Unrestricted, Some(&ws), "system")
+            .await
+            .unwrap_err();
+        assert!(error.contains("safety stop") && error.contains("git reset --hard"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!marker.exists(), "the fake provider reached command execution after its ACTIVE event");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn antigravity_granted_command_is_checked_once_at_the_active_boundary() {
+        let command = "sudo apt-get install widget";
+        let script = format!(
+            r#"cat >/dev/null
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","error":""}}}}'"#,
+        );
+        let ws = std::env::temp_dir().join(format!("consilium-agy-grant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = fake(&script);
+        let reply = run_at_with_usage(
+            &p,
+            Kind::Antigravity,
+            Access::Unrestricted,
+            Some(&ws),
+            "system",
+            "prompt",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            RUN_TIMEOUT,
+            None,
+            vec![command.into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "done");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[tokio::test]
