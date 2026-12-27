@@ -1393,6 +1393,7 @@ function agentState(a: AgentInfo): "ready" | "signin" | "missing" | "benched" {
 function isExhausted(a: AgentInfo): boolean {
   if (isLocalOffline(a)) return false;
   if (agentState(a) === "benched") return true;
+  if (a.id === "gemini" && a.gemini_lowest_retry) return false;
   const u = a.usage;
   if (!u) return false;
   return (u.overall?.remaining_percent ?? u.remaining_percent) <= 0;

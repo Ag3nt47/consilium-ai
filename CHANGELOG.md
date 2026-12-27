@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3
+
+- **Gemini lowest-model fallback before benching.** If Gemini reports exhausted quota, Consilium selects the lowest eligible model the installed CLI advertises (Flash-Lite if listed, otherwise the lowest Flash tier, or the lowest remaining Gemini tier). It gives that model real work before handing off to another council member, including when a background usage check says the shared quota is zero. The displayed quota remains unchanged. An actual rejection ends the trial until its cooldown/reset, and the trial state survives restarts. A model switch is announced in the chat and app notification. Other providers keep their existing fallback behavior.
+
 ## 0.5.2
 
 - **Council model settings:** ChatGPT now discovers selectable models from the installed Codex CLI, including GPT-6.3 Astra when available; Claude includes Fable. If Astra is missing from the catalog, an explicit override is available, subject to CLI/account access. Model lists refresh when reopened and long lists scroll.

@@ -3672,18 +3672,38 @@ checking what it would remove (list the folder first), so everything else still 
                 let Err(error) = &result else { break result };
                 if attempts >= 3 || cancel.is_cancelled()
                     || local
-                    || agents::is_codex_policy_block(error)
-                    || crate::bench::usage_limit(error, store::now_ms()).is_none() {
+                    || agents::is_codex_policy_block(error) {
                     break result;
                 }
-                let reading = tokio::select! {
-                    reading = agents::usage_of(agent, chosen_model.as_deref()) => reading,
-                    _ = cancel.cancelled() => return Err("stopped".into()),
+                let now = store::now_ms();
+                let Some(until) = crate::bench::usage_limit(error, now) else {
+                    // A failed lowest-tier attempt cannot keep the shared-quota grace open.
+                    if agent.id == "gemini" && workload_host.bench.gemini_retry_active(now) {
+                        if let Some(model) = chosen_model.as_deref() {
+                            workload_host.bench.deny_gemini_retry(model, now, now + crate::bench::DEFAULT_COOLDOWN_MS);
+                        }
+                    }
+                    break result;
                 };
-                let Some(reading) = reading else { break result };
-                let Some((next, _, notice)) = crate::usage::fallback_model(
-                    &workload_host.config, agent, chosen_model.as_deref(), &reading, &cancel,
-                ).await else { break result };
+                let fallback = if agent.id == "gemini" {
+                    // Gemini's group meter cannot prove a cheaper model is exhausted. Give the
+                    // lowest advertised model one real attempt before handing off to the council.
+                    crate::usage::gemini_lowest_fallback(
+                        &workload_host.config, &workload_host.bench, agent,
+                        chosen_model.as_deref(), true, until, &cancel,
+                    ).await
+                } else {
+                    let reading = tokio::select! {
+                        reading = agents::usage_of(agent, chosen_model.as_deref()) => reading,
+                        _ = cancel.cancelled() => return Err("stopped".into()),
+                    };
+                    if let Some(reading) = reading {
+                        crate::usage::fallback_model(
+                            &workload_host.config, agent, chosen_model.as_deref(), &reading, &cancel,
+                        ).await.map(|(next, _, notice)| (next, notice))
+                    } else { None }
+                };
+                let Some((next, notice)) = fallback else { break result };
                 chosen_model = Some(next);
                 attempts += 1;
                 workload_host.bench.clear(agent.id);

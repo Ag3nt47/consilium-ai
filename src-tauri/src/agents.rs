@@ -117,6 +117,9 @@ pub struct AgentInfo {
     /// Whether `benched_until` came from the AI itself (not Consilium's retry guess).
     #[serde(default)]
     pub reset_known: bool,
+    /// The reported shared quota remains unchanged while the lowest Gemini model gets a trial.
+    #[serde(default)]
+    pub gemini_lowest_retry: bool,
     /// The model chosen in its council box (#29), or None for the CLI's own default.
     pub model: Option<String>,
     /// For a local model on this computer: "on", "off" or "starting" (see `localpower`).
@@ -860,6 +863,7 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         hint: install_hint.into(),
         benched_until: None,
         reset_known: false,
+        gemini_lowest_retry: false,
         model: None,
         local_power: None,
     };
@@ -946,6 +950,7 @@ async fn api_status(
         },
         benched_until: None,
         reset_known: false,
+        gemini_lowest_retry: false,
         model: None,
         local_power: power.map(str::to_string),
     };

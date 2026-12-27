@@ -344,6 +344,7 @@ async fn agents_status(state: State<'_, AppState>) -> Result<Vec<agents::AgentIn
         let mut info = result.map_err(|e| format!("AI status check failed: {e}"))?;
         info.benched_until = state.engine.bench.until(&info.id, now);
         info.reset_known = info.benched_until.is_some() && state.engine.bench.reset_known(&info.id);
+        info.gemini_lowest_retry = info.id == "gemini" && state.engine.bench.gemini_retry_active(now);
         info.model = config.model(&info.id);
         out.push(info);
     }
@@ -937,6 +938,7 @@ fn set_member(state: State<AppState>, agent: String, member: bool) -> Result<(),
 /// Lets an AI that ran out of usage be asked again now, without waiting for its reset time.
 #[tauri::command]
 fn unbench(state: State<AppState>, agent: String) {
+    if agent == "gemini" { state.engine.bench.reset_gemini_retry(); }
     state.engine.bench.clear(&agent);
 }
 
@@ -959,7 +961,12 @@ async fn set_model(state: State<'_, AppState>, agent: String, model: Option<Stri
             return Err(format!("{m} isn't a model {} offers", a.name));
         }
     }
-    state.engine.config.set_model(&agent, chosen).map(|_| ())
+    let before = state.engine.config.model(&agent);
+    state.engine.config.set_model(&agent, chosen)?;
+    if agent == "gemini" && before.as_deref() != chosen {
+        state.engine.bench.reset_gemini_retry();
+    }
+    Ok(())
 }
 
 /// The models one AI's CLI offers, for its council-box picker (#29).

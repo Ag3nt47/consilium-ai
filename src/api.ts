@@ -502,6 +502,8 @@ export interface AgentInfo {
   benched_until?: number | null;
   /** Whether that time came from the AI's own tool, not Consilium's retry guess. */
   reset_known?: boolean;
+  /** A lowest-tier Gemini trial is allowed despite the shared meter showing zero. */
+  gemini_lowest_retry?: boolean;
   /** The model chosen in its council box (#29); null means the CLI's own default. */
   model?: string | null;
   /** For a local model on this computer: "on", "off" (the default) or "starting". */

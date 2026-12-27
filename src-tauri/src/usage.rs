@@ -151,13 +151,55 @@ fn model_rank(kind: agents::Kind, model: &str) -> Option<usize> {
         // Gemini currently reports shared group limits, so this ordering is only used if
         // its CLI ever supplies distinct model and plan allowances.
         agents::Kind::GeminiCli | agents::Kind::Antigravity => {
-            if model.contains("flash-lite") || model.contains("flash lite") { return Some(3); }
-            if model.contains("flash-low") || model.contains("flash (low)") { return Some(2); }
+            if model.contains("flash-lite") || model.contains("flash lite") || model.contains("flash_lite") { return Some(3); }
+            if model.contains("flash-low") || model.contains("flash (low)") || model.contains("flash-minimal") { return Some(2); }
             &["pro", "flash"]
         }
         _ => return None,
     };
     families.iter().position(|family| model.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == *family))
+}
+
+/// Prefer the least expensive documented Gemini family actually returned by this installation.
+fn lowest_gemini_model(offered: Vec<agents::ModelChoice>) -> Option<agents::ModelChoice> {
+    offered.into_iter()
+        .filter(|m| m.id.starts_with("gemini-"))
+        .filter_map(|m| model_rank(agents::Kind::Antigravity, &m.id).map(|rank| (rank, m)))
+        .max_by(|(ar, a), (br, b)| ar.cmp(br).then_with(|| b.id.cmp(&a.id)))
+        .map(|(_, model)| model)
+}
+
+/// Gemini sometimes allows a cheaper model after the shared usage display reaches zero.
+/// Try the lowest advertised tier, without inventing quota or attempting to bypass a refusal.
+pub(crate) async fn gemini_lowest_fallback(
+    config: &crate::config::Config,
+    bench: &crate::bench::Bench,
+    agent: &agents::Agent,
+    expected: Option<&str>,
+    after_error: bool,
+    until: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<(String, String)> {
+    if agent.id != "gemini" || cancel.is_cancelled() { return None; }
+    let offered = tokio::select! {
+        offered = agents::list_models(agent) => offered,
+        _ = cancel.cancelled() => return None,
+    };
+    let lowest = lowest_gemini_model(offered)?;
+    let now = now_ms();
+    if after_error && expected == Some(lowest.id.as_str()) {
+        // The lowest model itself already refused a real request.
+        bench.deny_gemini_retry(&lowest.id, now, until);
+        return None;
+    }
+    if !bench.can_try_gemini(&lowest.id, now) || cancel.is_cancelled() { return None; }
+    if !config.set_model_if_current(agent.id, expected, &lowest.id).ok()? { return None; }
+    if !bench.arm_gemini_retry(&lowest.id, now, until) { return None; }
+    let note = format!(
+        "Model fallback: Gemini is trying {} (lowest available in the CLI) before sitting out. The reported quota may still be exhausted; if this model is refused, Gemini will be benched.",
+        lowest.name
+    );
+    Some((lowest.id, note))
 }
 
 fn model_only_exhausted(usage: &UsageStatus) -> bool {
@@ -225,12 +267,27 @@ async fn sample(engine: &Engine, skip_if_fresh: bool) -> Snapshot {
         let expected = engine.config.model(agent.id);
         let model = expected.clone().or_else(|| last.get(agent.id).cloned());
         let config = engine.config.clone();
+        let bench = engine.bench.clone();
         tasks.spawn(async move {
             let mut reading = agents::usage_of(agent, model.as_deref()).await;
             let mut note = None;
             if let Some(usage) = &reading {
-                if let Some((_, replacement, notification)) = fallback_model(
-                    &config, agent, expected.as_deref(), usage, &tokio_util::sync::CancellationToken::new(),
+                let cancel = tokio_util::sync::CancellationToken::new();
+                if agent.id == "gemini" && usage.remaining_percent == 0 {
+                    let now = now_ms();
+                    let until = usage.windows.iter().filter(|w| w.remaining_percent == 0)
+                        .filter_map(|w| w.resets_at).filter(|&t| t > now).max()
+                        .unwrap_or(now + crate::bench::DEFAULT_COOLDOWN_MS);
+                    if !bench.gemini_retry_active(now) {
+                        if let Some((_, notification)) = gemini_lowest_fallback(
+                            &config, &bench, agent, expected.as_deref(), false, until, &cancel,
+                        ).await {
+                            // Keep the actual 0% meter; the bench's bounded trial admits real work.
+                            note = Some(notification);
+                        }
+                    }
+                } else if let Some((_, replacement, notification)) = fallback_model(
+                    &config, agent, expected.as_deref(), usage, &cancel,
                 ).await {
                     reading = Some(replacement);
                     note = Some(notification);
@@ -646,6 +703,15 @@ mod capacity_tests {
             model: Some(meter(20, false)), resets_available: None,
         })]), ..Snapshot::default() }
     }
+    #[test]
+    fn gemini_uses_lowest_advertised_model_not_a_guessed_model() {
+        let choices = |ids: &[&str]| ids.iter().map(|id| agents::ModelChoice { id: (*id).into(), name: (*id).into() }).collect();
+        assert_eq!(lowest_gemini_model(choices(&["gemini-3.8-pro", "gemini-3.8-flash-high", "gemini-3.8-flash-low", "gemini-3.1-flash-lite"])).unwrap().id, "gemini-3.1-flash-lite");
+        assert_eq!(lowest_gemini_model(choices(&["gemini-3.8-pro", "gemini-3.8-flash-low", "gemini-3.8-flash-high"])).unwrap().id, "gemini-3.8-flash-low");
+        assert_eq!(lowest_gemini_model(choices(&["gemini-3.8-pro", "gemini-3.8-flash"])).unwrap().id, "gemini-3.8-flash");
+        assert!(lowest_gemini_model(choices(&["claude-haiku", "unknown"])).is_none());
+    }
+
     #[test]
     fn fallback_uses_lower_tiers_only_and_never_shared_plan_exhaustion() {
         let options = |ids: &[&str]| ids.iter().map(|id| agents::ModelChoice { id: (*id).into(), name: (*id).into() }).collect();
