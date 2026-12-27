@@ -153,6 +153,7 @@ import {
   EXPLAINABILITY_SETTLE_MS,
   createSlotFloorState,
   nextSlotFloor,
+  observeExplainabilitySlot,
   slotMinBlockSize,
   type SlotFloorState,
 } from "./explainability-layout.mjs";
@@ -2026,22 +2027,7 @@ function useExplainabilitySlotStability(
       }
     }
 
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(apply);
-    ro.observe(el);
-    Array.from(el.children).forEach((child) => ro.observe(child));
-    const mo = new MutationObserver((records) => {
-      for (const record of records) {
-        record.addedNodes.forEach((node) => node instanceof Element && ro.observe(node));
-        record.removedNodes.forEach((node) => node instanceof Element && ro.unobserve(node));
-      }
-      apply();
-    });
-    mo.observe(el, { childList: true });
-    return () => {
-      ro.disconnect();
-      mo.disconnect();
-    };
+    return observeExplainabilitySlot(el, apply);
   }, [ref, active, conversation]);
 
   useEffect(() => () => {

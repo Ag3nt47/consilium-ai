@@ -5,6 +5,7 @@ import {
   EXPLAINABILITY_BASELINE_HEIGHT,
   createSlotFloorState,
   nextSlotFloor,
+  observeExplainabilitySlot,
   slotMinBlockSize,
 } from "../src/explainability-layout.mjs";
 
@@ -74,4 +75,65 @@ test("explainability slot floor resets when horizontal width changes beyond tole
   state = nextSlotFloor(state, { active: true, contentHeight: 60, width: 1050 });
   assert.equal(state.floor, 60);
   assert.equal(slotMinBlockSize(EXPLAINABILITY_BASELINE_HEIGHT), "");
+});
+
+test("explainability slot defers and deduplicates resize notifications across frames", () => {
+  const frames = new Map();
+  let nextFrame = 0;
+  let resize, mutation;
+  const observed = new Set();
+  const child = { nodeType: 1 };
+  const added = { nodeType: 1 };
+  const element = {
+    isConnected: true,
+    children: [child],
+  };
+  let applies = 0;
+  const stop = observeExplainabilitySlot(element, () => { applies += 1; }, {
+    requestAnimationFrame(cb) { frames.set(++nextFrame, cb); return nextFrame; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+    ResizeObserver: class {
+      constructor(cb) { resize = cb; }
+      observe(target) { observed.add(target); }
+      unobserve(target) { observed.delete(target); }
+      disconnect() { observed.clear(); }
+    },
+    MutationObserver: class {
+      constructor(cb) { mutation = cb; }
+      observe() {}
+      disconnect() {}
+    },
+  });
+
+  assert.equal(observed.has(element), true);
+  assert.equal(observed.has(child), true);
+  assert.equal(applies, 0);
+
+  // Repeated synchronous ResizeObserver deliveries queue a single rAF callback.
+  resize();
+  resize();
+  resize();
+  assert.equal(applies, 0);
+  assert.equal(frames.size, 1);
+
+  const [flush] = [...frames.values()];
+  frames.clear();
+  flush();
+  assert.equal(applies, 1);
+
+  // A child-list mutation cancels any stale queued resize and applies immediately.
+  resize();
+  assert.equal(frames.size, 1);
+  mutation([{ addedNodes: [added], removedNodes: [child] }]);
+  assert.equal(frames.size, 0);
+  assert.equal(applies, 2);
+  assert.equal(observed.has(added), true);
+  assert.equal(observed.has(child), false);
+
+  // Disconnecting cancels pending frames and skips disconnected slots.
+  resize();
+  assert.equal(frames.size, 1);
+  stop();
+  assert.equal(frames.size, 0);
+  assert.equal(observed.size, 0);
 });
