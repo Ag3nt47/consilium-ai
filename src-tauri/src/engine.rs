@@ -4141,7 +4141,7 @@ checking what it would remove (list the folder first), so everything else still 
                 let board = crate::tasks::load(self.store.dir(), &self.conversation);
                 let held = crate::tasks::retain_light_ops(&mut ops, &board, agent.id, &named);
                 if held > 0 {
-                    let note = format!("Consilium held {held} task update(s) from {}. Local AIs can take only light tasks, their own tasks, or tasks the human names by number, and cannot change effort.", agent.name);
+                    let note = format!("Consilium held {held} task update(s) from {}. Local AIs can take only light tasks, their own tasks, or tasks the human names by number, and cannot change the effort of an unnamed task.", agent.name);
                     if !events.iter().rev().take(12).any(|event| event.sender == council::CONSILIUM && event.text.contains(&note)) {
                         notes.push(note);
                     }
