@@ -1354,6 +1354,19 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   const inner = useRef<HTMLDivElement>(null);
   useEffect(() => () => window.clearTimeout(peekTimer.current), []);
   useEffect(() => {
+    const leaveWindow = () => {
+      over.current = false;
+      window.clearTimeout(peekTimer.current);
+      if (!inner.current?.contains(document.activeElement)) setPeek(false);
+    };
+    document.documentElement.addEventListener("mouseleave", leaveWindow);
+    window.addEventListener("blur", leaveWindow);
+    return () => {
+      document.documentElement.removeEventListener("mouseleave", leaveWindow);
+      window.removeEventListener("blur", leaveWindow);
+    };
+  }, []);
+  useEffect(() => {
     setArmed(false);
     if (!peek) return;
     const timer = window.setTimeout(() => setArmed(true), TRAY_ARM_MS);
@@ -1378,6 +1391,11 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
     setCollapsed((c) => !c);
   };
   const item = items[index];
+  // A focused action can disappear when its request is answered without dispatching blur. If the
+  // pointer has also left, reconcile the temporary opening with the real focus owner.
+  useEffect(() => {
+    if (!over.current && !inner.current?.contains(document.activeElement)) setPeek(false);
+  }, [item?.key]);
   if (!item) return null;
   const from = senderName(item.event.sender, agents);
   const many = items.length > 1;
