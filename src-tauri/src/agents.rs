@@ -1780,7 +1780,7 @@ async fn execute(
                         ));
                     }
                 }
-                if !elevated_command(command) && crate::toolbox::install_command(command) {
+                if !elevated_command(command) && crate::toolbox::install_command_in(command, dir) {
                     if let Some(index) = elevated_commands
                         .iter()
                         .position(|grant| install_grant_matches(&normalized, grant))
@@ -5212,6 +5212,29 @@ printf 'done' > "$out""#
         assert!(run(vec![command.into()]).await.is_err());
         let ok = run(vec![format!("{}{command}", crate::prompt::INSTALL_GRANT_PREFIX)]).await.unwrap();
         assert_eq!(ok.text, "done");
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
+    async fn direct_project_venv_install_does_not_need_an_install_grant() {
+        let command = ".venv/bin/python -m pip install pytest==8.3.5";
+        let script = format!(
+            r#"while [ "$1" != "-o" ]; do shift; done; out="$2"; cat >/dev/null
+echo '{{"type":"item.started","item":{{"type":"command_execution","command":"{command}"}}}}'
+printf 'done' > "$out""#
+        );
+        let ws = std::env::temp_dir().join(format!("consilium-project-venv-install-{}", uuid::Uuid::new_v4()));
+        let bin = ws.join(".venv/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(ws.join(".venv/pyvenv.cfg"), "home = test\n").unwrap();
+        std::fs::write(bin.join("python"), "").unwrap();
+        let p = fake(&script);
+
+        let reply = go(&p, Kind::Codex, Access::Unrestricted, Some(&ws), "system")
+            .await
+            .unwrap();
+        assert_eq!(reply, "done");
+
         let _ = std::fs::remove_dir_all(ws);
     }
 

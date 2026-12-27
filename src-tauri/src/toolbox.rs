@@ -351,17 +351,130 @@ pub(crate) fn powershell_command_flag(arg: &str) -> bool {
     !rest.is_empty() && "command".starts_with(rest)
 }
 
-/// Whether one shell segment installs software system-wide (outside the project).
-pub fn install_segment(segment: &str) -> bool {
-    install_words(words(segment)) || install_words(quoted_words(segment))
+fn install_segment_in(segment: &str, workspace: Option<&Path>) -> bool {
+    install_words(words(segment), workspace) || install_words(quoted_words(segment), workspace)
 }
 
-fn install_words(words: Vec<String>) -> bool {
+fn python_or_pip_program(program: &str) -> bool {
+    let program = program.trim_end_matches(".exe").trim_end_matches(".cmd");
+    ["python", "pip"].iter().any(|prefix| {
+        program == *prefix
+            || program.strip_prefix(prefix).is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix.chars().any(|character| character.is_ascii_digit())
+                    && suffix
+                        .chars()
+                        .all(|character| character.is_ascii_digit() || character == '.')
+            })
+    }) || program == "py"
+}
+
+/// A project dependency install is exempt only when the command names the Python or pip binary
+/// in the workspace's direct `.venv` or `venv`. The environment and binary must already exist;
+/// resolving the environment root prevents a symlink from turning a project-looking path into an
+/// install elsewhere. The binary itself may be a normal virtualenv symlink to the base Python.
+fn project_venv_program(program: &str, workspace: Option<&Path>) -> bool {
+    let Some(workspace) = workspace.and_then(|path| path.canonicalize().ok()) else {
+        return false;
+    };
+    let normalized = program.replace('\\', "/");
+    if normalized.starts_with(['/', '~', '$', '%']) || normalized.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts.len() != 3
+        || parts.iter().any(|part| *part == "..")
+        || !matches!(parts[0], ".venv" | "venv")
+        || !matches!(parts[1].to_ascii_lowercase().as_str(), "bin" | "scripts")
+        || !python_or_pip_program(&parts[2].to_ascii_lowercase())
+    {
+        return false;
+    }
+
+    let root = workspace.join(parts[0]);
+    let Ok(root) = root.canonicalize() else { return false };
+    if root.parent() != Some(workspace.as_path()) || !root.join("pyvenv.cfg").is_file() {
+        return false;
+    }
+    let bin = root.join(parts[1]);
+    let executable = bin.join(parts[2]);
+    bin.canonicalize().is_ok_and(|resolved| resolved.starts_with(&root)) && executable.is_file()
+}
+
+fn pip_targets_outside_venv(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let flag = arg.split('=').next().unwrap_or(arg);
+        matches!(
+            flag,
+            "--user"
+                | "--system"
+                | "--break-system-packages"
+                | "--prefix"
+                | "--root"
+                | "--target"
+                | "-t"
+                | "--python"
+        ) || arg.starts_with("-t") && arg.len() > 2
+    })
+}
+
+fn pip_install_args(args: &[String]) -> Option<&[String]> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "install" {
+            return Some(&args[index + 1..]);
+        }
+        if arg == "--" || !arg.starts_with('-') {
+            return None;
+        }
+        let flag = arg.split('=').next().unwrap_or(arg);
+        let takes_value = matches!(
+            flag,
+            "--python"
+                | "--log"
+                | "--proxy"
+                | "--retries"
+                | "--timeout"
+                | "--exists-action"
+                | "--trusted-host"
+                | "--cert"
+                | "--client-cert"
+                | "--cache-dir"
+                | "--keyring-provider"
+        );
+        index += 1 + usize::from(takes_value && !arg.contains('=') && index + 1 < args.len());
+    }
+    None
+}
+
+fn install_words(words: Vec<String>, workspace: Option<&Path>) -> bool {
     let mut start = 0;
-    while start < words.len() && matches!(words[start].as_str(), "sudo" | "doas" | "env" | "command" | "gsudo") {
+    let mut indirect = false;
+    while start < words.len() && environment_assignment(&words[start]) {
+        indirect = true;
         start += 1;
-        while start < words.len() && (words[start].starts_with('-') || words[start].contains('=')) {
-            start += 1;
+    }
+    while start < words.len() && matches!(words[start].as_str(), "sudo" | "doas" | "env" | "command" | "gsudo") {
+        let wrapper = words[start].as_str();
+        indirect = true;
+        start += 1;
+        while start < words.len() {
+            if environment_assignment(&words[start]) {
+                start += 1;
+            } else if words[start] == "--" {
+                start += 1;
+                break;
+            } else if words[start].starts_with('-') {
+                let takes_value = wrapper_option_takes_value(wrapper, &words[start])
+                    && !words[start].contains('=');
+                start += 1 + usize::from(takes_value && start + 1 < words.len());
+            } else {
+                break;
+            }
         }
     }
     let Some(first) = words.get(start) else { return false };
@@ -375,8 +488,8 @@ fn install_words(words: Vec<String>) -> bool {
         "npm" | "pnpm" => global && matches!(sub, "install" | "i" | "add" | "update" | "link"),
         "yarn" => sub == "global" && args.iter().any(|a| a == "add"),
         "bun" => global && matches!(sub, "add" | "install" | "i"),
-        "pip" | "pip3" | "python" | "python3" | "py" => {
-            let pip_args: &[String] = if matches!(program, "python" | "python3" | "py") {
+        program if python_or_pip_program(program) => {
+            let pip_args: &[String] = if program == "py" || program.starts_with("python") {
                 match args.iter().position(|a| a == "pip") {
                     Some(i) if args.get(i.saturating_sub(1)).is_some_and(|a| a == "-m") => &args[i + 1..],
                     _ => return false,
@@ -384,8 +497,18 @@ fn install_words(words: Vec<String>) -> bool {
             } else {
                 args
             };
-            pip_args.first().is_some_and(|a| a == "install")
-                && !pip_args.iter().any(|a| matches!(a.as_str(), "-r" | "--requirement" | "-e" | "--editable" | "--target" | "-t"))
+            let Some(install_args) = pip_install_args(pip_args) else {
+                return false;
+            };
+            if pip_targets_outside_venv(pip_args) {
+                return true;
+            }
+            if !indirect && project_venv_program(first, workspace) {
+                return false;
+            }
+            !install_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-r" | "--requirement" | "-e" | "--editable"))
         }
         "pipx" => matches!(sub, "install" | "inject" | "upgrade"),
         "uv" => sub == "tool" && args.iter().any(|a| a == "install"),
@@ -404,23 +527,69 @@ fn install_words(words: Vec<String>) -> bool {
         "powershell" | "pwsh" => args
             .iter()
             .position(|a| powershell_command_flag(a))
-            .is_some_and(|i| install_command_inner(&args[i + 1..].join(" "))),
+            .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
         "sh" | "bash" | "zsh" | "cmd" => args
             .iter()
             .position(|a| matches!(a.as_str(), "-c" | "/c" | "-command" | "-lc"))
-            .is_some_and(|i| install_command_inner(&args[i + 1..].join(" "))),
+            .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
         _ => false,
     }
 }
 
-fn install_command_inner(command: &str) -> bool {
-    command.split(['&', ';', '\n', '|']).any(install_segment)
+fn changes_directory(segment: &str) -> bool {
+    [words(segment), quoted_words(segment)].into_iter().any(|tokens| {
+        let mut start = 0;
+        while start < tokens.len() && environment_assignment(&tokens[start]) {
+            start += 1;
+        }
+        while start < tokens.len()
+            && matches!(tokens[start].as_str(), "sudo" | "doas" | "env" | "command" | "gsudo")
+        {
+            let wrapper = tokens[start].as_str();
+            start += 1;
+            while start < tokens.len() {
+                if environment_assignment(&tokens[start]) {
+                    start += 1;
+                } else if tokens[start] == "--" {
+                    start += 1;
+                    break;
+                } else if tokens[start].starts_with('-') {
+                    let takes_value = wrapper_option_takes_value(wrapper, &tokens[start])
+                        && !tokens[start].contains('=');
+                    start += 1 + usize::from(takes_value && start + 1 < tokens.len());
+                } else {
+                    break;
+                }
+            }
+        }
+        tokens.get(start).is_some_and(|word| {
+            matches!(
+                command_program(word),
+                "cd" | "chdir" | "pushd" | "popd" | "set-location" | "sl" | "push-location" | "pop-location"
+            )
+        })
+    })
+}
+
+fn install_command_inner_in(command: &str, workspace: Option<&Path>) -> bool {
+    let mut workspace = workspace;
+    for segment in command.split(['&', ';', '\n', '|']) {
+        if install_segment_in(segment, workspace) {
+            return true;
+        }
+        if changes_directory(segment) {
+            // A static classifier cannot prove where a later relative path resolves after `cd`.
+            // Fall back to the protected boundary rather than trusting the original workspace.
+            workspace = None;
+        }
+    }
+    false
 }
 
 /// Whether a Python process on the right of a pipe executes the bytes arriving on stdin.
 /// `python -c` and `python -m` commonly use stdin as data, so those are not remote-script
 /// installers unless a `-c` snippet explicitly evaluates stdin. Package installs such as
-/// `python -m pip install` are detected separately by `install_command_inner`.
+/// `python -m pip install` are detected separately by `install_command_inner_in`.
 fn piped_python_executes_stdin(part: &str, words: &[String]) -> bool {
     let args = &words[1..];
     let mode = args
@@ -543,6 +712,16 @@ fn starts_downloader_words(words: Vec<String>) -> bool {
 /// Whether a command installs software onto the computer (not a project-local dependency).
 /// `curl … | sh` style installers count too.
 pub fn install_command(command: &str) -> bool {
+    install_command_with_workspace(command, None)
+}
+
+/// Whether a command installs software outside `workspace`. A direct pip install through an
+/// already-created `.venv` or `venv` is project-local and does not cross the install boundary.
+pub fn install_command_in(command: &str, workspace: &Path) -> bool {
+    install_command_with_workspace(command, Some(workspace))
+}
+
+fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bool {
     let lower = command.to_ascii_lowercase();
     // Match complete tool names, including executable paths and Windows suffixes.
     // Match only command positions: substring or argument matching treats ordinary
@@ -556,7 +735,7 @@ pub fn install_command(command: &str) -> bool {
             piped_interpreter(part)
                 || w.iter().take(3).any(|p| p == "sudo") && w.iter().any(|p| matches!(p.as_str(), "sh" | "bash"))
         });
-    piped_installer || install_command_inner(command)
+    piped_installer || install_command_inner_in(command, workspace)
 }
 
 #[cfg(test)]
@@ -572,6 +751,7 @@ mod tests {
             "npm i --global typescript",
             "pip3 install requests",
             "python3 -m pip install frida-tools",
+            "pip --disable-pip-version-check install requests",
             "pipx install poetry",
             "uv tool install ruff",
             "cargo install ripgrep",
@@ -620,6 +800,96 @@ mod tests {
         ] {
             assert!(!install_command(command), "ordinary work should be allowed: {command}");
         }
+    }
+
+    fn make_test_venv(workspace: &Path, name: &str, bin: &str, programs: &[&str]) {
+        let root = workspace.join(name);
+        std::fs::create_dir_all(root.join(bin)).unwrap();
+        std::fs::write(root.join("pyvenv.cfg"), "home = test\n").unwrap();
+        for program in programs {
+            std::fs::write(root.join(bin).join(program), "").unwrap();
+        }
+    }
+
+    #[test]
+    fn direct_existing_project_venv_installs_do_not_need_approval() {
+        let workspace = std::env::temp_dir().join(format!("consilium-project-venv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        make_test_venv(&workspace, ".venv", "bin", &["python", "python3.12", "pip3"]);
+        make_test_venv(&workspace, "venv", "Scripts", &["python.exe", "pip.exe"]);
+
+        for command in [
+            ".venv/bin/python -m pip install pytest==8.3.5 pydantic==2.10.6",
+            "./.venv/bin/python3.12 -m pip install pytest",
+            ".venv/bin/pip3 install pytest",
+            ".venv/bin/python -m pip --disable-pip-version-check install pytest",
+            r"venv\Scripts\python.exe -m pip install pytest",
+            r"venv\Scripts\pip.exe install pytest",
+            "bash -lc '.venv/bin/python -m pip install pytest'",
+            ".venv/bin/python -m ensurepip --upgrade && .venv/bin/python -m pip install pytest websockets",
+        ] {
+            assert!(install_command(command), "without a workspace, approval stays required: {command}");
+            assert!(!install_command_in(command, &workspace), "project venv should be allowed: {command}");
+        }
+
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn project_venv_exception_fails_closed_for_redirects_and_unresolved_paths() {
+        let workspace = std::env::temp_dir().join(format!("consilium-project-venv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        make_test_venv(&workspace, ".venv", "bin", &["python", "pip"]);
+        std::fs::create_dir_all(workspace.join("packages/app/.venv/bin")).unwrap();
+        std::fs::write(workspace.join("packages/app/.venv/pyvenv.cfg"), "home = test\n").unwrap();
+        std::fs::write(workspace.join("packages/app/.venv/bin/python"), "").unwrap();
+
+        for command in [
+            ".venv/bin/python -m pip install --user pytest",
+            ".venv/bin/python -m pip install --prefix ./prefix pytest",
+            ".venv/bin/python -m pip install --root ./root pytest",
+            ".venv/bin/python -m pip install --target ./vendor pytest",
+            ".venv/bin/python -m pip install -t./vendor pytest",
+            ".venv/bin/python -m pip install --python .venv/bin/python pytest",
+            "sudo .venv/bin/python -m pip install pytest",
+            "env PIP_USER=0 .venv/bin/python -m pip install pytest",
+            "env -C /tmp .venv/bin/python -m pip install pytest",
+            "env --chdir /tmp .venv/bin/python -m pip install pytest",
+            "PIP_DISABLE_PIP_VERSION_CHECK=1 .venv/bin/python -m pip install pytest",
+            ".venv/bin/python -m pip --python /usr/bin/python3 install pytest",
+            "pip --python /usr/bin/python3 install pytest",
+            "cd /tmp && .venv/bin/python -m pip install pytest",
+            "command cd /tmp && .venv/bin/python -m pip install pytest",
+            "sudo -u root cd /tmp && .venv/bin/python -m pip install pytest",
+            "packages/app/.venv/bin/python -m pip install pytest",
+            "../.venv/bin/python -m pip install pytest",
+            "/.venv/bin/python -m pip install pytest",
+            r"\.venv\Scripts\python.exe -m pip install pytest",
+            "~/.venv/bin/python -m pip install pytest",
+            ".venv/bin/python3.13 -m pip install pytest",
+            "missing/bin/python -m pip install pytest",
+            "pip install --user -r requirements.txt",
+        ] {
+            assert!(install_command_in(command, &workspace), "must keep approval boundary: {command}");
+        }
+
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_venv_symlink_outside_workspace_is_not_trusted() {
+        let workspace = std::env::temp_dir().join(format!("consilium-project-venv-link-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("consilium-outside-venv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        make_test_venv(&outside, "venv", "bin", &["python"]);
+        std::os::unix::fs::symlink(outside.join("venv"), workspace.join(".venv")).unwrap();
+
+        let command = ".venv/bin/python -m pip install pytest";
+        assert!(install_command_in(command, &workspace));
+
+        let _ = std::fs::remove_dir_all(workspace);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]
