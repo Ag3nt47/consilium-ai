@@ -1316,6 +1316,11 @@ function TrayControl({ item, controls }: {
   );
 }
 
+/** How long the mouse rests on the folded request tray before it opens, so passing over it does nothing. */
+const TRAY_PEEK_MS = 180;
+/** The tray grows upwards, which puts its buttons under a still mouse. They take no clicks until it has settled. */
+const TRAY_ARM_MS = 450;
+
 /** The waiting requests and commands, one at a time, pinned above the message box. */
 function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, autoApprovalKeys, autoApproves, arrivals, reveal, writing, netrunner }: {
   items: PendingItem[];
@@ -1341,12 +1346,43 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   const [collapsed, setCollapsed] = useState(autoRun);
   // Follow auto-run when it is switched on or off; the ▴/▾ button still overrides it until then.
   useEffect(() => setCollapsed(autoRun), [autoRun]);
+  // While folded, resting the mouse on the tray opens it until the mouse leaves; ▴ keeps it open.
+  const [peek, setPeek] = useState(false);
+  const [armed, setArmed] = useState(false);
+  const over = useRef(false);
+  const peekTimer = useRef(0);
+  const inner = useRef<HTMLDivElement>(null);
+  useEffect(() => () => window.clearTimeout(peekTimer.current), []);
+  useEffect(() => {
+    setArmed(false);
+    if (!peek) return;
+    const timer = window.setTimeout(() => setArmed(true), TRAY_ARM_MS);
+    return () => window.clearTimeout(timer);
+  }, [peek]);
+  const open = !collapsed || peek;
+  const enter = (event: React.PointerEvent) => {
+    if (event.pointerType === "touch") return;
+    over.current = true;
+    window.clearTimeout(peekTimer.current);
+    if (collapsed) peekTimer.current = window.setTimeout(() => setPeek(true), TRAY_PEEK_MS);
+  };
+  const leave = () => {
+    over.current = false;
+    window.clearTimeout(peekTimer.current);
+    // Someone typing an answer keeps the tray open until they click elsewhere.
+    if (!inner.current?.contains(document.activeElement)) setPeek(false);
+  };
+  const toggle = () => {
+    window.clearTimeout(peekTimer.current);
+    setPeek(false);
+    setCollapsed((c) => !c);
+  };
   const item = items[index];
   if (!item) return null;
   const from = senderName(item.event.sender, agents);
   const many = items.length > 1;
   return (
-    <div className={`request-tray${collapsed ? " collapsed" : ""}`} role="region" aria-label="Waiting requests">
+    <div className={`request-tray${open ? "" : " collapsed"}`} role="region" aria-label="Waiting requests" onPointerEnter={enter} onPointerLeave={leave}>
       <div className="request-tray-head">
         <span className="request-tray-count" aria-live="polite">
           {items.length} waiting
@@ -1358,12 +1394,13 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index - 1)} title="Previous waiting request" aria-label="Previous request">‹</button>
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index + 1)} title="Next waiting request" aria-label="Next request">›</button>
         <button type="button" className="btn small-btn" onClick={() => onShow(item)} title="Scroll the chat to this request so you can read the message around it">Show in chat</button>
-        <button type="button" className="btn small-btn" onClick={() => setCollapsed((c) => !c)} title={collapsed ? "Show the request" : "Hide the request; the count stays"} aria-expanded={!collapsed}>
+        <button type="button" className="btn small-btn" onClick={toggle} title={collapsed ? "Keep the request open" : "Hide the request; the count stays"} aria-expanded={open}>
           {collapsed ? "▴" : "▾"}
         </button>
       </div>
-      <div className="request-tray-expansion" data-open={!collapsed ? "true" : "false"} aria-hidden={collapsed}>
-        <div className="request-tray-expansion-inner" inert={collapsed ? true : undefined}>
+      <div className="request-tray-expansion" data-open={open ? "true" : "false"} aria-hidden={!open}>
+        <div ref={inner} className="request-tray-expansion-inner" inert={!collapsed || (peek && armed) ? undefined : true}
+          onBlur={(event) => { if (!over.current && !event.currentTarget.contains(event.relatedTarget)) setPeek(false); }}>
           {item.kind === "request" && (
             <div className="request request-tray-body">
               <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>

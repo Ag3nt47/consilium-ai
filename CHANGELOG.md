@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The waiting-requests box above the message box opens when you rest the mouse on it and folds when you move away. The ▴ button keeps it open. Its buttons take no clicks until the box has finished opening, and it stays open while you type an answer.
 - Local AIs take on only light tasks by themselves. They can still work on a task they already own or one you name by number, but they can no longer claim larger work, receive it from automatic scheduling, relabel it as light or pass it to another local AI.
 - A local AI can no longer cite a command that was never in the chat. A made-up command reference in its reply is replaced with "unknown command reference", and a note says so. Commands themselves are never changed.
 
