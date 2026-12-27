@@ -142,6 +142,8 @@ mockIPC(async (command, args) => {
     case "get_conversation_sync_status": return {};
     case "list_conversations": return demoApi.list();
     case "load_conversation": return events.filter(event => event.conversation === args.id);
+    case "missions": return demoApi.missions(args.id);
+    case "chat_stop_state": return demoApi.stopState(args.id);
     case "tasks_get": return {tasks:[], next:1};
     case "running_commands":
     case "project_versions":
@@ -514,10 +516,11 @@ try {
       await evaluate(`document.querySelector('.sidebar').dataset.fit=${literal(naturalFit)}`);
       await check(`${label}-natural-scroll-and-footer`,async()=>{
         const metrics=await evaluate(`(() => {
-          const list=document.querySelector('.agent-list');list.scrollTop=list.scrollHeight;
+          const list=document.querySelector('.agent-list');
           const box=element=>{const r=element.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,width:r.width,height:r.height};};
           const lastCard=[...list.querySelectorAll('.agent')].at(-1);
           const lastRow=[...lastCard.querySelectorAll('.usage-row')].at(-1);
+          lastRow.scrollIntoView({block:'end',inline:'nearest'});
           return {fit:document.querySelector('.sidebar').dataset.fit,sidebar:box(document.querySelector('.sidebar')),list:box(list),
             lastRow:box(lastRow),lastRowVisible:lastRow.checkVisibility(),overflowY:getComputedStyle(list).overflowY,
             scrollTop:list.scrollTop,scrollHeight:list.scrollHeight,clientHeight:list.clientHeight,
@@ -602,7 +605,7 @@ try {
 
   await check("select-current-codex-and-claude-models", async () => {
     for (const [id, label, model] of [["gpt", "GPT-6.3 Astra", "gpt-6.3-astra"], ["claude", "Fable", "fable"]]) {
-      await move(await center(".agent-" + id + " .dot"));
+      await click(".agent-" + id + " .council-name-trigger");
       await until("document.querySelector('.council-control-panel')");
       await click(".council-control-action.model-picker-btn");
       await until("Array.from(document.querySelectorAll('.model-popover .picker-option')).some(b => b.textContent.includes(" + literal(label) + "))");
@@ -617,6 +620,7 @@ try {
   });
 
   await check("escape-returns-focus-after-tabbing-into-a-hovered-council-panel", async () => {
+    await navigate(1000,700,4);
     await move({ x: 970, y: 40 });
     await move(await center(".agent-gpt .dot"));
     await until("document.querySelector('.council-control-panel')");
@@ -670,7 +674,7 @@ try {
     await click(".autorun-off");
     await until("document.querySelector('.autorun-overlay[role=dialog]')");
     const dialog=await evaluate("document.querySelector('.autorun-dialog').textContent");
-    assert.ok(dialog.includes("without asking")&&dialog.includes("delete or overwrite files"),"existing warning remains present");
+    assert.ok(dialog.includes("run right away")&&dialog.includes("delete files")&&dialog.includes("rewrite git history"),"destructive-command warning remains present");
     assert.ok(dialog.includes("ordinary REQUEST")&&dialog.includes("auto-continue enabled"),"ordinary-request approval and its prerequisite are explained");
     assert.equal(await evaluate("document.querySelector('.autorun-dialog .approve').textContent.trim()"),"Turn on auto-run");
     await capture("autorun-warning-empty-conversation");
