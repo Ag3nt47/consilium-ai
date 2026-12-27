@@ -1064,7 +1064,7 @@ impl Engine {
             return Ok(None);
         }
         let events = (!pending).then(|| self.store.load(conversation).unwrap_or_default());
-        let Some(note) = crate::tasks::reassign_with_capacity(
+        let Some(key) = crate::tasks::reassign_with_capacity(
             self.store.dir(),
             conversation,
             unavailable,
@@ -1075,21 +1075,15 @@ impl Engine {
             return Ok(None);
         };
         self.ui.task_board_changed();
-        let event = self
-            .store
-            .load(conversation)?
-            .into_iter()
-            .rev()
-            .find(|event| {
-                event.sender == council::CONSILIUM
-                    && event.kind == "system"
-                    && event.text == note
-            })
-            .map(Ok)
-            .unwrap_or_else(|| self.note(conversation, &note))?;
+        let Some(publication) = key.publish_reassignment(&self.store, conversation)? else {
+            return Ok(None);
+        };
+        if publication.appended {
+            self.ui.event(&publication.event);
+        }
         crate::peer_sync::share_board(conversation);
-        crate::tasks::acknowledge_reassignment(self.store.dir(), conversation, &note)?;
-        Ok(Some(event))
+        crate::tasks::acknowledge_reassignment(self.store.dir(), conversation, &key)?;
+        Ok(Some(publication.event))
     }
 
     /// Tiered candidate selection: flagship paid models take work first; local offline models act

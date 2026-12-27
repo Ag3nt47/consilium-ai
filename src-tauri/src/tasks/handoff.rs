@@ -249,16 +249,29 @@ pub(crate) fn for_granted(
     if refs.is_empty() {
         return String::new();
     }
+    // Replica reconciliation can renumber a task after its checkpoint
+    // was written. Resolve the current reservation by stable binding.
+    // An ambiguous binding must never select an arbitrary task.
+    let mut by_binding = HashMap::with_capacity(refs.len());
+    for (&current_id, expected) in refs {
+        by_binding
+            .entry(expected.binding.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some((current_id, expected)));
+    }
     let mut context = String::new();
     let mut shown = HashSet::new();
     for event in recent(events) {
         for packet in packets(&event.text) {
-            let Some(expected) = refs.get(&packet.id) else {
+            let Some(Some((current_id, expected))) =
+                by_binding.get(packet.binding).copied()
+            else {
                 continue;
             };
-            if !granted.contains(&packet.id)
-                || shown.contains(&packet.id)
-                || packet.binding != expected.binding.as_str()
+            // The event reference includes the original packet number.
+            // Authorization and duplicate suppression use the current one.
+            if !granted.contains(&current_id)
+                || shown.contains(&current_id)
                 || reference(event, packet.id).as_ref() != Some(&expected.note)
             {
                 continue;
@@ -268,7 +281,7 @@ pub(crate) fn for_granted(
             }
             let mut block = format!(
                 "\nHandoff #{} from {} (event {})",
-                packet.id, event.sender, event.seq
+                current_id, event.sender, event.seq
             );
             let mut included = false;
             for (field, value) in FIELDS.iter().zip(packet.values) {
@@ -283,7 +296,7 @@ pub(crate) fn for_granted(
             }
             if included {
                 context.push_str(&block);
-                shown.insert(packet.id);
+                shown.insert(current_id);
             }
         }
     }
@@ -378,9 +391,13 @@ mod tests {
         .unwrap()
         .expect("eligible recipient");
         let replay = tasks::reassign_unavailable(&d, "c", &[], &[]).unwrap();
-        assert_eq!(replay.as_deref(), Some(receipt.as_str()));
-        assert_eq!(reassign(None).unwrap().as_deref(), Some(receipt.as_str()), "a saved transfer needs no chat");
-        assert!(!receipt.contains("cargo test"));
+        assert_eq!(replay.as_ref(), Some(&receipt));
+        assert_eq!(reassign(None).unwrap().as_ref(), Some(&receipt), "a saved transfer needs no chat");
+        let receipt_text = receipt
+            .with_pending(&d, "c", |text| Ok(text.to_owned()))
+            .unwrap()
+            .expect("the transfer must have a pending receipt");
+        assert!(!receipt_text.contains("cargo test"));
         let board = tasks::load(&d, "c");
         assert_eq!(board.tasks[0].owner.as_deref(), Some("gpt"));
         assert!(!serde_json::to_string(&board)
@@ -402,6 +419,29 @@ mod tests {
         let mut remapped = keys.clone();
         remapped.insert(1, "another record at the same display number".into());
         assert!(for_granted(&owned(&board, "gpt", &reserved, &remapped), &[1], &events).is_empty());
+        // A saved reference follows its stable task to the new number.
+        // The original number alone must no longer authorize disclosure.
+        let mut moved_refs = owned(&board, "gpt", &reserved, &keys);
+        let saved = moved_refs.remove(&1).expect("saved checkpoint");
+        moved_refs.insert(2, saved);
+        assert!(for_granted(&moved_refs, &[1], &events).is_empty());
+        let expected = prompt.replacen("Handoff #1 from ", "Handoff #2 from ", 1);
+        assert_eq!(expected.matches("Handoff #2 from ").count(), 1);
+        assert_eq!(for_granted(&moved_refs, &[2], &events), expected);
+
+        // Two local journal entries for the same authenticated source
+        // must produce exactly one checkpoint under the current number.
+        let mut copies = [events[1].clone(), events[1].clone()];
+        copies[1].id = "second-local-delivery".into();
+        assert_eq!(for_granted(&moved_refs, &[1, 2], &copies), expected);
+
+        // Conflicting reservations with the same binding fail closed,
+        // including when only one of their numbers was granted.
+        moved_refs.extend(owned(&board, "gpt", &reserved, &keys));
+        assert!(for_granted(&moved_refs, &[1], &events).is_empty());
+        assert!(for_granted(&moved_refs, &[2], &events).is_empty());
+        assert!(for_granted(&moved_refs, &[1, 2], &events).is_empty());
+
         let transcript = crate::prompt::with_live_status("older context ".repeat(5000), &prompt);
         let (_, fitted) = crate::apiagent::fit_to_window(&"rules ".repeat(2000), &transcript, 4096);
         assert!(fitted.contains("Remaining steps: Test pause"));

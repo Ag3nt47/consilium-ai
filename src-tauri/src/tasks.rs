@@ -60,8 +60,121 @@ struct ReassignmentChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingReassignment {
+    // One identity per transfer, retained when recovery updates display numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_id: Option<String>,
     note: String,
     changes: Vec<ReassignmentChange>,
+}
+
+const TASK_REASSIGNMENT_PREFIX: &str = "task-reassignment:";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReassignmentKey {
+    Marker(String),
+    LegacyNote(String),
+}
+
+impl PendingReassignment {
+    fn publication_key(&self) -> ReassignmentKey {
+        ReassignmentKey::new(self.receipt_id.as_deref(), &self.note)
+    }
+}
+
+pub(crate) struct ReassignmentPublication {
+    pub(crate) event: crate::store::Event,
+    pub(crate) appended: bool,
+}
+
+impl ReassignmentKey {
+    /// Serialize competing publishers against the durable board receipt.
+    /// The caller delivers a new event only after the board lock is released.
+    pub(crate) fn publish_reassignment(
+        &self,
+        store: &crate::store::Store,
+        conversation: &str,
+    ) -> Result<Option<ReassignmentPublication>, String> {
+        self.with_pending(store.dir(), conversation, |note| {
+            let events = store.load(conversation)?;
+            if let Some(event) = events
+                .into_iter()
+                .rev()
+                .find(|event| self.matches_event(conversation, event))
+            {
+                return Ok(ReassignmentPublication {
+                    event,
+                    appended: false,
+                });
+            }
+
+            let event = store.append_note_about(
+                conversation,
+                crate::council::CONSILIUM,
+                note,
+                self.seen(),
+            )?;
+            Ok(ReassignmentPublication {
+                event,
+                appended: true,
+            })
+        })
+    }
+
+    fn new(receipt_id: Option<&str>, note: &str) -> Self {
+        match receipt_id {
+            Some(id) => Self::Marker(format!("{TASK_REASSIGNMENT_PREFIX}{id}")),
+            None => Self::LegacyNote(note.to_owned()),
+        }
+    }
+
+    pub(crate) fn seen(&self) -> Vec<String> {
+        match self {
+            Self::Marker(marker) => vec![marker.clone()],
+            Self::LegacyNote(_) => Vec::new(),
+        }
+    }
+
+    fn matches_note(&self, text: &str, seen: &[String]) -> bool {
+        match self {
+            Self::Marker(marker) => seen.contains(marker),
+            Self::LegacyNote(note) => {
+                text == note
+                    && !seen
+                        .iter()
+                        .any(|id| id.starts_with(TASK_REASSIGNMENT_PREFIX))
+            }
+        }
+    }
+
+    pub(crate) fn matches_event(
+        &self,
+        conversation: &str,
+        event: &crate::store::Event,
+    ) -> bool {
+        event.conversation == conversation
+            && event.sender == crate::council::CONSILIUM
+            && event.kind == "system"
+            && self.matches_note(&event.text, &event.seen)
+    }
+
+    // Recheck the durable identity while holding the same lock used by
+    // reassignment. Journal lookup and append must both run inside apply.
+    // UI delivery and board sharing must run after this method returns.
+    pub(crate) fn with_pending<T>(
+        &self,
+        conversations: &Path,
+        conversation: &str,
+        apply: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let _guard = lock_board(conversations)?;
+        let Some(pending) = load_pending_reassignment(conversations, conversation)? else {
+            return Ok(None);
+        };
+        if &pending.publication_key() != self {
+            return Err("task reassignment receipt changed before publication".into());
+        }
+        apply(&pending.note).map(Some)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -391,16 +504,16 @@ pub fn has_pending_reassignment(conversations: &Path, conversation: &str) -> boo
 }
 
 /// Clears the durable transfer receipt only after its note, board share and dispatch are ready.
-pub fn acknowledge_reassignment(
+pub(crate) fn acknowledge_reassignment(
     conversations: &Path,
     conversation: &str,
-    note: &str,
+    key: &ReassignmentKey,
 ) -> Result<(), String> {
     let _guard = lock_board(conversations)?;
     let Some(pending) = load_pending_reassignment(conversations, conversation)? else {
         return Ok(());
     };
-    if pending.note != note {
+    if &pending.publication_key() != key {
         return Err("task reassignment receipt changed before acknowledgement".into());
     }
     match std::fs::remove_file(reassignment_path(conversations, conversation)) {
@@ -552,9 +665,9 @@ pub fn replace(conversations: &Path, _conversation: &str, board: &Board) -> Resu
 /// authenticated as ready. Work is spread over the least-loaded ready owners, with council order
 /// breaking ties, so repeated calls are deterministic and idempotent.
 #[cfg(test)]
-pub fn reassign_unavailable(
+pub(crate) fn reassign_unavailable(
     conversations: &Path, conversation: &str, unavailable: &[String], ready: &[String],
-) -> Result<Option<String>, String> {
+) -> Result<Option<ReassignmentKey>, String> {
     reassign_with_capacity(conversations, conversation, unavailable, ready, &Default::default(), Some(&[]))
 }
 
@@ -563,14 +676,14 @@ pub(crate) mod handoff;
 /// `events` is `None` when the caller saw a saved transfer and so did not load the chat. If that
 /// transfer is gone once the board is locked, nothing moves: a new transfer made without the chat
 /// would lose the previous owner's handoff. The next attempt loads it.
-pub fn reassign_with_capacity(
+pub(crate) fn reassign_with_capacity(
     conversations: &Path,
     conversation: &str,
     unavailable: &[String],
     ready: &[String],
     capacity: &std::collections::HashMap<String, u8>,
     events: Option<&[crate::store::Event]>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<ReassignmentKey>, String> {
     // Parse once before taking the shared board lock, even for large batch transfers.
     let references = events.map(|events| handoff::references(events, conversation, unavailable));
     let unavailable: std::collections::HashSet<&str> = unavailable.iter().map(String::as_str).collect();
@@ -586,51 +699,110 @@ pub fn reassign_with_capacity(
         })
         .collect();
     let _g = lock_board(conversations)?;
-    if let Some(pending) = load_pending_reassignment(conversations, conversation)? {
+    let describe = |task: &Task, from: &str, to: &str| {
+        format!(
+            "reassigned #{} {} from {} to {}",
+            task.id,
+            task.title,
+            name(from),
+            name(to)
+        )
+    };
+    let summary = |board: &Board, changes: &[String]| {
+        format!(
+            "Tasks: Consilium {} because the previous owner is unavailable. {}",
+            changes.join("; "),
+            board.progress()
+        )
+    };
+    if let Some(mut pending) = load_pending_reassignment(conversations, conversation)? {
+        let review = |reason: &str| {
+            format!(
+                "Pending task reassignment needs manual review because {reason}. The receipt was retained."
+            )
+        };
+        if pending.changes.is_empty() {
+            return Err(review("the receipt contains no changes"));
+        }
+
         let mut stored = load_stored(conversations)?;
         let keys = dispatch_keys(&stored)?;
-        // The receipt text contains the original display numbers. If replica
-        // reconciliation changed any identity or a key is missing, the receipt is stale:
-        // let the next reassignment use the current board rather than
-        // publishing a partial or misleading ownership/handoff receipt.
-        if pending.changes.iter().any(|change| {
-            change.task_key.as_ref().is_none_or(|key| keys.get(&change.task) != Some(key))
-        }) {
-            std::fs::remove_file(reassignment_path(conversations, conversation)).map_err(|e| e.to_string())?;
-            return Ok(None);
+        let mut positions = std::collections::HashMap::with_capacity(keys.len());
+        for (index, task) in stored.board.tasks.iter().enumerate() {
+            let key = keys
+                .get(&task.id)
+                .ok_or_else(|| review("a board identity is missing"))?;
+            if positions.insert(key.as_str(), index).is_some() {
+                return Err(review("a board identity is ambiguous"));
+            }
         }
-        let before = stored.board.clone();
-        let board = &mut stored.board;
-        let mut changed = false;
-        let mut relevant = false;
+
+        // Resolve the entire receipt against the locked board before
+        // changing either the durable receipt or task ownership.
+        let mut resolved_changes = Vec::with_capacity(pending.changes.len());
+        let mut records = std::collections::HashSet::new();
+        let mut numbers = std::collections::HashSet::new();
         for change in &pending.changes {
-            let Some(task) = board.tasks.iter_mut().find(|task| task.id == change.task) else {
-                continue;
-            };
-            if task.owner.as_deref() == Some(change.to.as_str()) {
-                relevant = true;
-                continue;
+            let key = change
+                .task_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| review("a stable task identity is missing"))?;
+            let &index = positions
+                .get(key)
+                .ok_or_else(|| review("a stable task record is missing"))?;
+            if !records.insert(index) || !numbers.insert(change.task) {
+                return Err(review("a task occurs more than once"));
             }
-            if task.owner.as_deref() != Some(change.from.as_str()) || task.status == Status::Done {
-                continue;
+
+            let task = &stored.board.tasks[index];
+            if task.status == Status::Done || change.status == Status::Done {
+                return Err(review("a task is already complete"));
             }
-            task.owner = Some(change.to.clone());
-            task.status = change.status;
-            task.note = change.note.clone();
-            task.by = "consilium".into();
-            task.updated = change.updated;
-            changed = true;
-            relevant = true;
+            if change.from.trim().is_empty()
+                || change.to.trim().is_empty()
+                || change.from == change.to
+                || (task.owner.as_deref() != Some(change.from.as_str())
+                    && task.owner.as_deref() != Some(change.to.as_str()))
+            {
+                return Err(review("task ownership is incompatible"));
+            }
+            resolved_changes.push(index);
         }
-        if changed {
+
+        // A crash can leave the receipt ahead of the board, or both
+        // durable while the conversation acknowledgement is outstanding.
+        let mut preview = stored.board.clone();
+        let mut descriptions = Vec::with_capacity(pending.changes.len());
+        let mut renumbered = false;
+        for (change, index) in pending.changes.iter_mut().zip(resolved_changes) {
+            let task = &mut preview.tasks[index];
+            renumbered |= change.task != task.id;
+            change.task = task.id;
+
+            // Preserve subsequent progress on an already-applied transfer.
+            if task.owner.as_deref() == Some(change.from.as_str()) {
+                task.owner = Some(change.to.clone());
+                task.status = change.status;
+                task.note = change.note.clone();
+                task.by = "consilium".into();
+                task.updated = change.updated;
+            }
+            descriptions.push(describe(task, &change.from, &change.to));
+        }
+
+        // Unrelated progress must not change an outstanding publication.
+        // A corrected display number requires a corrected receipt.
+        if renumbered {
+            pending.note = summary(&preview, &descriptions);
+            save_pending_reassignment(conversations, conversation, &pending)?;
+        }
+        if preview != stored.board {
+            let before = std::mem::replace(&mut stored.board, preview);
             record_local_changes(&mut stored, &before)?;
             save_stored(conversations, &stored)?;
         }
-        if relevant {
-            return Ok(Some(pending.note));
-        }
-        std::fs::remove_file(reassignment_path(conversations, conversation)).map_err(|e| e.to_string())?;
-        return Ok(None);
+        return Ok(Some(pending.publication_key()));
     }
     let Some(references) = references else {
         return Ok(None);
@@ -666,6 +838,7 @@ pub fn reassign_with_capacity(
     if assignments.is_empty() { return Ok(None); }
     let now = crate::store::now_ms();
     let mut changes = Vec::with_capacity(work.len());
+    let receipt_id = uuid::Uuid::new_v4().to_string();
     let mut receipt_changes = Vec::with_capacity(work.len());
     for (offset, (task_index, target)) in assignments.into_iter().enumerate() {
         let target = target.as_str();
@@ -687,27 +860,18 @@ pub fn reassign_with_capacity(
             note: task.note.clone(),
             updated: task.updated,
         });
-        changes.push(format!(
-            "reassigned #{} {} from {} to {}",
-            task.id,
-            task.title,
-            name(&previous),
-            name(target)
-        ));
+        changes.push(describe(task, &previous, target));
     }
-    let note = format!(
-        "Tasks: Consilium {} because the previous owner is unavailable. {}",
-        changes.join("; "),
-        board.progress()
-    );
-    save_pending_reassignment(
-        conversations,
-        conversation,
-        &PendingReassignment { note: note.clone(), changes: receipt_changes },
-    )?;
+    let note = summary(board, &changes);
+    let publication_receipt = PendingReassignment {
+            receipt_id: Some(receipt_id),
+            note: note.clone(),
+            changes: receipt_changes,
+        };
+    save_pending_reassignment(conversations, conversation, &publication_receipt)?;
     record_local_changes(&mut stored, &before)?;
     save_stored(conversations, &stored)?;
-    Ok(Some(note))
+    Ok(Some(publication_receipt.publication_key()))
 }
 
 /// Owner and author ids as seen from this computer, for a board kept on the computer `from`
@@ -2354,6 +2518,258 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
 mod tests {
     use super::*;
 
+    mod reassignment_journal_tests {
+        use super::*;
+        use crate::store::Store;
+        use std::sync::Barrier;
+
+        fn fixture() -> (PathBuf, Store, String, PendingReassignment) {
+            let d = dir();
+            let store = Store::new(d.clone()).unwrap();
+            let c = store.create("Reassignment recovery").unwrap().id;
+            let task = |id| Task {
+                id,
+                title: format!("Task {id}"),
+                owner: Some("claude".into()),
+                status: Status::Doing,
+                priority: Priority::Normal,
+                effort: Effort::Normal,
+                note: None,
+                by: "claude".into(),
+                updated: 1,
+            };
+            replace(
+                &d,
+                &c,
+                &Board {
+                    tasks: vec![task(1), task(2)],
+                    next: 3,
+                },
+            )
+            .unwrap();
+            let (_, keys) = load_dispatch_snapshot(&d).unwrap();
+            let pending = PendingReassignment {
+                receipt_id: Some(uuid::Uuid::new_v4().to_string()),
+                note: "Tasks: fixture reassignment #2".into(),
+                changes: vec![ReassignmentChange {
+                    task: 2,
+                    task_key: Some(keys[&2].clone()),
+                    from: "claude".into(),
+                    to: "gpt".into(),
+                    status: Status::Doing,
+                    note: None,
+                    updated: 2,
+                }],
+            };
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            reassign_unavailable(&d, &c, &[], &[])
+                .unwrap()
+                .expect("prepare the transfer");
+            let saved = load_pending_reassignment(&d, &c).unwrap().unwrap();
+            (d, store, c, saved)
+        }
+
+        fn events(store: &Store, conversation: &str) -> Vec<crate::store::Event> {
+            store.load(conversation).unwrap()
+        }
+
+        #[test]
+        fn concurrent_publishers_append_one_durable_event() {
+            let (d, store, c, pending) = fixture();
+            let key = pending.publication_key();
+            let gate = Barrier::new(2);
+            let publish = || {
+                let other = Store::new(d.clone()).unwrap();
+                gate.wait();
+                key.publish_reassignment(&other, &c).unwrap().unwrap()
+            };
+            let [first, second] = std::thread::scope(|scope| {
+                let a = scope.spawn(publish);
+                let b = scope.spawn(publish);
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            assert_ne!(first.appended, second.appended);
+            assert_eq!(first.event.id, second.event.id);
+            assert_eq!(first.event.text, pending.note);
+            let persisted = events(&store, &c);
+            assert_eq!(
+                persisted
+                    .iter()
+                    .filter(|e| key.matches_event(&c, e))
+                    .count(),
+                1
+            );
+            assert!(persisted.iter().any(|e| e.id == first.event.id));
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn later_transfer_with_identical_text_gets_its_own_event() {
+            let (d, store, c, mut pending) = fixture();
+            let first_key = pending.publication_key();
+            let first = first_key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(first.appended);
+
+            pending.receipt_id = Some(uuid::Uuid::new_v4().to_string());
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let next_key = pending.publication_key();
+            assert_ne!(first_key, next_key);
+            assert!(first_key.publish_reassignment(&store, &c).is_err());
+
+            let next = next_key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(next.appended);
+            assert_ne!(first.event.id, next.event.id);
+            assert_eq!(first.event.text, next.event.text);
+            let retry = next_key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(!retry.appended);
+            assert_eq!(retry.event.id, next.event.id);
+            let persisted = events(&store, &c);
+            for key in [&first_key, &next_key] {
+                assert_eq!(
+                    persisted
+                        .iter()
+                        .filter(|e| key.matches_event(&c, e))
+                        .count(),
+                    1
+                );
+            }
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn recovery_after_renumber_keeps_published_text() {
+            let (d, store, c, mut pending) = fixture();
+            // The stable record is now #2, but the pre-reconciliation
+            // receipt and its durable journal event still refer to #1.
+            pending.changes[0].task = 1;
+            pending.note = "Tasks: original transfer of #1".into();
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let key = pending.publication_key();
+            let original = store
+                .append_note_about(&c, crate::council::CONSILIUM, &pending.note, key.seen())
+                .unwrap();
+            let before = load_dispatch_snapshot(&d).unwrap();
+
+            reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+            let corrected = load_pending_reassignment(&d, &c).unwrap().unwrap();
+            assert_eq!(corrected.changes[0].task, 2);
+            assert_eq!(corrected.publication_key(), key);
+            assert_ne!(corrected.note, original.text);
+
+            let recovered = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(!recovered.appended);
+            assert_eq!(recovered.event.id, original.id);
+            assert_eq!(recovered.event.text, original.text);
+            assert_eq!(load_dispatch_snapshot(&d).unwrap(), before);
+            assert_eq!(
+                events(&store, &c)
+                    .iter()
+                    .filter(|e| key.matches_event(&c, e))
+                    .count(),
+                1
+            );
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn publication_retry_preserves_new_board_progress() {
+            let (d, store, c, pending) = fixture();
+            let key = pending.publication_key();
+            let first = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(first.appended);
+            let before = load_dispatch_snapshot(&d).unwrap();
+            let (added, _) = stage_plan(
+                &d,
+                &c,
+                "Unrelated work after journal publication",
+                Priority::Normal,
+            )
+            .unwrap();
+            assert_eq!(added.added, 1);
+            let advanced = load_dispatch_snapshot(&d).unwrap();
+            assert_ne!(before.0.progress(), advanced.0.progress());
+
+            reassign_unavailable(&d, &c, &[], &[]).unwrap().unwrap();
+            let retry = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(!retry.appended);
+            assert_eq!(retry.event.id, first.event.id);
+            assert_eq!(retry.event.text, first.event.text);
+            assert_eq!(load_dispatch_snapshot(&d).unwrap(), advanced);
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        #[test]
+        fn legacy_receipt_recovers_only_exact_unmarked_system_note() {
+            let (d, store, c, mut pending) = fixture();
+            pending.receipt_id = None;
+            save_pending_reassignment(&d, &c, &pending).unwrap();
+            let key = pending.publication_key();
+            let exact = store
+                .append_note_about(&c, crate::council::CONSILIUM, &pending.note, vec![])
+                .unwrap();
+            store
+                .append_note_about(
+                    &c,
+                    crate::council::CONSILIUM,
+                    &format!("{} changed", pending.note),
+                    vec![],
+                )
+                .unwrap();
+            store
+                .append_note_about(&c, "claude", &pending.note, vec![])
+                .unwrap();
+            store
+                .append_note_about(
+                    &c,
+                    crate::council::CONSILIUM,
+                    &pending.note,
+                    vec![format!("task-reassignment:{}", uuid::Uuid::new_v4())],
+                )
+                .unwrap();
+
+            let before = events(&store, &c).len();
+            let result = key.publish_reassignment(&store, &c).unwrap().unwrap();
+            assert!(!result.appended);
+            assert_eq!(result.event.id, exact.id);
+            assert_eq!(events(&store, &c).len(), before);
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn reassignment_marker_survives_display_number_changes() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let original = ReassignmentKey::new(Some(&id), "Tasks: #12 reassigned");
+        let recovered = ReassignmentKey::new(Some(&id), "Tasks: #91 reassigned");
+        assert_eq!(original, recovered);
+        assert_eq!(original.seen(), vec![format!("task-reassignment:{id}")]);
+        assert!(recovered.matches_note("Tasks: #12 reassigned", &original.seen()));
+        assert!(!recovered.matches_note("Tasks: #91 reassigned", &[]));
+        assert!(!recovered.matches_note("Tasks: #12 reassigned", &[id]));
+    }
+
+    #[test]
+    fn identical_reassignment_text_does_not_merge_distinct_transfers() {
+        let note = "Tasks: #12 reassigned";
+        let first = ReassignmentKey::new(Some(&uuid::Uuid::new_v4().to_string()), note);
+        let second = ReassignmentKey::new(Some(&uuid::Uuid::new_v4().to_string()), note);
+        assert_ne!(first, second);
+        assert!(!second.matches_note(note, &first.seen()));
+        assert!(second.matches_note(note, &second.seen()));
+    }
+
+    #[test]
+    fn legacy_reassignment_requires_exact_unmarked_note() {
+        let note = "Tasks: #12 reassigned";
+        let legacy = ReassignmentKey::new(None, note);
+        let modern = ReassignmentKey::new(Some(&uuid::Uuid::new_v4().to_string()), note);
+        assert!(legacy.seen().is_empty());
+        assert!(legacy.matches_note(note, &[]));
+        assert!(!legacy.matches_note("Tasks: #91 reassigned", &[]));
+        assert!(!legacy.matches_note(note, &modern.seen()));
+        assert!(!modern.matches_note(note, &[]));
+    }
+
     #[test]
     fn local_models_take_only_light_owned_or_named_tasks() {
         let mut board = Board::default();
@@ -2927,7 +3343,7 @@ mod tests {
             next: 7,
         };
         replace(&d, "c", &original).unwrap();
-        let note = reassign_unavailable(
+        let transfer_key = reassign_unavailable(
             &d,
             "c",
             &["claude".into()],
@@ -2935,6 +3351,10 @@ mod tests {
         )
         .unwrap()
         .expect("active work is reassigned");
+        let note = transfer_key
+            .with_pending(&d, "c", |text| Ok(text.to_owned()))
+            .unwrap()
+            .expect("the transfer must have a pending receipt");
         let reassigned = load(&d, "c");
         let owners: Vec<_> = reassigned.tasks.iter().map(|task| task.owner.as_deref()).collect();
         assert_eq!(owners, vec![
@@ -2959,11 +3379,11 @@ mod tests {
                 &[],
             )
             .unwrap()
-            .as_deref(),
-            Some(note.as_str()),
+            .as_ref(),
+            Some(&transfer_key),
             "a retry finishes the saved publication even after ownership changed",
         );
-        acknowledge_reassignment(&d, "c", &note).unwrap();
+        acknowledge_reassignment(&d, "c", &transfer_key).unwrap();
         assert!(reassign_unavailable(
             &d,
             "c",
@@ -2976,7 +3396,222 @@ mod tests {
     }
 
     #[test]
-    fn pending_reassignment_replay_skips_a_stale_receipt_after_number_collision() {
+    fn pending_reassignment_survives_real_replica_collision() {
+        let a = dir();
+        let b = dir();
+
+        // Both replicas independently create #1 and persist a real
+        // transfer before learning about the other replica.
+        let mut offline_checkpoints = Vec::new();
+        let mut prepare = |d: &std::path::Path, title: &str, target: &str| {
+            apply(
+                d,
+                "c",
+                "human",
+                &[Op::Add {
+                    title: title.into(),
+                    owner: Some("claude".into()),
+                    priority: Priority::Normal,
+                }],
+            )
+            .unwrap();
+
+            let (_, original_keys) = load_dispatch_snapshot(d).unwrap();
+            let binding = handoff::task_binding(&original_keys[&1]);
+            let event: crate::store::Event = serde_json::from_value(serde_json::json!({
+                "id": format!("offline-{target}"),
+                "seq": 1, "ts": 1, "conversation": "c",
+                "sender": "claude", "kind": "message", "to": [],
+                "text": format!(
+                    "HANDOFF #1\nTask binding: {binding}\nRemaining steps: Resume {target}\nEND HANDOFF"
+                ),
+                "via": null, "source_event": null,
+            }))
+            .unwrap();
+            let saved = handoff::references(
+                std::slice::from_ref(&event),
+                "c",
+                &["claude".into()],
+            )
+            .remove(&(1, "claude".into(), binding))
+            .expect("the original owner supplied a bound checkpoint");
+
+            let transfer = reassign_with_capacity(
+                d,
+                "c",
+                &["claude".into()],
+                &[target.into()],
+                &Default::default(),
+                Some(std::slice::from_ref(&event)),
+            )
+            .unwrap()
+            .expect("offline reassignment must create a receipt");
+
+            let (board, keys) = load_dispatch_snapshot(d).unwrap();
+            assert_eq!(board.tasks.len(), 1);
+            let task = board.tasks.into_iter().next().unwrap();
+            assert_eq!(task.id, 1);
+            assert_eq!(task.owner.as_deref(), Some(target));
+            let pending = load_pending_reassignment(d, "c").unwrap().unwrap();
+            offline_checkpoints.push(event);
+            assert!(pending.receipt_id.is_some());
+            assert_eq!(pending.changes.len(), 1);
+            assert_eq!(task.note.as_ref(), Some(&saved));
+            assert_eq!(pending.changes[0].note.as_ref(), Some(&saved));
+            assert_eq!(pending.publication_key(), transfer);
+            assert_eq!(pending.changes[0].task, 1);
+            assert_eq!(pending.changes[0].task_key.as_ref(), Some(&keys[&1]));
+            (keys[&1].clone(), task, transfer)
+        };
+
+        let (key_a, task_a, transfer_a) =
+            prepare(&a, "Offline task from replica A", "gpt");
+        let (key_b, task_b, transfer_b) =
+            prepare(&b, "Offline task from replica B", "gemini");
+        assert_ne!(key_a, key_b);
+        assert_ne!(task_a.note, task_b.note);
+
+        let from_a = snapshot(&a).unwrap();
+        let from_b = snapshot(&b).unwrap();
+        assert!(merge_snapshot(&a, &from_b).unwrap());
+        assert!(merge_snapshot(&b, &from_a).unwrap());
+
+        let merged = load_dispatch_snapshot(&a).unwrap();
+        assert_eq!(load_dispatch_snapshot(&b).unwrap(), merged);
+        let (board, keys) = &merged;
+        assert_eq!(board.tasks.len(), 2);
+
+        // Select the renumbered replica without assuming UUID ordering.
+        let (d, mut moved, untouched, original, unrelated) = if keys[&2] == key_a {
+            assert_eq!(keys[&1], key_b);
+            (&a, task_a, task_b, transfer_a, transfer_b)
+        } else {
+            assert_eq!(keys[&2], key_b);
+            assert_eq!(keys[&1], key_a);
+            (&b, task_b, task_a, transfer_b, transfer_a)
+        };
+
+        moved.id = 2;
+        assert_eq!(board.tasks.iter().find(|t| t.id == 2), Some(&moved));
+        assert_eq!(board.tasks.iter().find(|t| t.id == 1), Some(&untouched));
+
+        // The merged board has renumbered the task while the durable
+        // receipt still identifies its original display number.
+        let before_receipt = load_pending_reassignment(d, "c").unwrap().unwrap();
+        assert_eq!(before_receipt.changes.len(), 1);
+        assert_eq!(before_receipt.changes[0].task, 1);
+        assert_eq!(before_receipt.changes[0].task_key.as_ref(), Some(&keys[&2]));
+        assert_eq!(before_receipt.changes[0].note, moved.note);
+        assert_eq!(before_receipt.publication_key(), original);
+        assert!(before_receipt.note.contains("reassigned #1 "));
+        assert_ne!(keys[&1], keys[&2]);
+
+        let replacement_bytes = serde_json::to_vec(
+            board.tasks.iter().find(|task| task.id == 1).unwrap(),
+        )
+        .unwrap();
+
+        let current = reassign_unavailable(d, "c", &[], &[])
+            .unwrap()
+            .expect("renumbering must retain the pending transfer");
+        let corrected = load_pending_reassignment(d, "c").unwrap().unwrap();
+        assert_eq!(current, original);
+        assert_eq!(corrected.publication_key(), current);
+        assert_eq!(corrected.changes.len(), 1);
+        assert_eq!(corrected.changes[0].task, 2);
+        assert_eq!(corrected.changes[0].task_key.as_ref(), Some(&keys[&2]));
+        assert!(corrected.note.contains("#2"));
+        let change = &corrected.changes[0];
+        assert_eq!(change.from, "claude");
+        assert_eq!(Some(change.to.as_str()), moved.owner.as_deref());
+        assert_eq!(change.status, moved.status);
+        assert_eq!(change.updated, moved.updated);
+        assert_eq!(change.note, moved.note);
+        assert_ne!(change.note, untouched.note);
+        let replay_text = current
+            .with_pending(d, "c", |text| Ok(text.to_owned()))
+            .unwrap();
+        assert_eq!(replay_text.as_ref(), Some(&corrected.note));
+
+        let recovered = load_dispatch_snapshot(d).unwrap();
+        assert_eq!(recovered, merged);
+        let (replayed_board, replayed_keys) = &recovered;
+        let replacement = replayed_board.tasks.iter().find(|task| task.id == 1).unwrap();
+        assert_eq!(serde_json::to_vec(replacement).unwrap(), replacement_bytes);
+        assert_eq!(replayed_keys[&1], keys[&1]);
+        assert_eq!(replayed_keys[&2], keys[&2]);
+
+        let recovered_task = replayed_board.tasks.iter().find(|task| task.id == 2).unwrap();
+        assert_eq!(recovered_task.owner, moved.owner);
+        assert_eq!(recovered_task.note, moved.note);
+        assert!(recovered_task.note.is_some());
+        assert_ne!(recovered_task.note, replacement.note);
+        assert_eq!(corrected.publication_key(), before_receipt.publication_key());
+
+        // Exercise the engine's checkpoint lookup with both replica events.
+        let recipient = recovered_task.owner.as_deref().unwrap();
+        let reserved = std::collections::HashSet::from([2]);
+        let refs = handoff::owned(replayed_board, recipient, &reserved, replayed_keys);
+        assert!(refs.contains_key(&2), "the recovered reservation must retain its checkpoint");
+        assert_eq!(offline_checkpoints.len(), 2);
+        assert!(handoff::for_granted(&refs, &[1], &offline_checkpoints).is_empty());
+
+        let context = handoff::for_granted(&refs, &[2], &offline_checkpoints);
+        assert!(context.contains("Handoff #2 from claude"));
+        assert!(context.contains(&format!("Remaining steps: Resume {recipient}")));
+        assert_eq!(context.matches("Remaining steps: Resume ").count(), 1);
+        assert!(!context.contains("Handoff #1 from claude"));
+
+        let path = reassignment_path(d, "c");
+        let durable = std::fs::read(&path).unwrap();
+        assert!(acknowledge_reassignment(d, "c", &unrelated).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), durable);
+
+        for _ in 0..2 {
+            assert_eq!(
+                reassign_unavailable(d, "c", &[], &[]).unwrap().as_ref(),
+                Some(&current)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), durable);
+            assert_eq!(load_dispatch_snapshot(d).unwrap(), merged);
+        }
+
+        acknowledge_reassignment(d, "c", &current).unwrap();
+        assert!(!has_pending_reassignment(d, "c"));
+
+        // Create a genuine successor and reject the preceding worker.
+        let successor = reassign_unavailable(
+            d,
+            "c",
+            &[moved.owner.clone().unwrap()],
+            &["claude".into()],
+        )
+        .unwrap()
+        .expect("a later transfer must have its own receipt");
+        assert_ne!(successor, current);
+        let successor_bytes = std::fs::read(&path).unwrap();
+        let stale: Result<Option<String>, _> = current.with_pending(d, "c", |_| {
+            panic!("a superseded worker reached the publication callback")
+        });
+        assert!(stale.is_err(), "a superseded publication key must be rejected");
+        assert_eq!(std::fs::read(&path).unwrap(), successor_bytes);
+        let retained = load_pending_reassignment(d, "c").unwrap().unwrap();
+        assert_eq!(retained.publication_key(), successor);
+        assert_eq!(
+            successor.with_pending(d, "c", |text| Ok(text.to_owned())).unwrap(),
+            Some(retained.note)
+        );
+        assert!(acknowledge_reassignment(d, "c", &current).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), successor_bytes);
+        acknowledge_reassignment(d, "c", &successor).unwrap();
+        assert!(!has_pending_reassignment(d, "c"));
+
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
+    }
+
+    #[test]
+    fn pending_reassignment_replay_follows_stable_identity_after_number_collision() {
         let d = dir();
         let task = |id| Task {
             id,
@@ -2994,6 +3629,7 @@ mod tests {
         // A saved receipt still names the old display number. Reconciliation
         // has moved its record to #2 and a different record now occupies #1.
         let pending = PendingReassignment {
+            receipt_id: Some(uuid::Uuid::new_v4().to_string()),
             note: "Tasks: fixture reassignment".into(),
             changes: vec![ReassignmentChange {
                 task: 1,
@@ -3008,20 +3644,125 @@ mod tests {
         // Older receipts omit task_key when serialized. Neither an unbound
         // receipt nor a mixed batch may move tasks or publish a stale note.
         let mut legacy = pending.clone();
+        legacy.receipt_id = None;
         legacy.changes[0].task_key = None;
         let mut mixed = legacy.clone();
         let mut valid = pending.changes[0].clone();
         valid.task = 2;
         mixed.changes.insert(0, valid);
-        for receipt in [pending, legacy, mixed] {
+        let mut empty = pending.clone();
+        empty.changes.clear();
+        let before = load_dispatch_snapshot(&d).unwrap();
+        let path = reassignment_path(&d, "c");
+
+        for receipt in [empty, legacy, mixed] {
             save_pending_reassignment(&d, "c", &receipt).unwrap();
-            assert!(reassign_unavailable(&d, "c", &[], &[]).unwrap().is_none());
-            let board = load(&d, "c");
-            assert_eq!(board.tasks.iter().find(|task| task.id == 1).unwrap().owner.as_deref(), Some("claude"));
-            assert_eq!(board.tasks.iter().find(|task| task.id == 2).unwrap().owner.as_deref(), Some("claude"));
-            assert!(!has_pending_reassignment(&d, "c"));
+            let saved = std::fs::read(&path).unwrap();
+            for _ in 0..2 {
+                let error = reassign_unavailable(&d, "c", &[], &[])
+                    .expect_err("invalid receipt must require review");
+                assert!(error.contains("manual review"), "{error}");
+                assert_eq!(load_dispatch_snapshot(&d).unwrap(), before);
+                assert_eq!(std::fs::read(&path).unwrap(), saved);
+            }
         }
-        let _ = std::fs::remove_dir_all(d);
+
+        save_pending_reassignment(&d, "c", &pending).unwrap();
+        let transfer_key = reassign_unavailable(&d, "c", &[], &[])
+            .unwrap()
+            .expect("recover the renumbered task");
+        let receipt = transfer_key
+            .with_pending(&d, "c", |text| Ok(text.to_owned()))
+            .unwrap()
+            .expect("the transfer must have a pending receipt");
+        let recovered = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(recovered.receipt_id, pending.receipt_id);
+        assert!(recovered.receipt_id.is_some());
+        let (after, current_keys) = load_dispatch_snapshot(&d).unwrap();
+        assert_eq!(current_keys, keys);
+        assert_eq!(
+            after.tasks.iter().find(|task| task.id == 1),
+            before.0.tasks.iter().find(|task| task.id == 1)
+        );
+        let moved = after.tasks.iter().find(|task| task.id == 2).unwrap();
+        assert_eq!(moved.owner.as_deref(), Some("gpt"));
+        assert_eq!(
+            receipt,
+            format!(
+                "Tasks: Consilium reassigned #2 Task 2 from {} to {} because the previous owner is unavailable. {}",
+                name("claude"),
+                name("gpt"),
+                after.progress()
+            )
+        );
+
+        let corrected = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(corrected.changes.len(), 1);
+        assert_eq!(corrected.changes[0].task, 2);
+        assert_eq!(corrected.changes[0].task_key.as_ref(), Some(&keys[&2]));
+        assert_eq!(corrected.note, receipt);
+        let durable = std::fs::read(&path).unwrap();
+        // Renumbering preserves the transfer identity.
+        assert_eq!(pending.publication_key(), transfer_key);
+        // Matching text alone cannot acknowledge a marked receipt.
+        let mut unmarked = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        unmarked.receipt_id = None;
+        assert!(acknowledge_reassignment(&d, "c", &unmarked.publication_key()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), durable);
+
+        for _ in 0..2 {
+            assert_eq!(
+                reassign_unavailable(&d, "c", &[], &[]).unwrap().as_ref(),
+                Some(&transfer_key)
+            );
+            assert_eq!(load_dispatch_snapshot(&d).unwrap().0, after);
+            assert_eq!(std::fs::read(&path).unwrap(), durable);
+        }
+
+        // A separate planning operation changes the progress summary
+        // while this transfer is waiting for acknowledgement.
+        let (added, _) = stage_plan(
+            &d,
+            "c",
+            "Unrelated task during receipt recovery",
+            Priority::Normal,
+        )
+        .unwrap();
+        assert_eq!(added.added, 1);
+        let advanced = load_dispatch_snapshot(&d).unwrap();
+        assert_ne!(advanced.0.progress(), after.progress());
+        for _ in 0..2 {
+            let replay = reassign_unavailable(&d, "c", &[], &[]).unwrap();
+            assert_eq!(replay.as_ref(), Some(&transfer_key));
+            assert_eq!(load_dispatch_snapshot(&d).unwrap(), advanced);
+            assert_eq!(std::fs::read(&path).unwrap(), durable);
+        }
+
+        let mut successor = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(successor.note, receipt);
+        let prior_id = successor.receipt_id.clone().unwrap();
+        acknowledge_reassignment(&d, "c", &transfer_key).unwrap();
+        assert!(!has_pending_reassignment(&d, "c"));
+
+        // Another worker completes the first transfer. A later transfer
+        // has identical wording but a different durable identity.
+        let next_id = uuid::Uuid::new_v4().to_string();
+        assert_ne!(next_id, prior_id);
+        successor.receipt_id = Some(next_id);
+        save_pending_reassignment(&d, "c", &successor).unwrap();
+        assert!(
+            acknowledge_reassignment(&d, "c", &transfer_key).is_err(),
+            "a stale worker must not acknowledge a newer receipt"
+        );
+        let retained = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(retained.receipt_id, successor.receipt_id);
+        assert_eq!(retained.note, successor.note);
+        let latest = reassign_unavailable(&d, "c", &[], &[])
+            .unwrap()
+            .expect("newer transfer must remain recoverable");
+        acknowledge_reassignment(&d, "c", &latest).unwrap();
+        assert!(!has_pending_reassignment(&d, "c"));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -3663,6 +4404,98 @@ mod dispatch_identity_tests {
     impl Drop for Temp {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
+    #[test]
+    fn invalid_reassignment_batch_preserves_board_and_receipt() {
+        let temp = Temp::new();
+        let d = temp.0.clone();
+        let task = |id, owner: &str| Task {
+            id,
+            title: format!("Task {id}"),
+            owner: Some(owner.into()),
+            status: Status::Doing,
+            priority: Priority::Normal,
+            effort: Effort::Normal,
+            note: None,
+            by: owner.into(),
+            updated: 1,
+        };
+        replace(
+            &d,
+            "c",
+            &Board {
+                tasks: vec![
+                    task(1, "claude"),
+                    task(2, "gemini"),
+                    Task { status: Status::Done, ..task(3, "claude") },
+                ],
+                next: 4,
+            },
+        )
+        .unwrap();
+        let before = load_stored(&d).unwrap();
+        let keys = dispatch_keys(&before).unwrap();
+
+        // Generate a real transfer, then reproduce the crash window
+        // between durable receipt creation and board persistence.
+        reassign_with_capacity(
+            &d,
+            "c",
+            &["claude".into()],
+            &["gpt".into()],
+            &std::collections::HashMap::new(),
+            Some(&[]),
+        )
+        .unwrap()
+        .expect("eligible recipient");
+        let valid = load_pending_reassignment(&d, "c").unwrap().unwrap();
+        assert_eq!(valid.changes.len(), 1);
+        assert_eq!(valid.changes[0].task, 1);
+        let snapshot = || serde_json::to_value(load_checked(&d).unwrap()).unwrap();
+        let transferred = snapshot();
+        save_stored(&d, &before).unwrap();
+        let original = snapshot();
+        assert_ne!(original, transferred);
+
+        let mut wrong_owner = valid.changes[0].clone();
+        wrong_owner.task = 2;
+        wrong_owner.task_key = Some(keys[&2].clone());
+        let mut missing = wrong_owner.clone();
+        missing.from = "gemini".into();
+        missing.task_key = Some("missing-replica-record".into());
+        let mut duplicate = wrong_owner.clone();
+        duplicate.task_key = valid.changes[0].task_key.clone();
+
+        let mut completed = valid.changes[0].clone();
+        completed.task = 3;
+        completed.task_key = Some(keys[&3].clone());
+
+        for (reason, invalid) in [
+            ("completed task", completed),
+            ("missing stable record", missing),
+            ("duplicate stable record", duplicate),
+            ("incompatible owner", wrong_owner),
+        ] {
+            let mut pending = valid.clone();
+            pending.changes.push(invalid);
+            save_pending_reassignment(&d, "c", &pending).unwrap();
+            let path = reassignment_path(&d, "c");
+            let saved = std::fs::read(&path).unwrap();
+
+            for _ in 0..2 {
+                let result = reassign_unavailable(&d, "c", &[], &[]);
+                assert!(result.is_err(), "{reason}: {result:?}");
+                assert_eq!(snapshot(), original, "{reason}");
+                assert_eq!(std::fs::read(&path).unwrap(), saved, "{reason}");
+            }
+        }
+
+        // A valid receipt must still recover the original transfer.
+        save_pending_reassignment(&d, "c", &valid).unwrap();
+        assert!(reassign_unavailable(&d, "c", &[], &[]).unwrap().is_some());
+        assert_eq!(snapshot(), transferred);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn dispatch_keys_survive_replica_number_collisions() {
         let a = Temp::new();
