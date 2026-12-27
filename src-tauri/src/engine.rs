@@ -3017,10 +3017,14 @@ impl RealHost {
         let mut note = String::new();
         let mut numbers = HashMap::new();
         let mut handoffs = HashMap::new();
+        let mut handoff_bindings = HashMap::<u32, String>::new();
         let mut handoff_guidance = "";
         let lease = crate::task_reservations::reserve(&self.data.join("task-reservations"), |active| {
-            let (mut board, mut keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
+            let dispatch = crate::tasks::handoff::load_dispatch(self.store.dir())
                 .map_err(std::io::Error::other)?;
+            let mut board = dispatch.board;
+            let mut keys = dispatch.keys;
+            let mut bindings = dispatch.bindings;
             let now = store::now_ms();
             let blocked = council::policy_blocks(events);
             let config = self.config.get();
@@ -3080,7 +3084,25 @@ impl RealHost {
                 note.push_str(&format!("\nTasks running in other requests: {}. Leave that work to its running request.",
                     busy.join(", ")));
             }
-            handoffs = crate::tasks::handoff::owned(&board, agent.id, &reserved, &keys);
+            handoffs = crate::tasks::handoff::owned(
+                &board,
+                agent.id,
+                &reserved,
+                &keys,
+                &bindings,
+                &dispatch.incoming,
+            );
+            handoff_bindings = board.tasks.iter()
+                .filter(|task| reserved.contains(&task.id)
+                    && task.owner.as_deref() == Some(agent.id))
+                .filter_map(|task| {
+                    let assignment = bindings.remove(&task.id)?;
+                    Some((
+                        task.id,
+                        crate::tasks::handoff::issued_binding(&assignment, task.id),
+                    ))
+                })
+                .collect();
             // Cloud AIs have the format in their full instructions. A local AI's window is small,
             // so it gets the format only with a task it could hand off.
             if agents::is_local(agent) {
@@ -3097,13 +3119,11 @@ impl RealHost {
                 let labels = granted.iter().map(|id| format!("#{id}")).collect::<Vec<_>>();
                 note.push_str(&format!("\nTasks reserved for this request: {}. Existing ownership remains authoritative; claim unowned work with TASK: take.",
                     labels.join(", ")));
-                // A task number can be changed during replica reconciliation.
-                // Give the agent an opaque binding to its exact reservation.
-                for (id, key) in lease.claims().iter().filter_map(|claim| {
-                    let key = claim.task.as_ref()?;
-                    Some((numbers.get(key)?, key))
-                }) {
-                    note.push_str(&format!("\nHandoff binding #{id}: {}", crate::tasks::handoff::task_binding(key)));
+                // Only granted work owned by this agent gets a checkpoint binding.
+                for id in &granted {
+                    if let Some(binding) = handoff_bindings.get(id) {
+                        note.push_str(&format!("\nHandoff binding #{id}: {binding}"));
+                    }
                 }
                 note.push_str(&crate::tasks::handoff::for_granted(&handoffs, &granted, events));
                 note.push_str(handoff_guidance);
