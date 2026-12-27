@@ -876,22 +876,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(workspace);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn project_venv_symlink_outside_workspace_is_not_trusted() {
-        let workspace = std::env::temp_dir().join(format!("consilium-project-venv-link-{}", uuid::Uuid::new_v4()));
-        let outside = std::env::temp_dir().join(format!("consilium-outside-venv-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&workspace).unwrap();
-        make_test_venv(&outside, "venv", "bin", &["python"]);
-        std::os::unix::fs::symlink(outside.join("venv"), workspace.join(".venv")).unwrap();
-
-        let command = ".venv/bin/python -m pip install pytest";
-        assert!(install_command_in(command, &workspace));
-
-        let _ = std::fs::remove_dir_all(workspace);
-        let _ = std::fs::remove_dir_all(outside);
-    }
-
     #[test]
     fn quoted_wrapper_paths_with_spaces_cannot_hide_installs() {
         for command in [

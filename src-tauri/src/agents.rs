@@ -5239,6 +5239,26 @@ printf 'done' > "$out""#
     }
 
     #[test]
+    fn project_venv_symlink_outside_workspace_still_needs_an_install_grant() {
+        let workspace = std::env::temp_dir().join(format!("consilium-project-venv-link-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("consilium-outside-venv-{}", uuid::Uuid::new_v4()));
+        let root = outside.join("venv");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("pyvenv.cfg"), "home = test\n").unwrap();
+        std::fs::write(root.join("bin/python"), "").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::os::unix::fs::symlink(&root, workspace.join(".venv")).unwrap();
+
+        assert!(crate::toolbox::install_command_in(
+            ".venv/bin/python -m pip install pytest",
+            &workspace,
+        ));
+
+        let _ = std::fs::remove_dir_all(workspace);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
     fn codex_single_wrapper_normalization_is_strict_and_cross_platform() {
         let inner = r#"python3 -m venv .venv && .venv/bin/python -m pip install pytest==9.1.1 && .venv/bin/python -c 'import pytest; print(1)'"#;
         let once = r#"/bin/bash -lc "python3 -m venv .venv && .venv/bin/python -m pip install pytest==9.1.1 && .venv/bin/python -c 'import pytest; print(1)'""#;
