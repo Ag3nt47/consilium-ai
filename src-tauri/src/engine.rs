@@ -8582,6 +8582,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn local_fallback_releases_ownership_when_restarted_manually_between_polls() {
+        let id = "engine-fallback-manual-takeover-fixture";
+        let members = vec!["gpt".to_string(), id.to_string()];
+        let priority = vec![id.to_string()];
+        let is_local = |member: &str| member == id;
+        let none = |_: &str| false;
+        let all = |_: &str| true;
+        let releasable = || {
+            local_fallback_releasable(
+                &members,
+                crate::localpower::is_on,
+                |member| crate::auto_power::global().owns(member),
+            )
+        };
+
+        // Fallback starts the model and owns it while it remains automatic.
+        crate::localpower::test_fallback_power(id);
+        assert_eq!(releasable(), vec![id.to_string()]);
+        assert_eq!(
+            local_fallback_step(&members, &priority, is_local, |member| member == "gpt", all, all, &releasable()),
+            FallbackStep::PowerOff(vec![id.to_string()])
+        );
+        assert_eq!(
+            local_fallback_step(&members, &[], is_local, none, all, all, &releasable()),
+            FallbackStep::PowerOff(vec![id.to_string()])
+        );
+
+        // Switching the model off and manually back on between polls leaves it on, but
+        // releases automatic ownership so fallback no longer touches it when cloud recovers
+        // or automatic backup is turned off.
+        crate::localpower::turn_off(id);
+        crate::localpower::test_power(id, true);
+        assert!(crate::localpower::is_on(id));
+        assert!(releasable().is_empty());
+        assert_eq!(
+            local_fallback_step(&members, &priority, is_local, |member| member == "gpt", all, all, &releasable()),
+            FallbackStep::Nothing
+        );
+        assert_eq!(
+            local_fallback_step(&members, &[], is_local, none, all, all, &releasable()),
+            FallbackStep::Nothing
+        );
+        assert!(crate::localpower::turn_off_if_auto_idle(id).is_none());
+        assert!(crate::localpower::is_on(id));
+
+        // Even a manual takeover without turning off first releases automatic ownership.
+        crate::localpower::test_fallback_power(id);
+        assert_eq!(releasable(), vec![id.to_string()]);
+        crate::localpower::test_power(id, true);
+        assert!(releasable().is_empty());
+        assert!(crate::localpower::turn_off_if_auto_idle(id).is_none());
+        assert!(crate::localpower::is_on(id));
+
+        crate::localpower::turn_off(id);
+        assert!(!crate::localpower::is_on(id));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn empty_automatic_composer_send_is_rejected_without_losing_manual_notes_or_mentions() {
         let dir = std::env::temp_dir().join(format!("consilium-empty-council-{}", uuid::Uuid::new_v4()));
@@ -8737,15 +8795,27 @@ impl FallbackPause {
     }
 }
 
+fn local_fallback_releasable(
+    members: &[String],
+    is_on: impl Fn(&str) -> bool,
+    owns: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in members {
+        if is_on(id) && owns(id) && seen.insert(id.as_str()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 /// Runs the local fallback for the life of the app (see `local_fallback_step`).
 pub async fn local_fallback_loop(engine: Arc<Engine>) {
-    let mut auto_on: Vec<String> = Vec::new();
     let mut failed: HashMap<String, u64> = HashMap::new();
     let mut pause = FallbackPause::default();
     loop {
         tokio::time::sleep(LOCAL_FALLBACK_EVERY).await;
-        // The human may have switched a model off themselves; it's theirs again.
-        auto_on.retain(|id| crate::localpower::is_on(id));
         let now = store::now_ms();
         failed.retain(|_, until| *until > now);
         let config = engine.config.get();
@@ -8759,6 +8829,17 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
             local.into_iter().filter(|id| !crate::localpower::is_powered_off(id)).cloned().collect(),
             cloud.into_iter().any(|id| cloud_ready(id)),
         );
+        // Only models still owned by `auto_power` and switched on may be released, so turning a
+        // model off and manually back on between polls transfers ownership to the human.
+        let releasable = if engine.running_ids().is_empty() {
+            local_fallback_releasable(
+                &config.members,
+                crate::localpower::is_on,
+                |id| crate::auto_power::global().owns(id),
+            )
+        } else {
+            Vec::new()
+        };
         let step = local_fallback_step(
             &config.members,
             &priority,
@@ -8769,7 +8850,7 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
                 && crate::localpower::is_powered_off(id)
                 && bench.local_unavailable_until(id, now).is_none()
                 && !failed.contains_key(id),
-            if engine.running_ids().is_empty() { auto_on.as_slice() } else { &[] },
+            &releasable,
         );
         let newest = engine.store.list().into_iter().max_by_key(|m| m.updated).map(|m| m.id);
         let say = |text: &str| {
@@ -8786,12 +8867,11 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
                     format!("Every cloud AI is out right now, so Consilium is turning on local model {name} to keep working.")
                 };
                 say(&reason);
-                let result = crate::localpower::turn_on_with_reserve(&id, config.local_backup_min_free_ram_mb).await;
+                let result = crate::localpower::turn_on_for_fallback_with_reserve(&id, config.local_backup_min_free_ram_mb).await;
                 say(&crate::localpower::status_note(&name, &result));
                 match result {
                     Ok(ref report) if report.state == "on" => {
                         pause.on.insert(id.clone());
-                        auto_on.push(id);
                     }
                     _ => {
                         failed.insert(id, now + LOCAL_FALLBACK_RETRY_MS);
@@ -8802,18 +8882,18 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
                 for id in ids {
                     let name = crate::localpower::display_name(&id);
                     let off = id.clone();
-                    let result = tokio::task::spawn_blocking(move || crate::localpower::turn_off(&off))
+                    let switched = tokio::task::spawn_blocking(move || crate::localpower::turn_off_if_auto_idle(&off))
                         .await
-                        .map_err(|e| e.to_string());
-                    let reason = if priority.is_empty() {
-                        format!("Automatic backup is off, so Consilium turned off local model {name}, which it had turned on as a fallback.")
-                    } else {
-                        format!("A cloud AI is back, so Consilium turned off local model {name}, which it had turned on as a fallback.")
-                    };
-                    say(&reason);
-                    if result.is_ok() {
+                        .ok()
+                        .flatten();
+                    if switched.is_some() {
+                        let reason = if priority.is_empty() {
+                            format!("Automatic backup is off, so Consilium turned off local model {name}, which it had turned on as a fallback.")
+                        } else {
+                            format!("A cloud AI is back, so Consilium turned off local model {name}, which it had turned on as a fallback.")
+                        };
+                        say(&reason);
                         pause.on.remove(&id);
-                        auto_on.retain(|other| other != &id);
                     }
                 }
             }

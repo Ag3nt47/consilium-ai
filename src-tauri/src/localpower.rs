@@ -108,7 +108,16 @@ pub(crate) fn test_power(id: &str, on: bool) {
             power.members.remove(id);
             power.servers.remove(&key);
         }
+        crate::auto_power::global().release(id);
     });
+}
+
+/// Marks a test's made-up model as on and owned by automatic fallback.
+#[cfg(test)]
+pub(crate) fn test_fallback_power(id: &str) {
+    let flag = AtomicBool::new(false);
+    let (published, _, _) = promote(id, &format!("test:{id}"), &flag, true);
+    assert!(published);
 }
 
 fn with_power_in<R>(lock: &Mutex<Option<Power>>, f: impl FnOnce(&mut Power) -> R) -> R {
@@ -200,6 +209,7 @@ fn prune(power: &mut Power) {
         if let Some(server) = power.servers.remove(&key) {
             for user in &server.users {
                 power.members.remove(user);
+                crate::auto_power::global().release(user);
             }
             lost(&server.users);
             // The launcher has exited; anything left in its group goes too. The group stays
@@ -1267,11 +1277,6 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
 /// With `force`, it starts even when memory still looks short after freeing what it safely can.
 pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
     turn_on_inner(id, force, false, true, HEADROOM_MB).await
-}
-
-/// Turns a local model on while honoring a custom free-RAM reserve (for automatic backup).
-pub(crate) async fn turn_on_with_reserve(id: &str, min_free_ram_mb: u64) -> Result<PowerReport, String> {
-    turn_on_inner(id, false, false, true, min_free_ram_mb).await
 }
 
 /// Turn On for one model of a Turn On All: a model that is already on is never stopped to make
