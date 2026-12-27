@@ -688,7 +688,8 @@ async function checkCurrentExplainabilityRows(page) {
   assert.equal(live.overflow, "hidden", "the three-line feed clips scrolled-out rows");
   assert.equal(live.visibleFit, true, "the newest three activity rows fit without clipping");
   assert.equal(live.countText, `${agents.length} working · round 1 of 2`);
-  for (const label of ["ChatGPT", "Claude", "Gemini", "Grok", "DeepSeek"]) {
+  // Default demo agents define gpt/claude/gemini; senderName falls back to raw id for grok/deepseek.
+  for (const label of ["ChatGPT", "Claude", "Gemini", "grok", "deepseek"]) {
     assert.ok(live.title.includes(label), `Explainability hover summary includes active worker ${label}`);
   }
   await page.evaluate(conversation => {
