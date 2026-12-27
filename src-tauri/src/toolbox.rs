@@ -386,7 +386,7 @@ fn project_venv_program(program: &str, workspace: Option<&Path>) -> bool {
         .filter(|part| !part.is_empty() && *part != ".")
         .collect();
     if parts.len() != 3
-        || parts.iter().any(|part| *part == "..")
+        || parts.contains(&"..")
         || !matches!(parts[0], ".venv" | "venv")
         || !matches!(parts[1].to_ascii_lowercase().as_str(), "bin" | "scripts")
         || !python_or_pip_program(&parts[2].to_ascii_lowercase())
