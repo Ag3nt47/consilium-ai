@@ -3,133 +3,22 @@
 <h1 align="center">Consilium - Local-First Multi-Agent AI Mesh</h1>
 <p align="center"><i>A council of minds: the offline capable, peer-linked AI hive mind.</i></p>
 
-Put every computer you own to work on the same project. Consilium connects any mix of Windows, macOS, and Linux computers into a local-first AI hive mind, so online assistants and local models can tackle different parts of a job at the same time. Each computer can contribute AI agents using the hardware, local models, or cloud providers available to it. Across the mesh, those agents share conversations and tasks, divide a project into parallel work, and bring their results back for review.
+<p align="center"><img src="docs/media/council-demo.gif" width="860" alt="A request arrives and Claude answers with a PowerShell command box; the pointer clicks Run, the box shows Running and the output comes back as the next message. Then cards arrive one by one and are pinned beside the chat: an area chart of a trail's climb, a bar chart of visitors, a scatter chart, a line chart, a map of the trailhead, a 3D summit marker that is turned with the pointer, and a table. A status box fills, a route map opens with Preview, a task board opens in the Project Workspace and fills from the live task list, and a request to publish waits for Approve or Deny"></p>
 
-Mix cloud assistants such as ChatGPT, Claude, and Gemini with local models such as Qwen and Llama. Pair devices over your local network and use supported local models for offline work. For software projects, agents can work in separate Git worktrees while you track their progress on a shared task board and review their changes before merging.
+*Consilium 0.3.91, recorded from the built-in demo workspace. The conversation and its data are invented.*
 
-Consilium is free and open source. Download free local AI models such as Qwen or Llama through a compatible runner and use them without a cloud subscription. Put older Windows PCs, Macs, or Linux machines back to work by connecting them over your local network. Each can handle part of a project, and a compatible inference runner can split a supported model across machines when it needs more memory than one can provide. Use the mesh to build and test an app across operating systems, edit and prepare a book for publication, or turn home lab logs into a maintenance checklist without sending them to a cloud provider.
+Consilium puts several AIs to work on one project, on every computer you own. Cloud assistants such as ChatGPT, Claude and Gemini and local models such as Qwen and Llama share one conversation and one task board. They split a job into parallel work, run commands only with your approval, and bring the results back for you to review.
+
+It is free, open source and local-first. Conversation history stays on your computers, linked Windows, macOS and Linux machines sync over your own network, and local models keep working when the internet is gone.
+
+**Contents:** [Quick start](#quick-start) · [Downloads](#downloads) · [What it does](#what-it-does) · [Tour](#tour) · [Command line](#command-line) · [Modules](#modules) · [Data and permissions](#data-and-permissions) · [Build from source](#build-from-source) · [Project status](#project-status)
 
 ## Quick start
 
-1. **Download** the installer for your computer from [Downloads](#downloads): Windows, macOS or Linux.
+1. **Download** the installer for your computer from [Downloads](#downloads).
 2. **Sign in to the AIs you use.** Consilium works through each provider's own command-line tool, so sign in to Claude Code, Codex (ChatGPT) or the Gemini CLI with your existing account. For a local model, run Ollama or LM Studio and use **Add → Add an AI**.
-3. **Link a second computer (optional).** Open **Multi-Computer Sync** on both machines. One shows a pairing code, and the other joins with that computer's address and the code.
-4. **Ask for something.** Describe the job in the conversation. The council splits it into tasks on the shared board and stops for your approval before installs, deletes or admin commands.
-5. **Add optional workflows.** Open **Modules** to run locally installed additions through the same council and approval system.
-
-## Screenshots and walkthrough
-
-<p align="center"><img src="docs/media/demo.gif" width="860" alt="Consilium demo showing agents working through a shared task board and a review request"></p>
-
-*The walkthrough uses the built-in demo workspace and invented conversation data.*
-
-**From online to offline: finish the same project** · 20-second illustrated demo
-
-A cloud council starts building a trail-map app across a Windows PC and a Mac. When the internet goes away, the machines stay connected over the LAN and a local AI picks up the shared handoff. It completes the remaining work and runs the offline tests so the finished map is ready for review. This clip illustrates the workflow.
-
-![Four scenes showing cloud agents starting a trail map, a local agent taking over offline, and offline tests passing](docs/media/online-to-offline-demo.gif)
-
-[Download the MP4](https://raw.githubusercontent.com/Ag3nt47/consilium-ai/main/docs/media/online-to-offline-demo.mp4)
-
-| Council workspace | Add an AI |
-| --- | --- |
-| ![Consilium demo council with shared tasks](docs/media/council-walkthrough.png) | ![Consilium demo Add an AI screen](docs/media/add-ai-walkthrough.png) |
-
-**Home screen in the Netrunner theme**
-
-<p align="center"><img src="docs/media/netrunner.png" width="860" alt="Consilium home screen in the Netrunner theme: six council members in the sidebar with usage meters, the local model marked with a gold star, the conversation in the middle and a request waiting for approval"></p>
-
-The Council sidebar shows each AI's state and remaining usage. The gold star beside a status dot marks the favourite local AI, which Consilium starts first when the cloud AIs run out.
-
-**A local AI that stays on the request**
-
-<p align="center"><img src="docs/media/local-ai-demo.gif" width="860" alt="A local model receives a request, runs three commands one at a time with each result arriving as a message, reports the fix, hands a task it cannot do to a cloud AI and takes the next task; the task list then shows one task done and two in progress"></p>
-
-A message arrives, the local model answers with one command box, the command runs, and its output comes back as the next message. When the work is done it marks the task done, says with a `BEYOND:` line which task it cannot do, and Consilium hands that task to a cloud AI.
-
-| Request, commands, hand-off and task list | Best local model for this computer |
-| --- | --- |
-| ![A local model's fix, a task handed to ChatGPT with the reason, and the shared task list with one task done and two in progress](docs/media/local-ai-focus.png) | ![The Local AIs dialog ranking installed models: one marked best fit and not yet in the council, one that also fits, one too big for this computer's memory](docs/media/local-ai-scout.png) |
-
-**Rule books for local AIs**
-
-<p align="center"><img src="docs/media/rule-books.png" width="860" alt="The Rule books menu: a list of fifteen rule books with a switch each, the core rule book open in an editor showing its checklist and check questions, and choices for who gets the rule books and how much a local AI gets"></p>
-
-**Settings → Rule books** lists the standards your AIs work to. Each is a file with a short checklist, which is the part a small model is given, and the detail below it.
-
-<p align="center"><img src="docs/media/rule-books-demo.gif" width="860" alt="The favourite local model comes online and passes the rule-book check; it is asked to make a test pass, the test fails three times, Consilium stops running it and hands the request to Claude, who fixes it and adds a rule book"></p>
-
-When the favourite local AI comes online it is asked questions on the rules and the result is posted. Here its test fails three times, so Consilium stops running the command and hands the request to a cloud AI with the first error line. The cloud AI fixes it and writes a rule book so the local AI does not repeat the mistake.
-
-<p align="center"><img src="docs/media/rule-books-handover.png" width="860" alt="The end of that conversation: the third failed test run, the hand-over note naming the command and its error, Claude's fix, and the note that Claude added the rule book flaky-tests"></p>
-
-The default Netrunner theme, visionOS Glass, and Retro ’84 are available in Settings. To open the demo without starting the desktop app or a model runner, run `npm ci` and `npm run dev`, then open `http://127.0.0.1:1420/?step=5`. Use `?addai=1` to preview the AI setup form, `?settings=1` to preview Settings, `?rulebooks=1` for the Rule books menu, `?scene=build&step=14` for the six-AI project, `?scene=local&step=8` for the local-model walkthrough above, or `?scene=rules&step=15` for the rule-book one (raise `step` from 0 to see each message arrive).
-
-## Capabilities
-
-- Connect supported provider CLIs or an OpenAI-compatible endpoint. Use **Add → Add an AI** for local servers such as Ollama or LM Studio, with a compatible runner installed separately.
-- Assign council members separate tasks. Use Git worktrees for isolated edits and review results before merging.
-- Pair computers on a local network and sync shared conversations and task state. Windows and macOS have been exercised over wired Ethernet.
-- Install optional prompt-and-file modules, then launch them from **Modules** without giving them a separate command-execution path.
-- Keep local models on the request. A local AI gets short instructions with your request restated last. A reply that reads the whole project, repeats a command, asks questions it could answer itself or writes a plan in place of the work is sent back to it once; if the second try still only looks around, its commands are shown but not run. Turn it off with **Settings → Keep local AIs on the request**.
-- Let local models work down the task list. With auto-continue and Auto-run on, a local AI takes a task, works through command boxes, checks its change and takes the next one. A task that needs the internet, a missing tool or more than it can work out gets one `BEYOND:` line, and Consilium hands it to a cloud AI with the reason.
-- Give local models a toolkit. Thirteen runbooks ship in the skill library with commands to copy: finding code, changing files, running tests, Git, GitHub (newest main, branches, pushing, pull requests, reading the checks), debugging, installing packages, fixing a failed build, calculating and generating offline, starting a project, the working loop for a task, and a list of documentation, generator and calculator sites with how to fetch one as text. The runbooks that match the request are named first in the local AI's prompt.
-- Give local models ready-made tools. Ten scripts ship inside Consilium, each in bash and PowerShell, and a local AI's prompt gives the exact command for that computer: `repo-status` (branch, uncommitted files, commits not pushed or pulled), `ci-status` (GitHub's checks for a commit, with the end of a failed log), `project-check` (the project's build and test commands), `tool-check` (which developer programs are installed), `edit-file` (replaces exact text in a file, only when it is found exactly once) `cheat-check` (lists the places in a change that silence a check instead of fixing the code), `docs-search` (where a name is defined in the installed packages, so a model reads the real signature), `page-check` (loads one of the project's own pages in an installed browser with no window and reports a blank page, script errors and files that did not load), `hooks-setup` (adds a pre-commit hook that stops a commit holding a key or a silenced check) and `sandbox-run` (runs a command in a container with no network; needs docker or podman). Cloud AIs working in the project are told about the same tools.
-- Hold local models to rule books. Fifteen rule books ship as files you can edit in **Settings → Rule books**: coding standards, Git and CI, security, user interface, data and operations, working as an agent, verification and more. Every local AI gets the short `core` checklist with every request; a larger model also gets the checklist of the rule book its request is about, and any AI can open a whole one. Cloud AIs can add and change rule books for the local AIs with a `RULEBOOK:` line, and every change they make is reported in the conversation.
-- Stop a failing check from looping. When the same command fails three times, Consilium stops running it for the local AI and hands the task to a cloud AI with the command and its first error. `npm test` and `npm run test` count as the same check.
-- Check a local AI's work before it counts as done. In a chat with Auto-run on, when a local model says it has finished, Consilium runs the project's own checks itself (a scan for silenced checks, then types, lint and tests as it finds them, or the lines of `.consilium/checks.txt`). A failure goes back to the model once with only the failing lines, and `TASK: done` is held until the checks pass. A check that fails the same way on the project's last commit, without the change, is named as already failing and not counted, unless the request was to make it pass. Turn it off with **Settings → Check a local AI's work before it counts as done**.
-- Try a local model before you trust it. **Local AIs → Practice run** gives the favourite one small real task in a conversation and folder of its own (correct a wrong total in a three-line file) and takes the same path as real work: command boxes, the app's check run, the retry cap. **Show the last result** says in plain words how it went, what window the model is loaded with, and what to try if it went badly.
-- Keep a local model's instructions inside its window. Ollama loads a model with 4,096 tokens by default and silently drops the start of a longer prompt, which is the instructions. Consilium now reads the window Ollama really loaded the model with and cuts the prompt itself, keeping the rules and the newest part of the conversation. When Consilium starts Ollama itself on a computer with 16 GB or more, it asks for 8,192 tokens, unless you set your own.
-- Choose how local models work. **Settings → Local AIs work in** sets code, plan or debug mode, and a request that starts with `/plan`, `/debug` or `/code` uses that mode for itself. In plan mode a command that changes, builds or runs something is shown as text and not run. In debug mode a file change waits until something has been seen to fail.
-- Keep a project memory. AIs working in a project folder get a short extract of its `memory/` files (the brief, technical notes, what is current, past decisions), sized to the model. A line `MEMORY: now …` or `MEMORY: decision …` in a reply is saved there with the date and who wrote it, keys masked.
-- Hold more dangerous commands for your click. With Always run on, a command that drops or empties a database, or prints or copies a file that usually holds keys (`.env`, a private key, cloud credentials), now waits for you like a delete or a force-push does.
-- Find the best local model for each computer. **Local AIs** in the Council sidebar scans every model Ollama has installed, including ones never added to the Council, and ranks them for that computer's memory, processor cores and graphics card (NVIDIA on any system, AMD on Linux, the graphics chip of an Apple Silicon Mac). One click makes the best one the favourite, marked with a gold star. When the favourite comes online Consilium asks it check questions on the rule books and posts the result as a **Rule book check** note.
-- Let the Council look after local models. When one fails to start or answer, Consilium posts a **Local AI check** with what is wrong and the fix. Council members can write `LOCAL_AI: check`, `start`, `force`, `stop`, `rules` or `cleanup` on a line of their own to test that a model really answers, start it even when memory is short, or free memory held by idle models. A clean-up never closes your apps or deletes your files or models.
-- Use the task board, token usage panel, and Settings to follow work. The task list spans conversations, survives chat deletion and restarts, and merges offline edits from linked computers. Unfinished tasks are preserved; completed tasks can be removed. Development builds include per-document upgrade progress.
-
-## Example projects
-
-- **Park map:** Give one agent the map interface, another the trail data and attribution, and a third the offline acceptance test.
-- **Book production:** Split a manuscript into developmental editing, copy editing, and export review, with the author approving changes and publication.
-- **Home-lab maintenance:** Use a read-only inventory and sanitized logs to identify capacity constraints and recurring errors, then review a prioritized maintenance plan.
-
-## CLI
-
-```bash
-consilium chat
-consilium ask "Explain AST caching"
-consilium ask "Review the design" --discuss 3
-consilium ask "Review this file" --attach file.rs
-consilium status
-consilium list
-```
-
-From a source checkout, run `npm run chat:check -- --conversation UUID` for a one-time
-human-message coverage check or `npm run chat:watch -- --conversation UUID` for a running report.
-Omit `--conversation` to check the local profile, and use `--since` or `--after` to focus on a
-handoff. The report lists messages with no recorded reply or task and leaves the local profile
-untouched. A read receipt still needs a reply or a task. Older and copied replies without a recorded
-message link need review. Add `--show-text` to display the flagged messages locally.
-
-## Data and permissions
-
-Consilium stores conversation history locally. Linked peers can receive shared conversation data, and a provider receives the context needed for a turn you send to it. Use only local endpoints for work that must stay offline. Agent access and automatic command execution depend on your settings. See [Privacy](PRIVACY.md) and [Security](SECURITY.md).
-
-## Modules
-
-The **Modules** button opens the installed optional additions on this computer. A schema-v1 module
-contains named workflow prompts and optional file-input rules. Running one sends its prompt and the
-files you chose into the open Consilium conversation; council access levels, command approvals,
-install approvals, and administrator boundaries still apply. Modules do not receive a hidden shell
-or an automatic network installer.
-
-See [the module authoring guide](docs/MODULES.md), the checked
-[JSON schema](docs/module.schema.json), and copy-ready examples for
-[release readiness](examples/modules/release-readiness/module.json),
-[Athena review](examples/modules/athena/module.json),
-[Angerona](examples/modules/angerona/module.json),
-[JARVIS](examples/modules/jarvis/module.json), and
-[Optimus](examples/modules/optimus/module.json).
+3. **Ask for something.** Describe the job in the conversation. The council splits it into tasks on the shared board and stops for your approval before installs, deletes or admin commands.
+4. **Link a second computer (optional).** Open **Multi-Computer Sync** on both machines. One shows a pairing code, and the other joins with that computer's address and the code.
 
 ## Downloads
 
@@ -139,11 +28,217 @@ See [the module authoring guide](docs/MODULES.md), the checked
 | macOS (Intel and Apple Silicon) | [Universal DMG](https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-macOS.dmg) |
 | Linux (x86-64) | [AppImage](https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-Linux-x86_64.AppImage) · [DEB](https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-Linux-amd64.deb) · [RPM](https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-Linux-x86_64.rpm) |
 
-[View the full release and all assets](https://github.com/Ag3nt47/consilium-ai/releases/latest).
+All files and release notes are on the [releases page](https://github.com/Ag3nt47/consilium-ai/releases/latest). Automatic updates use published releases. The [changelog](CHANGELOG.md) lists what each version changed.
 
-### Build from source
+## What it does
 
-Development builds need Node.js, a stable Rust toolchain, and the Tauri system dependencies for your platform.
+### A council that shares the work
+
+- **Any mix of AIs.** Connect provider command-line tools, any OpenAI-compatible endpoint, and local servers such as Ollama or LM Studio.
+- **Search everything.** One search covers every conversation on the computer and opens a result at the message.
+- **Research jobs and routines.** **Research** hands one AI a job from a short form. It can run once, every day, or each time Consilium starts, and the AI says what it understood before it begins.
+- **One task board.** The council divides a job into tasks that span conversations, survive restarts and merge edits made offline on linked computers.
+- **Separate worktrees.** For software projects, each AI can work in its own Git worktree, and you review its changes before merging.
+- **Usage in view.** The council list shows each AI's state and remaining usage, with cloud AIs above local ones.
+
+### Results you can look at
+
+- **Cards.** An AI sends data and Consilium checks it and draws the card: a chart (line, area, bar or scatter), a 3D model, a map, a sortable table, a task board, a timeline, a grid of test results, a form, a vote and more, sixteen kinds in all, one of them a dashboard that arranges the others. Charts export as CSV and SVG, 3D models as STL and OBJ. A card that fails its checks is shown as plain text. See [Generative widgets](docs/GENERATIVE_WIDGETS.md).
+- **Pinned beside the chat.** A card stays next to the conversation while it continues. Ask for a change under it in your own words and the AI posts it again, changed.
+- **Materials.** For a visual no card covers, such as a route map, an AI can post SVG, HTML or Markdown. It is drawn in a sandbox with no network when you click **Preview**. See [Generative materials](docs/GENERATIVE_MATERIALS.md).
+- **Status boxes.** A live box of progress bars, timers, checklists and numbers that the AI updates in place.
+- **Project Workspace.** One box beside the chat holds project files, secure web pages and maps. Files can be edited and exported there. A window an AI builds can read your task list and what is running, after asking you once. Three starters ship in [`docs/window-starters`](docs/window-starters).
+
+### Commands that wait for you
+
+- **Command boxes.** A PowerShell or terminal command from an AI arrives as a box with **Run**, **Edit** and **Deny**. Its real output comes back as the next message.
+- **One place for what is waiting.** The request tray above the message box lists every command and request still waiting for you.
+- **Auto-run, per chat.** **Auto-run this chat** runs that chat's boxes without asking, after a warning. Deletes, force-pushes, database drops and reads of files that usually hold keys still wait for your click.
+
+### Several computers
+
+- **Pair over your own network.** Linked computers share conversations and task state. Windows and macOS have been exercised over wired Ethernet.
+- **Control a linked AI from here.** Start and Stop name the exact computer, and a linked computer's process list is shown read-only with a reviewed Stop.
+- **Put older machines to work.** Each computer contributes the AIs its hardware, local models or sign-ins allow.
+
+### Local AIs that stay on the job
+
+Small local models wander. Consilium keeps them on the request and checks their work.
+
+- **Kept on the request.** A local AI gets short instructions with your request restated last. A reply that wanders is sent back once; after that its commands are shown but not run.
+- **Works down the task list.** With auto-continue and Auto-run on, it takes a task, works through command boxes, checks its change and takes the next. A task it cannot do gets one `BEYOND:` line and goes to a cloud AI with the reason.
+- **A toolkit.** Fourteen runbooks and ten ready-made tools (repository status, CI status, safe file edits, a page check and more) ship with the app, each in bash and PowerShell. See the [toolbox](docs/local-skills/kit-toolbox.md).
+- **Rule books.** Sixteen editable rule books set the standards in **Settings → Rule books**. Every local AI gets the short `core` and `local-reliability` checklists, and a model is quizzed on them when it comes online. Cloud AIs can add rule books for the local ones.
+- **Checked before done.** When a local AI says it has finished, Consilium runs the project's own checks itself and holds `TASK: done` until they pass. The same command failing three times stops and goes to a cloud AI.
+- **Fitted to the model.** Consilium reads the context window Ollama really loaded and trims the prompt itself, so the instructions are never the part that gets dropped.
+- **The best model for each computer.** **Local AIs** ranks every installed Ollama model for that computer's memory, processor and graphics card, and marks the favourite with a gold star. **Practice run** gives it one small real task before you trust it.
+- **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
+- **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
+
+### New in 0.4.2
+
+**Repairs only.** Damaged or busy files are no longer mistaken for empty ones, so settings, keys, conversations and links to other computers survive a crash. Commands end when they should and show what they printed. An update or a reconnect no longer moves the window over unsaved work. Every fault, its cause and its test are in [docs/MAINTENANCE_0.4.2.md](docs/MAINTENANCE_0.4.2.md).
+
+### New in 0.4.1
+
+**While you were away** ([docs/CATCH_UP.md](docs/CATCH_UP.md)): after 20 minutes or more, a short briefing says what finished, what failed and what waits for you. **When Ollama stops**, a card asks whether to restart it, keep it off or find out why. It also repairs the Linux AppImage download of 0.4.0. The list is in [CHANGELOG.md](CHANGELOG.md).
+
+### New in 0.4.0
+
+**Missions** ([docs/MISSIONS.md](docs/MISSIONS.md)): give the council one job and what must be true at the end, and leave it. "Done" counts only with a proof Consilium finds itself, you get one report of what is proved and what is not, and one click puts a Git project's files back. **Waiting for you** ([docs/APPROVAL_INBOX.md](docs/APPROVAL_INBOX.md)) lists everything that needs your answer, from every conversation. Cloud AIs get less than half the instructions with an ordinary request and a shorter copy of a long conversation, from which they can ask for more. The app harness knows ten more apps, and AIs without tools of their own can use a browser ([docs/MCP.md](docs/MCP.md)). The list is in [CHANGELOG.md](CHANGELOG.md).
+
+### New in 0.3.99
+
+**Live replies** ([docs/LIVE_REPLIES.md](docs/LIVE_REPLIES.md)): you see each AI's answer while it is being written instead of waiting for the end, and can stop one that is going the wrong way. Nothing in an unfinished answer can be run or approved, and it is never saved. The list is in [CHANGELOG.md](CHANGELOG.md).
+
+### New in 0.3.98
+
+Long conversations do much less work for each new message and while an AI is answering. And two experiments for local AIs, both off until you turn them on in Settings: a **fixed reply shape** ([docs/LOCAL_SHAPED_REPLIES.md](docs/LOCAL_SHAPED_REPLIES.md)), so a local AI's answer, command and task changes arrive in fields instead of loose text, and **search by meaning** ([docs/SEARCH_BY_MEANING.md](docs/SEARCH_BY_MEANING.md)), which finds messages by topic with a model on your own computer. The list is in [CHANGELOG.md](CHANGELOG.md).
+
+### New in 0.3.97
+
+A **scorecard** ([docs/SCORECARD.md](docs/SCORECARD.md)) under **usage**: what each AI in the council did on this computer (turns, time to answer, tokens, tasks finished of those taken, failed and denied commands), with every figure showing how many it rests on and "too few to say" where it rests on too few. It never changes who a message goes to. The list is in [CHANGELOG.md](CHANGELOG.md).
+
+### New in 0.3.96
+
+**MCP tools** ([docs/MCP.md](docs/MCP.md)) for the AIs that had none: chat-API and local models can use the tools of MCP servers you add and switch on, each call checked and approved like a command. And a **dashboard card** that arranges other cards in a grid beside the chat. The list is in [CHANGELOG.md](CHANGELOG.md).
+
+### New in 0.3.95
+
+An **app harness** ([docs/APP_HARNESS.md](docs/APP_HARNESS.md)): the AIs can drive Blender, ffmpeg, FreeCAD, OpenSCAD, GIMP, Inkscape, ImageMagick, Krita, MLT, LibreOffice, Godot, Unreal Engine, Unity, DaVinci Resolve and others on your computer the same way, one small adapter file per app, with every script still run in a command box you approve. ffmpeg, Blender's Python side and the eight from FreeCAD to LibreOffice have been run, on Linux; the rest have not. With [Aurelia](docs/AURELIA_SCENES.md) running, **Show on HUD** opens a card as a window on the HUD, where it updates in place and your answer comes back as the card's own. And **card edits**: an AI changes a card by saying only what is different, so recolouring one part of a large 3D model no longer means sending the whole model again. The list is in [CHANGELOG.md](CHANGELOG.md).
+
+### New in 0.3.94
+
+A work log for local AIs (**Local AIs → Work log**): one line per turn a local model takes, with its speed, its thinking where the model gives any, what was sent back or handed over and how it ended, kept on this computer only. And a fix and speed release: twelve defects found by reviewing the newest code (video export, the 3D card, Research routines, the demo), long AI answers between linked computers no longer leave a chat out of sync, and less work while a conversation runs, each change measured. The list is in [CHANGELOG.md](CHANGELOG.md).
+
+### New in 0.3.93
+
+The 3D model card now carries joints, animations, grown skin, a sky and sea, sound effects and music, with **Export glTF** for Blender, Unreal and Unity and **Export video** up to 4K. **Settings → App and updates → Play the demo** shows the whole of it: a scripted job in which six AIs build an animated T. rex, using the app's real cards and buttons ([how the demo works](docs/DEMO.md)). Research jobs can go to several AIs, wait for a time of day and keep a history. Card exports save in the desktop app again.
+
+### New in 0.3.92
+
+Search across every conversation (Ctrl+Shift+F, or Shift+Cmd+F on a Mac), a **Research** button that gives one AI a job once, every day or every start, four fixes for linked computers, less disk reading on every request, a local AI no longer held on its next task for reading, and buttons that no longer squeeze beside a pinned card. Details are in the [changelog](CHANGELOG.md).
+
+### New in 0.3.85 to 0.3.91
+
+Cards, status boxes, the Project Workspace with web pages, maps and AI-built windows, command boxes that fold away when done, the Cloud AIs and Local AIs divider with **Turn on** and **Turn off**, linked-computer process control, and a long run of fixes that keep local AIs on their assigned task. Long conversations also stay smooth, because message cards that are off screen are not drawn (Windows for now), and AI command-line tools are checked for updates at startup.
+
+## Tour
+
+Every picture and recording here uses the built-in demo workspace and invented data.
+
+### Cards, commands and the workspace
+
+<p align="center"><img src="docs/media/council.png" width="860" alt="The Consilium council screen: the council list on the left with usage meters for each AI, the cloud AIs above and the local AI under its own Local AIs heading; a 3D summit marker drawn by Grok pinned beside the chat with Export STL and Export OBJ and a box to ask for a change; and the conversation on the right with a chart card, a map card and Grok's message"></p>
+
+A 3D model card pinned beside the chat, with the conversation continuing in a narrower column.
+
+| A command waiting for your click | A chart card pinned beside the chat |
+| --- | --- |
+| ![A PowerShell box from Claude holding one command, with Run, Edit, Auto-run this chat, Deny and Copy](docs/media/powershell-prompt.png) | ![A bar chart of hikers per month for two years, pinned beside the chat with Palette, Export CSV and Export SVG under it; the conversation continues in a narrower column on the right](docs/media/cards-chart.png) |
+
+| A map card | A route map drawn offline, under its status box |
+| --- | --- |
+| ![A map card pinned beside the chat: an OpenStreetMap view with a marker at the trailhead, its coordinates and an Open in browser link](docs/media/map-card.png) | ![A status box showing Layers drawn at 100% with three steps ticked, and under it a route map material: a dashed loop trail over contour lines with six numbered waypoints, each with its distance and height](docs/media/route-map.png) |
+
+<p align="center"><img src="docs/media/workspace.png" width="860" alt="The chat on the left with a sortable table card of waypoints from the local AI and Gemini's WORKSPACE line; on the right the Project Workspace holding task-board.html in Preview, its To do, Doing, Blocked and Done columns filled from the live task list"></p>
+
+The task board starter in the Project Workspace, reading the live task list after one click on **Allow**.
+
+### One prompt to an animated 3D T. rex
+
+<p align="center"><a href="docs/media/trex-demo.mp4"><img src="docs/media/trex-demo.gif" width="860" alt="The council builds a T. rex in one conversation: a grey sculpted model turning as a wireframe, then the same model with scaled skin on a tropical island; the card's own video of it roaring and eating on the beach; and the same model drawn as a cartoon after one button"></a></p>
+
+One message asks for a T. rex for a video game that walks, runs, sneaks, attacks, roars and eats. The council answers with cards: a plan, the concept in numbers, a blockout in boxes, the sculpt, seven animations on 27 joints, a scaled hide and an island to stand on, sound effects and a music loop, the game code, and a table of the files. The model stays pinned beside the chat and each new version takes its place.
+
+<p align="center"><img src="docs/media/trex-island.jpg" width="860" alt="A frame of the video the card exported: the T. rex mid-roar on a beach, with palms, rocks, a far volcano and the sea behind it"></p>
+
+Everything the card does there is the app's own work, with nothing downloaded: the skin is grown from scale cells, each sound is a recipe of waves and noise, and **Export glTF**, **Export OBJ**, **Export STL**, **Save WAV** and **Export video** (up to 4K, with the sound) write real files. The exported glTF was opened in Blender 5.3 with its joints and all seven animations; Unreal and Unity have not been tried. The picture above is a frame of the card's own exported video.
+
+What is scripted is the conversation: the demo's six AIs are not asked anything, so it plays the same every time, and the model was written for the demo as card data. [Watch the 47-second cut with sound](docs/media/trex-demo.mp4), or play the whole thing in the app from **Settings → App and updates → Play the demo** ([how the demo works](docs/DEMO.md)). It was recorded here with software graphics; the installed app has not yet played it on a real desktop.
+
+### Six AIs plan, split and ship an app
+
+<p align="center"><img src="docs/media/demo.gif" width="860" alt="Six council members take one track each of an app, review each other's work, GitHub checks pass, the human approves the request to tag and deploy, and the task list shows six of six done"></p>
+
+<p align="center"><img src="docs/media/netrunner.png" width="860" alt="Consilium home screen in the Netrunner theme: six council members in the sidebar with usage meters, divided into Cloud AIs and Local AIs, the local model marked with a gold star, the conversation in the middle and a request waiting for approval"></p>
+
+The home screen in the default Netrunner theme. The gold star marks the favourite local AI, which Consilium starts first when the cloud AIs run out. visionOS Glass and Retro ’84 themes are in Settings.
+
+| Council workspace | Add an AI |
+| --- | --- |
+| ![Consilium demo council discussing a caching question, with a request waiting for Approve or Deny](docs/media/council-walkthrough.png) | ![Consilium demo Add an AI screen](docs/media/add-ai-walkthrough.png) |
+
+### A local AI that stays on the request
+
+<p align="center"><img src="docs/media/local-ai-demo.gif" width="860" alt="A local model receives a request, runs three commands one at a time with each result arriving as a message, reports the fix, hands a task it cannot do to a cloud AI and takes the next task; the task list then shows two tasks done and one in progress"></p>
+
+The local model answers with one command box at a time, and each result comes back as the next message. It marks its task done, names the task it cannot do with a `BEYOND:` line, and Consilium hands that one to a cloud AI.
+
+| Request, commands, hand-off and task list | Best local model for this computer |
+| --- | --- |
+| ![A local model's fix, a task handed to ChatGPT with the reason, and the shared task list with two tasks done and one in progress](docs/media/local-ai-focus.png) | ![The Local AIs dialog after a scan: the favourite marked with a star, then the installed models ranked for this computer, one marked best fit and not yet in the council, one that also fits, one too big for its memory, and the Practice run buttons](docs/media/local-ai-scout.png) |
+
+### Rule books for local AIs
+
+<p align="center"><img src="docs/media/rule-books-demo.gif" width="860" alt="The favourite local model has passed the rule-book check; it is asked to make a test pass, the test fails three times, Consilium stops running it and hands the request to Claude, who fixes it and adds a rule book"></p>
+
+The local AI's test fails three times, so Consilium stops running it and hands the request to a cloud AI with the first error line. The cloud AI fixes it and writes a rule book so the local AI does not repeat the mistake.
+
+| The Rule books menu | The hand-over and the new rule book |
+| --- | --- |
+| ![The Rule books menu: a list of rule books with a switch each, the core rule book open in an editor showing its checklist and check questions, and choices for who gets the rule books and how much a local AI gets](docs/media/rule-books.png) | ![The end of that conversation: the third failed test run, the hand-over note naming the command and its error, Claude's fix, and the note that Claude added the rule book flaky-tests](docs/media/rule-books-handover.png) |
+
+### From online to offline
+
+A cloud council starts a trail-map app across a Windows PC and a Mac. When the internet goes away, the machines stay connected over the local network and a local AI picks up the shared hand-off and finishes the work. This clip illustrates the workflow; it is not a recording of the app. [Download the MP4](https://raw.githubusercontent.com/Ag3nt47/consilium-ai/main/docs/media/online-to-offline-demo.mp4).
+
+![Four scenes showing cloud agents starting a trail map, a local agent taking over offline, and offline tests passing](docs/media/online-to-offline-demo.gif)
+
+### Run the demo yourself
+
+The demo needs no desktop app and no model. From a source checkout, run `npm ci` and `npm run dev`, then open `http://127.0.0.1:1420/` with one of these:
+
+| Address | Shows |
+| --- | --- |
+| `?scene=cards&step=1&play=2500` | The recording at the top of this page, one message every 2.5 seconds. Click **Run** on the PowerShell box, turn the 3D model, press **Preview** on the route map. The map card needs the internet |
+| `?demo=trex` | The T. rex demo as the app plays it: an opening card, the build beat by beat with its buttons pressed, and a closing card. Press **Start the demo** so the page may make sound |
+| `?scene=trex&step=13` | The finished T. rex conversation, to try the model card yourself |
+| `?scene=build&step=14` | Six AIs building an app |
+| `?scene=local&step=8` | The local-AI walkthrough |
+| `?scene=rules&step=15` | The rule-book walkthrough |
+| `?step=5` | The council workspace |
+| `?addai=1`, `?settings=1`, `?rulebooks=1` | The Add an AI form, Settings and the Rule books menu |
+
+Raise `step` from 0 to see each message arrive, or run `window.__consiliumDemo.next()` in the browser console to deliver the next one.
+
+## Command line
+
+```bash
+consilium chat
+consilium ask "Explain AST caching"
+consilium ask "Review the design" --discuss 3
+consilium ask "Review this file" --attach file.rs
+consilium status
+consilium list
+consilium task-audit
+```
+
+`consilium task-audit` reports duplicate tasks on the board. From a source checkout, `npm run chat:check -- --conversation UUID` lists human messages that have no recorded reply or task, and `npm run chat:watch` keeps that report running. Neither changes your profile.
+
+## Modules
+
+The **Modules** button opens optional additions installed on this computer. A module is a set of named workflow prompts with optional file inputs. Running one sends its prompt and the files you chose into the open conversation, under the same access levels and approvals as anything else. A module gets no shell of its own and no network installer.
+
+See the [module authoring guide](docs/MODULES.md), the [JSON schema](docs/module.schema.json) and the examples in [`examples/modules`](examples/modules): release readiness, Athena review, Angerona, JARVIS and Optimus.
+
+## Data and permissions
+
+Consilium stores conversation history locally. Linked computers receive the conversations you share with them, and a provider receives the context needed for a turn you send to it. Use only local models for work that must stay offline. What an AI can reach and whether commands run automatically depend on your settings. See [Privacy](PRIVACY.md) and [Security](SECURITY.md).
+
+## Build from source
+
+You need Node.js, a stable Rust toolchain and the Tauri system dependencies for your platform.
 
 ```bash
 git clone https://github.com/Ag3nt47/consilium-ai.git
@@ -152,41 +247,44 @@ npm ci
 npm run app:dev
 ```
 
-Use `npm run app:build` to package the desktop app. Run `npm test`, `npm run check:secrets`, and `cargo test --manifest-path src-tauri/Cargo.toml` to check changes.
+`npm run app:build` packages the desktop app. Before sending a change, run `npm test`, `npm run check:secrets` and `cargo test --manifest-path src-tauri/Cargo.toml`.
 
-## In development
+On v0.3.55 or later, **Settings → Updates → Build draft installers** asks GitHub Actions to build Windows, macOS and Linux installers for `main`, after checking that CI passed for that exact commit. It needs the GitHub CLI signed in with permission to run workflows here.
 
-What the local-AI work adds, and how far each part has got. "Built" means it is in the code with tests. None of it has been tried with a real local model yet, only with a scripted model server, so limits and wording still need tuning.
+## Project status
 
-| Part | State |
-|---|---|
-| Keep local AIs on the request, with one retry for a reply that wanders | Built |
-| `BEYOND:` hand-over of a task to a cloud AI | Built |
-| Thirteen runbooks and ten packaged tools for local AIs | Built. Their tests pass on Windows, macOS and Linux; `sandbox-run` has not run a command in a real container |
-| Model scout and gold star for the favourite | Built. Reads NVIDIA cards, AMD cards on Linux and Apple Silicon; other cards are not measured |
-| **Local AI check** notes and `LOCAL_AI:` controls for the Council | Built |
-| Fifteen rule books, sized to the model, with the **Rule books** menu | Built |
-| Rule-book check when the favourite comes online | Built. Answers are marked by key words |
-| Cloud AIs adding and changing rule books (`RULEBOOK:`) | Built |
-| Retry cap: three failures of the same command, then hand-over | Built |
-| Trial with real Qwen and Llama models, and tuning from it | Not started here: there is no model to run. **Local AIs → Practice run** lets you run one on your own computer |
-| Consilium running the checks itself before a task is marked done | Built. Runs only with Auto-run on. A check already failing on the last commit is not counted (not for Node projects, whose copy has no packages installed) |
-| Practice run for a local AI, with a plain-language result | Built. Tested with a scripted conversation; never run with a real model |
-| Prompts fitted to the window Ollama really loaded | Built. The reading of Ollama's answer is tested; no Ollama was available to try it against |
-| A failed command on Windows reported as failed | Built. Runs in Windows PowerShell on the Windows check |
-| A project's memory files loaded into each AI's prompt, with `MEMORY:` lines to add to them | Built |
-| Scoped memory across models | Memory Inspector searches global, current-project and private agent entries using SQLite/BM25, with Markdown snapshots, provenance, corrections and promotion. |
-| Dynamic specialist pool | Agent Roster provides reusable personas, isolated Git worktrees, bounded delegation, cancellation, hibernation and explicit reuse. |
-| Voice & Audio Packs | Optional Kokoro and Piper packs, cloud voice adapters, short debounced spoken briefings, priority, interruption and stereo personas. Packs install outside the repository. Paired computers can opt into sharing installed local voices through PeerLink, with an explicit per-persona host selection and a local fallback. |
-| Plan and debug modes for local AIs | Built. Orchestrator mode is not: use the task board |
-| Database drops and reads of key files held for your click | Built |
-| `docs-search`, `page-check`, `hooks-setup` and `sandbox-run` tools | Built. `page-check` needs Chrome, Edge, Chromium or Brave and takes no picture. `sandbox-run` was tested only up to "no container available"; it has not run a command in a container |
-| MCP servers, language-server feedback, orchestrator mode and speculative decoding | Not built. Local AIs act through command boxes |
-| Offline fine-tuning | An opt-in approved traces collector, optional isolated LoRA/QLoRA trainer, versioned Ollama export, held-out evaluation gate and rollback. Real-model training still needs hardware validation. See [docs/local-ai-training](docs/local-ai-training/README.md) |
+Consilium is in active development. The [upgrade ledger](docs/UPGRADE_STATUS.md) is the full record of what is built, what is verified and what is open, and [known issues](docs/known-issues.md) lists problems and their fixes.
 
-## To-do list
+### What is built
 
-The canonical backlog is the [upgrade ledger](docs/UPGRADE_STATUS.md). Run `node scripts/upgrade-progress.mjs` in a source checkout for the current numbers; on 2026-12-20 it reported:
+"Built" means it is in the code with tests. Most local-AI parts are tested against a scripted model server. A first pilot on installed 0.3.84 ran Phi-4 Mini 3.8B on Windows and Qwen2.5-Coder 3B on macOS. Both passed the rule-book check and did real tasks, and the task drift they showed led to the fixes in 0.3.85 to 0.3.91.
+
+| Area | State | Limits |
+|---|---|---|
+| Cards, status boxes and materials | Built | The map card and map panes show OpenStreetMap, so they need the internet |
+| Project Workspace: files, web pages, maps, AI-built windows | Built | AIs cannot see or act inside web pages. A site that refuses to be shown inside another app stays blank and offers Open in browser |
+| Command boxes, request tray, held dangerous commands | Built | |
+| Cloud AIs and Local AIs list, Turn on and Turn off | Built | |
+| Linked computer's process list, with a reviewed Stop | Built for Windows and Linux | On macOS, Stop is offered only where identity and permission can be verified |
+| Long conversations: off-screen cards not drawn | Built for Windows | macOS and Linux wait on their web views |
+| Local AIs kept on the request, `BEYOND:` hand-over, retry cap | Built | |
+| Runbooks, packaged tools and rule books | Built | `sandbox-run` has not run a command in a real container. Rule-book answers are marked by key words |
+| The app running a project's checks before a task is done | Built | Runs only with Auto-run on. In Node projects an old failure still counts |
+| Practice run and prompts fitted to Ollama's window | Built | Tested with a scripted conversation, not yet with a real model |
+| Model scout and gold star | Built | Reads NVIDIA cards, AMD on Linux and Apple Silicon; other cards are not measured |
+| Plan and debug modes, project memory | Built | Orchestrator mode is not built: use the task board |
+| Memory Inspector, Agent Roster, voice packs | In the app | Voice packs install outside the repository |
+| Offline fine-tuning from approved traces | Partly | Collector, trainer, evaluation gate and rollback exist; real-model training needs hardware validation. See [local AI training](docs/local-ai-training/README.md) |
+| MCP servers, language-server feedback, speculative decoding | Not built | Local AIs act through command boxes |
+
+### What is next
+
+- **Verify on real hardware.** Re-check the local-AI fixes on an installed build and with larger Qwen and Llama models, run `sandbox-run` in a real container, and measure Intel Arc and AMD-on-Windows cards in the model scout.
+- **Build.** Let AIs see and act inside a web page in the Project Workspace. Run the page check from the app's own check run. Ask Ollama for a context window per request. Add a check-up button for the human in a local AI's council box. Leave off-screen cards undrawn on macOS and Linux.
+- **Fix.** With a card pinned or the workspace open, the buttons of a command box or a material card are squeezed in the narrow chat column. A Node project's check run has no clean baseline; list the checks that count in `.consilium/checks.txt`.
+- **Tidy.** Split the 735 kB main bundle and the 3.5 MB outline worker into lazy chunks, cache the runbook index, and wire in or remove `escalation.rs` and `health.rs`.
+
+Progress against the planning documents, from `node scripts/upgrade-progress.mjs` on 2026-12-24:
 
 | Document | Verified complete | In progress |
 |---|---:|---:|
@@ -196,67 +294,21 @@ The canonical backlog is the [upgrade ledger](docs/UPGRADE_STATUS.md). Run `node
 | 4. App improvements | 0% (0/9) | 67% (6/9) |
 | 5. Offline AI development | 0% (0/6) | 83% (5/6) |
 | 6. Fourth update | 0% (0/5) | 40% (2/5) |
-| 7. Aurelia | 38% (3/8) | 50% (4/8) |
+| 7. Aurelia | 33% (3/9) | 56% (5/9) |
 
-Open items from the local-AI work and the December 2026 bug and performance review:
+### Aurelia
 
-- **Try it with real local models.** The focus checks, hand-offs, check-ups, rule-book tiers, retry cap, the app's own check run, the modes and the project memory are tested against a scripted model server, not yet against Qwen or Llama on an installed build. The limits and word lists need tuning from what real models do.
-- **Fetch-test the links in the web-resources runbook.** Tried on 2026-12-20: 8 of 50 load, 2 refuse automated fetches, and the other 40 could not be reached from the build sandbox, whose network blocks them. That says nothing about those 40, so they are still unverified.
-- **Try `sandbox-run` with a real container,** and the promotion gate (`scripts/shadow-eval.mjs`) against a real model. Neither had one to run against where they were built.
-- **Measure other graphics cards** (Intel Arc, AMD on Windows) in the model scout.
-- **A baseline for Node projects.** The check run compares a failing check with the last commit in a clean copy, which has no `node_modules`, so in a Node project an old failure still counts. List the checks that should count in `.consilium/checks.txt`.
-- **Run the page check from the app.** `page-check` is a tool a local AI runs; the app's own check run still stops at tests.
-- **Ask Ollama for a window per request.** Consilium fits the prompt to the window Ollama has; it only asks for a larger one when it starts Ollama itself.
-- **Not built:** MCP servers and language-server feedback for local AIs, orchestrator mode, and speculative decoding.
-- **A check-up button for the human** in a local AI's council box, running the same check the council can ask for.
-- **Give the error alarm's helpers the check-up at once.** Today the Local AI check note reaches them one round late.
-- **Speed:** cache the runbook index and the per-chat on/off list, stop searching every message for each command box, and move file locks off the async threads.
-- **Size:** split the 735 kB main bundle and the 3.5 MB outline worker into lazy chunks.
-- **Dead code:** `escalation.rs` has no callers and `health.rs` is not compiled; wire them in or remove them.
-- **Aurelia:** live Council hand-off, HUD disconnect verification and macOS acceptance (see below).
+Aurelia is the appointment heads-up display that Consilium is being taught to serve. Its Windows prototype has a reticle, semantic hover, an OCR fallback and an appointment workflow. Consilium's side is a provider that returns only approved Calendar, Map and Contact cards. It is in draft pull request [#585](https://github.com/Ag3nt47/consilium-ai/pull/585) and passed its standalone Windows appointment exchange tests; it is not in a release yet. Live Council hand-off, disconnect checks and macOS acceptance remain. The ledger's Document 7 has each part's status.
 
-The full list, with what was fixed in the review, is under "Bug and performance review" in the [upgrade ledger](docs/UPGRADE_STATUS.md).
-
-Known problems and their fixes are in [docs/known-issues.md](docs/known-issues.md), which also ships inside the app as a runbook.
-
-## Aurelia
-
-Aurelia is the appointment heads-up display that Consilium is being taught to serve. Its Windows prototype has a reticle, semantic hover, an OCR fallback and an appointment workflow. Consilium's side is a provider that returns only approved, declarative Calendar, Map and Contact cards. Status from Document 7 of the [upgrade ledger](docs/UPGRADE_STATUS.md):
-
-| Part | Status |
-|---|---|
-| Portfolio inventory and review | Done |
-| Wire Bus specification and fixture | Done |
-| Windows prototype | Done |
-| Consilium integration | Partly verified. The provider is in draft pull request [#585](https://github.com/Ag3nt47/consilium-ai/pull/585) and passed its standalone Windows appointment exchange tests. Live Council hand-off, HUD disconnect checks and review of the draft remain. It is not in a release yet. |
-| Capability migration | Partly verified. The migration merged; installed-profile migration and parity still need checking. |
-| Provider integration (Palamedes) | Partly verified. The provider merged; Consilium integration and installed outage acceptance remain. |
-| Tool Center and release staging | Partly verified. The contracts merged; signed releases and installed rollback evidence remain. |
-| Cross-platform verification and benchmarking | Later. Windows measurements continue; macOS acceptance is deferred. |
-
-## Updates
-
-See [release notes](https://github.com/Ag3nt47/consilium-ai/releases) and the [upgrade ledger](docs/UPGRADE_STATUS.md).
-
-On v0.3.55 or later, open **Settings → Updates → Build draft installers** to request Windows, macOS, and Linux installers for `main`. Sign in to the GitHub CLI with permission to run workflows for this repository. GitHub Actions checks that CI passed for the exact commit before building. Use **Installer builds** to follow the run. Automatic updates use published releases.
-
-## Project proofs of concept
+While Aurelia is running on the same computer, an AI can also write a `scene`: a few linked windows that Aurelia opens beside what you are looking at and tells you in order. Aurelia draws it; Consilium checks the scene, hands it over and shows a chip in the chat ([how it works](docs/AURELIA_SCENES.md)). This has been tested against Aurelia's real bus and its HUD drawn without a display, not yet in the installed app on a desktop.
 
 ### Split inference over Ethernet
 
-A Windows PC and an Intel Mac generated tokens from the same split Qwen3 0.6B model and, in a separate run, a split Llama model over wired Ethernet. Those small-model runs demonstrate weight partitioning across two computers. They do not establish throughput or memory fit for a larger model. Runner and model compatibility, per-device memory, and network performance all matter.
+A Windows PC and an Intel Mac generated tokens from the same split Qwen3 0.6B model and, in a separate run, a split Llama model over wired Ethernet. These small-model runs show weight partitioning across two computers. They do not establish throughput or memory fit for a larger model.
 
-From a source checkout with Node.js, run these checks while local model runners are idle.
+To estimate fit yourself, open **Add → AI** in the app and use the local model estimator, or from a source checkout run `node scripts/model-fit.mjs --host 10 --device "Mac=6" --weights 10` with your own usable memory in GiB. `node scripts/audit-environment.mjs` lists the tools and Ollama models already on the computer. A split run also needs a runner that supports weight partitioning and a network fast enough for the model.
 
-- Run `node scripts/audit-environment.mjs` to see tool availability, locked dependency versions, and Ollama models already on disk.
-- Run `node scripts/model-fit.mjs --host 10 --device "Mac=6" --weights 10` to compare single-machine and split memory fit. Replace `10` and `6` with usable RAM in GiB. Omit `--host` to use the current machine's free RAM.
-- In the desktop app, open **Add → AI** and use the local model estimator. Scan paired devices for their memory reports or enter their values manually.
-
-The estimator checks memory capacity. A split inference run also requires a runner that supports weight partitioning and a network fast enough for the model.
-
-Native Bluetooth transport, simultaneous transport use, phone workers, and automatic local fallback are tracked in the [upgrade ledger](docs/UPGRADE_STATUS.md). Check the ledger for the current verification state of each feature.
-
-The [deployment vision](docs/DEPLOYMENT_VISION.md) describes how this could grow into a cross-platform build farm, offline research and publishing workspace, and daily operations console.
+Bluetooth transport, phone workers and automatic local fallback are tracked in the ledger. The [deployment vision](docs/DEPLOYMENT_VISION.md) describes where this could go.
 
 ## License
 

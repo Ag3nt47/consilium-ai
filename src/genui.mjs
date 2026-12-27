@@ -33,6 +33,12 @@ export function isWidgetLanguage(language) {
   return WIDGET_LANGUAGES.has(String(language ?? "").toLowerCase());
 }
 
+/** A fence that changes a widget already in the conversation by naming only what is different. */
+export const WIDGET_EDIT_LANGUAGES = new Set(["widget-edit"]);
+export function isWidgetEditLanguage(language) {
+  return WIDGET_EDIT_LANGUAGES.has(String(language ?? "").toLowerCase());
+}
+
 const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const line = (value, limit) => (typeof value === "string" || typeof value === "number"
   ? String(value).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, limit) : "");
@@ -217,7 +223,7 @@ function diagram(data) {
 // A 3D object built from parametric parts, the way a simple CAD model is: solids placed and
 // turned in space. Y is up and rotations are in degrees. Nothing here is geometry yet: the card
 // (WidgetModel.tsx) turns each part into a mesh.
-const MAX_PARTS = 200;
+const MAX_PARTS = 400;
 const size = (value, low = 1e-4, high = 1e4) => { const n = number(value); return n !== null && n >= low && n <= high ? n : null; };
 const triple = (value, fallback, check = (n) => (number(n) !== null && Math.abs(n) <= 1e5 ? n : null)) => {
   if (value === undefined || value === null) return fallback;
@@ -245,12 +251,194 @@ const SHAPES = {
   lathe: (raw) => { const profile = pairs(raw.profile, 2, 64, 0); return profile && { profile }; },
   // A flat outline of [x, y] points pushed out to a depth: a bracket, a plate, a gear blank.
   extrude: (raw) => { const outline = pairs(raw.outline, 3, 128, -1e4), depth = size(raw.depth); return outline && depth && { outline, depth }; },
+  // A smooth limb or body: a path of [x, y, z, radius] points (a fifth number makes the section
+  // an oval: its height radius), joined by a rounded skin. A torso, a neck, a tail, a leg.
+  loft: (raw) => {
+    if (!Array.isArray(raw.path) || raw.path.length < 2 || raw.path.length > 24) return null;
+    const path = [];
+    for (const point of raw.path) {
+      if (!Array.isArray(point) || (point.length !== 4 && point.length !== 5)) return null;
+      const [x, y, z] = point.slice(0, 3).map((n) => (number(n) !== null && Math.abs(n) <= 1e5 ? n : null));
+      const wide = size(point[3]), tall = point.length === 5 ? size(point[4]) : wide;
+      if (x === null || y === null || z === null || !wide || !tall) return null;
+      path.push([x, y, z, wide, tall]);
+    }
+    return { path };
+  },
 };
+
+/** The world around a model: a sky, a sun that casts shadows, a sea, a haze. Every part of it is a number or a colour. */
+function surroundings(value) {
+  if (!isObject(value)) return null;
+  const sky = Array.isArray(value.sky) && value.sky.length === 2 && hex(value.sky[0]) && hex(value.sky[1]) ? [hex(value.sky[0]), hex(value.sky[1])] : null;
+  const sun = triple(value.sun, null);
+  const water = isObject(value.water) && number(value.water.level) !== null && Math.abs(value.water.level) <= 1e5
+    ? { level: value.water.level, color: hex(value.water.color) || "#1d7fa6" } : null;
+  return {
+    sky, sun: sun && sun.some((n) => n !== 0) ? sun : null, shadows: value.shadows !== false, water,
+    haze: within(value.haze, 0, 1, 0), light: within(value.light, 0.2, 3, 1),
+  };
+}
+
+/** Where the model is first seen from. */
+function viewpoint(value) {
+  if (!isObject(value)) return null;
+  const from = triple(value.from, null), to = triple(value.to, null);
+  return from && to && from.some((n, i) => n !== to[i]) ? { from, to } : null;
+}
+
+const DETAILS = ["low", "medium", "high"];
+const PATTERNS = ["none", "stripes", "spots", "scales", "checker", "hide", "noise"];
+const MAX_CLIPS = 12;
+const MAX_TRACKS = 80;
+const MAX_KEYS = 40;
+const MAX_SOUNDS = 16;
+const MAX_LAYERS = 4;
+const MAX_NOTES = 256;
+const WAVES = ["sine", "square", "sawtooth", "triangle", "noise"];
+const DRUMS = ["kick", "snare", "hat"];
+const FILTERS = ["lowpass", "highpass", "bandpass"];
+const hex = (value) => (typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value) ? value.toLowerCase() : "");
+const within = (value, low, high, fallback) => { const n = number(value); return n === null ? fallback : Math.min(high, Math.max(low, n)); };
+
+/** Keys of `[seconds, x, y, z]`, in order of time and inside the clip. */
+function keys(value, duration) {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || !value.length || value.length > MAX_KEYS) return "bad";
+  const out = [];
+  for (const key of value) {
+    if (!Array.isArray(key) || key.length !== 4 || key.some((n) => number(n) === null || Math.abs(n) > 1e5)) return "bad";
+    if (key[0] < 0 || key[0] > duration + 1e-6 || (out.length && key[0] <= out[out.length - 1][0])) return "bad";
+    out.push(key.slice());
+  }
+  return out;
+}
+
+/** Named movements: for each part that moves, where it is turned to (degrees) or placed at given seconds. */
+function animations(value, ids, sounds) {
+  if (value === undefined || value === null) return { ok: true, list: [] };
+  if (!Array.isArray(value) || value.length > MAX_CLIPS) return bad(`A model holds at most ${MAX_CLIPS} animations.`);
+  const seen = new Set();
+  const list = [];
+  for (const raw of value) {
+    if (!isObject(raw)) return bad("Each animation must be an object.");
+    const id = line(raw.id, 64);
+    if (!ID.test(id) || seen.has(id)) return bad("Each animation needs its own short id.");
+    seen.add(id);
+    const duration = size(raw.duration, 0.1, 30);
+    if (!duration) return bad(`Animation "${id}" needs a duration from 0.1 to 30 seconds.`);
+    if (!Array.isArray(raw.tracks) || !raw.tracks.length || raw.tracks.length > MAX_TRACKS) return bad(`Animation "${id}" needs 1 to ${MAX_TRACKS} tracks.`);
+    const tracks = [];
+    const moved = new Set();
+    for (const track of raw.tracks) {
+      const part = isObject(track) ? line(track.part, 64) : "";
+      if (!ids.has(part)) return bad(`Animation "${id}" moves a part that is not in the model: "${part}".`);
+      if (moved.has(part)) return bad(`Animation "${id}" has two tracks for "${part}".`);
+      moved.add(part);
+      const rotation = keys(track.rotation, duration), position = keys(track.position, duration);
+      if (rotation === "bad" || position === "bad" || (!rotation && !position)) {
+        return bad(`In animation "${id}", "${part}" needs rotation or position keys, each [seconds, x, y, z], in order and within the duration (at most ${MAX_KEYS}).`);
+      }
+      tracks.push({ part, rotation, position });
+    }
+    const events = [];
+    if (Array.isArray(raw.events) && raw.events.length > 24) return bad(`Animation "${id}" has too many sound events: 24 is the most.`);
+    for (const event of Array.isArray(raw.events) ? raw.events : []) {
+      const at = isObject(event) ? number(event.at) : null;
+      const sound = isObject(event) ? line(event.sound, 64) : "";
+      if (at === null || at < 0 || at > duration || !sounds.has(sound)) return bad(`Animation "${id}" has an event that needs a time within it and a sound from the model's sounds.`);
+      events.push({ at, sound });
+    }
+    list.push({ id, name: line(raw.name, 40) || id, duration, loop: raw.loop !== false, tracks, events });
+  }
+  return { ok: true, list };
+}
+
+/**
+ * Sound effects, each described and never loaded: up to four layers of a wave or noise whose pitch
+ * slides from one frequency to another, with a fade in and out, and optionally a filter that
+ * sweeps and a vibrato.
+ */
+function soundEffects(value) {
+  if (value === undefined || value === null) return { ok: true, list: [] };
+  if (!Array.isArray(value) || value.length > MAX_SOUNDS) return bad(`A model holds at most ${MAX_SOUNDS} sounds.`);
+  const seen = new Set();
+  const list = [];
+  for (const raw of value) {
+    if (!isObject(raw)) return bad("Each sound must be an object.");
+    const id = line(raw.id, 64);
+    if (!ID.test(id) || seen.has(id)) return bad("Each sound needs its own short id.");
+    seen.add(id);
+    if (!Array.isArray(raw.layers) || !raw.layers.length || raw.layers.length > MAX_LAYERS) return bad(`Sound "${id}" needs 1 to ${MAX_LAYERS} layers.`);
+    const layers = [];
+    for (const layer of raw.layers) {
+      if (!isObject(layer) || !WAVES.includes(layer.wave)) return bad(`Each layer of sound "${id}" needs a wave: ${WAVES.join(", ")}.`);
+      const length = size(layer.length, 0.02, 6);
+      if (!length) return bad(`Each layer of sound "${id}" needs a length from 0.02 to 6 seconds.`);
+      const from = within(layer.from, 20, 12_000, 220);
+      const filter = isObject(layer.filter) && FILTERS.includes(layer.filter.type)
+        ? { type: layer.filter.type, from: within(layer.filter.from, 20, 16_000, 1200), to: within(layer.filter.to ?? layer.filter.from, 20, 16_000, 1200) } : null;
+      const vibrato = isObject(layer.vibrato) ? { rate: within(layer.vibrato.rate, 0.1, 60, 6), depth: within(layer.vibrato.depth, 0, 2000, 10) } : null;
+      layers.push({
+        wave: layer.wave, from, to: within(layer.to ?? layer.from, 20, 12_000, from), start: within(layer.start, 0, 6, 0), length,
+        volume: within(layer.volume, 0, 1, 0.5), attack: within(layer.attack, 0, 3, 0.01), release: within(layer.release, 0, 5, Math.min(0.2, length / 2)), filter, vibrato,
+      });
+    }
+    const duration = Math.max(...layers.map((layer) => layer.start + layer.length));
+    if (duration > 8) return bad(`Sound "${id}" is longer than 8 seconds.`);
+    list.push({ id, name: line(raw.name, 40) || id, duration, layers });
+  }
+  return { ok: true, list };
+}
+
+const NOTE = /^([A-Ga-g])([#b]?)(-?\d)$/;
+const SEMITONE = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
+/** "A4" or a MIDI number, as a MIDI number; null when it is neither. */
+export function noteNumber(value) {
+  if (typeof value === "number") return Number.isInteger(value) && value >= 0 && value <= 127 ? value : null;
+  const found = typeof value === "string" ? NOTE.exec(value.trim()) : null;
+  if (!found) return null;
+  const midi = 12 * (Number(found[3]) + 1) + SEMITONE[found[1].toLowerCase()] + (found[2] === "#" ? 1 : found[2] === "b" ? -1 : 0);
+  return midi >= 0 && midi <= 127 ? midi : null;
+}
+
+/** A loop of music: a tempo and up to six tracks of notes, each `[beat, note, beats]`. A drum track's notes need only the beat. */
+function music(value) {
+  if (value === undefined || value === null) return { ok: true, music: null };
+  if (!isObject(value)) return bad("A model's music must be an object.");
+  const tempo = size(value.tempo, 40, 240);
+  if (!tempo) return bad("Music needs a tempo from 40 to 240 beats a minute.");
+  if (!Array.isArray(value.tracks) || !value.tracks.length || value.tracks.length > 6) return bad("Music needs 1 to 6 tracks.");
+  const tracks = [];
+  let end = 0;
+  for (const raw of value.tracks) {
+    const wave = isObject(raw) && (WAVES.includes(raw.wave) || DRUMS.includes(raw.wave)) ? raw.wave : null;
+    if (!wave || wave === "noise") return bad(`Each music track needs a wave: ${[...WAVES.filter((name) => name !== "noise"), ...DRUMS].join(", ")}.`);
+    if (!Array.isArray(raw.notes) || !raw.notes.length || raw.notes.length > MAX_NOTES) return bad(`Each music track needs 1 to ${MAX_NOTES} notes.`);
+    const drum = DRUMS.includes(wave);
+    const notes = [];
+    for (const note of raw.notes) {
+      const beat = number(Array.isArray(note) ? note[0] : note);
+      const midi = drum ? 0 : Array.isArray(note) ? noteNumber(note[1]) : null;
+      const beats = drum ? 0.25 : Array.isArray(note) ? size(note[2] ?? 1, 0.05, 64) : null;
+      if (beat === null || beat < 0 || beat >= 1024 || midi === null || !beats) {
+        return bad(drum ? "A drum track's notes are beats, each a number from 0." : "Each note is [beat, note, beats], with the note like \"E2\" or \"F#3\".");
+      }
+      notes.push({ beat, midi, beats });
+      end = Math.max(end, beat + beats);
+    }
+    tracks.push({ wave, volume: within(raw.volume, 0, 1, 0.4), notes });
+  }
+  const beats = size(value.beats, 1, 1024) ?? Math.max(1, Math.ceil(end));
+  if ((beats * 60) / tempo > 120) return bad("One loop of music lasts at most two minutes.");
+  return { ok: true, music: { name: line(value.name, 60), tempo, beats, volume: within(value.volume, 0, 1, 0.5), tracks } };
+}
 
 function model(data) {
   if (!Array.isArray(data.parts) || !data.parts.length) return bad("A model needs at least one part.");
   if (data.parts.length > MAX_PARTS) return bad(`A model holds at most ${MAX_PARTS} parts.`);
   const parts = [];
+  const ids = new Set();
   for (const raw of data.parts) {
     if (!isObject(raw)) return bad("Each model part must be an object.");
     const name = line(raw.name, 60) || `Part ${parts.length + 1}`;
@@ -259,16 +447,58 @@ function model(data) {
     if (!dims) return bad(`Part "${name}" has a missing or out-of-range size for a ${raw.shape}.`);
     const position = triple(raw.position, [0, 0, 0]);
     const rotation = triple(raw.rotation, [0, 0, 0]);
-    if (!position || !rotation) return bad(`Part "${name}" needs position and rotation as three numbers each.`);
-    const color = typeof raw.color === "string" && /^#[0-9a-fA-F]{6}$/.test(raw.color) ? raw.color.toLowerCase() : "";
-    parts.push({ name, shape: raw.shape, ...dims, position, rotation, color });
+    // `offset` moves the solid away from the part's own point, which is where it turns: a leg's
+    // point is its hip, and its solid hangs below.
+    const offset = triple(raw.offset, [0, 0, 0]);
+    const scale = triple(raw.scale, [1, 1, 1], (n) => size(n, 0.01, 100));
+    if (!position || !rotation || !offset) return bad(`Part "${name}" needs position, rotation and offset as three numbers each.`);
+    if (!scale) return bad(`Part "${name}" needs its scale as three numbers from 0.01 to 100.`);
+    // A part with no id of its own gets "part-" and its place in the list, so it can still be told apart.
+    const id = raw.id === undefined ? `part-${parts.length + 1}` : line(raw.id, 64);
+    if (!ID.test(id) || ids.has(id)) return bad(`Part "${name}" needs an id of its own.`);
+    ids.add(id);
+    const parent = raw.parent === undefined || raw.parent === null ? null : line(raw.parent, 64);
+    const pattern = PATTERNS.includes(raw.pattern) ? raw.pattern : "none";
+    parts.push({
+      // Scenery is the world around the model: it is drawn, and left out of the files a model is saved as.
+      id, name, parent, scenery: raw.scenery === true, shape: raw.shape, ...dims, position, rotation, offset, scale, color: hex(raw.color),
+      color2: hex(raw.color2), pattern, patternScale: within(raw.pattern_scale, 0.1, 50, 4),
+      roughness: within(raw.roughness, 0, 1, 0.6), metalness: within(raw.metalness, 0, 1, 0.08),
+    });
   }
-  return { ok: true, data: { units: line(data.units, 12), note: line(data.note, 240), parts } };
+  // A part hangs from its parent and moves with it. No part may be its own ancestor.
+  const byId = new Map(parts.map((part) => [part.id, part]));
+  for (const part of parts) {
+    if (part.parent !== null && !byId.has(part.parent)) return bad(`Part "${part.name}" hangs from a part that is not in the model: "${part.parent}".`);
+    let depth = 0;
+    for (let up = part; up.parent !== null; up = byId.get(up.parent)) {
+      depth += 1;
+      if (depth > 24 || up.parent === part.id) return bad(`Part "${part.name}" hangs from itself, or its chain of parents is longer than 24.`);
+    }
+  }
+  const sounds = soundEffects(data.sounds);
+  if (!sounds.ok) return sounds;
+  const clips = animations(data.animations, ids, new Set(sounds.list.map((sound) => sound.id)));
+  if (!clips.ok) return clips;
+  const song = music(data.music);
+  if (!song.ok) return song;
+  return {
+    ok: true,
+    data: {
+      units: line(data.units, 12), note: line(data.note, 240), parts,
+      detail: DETAILS.includes(data.detail) ? data.detail : "high", shading: data.shading === "flat" ? "flat" : "smooth", ground: data.ground === true,
+      style: data.style === "cartoon" ? "cartoon" : "realistic", scene: surroundings(data.scene), camera: viewpoint(data.camera),
+      animations: clips.list, sounds: sounds.list, music: song.music,
+    },
+  };
 }
 
 const modelText = (data) => [
   ...(data.note ? [data.note] : []),
-  ...data.parts.map((part) => `${part.name}: ${part.shape} at ${part.position.join(", ")}${data.units ? ` ${data.units}` : ""}`),
+  ...data.parts.map((part) => `${part.name}: ${part.shape} at ${part.position.join(", ")}${data.units ? ` ${data.units}` : ""}${part.parent ? ` (on ${part.parent})` : ""}`),
+  ...data.animations.map((clip) => `Animation ${clip.name}: ${clip.duration} s${clip.loop ? ", loops" : ""}, moves ${clip.tracks.length} part${clip.tracks.length === 1 ? "" : "s"}`),
+  ...data.sounds.map((sound) => `Sound ${sound.name}: ${Math.round(sound.duration * 100) / 100} s`),
+  ...(data.music ? [`Music${data.music.name ? ` ${data.music.name}` : ""}: ${data.music.tempo} beats a minute, ${data.music.tracks.length} track${data.music.tracks.length === 1 ? "" : "s"}`] : []),
 ];
 
 function map(data) {
@@ -427,6 +657,50 @@ function steps(data) {
 }
 const stepsText = (data) => data.steps.map((step, index) => `${index + 1}. ${step.title} [${step.state}]${step.command ? ` — ${step.command.split("\n")[0]}` : ""}`);
 
+// ---------------------------------------------------------------------------------------------
+// A dashboard is a layout, not data: a grid whose cells name other cards of the same
+// conversation by their `widget_id`. Each card is still written, checked, edited and answered as
+// itself, so a `widget-edit` to one of them shows in the dashboard with nothing sent again.
+
+export const DASHBOARD_HEIGHTS = ["auto", "short", "medium", "tall"];
+const MAX_DASHBOARD_COLUMNS = 4;
+const MAX_DASHBOARD_ITEMS = 12;
+/** What a card is written with. An item that carries one of these is a card written inside the dashboard. */
+const CARD_FIELDS = ["type", "data", "items", "title", "version", "lifecycle_state"];
+
+/** `self` is the envelope the data arrived in, when there is one: a dashboard may not name itself. */
+function dashboard(data, self = {}) {
+  const columns = data.columns === undefined ? 2 : data.columns;
+  if (!Number.isInteger(columns) || columns < 1 || columns > MAX_DASHBOARD_COLUMNS) return bad(`A dashboard has 1 to ${MAX_DASHBOARD_COLUMNS} columns.`);
+  if (!Array.isArray(data.items) || !data.items.length) return bad('A dashboard needs at least one item, each naming a card: {"widget":"its-widget_id"}.');
+  if (data.items.length > MAX_DASHBOARD_ITEMS) return bad(`A dashboard holds at most ${MAX_DASHBOARD_ITEMS} cards.`);
+  const seen = new Set();
+  const items = [];
+  for (const entry of data.items) {
+    // The id alone is enough for a cell that is one column wide and as tall as its card.
+    const raw = typeof entry === "string" ? { widget: entry } : entry;
+    if (!isObject(raw)) return bad('Each dashboard item must name a card: {"widget":"its-widget_id"}.');
+    if (CARD_FIELDS.some((field) => Object.hasOwn(raw, field))) {
+      return bad("A dashboard item names a card by its `widget_id` and holds none of its own, so a dashboard cannot hold a dashboard: post each card by itself, then arrange them.");
+    }
+    const widget = line(raw.widget, 80);
+    if (!ID.test(widget)) return bad("Each dashboard item needs `widget`: the `widget_id` of a card in this conversation.");
+    if (widget === self.id) return bad("A dashboard cannot hold itself.");
+    if (seen.has(widget)) return bad(`A dashboard shows each card once: "${widget}" is named twice.`);
+    seen.add(widget);
+    const span = raw.span === undefined ? 1 : raw.span;
+    if (!Number.isInteger(span) || span < 1 || span > columns) return bad(`"${widget}" has a span outside 1 to ${columns}, the dashboard's columns.`);
+    const height = raw.height === undefined ? "auto" : raw.height;
+    if (!DASHBOARD_HEIGHTS.includes(height)) return bad(`"${widget}" has a height that is not one of ${DASHBOARD_HEIGHTS.join(", ")}.`);
+    items.push({ widget, span, height });
+  }
+  return { ok: true, data: { columns, items, note: line(data.note, 240) } };
+}
+const dashboardText = (data) => [
+  ...(data.note ? [data.note] : []),
+  `${data.columns} column${data.columns === 1 ? "" : "s"} of cards: ${data.items.map((item) => `${item.widget}${item.span > 1 ? ` (${item.span} wide)` : ""}`).join(", ")}`,
+];
+
 /**
  * What each type is. `actions` are the only events a widget of that type may send; an action
  * marked `once` answers the widget, so no second answer is taken for the same version.
@@ -447,6 +721,7 @@ export const WIDGET_TYPES = {
   poll: { label: "Vote", check: poll, text: pollText, actions: { vote: { once: true } } },
   form: { label: "Form", check: form, text: formText, actions: { submit: { once: true } } },
   steps: { label: "Steps", check: steps, text: stepsText, actions: { retry_step: {} } },
+  dashboard: { label: "Dashboard", check: dashboard, text: dashboardText, actions: {} },
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -476,9 +751,145 @@ export function parseWidget(source) {
   if (widget.state === "loading") return { ok: true, widget };
   if (widget.state === "error") return { ok: true, widget: { ...widget, message: line(raw.data.message, 400) || "The AI reported that this widget failed." } };
   let checked;
-  try { checked = WIDGET_TYPES[type].check(raw.data); } catch { checked = bad("The widget's data could not be read."); }
+  try { checked = WIDGET_TYPES[type].check(raw.data, { id }); } catch { checked = bad("The widget's data could not be read."); }
   if (!checked.ok) return checked;
   return { ok: true, widget: { ...widget, data: checked.data } };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Editing a widget without writing it out again.
+//
+// A large widget (a 3D model is tens of thousands of characters) used to be sent whole to change
+// one colour. An edit names the widget, gives the next version and says only what is different:
+//
+//   { "widget_id": "trex", "version": 7,
+//     "remove": ["data.parts[id=horn]"],
+//     "set": { "title": "T. rex, green", "data.parts[id=tail].color": "#5d7a3a", "data.parts[+]": { ... } } }
+//
+// The edit is applied to the newest earlier version of that widget, and the result is then a
+// widget like any other: it goes through `parseWidget` whole, so an edit can do nothing a widget
+// written out could not.
+
+const MAX_EDIT_OPS = 64;
+/** What an edit may reach. A widget's id and type are what it is, and are never edited. */
+const EDIT_ROOTS = new Set(["title", "lifecycle_state", "theme_override", "source_run_id", "data"]);
+const EDIT_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,63}/;
+const EDIT_STEP = /^\[(\+|\d{1,6}|id=[A-Za-z0-9][A-Za-z0-9._:-]{0,79})\]/;
+/** Names that reach an object's own machinery instead of its data. */
+const NOT_A_KEY = new Set(["__proto__", "prototype", "constructor"]);
+
+/** `data.parts[id=tail].color` as its steps: keys, places in a list, list items by their `id`. */
+function editPath(path) {
+  if (typeof path !== "string" || path.length > 400) return null;
+  const steps = [];
+  let rest = path;
+  while (rest) {
+    const key = EDIT_KEY.exec(rest)?.[0];
+    if (!key || NOT_A_KEY.has(key)) return null;
+    steps.push({ key });
+    rest = rest.slice(key.length);
+    for (let found = EDIT_STEP.exec(rest); found; found = EDIT_STEP.exec(rest)) {
+      const inner = found[1];
+      steps.push(inner === "+" ? { append: true } : inner.startsWith("id=") ? { id: inner.slice(3) } : { index: Number(inner) });
+      rest = rest.slice(found[0].length);
+    }
+    if (!rest) break;
+    if (rest[0] !== "." || rest.length === 1) return null;
+    rest = rest.slice(1);
+  }
+  if (!steps.length || steps.length > 16 || !EDIT_ROOTS.has(steps[0].key)) return null;
+  // "Add to the end" only makes sense as the last step.
+  return steps.slice(0, -1).some((step) => step.append) ? null : steps;
+}
+
+/** Where one step leads from `holder`, or `undefined` when there is nothing there. */
+function editStep(holder, step) {
+  if (step.key !== undefined) return isObject(holder) && Object.hasOwn(holder, step.key) ? holder[step.key] : undefined;
+  if (!Array.isArray(holder)) return undefined;
+  if (step.index !== undefined) return holder[step.index];
+  if (step.id !== undefined) return holder.find((item) => isObject(item) && String(item.id) === step.id);
+  return undefined;
+}
+
+function editOne(raw, path, change) {
+  const steps = editPath(path);
+  if (!steps) return `\`${String(path).slice(0, 80)}\` is not a path this edit may use.`;
+  let holder = raw;
+  for (const step of steps.slice(0, -1)) {
+    holder = editStep(holder, step);
+    if (holder === undefined || holder === null || typeof holder !== "object") return `\`${path}\` leads nowhere in the earlier version.`;
+  }
+  const last = steps[steps.length - 1];
+  const missing = `\`${path}\` is not in the earlier version.`;
+  if (last.key !== undefined) {
+    if (!isObject(holder)) return missing;
+    if (change.remove) {
+      if (!Object.hasOwn(holder, last.key)) return missing;
+      // The widget's own top-level fields are part of every widget and cannot be taken away.
+      if (holder === raw) return `\`${path}\` cannot be removed.`;
+      delete holder[last.key];
+    } else {
+      holder[last.key] = change.value;
+    }
+    return "";
+  }
+  if (!Array.isArray(holder)) return missing;
+  if (last.append) {
+    if (change.remove) return `\`${path}\` cannot be removed.`;
+    holder.push(change.value);
+    return "";
+  }
+  const at = last.index !== undefined ? last.index : holder.findIndex((item) => isObject(item) && String(item.id) === last.id);
+  if (at < 0 || at >= holder.length) return missing;
+  if (change.remove) holder.splice(at, 1);
+  else holder[at] = change.value;
+  return "";
+}
+
+/** Reads an edit far enough to know which widget and version it makes. */
+export function readWidgetEdit(source) {
+  if (typeof source !== "string" || !source.trim()) return bad("The edit is empty.");
+  if (new TextEncoder().encode(source).byteLength > MAX_WIDGET_BYTES) return bad("The edit is larger than 128 KiB.");
+  let raw;
+  try { raw = JSON.parse(source); } catch { return bad("The edit is not one valid JSON object."); }
+  if (!isObject(raw)) return bad("The edit is not one JSON object.");
+  const id = line(raw.widget_id, 80);
+  if (!ID.test(id)) return bad("`widget_id` must name the widget this edit changes.");
+  if (!Number.isInteger(raw.version) || raw.version < 2 || raw.version > 1_000_000) return bad("`version` must be the next whole number after the version being changed.");
+  const remove = raw.remove ?? [];
+  const set = raw.set ?? {};
+  if (!Array.isArray(remove) || !isObject(set)) return bad("`remove` must be a list of paths and `set` an object of paths and values.");
+  const count = remove.length + Object.keys(set).length;
+  if (!count) return bad("The edit changes nothing: give `set`, `remove` or both.");
+  if (count > MAX_EDIT_OPS) return bad(`An edit may make at most ${MAX_EDIT_OPS} changes. Write the widget out again for more.`);
+  return { ok: true, edit: { id, version: raw.version, remove, set } };
+}
+
+/**
+ * Applies an edit to the source of the version before it. Returns the source of the new
+ * version, which is then read by `parseWidget` like a widget that was written out.
+ */
+export function applyWidgetEdit(baseSource, editSource) {
+  const read = readWidgetEdit(editSource);
+  if (!read.ok) return read;
+  const { edit } = read;
+  let raw;
+  try { raw = JSON.parse(baseSource); } catch { raw = null; }
+  if (!isObject(raw) || line(raw.widget_id, 80) !== edit.id) return bad("The version this edit changes could not be read.");
+  if (!Number.isInteger(raw.version) || raw.version >= edit.version) return bad(`This edit makes version ${edit.version}, which is not newer than the one it changes.`);
+  // Removals first, in the order written, so "take this out and add that" reads naturally.
+  for (const path of edit.remove) {
+    const failed = editOne(raw, path, { remove: true });
+    if (failed) return bad(failed);
+  }
+  for (const [path, value] of Object.entries(edit.set)) {
+    const failed = editOne(raw, path, { value });
+    if (failed) return bad(failed);
+  }
+  raw.version = edit.version;
+  const source = JSON.stringify(raw);
+  if (new TextEncoder().encode(source).byteLength > MAX_WIDGET_BYTES) return bad("The edited widget is larger than 128 KiB.");
+  return { ok: true, source, id: edit.id, version: edit.version };
 }
 
 /**
@@ -554,7 +965,7 @@ export function readActionLine(text) {
   return { widget_id: raw.widget_id, version: raw.version, action: raw.action, payload, key: `${raw.widget_id}@${raw.version}:${raw.action}:${stable(payload)}` };
 }
 
-function closedFences(text) {
+export function closedFences(text) {
   const found = [];
   let open = null;
   for (const row of text.split("\n")) {
@@ -580,28 +991,143 @@ function closedFences(text) {
 export function indexWidgets(events) {
   const latest = new Map();
   const sent = new Map();
+  // The whole source of each version, written out or made by an edit, and why an edit failed.
+  const sources = new Map();
+  const failed = new Map();
+  // The type of each widget's newest version, and why a widget that was written out and has no
+  // good version could not be drawn. A dashboard reads both to decide what a cell shows.
+  const types = new Map();
+  const broken = new Map();
   for (const event of events.slice(-NEWEST_EVENTS)) {
     if (event.kind !== "message" || typeof event.text !== "string") continue;
     if (event.sender === "human") {
-      if (!event.text.includes(ACTION_PREFIX)) continue;
-      for (const row of event.text.split("\n")) {
-        const action = readActionLine(row);
-        if (!action) continue;
-        const key = `${action.widget_id}@${action.version}`;
-        sent.set(key, [...(sent.get(key) ?? []), { ...action, at: event.ts }]);
-      }
+      // A click is sent as a message of its own. What a command printed is sent as the person's
+      // too, and people quote; neither is an answer, so the line must be the whole message.
+      const text = event.text.trim();
+      if (!text.startsWith(ACTION_PREFIX) || text.includes("\n")) continue;
+      const action = readActionLine(text);
+      if (!action) continue;
+      const key = `${action.widget_id}@${action.version}`;
+      sent.set(key, [...(sent.get(key) ?? []), { ...action, at: event.ts }]);
       continue;
     }
     if (!event.text.includes("```")) continue;
-    for (const fence of closedFences(event.text)) {
-      if (!isWidgetLanguage(fence.lang)) continue;
-      const parsed = parseWidget(fence.code);
-      if (!parsed.ok) continue;
-      const known = latest.get(parsed.widget.id);
-      if (!known || parsed.widget.version >= known.version) latest.set(parsed.widget.id, { version: parsed.widget.version, sender: event.sender, eventId: event.id });
+    for (const drawn of widgetsIn(event)) {
+      if (drawn.broken) {
+        broken.set(drawn.id, drawn.broken);
+        continue;
+      }
+      let made = drawn;
+      if (drawn.edit) {
+        made = editedWidget(event, drawn, latest, sources);
+        if (!made.ok) {
+          failed.set(editKey(event.id, drawn.id, drawn.version), made.error);
+          continue;
+        }
+        sources.set(`${made.id}@${made.version}`, made.source);
+        sources.set(editKey(event.id, made.id, made.version), made.source);
+      } else {
+        sources.set(`${drawn.id}@${drawn.version}`, drawn.source);
+      }
+      const known = latest.get(made.id);
+      if (!known || made.version >= known.version) {
+        latest.set(made.id, { version: made.version, sender: event.sender, eventId: event.id });
+        types.set(made.id, made.type);
+      }
+      broken.delete(made.id);
     }
   }
-  return { latest, sent };
+  return { latest, sent, sources, failed, types, broken };
+}
+
+/** Where the index keeps what one edit in one message made, or why it could not be made. */
+export const editKey = (eventId, widgetId, version) => `${eventId}:${widgetId}@${version}`;
+
+/**
+ * The cards one message draws, read once. The index is rebuilt for every event that arrives, and
+ * checking a large card again each time cost milliseconds per event in a conversation with many.
+ * A message is never changed after it is written, so what it draws is kept beside it, for as
+ * long as the message itself is.
+ */
+const DRAWN = new WeakMap();
+function widgetsIn(event) {
+  const kept = DRAWN.get(event);
+  if (kept && kept.text === event.text) return kept.drawn;
+  const drawn = [];
+  for (const [fence, found] of closedFences(event.text).entries()) {
+    if (isWidgetEditLanguage(found.lang)) {
+      const read = readWidgetEdit(found.code);
+      drawn.push(read.ok ? { edit: true, fence, id: read.edit.id, version: read.edit.version, source: found.code }
+        : { edit: true, fence, id: "", version: 0, source: found.code, error: read.error });
+      continue;
+    }
+    if (!isWidgetLanguage(found.lang)) continue;
+    const parsed = parseWidget(found.code);
+    if (parsed.ok) {
+      drawn.push({ fence, id: parsed.widget.id, version: parsed.widget.version, type: parsed.widget.type, source: found.code });
+    } else {
+      // It makes no version. Its id is kept when it can be read, so a dashboard that names it can say why its cell is empty.
+      const id = refusedId(found.code);
+      if (id) drawn.push({ fence, id, version: 0, broken: parsed.error });
+    }
+  }
+  DRAWN.set(event, { text: event.text, drawn });
+  return drawn;
+}
+
+/** The id a widget that failed its check was written under, when that much of it can be read. */
+function refusedId(source) {
+  if (source.length > MAX_WIDGET_BYTES) return "";
+  let raw;
+  try { raw = JSON.parse(source); } catch { return ""; }
+  const id = isObject(raw) ? line(raw.widget_id, 80) : "";
+  return ID.test(id) ? id : "";
+}
+
+/**
+ * The widget an edit makes: the newest earlier version of the one it names, changed, and then
+ * checked whole. Kept beside the message for as long as the version it changed is the same text.
+ */
+const EDITED = new WeakMap();
+function editedWidget(event, drawn, latest, sources) {
+  if (drawn.error) return bad(drawn.error);
+  const before = latest.get(drawn.id);
+  const base = before ? sources.get(`${drawn.id}@${before.version}`) : undefined;
+  if (base === undefined) return bad(`This edit changes \`${drawn.id}\`, which is not in the newest messages of this conversation. Write the widget out whole.`);
+  const kept = EDITED.get(event)?.get(drawn.fence);
+  if (kept && kept.base === base) return kept.made;
+  let made = applyWidgetEdit(base, drawn.source);
+  if (made.ok) {
+    const parsed = parseWidget(made.source);
+    made = parsed.ok ? { ...made, type: parsed.widget.type } : bad(`After this edit the widget is not valid: ${parsed.error}`);
+  }
+  if (!EDITED.has(event)) EDITED.set(event, new Map());
+  EDITED.get(event).set(drawn.fence, { base, made });
+  return made;
+}
+
+/**
+ * What each cell of a dashboard shows now: the newest version of the card it names, read from
+ * the conversation's index, or a sentence saying why there is nothing to draw. The sources are
+ * the index's own strings, so a card is not checked again for being in a dashboard.
+ *
+ * A cell's `state` is `card` (with the card's `type`, `version`, `sender` and `source`),
+ * `missing` (no such card in the newest messages), `failed` (it was written and did not pass its
+ * check) or `nested` (it is a dashboard, which is never drawn inside another).
+ */
+export function dashboardCells(data, index) {
+  return data.items.map((item) => {
+    const empty = (state, reason) => ({ ...item, state, reason });
+    const newest = index.latest.get(item.widget);
+    const source = newest ? index.sources.get(`${item.widget}@${newest.version}`) : undefined;
+    if (source === undefined) {
+      const why = index.broken?.get(item.widget);
+      return why ? empty("failed", `The card \`${item.widget}\` did not pass its check: ${why}`) : empty("missing", `No card named \`${item.widget}\` is in this conversation yet.`);
+    }
+    const type = index.types?.get(item.widget);
+    if (type === "dashboard") return empty("nested", `\`${item.widget}\` is a dashboard, and a dashboard does not hold another.`);
+    return { ...item, state: "card", type, version: newest.version, sender: newest.sender, source };
+  });
 }
 
 /**

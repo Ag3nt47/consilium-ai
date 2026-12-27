@@ -1,0 +1,28 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "chart",
+      "title": "A card",
+      "payload": {
+        "kind": "bar",
+        "categories": [
+          "a",
+          "b"
+        ],
+        "series": [
+          {
+            "name": "Now",
+            "values": [
+              1,
+              2
+            ],
+            "color": "#ff0000"
+          }
+        ]
+      }
+    }
+  ]
+}

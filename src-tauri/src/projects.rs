@@ -4,10 +4,11 @@
 //! update in the last few hours. When it goes quiet it drops out, so the title-bar tab disappears.
 //! The workspace itself is checked if it is a git repo, otherwise each git repo directly inside it.
 
+use crate::one_shot;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -99,15 +100,10 @@ impl ActiveSnapshots {
     }
 }
 
-/// Runs git with a hard timeout: the process is killed, not left running, if it hangs.
+/// Runs git with a hard timeout: it is ended with all it started, not left running, if it hangs.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = command
+    command
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -116,31 +112,10 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .env(
             "GIT_SSH_COMMAND",
             "ssh -o BatchMode=yes -o ConnectTimeout=10",
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = child.wait_with_output().ok()?;
-                return status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string());
-            }
-            Ok(None) if start.elapsed() < GIT_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(40))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+        );
+    let limits = one_shot::Limits { time: GIT_TIMEOUT, keep: one_shot::ANSWER, stop: None };
+    let out = one_shot::run_blocking(command, limits).ok()?;
+    out.success().then(|| out.stdout.text().trim_end().to_string())
 }
 
 /// Pulls a version out of the usual manifest files, in order of preference.

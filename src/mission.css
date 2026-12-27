@@ -1,0 +1,30 @@
+/* Missions (MissionPanel.tsx). */
+.mission-panel { width: min(720px, 94vw); max-height: 88vh; display: flex; flex-direction: column; }
+.mission-panel:focus { outline: none; }
+.mission-scroll { overflow-y: auto; min-height: 0; display: grid; gap: 14px; }
+.mission-panel form { display: grid; gap: 10px; }
+.mission-panel form label { display: grid; gap: 4px; font-size: 13px; }
+.mission-panel form textarea { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; }
+.mission-panel form .btn { justify-self: start; }
+.mission-notes { margin: 0; padding-left: 18px; }
+.mission-card { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; }
+.mission-card-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); }
+.mission-state { font-weight: 600; }
+.mission-goal { margin: 6px 0; font-weight: 600; overflow-wrap: anywhere; white-space: pre-wrap; }
+.mission-state.good, .mission-mark.good { color: #3fbf7f; }
+.mission-state.warn, .mission-mark.warn { color: #e0a63a; }
+.mission-mark.bad { color: var(--danger); }
+.mission-state.live { color: var(--accent); }
+.mission-conditions { margin: 8px 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.mission-conditions.plain { list-style: decimal; padding-left: 20px; }
+.mission-conditions:not(.plain) li { display: flex; gap: 8px; }
+.mission-conditions small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+.mission-gaps { border-left: 3px solid var(--danger); padding-left: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mission-report dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0; font-size: 12px; }
+.mission-report dt { color: var(--muted); }
+.mission-report dd { margin: 0; overflow-wrap: anywhere; }
+.mission-files { margin: 6px 0; padding-left: 18px; font-size: 12px; max-height: 220px; overflow: auto; }
+.mission-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.mission-ask p { flex-basis: 100%; margin: 0; }
+.mission-ask .btn { margin: 0; }
+.mission-open.on { border-color: var(--accent); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

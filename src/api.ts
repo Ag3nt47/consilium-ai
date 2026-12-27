@@ -1,3 +1,7 @@
+import type { WaitingApprovals } from "./approval-inbox.mjs";
+import type { CatchUp } from "./catch-up.mjs";
+import type { Mission, MissionUndone } from "./mission.mjs";
+import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
 import type { CiStatus } from "./projects";
@@ -5,7 +9,13 @@ import type { WebPaneNoticeKind } from "./web-pane-place.mjs";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { demoApi, onDemoActivity, onDemoEvent, onDemoTurn } from "./demo";
+import { demoApi, onDemoActivity, onDemoDraft, onDemoEvent, onDemoTurn } from "./demo";
+import type { SearchOutcome } from "./conversation-search.mjs";
+import type { MeaningFound, MeaningModel, MeaningStatus } from "./meaning-search.mjs";
+import type { LocalWorkTurn } from "./local-work-log.mjs";
+import type { ScorecardReport } from "./scorecard-figures.mjs";
+import type { HarnessView } from "./app-harness.mjs";
+import type { McpCallView, McpDraft, McpView } from "./mcp.mjs";
 
 /** True inside the Consilium app; false in an ordinary browser, where the demo data is shown. */
 export interface CatalogTool {
@@ -267,7 +277,12 @@ export interface LocalModelConfig {
   host?: string | null;
 }
 
-export const IN_APP = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+// False in a browser, and also while the app plays its demo: for that page it runs on sample data.
+export const IN_APP = IN_SHELL && !DEMO_TOUR;
+/** Saves bytes to a place the person chose. Works during the demo too, so its exports are real files. */
+export const saveBytes = (path: string, pieces: string[]) => invoke<void>("save_material_bytes", { path, pieces });
+/** The same for text the app saves as it is: a picture drawn as SVG, a page, notes. */
+export const saveTextFile = (path: string, content: string) => invoke<void>("save_material", { path, content });
 
 export type TaskPriority = "high" | "normal" | "low";
 export type TaskEffort = "light" | "normal" | "heavy";
@@ -411,6 +426,28 @@ export interface Council {
   local_mode?: "code" | "plan" | "debug";
   /** Hand-overs from local AIs are logged for fine-tuning offline (off unless turned on). */
   handover_log?: boolean;
+  /** Every turn a local AI takes is logged on this computer, to review how it did (on unless turned off). */
+  local_work_log?: boolean;
+  /** A local model's server is asked to hold its replies to a fixed shape (off unless turned on). */
+  live_replies?: boolean;
+  guides_on_demand?: boolean;
+  short_history?: boolean;
+  local_shaped_replies?: boolean;
+  /** Messages are also found by what they are about, with a model on this computer (off unless turned on). */
+  meaning_search?: boolean;
+  /** How long each cloud AI's turn took is logged on this computer, for the scorecard (on unless turned off). */
+  cloud_turn_log?: boolean;
+}
+
+/** The local work log, as the Local AIs window is given it. */
+export interface LocalWorkLogView {
+  /** Whether turns are being logged now. */
+  on: boolean;
+  /** Turns in the log; `entries` holds the newest of them. */
+  kept: number;
+  /** Newest first. Only the first `detailed` carry their thinking. */
+  entries: LocalWorkTurn[];
+  detailed: number;
 }
 
 export const ACCESS_LEVELS: { id: Access; name: string; note: string }[] = [
@@ -455,6 +492,21 @@ export interface AgentInfo {
   model?: string | null;
   /** For a local model on this computer: "on", "off" (the default) or "starting". */
   local_power?: "on" | "off" | "starting" | null;
+}
+
+export interface OllamaDown {
+  since: number;
+  ais: { id: string; name: string }[];
+  /** Its program is on this computer, so it can be started from here. */
+  installed: boolean;
+  /** It answers again, but its AIs were switched off when it ended. */
+  running: boolean;
+}
+
+export interface OllamaDiagnosis {
+  facts: [string, string][];
+  steps: string[];
+  log: string[];
 }
 
 export interface LocalPowerReport {
@@ -734,11 +786,21 @@ export interface AgentActivity {
   progress?: { completed: number; total: number; current_task?: string };
 }
 
+/** What one AI has written so far of the answer it is working on (src-tauri/src/draft.rs). An
+ *  empty text takes it away. Never saved, synced or acted on. */
+export interface AgentDraft {
+  conversation: string;
+  agent: string;
+  text: string;
+}
+
 /** A running turn as the window should show it (src-tauri/src/live_turns.rs). */
 export interface LiveTurn {
   turn: TurnState;
   /** The newest activity of each AI still answering. */
   activities: AgentActivity[];
+  /** What each of them has written so far, where it says. */
+  drafts: AgentDraft[];
 }
 
 /** One paired computer, as the direct link sees it (src-tauri/src/link.rs). */
@@ -959,6 +1021,8 @@ export function buildCompare(b: Build, mine: Build): "newer" | "older" | "same" 
 }
 
 const appApi = {
+  /** Where Aurelia's scene bus is and its token, or null when Aurelia is not running here. */
+  aureliaSceneBus: () => invoke<{ url: string; token: string } | null>("aurelia_scene_bus"),
   agents: () => invoke<AgentInfo[]>("agents_status"),
   /** null while the startup inbox replay runs; afterwards the conversations it added to. */
   inboxReplayResult: () => invoke<string[] | null>("inbox_replay_result"),
@@ -967,6 +1031,20 @@ const appApi = {
   /** Remaining plan usage per council member id; members that don't report it are absent. */
   usage: () => invoke<Record<string, UsageStatus>>("agents_usage"),
   list: () => invoke<Conversation[]>("list_conversations"),
+  /** Messages on this computer that hold every word of the query, grouped by conversation. */
+  searchConversations: (query: string) => invoke<SearchOutcome>("search_conversations", { query }),
+  /** Messages about what the query is about. Asks the chosen model on this computer; nothing with the switch off. */
+  searchByMeaning: (query: string) => invoke<MeaningFound>("search_by_meaning", { query }),
+  meaningStatus: () => invoke<MeaningStatus>("meaning_status"),
+  setMeaningSearch: (on: boolean) => invoke<void>("set_meaning_search", { on }),
+  /** Models on this computer that could be used for it. Reads lists only. */
+  findMeaningModels: () => invoke<MeaningModel[]>("find_meaning_models"),
+  /** Tries the model with a short test text first; fails with a reason when it cannot be used. */
+  chooseMeaningModel: (server: string, model: string) => invoke<MeaningStatus>("choose_meaning_model", { server, model }),
+  /** Until it is continued or Consilium restarts. */
+  pauseMeaningIndex: (paused: boolean) => invoke<void>("pause_meaning_index", { paused }),
+  /** Deletes the index and turns the switch off. Call only after the human confirmed it. */
+  deleteMeaningIndex: () => invoke<void>("delete_meaning_index"),
   create: () => invoke<Conversation>("new_conversation"),
   load: (id: string) => invoke<ChatEvent[]>("load_conversation", { id }),
   /** Token totals for one conversation and across all conversations since local midnight. */
@@ -980,6 +1058,8 @@ const appApi = {
   removeMessage: (id: string, event: string) => invoke<void>("delete_message", { id, event }),
   exportMarkdown: (id: string) => invoke<string>("export_markdown", { id }),
   saveMaterial: (path: string, content: string) => invoke<void>("save_material", { path, content }),
+  /** Saves bytes a card made (a sound, a video) where the person chose; `pieces` are base64, in order. */
+  saveMaterialBytes: (path: string, pieces: string[]) => invoke<void>("save_material_bytes", { path, pieces }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   setVoice: (id: string, on: boolean) => invoke<ChatEvent>("set_voice", { id, on }),
   /** Sent while the AIs are answering, the message joins the running turn; it never stops it. */
@@ -1027,6 +1107,15 @@ const appApi = {
   linkSend: (payload: unknown) => invoke<string>("link_send", { payload }),
   linkLanNotes: () => invoke<LanNote[]>("link_lan_notes"),
   linkSendLanNote: (nodeId: string, text: string) => invoke<string>("link_send_lan_note", { nodeId, text }),
+  /** Everything waiting for the person, in every conversation on this computer. */
+  waitingApprovals: () => invoke<WaitingApprovals>("waiting_approvals"),
+  catchUpSince: (since: number) => invoke<CatchUp>("catch_up_since", { since }),
+  /** One job with a checked end (src-tauri/src/mission.rs), newest first. */
+  missions: (id: string) => invoke<Mission[]>("missions", { id }),
+  startMission: (id: string, goal: string, doneWhen: string[], targets: string[]) => invoke<Mission>("start_mission", { id, goal, doneWhen, targets }),
+  stopMission: (id: string) => invoke<void>("stop_mission", { id }),
+  /** Puts back the files an ended mission changed, except those edited since. */
+  undoMission: (id: string, mission: string) => invoke<MissionUndone>("undo_mission", { id, mission }),
   runCommand: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_command", { id, eventId, index }),
   /** Opens the native window picker for a stored action. Approval is made in the picker. */
   runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
@@ -1058,6 +1147,25 @@ const appApi = {
   setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
   setLocalMode: (mode: "code" | "plan" | "debug") => invoke<void>("set_local_mode", { mode }),
   setHandoverLog: (on: boolean) => invoke<void>("set_handover_log", { on }),
+  setLocalWorkLog: (on: boolean) => invoke<void>("set_local_work_log", { on }),
+  setShortHistory: (on: boolean) => invoke<void>("set_short_history", { on }),
+  setGuidesOnDemand: (on: boolean) => invoke<void>("set_guides_on_demand", { on }),
+  setLiveReplies: (on: boolean) => invoke<void>("set_live_replies", { on }),
+  setLocalShapedReplies: (on: boolean) => invoke<void>("set_local_shaped_replies", { on }),
+  /** The newest turns local AIs took, from the log kept on this computer. */
+  localWorkLog: () => invoke<LocalWorkLogView>("read_local_work_log"),
+  /** Deletes that log. Call only after the human confirmed it. */
+  clearLocalWorkLog: () => invoke<void>("clear_local_work_log"),
+  /** Opens the folder the log is in, in the system's file manager. */
+  openLocalWorkLogFolder: () => invoke<void>("open_local_work_log_folder"),
+  /**
+   * What each AI did on this computer since `from`, counted from the records kept here. `id` is
+   * the open conversation, whose project is counted apart as well.
+   */
+  scorecard: (id: string | null, from: number) => invoke<ScorecardReport>("read_scorecard", { id, from }),
+  setCloudTurnLog: (on: boolean) => invoke<void>("set_cloud_turn_log", { on }),
+  /** Deletes the log of how long cloud AIs took. Call only after the human confirmed it. */
+  clearCloudTurnLog: () => invoke<void>("clear_cloud_turn_log"),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
   setAutoUpdateAgentClis: (on: boolean) => invoke<void>("set_auto_update_agent_clis", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
@@ -1141,6 +1249,26 @@ const appApi = {
   forgetApproval: (grant: string) => invoke<Council>("forget_approval", { grant }),
   /** Settings → Tools: not-bundled tools the AIs know about, with install state and pinned commands. */
   toolCatalog: () => invoke<CatalogTool[]>("tool_catalog"),
+  /** Settings → Tools → App harness: every app adapter with what was last found on this computer. */
+  appHarness: () => invoke<HarnessView>("app_harness_list"),
+  /** Reads the adapters folder and looks for every app again. */
+  refreshAppHarness: () => invoke<HarnessView>("app_harness_refresh"),
+  /** Opens the folder the person's own adapters go in, in the system's file manager. */
+  openAppHarnessFolder: () => invoke<void>("app_harness_open_folder"),
+  /** Settings → Tools → MCP servers: every server of the servers file with its state, tools and log tail. */
+  mcpServers: () => invoke<McpView>("mcp_servers"),
+  /** Adds a server to the file or changes one. It is off afterwards. */
+  saveMcpServer: (draft: McpDraft) => invoke<McpView>("mcp_server_save", { draft }),
+  removeMcpServer: (name: string) => invoke<McpView>("mcp_server_remove", { name }),
+  /** The person's on/off switch: on starts the server's program, off stops it. */
+  switchMcpServer: (name: string, on: boolean) => invoke<McpView>("mcp_server_switch", { name, on }),
+  /** Shows the servers file in the system's file manager. */
+  showMcpFile: () => invoke<void>("mcp_show_file"),
+  /** One MCP tool call an AI asked for, as the stored message has it, and whether it can run. */
+  mcpCall: (id: string, eventId: string, index: number) => invoke<McpCallView>("mcp_call", { id, eventId, index }),
+  /** The person approved the call: it is made once, and its result goes back to the AI that asked. */
+  runMcpCall: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_mcp_call", { id, eventId, index }),
+  denyMcpCall: (id: string, eventId: string, index: number) => invoke<ChatEvent>("deny_mcp_call", { id, eventId, index }),
   /** Optional local workflows shown by the Modules button. */
   modulesCatalog: () => invoke<ModuleCatalog>("modules_catalog"),
   pickModulePackage: async (): Promise<string | null> => {
@@ -1222,6 +1350,13 @@ const appApi = {
   localPowerAllOff: (conversation?: string | null) =>
     invoke<LocalPowerOutcome[]>("local_power_all_off", { conversation: conversation ?? null }),
   probeOllama: (baseUrl?: string) => invoke<OllamaModel[]>("probe_ollama", { baseUrl }),
+  /** The question to show while Ollama is stopped and a local AI needs it; null when there is none. */
+  ollamaDown: () => invoke<OllamaDown | null>("ollama_down_now"),
+  ollamaClose: () => invoke<void>("ollama_down_close"),
+  /** Gives the reason for each AI that did not come back on. */
+  ollamaRestart: (conversation?: string | null) => invoke<string[]>("ollama_down_restart", { conversation: conversation ?? null }),
+  ollamaKeepOff: (conversation?: string | null) => invoke<void>("ollama_down_keep_off", { conversation: conversation ?? null }),
+  ollamaDiagnose: () => invoke<OllamaDiagnosis>("ollama_down_diagnose"),
   probeStrata: (baseUrl?: string) => invoke<StrataModel[]>("probe_strata", { baseUrl }),
   importOllamaModel: (model: OllamaModel, baseUrl?: string) =>
     invoke<string>("import_ollama_model", { model, baseUrl }),
@@ -1395,6 +1530,11 @@ export function onReconnectFocus(fn: (focus: ReconnectFocus) => void): Promise<U
   return listen<ReconnectFocus>("consilium://reconnect-focus", (msg) => fn(msg.payload));
 }
 
+export function onOllama(fn: (down: OllamaDown | null) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => undefined);
+  return listen<OllamaDown | null>("consilium://ollama", (msg) => fn(msg.payload));
+}
+
 export function onReconnectSync(fn: (status: ReconnectSyncStatus) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ReconnectSyncStatus>("consilium://reconnect-sync", (msg) => fn(msg.payload));
@@ -1413,6 +1553,11 @@ export function onTurn(fn: (t: TurnState) => void): Promise<UnlistenFn> {
 export function onActivity(fn: (activity: AgentActivity) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(onDemoActivity(fn));
   return listen<AgentActivity>("consilium://activity", (msg) => fn(msg.payload));
+}
+
+export function onDraft(fn: (draft: AgentDraft) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(onDemoDraft(fn));
+  return listen<AgentDraft>("consilium://draft", (msg) => fn(msg.payload));
 }
 
 /** Any local or linked-computer mutation of the one network-wide task board. */

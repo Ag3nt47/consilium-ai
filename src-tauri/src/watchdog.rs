@@ -230,10 +230,7 @@ pub async fn run_watchdog_server_with_launcher(
         .map_err(|e| format!("watchdog failed to bind port {port}: {e}"))?;
 
     loop {
-        let (mut socket, addr) = match listener.accept().await {
-            Ok(res) => res,
-            Err(_) => continue,
-        };
+        let (mut socket, addr) = crate::listening::next_connection(&listener).await;
 
         if !is_allowed_ip(addr.ip()) {
             let _ = socket.write_all(b"ERR disallowed_ip\n").await;

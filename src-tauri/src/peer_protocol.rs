@@ -401,27 +401,30 @@ fn latest_entries(entries: &[LedgerEntry], capacity: usize) -> Vec<LedgerEntry> 
 }
 
 fn read_ledger(path: &Path) -> Result<Vec<LedgerEntry>, String> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Ok(Vec::new());
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("The list of messages already received could not be read: {error}")),
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            serde_json::from_str(line).map_err(|e| format!("invalid peer replay ledger: {e}"))
-        })
-        .collect()
+    // A damaged line is one packet, which the inbox also knows by its id. Refusing the whole list
+    // for it stopped everything a linked computer sent.
+    let mut damaged = 0;
+    let entries = bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .filter_map(|line| serde_json::from_slice(line).map_err(|_| damaged += 1).ok())
+        .collect();
+    if damaged > 0 {
+        eprintln!("[consilium] {damaged} damaged line(s) skipped in the list of messages already received");
+    }
+    Ok(entries)
 }
 
 fn append_ledger(path: &Path, entry: &LedgerEntry) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let line = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
+    let written = crate::saved::append_line(path, &line).map_err(|e| e.to_string());
     set_private_permissions(path);
-    serde_json::to_writer(&mut file, entry).map_err(|e| e.to_string())?;
-    file.write_all(b"\n").map_err(|e| e.to_string())?;
-    file.sync_data().map_err(|e| e.to_string())
+    written
 }
 
 fn write_ledger(path: &Path, entries: &[LedgerEntry]) -> Result<(), String> {

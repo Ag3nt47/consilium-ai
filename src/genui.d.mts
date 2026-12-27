@@ -1,6 +1,6 @@
 export type LifecycleState = "loading" | "partial" | "ready" | "stale" | "error";
 export type ThemeOverride = "app" | "light" | "dark";
-export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps";
+export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps" | "dashboard";
 
 export interface ChartData {
   kind: "line" | "area" | "bar" | "scatter";
@@ -17,7 +17,30 @@ export interface TreeNode { id: string; label: string; parent: string | null; ow
 export interface TreeData { nodes: TreeNode[] }
 export interface DiagramData { language: "mermaid"; code: string; caption: string }
 
-interface PartBase { name: string; position: [number, number, number]; rotation: [number, number, number]; color: string }
+type Triple = [number, number, number];
+interface PartBase {
+  id: string; name: string; parent: string | null; scenery: boolean; position: Triple; rotation: Triple; offset: Triple; scale: Triple; color: string;
+  color2: string; pattern: "none" | "stripes" | "spots" | "scales" | "checker" | "hide" | "noise"; patternScale: number; roughness: number; metalness: number;
+}
+/** Keys of `[seconds, x, y, z]`. */
+export type ModelKeys = [number, number, number, number][];
+export interface ModelClip {
+  id: string; name: string; duration: number; loop: boolean;
+  tracks: { part: string; rotation: ModelKeys | null; position: ModelKeys | null }[];
+  events: { at: number; sound: string }[];
+}
+export type SoundWave = "sine" | "square" | "sawtooth" | "triangle" | "noise";
+export interface SoundLayer {
+  wave: SoundWave; from: number; to: number; start: number; length: number; volume: number; attack: number; release: number;
+  filter: { type: "lowpass" | "highpass" | "bandpass"; from: number; to: number } | null;
+  vibrato: { rate: number; depth: number } | null;
+}
+export interface ModelSound { id: string; name: string; duration: number; layers: SoundLayer[] }
+export interface ModelMusic {
+  name: string; tempo: number; beats: number; volume: number;
+  tracks: { wave: Exclude<SoundWave, "noise"> | "kick" | "snare" | "hat"; volume: number; notes: { beat: number; midi: number; beats: number }[] }[];
+}
+export function noteNumber(value: unknown): number | null;
 export type ModelPart = PartBase & (
   | { shape: "box"; size: [number, number, number] }
   | { shape: "sphere"; radius: number }
@@ -27,8 +50,16 @@ export type ModelPart = PartBase & (
   | { shape: "torus"; radius: number; tube: number }
   | { shape: "lathe"; profile: [number, number][] }
   | { shape: "extrude"; outline: [number, number][]; depth: number }
+  | { shape: "loft"; path: [number, number, number, number, number][] }
 );
-export interface ModelData { units: string; note: string; parts: ModelPart[] }
+export interface ModelData {
+  units: string; note: string; parts: ModelPart[];
+  detail: "low" | "medium" | "high"; shading: "smooth" | "flat"; ground: boolean;
+  style: "realistic" | "cartoon";
+  scene: { sky: [string, string] | null; sun: Triple | null; shadows: boolean; water: { level: number; color: string } | null; haze: number; light: number } | null;
+  camera: { from: Triple; to: Triple } | null;
+  animations: ModelClip[]; sounds: ModelSound[]; music: ModelMusic | null;
+}
 export interface MapData { latitude: number; longitude: number; zoom: number; label: string }
 
 export interface TableData { columns: string[]; rows: (string | number)[][]; caption: string }
@@ -40,6 +71,15 @@ export interface StatsData { items: { label: string; value: string | number; uni
 export interface PollData { question: string; multiple: boolean; options: { id: string; label: string; note: string }[] }
 export interface FormField { id: string; label: string; kind: "text" | "textarea" | "number" | "select" | "checkbox"; options: string[]; value: string | number | boolean; placeholder: string; required: boolean }
 export interface FormData { intro: string; submit: string; fields: FormField[] }
+export type DashboardHeight = "auto" | "short" | "medium" | "tall";
+/** A layout: each item names another card of the same conversation by its `widget_id`. */
+export interface DashboardItem { widget: string; span: number; height: DashboardHeight }
+export interface DashboardData { columns: number; items: DashboardItem[]; note: string }
+/** What one cell of a dashboard shows now (see `dashboardCells`). */
+export type DashboardCell = DashboardItem & (
+  | { state: "card"; type: WidgetType; version: number; sender: string; source: string }
+  | { state: "missing" | "failed" | "nested"; reason: string }
+);
 export interface StepsData { steps: { id: string; title: string; state: "done" | "doing" | "todo" | "failed" | "skipped"; command: string; output: string; seconds: number | null }[] }
 
 interface WidgetBase { id: string; version: number; title: string; state: LifecycleState; run: string; theme: ThemeOverride; message: string }
@@ -58,13 +98,22 @@ export type Widget =
   | (WidgetBase & { type: "stats"; data: StatsData | null })
   | (WidgetBase & { type: "poll"; data: PollData | null })
   | (WidgetBase & { type: "form"; data: FormData | null })
-  | (WidgetBase & { type: "steps"; data: StepsData | null });
+  | (WidgetBase & { type: "steps"; data: StepsData | null })
+  | (WidgetBase & { type: "dashboard"; data: DashboardData | null });
 
 export interface ActionEvent { widget_id: string; version: number; action: string; payload: Record<string, unknown>; key: string }
 export interface SentAction extends ActionEvent { at: number }
 export interface WidgetIndex {
   latest: Map<string, { version: number; sender: string; eventId: string }>;
   sent: Map<string, SentAction[]>;
+  /** The whole source of each version by `id@version`, and of each edit by `editKey`. */
+  sources: Map<string, string>;
+  /** Why an edit could not be applied, by `editKey`. */
+  failed: Map<string, string>;
+  /** The type of each widget's newest version, by widget id. */
+  types: Map<string, WidgetType>;
+  /** Why a widget that was written out and has no good version failed its check, by widget id. */
+  broken: Map<string, string>;
 }
 export type DispatchResult =
   | { ok: true; repeated?: true }
@@ -75,8 +124,15 @@ export const MAX_WIDGET_BYTES: number;
 export const LIFECYCLE_STATES: readonly LifecycleState[];
 export const THEME_OVERRIDES: readonly ThemeOverride[];
 export const ACTION_PREFIX: string;
+export const DASHBOARD_HEIGHTS: readonly DashboardHeight[];
+export function dashboardCells(data: DashboardData, index: WidgetIndex): DashboardCell[];
 export const WIDGET_TYPES: Record<WidgetType, { label: string; actions: Record<string, { once?: boolean }> }>;
 export function isWidgetLanguage(language: unknown): boolean;
+export const WIDGET_EDIT_LANGUAGES: Set<string>;
+export function isWidgetEditLanguage(language: unknown): boolean;
+export function editKey(eventId: string, widgetId: string, version: number): string;
+export function readWidgetEdit(source: string): { ok: true; edit: { id: string; version: number; remove: unknown[]; set: Record<string, unknown> } } | { ok: false; error: string };
+export function applyWidgetEdit(baseSource: string, editSource: string): { ok: true; source: string; id: string; version: number } | { ok: false; error: string };
 export function parseWidget(source: string): { ok: true; widget: Widget } | { ok: false; error: string };
 export function widgetFallback(source: string, error: string): { title: string; reason: string; lines: string[] };
 export function widgetText(widget: Widget): string[];

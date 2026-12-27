@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "id": "ffmpeg",
+  "name": "ffmpeg",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["ffmpeg"],
+      "locations": ["%LocalAppData%\\Microsoft\\WinGet\\Links\\ffmpeg.exe"]
+    },
+    "macos": {
+      "names": ["ffmpeg"],
+      "locations": ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+    },
+    "linux": {
+      "names": ["ffmpeg"],
+      "locations": ["/usr/bin/ffmpeg", "/snap/bin/ffmpeg"]
+    }
+  },
+  "version": { "args": ["-version"] },
+  "can": [
+    "convert and compress media",
+    "cut, join and resize",
+    "pull out frames or sound"
+  ],
+  "hand_over": {
+    "args": ["-hide_banner", "-nostdin", "-n", "-i", "{input}", "{output}"],
+    "script": "no script: an option goes before the path it applies to"
+  },
+  "result": "The output file. Progress and errors are in the command output, and ffprobe, installed beside ffmpeg, reads back a file's length, size and streams.",
+  "cautions": [
+    "A long encode can use every processor core.",
+    "With -n ffmpeg never replaces an output file: it says the file already exists and still ends with exit code 0, so read its last lines. Use a new name, or -y only if the person agrees to replace it."
+  ]
+}

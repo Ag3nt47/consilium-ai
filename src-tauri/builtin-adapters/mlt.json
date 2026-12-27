@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "mlt",
+  "name": "MLT",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["melt"],
+      "locations": [
+        "%ProgramFiles%\\Shotcut\\melt.exe",
+        "%ProgramFiles%\\kdenlive\\bin\\melt.exe",
+        "%LocalAppData%\\Programs\\Shotcut\\melt.exe"
+      ]
+    },
+    "macos": {
+      "names": ["melt"],
+      "locations": [
+        "/opt/homebrew/bin/melt",
+        "/usr/local/bin/melt",
+        "/Applications/Shotcut.app/Contents/MacOS/melt",
+        "/Applications/kdenlive.app/Contents/MacOS/melt"
+      ]
+    },
+    "linux": {
+      "names": ["melt", "melt-7", "mlt-melt"],
+      "locations": ["/usr/bin/melt"]
+    }
+  },
+  "version": { "args": ["--version"] },
+  "can": ["render a Kdenlive, Shotcut or MLT XML project", "join clips with transitions and sound"],
+  "hand_over": {
+    "args": ["{input}", "-consumer", "avformat:{output}"],
+    "script": "{input} is a project file or a clip; the ending of {output} picks the format"
+  },
+  "result": "The file named as {output}. Progress and errors are in the command output.",
+  "cautions": [
+    "Without -consumer melt plays the video in a window and does not end.",
+    "melt ends with exit code 0 when {input} cannot be read: check that the output is there.",
+    "An output file that exists is replaced.",
+    "A long render can use every processor core."
+  ]
+}

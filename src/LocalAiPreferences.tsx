@@ -1,6 +1,7 @@
 import { useId, useRef, useState } from "react";
 import type { AgentInfo, ScoutCandidate, ScoutReport } from "./api";
 import { wrappedFocusIndex } from "./feature-request.mjs";
+import { LocalWorkLog } from "./LocalWorkLog";
 import { isLocalOffline } from "./localpower";
 
 /** Mirrors the priority rule for the Council's local fallback candidates. */
@@ -52,6 +53,8 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
   const ids = agents.map((agent) => agent.id);
   const [practising, setPractising] = useState(false);
   const [practiceResult, setPracticeResult] = useState("");
+  // The work log is a wider window of its own; it takes this one's place while it is open.
+  const [showWorkLog, setShowWorkLog] = useState(false);
   // The favourite is the one that takes over, so it is the one worth trying; else the first backup.
   const practiceAgent = agents.find((agent) => agent.id === favorite) ?? agents[0] ?? null;
 
@@ -140,6 +143,8 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
   function close() {
     if (!saving) onClose();
   }
+
+  if (showWorkLog) return <LocalWorkLog onClose={() => setShowWorkLog(false)} />;
 
   return (
     <div className="modal-backdrop" onClick={close}>
@@ -298,6 +303,18 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
             other AIs are switched off in it. Come back here for the result when it stops.
           </p>
           {practiceResult && <pre className="small local-ai-practice-result" role="status">{practiceResult}</pre>}
+        </div>
+        <div className="local-ai-scout">
+          <div className="local-ai-scout-head">
+            <strong>Work log</strong>
+            <button type="button" className="btn ghost small-btn" aria-haspopup="dialog" aria-disabled={saving} onClick={() => { if (!saving) setShowWorkLog(true); }}>
+              Show the work log
+            </button>
+          </div>
+          <p className="muted small">
+            What each local AI was asked, how long it took, what it was thinking when its model says, and what Consilium sent back or held: one line for
+            each turn, with a summary for each model. Kept on this computer only.
+          </p>
         </div>
         {error && <p className="error small" role="alert">{error}</p>}
         {saving && <span className="visually-hidden" role="status">Saving local AI preferences…</span>}

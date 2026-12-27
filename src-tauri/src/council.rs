@@ -30,6 +30,10 @@ pub const MAX_PULLED_IN: usize = 2;
 /// Sender of notes from Consilium itself that the AIs should see (shown to them as [Consilium]).
 pub const CONSILIUM: &str = "consilium";
 
+/// What follows an AI's name in the error posted when its turn failed. The scorecard counts
+/// failed turns by these words, so the two must not drift apart.
+pub(crate) const COULD_NOT_ANSWER: &str = " couldn't answer: ";
+
 /// An AI's answer, with the token counts its provider reported for it, or why it couldn't answer.
 pub type Reply = Pin<Box<dyn Future<Output = Result<CompletedReply, String>> + Send>>;
 
@@ -65,6 +69,8 @@ pub trait Host: Send + Sync + 'static {
     /// Whether this AI is installed, so it can stand in for one that can't answer.
     fn installed(&self, agent: &'static Agent) -> bool;
     fn local_ai_priority(&self) -> Vec<String> { Vec::new() }
+    /// Whether cloud AIs get the shorter form of a long conversation.
+    fn short_history(&self) -> bool { false }
     /// Whether a local model on this computer is switched off; tests supply their own.
     fn local_powered_off(&self, id: &str) -> bool {
         crate::localpower::is_powered_off(id)
@@ -965,7 +971,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             .filter(|event| event.kind == "seen" && event.sender == id)
             .flat_map(|event| event.seen.iter().map(String::as_str))
             .collect();
-        let visible = prompt::visible_message_ids(&events, &id);
+        let visible = prompt::visible_message_ids(&events, &id, s.host.short_history());
         let newly_seen: Vec<String> = visible.iter()
             .filter(|message| !already_seen.contains(message.as_str()))
             .cloned()
@@ -1302,7 +1308,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     let off_here = crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id);
                     if !off_here {
                         if let Ok(e) = s.store.append_error_with_trigger(
-                            &s.turn.conversation, &id, &format!("{} couldn't answer: {why}", agent.name), None, human_context, trigger,
+                            &s.turn.conversation, &id, &format!("{}{COULD_NOT_ANSWER}{why}", agent.name), None, human_context, trigger,
                         ) {
                             s.host.event(&e);
                         }
@@ -2622,7 +2628,7 @@ mod tests {
         let spare = local("rankfixturespare");
         let mut host = fake(move |id, _, events| match id {
             "gpt" => Err("quota exceeded".into()),
-            id if id == preferred.id => Err("connection refused".into()),
+            id if id == preferred.id => Err(format!("Local: {}", crate::apiagent::UNREACHABLE)),
             id if id == fallback.id => {
                 assert!(events.iter().any(|event| event.sender == "human" && event.text == "hello"));
                 Ok("Continued on the next local model".into())
@@ -2924,7 +2930,7 @@ mod tests {
         let top = power_fixture("powerfixtureunranked");
         let mut host = powered_fake(|id, _, _| match id {
             "gpt" => Err("quota exceeded".into()),
-            _ => Err("connection refused".into()),
+            _ => Err(format!("Local: {}", crate::apiagent::UNREACHABLE)),
         }, &[top], &[top]);
         host.local_priority.clear();
         let host = Arc::new(host);

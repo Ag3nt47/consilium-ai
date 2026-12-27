@@ -1,5 +1,6 @@
 //! What each agent is told: who is in the room, how to address the human, and the transcript.
 
+use crate::guides::{Guide, Guides};
 use crate::agents;
 use crate::config::Access;
 use crate::store::Event;
@@ -15,6 +16,15 @@ use std::time::{Duration, Instant};
 pub const MAX_TRANSCRIPT_CHARS: usize = 80_000;
 const MAX_TRANSCRIPT_SUMMARY_CHARS: usize = 12_000;
 const MAX_SUMMARY_ENTRY_CHARS: usize = 420;
+/// The shorter history (`Council::short_history`): once the messages in full pass `SHORT_TOTAL`,
+/// the oldest join the digest until `SHORT_KEEP` is left. Moving the line in steps instead of
+/// with every message keeps the start of the prompt the same for many turns, and providers
+/// charge much less for a start they have just read. Sizes in bytes, which follow tokens better
+/// than characters do outside English.
+const SHORT_TOTAL: usize = 40_000;
+const SHORT_KEEP: usize = 20_000;
+const SHORT_SUMMARY_CHARS: usize = 8_000;
+const DIGEST: &str = "EARLIER CONVERSATION DIGEST";
 /// A single pasted log or verbose council answer should not consume the entire cloud context.
 /// The latest human request gets twice the ordinary allowance so specifications remain intact.
 const MAX_CLOUD_MESSAGE_CHARS: usize = 24_000;
@@ -56,6 +66,8 @@ struct Limits<'a> {
     /// Ordinary and latest-human per-message caps, plus where long text is retained.
     per_message: Option<(usize, usize, LongMessage<'a>)>,
     preview_old_commands: bool,
+    /// Move older messages into the digest in steps (see `SHORT_TOTAL`).
+    stepped: bool,
 }
 
 const CLOUD_LIMITS: Limits<'static> = Limits {
@@ -63,7 +75,13 @@ const CLOUD_LIMITS: Limits<'static> = Limits {
     summary: MAX_TRANSCRIPT_SUMMARY_CHARS,
     per_message: Some((MAX_CLOUD_MESSAGE_CHARS, MAX_CLOUD_LATEST_HUMAN_CHARS, LongMessage::InChat)),
     preview_old_commands: true,
+    stepped: false,
 };
+
+/// How a cloud AI is given a long conversation.
+fn cloud_limits(short: bool) -> Limits<'static> {
+    if short { Limits { summary: SHORT_SUMMARY_CHARS, stepped: true, ..CLOUD_LIMITS } } else { CLOUD_LIMITS }
+}
 
 fn local_limits(data: Option<&Path>, window: Option<usize>, system_chars: usize) -> Limits<'_> {
     let total = window.map_or(LOCAL_TRANSCRIPT_CHARS, |tokens| {
@@ -75,6 +93,7 @@ fn local_limits(data: Option<&Path>, window: Option<usize>, system_chars: usize)
         summary: LOCAL_SUMMARY_CHARS.min(total / 3),
         per_message: Some((LOCAL_MESSAGE_CHARS, LOCAL_LATEST_HUMAN_CHARS, LongMessage::Local(data))),
         preview_old_commands: false,
+        stepped: false,
     }
 }
 
@@ -780,21 +799,70 @@ the human's message box for them to send. Consilium draws the box in the app's t
 id again in a later message to update it, with state done or failed to finish it, or {\"id\":\"...\",\"close\":true} to remove \
 it. Show only what you measured: leave out a percentage or a time you do not know.";
 
-/// Interactive cards an AI draws from data (src/genui.mjs). Kept to the envelope, the five
-/// types and what a click sends back; Consilium checks every payload and shows a bad one as text.
+/// The scene guidance, or nothing when Aurelia is not there to draw a scene.
+pub(crate) fn scene_guidance(aurelia_is_running: bool) -> &'static str {
+    if aurelia_is_running { SCENE_GUIDANCE } else { "" }
+}
+
+/// Storyline scenes for the Aurelia HUD (src/scene.mjs). Aurelia owns the windows, the lines
+/// between them and the telling; this is only how an AI writes one. Given to the AIs only while
+/// Aurelia's scene bus is up on this computer (`aurelia_scene::bus_present`).
+pub(crate) const SCENE_GUIDANCE: &str = "\n\nAurelia scenes: the Aurelia HUD is running on this computer. When you answer an investigation, a multi-part question or an A/B comparison \
+whose parts share timestamps, ids or entities, do not put dense tables or long prose in the chat. Emit one closed `scene` fence holding a SCENE_SPAWN. Aurelia \
+opens each data dimension as its own window beside what the human is looking at, draws lines between the linked elements, and tells it one beat at a time: \
+{\"type\":\"SCENE_SPAWN\",\"storyline_id\":\"short-name\",\"phase\":\"TRIAGE|CHAIN|COMPARE\",\"title\":\"...\",\"hypothesis\":\"one line while you are still looking\",\
+\"windows\":[{\"id\":\"metric\",\"component\":\"chart_diff|split_diff|entity_card|timeline|map_pin|image_canvas|action_deck\",\"title\":\"...\",\
+\"slot\":\"primary_left|secondary_right|bottom_strip|float_anchor\",\"severity\":\"neutral|info|warning|critical\",\"payload\":{...}}],\
+\"links\":[{\"from_window\":\"metric\",\"from_key\":\"09:10\",\"to_window\":\"events\",\"to_key\":\"ev_1\",\
+\"relation\":\"CORRELATED|CAUSAL_SUSPECT|CAUSES|BEFORE_AFTER|SAME_ENTITY|REFERENCES|CONTRADICTS\"}],\
+\"briefing\":{\"beats\":[{\"id\":\"b1\",\"say\":\"one short spoken sentence\",\"window\":\"metric\",\"focus_key\":\"09:10\"}],\
+\"sources\":[{\"label\":\"where the data came from\",\"at\":\"2026-01-05T09:16:00Z\"}]}}. \
+Payload by component: chart_diff {\"x_axis\":[\"09:00\",\"09:05\"],\"unit\":\"ms\",\"threshold\":40,\"baseline\":{\"label\":\"Prev 7d\",\"values\":[12,14],\"style\":\"ghost\"},\
+\"current\":{\"label\":\"Live\",\"values\":[13,48],\"style\":\"solid\"}} with one value per x_axis label; split_diff {\"left_label\":\"A\",\"right_label\":\"B\",\"unit\":\"ms\",\
+\"rows\":[{\"key\":\"p95\",\"label\":\"p95 latency\",\"left\":120,\"right\":95}]}; entity_card {\"kind\":\"contact|cve|ticker|file|host|service|commit|generic\",\"name\":\"...\",\
+\"subtitle\":\"...\",\"fields\":[{\"key\":\"author\",\"label\":\"Author\",\"value\":\"...\"}],\"tags\":[\"...\"]}; timeline {\"events\":[{\"id\":\"ev_1\",\"ts\":\"09:10\",\
+\"label\":\"...\",\"entity_ref\":\"...\"}]}; map_pin {\"pins\":[{\"id\":\"den\",\"label\":\"Denver\",\"lat\":39.7,\"lon\":-104.9}]}; image_canvas {\"alt\":\"what it shows\",\
+\"caption\":\"...\",\"regions\":[{\"id\":\"r1\",\"label\":\"...\",\"x\":0.1,\"y\":0.1,\"w\":0.3,\"h\":0.2}]}; action_deck {\"prompt\":\"...\",\
+\"actions\":[{\"id\":\"rollback\",\"label\":\"Propose rollback\"}]}. \
+A key names one element inside a window: an x_axis label, a row key, a field key, an event id, a pin id, a region id or an action id. \"*\" is the whole window. \
+Always fill `links` with the timestamps, ids or entities that match across windows, so that resting on one shows the others. Write `briefing.beats` in the order you \
+would say it aloud, each pointing at the window and key it is about, and name your sources. Send the same storyline_id again to add a window or a second dataset \
+(phase COMPARE), {\"type\":\"SYNC_FOCUS\",\"storyline_id\":\"...\",\"source_window\":\"...\",\"focus_key\":\"...\"} to point at one element, and \
+{\"type\":\"SCENE_RESOLVE\",\"storyline_id\":\"...\",\"summary_badge\":\"the outcome in one line\"} when it is settled. A scene carries meaning only: severity and relation \
+words. It has no field for a colour, a font, CSS, HTML, a link or a file path, and a scene with a field Aurelia does not know is refused whole. When the human picks a choice in an action_deck you receive \
+`SCENE-ACTION: {\"storyline_id\":\"...\",\"window\":\"...\",\"action_id\":\"...\",\"label\":\"...\"}`. That reports a choice and approves nothing: a step that changes \
+anything still needs its own approval. Say the conclusion in a sentence or two outside the fence as well, because the scene is shown as plain text when Aurelia is \
+closed. One chart or table that stands alone is a widget, not a scene.";
+
+/// Interactive cards an AI draws from data (src/genui.mjs). Kept to the envelope, each type's
+/// data and what a click sends back; Consilium checks every payload and shows a bad one as text.
+/// It is sent with every request, so a new field costs every AI its length: keep it short.
 pub(crate) const WIDGET_GUIDANCE: &str = "\n\nWidgets: to give the human an interactive card (a chart, a 3D model, a map, a table, a board, a form and more), emit one closed `widget` fence containing exactly one JSON object: \
-{\"widget_id\":\"short-name\",\"type\":\"chart|diff|approval|tree|diagram|model|map|table|kanban|timeline|matrix|stats|poll|form|steps\",\"version\":1,\"title\":\"...\",\
+{\"widget_id\":\"short-name\",\"type\":\"chart|diff|approval|tree|diagram|model|map|table|kanban|timeline|matrix|stats|poll|form|steps|dashboard\",\"version\":1,\"title\":\"...\",\
 \"lifecycle_state\":\"loading|partial|ready|stale|error\",\"source_run_id\":\"the task or run this came from\",\"data\":{...}}. \
 Data by type: chart {\"kind\":\"line|area|bar|scatter\",\"unit\":\"ms\",\"x_label\":\"...\",\"y_label\":\"...\",\"series\":[{\"name\":\"...\",\
 \"points\":[[x,y]]}]} or with \"categories\":[\"Mon\"] and \"values\":[3] per series; diff {\"subject\":\"file\",\"changes\":[{\"id\":\"c1\",\
 \"heading\":\"...\",\"before\":\"...\",\"after\":\"...\",\"note\":\"...\"}]}; approval {\"action\":\"what will happen\",\"risk\":\"low|medium|high\",\
 \"command\":\"...\",\"details\":[\"...\"],\"blast_radius\":\"...\",\"rollback\":\"...\"}; tree {\"nodes\":[{\"id\":\"a\",\"parent\":\"root\",\
 \"label\":\"...\",\"owner\":\"...\",\"status\":\"queued|running|paused|blocked|failed|done\",\"note\":\"...\"}]}; diagram {\"language\":\"mermaid\",\
-\"code\":\"graph TD; A-->B\",\"caption\":\"...\"}; model (a 3D object built from up to 200 parts, Y is up, rotation in degrees) \
-{\"units\":\"mm\",\"parts\":[{\"name\":\"...\",\"shape\":\"box|sphere|cylinder|cone|capsule|torus|lathe|extrude\",\"position\":[x,y,z],\
-\"rotation\":[x,y,z],\"color\":\"#rrggbb\"}]} where box takes \"size\":[w,h,d], sphere \"radius\", cylinder cone and capsule \"radius\" and \
-\"height\", torus \"radius\" and \"tube\", lathe a \"profile\":[[radius,y]] spun about Y (wheels, bottles, vases), and extrude an \
-\"outline\":[[x,y]] with a \"depth\" (plates, brackets, gears); map {\"latitude\":27.8,\"longitude\":-81.7,\"zoom\":6,\"label\":\"Florida\"}; \
+\"code\":\"graph TD; A-->B\",\"caption\":\"...\"}; \
+model (a 3D object built from up to 400 parts, Y is up, rotation in degrees) {\"units\":\"mm\",\"parts\":[{\"id\":\"shin\",\
+\"parent\":\"thigh\",\"offset\":[0,-1,0],\"name\":\"...\",\"shape\":\"box|sphere|cylinder|cone|capsule|torus|lathe|extrude|loft\",\
+\"position\":[x,y,z],\"rotation\":[x,y,z],\"color\":\"#rrggbb\"}],\"animations\":[{\"id\":\"walk\",\"duration\":1,\"tracks\":[{\"part\":\"shin\",\
+\"rotation\":[[0,0,0,0],[0.5,40,0,0]]}],\"events\":[{\"at\":0.5,\"sound\":\"step\"}]}],\"sounds\":[{\"id\":\"step\",\"layers\":[{\"wave\":\"noise\",\
+\"length\":0.2}]}],\"music\":{\"tempo\":100,\"tracks\":[{\"wave\":\"square\",\"notes\":[[0,\"E2\",1]]}]}} where box takes \"size\":[w,h,d], \
+sphere \"radius\", cylinder cone and capsule \"radius\" and \"height\", torus \"radius\" and \"tube\", lathe a \"profile\":[[radius,y]] \
+spun about Y (wheels, bottles, vases), extrude an \"outline\":[[x,y]] with a \"depth\" (plates, brackets, gears), and loft a \"path\" \
+of up to 24 points [x,y,z,radius] or [x,y,z,wide,tall] under a smooth skin. A part moves with its \"parent\" (an id) and turns at \
+its position; \"offset\" shifts its solid from there. Parts may add \"scale\":[x,y,z], \
+\"pattern\":\"stripes|spots|scales|checker|hide|noise\", \"color2\", \"pattern_scale\", \"roughness\", \"metalness\", \"scenery\":true (not \
+exported). A model may add \"detail\":\"low|medium\", \"shading\":\"flat\", \"ground\":true, \"style\":\"cartoon\", \"camera\":{\"from\":[x,y,z],\
+\"to\":[x,y,z]} and a \"scene\" with \"sky\":[top,horizon] colours, \"sun\":[x,y,z], \"shadows\", \"water\":{\"level\":0}, \"haze\" and \
+\"light\". Up to 12 animations of up to 30 seconds (\"loop\":false plays once); a track sets a part's \"rotation\" or \"position\" by \
+keys [seconds,x,y,z], up to 40 in time order; at most 24 \"events\". Up to 16 sounds of up to 4 layers: a \"wave\" (sine|square|sawtooth|triangle|noise) \
+sliding \"from\" to \"to\" Hz for \"length\" seconds, plus \"start\", \"volume\", \"attack\", \"release\", \"filter\" \
+(lowpass|highpass|bandpass), \"vibrato\". Music loops, up to 6 tracks of notes [beat,note,beats], or of beats for wave \
+kick|snare|hat; map {\"latitude\":27.8,\"longitude\":-81.7,\"zoom\":6,\"label\":\"Florida\"}; \
 table {\"columns\":[\"...\"],\"rows\":[[\"cell\",1]],\"caption\":\"...\"}; kanban {\"columns\":[{\"id\":\"todo\",\"title\":\"To do\",\"cards\":[{\"id\":\"c1\",\
 \"title\":\"...\",\"owner\":\"...\",\"note\":\"...\"}]}]}; timeline {\"items\":[{\"id\":\"a\",\"label\":\"...\",\"start\":\"2026-01-05\",\"end\":\"2026-01-09\",\
 \"status\":\"queued|running|done|blocked|failed\",\"milestone\":false}]}; matrix {\"columns\":[\"Windows\"],\"rows\":[{\"label\":\"Unit tests\",\
@@ -802,19 +870,74 @@ table {\"columns\":[\"...\"],\"rows\":[[\"cell\",1]],\"caption\":\"...\"}; kanba
 \"state\":\"ok|warn|bad\"}]}; poll {\"question\":\"...\",\"multiple\":false,\"options\":[{\"id\":\"a\",\"label\":\"...\"}]}; form {\"intro\":\"...\",\
 \"submit_label\":\"Send\",\"fields\":[{\"id\":\"size\",\"label\":\"...\",\"kind\":\"text|textarea|number|select|checkbox\",\"options\":[\"...\"],\
 \"required\":true}]} (never ask for a password, key or other secret in a form: it is refused); steps {\"steps\":[{\"id\":\"s1\",\
-\"title\":\"...\",\"state\":\"done|doing|todo|failed|skipped\",\"command\":\"...\",\"output\":\"...\"}]}. A card that arrives is kept beside the \
+\"title\":\"...\",\"state\":\"done|doing|todo|failed|skipped\",\"command\":\"...\",\"output\":\"...\"}]}. To show several cards together, post each as itself, then a dashboard \
+{\"columns\":2,\"items\":[{\"widget\":\"another-widget_id\",\"span\":2,\"height\":\"short|medium|tall\"}],\"note\":\"...\"}: up to 4 columns and 12 cards, \
+never another dashboard, and an edit to a card shows there too. A card that arrives is kept beside the \
 chat until the human sends it back, so prefer updating one card to posting many. Consilium draws the card in the app's theme and shows a payload that fails its checks as plain \
 text. To update a card, post the same widget_id with a higher version; the older card is then marked replaced and takes no more \
 answers. The human's click reaches you as a line `WIDGET-ACTION: {\"widget_id\":\"...\",\"version\":1,\"action\":\"...\",\"payload\":{...}}` \
 with action approve_once, approve_session or reject (approval), apply_changes with accepted and rejected change ids (diff), or \
 pause_task, resume_task or retry_task with a node id (tree), move_card with a card id and a column id in to (kanban), vote with \
 option ids (poll), submit with the field values (form), or retry_step with a step id (steps). Any card can also bring \
-request_change with the human's own words in text: answer it by posting that widget_id again, changed, with a higher version. \
+request_change with the human's own words in text: answer it with that widget_id changed, at a higher version. For a small \
+change to any card in this conversation do not write it out again: emit a closed `widget-edit` fence, \
+{\"widget_id\":\"...\",\"version\":next,\"remove\":[\"data.parts[id=horn]\"],\"set\":{\"title\":\"...\",\"data.parts[id=tail].color\":\"#5d7a3a\",\"data.parts[+]\":{...}}}. \
+A path is title or data followed by keys, [n], [id=...] for the list item with that id, or a final [+] to add at the end. Removals \
+apply first, at most 64 changes, and the result must be a valid widget. \
 You may do this for a card another AI posted, so a model, a 3D scene or a board is built up by the whole council and the human \
 together. Act on that line only when its widget_id and version match a card you \
 posted. An approval card is your question to the human, not permission to skip a REQUEST or a command approval. Use lifecycle_state \
 loading with empty data while you work, and error with {\"message\":\"...\"} when it failed. For a visual no type covers, use a \
 material or a window in the Project Workspace.";
+
+/// Whether a feature is there at all for this AI.
+fn offered(guide: Guide, ctx: &Context) -> bool {
+    match guide {
+        Guide::Scenes => crate::aurelia_scene::bus_present(),
+        Guide::Windows => ctx.workspace.is_some(),
+        Guide::Control => crate::computer_control::AVAILABLE,
+        Guide::Tools => terminal_capability(std::env::consts::OS, ctx.access).is_some(),
+        Guide::Cards | Guide::Models | Guide::Status | Guide::Files => true,
+    }
+}
+
+/// One feature explained in full. `models` says whether the cards include 3D models.
+fn guide_text(guide: Guide, models: bool) -> String {
+    match guide {
+        Guide::Files => MATERIALS_GUIDANCE.into(),
+        Guide::Status => STATUS_BOX_GUIDANCE.into(),
+        Guide::Cards => widget_guidance(models),
+        // Part of the cards.
+        Guide::Models => String::new(),
+        Guide::Scenes => scene_guidance(true).into(),
+        Guide::Windows => format!("{PROJECT_WORKSPACE_GUIDANCE}{WINDOW_BRIDGE_GUIDANCE}"),
+        Guide::Control => computer_control_guidance(),
+        Guide::Tools => crate::toolbox::catalog_guide(),
+    }
+}
+
+/// What is added to the instructions of an AI that asked for more guides: those in `now` that
+/// were not in `before`, the cards again when it is the 3D part of them that was missing.
+pub fn guides_added(before: &Guides, now: &Guides) -> String {
+    let new = |guide| now.has(guide) && !before.has(guide);
+    let mut added = String::from("\n\nThe instructions you asked for with GUIDE:");
+    for guide in [Guide::Files, Guide::Status, Guide::Cards, Guide::Scenes, Guide::Windows, Guide::Control, Guide::Tools] {
+        if new(guide) || guide == Guide::Cards && new(Guide::Models) {
+            added.push_str(&guide_text(guide, now.has(Guide::Models)));
+        }
+    }
+    added
+}
+
+/// The card guidance, with the long part about 3D models only when it is wanted.
+fn widget_guidance(models: bool) -> String {
+    const FROM: &str = "model (a 3D object built from";
+    const TO: &str = "map {\"latitude\"";
+    let (Some(from), Some(to), false) = (WIDGET_GUIDANCE.find(FROM), WIDGET_GUIDANCE.find(TO), models) else {
+        return WIDGET_GUIDANCE.to_string();
+    };
+    format!("{}model (a 3D object; reply `GUIDE: 3d` for how to write one); {}", &WIDGET_GUIDANCE[..from], &WIDGET_GUIDANCE[to..])
+}
 
 /// How to show a project file beside the chat (see `project_workspace`).
 /// How a window an AI wrote reads live Consilium data and sends something back
@@ -870,7 +993,14 @@ pub(crate) fn may_prepare_offline_update(local: bool, ctx: &Context) -> bool {
     local && ctx.workspace.is_some()
 }
 
+/// The instructions with every feature explained in full, as the tests of their wording read them.
+#[cfg(test)]
 pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context) -> String {
+    system_with(me, round, rounds, ctx, &Guides::all())
+}
+
+/// The instructions with only `guides` explained in full and a short list of the rest.
+pub fn system_with(me: &str, round: u32, rounds: u32, ctx: &Context, guides: &Guides) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
@@ -918,7 +1048,7 @@ say why; concede in one line when they are right. No pleasantries and no recaps.
     );
     // Keep the controller instructions near the start so local models retain them when
     // their provider truncates the system prompt to fit a small context window.
-    if crate::computer_control::AVAILABLE {
+    if crate::computer_control::AVAILABLE && guides.has(Guide::Control) {
         s.push_str(&computer_control_guidance());
     }
     s.push_str("\n\n");
@@ -959,7 +1089,8 @@ its output comes back to you. Otherwise answer in text, and say what you would c
         s.push_str("\n\n");
         s.push_str(&capability);
         s.push_str("\n\n");
-        s.push_str(&crate::toolbox::capability(std::env::consts::OS));
+        let os = std::env::consts::OS;
+        s.push_str(&if guides.has(Guide::Tools) { crate::toolbox::capability(os) } else { crate::toolbox::capability_brief(os) });
     }
     s.push_str("\n\nIf sandbox, network, policy, or access rules deny an action, report the reason. \
 Do not retry that action, put it in a command box, or delegate it to someone else.");
@@ -989,13 +1120,15 @@ execute broken commands. Put slow commands (compiles, downloads) in their own se
 masks the output of a preceding step (such as a delete).",
         );
     }
-    s.push_str(MATERIALS_GUIDANCE);
-    s.push_str(STATUS_BOX_GUIDANCE);
-    s.push_str(WIDGET_GUIDANCE);
-    if ctx.workspace.is_some() {
-        s.push_str(PROJECT_WORKSPACE_GUIDANCE);
-        s.push_str(WINDOW_BRIDGE_GUIDANCE);
+    // The creative and game apps found on this computer, right after the command box rules they
+    // depend on. Nothing when none is installed or this AI has no project folder to work in.
+    s.push_str(&crate::app_harness::guidance_for(ctx.workspace.is_some(), ctx.access));
+    for guide in [Guide::Files, Guide::Status, Guide::Cards, Guide::Scenes, Guide::Windows] {
+        if guides.has(guide) && offered(guide, ctx) {
+            s.push_str(&guide_text(guide, guides.has(Guide::Models)));
+        }
     }
+    s.push_str(&guides.index(|guide| offered(guide, ctx)));
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {
         s.push_str(
             " You can run commands yourself here, on every operating system including Windows: run ordinary \
@@ -1182,6 +1315,62 @@ fn command_prompt_preview(event: &Event) -> Option<String> {
     ))
 }
 
+/// Where the messages given in full begin, as an index into `events`. It depends on the
+/// conversation up to there and nothing after, so it stays put until the next step. What `me` has
+/// not answered yet is never condensed, up to the ordinary limit.
+fn stepped_start(events: &[Event], me: &str) -> usize {
+    let size = |event: &Event| match event.kind.as_str() {
+        "message" if successful_command_output(event).is_some() => event.text.len().min(COMMAND_PREVIEW_CHARS + 300) + 40,
+        "message" => event.text.len().min(MAX_CLOUD_MESSAGE_CHARS) + 40,
+        "system" if event.sender == crate::council::CONSILIUM => event.text.len() + 40,
+        _ => 0,
+    };
+    steps(events, me, size, SHORT_TOTAL, SHORT_KEEP, MAX_TRANSCRIPT_CHARS - MAX_TRANSCRIPT_SUMMARY_CHARS)
+}
+
+/// The same for a local model with `room` characters for messages in full. Without steps its
+/// oldest message changed at every request, and the program that runs the model, which reuses
+/// only what a request has in common with the last one from the start, read everything again.
+fn local_start(events: &[Event], me: &str, room: usize) -> usize {
+    // The room left beside the instructions changes a little from turn to turn; the steps don't.
+    let room = if room > 4_000 { room / 1_000 * 1_000 } else { room };
+    let size = |event: &Event| match event.kind.as_str() {
+        "message" if event.text.len() > LOCAL_MESSAGE_CHARS * 4 => LOCAL_MESSAGE_CHARS + 40,
+        "message" => event.text.chars().count().min(LOCAL_MESSAGE_CHARS) + 40,
+        "system" if event.sender == crate::council::CONSILIUM => event.text.chars().count() + 40,
+        _ => 0,
+    };
+    steps(events, me, size, room, room * 3 / 5, room)
+}
+
+/// Fills up to `full` characters, then drops the oldest down to `keep`, over and over. `most` is
+/// the limit for bringing back what `me` has not answered yet.
+fn steps(events: &[Event], me: &str, size: impl Fn(&Event) -> usize, full: usize, keep: usize, most: usize) -> usize {
+    let (mut start, mut total) = (0, 0);
+    for (index, event) in events.iter().enumerate() {
+        total += size(event);
+        if total > full {
+            while start < index && total > keep {
+                total -= size(&events[start]);
+                start += 1;
+            }
+        }
+    }
+    let Some(mut unread) = events.iter().rposition(|e| e.kind == "message" && e.sender == me && e.via.is_none()).filter(|own| *own < start) else { return start };
+    let mut more: usize = events[unread..start].iter().map(&size).sum();
+    while unread < start && total + more > most {
+        more -= size(&events[unread]);
+        unread += 1;
+    }
+    unread
+}
+
+/// The human's newest words of their own, as opposed to receipts of what they clicked.
+fn latest_request(events: &[Event]) -> Option<usize> {
+    const RECEIPTS: [&str; 7] = ["Ran command from ", "Denied command from ", "Approved: ", "Denied: ", "Response to request: ", "Ran tool ", "Denied tool "];
+    events.iter().rposition(|e| e.kind == "message" && e.sender == "human" && !RECEIPTS.iter().any(|receipt| e.text.starts_with(receipt)))
+}
+
 /// Transcript entries, newest last. Once the safety threshold is crossed, returns the older
 /// entries separately for condensation and keeps a generous recent window in full where possible.
 fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<TranscriptPart<'a>>, Vec<TranscriptPart<'a>>) {
@@ -1233,6 +1422,14 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
         };
         (e, format!("[{who}] {body}"))
     };
+    if limits.stepped {
+        let start = stepped_start(events, me);
+        let (older, recent): (Vec<_>, Vec<_>) = relevant.into_iter().partition(|(index, _)| *index < start);
+        return (
+            older.into_iter().map(|(_, event)| (event, String::new())).collect(),
+            recent.into_iter().map(|(index, event)| render(index, event)).collect(),
+        );
+    }
     // Render newest-first and stop as soon as overflow is proven. A multi-day conversation may
     // have thousands of old messages; its digest needs their events, not formatted body copies.
     let mut recent_rev: Vec<TranscriptPart<'a>> = Vec::new();
@@ -1264,6 +1461,14 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
     while split + 1 < recent_rev.len() && total > recent {
         total -= recent_rev[split].1.chars().count() + 2;
         split += 1;
+    }
+    // Only local models come here with more than fits: older messages go in steps, and never
+    // fewer of them than the limit above asks for.
+    if matches!(limits.per_message, Some((_, _, LongMessage::Local(_)))) {
+        let start = local_start(events, me, recent);
+        while split + 1 < recent_rev.len() && relevant[cutoff + split].0 < start {
+            split += 1;
+        }
     }
     // One drain keeps the ordering linear instead of repeatedly removing the first element.
     older.extend(recent_rev.drain(..split));
@@ -1377,7 +1582,7 @@ fn transcript_digest(older: &[(&Event, String)], budget: usize) -> String {
     }
     selected.sort_by_key(|(index, _)| *index);
     format!(
-        "EARLIER CONVERSATION DIGEST ({} messages condensed locally; {} key entries retained)\n{}",
+        "{DIGEST} ({} messages condensed locally; {} key entries retained)\n{}",
         older.len(),
         selected.len(),
         selected.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n")
@@ -1385,8 +1590,8 @@ fn transcript_digest(older: &[(&Event, String)], budget: usize) -> String {
 }
 
 /// Message ids actually included in this AI's bounded transcript.
-pub fn visible_message_ids(events: &[Event], me: &str) -> Vec<String> {
-    transcript_parts(events, me, &CLOUD_LIMITS)
+pub fn visible_message_ids(events: &[Event], me: &str, short: bool) -> Vec<String> {
+    transcript_parts(events, me, &cloud_limits(short))
         .1
         .into_iter()
         .filter(|(event, _)| event.kind == "message" && event.sender != me)
@@ -1397,7 +1602,7 @@ pub fn visible_message_ids(events: &[Event], me: &str) -> Vec<String> {
 /// The transcript as text, newest last, with older turns condensed once the safety threshold is
 /// crossed. The latest window remains verbatim so current code, requests and corrections retain
 /// their exact wording.
-pub(crate) fn claude_chat_transcript(events: &[Event], me: &str) -> String {
+pub(crate) fn claude_chat_transcript(events: &[Event], me: &str, short: bool) -> String {
     // Both recent messages and the history digest use the receipt text.
     let mut sanitized = None;
     for (index, event) in events.iter().enumerate() {
@@ -1406,24 +1611,36 @@ pub(crate) fn claude_chat_transcript(events: &[Event], me: &str) -> String {
             sanitized[index].text.replace_range(hint, "");
         }
     }
-    transcript(sanitized.as_deref().unwrap_or(events), me)
+    transcript(sanitized.as_deref().unwrap_or(events), me, short)
 }
 
-pub fn transcript(events: &[Event], me: &str) -> String {
-    transcript_within(events, me, &CLOUD_LIMITS, None)
+/// With `short`, a long conversation is given as `SHORT_TOTAL` says.
+pub fn transcript(events: &[Event], me: &str, short: bool) -> String {
+    transcript_within(events, me, &cloud_limits(short), None)
+}
+
+/// The older messages an AI asked for with `RECALL:`. Empty when it was given the whole
+/// conversation, or asked for nothing.
+pub fn recalled(events: &[Event], me: &str, transcript: &str, reply: &str) -> String {
+    let asked = crate::recall::asked(reply);
+    if asked.is_empty() || !transcript.contains(DIGEST) {
+        return String::new();
+    }
+    let older: Vec<&Event> = events[..stepped_start(events, me)].iter().collect();
+    crate::recall::find(&older, &asked, named)
 }
 
 /// The bounded cloud transcript for a non-Chat CLI with native tools. Long individual messages
 /// are saved under this conversation's files directory so their omitted middles remain available
 /// to the agent from the prompt itself without exposing another conversation's offloads.
-pub fn cli_transcript(events: &[Event], me: &str, data: &Path) -> String {
+pub fn cli_transcript(events: &[Event], me: &str, data: &Path, short: bool) -> String {
     let limits = Limits {
         per_message: Some((
             MAX_CLOUD_MESSAGE_CHARS,
             MAX_CLOUD_LATEST_HUMAN_CHARS,
             LongMessage::NativeTools(data),
         )),
-        ..CLOUD_LIMITS
+        ..cloud_limits(short)
     };
     transcript_within(events, me, &limits, None)
 }
@@ -1448,9 +1665,20 @@ fn transcript_within(events: &[Event], me: &str, limits: &Limits, handoff: Optio
             let _ = crate::store::write_atomic(path, checkpoint.as_bytes());
         }
         out.push_str(&digest);
+        if limits.stepped {
+            out.push_str("\n\nTo read any of these older messages in full, reply with only a line `RECALL: <a few words it holds>`. You are asked \
+again at once with what was found; nobody sees that reply. Do this instead of guessing at a detail, or asking the human for what they already said.");
+        }
         out.push_str("\n\nRECENT MESSAGES\n\n");
     }
+    let condensed = |event: &Event| older.iter().any(|(old, _)| old.id == event.id);
+    let request = latest_request(events).map(|index| &events[index]).filter(|event| limits.stepped && condensed(event));
     out.push_str(&parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n"));
+    // Work can go on for hours after the message that asked for it.
+    if let Some(event) = request {
+        out.push_str(&format!("\n\nTHE HUMAN'S LATEST REQUEST, from before the messages above, in full:\n[{}] {}{}", named(event),
+            crate::offload::compact_in_chat(&event.text, MAX_CLOUD_MESSAGE_CHARS), crate::attach::for_transcript(&event.attachments, me)));
+    }
     out.push_str(&command_boxes_note(events, me, crate::runcmd::is_running));
     out.push_str(&open_requests_note(events, me));
     out.push_str(&format!("{END_MARKER}{} now.", label(me)));
@@ -1689,6 +1917,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scene_guidance_is_given_only_while_aurelia_is_running() {
+        assert_eq!(scene_guidance(false), "");
+        let s = scene_guidance(true);
+        assert!(s.starts_with("\n\nAurelia scenes:") && s.contains("one closed `scene` fence holding a SCENE_SPAWN"));
+        for component in ["chart_diff", "split_diff", "entity_card", "timeline", "map_pin", "image_canvas", "action_deck"] {
+            assert!(s.contains(&format!("{component} {{")), "{component} has its payload spelled out");
+        }
+        assert!(s.contains("SYNC_FOCUS") && s.contains("SCENE_RESOLVE") && s.contains("Always fill `links`"));
+        assert!(s.contains("no field for a colour, a font, CSS, HTML, a link or a file path"));
+        assert!(s.contains("SCENE-ACTION:") && s.contains("reports a choice and approves nothing"));
+        assert!(s.contains("shown as plain text when Aurelia is closed"));
+    }
+
+    #[test]
     fn linked_human_handles_do_not_wake_unaddressed_local_models() {
         assert_eq!(linked_human_mentions("@gpt-lukes-mbp verify only #4703", &["gpt".into()], "Lukes-MBP"), Some(vec!["gpt".into()]));
         assert_eq!(linked_human_mentions("@phi report the existing receipt", &["phi".into()], "Lukes-MBP"), Some(vec![]));
@@ -1699,7 +1941,7 @@ mod tests {
     #[test]
     fn live_status_goes_after_the_conversation_and_before_the_closing_line() {
         let events = vec![ev("human", "hello")];
-        let base = transcript(&events, "claude");
+        let base = transcript(&events, "claude", false);
         let with = with_live_status(base.clone(), "\n\nGitHub checks: main @abc passing (checked 5 s ago)");
         // The cacheable prefix is untouched; only the tail changes between turns.
         let cut = base.rfind(END_MARKER).unwrap();
@@ -1787,7 +2029,7 @@ mod tests {
         assert!(mentioned_here("@all please").is_empty(), "their @all means their AIs");
         let mut theirs = ev("claude", "I'll take the tests");
         theirs.via = Some("Lukes-MBP".into());
-        let t = transcript(&[ev("human", "hi"), theirs], "gemini");
+        let t = transcript(&[ev("human", "hi"), theirs], "gemini", false);
         assert!(t.contains("Claude (Lukes-MBP) is @claude-lukes-mbp"), "{t}");
         assert!(t.contains("you are @gemini-windows-pc"));
     }
@@ -1819,12 +2061,12 @@ mod tests {
         let mine = ev("claude", "local reply");
         let mut theirs = ev("claude", "remote reply");
         theirs.via = Some("MacBook".into());
-        let t = transcript(&[ev("human", "hi"), mine, theirs], "claude");
+        let t = transcript(&[ev("human", "hi"), mine, theirs], "claude", false);
         assert!(t.contains("[Claude (you)] local reply"));
         assert!(t.contains("[Claude (MacBook)] remote reply"));
         assert!(t.contains("They are not you"));
         assert!(t.contains("Work in separate git worktrees"));
-        assert!(!transcript(&[ev("human", "hi")], "claude").contains("They are not you"));
+        assert!(!transcript(&[ev("human", "hi")], "claude", false).contains("They are not you"));
     }
 
     #[test]
@@ -1864,6 +2106,30 @@ mod tests {
         assert!(note.find("command-04").unwrap() < note.find("command-11").unwrap());
     }
 
+    /// An ordinary request carries about half the instructions; the rules that protect the human
+    /// are in both, and with every guide asked for nothing is missing.
+    #[test]
+    fn features_are_explained_only_when_the_conversation_calls_for_them() {
+        let members = vec!["gpt".to_string(), "claude".to_string()];
+        let said = |text: &str| Guides::for_conversation(&[crate::guides::tests::said("human", text)]);
+        for access in [Access::Chat, Access::Read, Access::Edit, Access::Own, Access::Unrestricted] {
+            let workspace = (access != Access::Chat).then_some("/tmp/project");
+            let ctx = Context { members: &members, workspace, access, memory: None, project_notes: None, read_attachments: false };
+            let full = system("claude", 1, 1, &ctx);
+            let plain = system_with("claude", 1, 1, &ctx, &said("Fix the off-by-one error in the pager"));
+            println!("SIZE {access:?}: {} of {}", plain.len(), full.len());
+            assert!(plain.len() * 100 < full.len() * 65, "{access:?}: {} of {}", plain.len(), full.len());
+            for rule in ["REQUEST:", "[HUMAN_ONLY]", "never save passwords, keys or other secrets", "Do not retry that action", "REMEMBER:", "WAIT: ci", "Put slow commands"] {
+                assert!(plain.contains(rule), "{access:?} lost {rule}");
+            }
+            assert_eq!(plain.contains("needs one exact request first"), full.contains("needs one exact request first"), "the install rule always stands");
+            assert!(plain.contains("GUIDE: <name>") && !full.contains("GUIDE:"));
+            let cards = system_with("claude", 1, 1, &ctx, &said("Chart the last ten builds"));
+            assert!(cards.contains("`widget` fence") && cards.contains("GUIDE: 3d") && !cards.contains("lathe"));
+            assert!(system_with("claude", 1, 1, &ctx, &said("Make a 3D horse")).contains("lathe"));
+        }
+    }
+
     #[test]
     fn system_prompt_includes_working_rules_and_command_box_guidance() {
         let members = vec!["claude".to_string(), "gemini".to_string()];
@@ -1886,6 +2152,7 @@ mod tests {
         assert!(s.contains("no scripts") && s.contains("previews it only after the human clicks Preview"));
         assert!(s.contains("Status boxes:") && s.contains("one closed `status` fence") && s.contains("leave out a percentage or a time you do not know"));
         assert!(s.contains("Widgets:") && s.contains("one closed `widget` fence") && s.contains("WIDGET-ACTION:") && s.contains("not permission to skip a REQUEST"));
+        assert!(s.contains("up to 400 parts") && s.contains("Up to 12 animations") && s.contains("Up to 16 sounds of up to 4 layers") && s.contains("Music loops, up to 6 tracks"));
         assert!(s.contains("Project Workspace:") && s.contains("WORKSPACE: open <project-relative path>"));
         assert!(s.contains("Live data in a window you make:") && s.contains("parent.postMessage({ consilium: 1"));
         assert!(s.contains("WORKSPACE: close <project-relative path>")
@@ -1988,7 +2255,7 @@ mod tests {
 
     #[test]
     fn transcript_tags_authors_and_marks_own_messages() {
-        let t = transcript(&[ev("human", "hi"), ev("gpt", "hello"), ev("claude", "hey")], "claude");
+        let t = transcript(&[ev("human", "hi"), ev("gpt", "hello"), ev("claude", "hey")], "claude", false);
         assert!(t.contains("[Human] hi"));
         assert!(t.contains("[ChatGPT] hello"));
         assert!(t.contains("[Claude (you)] hey"));
@@ -2013,7 +2280,7 @@ mod tests {
             recent.clone(),
             recent.clone(),
         ];
-        let prompt = transcript(&events, "gpt");
+        let prompt = transcript(&events, "gpt", false);
         assert_eq!(prompt.matches("output shortened in this prompt").count(), 1);
         assert!(prompt.contains("(command ref older#0)"));
         assert!(prompt.contains(&failed.text));
@@ -2052,11 +2319,11 @@ mod tests {
         }
         events.push(report(1, "recent", r"C:\recent.log", r"C:\offload\recent.txt", lookalike));
 
-        let ordinary = transcript(&events, "claude");
+        let ordinary = transcript(&events, "claude", false);
         assert!(ordinary.contains(r"C:\offload\old.txt"));
         assert!(ordinary.contains(r"C:\offload\recent.txt"));
 
-        let chat = claude_chat_transcript(&events, "claude");
+        let chat = claude_chat_transcript(&events, "claude", false);
         let (_, sections) = chat.split_once("EARLIER CONVERSATION DIGEST").unwrap();
         let (older, recent) = sections.split_once("RECENT MESSAGES").unwrap();
         assert!(older.contains(r"the full output is in C:\old.log"));
@@ -2065,7 +2332,7 @@ mod tests {
         assert!(recent.contains("characters left out) \u{2026}"));
         assert!(recent.contains("(command ref recent#0)"));
         assert!(!chat.contains(r"C:\offload\"));
-        assert_eq!(transcript(&events, "claude"), ordinary);
+        assert_eq!(transcript(&events, "claude", false), ordinary);
     }
 
     #[test]
@@ -2080,10 +2347,149 @@ mod tests {
              {head}\u{2026} (42 characters left out; the full output is in C:\\offload\\old.txt) \u{2026}\n\
              {tail}{COMMAND_OUTPUT_CLOSE}(command ref old#0)"
         ));
-        let chat = claude_chat_transcript(&[event], "claude");
+        let chat = claude_chat_transcript(&[event], "claude", false);
         assert!(!chat.contains(r"C:\offload\old.txt"));
         assert!(chat.contains(lookalike));
         assert!(chat.contains("42 characters left out)"));
+    }
+
+    /// A council at work for a long time: a request, answers, commands and their output.
+    fn long_work(messages: usize) -> Vec<Event> {
+        (0..messages).map(|i| {
+            let (who, text) = match i % 8 {
+                0 if i % 40 == 0 => ("human", format!("Please also handle case {i} of the importer.")),
+                2 | 5 => ("human", format!("Ran command from GPT's message (exit 0, succeeded, 1.0 s):\n```text\n{}\n```\n(command ref m{}#0)", "ok line\n".repeat(220), i - 1)),
+                1 | 4 | 6 => ("gpt", format!("Step {i}. {}", "I changed the parser and ran its tests. ".repeat(30))),
+                _ => ("claude", format!("Step {i}. {}", "I read the change and it holds for the old files too. ".repeat(25))),
+            };
+            let mut event = ev(who, &text);
+            event.id = format!("m{i}");
+            event.seq = i as u64 + 1;
+            event
+        }).collect()
+    }
+
+    #[test]
+    fn the_shorter_history_moves_in_steps_and_costs_less() {
+        let events = long_work(600);
+        let shared = |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+        let mut measured = Vec::new();
+        for short in [false, true] {
+            let (mut size, mut same, mut before, mut asked) = (0, 0, String::new(), 0);
+            for end in (300..600).filter(|end| events[*end].sender == "claude") {
+                let now = transcript(&events[..end], "claude", short);
+                if !before.is_empty() {
+                    size += now.len();
+                    same += shared(&before, &now);
+                    asked += 1;
+                }
+                before = now;
+            }
+            measured.push((size / asked, same / asked));
+        }
+        println!("bytes a request, and how many of them start as the request before did: whole {:?}, shorter {:?}", measured[0], measured[1]);
+        let (whole, shorter) = (measured[0], measured[1]);
+        assert!(shorter.0 * 2 < whole.0, "{measured:?}");
+        assert!(shorter.1 * 2 > shorter.0, "most of a request is what the last one began with: {measured:?}");
+    }
+
+    /// A local model at one job in a conversation that is already long: a command, its output, on.
+    fn local_work(messages: usize) -> Vec<Event> {
+        let mut events = long_work(80);
+        events.push(ev("human", "@qwen fix the importer so that empty lines are skipped, then run its tests."));
+        for i in 0..messages {
+            events.push(if i % 2 == 0 {
+                ev("qwen", &format!("Reading the next part, {i}.\n```bash\nsed -n '{i},+40p' src/importer.rs\n```"))
+            } else {
+                ev("human", &format!("Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\n{}\n```\n(command ref q{i}#0)", format!("line {i} of the importer\n").repeat(20 + i * 7 % 50)))
+            });
+        }
+        for (i, event) in events.iter_mut().enumerate() {
+            event.id = format!("m{i}");
+            event.seq = i as u64 + 1;
+        }
+        events
+    }
+
+    #[test]
+    fn steps_never_hide_from_a_local_model_what_it_has_not_answered() {
+        let mut events = local_work(40);
+        // Others wrote while it was busy: more than one step, less than its window.
+        for i in 0..14 {
+            events.push(ev("claude", &format!("Unread {i}. {}", "x".repeat(1_200))));
+            let text = local_transcript(&events, "qwen", None, None, Some(32_768), "");
+            assert!((0..=i).all(|n| text.contains(&format!("Unread {n}. x"))), "{i}");
+        }
+    }
+
+    #[test]
+    fn a_local_model_does_not_read_the_same_history_again_at_every_step() {
+        let events = local_work(80);
+        let shared = |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+        for window in [8_192, 16_384, 32_768] {
+            let (mut size, mut same, mut asked, mut before) = (0, 0, 0, String::new());
+            for end in (82..events.len()).step_by(2) {
+                let now = local_transcript(&events[..end], "qwen", None, None, Some(window), &"s".repeat(6_000));
+                // It fits the window beside the instructions, with the newest output in full.
+                assert!(now.chars().count() + 6_000 <= window * 3 + 1_000, "{}", now.chars().count());
+                assert!(now.contains(&events[end - 1].text));
+                if !before.is_empty() {
+                    (size, same, asked) = (size + now.len(), same + shared(&before, &now), asked + 1);
+                }
+                before = now;
+            }
+            println!("window {window}: {} bytes a request, {} of them start as the request before did", size / asked, same / asked);
+            assert!(same * 2 > size, "most of a request is what the last one began with");
+        }
+    }
+
+    #[test]
+    fn the_shorter_history_never_hides_what_an_ai_has_not_answered_or_what_was_asked() {
+        let mut events = long_work(300);
+        // The human asked once, long ago, and has only clicked since.
+        for event in events.iter_mut().filter(|event| event.sender == "human" && !event.text.starts_with("Ran command")) {
+            event.sender = "gpt".into();
+        }
+        events[10] = Event { id: "ask".into(), seq: 11, ..ev("human", &format!("Rebuild the importer. {} Keep the old file format.", "Read all of this. ".repeat(60))) };
+        let text = transcript(&events, "claude", true);
+        assert!(text.contains("THE HUMAN'S LATEST REQUEST, from before") && text.contains("Keep the old file format."));
+        assert!(text.contains("RECALL: <a few words it holds>"));
+        assert!(!transcript(&events, "claude", false).contains("RECALL:"));
+
+        // An AI that was away for 60,000 characters still reads each of them.
+        for (i, event) in events.iter_mut().enumerate().skip(255) {
+            event.sender = "gpt".into();
+            event.text = format!("Unread {i}. {}", "x".repeat(1_200));
+        }
+        let own = events.iter().rposition(|event| event.sender == "claude").unwrap();
+        let text = transcript(&events, "claude", true);
+        assert!((own + 1..events.len()).all(|i| text.contains(&events[i].text)));
+        let seen = visible_message_ids(&events, "claude", true);
+        assert!((own + 1..events.len()).all(|i| seen.contains(&events[i].id)));
+        // Another AI that answered just now gets the short form.
+        assert!(transcript(&events, "gpt", true).len() < text.len());
+    }
+
+    #[test]
+    fn an_older_message_comes_back_when_an_ai_asks() {
+        let mut events = long_work(300);
+        events[3] = Event { id: "port".into(), seq: 4, ..ev("human", &format!("{} The server must listen on port 8791.", "Background. ".repeat(80))) };
+        let text = transcript(&events, "claude", true);
+        assert!(!text.contains("8791"));
+        assert!(recalled(&events, "claude", &text, "RECALL: server listen port").contains("The server must listen on port 8791."));
+        assert_eq!(recalled(&events, "claude", &text, "The port is not known."), "");
+        let start = &events[..20];
+        assert_eq!(recalled(start, "claude", &transcript(start, "claude", true), "RECALL: server port"), "", "a short conversation is there in full");
+    }
+
+    /// Every cut of the log gives the same first message in full until the next step.
+    #[test]
+    fn the_line_only_moves_forward_and_seldom() {
+        let events = long_work(600);
+        let starts: Vec<usize> = (1..=600).map(|end| stepped_start(&events[..end], "nobody")).collect();
+        assert!(starts.is_sorted());
+        let moves = starts.windows(2).filter(|pair| pair[0] != pair[1]).count();
+        assert!((3..60).contains(&moves), "{moves}");
     }
 
     #[test]
@@ -2104,13 +2510,13 @@ mod tests {
         let mut events = vec![old];
         events.append(&mut middle);
         events.push(latest);
-        let t = transcript(&events, "gpt");
+        let t = transcript(&events, "gpt", false);
         assert!(t.contains("latest"));
         assert!(t.contains("EARLIER CONVERSATION DIGEST"));
         assert!(t.contains("Approved: keep the safe design"));
         assert!(t.contains("RECENT MESSAGES"));
         assert!(t.len() <= MAX_TRANSCRIPT_CHARS + 500);
-        assert_eq!(visible_message_ids(&events, "gpt"), vec!["latest"]);
+        assert_eq!(visible_message_ids(&events, "gpt", false), vec!["latest"]);
     }
 
     #[test]
@@ -2155,7 +2561,7 @@ mod tests {
         let mut events: Vec<Event> = (0..20).map(|_| ev("gpt", &noise)).collect();
         events.insert(0, ev("human", "Approved: preserve this decision"));
         events.push(ev("human", "the current task stays exact"));
-        let t = transcript(&events, "claude");
+        let t = transcript(&events, "claude", false);
         assert!(t.contains("Approved: preserve this decision"));
         assert!(t.contains("the current task stays exact"));
         assert!(t.len() <= MAX_TRANSCRIPT_CHARS + 500);
@@ -2190,7 +2596,7 @@ mod tests {
         assert!(t.contains(&saved.display().to_string()));
         assert_eq!(std::fs::read_dir(&saved).unwrap().count(), 1);
         // Cloud AIs keep the important edges and error lines without replaying the whole log.
-        let cloud = transcript(&events, "claude");
+        let cloud = transcript(&events, "claude", false);
         assert!(cloud.contains("full text remains in the chat"));
         assert!(cloud.contains("error: linker failed"));
         assert!(!cloud.contains(&output));
@@ -2202,7 +2608,7 @@ mod tests {
     fn cloud_prompts_bound_individual_messages_and_give_the_latest_human_more_room() {
         let agent = format!("AGENT START {} AGENT END", "a".repeat(MAX_CLOUD_MESSAGE_CHARS * 2));
         let task = format!("TASK START {} TASK END", "h".repeat(MAX_CLOUD_MESSAGE_CHARS + 2_000));
-        let t = transcript(&[ev("gpt", &agent), ev("human", &task)], "claude");
+        let t = transcript(&[ev("gpt", &agent), ev("human", &task)], "claude", false);
         assert!(t.contains("AGENT START") && t.contains("AGENT END"));
         assert!(t.contains("full text remains in the chat"));
         assert!(t.contains(&task), "the latest human request fits its larger allowance");
@@ -2214,7 +2620,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("consilium-cloud-cli-transcript-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let message = format!("START {} END", "x".repeat(MAX_CLOUD_MESSAGE_CHARS * 2));
-        let t = cli_transcript(&[ev("gpt", &message)], "claude", &data);
+        let t = cli_transcript(&[ev("gpt", &message)], "claude", &data, false);
         assert!(t.contains("with your file or shell tools"));
         assert!(!t.contains("full text remains in the chat"));
         let saved: Vec<_> = std::fs::read_dir(crate::offload::dir(&data)).unwrap().collect();
@@ -2227,7 +2633,7 @@ mod tests {
     fn repeated_consilium_status_notes_are_sent_once() {
         let mut note = ev("consilium", "The task board was updated.");
         note.kind = "system".into();
-        let t = transcript(&[note.clone(), ev("human", "continue"), note], "gpt");
+        let t = transcript(&[note.clone(), ev("human", "continue"), note], "gpt", false);
         assert_eq!(t.matches("The task board was updated.").count(), 1);
         assert!(t.contains("[Human] continue"));
     }
@@ -2393,7 +2799,7 @@ mod tests {
         note.kind = "system".into();
         let mut status = ev("gpt", "ChatGPT had nothing to add.");
         status.kind = "system".into();
-        let t = transcript(&[ev("human", "hi"), note, status], "gpt");
+        let t = transcript(&[ev("human", "hi"), note, status], "gpt", false);
         assert!(t.contains("[Consilium] Claude ran out of usage"));
         assert!(!t.contains("nothing to add"));
     }
@@ -2442,7 +2848,10 @@ mod tests {
             s.contains("If sandbox, network, policy, or access rules deny an action")
                 && s.contains("Do not retry that action, put it in a command box, or delegate it")
         );
-        assert!(!system("gpt", 1, 1, &ctx).contains("round"));
+        // A single answer is told nothing about rounds. The word is looked for whole: the model
+        // widget's "ground" field has the same letters.
+        assert!(discussion_round("gpt", 1, 1, &ctx).is_empty());
+        assert!(!system("gpt", 1, 1, &ctx).contains(" round"));
         let m = members(&["gpt", "claude"]);
         let two = system("gpt", 1, 1, &Context { members: &m, workspace: None, access: Access::Chat, memory: None, project_notes: None, read_attachments: false });
         assert!(two.contains("The other participants are: the Human, and Claude (@claude)."));

@@ -3,11 +3,12 @@
 // so and the change has to go through `npm run update:stage` and Update Now.
 // Usage: npm run update:ui   (Mac, Windows, Linux)
 import { execSync } from "node:child_process";
-import { cpSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fingerprint, pageFingerprint } from "./backend-fingerprint.mjs";
+import { putInPlace } from "./put-in-place.mjs";
 
 const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const ID = "io.github.ag3nt47.consilium";
@@ -48,8 +49,7 @@ const tmp = join(UI, "staged.tmp");
 rmSync(tmp, { recursive: true, force: true });
 cpSync(join(ROOT, "dist"), tmp, { recursive: true });
 writeFileSync(join(tmp, "ui.json"), JSON.stringify({ version, backend, page }));
-rmSync(join(UI, "staged"), { recursive: true, force: true });
-renameSync(tmp, join(UI, "staged"));
+putInPlace(tmp, join(UI, "staged"));
 console.log(
   `Staged screen update ${version}.` +
     (installed ? " Click “Apply Now · instant” in Consilium." : " (Consilium hasn't run this engine yet; it will be offered once it has.)"),

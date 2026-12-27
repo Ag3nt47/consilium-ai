@@ -3,15 +3,20 @@
 //! `engine`, on one shared data folder.
 
 mod agents;
+mod app_harness;
+mod approvals;
 mod agent_roster;
 mod agent_updates;
 mod cli_updates;
+mod api_stream;
 mod apiagent;
 mod attach;
+mod aurelia_scene;
 mod autocontinue;
 mod completion_audit;
 mod computer_control;
 mod azure_speech;
+mod catch_up;
 mod bench;
 mod bluetooth;
 mod build_id;
@@ -21,6 +26,7 @@ mod cloud_review;
 pub mod bridge;
 pub mod cli;
 pub mod escalation;
+mod file_cache;
 mod config;
 mod conversation_cleanup;
 mod customai;
@@ -28,12 +34,14 @@ pub mod auto_power;
 mod council;
 #[cfg(windows)]
 mod crash_guardian;
+mod draft;
 mod engine;
 mod environment_audit;
 mod follow;
 mod link;
 mod lan_notes;
 mod live_turns;
+mod listening;
 mod local_focus;
 mod local_health;
 mod local_scout;
@@ -44,7 +52,21 @@ mod ui_request;
 #[cfg(any(target_os = "macos", test))]
 mod mac_signing;
 mod materials;
+mod mcp;
+mod mcp_client;
+mod guides;
 mod handover_log;
+#[cfg(test)]
+mod hot_path_cost_tests;
+#[cfg(test)]
+mod seam_faults_tests;
+mod local_reply;
+mod local_work_log;
+mod cloud_turn_log;
+mod meaning;
+mod meaning_embed;
+mod meaning_index;
+mod scorecard;
 mod memory;
 mod memory_bank;
 mod scoped_memory;
@@ -57,6 +79,8 @@ mod network_displays;
 mod offload;
 mod offline_update;
 pub mod ollama;
+mod ollama_down;
+mod one_shot;
 pub mod peer_protocol;
 pub mod resources;
 mod peer_sync;
@@ -80,10 +104,15 @@ mod project_workspace;
 pub mod watchdog;
 mod prompt;
 mod reaper;
+mod recall;
 mod restart;
 mod repo;
 mod runcmd;
+mod search;
+mod mission;
+mod saved;
 mod redact;
+mod restore;
 mod resume;
 mod rulebooks;
 mod setup;
@@ -111,6 +140,8 @@ mod runbooks;
 mod toolbox;
 mod transcription;
 mod update;
+mod utf8_pieces;
+mod web_answer;
 #[cfg(unix)]
 mod unix_handoff;
 mod startup_receipt;
@@ -246,6 +277,7 @@ struct Window(AppHandle, Arc<live_turns::LiveTurns>);
 
 impl engine::Ui for Window {
     fn event(&self, e: &Event) {
+        self.1.answered(&e.conversation, &e.sender);
         let _ = self.0.emit(EVENT, e);
         peer_sync::share(e);
         if let Some(state) = self.0.try_state::<AppState>() {
@@ -261,6 +293,11 @@ impl engine::Ui for Window {
         link::note_activity(activity);
         self.1.activity(activity);
         let _ = self.0.emit(ACTIVITY, activity);
+    }
+    /// Only the window is told: linked computers get the finished message.
+    fn draft(&self, draft: &engine::AgentDraft) {
+        self.1.draft(draft);
+        let _ = self.0.emit(DRAFT, draft);
     }
     fn task_board_changed(&self) {
         let _ = self.0.emit(TASK_BOARD_CHANGED, ());
@@ -280,6 +317,7 @@ impl engine::Ui for Window {
 const EVENT: &str = "consilium://event";
 const TURN: &str = "consilium://turn";
 const ACTIVITY: &str = "consilium://activity";
+const DRAFT: &str = "consilium://draft";
 const TASK_BOARD_CHANGED: &str = "consilium://task-board-changed";
 
 /// Every known AI with its install and sign-in state, council membership and access level.
@@ -678,6 +716,124 @@ fn set_handover_log(state: State<AppState>, on: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_local_work_log(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_work_log(on).map(|_| ())
+}
+
+/// Whether cloud AIs get a long conversation in a shorter form (`prompt`, `recall`).
+#[tauri::command]
+fn set_short_history(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_short_history(on).map(|_| ())
+}
+
+/// Whether features are explained to cloud AIs only when needed (`guides`).
+#[tauri::command]
+fn set_guides_on_demand(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_guides_on_demand(on).map(|_| ())
+}
+
+/// Whether each AI's answer is shown while it is written (`draft`).
+#[tauri::command]
+fn set_live_replies(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_live_replies(on).map(|_| ())
+}
+
+/// Whether local models are asked for replies in a fixed shape (see `local_reply`).
+#[tauri::command]
+fn set_local_shaped_replies(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_local_shaped_replies(on).map(|_| ())
+}
+
+/// "Search by meaning" (see `meaning`): the switch.
+#[tauri::command]
+fn set_meaning_search(meaning: State<Arc<meaning::Meaning>>, on: bool) -> Result<(), String> {
+    meaning.set_on(on)
+}
+
+/// Whether it is on, which model it uses and how far the index is.
+#[tauri::command]
+fn meaning_status(meaning: State<Arc<meaning::Meaning>>) -> meaning::Status {
+    meaning.status()
+}
+
+/// The models on this computer that could be used for it.
+#[tauri::command]
+async fn find_meaning_models(meaning: State<'_, Arc<meaning::Meaning>>) -> Result<Vec<meaning_embed::Found>, String> {
+    meaning.find_models().await
+}
+
+/// Tries a model with a short test text and, when it answers, uses it.
+#[tauri::command]
+async fn choose_meaning_model(meaning: State<'_, Arc<meaning::Meaning>>, server: String, model: String) -> Result<meaning::Status, String> {
+    meaning.choose(&server, &model).await
+}
+
+/// Stops or continues the indexing until Consilium restarts.
+#[tauri::command]
+fn pause_meaning_index(meaning: State<Arc<meaning::Meaning>>, paused: bool) {
+    meaning.pause(paused);
+}
+
+/// Deletes the index and turns the switch off, after the human confirmed it.
+#[tauri::command]
+async fn delete_meaning_index(meaning: State<'_, Arc<meaning::Meaning>>) -> Result<(), String> {
+    let meaning = meaning.inner().clone();
+    meaning.delete().await
+}
+
+/// Messages about what the query is about, nearest first. Nothing with the switch off.
+#[tauri::command]
+async fn search_by_meaning(meaning: State<'_, Arc<meaning::Meaning>>, query: String) -> Result<meaning::Found, String> {
+    let meaning = meaning.inner().clone();
+    meaning.search(&query).await
+}
+
+/// The local work log for the Local AIs window: the newest turns, and whether it is on.
+#[tauri::command]
+async fn read_local_work_log(state: State<'_, AppState>) -> Result<local_work_log::View, String> {
+    let (data, on) = (state.engine.data.clone(), state.engine.config.get().local_work_log);
+    ui_request::blocking(move || Ok(local_work_log::read(&data, on))).await
+}
+
+/// Deletes the local work log, after the human confirmed it in the Local AIs window.
+#[tauri::command]
+async fn clear_local_work_log(state: State<'_, AppState>) -> Result<(), String> {
+    let data = state.engine.data.clone();
+    ui_request::blocking(move || local_work_log::clear(&data)).await
+}
+
+/// The scorecard: what each AI did on this computer since `from`, counted from the records kept
+/// here. `id` is the open conversation, whose project gets counts of its own. The front end
+/// supplies the day's start because Rust has no UI timezone.
+#[tauri::command]
+async fn read_scorecard(state: State<'_, AppState>, id: Option<String>, from: u64) -> Result<scorecard::Report, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(scorecard::build(&engine.store, &engine.data, &engine.config.get(), id.as_deref(), from))).await
+}
+
+#[tauri::command]
+fn set_cloud_turn_log(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_cloud_turn_log(on).map(|_| ())
+}
+
+/// Deletes the log of how long cloud AIs took, after the human confirmed it in the scorecard.
+#[tauri::command]
+async fn clear_cloud_turn_log(state: State<'_, AppState>) -> Result<(), String> {
+    let data = state.engine.data.clone();
+    ui_request::blocking(move || cloud_turn_log::clear(&data)).await
+}
+
+/// Opens the folder the local work log is in, in the system's file manager.
+#[tauri::command]
+fn open_local_work_log_folder(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let folder = local_work_log::folder(&state.engine.data);
+    // Nothing may have been logged yet; an empty folder still shows where the log will be.
+    std::fs::create_dir_all(&folder).map_err(|e| format!("couldn't make the log's folder: {e}"))?;
+    app.opener().open_path(folder.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn set_local_mode(state: State<AppState>, mode: String) -> Result<(), String> {
     let mode = local_focus::Mode::parse(&mode).ok_or_else(|| format!("unknown mode: {mode}"))?;
     state.engine.config.set_local_mode(mode).map(|_| ())
@@ -873,6 +1029,58 @@ async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<Conversati
     ui_request::blocking(move || Ok(engine.store.list())).await
 }
 
+/// Messages on this computer that hold every word of `query`, grouped by conversation.
+#[tauri::command]
+async fn search_conversations(state: State<'_, AppState>, query: String) -> Result<search::SearchOutcome, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(search::search(&engine.store, &query))).await
+}
+
+/// This conversation's missions, newest first.
+#[tauri::command]
+async fn missions(state: State<'_, AppState>, id: String) -> Result<Vec<mission::View>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        // A claim that was being checked when Consilium closed is looked at now.
+        if !engine.busy(&id) {
+            engine.review_mission(&id);
+        }
+        mission::list(&engine.data, &id)
+    }).await
+}
+
+#[tauri::command]
+async fn start_mission(state: State<'_, AppState>, id: String, goal: String, done_when: Vec<String>, targets: Vec<String>) -> Result<mission::View, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.start_mission(&id, &goal, &done_when, targets)).await
+}
+
+#[tauri::command]
+async fn stop_mission(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.engine.stop_mission(&id).await
+}
+
+/// Puts back the files one ended mission changed.
+#[tauri::command]
+async fn undo_mission(state: State<'_, AppState>, id: String, mission: String) -> Result<restore::Undone, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || engine.undo_mission(&id, &mission)).await
+}
+
+/// Everything that waits for the person, in every conversation on this computer.
+#[tauri::command]
+async fn waiting_approvals(state: State<'_, AppState>) -> Result<approvals::Waiting, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(approvals::waiting(&engine, store::now_ms()))).await
+}
+
+/// What happened in every conversation after `since` (milliseconds since the epoch).
+#[tauri::command]
+async fn catch_up_since(state: State<'_, AppState>, since: u64) -> Result<catch_up::CatchUp, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || Ok(catch_up::since(&engine, since, store::now_ms()))).await
+}
+
 #[tauri::command]
 fn new_conversation(state: State<AppState>) -> Result<ConversationMeta, String> {
     state.engine.store.create("New conversation")
@@ -904,6 +1112,9 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
         }
         let deleted = engine.store.delete(&id);
         project_workspace::revoke_conversation(&id);
+        if deleted.is_ok() {
+            mission::forget(&engine.data, &id);
+        }
         deleted
     }).await
 }
@@ -1230,8 +1441,9 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
     }
     let mut note = format!("Consilium was updated from {before} to {now} and restarted. {WHATS_NEW}");
     if let Some(ledger) = safety::read_latest_ledger(data) {
-        if !ledger.snapshots.is_empty() {
-            note.push_str(&format!(" Session safety snapshot: {}", safety::describe(data, &ledger)));
+        let text = safety::describe(data, &ledger);
+        if !text.is_empty() {
+            note.push_str(&format!(" Session safety snapshot: {text}"));
         }
     }
     for id in ids {
@@ -1241,8 +1453,8 @@ fn announce_update(engine: &Engine, data: &std::path::Path) {
 
 /// A newer build staged by `scripts/stage-update.sh`, if any; the window offers Update Now for it.
 #[tauri::command]
-fn update_available() -> Option<update::Staged> {
-    data_dir().and_then(|d| update::staged(&d))
+async fn update_available() -> Result<Option<update::Staged>, String> {
+    ui_request::blocking(|| Ok(data_dir().and_then(|d| update::staged(&d)))).await
 }
 
 /// Live state for the sidebar emblem while an installer downloads from GitHub.
@@ -1288,7 +1500,7 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
     let staged = update::staged(&data).ok_or("no newer build is staged")?;
 
     // Save a snapshot of each project's uncommitted work before closing the app
-    let snapshots = safety::snapshot_all(&data, engine, &staged.version);
+    let snapshot = safety::snapshot_all(&data, engine, &staged.version);
 
     let mut note = format!(
         "Update Now: Consilium is installing {} and restarting in a few seconds. Hold here: work in \
@@ -1296,10 +1508,8 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
          continue from `git status` and `git diff` when you come back.",
         staged.version
     );
-    if !snapshots.is_empty() {
-        if let Some(ledger) = safety::read_latest_ledger(&data) {
-            note.push_str(&format!(" Safety snapshot: {}", safety::describe(&data, &ledger)));
-        }
+    if !snapshot.is_empty() {
+        note.push_str(&format!(" Safety snapshot: {snapshot}"));
     }
     // Start the installer first: if it can't run, nobody is told to stop for an update that won't come.
     let build = update::staged_build(&data);
@@ -1491,8 +1701,8 @@ fn release_check_requested() -> bool {
 
 /// Locally built candidates waiting to be published, or already published after reconnection.
 #[tauri::command]
-fn offline_update_status() -> offline_update::Status {
-    data_dir().map(|data| offline_update::status(&data)).unwrap_or_default()
+async fn offline_update_status() -> Result<offline_update::Status, String> {
+    ui_request::blocking(|| Ok(data_dir().map(|data| offline_update::status(&data)).unwrap_or_default())).await
 }
 
 /// Turns automatic install-and-restart on or off (Settings → Updates).
@@ -1526,9 +1736,8 @@ fn session_safety_restore(repo: Option<String>) -> Result<String, String> {
 
 /// A screen-only update staged by `scripts/stage-ui.mjs` for this engine; applies without a restart.
 #[tauri::command]
-fn ui_update_available() -> Option<liveui::StagedUi> {
-    let data = data_dir()?;
-    LIVE.get()?.staged(&data)
+async fn ui_update_available() -> Result<Option<liveui::StagedUi>, String> {
+    ui_request::blocking(|| Ok(data_dir().zip(LIVE.get()).and_then(|(data, live)| live.staged(&data)))).await
 }
 
 /// Makes the staged page live; the window then reloads itself and calls `ui_loaded`.
@@ -1610,6 +1819,7 @@ fn live_turn(state: State<AppState>, id: String) -> Option<live_turns::LiveTurn>
     Some(state.live.get(&id).unwrap_or_else(|| live_turns::LiveTurn {
         turn: TurnState { state: "running".into(), ..TurnState::idle(&id) },
         activities: vec![],
+        drafts: vec![],
     }))
 }
 
@@ -1893,6 +2103,56 @@ fn remove_custom_ai(state: State<'_, AppState>, id: String) -> Result<(), String
 }
 
 /// Probes a local Ollama daemon for installed models via its `/api/tags` endpoint.
+/// What the "Ollama stopped" card should show, for a window that has just opened.
+#[tauri::command]
+fn ollama_down_now() -> Option<ollama_down::Down> {
+    ollama_down::current()
+}
+
+#[tauri::command]
+fn ollama_down_close() {
+    ollama_down::close();
+}
+
+/// Turns the AIs that lost Ollama off and on again. The first one starts it, with the same memory
+/// check as Turn On; the others share it. Gives the reason for each that did not come back.
+#[tauri::command]
+async fn ollama_down_restart(state: State<'_, AppState>, conversation: Option<String>) -> Result<Vec<String>, String> {
+    let (mut still_off, mut reasons) = (Vec::new(), Vec::new());
+    for ai in ollama_down::begin() {
+        let id = ai.id.clone();
+        if localpower::is_on(&id) {
+            let _ = tauri::async_runtime::spawn_blocking(move || localpower::turn_off(&id)).await;
+        }
+        match power_on_local(&state, &ai.id, false, true, conversation.as_deref()).await {
+            Ok(report) if report.state == "on" => {}
+            Ok(report) => { reasons.push(report.detail); still_off.push(ai); }
+            Err(why) => { reasons.push(why); still_off.push(ai); }
+        }
+    }
+    ollama_down::finish(still_off);
+    Ok(reasons)
+}
+
+/// Leaves the AIs that lost Ollama off until the person turns them on.
+#[tauri::command]
+async fn ollama_down_keep_off(state: State<'_, AppState>, conversation: Option<String>) -> Result<(), String> {
+    let ais = ollama_down::begin();
+    let ids: Vec<String> = ais.iter().map(|ai| ai.id.clone()).collect();
+    let _ = tauri::async_runtime::spawn_blocking(move || for id in &ids { localpower::turn_off(id); }).await;
+    ollama_down::finish(Vec::new());
+    if !ais.is_empty() {
+        let names: Vec<&str> = ais.iter().map(|ai| ai.name.as_str()).collect();
+        note_local_power(&state, conversation.as_deref(), &format!("Ollama has stopped. You chose to keep {} off until you turn it on again.", names.join(" and ")));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn ollama_down_diagnose(state: State<'_, AppState>) -> Result<ollama_down::Diagnosis, String> {
+    ollama_down::diagnose(&state.engine.data).await
+}
+
 #[tauri::command]
 async fn probe_ollama(base_url: Option<String>) -> Result<Vec<ollama::OllamaTagModel>, String> {
     ollama::list_models(base_url.as_deref()).await
@@ -2052,6 +2312,13 @@ async fn run_edited_command(
     run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true).await.map(Some)
 }
 
+/// Where Aurelia's scene bus is and the token to greet it with, when Aurelia is running on
+/// this computer (aurelia_scene.rs). The window connects to it to hand over `scene` fences.
+#[tauri::command]
+fn aurelia_scene_bus() -> Option<aurelia_scene::SceneBus> {
+    aurelia_scene::read_bus()
+}
+
 /// Which command boxes are running on this computer now (`{event_id}#{index}`), whether a Run
 /// click or auto-run started them.
 #[tauri::command]
@@ -2115,6 +2382,12 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
             if held > 0 {
                 let _ = engine.note(&e.conversation, &format!("Auto-run held {held} local command box(es) from {} for review. Run them only after reviewing the action.", prompt::label(&e.sender)));
             }
+        }
+        // This is the one setting under which every command box of a message runs unasked (a
+        // cloud AI the person added, in a chat with Auto-run on), so a tool call does too. A
+        // local model's risky boxes wait even here, and so do all of its tool calls.
+        if !local {
+            mcp::run_unasked(engine.clone(), e);
         }
         run_in_turn(engine, e, all);
         return;
@@ -2557,7 +2830,7 @@ fn messaging_config() -> Result<bridge::SetupView, String> {
 #[tauri::command]
 fn messaging_save(change: bridge::SetupChange) -> Result<bridge::SetupView, String> {
     let path = bridge::config_path(None);
-    let current = bridge::BridgeConfig::load(&path).unwrap_or_default();
+    let current: bridge::BridgeConfig = saved::read_to_change(&path)?;
     let next = bridge::apply_change(&current, change)?;
     next.save(&path)?;
     Ok(bridge::view(&next, &path))
@@ -2596,9 +2869,11 @@ fn signal_setup_cancel() {
 }
 
 /// Samples host PC CPU and memory pressure (0-100%, green to red).
+/// Reading every process takes tens of milliseconds on a busy computer, and the window asks
+/// every few seconds: it is done off the thread that draws the window.
 #[tauri::command]
-fn system_pressure() -> pressure::SystemPressure {
-    pressure::sample()
+async fn system_pressure() -> Result<pressure::SystemPressure, String> {
+    tokio::task::spawn_blocking(pressure::sample).await.map_err(|error| error.to_string())
 }
 
 /// Reads the cached local System Status process sample without refreshing OS processes.
@@ -3109,6 +3384,10 @@ pub fn run() {
                 tauri::async_runtime::spawn(task);
             });
             let engine = Arc::new(Engine::open(&data, ui, spawn)?);
+            // Which creative and game apps are installed, looked up once in the background.
+            app_harness::warm(&data);
+            // MCP servers the person switched on are started in the background.
+            mcp::warm(&data);
             if let Err(error) = process_policy::initialize(&data) {
                 eprintln!("Executable policy unavailable: {error}");
             }
@@ -3173,6 +3452,10 @@ pub fn run() {
                     }
                 });
             }
+            // Finds messages by topic with a local embedding model. Idle unless it is turned on.
+            let meaning = Arc::new(meaning::Meaning::new(&data, engine.store.clone(), engine.config.clone(), meaning::Manners::real()));
+            tauri::async_runtime::spawn(meaning.clone().run(std::time::Duration::from_secs(20)));
+            app.manage(meaning);
             app.manage(AppState { engine, transcription, live });
             // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
             // (see `hivemind_status`). No link means no file, which readers treat as unknown.
@@ -3241,7 +3524,11 @@ pub fn run() {
                     }
                     let _ = LINK.set(l);
                 }
-                Err(e) => eprintln!("link: {e}"),
+                Err(e) => {
+                    eprintln!("link: {e}");
+                    // Without the reason, which can quote a file that holds keys.
+                    saved::problem(&data.join("link"), "Linked computers are off: what Consilium saved about them could not be read. It was left as it is. Restart Consilium to try again.");
+                }
             }
             peer_sync::init(app.state::<AppState>().engine.clone(), &data.join("link"));
             let deleting = app.state::<AppState>().engine.clone();
@@ -3304,6 +3591,11 @@ pub fn run() {
             stall::start(app.handle().clone(), app.state::<AppState>().engine.clone(), data.clone());
             // Keeps the council's local models (Ollama) loaded, so they answer without a cold start.
             ollama::keep_warm(app.state::<AppState>().engine.config.clone());
+            // Asks what to do when Ollama stops while a local AI needs it.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                ollama_down::run(move |down| { let _ = handle.emit("consilium://ollama", down); }).await;
+            });
             // Turns on the top-ranked local model when every cloud AI is out, and off again after.
             tauri::async_runtime::spawn(engine::local_fallback_loop(app.state::<AppState>().engine.clone()));
             // Starts Gemini's Antigravity for the most recent chat's folder, ready for its first answer.
@@ -3362,6 +3654,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            aurelia_scene_bus,
             inbox_replay_result,
             transcription_status,
             transcription_install_model,
@@ -3428,6 +3721,13 @@ pub fn run() {
             voice_packs::voice_pack_decline,
             voice_packs::voice_pack_set_options,
             list_conversations,
+            search_conversations,
+            waiting_approvals,
+            catch_up_since,
+            missions,
+            start_mission,
+            stop_mission,
+            undo_mission,
             new_conversation,
             load_conversation,
             token_usage_report,
@@ -3438,6 +3738,7 @@ pub fn run() {
             delete_all_conversations,
             export_markdown,
             materials::save_material,
+            materials::save_material_bytes,
             set_voice,
             send_message,
             stop,
@@ -3535,6 +3836,24 @@ pub fn run() {
             set_project_memory,
             set_local_mode,
             set_handover_log,
+            set_local_work_log,
+            set_live_replies,
+            set_guides_on_demand,
+            set_short_history,
+            set_local_shaped_replies,
+            set_meaning_search,
+            meaning_status,
+            find_meaning_models,
+            choose_meaning_model,
+            pause_meaning_index,
+            delete_meaning_index,
+            search_by_meaning,
+            read_local_work_log,
+            clear_local_work_log,
+            open_local_work_log_folder,
+            read_scorecard,
+            set_cloud_turn_log,
+            clear_cloud_turn_log,
             set_auto_install_updates,
             set_auto_update_agent_clis,
             stress_test_link,
@@ -3556,6 +3875,17 @@ pub fn run() {
             module_packages::install_module_package,
             module_packages::remove_module,
             local_tool_inventory,
+            app_harness::app_harness_list,
+            app_harness::app_harness_refresh,
+            app_harness::app_harness_open_folder,
+            mcp::mcp_servers,
+            mcp::mcp_server_save,
+            mcp::mcp_server_remove,
+            mcp::mcp_server_switch,
+            mcp::mcp_show_file,
+            mcp::mcp_call,
+            mcp::run_mcp_call,
+            mcp::deny_mcp_call,
             network_displays_list,
             network_display_add,
             network_display_remove,
@@ -3608,7 +3938,12 @@ pub fn run() {
             local_power_on,
             local_power_off,
             local_power_all_on,
-            local_power_all_off
+            local_power_all_off,
+            ollama_down_now,
+            ollama_down_close,
+            ollama_down_restart,
+            ollama_down_keep_off,
+            ollama_down_diagnose
         ])
         .build(context)
         .expect("error while starting Consilium")
@@ -3623,6 +3958,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Local model servers Consilium started end with it, so they hold no memory.
                 localpower::stop_all();
+                // So do the MCP servers it started.
+                mcp::stop_all();
             }
             let _ = (app, event);
         });

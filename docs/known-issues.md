@@ -37,8 +37,9 @@ library on every start, so it is replaced on update. Add new findings to
   renewed every 4 min). Check with `curl http://127.0.0.1:11434/api/ps`.
 - **"empty reply"** from a local model: reasoning models put `<think>…</think>` in the reply.
   It is stripped (`apiagent.rs` `strip_think`); an empty answer is asked once more.
-- **"connection refused" / Ollama not running.** Consilium runs `ollama serve` itself when the
-  endpoint is this computer and nothing answers, then retries (`start_local_ollama`).
+- **"could not connect to its server" / Ollama not running.** When Ollama stops on this computer
+  while a local AI is on, Consilium shows a card that asks: restart it, keep its AIs off, or
+  troubleshoot (`ollama_down.rs`). It starts nothing by itself. In the terminal, run `ollama serve`.
 - Models on a data drive: set `OLLAMA_MODELS` (this PC: `D:\Ollama\models`) before `ollama pull`.
 - A 7-8B model on a small GPU handles small, well-defined edits; give it focused tasks and point
   it at the runbooks in this library.

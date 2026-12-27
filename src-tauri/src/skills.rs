@@ -189,6 +189,8 @@ fn is_runbook(path: &Path) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
+static INDEXED: crate::file_cache::FileCache<(String, Vec<String>)> = crate::file_cache::FileCache::new();
+
 /// The runbooks in `dir` (`*.md`, by name), each with its summary: the first line of text that
 /// isn't a heading, or the first heading when there is none.
 pub fn index(dir: &Path) -> Vec<Skill> {
@@ -199,8 +201,12 @@ pub fn index(dir: &Path) -> Vec<Skill> {
         .filter(|path| is_runbook(path))
         .filter_map(|path| {
             let name = path.file_stem()?.to_string_lossy().into_owned();
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            Some(Skill { summary: summary(&text), keywords: keywords(&text), name, path })
+            // Every local request lists the runbooks; one is read again only when it changes.
+            let (summary, keywords) = INDEXED.get(&path, |path| {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                (summary(&text), keywords(&text))
+            });
+            Some(Skill { summary, keywords, name, path })
         })
         .collect();
     out.sort_by_key(|s| s.name.to_lowercase());

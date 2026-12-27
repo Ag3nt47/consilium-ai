@@ -83,6 +83,7 @@ export function TaskBoardPanel({
   const [priority, setPriority] = useState<TaskPriority>("normal");
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
   const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
@@ -104,8 +105,10 @@ export function TaskBoardPanel({
     if (!conversation) return;
     let active = true;
     api.tasksGet(conversation).then((snapshot) => {
-      if (active) setBoard(snapshot);
-    }).catch(() => undefined);
+      if (!active) return;
+      setBoard(snapshot);
+      setLoadError("");
+    }).catch((e) => { if (active) setLoadError(`Couldn't read the task list: ${e}`); });
     return () => { active = false; };
   }, [conversation, refresh]);
 
@@ -329,6 +332,7 @@ export function TaskBoardPanel({
           </form>
           <StageTaskPlan key={conversation} conversation={conversation} onStaged={() => setRefresh((value) => value + 1)} />
           {error && <div className="task-error">{error}</div>}
+          {loadError && <div className="task-error">{loadError}</div>}
         </>
       </div>
     </div>

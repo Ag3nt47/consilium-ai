@@ -6,9 +6,9 @@
 //! immutable commit and trusted origin, pushes that commit to a fresh `ai/offline/...` branch, and
 //! opens a PR against main so normal GitHub CI and council review still gate integration.
 
+use crate::one_shot::{self, End};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -347,27 +347,21 @@ async fn output(program: &Path, repo: &Path, args: &[String]) -> Result<String, 
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let result = tokio::time::timeout(COMMAND_LIMIT, command.output())
+        .env("NO_COLOR", "1");
+    let limits = one_shot::Limits { time: COMMAND_LIMIT, keep: one_shot::ANSWER, stop: None };
+    let result = one_shot::run(command, None, limits)
         .await
-        .map_err(|_| format!("{} timed out", program.display()))?
         .map_err(|e| format!("couldn't start {}: {e}", program.display()))?;
-    if result.status.success() {
-        Ok(String::from_utf8_lossy(&result.stdout).trim().to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        let stdout = String::from_utf8_lossy(&result.stdout);
-        Err(bounded(if stderr.trim().is_empty() {
-            &stdout
-        } else {
-            &stderr
-        }))
+    if result.success() {
+        return Ok(result.stdout.text().trim().to_string());
+    }
+    match result.end {
+        End::Exited(_) => {
+            let (stderr, stdout) = (result.stderr.text(), result.stdout.text());
+            Err(bounded(if stderr.trim().is_empty() { &stdout } else { &stderr }))
+        }
+        End::TooMuch => Err(format!("{} printed far too much", program.display())),
+        End::OutOfTime | End::Stopped => Err(format!("{} timed out", program.display())),
     }
 }
 

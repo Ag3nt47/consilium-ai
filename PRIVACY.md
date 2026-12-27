@@ -5,6 +5,7 @@
 ## What stays on your computer
 
 - Your conversations, stored as files in the app's data folder. Delete a conversation in the app to remove it.
+- With **Search by meaning** switched on (it is off unless you turn it on), an index of your messages as numbers, made by a model on this computer. See [docs/SEARCH_BY_MEANING.md](docs/SEARCH_BY_MEANING.md).
 - Your preferences (theme, effects, update checks), stored in the app's local storage.
 
 ## What leaves your computer, and to whom

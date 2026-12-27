@@ -62,8 +62,10 @@ const MAX_TEXT: usize = 64_000;
 const MINUTE_MS: u64 = 60_000;
 /// Most earlier messages sent when a conversation is first shared with linked computers.
 const HISTORY_LIMIT: usize = 200;
-/// Largest total text in one history packet, well under the link's 3 MB line limit.
-const HISTORY_BYTES: usize = 1_500_000;
+/// Largest earlier messages in one history packet, as they are written on the wire. The packet
+/// travels in one peer frame, so this stays under that limit with room for the packet's own
+/// fields. The rest of a long conversation follows page by page (`chat_reconcile`).
+const HISTORY_BYTES: usize = crate::peer_protocol::MAX_FRAME_BYTES - 96 * 1024;
 /// Turns another computer's AIs may start here by addressing AIs here by handle, per human message.
 const MENTION_TURNS: u32 = 3;
 /// How many of this computer's most recent conversations are sent to a newly linked computer.
@@ -124,6 +126,8 @@ struct Mirrors {
     /// the owner; unlike the live echo hint, these receipts survive app restart.
     #[serde(default)]
     chat_pending: HashMap<String, HashSet<String>>,
+    /// Local mirror events with nothing left to deliver: the owner has them, or can never take
+    /// them (`give_up_pending_chat`).
     #[serde(default)]
     chat_confirmed: HashSet<String>,
     /// One-to-one migration receipts for imports predating source event identities.
@@ -277,6 +281,8 @@ pub struct Sync {
     /// Last durable `mirrors.json` bytes. Reconciliation revisits unchanged checkpoints often;
     /// comparing in memory prevents a full rewrite (and Defender scan) for those no-op saves.
     mirror_snapshot: Mutex<Vec<u8>>,
+    /// Why the mirrors could not be read. Until then nothing is filed or saved (`read_mirrors`).
+    unreadable: Option<String>,
     mirrors: Mutex<Mirrors>,
     /// Identity reads serve synchronous UI requests and must not wait for history filing,
     /// attachment work or durable writes performed under `mirrors`.
@@ -737,12 +743,12 @@ type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
         let path = link_dir.join("mirrors.json");
-        let (mirrors, mirror_snapshot) = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(mirrors) => (mirrors, bytes),
-                Err(_) => (Mirrors::default(), Vec::new()),
-            },
-            Err(_) => (Mirrors::default(), Vec::new()),
+        let (mirrors, mirror_snapshot, unreadable) = match read_mirrors(&path) {
+            Ok((mirrors, bytes)) => (mirrors, bytes, None),
+            Err(why) => {
+                crate::saved::problem(&path, &why);
+                (Mirrors::default(), Vec::new(), Some(why))
+            }
         };
         let mirror_origins = mirrors.map.iter().map(|(key, local)| {
             // Even an unreadable legacy origin remains a mirror/tombstone, just as map.values()
@@ -755,6 +761,7 @@ impl Sync {
             lan_notes: crate::lan_notes::Inbox::open(link_dir),
             path,
             mirror_snapshot: Mutex::new(mirror_snapshot),
+            unreadable,
             mirrors: Mutex::new(mirrors),
             mirror_origins: RwLock::new(mirror_origins),
             recent: Mutex::new((HashSet::new(), VecDeque::new())),
@@ -931,6 +938,68 @@ impl Sync {
         Ok(true)
     }
 
+    /// Whether the owning computer can never take `event`. It drops a human reply longer than
+    /// `MAX_TEXT` without a word (`take_reply`), so no copy ever comes back to settle it.
+    fn undeliverable(event: &Event) -> bool {
+        event.sender == "human" && event.kind == "message" && event.text.chars().count() > MAX_TEXT
+    }
+
+    /// Whether `theirs`, from `sender`, is what the owning computer keeps of `mine`, an AI's
+    /// answer written on this computer. The owner files at most `MAX_TEXT` characters of one and
+    /// ends it with a note (`take_contribution`, `capped`), so its copy of a longer answer never
+    /// equals the whole answer kept here. Comparing the two as they stand left the answer waiting
+    /// for good, sent again on every check, and stopped that conversation's checks at it.
+    fn cut_by_owner(mine: &Event, sender: &str, theirs: &str) -> bool {
+        mine.sender != "human" && mine.sender == sender && mine.kind == "message"
+            && mine.via.is_none() && mine.source_event.is_none()
+            && mine.text.chars().count() > MAX_TEXT
+            && reconcile::fingerprint(sender, theirs) == reconcile::fingerprint(sender, &capped(mine.text.clone()))
+    }
+
+    /// Whether a message of `text` from `node`, the computer that keeps its conversation, is left
+    /// out of this copy until that computer's next check brings it whole (`chat_reconcile`).
+    /// Filed cut, as it used to be, the copy never matched the owner's message again: the
+    /// conversation stayed "out of sync", its checks stopped at that message, and a card in it
+    /// lost its end and was shown as text. It is left out only when a check is known to bring it:
+    /// that computer has checked a conversation with this one before, and one page of a check
+    /// can carry the message. Otherwise it is filed cut as before, which is better than not at all.
+    /// A person's own message is always filed at once, cut if it must be: it is what the AIs on
+    /// this computer are woken by, and a check does not wake them.
+    fn left_for_check(mirrors: &Mirrors, node: &str, sender: &str, text: &str) -> bool {
+        let checked = format!("{node}/");
+        sender != "human" && text.chars().count() > MAX_TEXT && capped(text.to_string()) != text
+            && reconcile::page_carries(text)
+            && mirrors.chat_cursors.keys().any(|conversation| conversation.starts_with(&checked))
+    }
+
+    /// Stops waiting for the owner to confirm a reply it can never take, and returns whether one
+    /// was waiting. A version before 0.3.92 stored and queued such a reply; it was then sent
+    /// again on every check and kept its conversation "out of sync" for good. The message stays
+    /// in this copy. It is filed with the confirmed ones, which is what keeps a restart or the
+    /// window showing it again from queuing it once more (`recover_local_pending`,
+    /// `outgoing_prepared`).
+    fn give_up_pending_chat(&self, event: &Event) -> Result<bool, String> {
+        let local = &event.conversation;
+        let mut mirrors = self.mirrors.lock().unwrap();
+        let pending = mirrors.chat_pending.get_mut(local).is_some_and(|events| events.remove(&event.id));
+        let unsent = mirrors.chat_unsent.get_mut(local).is_some_and(|events| events.remove(&event.id));
+        if !pending && !unsent { return Ok(false); }
+        let filed = mirrors.chat_confirmed.insert(event.id.clone());
+        if let Err(error) = self.save(&mirrors) {
+            // Not saved, so still waiting: the next check tries again, and the human is told once.
+            if filed { mirrors.chat_confirmed.remove(&event.id); }
+            if pending { mirrors.chat_pending.entry(local.clone()).or_default().insert(event.id.clone()); }
+            if unsent { mirrors.chat_unsent.entry(local.clone()).or_default().insert(event.id.clone()); }
+            return Err(error);
+        }
+        drop(mirrors);
+        let mut sent = self.sent.lock().unwrap();
+        if let Some(index) = sent.iter().position(|(conversation, body)| conversation == local && body == event.text.trim()) {
+            sent.remove(index);
+        }
+        Ok(true)
+    }
+
     /// A live task uses the same canonical identity as shared chat messages: the owning node
     /// and its conversation id. Local mirror UUIDs are never meaningful on another computer.
     fn progress_origin(&self, conversation: &str) -> Option<(String, String)> {
@@ -986,6 +1055,16 @@ impl Sync {
 
     fn reply_with_trigger(&self, mirror: &str, text: &str, targets: &[String], trigger: Option<&str>) -> Result<(Event, Value), String> {
         let (owner, conversation) = self.origin(mirror).ok_or("this isn't another computer's conversation")?;
+        // The owning computer takes at most `MAX_TEXT` characters from a linked one. A longer
+        // message used to be kept here, shown as sent, dropped there without a word and sent
+        // again on every retry. Say so before anything is stored. A command's receipt
+        // (`trigger`) is of work already done and is always kept.
+        if trigger.is_none() && text.chars().count() > MAX_TEXT {
+            return Err(format!(
+                "This message is too long for a conversation kept on another computer ({} characters; {MAX_TEXT} is the most). Send it in parts, or attach it as a file on that computer.",
+                text.chars().count()
+            ));
+        }
         let event = self.store.append_imported_with_trigger(
             mirror, "human", "message", targets.to_vec(), text, None, None, trigger.map(str::to_string), None,
         )?;
@@ -996,7 +1075,9 @@ impl Sync {
             self.retain_failed_chat(&event);
         }
         self.reconciliation.changed(mirror);
-        self.sent.lock().unwrap().push((mirror.to_string(), text.to_string()));
+        // As stored, not as typed: the store masks secrets, and the owner's copy comes back masked
+        // the same way. The typed text never matched it, and the chat stayed "out of sync".
+        self.sent.lock().unwrap().push((mirror.to_string(), event.text.trim().to_string()));
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
         self.first_time(&event.id);
         let payload = serde_json::to_value(Shared {
@@ -3220,17 +3301,20 @@ impl Sync {
             canonical_source_of(event, &node).map(|source| (event.id.as_str(), source))
         }).collect();
         let mut earlier: Vec<Earlier> = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         for ev in events.iter().rev().filter(|ev| ev.kind == "message" && Some(ev.id.as_str()) != except && !ev.text.trim().is_empty()) {
-            bytes += ev.text.len();
-            if earlier.len() >= HISTORY_LIMIT || bytes > HISTORY_BYTES {
-                break;
-            }
-            earlier.push(Earlier {
+            let item = Earlier {
                 id: ev.id.clone(), sender: ev.sender.clone(), to: ev.to.clone(), text: ev.text.clone(), via: ev.via.clone(),
                 source_event: sources.get(ev.id.as_str()).cloned(),
                 routing: ChatRouting::outgoing(ev, |trigger| sources.get(trigger).cloned()),
-            });
+            };
+            // Counted as sent: a line break or a quote is two bytes on the wire, and each
+            // message carries its ids and routing as well as its text.
+            bytes = bytes.saturating_add(serde_json::to_vec(&item).map_or(usize::MAX, |json| json.len() + 1));
+            if earlier.len() >= HISTORY_LIMIT || bytes > HISTORY_BYTES {
+                break;
+            }
+            earlier.push(item);
         }
         if earlier.is_empty() {
             return None;
@@ -3360,6 +3444,7 @@ impl Sync {
     /// Files a received chat packet in its mirror conversation. Returns the new event, if any.
     /// `computer` is the sending computer's name.
     pub fn file(&self, packet: &PeerPacket, computer: &str) -> Result<Option<Event>, String> {
+        if let Some(why) = &self.unreadable { return Err(why.clone()); }
         if packet.kind != PacketKind::Chat {
             return Ok(None);
         }
@@ -3586,6 +3671,17 @@ impl Sync {
                 return Ok(None);
             }
         }
+        // Too long to file whole from a live packet: nothing is filed, and nothing is recorded as
+        // seen, so the owner's next check adds the whole message (`left_for_check`). Until then
+        // this copy is behind and says so. One with files is filed cut as before: a check that
+        // could not send its files again would never bring it.
+        if shared.attachments.is_empty() && shared.attachments_omitted == 0
+            && Self::left_for_check(&m, &packet.node_id, &shared.sender, &shared.text)
+        {
+            drop(m);
+            self.reconciliation.changed(&local);
+            return Ok(None);
+        }
         let via = shown_via(&shared.sender, &shared.via, computer);
         let mut text = shared.text.clone();
         if shared.attachments_omitted > 0 {
@@ -3657,7 +3753,12 @@ impl Sync {
         let _receiving = self.reconciliation.receiving.lock().unwrap();
         let mut sources = HashMap::new();
         let mut legacy = HashSet::new();
+        // Long messages written here, by the identity the owner files them under (`cut_by_owner`).
+        let mut long = HashMap::new();
         for event in self.store.load_including_retracted(local)? {
+            if event.text.len() > MAX_TEXT && event.via.is_none() && event.source_event.is_none() {
+                long.insert(format!("ev:{me}/{}", event.id), event.clone());
+            }
             if let Some(source) = event.source_event {
                 sources.insert(source, event.id);
             } else {
@@ -3665,9 +3766,13 @@ impl Sync {
             }
         }
         let mut last = None;
+        // Whether a message was left for the owner's next check to bring whole (`left_for_check`).
+        let mut behind = false;
         for item in earlier.into_iter().take(HISTORY_LIMIT) {
             let seen = format!("ev:{node}/{}", item.id);
             let source = item.source_event.filter(|source| source_parts(source).is_some()).unwrap_or_else(|| seen.clone());
+            let left = item.text.chars().count() > MAX_TEXT
+                && Self::left_for_check(&self.mirrors.lock().unwrap(), node, &item.sender, &item.text);
             let text = capped(item.text);
             if !peer_sender(&item.sender) || {
                 let mirrors = self.mirrors.lock().unwrap();
@@ -3680,6 +3785,17 @@ impl Sync {
                 continue;
             }
             if legacy.contains(&(item.sender.clone(), crate::redact::scrub(&text))) {
+                continue;
+            }
+            // The owner's cut copy of an AI's answer written here. The answer is already in this
+            // copy, whole. It used to be refused as a changed message, and the messages after it
+            // in the packet were never filed. The owner's next check settles it (`chat_reconcile`).
+            if long.get(&source).is_some_and(|mine| Self::cut_by_owner(mine, &item.sender, &text)) {
+                continue;
+            }
+            // Not filed cut and not recorded as seen: the messages after it are still filed.
+            if left {
+                behind = true;
                 continue;
             }
             let via = shown_via(&item.sender, &item.via, computer);
@@ -3700,6 +3816,11 @@ impl Sync {
             mirrors.filed.insert(source);
         }
         self.save(&self.mirrors.lock().unwrap())?;
+        // This copy is behind until that check, and says so.
+        if behind {
+            drop(_receiving);
+            self.reconciliation.changed(local);
+        }
         Ok(last)
     }
 
@@ -3763,14 +3884,31 @@ impl Sync {
         Ok(false)
     }
     fn save(&self, m: &Mirrors) -> Result<(), String> {
+        if let Some(why) = &self.unreadable { return Err(why.clone()); }
         let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
         let mut snapshot = self.mirror_snapshot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if *snapshot == bytes { return Ok(()); }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-        crate::store::replace_file(&tmp, &self.path).map_err(|e| e.to_string())?;
+        crate::store::write_atomic(&self.path, &bytes).map_err(|e| e.to_string())?;
         *snapshot = bytes;
         Ok(())
+    }
+}
+
+/// The record of which conversation here belongs to which one on a linked computer. Starting it
+/// anew would file every shared conversation a second time, so when it cannot be read nothing is
+/// filed or saved, and the person is told why.
+fn read_mirrors(path: &Path) -> Result<(Mirrors, Vec<u8>), String> {
+    let mut tries = 0;
+    loop {
+        let failed = |why: &str| format!("Sync with linked computers is paused: {} {why} It was left as it is. Restart Consilium to try again.", path.display());
+        match std::fs::read(path) {
+            Ok(bytes) => return serde_json::from_slice(&bytes).map(|mirrors| (mirrors, bytes))
+                .map_err(|_| failed("is damaged, or was saved by a later version.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Mirrors::default(), Vec::new())),
+            // Another program can hold the file for a moment, a virus scanner for one.
+            Err(_) if tries < 10 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(50)); }
+            Err(error) => return Err(failed(&format!("could not be read ({}).", error.kind()))),
+        }
     }
 }
 
@@ -4697,6 +4835,13 @@ pub fn receive(packet: &PeerPacket) -> Result<Option<Event>, String> {
     let Some((sync, link)) = SYNC.get().zip(crate::link_handle()) else { return Ok(None) };
     wait_for_replay();
     let result = file_received(sync, link, packet);
+    if let Err(error) = &result {
+        eprintln!("[consilium] not filed ({}): {error}", packet.id);
+        // Told once in a run and without the reason, which can quote what was sent.
+        if packet.kind == PacketKind::Chat && !is_pair_bound_control(packet) && sync.unreadable.is_none() {
+            crate::saved::problem(&sync.path, "A message from a linked computer could not be added to its conversation. It is kept, and tried again when Consilium next starts.");
+        }
+    }
     // Retry failed durable cleanup and review revocation writes. Invalid/stale controls are
     // terminal; ordinary chat and renewable review intents keep their existing replay behavior.
     if crate::conversation_cleanup::is_control(packet) || (packet.kind == PacketKind::Chat
@@ -4764,6 +4909,10 @@ fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool
     safe_agent && safe_model
         && matches!(capability.runner.as_str(), "ollama" | "lm-studio" | "openai-compatible")
 }
+
+#[cfg(test)]
+#[path = "peer_sync_save_cost_tests.rs"]
+mod save_cost_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4884,6 +5033,18 @@ mod tests {
         assert!(workspace_relative("folder/notes.md").is_some());
     }
 
+    /// Makes every save of `path` fail, on any system, until the returned function is called: a
+    /// file cannot take a folder's place.
+    fn block_saving(path: &Path) -> impl FnOnce() + use<> {
+        let (path, held) = (path.to_path_buf(), path.with_extension("held"));
+        std::fs::rename(&path, &held).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        move || {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&held, &path).unwrap();
+        }
+    }
+
     #[test]
     fn unchanged_mirror_state_does_not_rewrite_its_snapshot() {
         let root = std::env::temp_dir().join(format!("peer-mirror-save-cache-{}", uuid::Uuid::new_v4()));
@@ -4893,8 +5054,7 @@ mod tests {
             mirrors.filed.insert("first".into());
             sync.save(&mirrors).unwrap();
         }
-        let blocker = sync.path.with_extension("json.tmp");
-        std::fs::create_dir(&blocker).unwrap();
+        let blocked = block_saving(&sync.path);
         {
             let mirrors = sync.mirrors.lock().unwrap();
             sync.save(&mirrors).expect("an unchanged snapshot must not touch the filesystem");
@@ -4904,7 +5064,7 @@ mod tests {
             mirrors.filed.insert("second".into());
             assert!(sync.save(&mirrors).is_err(), "a changed snapshot still performs a durable write");
         }
-        std::fs::remove_dir(&blocker).unwrap();
+        blocked();
         {
             let mirrors = sync.mirrors.lock().unwrap();
             sync.save(&mirrors).unwrap();
@@ -5881,6 +6041,58 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_too_long_for_the_owner_is_refused_where_it_is_typed() {
+        let root = std::env::temp_dir().join(format!("peer-sync-long-reply-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        *a.me.lock().unwrap() = "node-a".into();
+        *b.me.lock().unwrap() = "node-b".into();
+        let conv = a.store.create("Plans").unwrap();
+        let ask = a.store.append(&conv.id, "claude", "message", vec![], "Paste the log.").unwrap();
+        let mirror = b.file(&packet("node-a", "p1", a.outgoing(&ask).unwrap()), "MacBook").unwrap().unwrap();
+
+        let long = "x".repeat(MAX_TEXT + 1);
+        let refused = b.reply(&mirror.conversation, &long, &[]).expect_err("a message the owner would drop is refused");
+        assert!(refused.contains("too long") && refused.contains(&MAX_TEXT.to_string()), "{refused}");
+        // Nothing is stored, shown as sent, or left to be retried.
+        assert_eq!(b.store.load(&mirror.conversation).unwrap().len(), 1);
+        assert!(b.mirrors.lock().unwrap().chat_pending.get(&mirror.conversation).is_none_or(HashSet::is_empty));
+        assert!(b.sent.lock().unwrap().is_empty());
+
+        // The longest message the owner takes is still sent, and the owner does take it.
+        let most = "y".repeat(MAX_TEXT);
+        let (_, payload) = b.reply(&mirror.conversation, &most, &[]).unwrap();
+        let store = a.store.clone();
+        let _ = a.relay.set(Box::new(move |c: &str, t: &str, to: Vec<String>, pc: &str, source: &str, attachments: Vec<crate::attach::Attachment>, _trigger| {
+            store.append_with_attachments_via_source(c, to, t, attachments, Some(pc), Some(source))
+        }));
+        let taken = a.file(&packet("node-b", "r1", payload), "PC").unwrap().expect("the owner takes the longest allowed reply");
+        assert_eq!(taken.text.chars().count(), MAX_TEXT);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_history_packet_of_long_messages_fits_one_peer_frame() {
+        let root = std::env::temp_dir().join(format!("peer-history-frame-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("a");
+        let a = Sync::new(Arc::new(Store::new(dir.join("c")).unwrap()), &dir);
+        let conv = a.store.create("Long answers").unwrap();
+        // About 6 kB each, full of line breaks and quotes, which are two bytes each on the wire.
+        let text = "a \"quoted\" line of an answer\n".repeat(220);
+        for _ in 0..HISTORY_LIMIT {
+            a.store.append(&conv.id, "claude", "message", vec![], &text).unwrap();
+        }
+        let packets = a.catch_up(&["node-b".to_string()]);
+        assert_eq!(packets.len(), 1);
+        let sent = packets[0]["history"].as_array().unwrap().len();
+        assert!(sent > 100 && sent < HISTORY_LIMIT, "as many of the newest messages as fit: {sent}");
+        let frame = crate::peer_protocol::PeerPacket::signed("node-a", 1, crate::peer_protocol::PacketKind::Chat, 1, packets[0].clone(), &[7; 32]);
+        assert!(frame.is_ok(), "the packet is accepted as one peer frame: {:?}", frame.err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_answer_typed_in_a_mirror_runs_on_the_owner_and_shows_once() {
         let root = std::env::temp_dir().join(format!("peer-sync-reply-{}", uuid::Uuid::new_v4()));
         let (a_dir, b_dir) = (root.join("a"), root.join("b"));
@@ -6182,6 +6394,39 @@ mod tests {
         let unverified = ChatRouting { trigger: None, signal_group: Some("fixture-agent-group".into()) };
         assert!(unverified.signal_group_in("human", Some("Signal"), "ev:owner-node/source", "another-node").is_none());
         assert!(unverified.signal_group_in("human", None, "ev:owner-node/source", "owner-node").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn earlier_messages_holding_the_owners_cut_copy_of_a_long_answer_are_still_filed() {
+        let root = std::env::temp_dir().join(format!("peer-cut-history-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, mirror_dir) = (root.join("owner"), root.join("mirror"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("c")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+
+        let conversation = owner.store.create("Long answers").unwrap().id;
+        let ask = owner.store.append(&conversation, "human", "message", vec![], "Write it all out").unwrap();
+        let first = mirror.file(&packet("owner-node", "ask", owner.outgoing(&ask).unwrap()), "Owner").unwrap().unwrap();
+        let local = first.conversation;
+        // An AI here answers at length, and the owner keeps the answer cut.
+        let long = format!("All of it\n{}", "x".repeat(MAX_TEXT + 1000));
+        let answer = mirror.store.append(&local, "claude", "message", vec![], &long).unwrap();
+        let kept = owner.file(&packet("mirror-node", "answer", mirror.outgoing(&answer).unwrap()), "Mirror")
+            .unwrap().unwrap();
+        assert!(kept.text.contains("cut short"));
+        owner.store.append(&conversation, "human", "message", vec![], "Missed while away").unwrap();
+
+        // The owner sends its earlier messages before its first check has settled the answer:
+        // within 30 seconds of a new conversation, or when a third computer is linked.
+        let history = owner.catch_up(&["mirror-node".to_string()]);
+        assert_eq!(history.len(), 1);
+        mirror.file(&packet("owner-node", "history", history[0].clone()), "Owner")
+            .expect("the owner's cut copy of this computer's own answer is not an error");
+        let texts: Vec<_> = mirror.store.load(&local).unwrap().into_iter().map(|event| event.text).collect();
+        assert_eq!(texts, ["Write it all out", answer.text.as_str(), "Missed while away"],
+            "the answer is kept whole, once, and the message after it arrives");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6775,11 +7020,10 @@ mod tests {
         let revoke = owner.owner_review_revoke_packet(&conv, "node-source", now + 1).unwrap();
         let revoke_packet = packet("node-owner", "revoke", revoke.clone());
         assert!(is_pair_bound_control(&revoke_packet));
-        let fault = origin.path.with_extension("json.tmp");
-        std::fs::create_dir(&fault).unwrap();
+        let fault = block_saving(&origin.path);
         assert!(origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke.clone()).unwrap(), "fixture-pair").is_err());
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty(), "a failed write must not restore live authority");
-        std::fs::remove_dir(&fault).unwrap();
+        fault();
         origin.take_owner_review_revoke(&revoke_packet, serde_json::from_value(revoke).unwrap(), "fixture-pair").unwrap();
         assert!(origin.owner_review_permits(&mirror, "fixture-pair", now).is_empty());
         let reopened = Sync::new(origin.store.clone(), &source_dir);
