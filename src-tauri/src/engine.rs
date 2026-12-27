@@ -3035,11 +3035,9 @@ impl RealHost {
                 .flatten()
                 .map(|focus| focus.explicit_task_numbers())
                 .unwrap_or_default();
-            if agents::is_local(agent) && config.local_focus {
-                if !named.is_empty() {
-                    board.tasks.retain(|task| named.contains(&task.id));
-                    keys.retain(|number, _| named.contains(number));
-                }
+            if agents::is_local(agent) && config.local_focus && !named.is_empty() {
+                board.tasks.retain(|task| named.contains(&task.id));
+                keys.retain(|number, _| named.contains(number));
             }
             let local_priority = config.local_ai_priority();
             let candidates = config.members.iter().filter(|id| {
@@ -3061,7 +3059,8 @@ impl RealHost {
                 usize::MAX
             };
             let mut claims = crate::task_balance::request_claims(
-                &board, &ready, &capacity, &keys, active, agent.id, claim_limit, &named);
+                &board, &ready, &capacity, &keys, active,
+                crate::task_balance::ClaimRequest { agent: agent.id, limit: claim_limit, named: &named });
             if claims.is_empty() {
                 // Already-started requests retain their provider path if placement changed.
                 claims.push(crate::task_reservations::Claim {

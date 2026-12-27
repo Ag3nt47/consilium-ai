@@ -360,9 +360,15 @@ pub fn dispatch_snapshot(data: &std::path::Path, conversations: &std::path::Path
 }
 
 /// A request may work only on free tasks assigned or recommended to its local owner.
+pub struct ClaimRequest<'a> {
+    pub agent: &'a str,
+    pub limit: usize,
+    pub named: &'a HashSet<u32>,
+}
+
 pub fn request_claims(board: &Board, ready: &[String], capacity: &HashMap<String, u8>,
-    keys: &BTreeMap<u32, String>, active: &[Claim], agent: &str, limit: usize,
-    named: &HashSet<u32>) -> Vec<Claim> {
+    keys: &BTreeMap<u32, String>, active: &[Claim], request: ClaimRequest<'_>) -> Vec<Claim> {
+    let ClaimRequest { agent, limit, named } = request;
     let mut request_board = board.clone();
     assign_named_local(&mut request_board, agent, named, crate::agents::is_local_id(agent));
     let view = dispatch_with_active(&request_board, ready, capacity, keys, active);
@@ -432,7 +438,9 @@ mod active_work_tests {
             &[active(Some("same-stable-key"), 3)]);
         assert!(view.tasks.iter().all(|task| task.id != 9));
         let claims = request_claims(&board, &ready, &HashMap::new(), &keys,
-            &[active(Some("same-stable-key"), 3)], "gemini", usize::MAX, &HashSet::new());
+            &[active(Some("same-stable-key"), 3)], ClaimRequest {
+                agent: "gemini", limit: usize::MAX, named: &HashSet::new(),
+            });
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].task.as_deref(), Some("free-key"));
     }
@@ -452,9 +460,11 @@ mod active_work_tests {
             &HashMap::new(),
             &keys,
             &[],
-            "gpt",
-            crate::tasks::LOCAL_OPEN_IN_PROMPT,
-            &HashSet::new(),
+            ClaimRequest {
+                agent: "gpt",
+                limit: crate::tasks::LOCAL_OPEN_IN_PROMPT,
+                named: &HashSet::new(),
+            },
         );
         assert_eq!(claims.len(), crate::tasks::LOCAL_OPEN_IN_PROMPT);
         assert!(claims.iter().any(|claim| claim.task.as_deref() == Some("stable-30")));
