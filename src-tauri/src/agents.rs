@@ -1738,8 +1738,17 @@ async fn execute(
     let mut watch_output = true;
     let mut activity_tracker = ActivityTracker::default();
     let mut draft_reader = cli_draft::Reader::default();
+    let mut last_codex_message = None;
 
-    let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<bool, String> {
+    let mut check_stream = |line: &str,
+                            watchdog: &mut RunDeadline,
+                            last_codex_message: &mut Option<String>|
+     -> Result<bool, String> {
+        if kind == Kind::Codex {
+            if let Some(message) = completed_codex_message(line) {
+                *last_codex_message = Some(message);
+            }
+        }
         if draft_reader.line(kind, line) {
             // A piece of a message. The finished message follows, and is what the checks below
             // read; until then, writing it is progress.
@@ -1826,7 +1835,11 @@ async fn execute(
                 .is_ok_and(|event| event["type"] == "result"))
     };
 
-    let mut process_chunk = |pipe: OutputPipe, chunk: &[u8], watchdog: &mut RunDeadline| -> Result<bool, String> {
+    let mut process_chunk = |pipe: OutputPipe,
+                             chunk: &[u8],
+                             watchdog: &mut RunDeadline,
+                             last_codex_message: &mut Option<String>|
+     -> Result<bool, String> {
         let mut completed = false;
         let text = match pipe {
             OutputPipe::Stdout => stdout_letters.decode(chunk),
@@ -1847,7 +1860,7 @@ async fn execute(
                 let line = activity_output[..end].trim_end_matches('\r').to_string();
                 activity_output.drain(..=end);
                 from = 0;
-                completed |= check_stream(&line, watchdog)?;
+                completed |= check_stream(&line, watchdog, last_codex_message)?;
             }
         }
         if let Some(line) = interactive_prompt(&recent_output) {
@@ -1863,23 +1876,28 @@ async fn execute(
     let outcome = 'watch: loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => break Err("stopped".to_string()),
-            _ = &mut deadline => break Err(watchdog.message(std::time::Instant::now())),
+            _ = cancel.cancelled() => break Err(("stopped".to_string(), false)),
+            _ = &mut deadline => break Err((watchdog.message(std::time::Instant::now()), true)),
             chunk = chunk_rx.recv(), if watch_output => {
                 let Some((pipe, chunk)) = chunk else {
                     watch_output = false;
                     continue;
                 };
-                let completed = match process_chunk(pipe, &chunk, &mut watchdog) {
+                let completed = match process_chunk(
+                    pipe,
+                    &chunk,
+                    &mut watchdog,
+                    &mut last_codex_message,
+                ) {
                     Ok(completed) => completed,
-                    Err(why) => break 'watch Err(why),
+                    Err(why) => break 'watch Err((why, false)),
                 };
                 if completed {
                     // Claude's result record is terminal and contains the complete reply and usage.
                     // Give the CLI a moment for ordinary shutdown, then preserve that completed
                     // result even if the provider process hangs while exiting.
                     let status = tokio::select! {
-                        _ = cancel.cancelled() => break 'watch Err("stopped".to_string()),
+                        _ = cancel.cancelled() => break 'watch Err(("stopped".to_string(), false)),
                         status = child.wait() => Some(status),
                         _ = tokio::time::sleep(CLAUDE_RESULT_EXIT_GRACE) => None,
                     };
@@ -1892,7 +1910,7 @@ async fn execute(
                 let remaining = watchdog.remaining(now);
                 // A busy pipe must not keep resetting an expired timer ahead of its next tick.
                 if remaining.is_zero() {
-                    break 'watch Err(watchdog.message(now));
+                    break 'watch Err((watchdog.message(now), true));
                 }
                 deadline.as_mut().reset(tokio::time::Instant::now() + remaining);
             }
@@ -1902,11 +1920,20 @@ async fn execute(
     let status = match outcome {
         Ok(Some(status)) => Some(status.map_err(|e| e.to_string())?),
         Ok(None) => None,
-        Err(why) => {
+        Err((why, timed_out)) => {
             kill_tree(pid, &mut child).await;
             writer.abort();
             out_task.abort();
             err_task.abort();
+            if timed_out {
+                if let Some(message) = last_codex_message.as_deref() {
+                    return Ok(AgentReply {
+                        text: unfinished_codex_reply(message, &why),
+                        usage: None,
+                        model: None,
+                    });
+                }
+            }
             return Err(why);
         }
     };
@@ -1924,7 +1951,12 @@ async fn execute(
         _ = cancel.cancelled() => return Err("stopped".to_string()),
     }
     while let Ok((pipe, chunk)) = chunk_rx.try_recv() {
-        if let Err(why) = process_chunk(pipe, &chunk, &mut watchdog) {
+        if let Err(why) = process_chunk(
+            pipe,
+            &chunk,
+            &mut watchdog,
+            &mut last_codex_message,
+        ) {
             kill_tree(pid, &mut child).await;
             return Err(why);
         }
@@ -1932,7 +1964,7 @@ async fn execute(
     if !activity_output.trim().is_empty() {
         let line = activity_output.trim().to_string();
         activity_output.clear();
-        if let Err(why) = check_stream(&line, &mut watchdog) {
+        if let Err(why) = check_stream(&line, &mut watchdog, &mut last_codex_message) {
             kill_tree(pid, &mut child).await;
             return Err(why);
         }
@@ -2069,6 +2101,32 @@ const CODEX_POLICY_BLOCK: &str = "Codex policy block: ";
 
 pub(crate) fn is_codex_policy_block(error: &str) -> bool {
     error.starts_with(CODEX_POLICY_BLOCK)
+}
+
+/// A message is safe to preserve from a timed-out Codex turn only after Codex marks the whole
+/// item complete. Token deltas and started/updated items may end midway through a sentence or a
+/// command and are deliberately ignored.
+fn completed_codex_message(line: &str) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if event["type"] != "item.completed" || event["item"]["type"] != "agent_message" {
+        return None;
+    }
+    let text = event["item"]["text"].as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Show the last completed commentary when Codex reaches its runtime deadline without treating
+/// the interrupted turn as a finished answer. Quoting every line makes fences and council
+/// directives inert: this text is evidence for the person, not executable model output.
+fn unfinished_codex_reply(message: &str, reason: &str) -> String {
+    let quoted = message
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "[Unfinished Codex message preserved after the turn timed out: {reason}. Its quoted commands and directives were not run.]\n\n{quoted}"
+    )
 }
 
 fn codex_empty_reply(stdout: &str) -> String {
