@@ -96,6 +96,21 @@ fn with_power<R>(f: impl FnOnce(&mut Power) -> R) -> R {
     with_power_in(&POWER, f)
 }
 
+/// Marks a test's made-up model as on, as if the person ran its server themselves, or as off.
+#[cfg(test)]
+pub(crate) fn test_power(id: &str, on: bool) {
+    with_power(|power| {
+        let key = format!("test:{id}");
+        if on {
+            power.servers.insert(key.clone(), Server { child: None, _registered: None, users: vec![id.into()] });
+            power.members.insert(id.into(), key);
+        } else {
+            power.members.remove(id);
+            power.servers.remove(&key);
+        }
+    });
+}
+
 fn with_power_in<R>(lock: &Mutex<Option<Power>>, f: impl FnOnce(&mut Power) -> R) -> R {
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let power = guard.get_or_insert_with(Power::default);
@@ -144,6 +159,18 @@ impl Drop for Ending {
     }
 }
 
+/// AIs whose server ended by itself since the last `take_lost`: they are off now, though nobody
+/// switched them off.
+static LOST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn lost(users: &[String]) {
+    LOST.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(users);
+}
+
+pub(crate) fn take_lost() -> Vec<String> {
+    std::mem::take(&mut *LOST.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Forgets servers Consilium started that have since exited and switches every card that used
 /// one off together, so no card shows ON over a server that is gone.
 fn prune(power: &mut Power) {
@@ -174,6 +201,7 @@ fn prune(power: &mut Power) {
             for user in &server.users {
                 power.members.remove(user);
             }
+            lost(&server.users);
             // The launcher has exited; anything left in its group goes too. The group stays
             // owned in `dying` until it is gone, and a later prune force-stops what ignored SIGTERM.
             if let Some(child) = server.child {
@@ -468,7 +496,7 @@ async fn answers(base_url: &str) -> bool {
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() else { return false };
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     match client.get(url).send().await {
-        Ok(response) if response.status().is_success() => response.json::<serde_json::Value>().await
+        Ok(response) if response.status().is_success() => crate::web_answer::json::<serde_json::Value>(response).await
             .is_ok_and(|body| body.get("data").is_some_and(serde_json::Value::is_array)),
         _ => false,
     }
@@ -606,7 +634,7 @@ fn spawn(launcher: &Launcher) -> Result<std::process::Child, String> {
     let mut cmd = match launcher {
         Launcher::Program(p) => std::process::Command::new(p),
         Launcher::Ollama => {
-            let mut c = std::process::Command::new("ollama");
+            let mut c = std::process::Command::new(crate::local_health::installed("ollama").unwrap_or_else(|| "ollama".into()));
             c.arg("serve");
             if let Some(window) = crate::ollama::serve_window() {
                 c.env(crate::ollama::WINDOW_VARIABLE, window.to_string());

@@ -5,6 +5,10 @@ use std::io::Write;
 use std::path::Path;
 
 const MAX_EXPORTED_BYTES: usize = 512 * 1024;
+/// What a card saves: a model, a table's numbers, a picture, a sound, a video. None of them runs.
+const EXPORTED_BINARY_EXTENSIONS: [&str; 9] = [
+    "stl", "obj", "gltf", "glb", "csv", "png", "wav", "webm", "mp4",
+];
 
 pub(crate) fn write_export_atomic_with(
     path: &Path,
@@ -36,6 +40,24 @@ pub(crate) fn write_export_atomic_with(
     result
 }
 
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// The folder must exist, and the file must not be a symbolic link to somewhere else.
+fn check_destination(path: &Path) -> Result<(), String> {
+    if !path.parent().is_some_and(|parent| parent.is_dir()) {
+        return Err("The export folder does not exist.".into());
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err("Choose a regular file, not a symbolic link.".into());
+    }
+    Ok(())
+}
+
 fn save_file_with_replace(
     path: &Path,
     content: &str,
@@ -44,23 +66,13 @@ fn save_file_with_replace(
     if !path.is_absolute() {
         return Err("Choose an absolute export path.".into());
     }
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "html" | "svg" | "md" | "json" | "txt") {
+    if !matches!(extension(path).as_str(), "html" | "svg" | "md" | "json" | "txt") {
         return Err("Material exports must end in .html, .svg, .md, .json, or .txt.".into());
     }
     if content.is_empty() || content.len() > MAX_EXPORTED_BYTES || content.contains('\0') {
         return Err("Material export is empty, invalid, or larger than 512 KiB.".into());
     }
-    if !path.parent().is_some_and(|parent| parent.is_dir()) {
-        return Err("The export folder does not exist.".into());
-    }
-    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err("Choose a regular file, not a symbolic link.".into());
-    }
+    check_destination(path)?;
     // Material exports have no in-place fallback: if the same-directory rename
     // cannot commit atomically, fail and leave the existing destination intact.
     write_export_atomic_with(path, content.as_bytes(), replace)
@@ -76,6 +88,22 @@ fn save_file(path: &Path, content: &str) -> Result<(), String> {
 pub(crate) fn save_material(path: String, content: String) -> Result<(), String> {
     save_file(Path::new(&path), &content)
 }
+
+fn check_binary_destination(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Choose an absolute export path.".into());
+    }
+    if !EXPORTED_BINARY_EXTENSIONS.contains(&extension(path).as_str()) {
+        return Err(
+            "A card's export must end in .stl, .obj, .gltf, .glb, .csv, .png, .wav, .webm, or .mp4."
+                .into(),
+        );
+    }
+    check_destination(path)
+}
+
+#[path = "staged_export.rs"]
+pub(crate) mod staged_export;
 
 /// Validates the one external action a generated material may request. Preview documents stay
 /// offline; the returned HTTPS URL is opened only after a human click in the host UI.

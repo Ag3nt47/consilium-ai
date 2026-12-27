@@ -10,6 +10,7 @@ import {
   resolveActorColor,
   resolveMention,
   tokenizeInline,
+  tokenizeStyled,
 } from "../src/chat-highlights.mjs";
 
 const customAgents = [
@@ -295,4 +296,19 @@ test("styles.css defines mention, directive, and amber blocked semantic colors, 
       directiveIdx > fenceCheckIdx &&
       inlineIdx > fenceCheckIdx,
   );
+});
+
+test("bold is drawn as bold, around names, numbers and code too, and never eats other asterisks", () => {
+  const agents = [{ id: "gpt", name: "ChatGPT" }, { id: "claude", name: "Claude" }];
+  const drawn = (text) => tokenizeStyled(text, agents).map((token) => `${token.bold ? "B" : "-"}${token.type}:${token.text}`);
+  assert.deepEqual(drawn("**@gpt:** please check **#698:** first"), ["Bmention:@gpt", "Btext::", "-text: please check ", "Btext:#698:", "-text: first"]);
+  assert.deepEqual(drawn("- **Luke:** run `npm **test**` and **`x`**"), ["-text:- ", "Btext:Luke:", "-text: run ", "-code:npm **test**", "-text: and ", "Bcode:x"]);
+  for (const plain of ["2**8 is 256", "a ** b ** c", "**not closed", "x**y**z", "****", "/src/**/*.ts and **"]) {
+    assert.deepEqual(drawn(plain), [`-text:${plain}`]);
+  }
+  // Each token knows where it starts, so a line being typed shows neither too much nor too little.
+  const text = "a **bold @claude** `c` end";
+  for (const token of tokenizeStyled(text, agents)) {
+    assert.equal(text.slice(token.at + (token.type === "code" ? 1 : 0)).startsWith(token.text), true, token.text);
+  }
 });

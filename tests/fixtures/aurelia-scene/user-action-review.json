@@ -1,0 +1,16 @@
+{
+  "type": "USER_ACTION",
+  "storyline_id": "story_cache_change",
+  "source_window": "card_edits",
+  "action_id": "apply_changes",
+  "version": 3,
+  "payload": {
+    "accepted": [
+      "ttl",
+      "warm"
+    ],
+    "rejected": [
+      "store"
+    ]
+  }
+}

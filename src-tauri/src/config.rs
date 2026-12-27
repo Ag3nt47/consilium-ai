@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::saved::Fault;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
@@ -99,6 +101,46 @@ pub struct Council {
     /// `handover_log`). Off unless the person turns it on.
     #[serde(default)]
     pub handover_log: bool,
+    /// Keep a line for every turn a local AI takes, to see why it did well or badly (see
+    /// `local_work_log`). On by default, including for existing installs; the log stays on this
+    /// computer.
+    #[serde(default = "yes")]
+    pub local_work_log: bool,
+    /// Show each AI's answer in the window while it is written (see `draft`). On by default; off,
+    /// every AI is asked exactly as before there were drafts.
+    #[serde(default = "yes")]
+    pub live_replies: bool,
+    /// Explain cards, windows and the other features to a cloud AI only when the conversation calls
+    /// for them or it asks (see `guides`). On by default; off, every request explains them all.
+    #[serde(default = "yes")]
+    pub guides_on_demand: bool,
+    /// Give cloud AIs a long conversation in a shorter form, with older messages on request (see
+    /// `prompt::SHORT_TOTAL` and `recall`). On by default; off, up to 80,000 characters of it go
+    /// with every request.
+    #[serde(default = "yes")]
+    pub short_history: bool,
+    /// Ask a local model's server to hold its replies to a fixed shape (see `local_reply`). Off
+    /// by default: it has not been measured whether a given model works better with it.
+    #[serde(default)]
+    pub local_shaped_replies: bool,
+    /// Let local models that can think before they answer do so. Off, their server is asked for
+    /// the answer at once (see `apiagent`); a model that cannot be hushed is left as it is.
+    #[serde(default = "yes")]
+    pub local_thinking: bool,
+    /// Find messages by what they are about, with an embedding model on this computer (see
+    /// `meaning`). Off unless the person turns it on, and it does nothing until they also choose
+    /// a model. The address is checked again wherever it is used: this file can be edited.
+    #[serde(default)]
+    pub meaning_search: bool,
+    #[serde(default)]
+    pub meaning_server: String,
+    #[serde(default)]
+    pub meaning_model: String,
+    /// Keep a line for every turn a cloud AI takes with how long it took and how it ended, for
+    /// the scorecard (see `cloud_turn_log`). On by default, including for existing installs; the
+    /// log stays on this computer.
+    #[serde(default = "yes")]
+    pub cloud_turn_log: bool,
 }
 
 impl Council {
@@ -143,6 +185,16 @@ impl Default for Council {
             project_memory: true,
             local_mode: crate::local_focus::Mode::Code,
             handover_log: false,
+            local_work_log: true,
+            live_replies: true,
+            guides_on_demand: true,
+            short_history: true,
+            local_shaped_replies: false,
+            local_thinking: true,
+            meaning_search: false,
+            meaning_server: String::new(),
+            meaning_model: String::new(),
+            cloud_turn_log: true,
         }
     }
 }
@@ -150,29 +202,42 @@ impl Default for Council {
 pub struct Config {
     path: PathBuf,
     council: Mutex<Council>,
+    /// Why the last look at the file gave nothing. The settings in memory are then not the saved ones.
+    fault: Mutex<Option<Fault>>,
 }
 
 impl Config {
     pub fn load(path: PathBuf) -> Self {
-        let council = Self::read(&path).unwrap_or_default();
-        Config { path, council: Mutex::new(council) }
+        let config = Config { path, council: Mutex::default(), fault: Mutex::default() };
+        drop(config.current());
+        config
     }
 
-    fn read(path: &std::path::Path) -> Option<Council> {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Council>(&s).ok()).map(|mut c| {
+    fn read(path: &std::path::Path) -> Result<Option<Council>, Fault> {
+        Ok(crate::saved::read_json::<Council>(path)?.map(|mut c| {
             c.members.retain(|m| crate::agents::by_id(m).is_some());
             c.members.dedup();
             c
-        })
+        }))
     }
 
     /// The settings as saved, re-read each time, so a change made in the app shows up in the
     /// terminal command and the other way round. (Kept in memory too, for when the file can't be read.)
     fn current(&self) -> std::sync::MutexGuard<'_, Council> {
         let mut c = self.council.lock().unwrap();
-        if let Some(saved) = Self::read(&self.path) {
-            *c = saved;
-        }
+        let mut last = self.fault.lock().unwrap();
+        *last = match Self::read(&self.path) {
+            Ok(saved) => {
+                if let Some(saved) = saved { *c = saved; }
+                // A file that was set aside stays reported; one that was only busy is over.
+                if matches!(*last, Some(Fault::Unavailable(_))) { crate::saved::settled(&self.path); }
+                None
+            }
+            Err(fault) => {
+                crate::saved::problem(&self.path, &format!("{} Consilium goes on with the settings it last read, or its defaults.", fault.of(&self.path)));
+                Some(fault)
+            }
+        };
         c
     }
 
@@ -214,6 +279,19 @@ impl Config {
         self.save(&next)?;
         *c = next.clone();
         Ok(next)
+    }
+
+    /// A quota fallback must not overwrite a model the user changed during the usage probe.
+    pub(crate) fn set_model_if_current(&self, agent: &str, expected: Option<&str>, model: &str) -> Result<bool, String> {
+        let mut c = self.current();
+        if c.models.get(agent).map(String::as_str) != expected || !c.members.iter().any(|id| id == agent) {
+            return Ok(false);
+        }
+        let mut next = c.clone();
+        next.models.insert(agent.into(), model.into());
+        self.save(&next)?;
+        *c = next;
+        Ok(true)
     }
 
     /// Sets the council-wide default and clears per-AI settings, so every AI uses it.
@@ -299,6 +377,12 @@ impl Config {
     }
 
     fn save(&self, c: &Council) -> Result<(), String> {
+        // `c` was made from what `current` last read, which may not be what is in the file.
+        match *self.fault.lock().unwrap() {
+            Some(Fault::NotUnderstood) => crate::saved::keep_aside(&self.path)?,
+            Some(fault) => return Err(fault.of(&self.path)),
+            None => {}
+        }
         let data = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
         crate::store::write_atomic(&self.path, &data).map_err(|e| e.to_string())
     }
@@ -401,6 +485,88 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.handover_log = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_work_log(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_work_log = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_live_replies(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.live_replies = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_guides_on_demand(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.guides_on_demand = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_short_history(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.short_history = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_shaped_replies(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_shaped_replies = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_local_thinking(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.local_thinking = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_meaning_search(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.meaning_search = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_meaning_model(&self, server: &str, model: &str) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.meaning_server = server.to_string();
+        next.meaning_model = model.to_string();
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_cloud_turn_log(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.cloud_turn_log = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

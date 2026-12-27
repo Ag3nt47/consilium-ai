@@ -317,6 +317,29 @@ impl Drop for TurnLock {
     }
 }
 
+/// How many bytes before a mark are kept, to tell the marked log from another one.
+const MARK_GUARD: usize = 1024;
+
+/// Where one look at a conversation's log ended, so that the next look can read only the lines
+/// added since (`Store::load_after`).
+///
+/// A log is only ever added to, at its end, one whole line at a time (`append_full_locked`), and
+/// deleting a conversation removes it. The mark checks that rather than trusting it: a log that
+/// is shorter than the mark, or whose bytes just before the mark are not the ones kept here, was
+/// truncated, rewritten or replaced, and is read from its start again. What the check cannot see
+/// is a log changed in place, before those bytes, to the very same length; nothing does that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LogMark {
+    /// The length of the whole lines read so far. The next look starts here, so a last line that
+    /// was still being written is read again from its first byte, never from its middle.
+    end: u64,
+    /// The newest sequence number of any entry before `end`, deleted ones included. Whoever asks
+    /// for entries after this number, or a later one, needs nothing from before `end`.
+    newest: u64,
+    /// The last bytes before `end`, as they were.
+    before: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub(crate) enum ImportResult {
     Inserted(Event),
@@ -381,21 +404,41 @@ impl Store {
     /// Tries to take the turn lock, telling "another holder" apart from a passing error (such as
     /// running short of file handles), which is retried a few times before giving up.
     fn probe_turn_lock(&self, id: &str) -> TurnProbe {
+        self.try_turn_file(id, |file| match file.try_lock() {
+            Ok(()) => Some(TurnProbe::Free(TurnLock { file })),
+            // A turn's lock cannot be shared, a check's can (`turn_held`): that one is gone in a moment.
+            Err(std::fs::TryLockError::WouldBlock) => match file.try_lock_shared() {
+                Err(std::fs::TryLockError::WouldBlock) => Some(TurnProbe::Held),
+                _ => None,
+            },
+            Err(std::fs::TryLockError::Error(_)) => None,
+        })
+        .unwrap_or(TurnProbe::Unknown)
+    }
+
+    /// Whether a turn holds the lock; `None` when that can't be told. Checks share the lock, so
+    /// two at the same moment don't take each other for a running turn.
+    fn turn_held(&self, id: &str) -> Option<bool> {
+        self.try_turn_file(id, |file| match file.try_lock_shared() {
+            Ok(()) => Some(false),
+            Err(std::fs::TryLockError::WouldBlock) => Some(true),
+            Err(std::fs::TryLockError::Error(_)) => None,
+        })
+    }
+
+    /// Asks `ask` about the turn lock's file, a few times while it has no answer.
+    fn try_turn_file<T>(&self, id: &str, ask: impl Fn(fs::File) -> Option<T>) -> Option<T> {
         let path = self.turn_lock_path(id);
         for attempt in 0..5 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let Ok(file) = OpenOptions::new().create(true).truncate(false).write(true).open(&path) else {
-                continue;
-            };
-            match file.try_lock() {
-                Ok(()) => return TurnProbe::Free(TurnLock { file }),
-                Err(std::fs::TryLockError::WouldBlock) => return TurnProbe::Held,
-                Err(std::fs::TryLockError::Error(_)) => continue,
+            let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path);
+            if let Some(answer) = file.ok().and_then(&ask) {
+                return Some(answer);
             }
         }
-        TurnProbe::Unknown
+        None
     }
 
     /// Whether some process is running this conversation's AIs. (A process that holds the lock
@@ -403,7 +446,7 @@ impl Store {
     /// really held counts: an error while checking doesn't make the conversation look busy.
     pub fn turn_locked(&self, id: &str) -> bool {
         // No lock file yet means no turn has ever run (and the probe doesn't create one).
-        valid_id(id) && self.turn_lock_path(id).exists() && matches!(self.probe_turn_lock(id), TurnProbe::Held)
+        valid_id(id) && self.turn_lock_path(id).exists() && self.turn_held(id) == Some(true)
     }
 
     /// Like `turn_locked`, but a failed probe is `None` rather than "free", for callers that must
@@ -417,11 +460,7 @@ impl Store {
             Ok(false) => return Some(false),
             Err(_) => return None,
         }
-        match self.probe_turn_lock(id) {
-            TurnProbe::Held => Some(true),
-            TurnProbe::Free(_) => Some(false),
-            TurnProbe::Unknown => None,
-        }
+        self.turn_held(id)
     }
 
     /// Asks whichever process is running this conversation's AIs to stop them (see `take_stop_request`).
@@ -479,6 +518,36 @@ impl Store {
 
     fn log_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.jsonl"))
+    }
+
+    /// A conversation's message log as written, for a cheap look before it is parsed (`search`).
+    pub(crate) fn raw_log(&self, id: &str) -> Option<String> {
+        Self::check(id).ok()?;
+        crate::saved::log_text(&self.log_path(id)).ok()
+    }
+
+    /// Where a conversation's message log is kept, to notice when it changes (`file_cache`).
+    pub(crate) fn log_file(&self, id: &str) -> Option<PathBuf> {
+        Self::check(id).ok()?;
+        Some(self.log_path(id))
+    }
+
+    /// The end of a conversation's message log as written: all of it when it is no longer than
+    /// `max` bytes, else its last `max` bytes from the start of a line, and `true` to say the
+    /// beginning was left out. The scorecard reads logs this way, so one very long conversation
+    /// cannot make it slow.
+    pub(crate) fn raw_log_tail(&self, id: &str, max: u64) -> Option<(String, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        Self::check(id).ok()?;
+        let mut file = fs::File::open(self.log_path(id)).ok()?;
+        let len = file.metadata().ok()?.len();
+        let start = len.saturating_sub(max);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut tail = Vec::new();
+        file.take(max).read_to_end(&mut tail).ok()?;
+        // The cut can fall inside a line, or inside one character of it: the first line is dropped.
+        let whole = if start == 0 { &tail[..] } else { tail.iter().position(|&b| b == b'\n').map_or(&tail[..0], |i| &tail[i + 1..]) };
+        Some((String::from_utf8_lossy(whole).into_owned(), start > 0))
     }
 
     fn meta_path(&self, id: &str) -> PathBuf {
@@ -747,6 +816,7 @@ impl Store {
         if let Some(path) = self.handoff_path(id) {
             let _ = fs::remove_file(path);
         }
+        crate::meaning::deleted_something();
         Ok(())
     }
 
@@ -764,7 +834,7 @@ impl Store {
         // long-lived profile into the per-process open-file limit (256 for a macOS app), and the
         // failed opens then read as running conversations on every retry.
         for id in &unique {
-            if !matches!(self.probe_turn_lock(id), TurnProbe::Free(_)) {
+            if self.turn_held(id) != Some(false) {
                 return Err(BUSY.into());
             }
         }
@@ -800,11 +870,36 @@ impl Store {
         self.with_attachment_repairs(id, read_events(&self.log_path(id)))
     }
 
+    /// `load`, for a caller that looks at the same log again and again and acts only on entries
+    /// newer than `after`: the watcher, every 400 ms for as long as a turn runs. Reading and
+    /// parsing a long conversation's whole log for each look was most of what the watcher did.
+    ///
+    /// Returns what `load` returns, except that it may leave out the oldest entries, every one
+    /// of them numbered `after` or lower. That happens when `mark`, from an earlier look, shows
+    /// that everything before it is that old: then only the lines added since are read. Without
+    /// a mark, with a newer entry before it, or when the log is not the one that was marked
+    /// (see `LogMark`), the whole log is read exactly as `load` reads it.
+    ///
+    /// Also returns the mark for the next look, or none when the log could not be read. A caller
+    /// that did not finish with what it was given keeps its old mark, and is given it all again.
+    pub(crate) fn load_after(&self, id: &str, after: u64, mark: Option<&LogMark>) -> Result<(Vec<Event>, Option<LogMark>), String> {
+        Self::check(id)?;
+        let path = self.log_path(id);
+        let (events, mark) = mark
+            .filter(|mark| after >= mark.newest)
+            .and_then(|mark| read_added(&path, mark))
+            .unwrap_or_else(|| read_marked(&path));
+        let mut events = self.with_attachment_repairs(id, events)?;
+        let retracted = self.retracted(id);
+        events.retain(|event| !retracted.contains(&event.id));
+        Ok((events, mark))
+    }
+
     /// Check the immutable journal (including deleted messages), without loading attachments.
     /// A peer recovery must not infer absence from an unreadable matching record.
     pub(crate) fn has_peer_source(&self, id: &str, source: &str) -> Result<bool, String> {
         Self::check(id)?;
-        let data = match fs::read_to_string(self.log_path(id)) {
+        let data = match crate::saved::log_text(&self.log_path(id)) {
             Ok(data) => data,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(format!("Could not read the conversation log: {error}")),
@@ -857,7 +952,7 @@ impl Store {
         Ok(events)
     }
 
-    fn retracted_path(&self, id: &str) -> PathBuf {
+    pub(crate) fn retracted_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.retracted.json"))
     }
 
@@ -898,10 +993,12 @@ impl Store {
         if event.sender != "human" || event.kind != "message" {
             return Err("Only your own messages can be deleted.".into());
         }
-        let mut retracted = self.retracted(id);
+        // An unreadable list is not an empty one: saving over it would bring back every message in it.
+        let mut retracted = self.retracted_checked(id)?;
         retracted.insert(event.id.clone());
         let bytes = serde_json::to_vec(&retracted).map_err(|error| error.to_string())?;
         write_atomic(&self.retracted_path(id), &bytes).map_err(|error| error.to_string())?;
+        crate::meaning::deleted_something();
         Ok(event)
     }
 
@@ -961,7 +1058,10 @@ impl Store {
         Self::check(id)?;
         let mut report = TokenUsageReport::default();
         add_usage(&mut report.conversation, self.load(id)?.into_iter());
-        for conversation in self.list() {
+        // A conversation's `updated` is the time of its newest message, so one last touched
+        // before today holds nothing from today and is not read at all. Reading every
+        // conversation in full each time the panel refreshed grew with all the history kept.
+        for conversation in self.list().into_iter().filter(|c| c.updated >= day_start) {
             let events = self
                 .load(&conversation.id)?
                 .into_iter()
@@ -1312,11 +1412,6 @@ impl Store {
         if !self.conversation_exists(id) {
             return Err("no such conversation".into());
         }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.log_path(id))
-            .map_err(|e| e.to_string())?;
         // Another process may have appended since this one last looked, so the last sequence
         // number is read under the lock, from the file itself.
         let last = last_seq(&self.log_path(id));
@@ -1341,11 +1436,8 @@ impl Store {
             trigger: context.trigger,
             signal_group: context.signal_group,
         };
-        let mut line = serde_json::to_string(&event).map_err(|e| e.to_string())?;
-        line.push('\n');
-        f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_data().map_err(|e| e.to_string())?;
-        drop(f);
+        let line = serde_json::to_vec(&event).map_err(|e| e.to_string())?;
+        crate::saved::append_line(&self.log_path(id), &line).map_err(|e| format!("The message could not be saved: {e}"))?;
         if let Ok(mut meta) = self.meta_locked(id) {
             meta.updated = meta.updated.max(event.ts);
             if meta.title == "New conversation" && sender == "human" {
@@ -1354,6 +1446,19 @@ impl Store {
             let _ = self.write_meta(&meta);
         }
         Ok(event)
+    }
+}
+
+/// What two answers of one turn used together, at the speed of the later one.
+pub(crate) fn usage_of_both(first: Option<TokenUsage>, second: Option<TokenUsage>) -> Option<TokenUsage> {
+    match (first, second) {
+        (Some(mut total), Some(again)) => {
+            let rate = again.output_rate_milli.or(total.output_rate_milli);
+            total.add(again);
+            total.output_rate_milli = rate;
+            Some(total)
+        }
+        (first, second) => second.or(first),
     }
 }
 
@@ -1376,10 +1481,58 @@ fn clean_title(text: &str) -> String {
 }
 
 fn read_events(path: &Path) -> Vec<Event> {
-    let Ok(data) = fs::read_to_string(path) else { return vec![] };
-    complete_event_lines(&data)
-        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
-        .collect()
+    read_marked(path).0
+}
+
+/// Every entry of the log at `path`, and the mark of where its whole lines end. A log that
+/// cannot be read has no entries and no mark; a damaged line costs only itself.
+fn read_marked(path: &Path) -> (Vec<Event>, Option<LogMark>) {
+    let Ok(data) = fs::read(path) else { return (vec![], None) };
+    let events = events_in(&data);
+    let end = complete_len(&data);
+    let mark = LogMark {
+        end: end as u64,
+        newest: events.iter().map(|event| event.seq).max().unwrap_or(0),
+        before: data[end.saturating_sub(MARK_GUARD)..end].to_vec(),
+    };
+    (events, Some(mark))
+}
+
+/// The entries in the lines added to the log at `path` since `mark`, and the mark after them.
+/// None when the log is not the marked one with lines added, and so has to be read whole:
+/// it is shorter than the mark, or the bytes before the mark are not the ones kept.
+fn read_added(path: &Path, mark: &LogMark) -> Option<(Vec<Event>, Option<LogMark>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(mark.end - mark.before.len() as u64)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let added = bytes.strip_prefix(mark.before.as_slice())?;
+    let events = events_in(added);
+    // Only whole lines move the mark. A line still being written is read again next time.
+    let whole = complete_len(added);
+    let read = mark.before.len() + whole;
+    let next = LogMark {
+        end: mark.end + whole as u64,
+        newest: events.iter().map(|event| event.seq).fold(mark.newest, u64::max),
+        before: bytes[read.saturating_sub(MARK_GUARD)..read].to_vec(),
+    };
+    Some((events, Some(next)))
+}
+
+fn events_in(data: &[u8]) -> Vec<Event> {
+    let whole = &data[..complete_len(data)];
+    match std::str::from_utf8(whole) {
+        // Checked once, all together: a quarter faster than line by line.
+        Ok(text) => text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect(),
+        // Damaged somewhere: each line by itself, so that only the damaged one is lost.
+        Err(_) => whole.split(|&byte| byte == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect(),
+    }
+}
+
+/// How much of `data` is whole lines: everything up to and including its last line end.
+fn complete_len(data: &[u8]) -> usize {
+    data.iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1)
 }
 
 fn complete_event_lines(data: &str) -> impl Iterator<Item = &str> {
@@ -1448,6 +1601,10 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
 #[cfg(test)]
 #[path = "store_open_file_limit_tests.rs"]
 mod open_file_limit_tests;
+
+#[cfg(test)]
+#[path = "store_log_mark_tests.rs"]
+mod log_mark_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1940,6 +2097,34 @@ mod tests {
     }
 
     #[test]
+    fn checks_at_the_same_moment_do_not_take_each_other_for_a_turn() {
+        let (store, dir) = temp_store();
+        let store = std::sync::Arc::new(store);
+        let id = store.create("x").unwrap().id;
+        drop(store.try_turn_lock(&id).expect("free at first"));
+        let checks: Vec<_> = (0..4)
+            .map(|_| {
+                let (store, id) = (store.clone(), id.clone());
+                std::thread::spawn(move || (0..500).filter(|_| store.turn_locked(&id) || store.turn_lock_state(&id) == Some(true)).count())
+            })
+            .collect();
+        let wrong: usize = checks.into_iter().map(|check| check.join().unwrap()).sum();
+        assert_eq!(wrong, 0, "no turn was running");
+
+        // A turn that starts during a check waits for it, instead of finding "another turn".
+        let check = OpenOptions::new().write(true).open(store.turn_lock_path(&id)).unwrap();
+        check.lock_shared().unwrap();
+        assert!(matches!(store.probe_turn_lock(&id), TurnProbe::Unknown), "a check is no turn");
+        assert!(!store.turn_locked(&id));
+        drop(check);
+        let turn = store.try_turn_lock(&id).expect("free once the check is over");
+        assert!(matches!(store.probe_turn_lock(&id), TurnProbe::Held));
+        assert_eq!(store.turn_lock_state(&id), Some(true));
+        drop(turn);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_released_turn_lock_is_free_even_while_a_starting_program_has_a_copy() {
         let (store, dir) = temp_store();
         let c = store.create("x").unwrap();
@@ -2132,6 +2317,52 @@ mod tests {
         assert_eq!(e2.seq, 2);
         assert_eq!(events[1].requests, vec!["pick a name".to_string()]);
         assert_eq!(s.meta(&c.id).unwrap().title, "Plan the app");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn todays_usage_counts_only_conversations_touched_today() {
+        let (s, dir) = temp_store();
+        let (old, new) = (s.create("old").unwrap(), s.create("new").unwrap());
+        let usage = TokenUsage { input_tokens: 10, output_tokens: 5, total_tokens: 15, ..TokenUsage::default() };
+        let before = s.append_with_usage(&old.id, "gpt", "message", vec![], "a", Some(usage)).unwrap();
+        let today = s.append_with_usage(&new.id, "claude", "message", vec![], "b", Some(usage)).unwrap();
+
+        // The day begins at the newer message: the older conversation is left unread.
+        let day_start = today.ts.max(before.ts + 1);
+        let report = s.token_usage_report(&old.id, day_start).unwrap();
+        assert_eq!(report.conversation["gpt"].total_tokens, 15, "the open conversation is always whole");
+        if today.ts >= day_start {
+            assert_eq!(report.today["claude"].total_tokens, 15);
+        }
+        assert!(!report.today.contains_key("gpt"), "nothing from before today is counted");
+        // A message written exactly as the day begins belongs to today.
+        let all = s.token_usage_report(&old.id, before.ts).unwrap();
+        assert_eq!(all.today["gpt"].total_tokens, 15);
+        assert_eq!(all.today["claude"].total_tokens, 15);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_logs_tail_starts_on_a_whole_line_and_says_when_the_beginning_was_left_out() {
+        let (s, dir) = temp_store();
+        let c = s.create("long").unwrap();
+        // A character of several bytes, so a cut by bytes can land inside it.
+        for n in 0..40 {
+            s.append(&c.id, "human", "message", vec![], &format!("message {n} \u{2026}\u{00e9}")).unwrap();
+        }
+        let whole = s.raw_log(&c.id).unwrap();
+        assert_eq!(s.raw_log_tail(&c.id, u64::MAX), Some((whole.clone(), false)));
+        assert_eq!(s.raw_log_tail(&c.id, whole.len() as u64), Some((whole.clone(), false)));
+        for max in [257, 1_000, whole.len() as u64 - 1] {
+            let (tail, cut) = s.raw_log_tail(&c.id, max).unwrap();
+            assert!(cut && tail.len() as u64 <= max && whole.ends_with(&tail), "{max}");
+            assert!(tail.lines().all(|line| serde_json::from_str::<Event>(line).is_ok()), "{max}: {tail}");
+        }
+        // Shorter than one line: nothing whole fits.
+        assert_eq!(s.raw_log_tail(&c.id, 1), Some((String::new(), true)));
+        assert_eq!(s.raw_log_tail("not-an-id", 100), None);
+        assert_eq!(s.raw_log_tail(&uuid::Uuid::new_v4().to_string(), 100), None);
         fs::remove_dir_all(dir).unwrap();
     }
 

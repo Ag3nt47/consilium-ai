@@ -133,7 +133,13 @@ pub fn record(workspace: &Path, entries: &[Entry], by: &str, date: &str) -> Vec<
                 continue;
             }
         };
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut text = match crate::saved::text_to_change(&path) {
+            Ok(text) => text,
+            Err(why) => {
+                notes.push(format!("Project memory was not updated: {why}."));
+                continue;
+            }
+        };
         if text.trim().is_empty() {
             text = heading(kind).to_string();
         }

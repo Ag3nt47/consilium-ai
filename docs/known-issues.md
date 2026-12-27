@@ -37,8 +37,9 @@ library on every start, so it is replaced on update. Add new findings to
   renewed every 4 min). Check with `curl http://127.0.0.1:11434/api/ps`.
 - **"empty reply"** from a local model: reasoning models put `<think>…</think>` in the reply.
   It is stripped (`apiagent.rs` `strip_think`); an empty answer is asked once more.
-- **"connection refused" / Ollama not running.** Consilium runs `ollama serve` itself when the
-  endpoint is this computer and nothing answers, then retries (`start_local_ollama`).
+- **"could not connect to its server" / Ollama not running.** When Ollama stops on this computer
+  while a local AI is on, Consilium shows a card that asks: restart it, keep its AIs off, or
+  troubleshoot (`ollama_down.rs`). It starts nothing by itself. In the terminal, run `ollama serve`.
 - Models on a data drive: set `OLLAMA_MODELS` (this PC: `D:\Ollama\models`) before `ollama pull`.
 - A 7-8B model on a small GPU handles small, well-defined edits; give it focused tasks and point
   it at the runbooks in this library.
@@ -134,9 +135,11 @@ library on every start, so it is replaced on update. Add new findings to
 - **A local AI forgets its instructions in a long conversation.** Ollama loads a model with a
   4,096-token window by default and drops the start of a longer prompt. Since 0.3.83 Consilium
   reads the window and cuts the prompt itself, so the rules stay, but a small window still holds
-  little. **Local AIs → Practice run → Show the last result** names the window. To double it, set
-  `OLLAMA_CONTEXT_LENGTH=8192` before Ollama starts, or raise Context length in the Ollama app's
-  settings. Code: `apiagent.rs` `local_window`, `ollama.rs` `serve_window`.
+  little. Since 0.5.0 it asks an Ollama on the same computer for 8,192 tokens when the computer has
+  16 GB or more, unless the model or `OLLAMA_CONTEXT_LENGTH` says otherwise. **Local AIs → Practice
+  run → Show the last result** names the window. To choose it yourself, set `OLLAMA_CONTEXT_LENGTH`
+  before Ollama starts, or Context length in the Ollama app's settings. Code: `ollama_window.rs`,
+  `apiagent.rs` `local_window`, `ollama.rs` `serve_window`.
 - **A check is "not counted: already failing before this change".** It fails the same way on the
   project's last commit, so it is not the local AI's doing. To have it count, ask for it ("make
   the tests pass"). In a Node project an old failure still counts, because the clean copy has no

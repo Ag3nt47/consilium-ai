@@ -1,0 +1,23 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_card",
+  "windows": [
+    {
+      "id": "card",
+      "component": "table",
+      "title": "A card",
+      "payload": {
+        "columns": [
+          "Name"
+        ],
+        "rows": [
+          [
+            {
+              "html": "<b>x</b>"
+            }
+          ]
+        ]
+      }
+    }
+  ]
+}

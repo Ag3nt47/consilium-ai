@@ -1122,7 +1122,9 @@ impl Link {
         let cfg_path = dir.join("link.json");
         let mut cfg: LinkConfig = match std::fs::read(&cfg_path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("link.json: {e}"))?,
-            Err(_) => LinkConfig::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LinkConfig::default(),
+            // Any other error may pass. Starting new here would forget every paired computer.
+            Err(e) => return Err(format!("link.json: {e}")),
         };
         if cfg.node_id.is_empty() {
             cfg.node_id = format!("node-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
@@ -2702,13 +2704,16 @@ impl Link {
         write_private(&self.0.outbox_path, &serde_json::to_vec(&q).map_err(|e| e.to_string())?)
     }
 
+    /// The sender keeps the packet and sends it again; the person is told what stopped it.
+    fn not_filed(&self, what: &str, error: &str) {
+        crate::saved::problem(&self.0.inbox_path, &format!("A message from a linked computer could not be {what} here: {error}. It will be sent again."));
+    }
+
     fn append_inbox(&self, packet: &PeerPacket) -> Result<(), String> {
         let _writing = self.0.inbox_write.lock().unwrap();
-        let mut line = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
-        line.push(b'\n');
+        let line = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
         let mut options = std::fs::OpenOptions::new();
-        // Use ordinary read/write access rather than append-only access: Windows denies
-        // `set_len` on an append-only handle when repairing an interrupted final record.
+        // Read and write, as `append_line_to` needs.
         options.create(true).read(true).write(true);
         #[cfg(unix)]
         {
@@ -2716,10 +2721,7 @@ impl Link {
             options.mode(0o600);
         }
         let mut f = open_with_retry(&options, &self.0.inbox_path)?;
-        repair_partial_line(&mut f)?;
-        f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-        f.write_all(&line).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())
+        crate::saved::append_line_to(&mut f, &line).map_err(|e| e.to_string())
     }
 
     // ---- internals ----------------------------------------------------------------------------
@@ -2765,8 +2767,7 @@ impl Link {
         loop {
             tokio::select! {
                 _ = token.cancelled() => return,
-                accepted = listener.accept() => {
-                    let Ok((stream, from)) = accepted else { continue };
+                (stream, from) = crate::listening::next_connection(&listener) => {
                     let me = self.clone();
                     let t = token.clone();
                     tokio::spawn(async move {
@@ -2992,7 +2993,7 @@ impl Link {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).filter_map(|s| {
                 bluetooth_address(s).map(|address| format!("rfcomm://{address}"))
-                    .or_else(|| s.parse::<SocketAddr>().ok().filter(&ok).map(|address| address.to_string()))
+                    .or_else(|| s.parse::<SocketAddr>().ok().filter(ok).map(|address| address.to_string()))
             }).take(8).collect())
             .unwrap_or_default();
         // Scope IDs belong to the announcing host. Use only the scope observed on
@@ -3613,23 +3614,24 @@ impl Link {
                 let deliver = match self.0.ledger.begin(&packet) {
                     Ok(ReplayDisposition::Duplicate) => false,
                     Ok(_) => true,
-                    Err(_) => return,
+                    Err(error) => return self.not_filed("noted", &error),
                 };
                 // Stored durably before the ack; on failure the sender keeps it queued and retries.
                 // A crash between storing and committing stores it again, which `inbox` dedupes.
                 if deliver {
-                    if self.append_inbox(&packet).is_err() {
-                        return;
+                    if let Err(error) = self.append_inbox(&packet) {
+                        return self.not_filed("stored", &error);
                     }
                     match self.0.ledger.commit(&packet) {
                         // Two active routes can both reserve the same packet before either commits.
                         // The first successful commit owns the notification.
                         Ok(true) => { receive_pause(&*self.0 as *const _ as usize, &packet); self.dispatch(packet.clone()) }
                         Ok(false) => {}
-                        Err(_) => return,
+                        Err(error) => return self.not_filed("noted", &error),
                     }
                 }
                 drop(ordered);
+                crate::saved::settled(&self.0.inbox_path);
                 let ack = PeerPacket::signed(me, now_ms(), PacketKind::Acknowledgement, self.0.seq.fetch_add(1, Ordering::SeqCst), json!({ "ack": packet.id }), key);
                 if let Ok(line) = ack.and_then(|p| seal(me, key, &p)) {
                     let _ = tx.send(line);
@@ -4365,48 +4367,6 @@ fn open_with_retry(options: &std::fs::OpenOptions, path: &Path) -> Result<std::f
         }
     }
     Err(err)
-}
-
-/// A power loss can leave the final JSONL record partially written. Remove only that incomplete
-/// tail before appending the sender's retry; complete earlier records remain untouched.
-fn repair_partial_line(file: &mut std::fs::File) -> Result<(), String> {
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len == 0 {
-        return Ok(());
-    }
-    file.seek(SeekFrom::End(-1)).map_err(|e| e.to_string())?;
-    let mut last = [0u8; 1];
-    file.read_exact(&mut last).map_err(|e| e.to_string())?;
-    if last[0] == b'\n' {
-        return Ok(());
-    }
-
-    let mut end = len;
-    let mut chunk = [0u8; 8192];
-    while end > 0 {
-        let start = end.saturating_sub(chunk.len() as u64);
-        let size = (end - start) as usize;
-        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-        file.read_exact(&mut chunk[..size]).map_err(|e| e.to_string())?;
-        if let Some(index) = chunk[..size].iter().rposition(|&byte| byte == b'\n') {
-            let target = start + index as u64 + 1;
-            let _ = file.seek(SeekFrom::Start(target));
-            if file.set_len(target).is_err() {
-                // If the OS refuses set_len on this handle, close the partial line with \n
-                // so the corrupt fragment does not bleed into the next valid JSON line.
-                let _ = file.seek(SeekFrom::End(0));
-                let _ = file.write_all(b"\n");
-            }
-            return Ok(());
-        }
-        end = start;
-    }
-    let _ = file.seek(SeekFrom::Start(0));
-    if file.set_len(0).is_err() {
-        let _ = file.seek(SeekFrom::End(0));
-        let _ = file.write_all(b"\n");
-    }
-    Ok(())
 }
 
 /// Private LAN (10/8, 172.16/12, 192.168/16), direct-link, Tailscale/CGNAT (100.64/10),
@@ -5939,6 +5899,10 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_outgoing_write_does_not_block_incoming_messages() {
         use tokio::io::AsyncReadExt;
+        // Every byte crosses a one-byte pipe, so on a busy machine each step can take seconds.
+        // The limits only stop a hang: what the test checks is the order things happen in. Two
+        // seconds was too little for a loaded macOS runner and failed a release run.
+        const PATIENCE: Duration = Duration::from_secs(30);
 
         let dir = std::env::temp_dir().join(format!("link-duplex-{}", uuid::Uuid::new_v4()));
         let (local, received) = node(&dir, "local");
@@ -5969,16 +5933,16 @@ mod tests {
         });
         // Prove that a write has started, then leave that direction blocked.
         let mut first_byte = [0];
-        tokio::time::timeout(Duration::from_secs(2), remote_stream.read_exact(&mut first_byte))
+        tokio::time::timeout(PATIENCE, remote_stream.read_exact(&mut first_byte))
             .await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), remote_stream.write_all(line.as_bytes()))
+        tokio::time::timeout(PATIENCE, remote_stream.write_all(line.as_bytes()))
             .await.unwrap().unwrap();
-        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+        let delivered = tokio::time::timeout(PATIENCE, async {
             while received.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.is_ok();
-        let resumed = delivered && tokio::time::timeout(Duration::from_secs(2), async {
+        let resumed = delivered && tokio::time::timeout(PATIENCE, async {
             let stream = AsyncReadExt::chain(std::io::Cursor::new(first_byte), remote_stream);
             let mut reader = BufReader::new(stream);
             let mut got_outbound = false;

@@ -200,6 +200,34 @@ export function tokenizeInline(text, agents = []) {
   return out;
 }
 
+/**
+ * `tokenizeInline`, with **bold** understood: its asterisks are dropped and its tokens marked
+ * `bold`. `at` is where a token starts in `text`, for showing a line while it is being typed.
+ * Asterisks that are not a pair around words (`2**8`, a lone `**`) stay as they were written.
+ * @param {string} text
+ * @param {readonly { id: string; name: string }[]} agents
+ */
+export function tokenizeStyled(text, agents = []) {
+  const out = [];
+  const push = (from, to, bold) => {
+    let at = from;
+    for (const token of tokenizeInline(text.slice(from, to), agents)) {
+      out.push({ ...token, bold, at });
+      at += token.text.length + (token.type === "code" ? 2 : 0);
+    }
+  };
+  // Asterisks inside `code` are code.
+  const seen = text.replace(/`[^`\n]+`/g, (code) => "x".repeat(code.length));
+  let cursor = 0;
+  for (const pair of seen.matchAll(/(?<![\w*])\*\*(?=[^\s*])(.*?[^\s*])\*\*(?![\w*])/g)) {
+    push(cursor, pair.index, false);
+    cursor = pair.index + pair[0].length;
+    push(pair.index + 2, cursor - 2, true);
+  }
+  push(cursor, text.length, false);
+  return out;
+}
+
 // Kept in exact parity with the backend TASK parser in src-tauri/src/tasks.rs:565-596.
 const TASK_VERBS = [
   { kind: "take", badge: "TAKING", verbs: ["take", "taking", "took", "claim", "start", "starting", "doing"] },

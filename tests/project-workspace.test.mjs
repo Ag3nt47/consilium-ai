@@ -26,7 +26,10 @@ const prompt = readFileSync(new URL("../src-tauri/src/prompt.rs", import.meta.ur
 test("project workspace stays hidden until a project conversation has an open pane", () => {
   assert.match(app, /current && workspaceIsOpen\(projectWorkspace\.layout\) && !projectWorkspace\.layout\.chatOnly/);
   assert.match(app, /conversation-shell\$\{projectWorkspaceVisible \? " with-project-workspace" : ""\}/);
-  assert.match(app, /Chat full width/);
+  // One button, in the row under the chat, named and reachable; the pane's Close does the same.
+  assert.equal(app.match(/className=\{`btn [^`]*workspace-toggle/g).length, 1);
+  assert.match(app, /aria-pressed=\{projectWorkspaceVisible\} onClick=\{\(\) => projectWorkspace\.update\(toggleWorkspace\)\}/);
+  assert.match(panel, /onClick=\{\(\) => update\(toggleWorkspace\)\}>\s+Close/);
 });
 
 test("HTML previews have local assets but no Tauri or network authority", () => {

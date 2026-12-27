@@ -1,0 +1,23 @@
+/* Changes side by side (SideBySide.tsx). */
+.sbs-files { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 8px; }
+.sbs-files summary { cursor: pointer; overflow-wrap: anywhere; }
+.sbs-files summary small { color: var(--muted); }
+.sbs-scroll { margin-top: 6px; max-height: 50vh; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.sbs { width: 100%; table-layout: fixed; border-collapse: collapse; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.sbs-col-n { width: 44px; }
+.sbs th { position: sticky; top: 0; padding: 3px 8px; text-align: left; font-weight: 600; background: var(--bg); border-bottom: 1px solid var(--border); }
+.sbs td { padding: 0 6px; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sbs td.sbs-n { padding-right: 8px; text-align: right; color: var(--muted); user-select: none; }
+.sbs-gone { background: rgba(224, 82, 82, 0.16); }
+.sbs-come { background: rgba(63, 191, 127, 0.16); }
+.sbs-none { background: rgba(128, 128, 128, 0.08); }
+.sbs-mark { display: inline-block; width: 1.2em; user-select: none; font-weight: 700; }
+.sbs-gap td { padding: 2px 8px; color: var(--muted); background: rgba(128, 128, 128, 0.1); }
+.sbs-scroll .btn { margin: 8px; }
+/* No room for two columns: the old line above the new one, and an unchanged line once. */
+@media (max-width: 640px) {
+  .sbs, .sbs tbody { display: block; }
+  .sbs thead, .sbs colgroup, .sbs .sbs-none, .sbs .sbs-n-none, .sbs-same td:nth-child(n + 3) { display: none; }
+  .sbs tr { display: grid; grid-template-columns: 40px minmax(0, 1fr); }
+  .sbs-gap td { grid-column: 1 / -1; }
+}

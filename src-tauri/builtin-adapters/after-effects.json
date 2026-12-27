@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "after-effects",
+  "name": "After Effects",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": ["%ProgramFiles%\\Adobe\\Adobe After Effects *\\Support Files\\aerender.exe"]
+    },
+    "macos": {
+      "names": [],
+      "locations": ["/Applications/Adobe After Effects */aerender"]
+    },
+    "linux": {
+      "names": [],
+      "locations": []
+    }
+  },
+  "version": { "args": [] },
+  "can": ["render a finished project's queue in the background"],
+  "hand_over": {
+    "args": ["-project", "{input}"],
+    "script": "{input} is an .aep project with a filled render queue; or add -comp, a composition's name, -output and a path to render one"
+  },
+  "result": "The files the render queue names, or the one after -output. Progress and errors are in the command output.",
+  "cautions": [
+    "A render can take hours: a command box stops after 10 minutes.",
+    "It renders a project that exists; it does not make or change one.",
+    "Fonts, footage and plug-ins the project uses must be on this computer.",
+    "After Effects must be installed with a working licence."
+  ]
+}

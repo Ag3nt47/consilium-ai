@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "inkscape",
+  "name": "Inkscape",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": ["%ProgramFiles%\\Inkscape\\bin\\inkscape.com"]
+    },
+    "macos": {
+      "names": ["inkscape"],
+      "locations": [
+        "/Applications/Inkscape.app/Contents/MacOS/inkscape",
+        "~/Applications/Inkscape.app/Contents/MacOS/inkscape"
+      ]
+    },
+    "linux": {
+      "names": ["inkscape"],
+      "locations": [
+        "/snap/bin/inkscape",
+        "/var/lib/flatpak/exports/bin/org.inkscape.Inkscape",
+        "~/.local/share/flatpak/exports/bin/org.inkscape.Inkscape"
+      ]
+    }
+  },
+  "version": { "args": ["--version"] },
+  "can": ["turn an SVG drawing into PNG, PDF or EPS", "change a drawing with actions"],
+  "hand_over": {
+    "args": ["{input}", "--export-filename={output}"],
+    "script": "no script: options such as --export-width=800 or --actions= go between the two; the ending of {output} picks the format"
+  },
+  "result": "The file named as {output}. Warnings are in the command output.",
+  "cautions": [
+    "Inkscape ends with exit code 0 even when it wrote nothing: check that the file is there.",
+    "An output file that exists is replaced.",
+    "These are Inkscape 1 arguments; 0.92 has others."
+  ]
+}

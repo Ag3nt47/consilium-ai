@@ -1,8 +1,10 @@
 # Deferred self-maintenance and local continuation
 
-Status: deferred to a later app update at the user's request. This document is the implementation plan for that future release.
+Status: the first part is built, as the [night shift](NIGHT_SHIFT.md) in 0.5.0. It works through a project's own list, does each job apart, checks and reviews it, learns from failures and goes on after a restart. The owner sets it up for a clone of Consilium like for any other project.
 
-The shared task-board audit is a separate, bounded maintenance feature. It checks for duplicate records periodically, keeps the evidence for compatible explicit merges, and gives the Council existing task numbers to review. The autonomous idle self-maintenance cycle described below remains deferred.
+Not built, or not shown to work yet: merging to the shared main branch and releasing by itself (the owner keeps that), handing a job to a local AI when cloud allowances run out (the parts exist, the whole path has not been verified), and the acceptance checks at the end of this document, which need real AIs and linked computers.
+
+The shared task-board audit is a separate, bounded maintenance feature. It checks for duplicate records periodically, keeps the evidence for compatible explicit merges, and gives the Council existing task numbers to review. The rest of this document is the original plan.
 
 ## Idle self-maintenance
 

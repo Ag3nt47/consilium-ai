@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { BridgedFrame } from "./WindowBridge";
+import { PREVIEW_SCHEME_KEY, PREVIEW_SCHEME_LABELS, nextPreviewScheme, previewColorScheme, readPreviewScheme, type PreviewScheme } from "./preview-scheme.mjs";
 import { api, IN_APP, onProjectWorkspaceSync, type AgentInfo, type ChatEvent, type ProjectWorkspacePreview } from "./api";
 import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs";
 import { participantColor } from "./chat-highlights.mjs";
@@ -28,6 +29,7 @@ import {
   workspaceTarget,
   type WorkspaceLayout,
   type WorkspacePane,
+  toggleWorkspace,
 } from "./workspace-state.mjs";
 
 type LayoutUpdate = WorkspaceLayout | ((layout: WorkspaceLayout) => WorkspaceLayout);
@@ -133,6 +135,7 @@ function WorkspacePreview({
   pane,
   eco,
   hidden,
+  idle,
   onResolved,
   onObserved,
   onSaved,
@@ -142,6 +145,8 @@ function WorkspacePreview({
   pane: WorkspacePane;
   eco: boolean;
   hidden: boolean;
+  /** Nobody can see it: the pane is put away, or the whole workspace is. */
+  idle: boolean;
   onResolved: (requested: string, resolved: string) => void;
   onObserved: (path: string, revision: string, observedAt: number) => void;
   onSaved: (path: string, revision: string, changedAt: number) => void;
@@ -198,12 +203,13 @@ function WorkspacePreview({
 
   useEffect(() => {
     const scope = editorScope.current;
-    if (!scope) return;
+    // The file is read again as soon as the pane is back in view.
+    if (!scope || idle) return;
     let live = true;
     let running = false;
     const isCurrent = () => live && editorScope.current === scope;
     const refresh = async () => {
-      if (running) return;
+      if (running || document.hidden) return;
       running = true;
       try {
         const next = await api.projectWorkspacePreview(scope.conversation, scope.path, scope.root);
@@ -234,11 +240,13 @@ function WorkspacePreview({
     };
     void refresh();
     const timer = window.setInterval(refresh, eco ? 4000 : 1000);
+    document.addEventListener("visibilitychange", refresh);
     return () => {
       live = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [conversation, eco, onObserved, onResolved, pane.path, root]);
+  }, [conversation, eco, idle, onObserved, onResolved, pane.path, root]);
 
   const save = async () => {
     const scope = editorScope.current;
@@ -488,6 +496,7 @@ function PaneCard({
   agents,
   eco,
   hidden,
+  idle,
   update,
 }: {
   conversation: string;
@@ -497,6 +506,7 @@ function PaneCard({
   agents: readonly AgentInfo[];
   eco: boolean;
   hidden: boolean;
+  idle: boolean;
   update: (change: LayoutUpdate) => void;
 }) {
   const selected = layout.selected === pane.path;
@@ -609,6 +619,7 @@ function PaneCard({
           pane={pane}
           eco={eco}
           hidden={hidden}
+          idle={idle}
           onResolved={resolve}
           onObserved={observe}
           onSaved={saved}
@@ -639,6 +650,9 @@ export function ProjectWorkspacePanel({
   update: (change: LayoutUpdate) => void;
   openFile: () => void;
 }) {
+  const [previewScheme, setPreviewScheme] = useState<PreviewScheme>(() => {
+    try { return readPreviewScheme(localStorage.getItem(PREVIEW_SCHEME_KEY)); } catch { return "native"; }
+  });
   const visible = visibleWorkspacePanes(layout);
   const visiblePaths = new Set(visible.map((pane) => pane.path));
   const overflow = workspaceOverflowPanes(layout);
@@ -651,6 +665,9 @@ export function ProjectWorkspacePanel({
     update((current) => openWorkspacePane(current, address, "human"));
     setEntry("");
   };
+  // What is shown in the workspace keeps its own colours; this only tells a page that has both
+  // a light and a dark palette which one to use (preview-scheme.mjs).
+  const previewStyle = { "--workspace-preview-scheme": previewColorScheme(previewScheme, getComputedStyle(document.documentElement).colorScheme) } as CSSProperties;
   return (
     <section className="project-workspace" aria-label="Project Workspace" hidden={hidden}>
       <header className="project-workspace-head">
@@ -674,10 +691,20 @@ export function ProjectWorkspacePanel({
           {entryError && <small role="alert">Enter a secure web address (https) or map latitude, longitude.</small>}
         </form>
         {root && <span className="project-workspace-live"><i /> {eco ? "Eco live" : "Live"}</span>}
-        {root && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
-        <button type="button" className="btn small-btn"
-          onClick={() => update((current) => (current.panes.length ? { ...current, chatOnly: true } : { ...current, launcher: false }))}>
-          Chat full width
+        <button type="button" className="btn small-btn project-workspace-scheme"
+          data-chat-hint="Which palette a page with both a light and a dark one uses here: Native (this computer's setting), Match app theme, Light or Dark. Pages keep their own colours either way."
+          aria-label={`Preview colours: ${PREVIEW_SCHEME_LABELS[previewScheme]}. Press to change.`}
+          onClick={() => setPreviewScheme((current) => {
+            const next = nextPreviewScheme(current);
+            try { localStorage.setItem(PREVIEW_SCHEME_KEY, next); } catch { /* the choice lasts until the app closes */ }
+            return next;
+          })}>
+          Preview: {PREVIEW_SCHEME_LABELS[previewScheme]}
+        </button>
+        {root && layout.panes.length > 0 && <button type="button" className="btn small-btn" onClick={openFile}>Open file</button>}
+        <button type="button" className="btn small-btn" title="Close the workspace; what is open in it stays ready"
+          onClick={() => update(toggleWorkspace)}>
+          Close
         </button>
       </header>
       {overflow.length > 0 && (
@@ -694,11 +721,12 @@ export function ProjectWorkspacePanel({
         <div className="project-workspace-empty-box">
           <b>Nothing open yet</b>
           <p>Type a web address or a map point above{root ? ", or open a project file" : ""}. AIs in this conversation can open things here too.</p>
+          {root && <button type="button" className="btn small-btn" onClick={openFile}>Open a project file</button>}
         </div>
       )}
-      <div className={`project-workspace-grid tiles-${visible.length}`}>
+      <div className={`project-workspace-grid tiles-${visible.length}`} style={previewStyle}>
         {layout.panes.map((pane) => (
-          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} update={update} />
+          <PaneCard key={`${conversation}\u0000${root}\u0000${pane.path}`} conversation={conversation} root={root} pane={pane} layout={layout} agents={agents} eco={eco} hidden={!visiblePaths.has(pane.path)} idle={hidden || !visiblePaths.has(pane.path)} update={update} />
         ))}
       </div>
     </section>

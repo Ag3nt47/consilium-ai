@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "autocad",
+  "name": "AutoCAD",
+  "door": "scripting",
+  "find": {
+    "windows": {
+      "names": [],
+      "locations": ["%ProgramFiles%\\Autodesk\\AutoCAD *\\accoreconsole.exe"]
+    },
+    "macos": {
+      "names": [],
+      "locations": []
+    },
+    "linux": {
+      "names": [],
+      "locations": []
+    }
+  },
+  "version": { "args": [] },
+  "can": ["run AutoCAD commands on a drawing", "plot and convert drawings"],
+  "hand_over": {
+    "args": ["/i", "{input}", "/s", "{script}"],
+    "script": "{input} is a .dwg drawing and {script} a .scr file of AutoCAD commands"
+  },
+  "result": "What the script saves or plots, and AutoCAD's command line in the command output.",
+  "cautions": [
+    "A script can save over the drawing it is given: work on a copy.",
+    "Commands that need a window or a dialog do not work here.",
+    "AutoCAD must be installed with a licence; AutoCAD for Mac has no such program."
+  ],
+  "unverified": "The arguments /i and /s are written from memory and were not checked against an AutoCAD install. accoreconsole started with no arguments lists the ones it takes."
+}

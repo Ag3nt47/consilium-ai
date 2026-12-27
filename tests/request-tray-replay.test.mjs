@@ -8,7 +8,7 @@ import { peerCloudReviewProof } from "../src/peer-review-proof.mjs";
 const path = new URL("../src/App.tsx", import.meta.url);
 const app = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
 const functions = [
-  "requestKey", "requestResponseTargets", "requestWords", "withdraws", "requiresHumanApproval", "requestText",
+  "requestKey", "requestResponseTargets", "requestWords", "withdraws", "requiresHumanApproval", "requestText", "requestLines",
   "localAutoApprovalSignature", "answeredRequests", "pendingRequests",
 ];
 const source = functions.map((name) => {

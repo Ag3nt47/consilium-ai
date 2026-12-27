@@ -143,6 +143,10 @@ where
 }
 
 #[cfg(test)]
+#[path = "conversation_open_cost_tests.rs"]
+mod open_cost_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};

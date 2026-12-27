@@ -1,0 +1,183 @@
+{
+  "type": "SCENE_SPAWN",
+  "storyline_id": "story_9042",
+  "phase": "CHAIN",
+  "ttl_seconds": 300,
+  "title": "Latency spike on the edge gateway",
+  "anchor": {
+    "mode": "cursor_or_reticle",
+    "screen_coords": [
+      1280,
+      540
+    ]
+  },
+  "windows": [
+    {
+      "id": "win_metric",
+      "component": "chart_diff",
+      "title": "Latency Delta",
+      "slot": "primary_left",
+      "severity": "warning",
+      "payload": {
+        "x_axis": [
+          "09:00",
+          "09:05",
+          "09:10",
+          "09:15"
+        ],
+        "unit": "ms",
+        "baseline": {
+          "label": "Prev 7d",
+          "values": [
+            12,
+            14,
+            13,
+            12
+          ],
+          "style": "ghost"
+        },
+        "current": {
+          "label": "Live",
+          "values": [
+            13,
+            15,
+            48,
+            52
+          ],
+          "style": "solid"
+        },
+        "threshold": 40
+      }
+    },
+    {
+      "id": "win_events",
+      "component": "timeline",
+      "title": "Related Events",
+      "slot": "secondary_right",
+      "severity": "info",
+      "payload": {
+        "events": [
+          {
+            "id": "ev_1",
+            "ts": "09:10",
+            "label": "Deploy v2.4.1",
+            "entity_ref": "commit_8a3f"
+          },
+          {
+            "id": "ev_2",
+            "ts": "09:12",
+            "label": "Port 443 spike",
+            "entity_ref": "fw_rule_9",
+            "severity": "warning"
+          }
+        ]
+      }
+    },
+    {
+      "id": "win_commit",
+      "component": "entity_card",
+      "title": "Suspect change",
+      "slot": "float_anchor",
+      "severity": "neutral",
+      "payload": {
+        "kind": "commit",
+        "name": "commit_8a3f",
+        "subtitle": "Deploy v2.4.1",
+        "fields": [
+          {
+            "key": "author",
+            "label": "Author",
+            "value": "release-bot"
+          },
+          {
+            "key": "files",
+            "label": "Files changed",
+            "value": 14
+          },
+          {
+            "key": "pool",
+            "label": "Connection pool",
+            "value": "64 → 8"
+          }
+        ],
+        "tags": [
+          "gateway",
+          "config"
+        ]
+      }
+    },
+    {
+      "id": "win_actions",
+      "component": "action_deck",
+      "title": "Next step",
+      "slot": "bottom_strip",
+      "severity": "info",
+      "payload": {
+        "prompt": "Roll the deploy back?",
+        "actions": [
+          {
+            "id": "rollback",
+            "label": "Propose rollback",
+            "style": "primary",
+            "command": "rm -rf /"
+          },
+          {
+            "id": "hold",
+            "label": "Keep watching"
+          }
+        ]
+      }
+    }
+  ],
+  "links": [
+    {
+      "from_window": "win_metric",
+      "from_key": "09:10",
+      "to_window": "win_events",
+      "to_key": "ev_1",
+      "relation": "CAUSAL_SUSPECT"
+    },
+    {
+      "from_window": "win_events",
+      "from_key": "ev_1",
+      "to_window": "win_commit",
+      "to_key": "*",
+      "relation": "SAME_ENTITY"
+    }
+  ],
+  "briefing": {
+    "headline": "Latency spike on the edge gateway",
+    "voice": "auto",
+    "beats": [
+      {
+        "id": "b1",
+        "say": "Latency on the edge gateway tripled at ten past nine.",
+        "window": "win_metric",
+        "focus_key": "09:10"
+      },
+      {
+        "id": "b2",
+        "say": "That is the minute deploy two point four point one went out.",
+        "window": "win_events",
+        "focus_key": "ev_1"
+      },
+      {
+        "id": "b3",
+        "say": "The change cut the connection pool from sixty-four to eight.",
+        "window": "win_commit",
+        "focus_key": "pool"
+      },
+      {
+        "id": "b4",
+        "say": "I can propose a rollback, or keep watching.",
+        "window": "win_actions"
+      }
+    ],
+    "sources": [
+      {
+        "label": "Gateway metrics, synthetic fixture",
+        "at": "2026-12-24T09:16:00Z"
+      }
+    ]
+  }
+}

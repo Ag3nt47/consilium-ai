@@ -1,9 +1,10 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
-import { CardWriting, CardWritingView, TypedText, useCardTyping } from "./typed";
+import { CardWriting, CardWritingView, useCardTyping } from "./typed";
 import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
+import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
@@ -24,7 +25,7 @@ import { expireReconnectStatus, shouldAnnounceReconnect } from "./reconnect-stat
 import { observeSidebarFit } from "./sidebar-fit.mjs";
 import { councilFocus, followCouncilFocus } from "./council-focus.mjs";
 import { taskOwnership } from "./task-ownership.mjs";
-import { OS, dictationHint, paletteKey, paletteKeyWords, terminalName } from "./platform";
+import { OS, dictationHint, paletteKey, paletteKeyWords, searchKeyWords, terminalName } from "./platform";
 import { Fragment, forwardRef, lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -74,15 +75,29 @@ import {
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
 import { councilGroups } from "./council-groups.mjs";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
-import { RuleBooks } from "./RuleBooks";
+import { LocalWorkLogSwitch } from "./LocalWorkLogSwitch";
+import "./mission.css";
+import { later } from "./later";
+import "./side-by-side.css";
+import { shiftButton } from "./night-shift.mjs";
+import { missionStatus } from "./mission.mjs";
+import { ApprovalInboxButton } from "./ApprovalInboxButton";
+import { useMissions, useNightShift, useWaitingApprovals } from "./panel-hooks";
+import { CatchUpButton, CatchUpPanel, useCatchUp } from "./CatchUp";
+import { OllamaCard } from "./OllamaCard";
+import { keepTabInDialog } from "./modal-focus.mjs";
+import { answerTargets, badge, type WaitingItem } from "./approval-inbox.mjs";
+import { GuidesSwitch, ShortHistorySwitch } from "./GuidesSwitch";
+import { LiveDrafts, LiveRepliesSwitch } from "./LiveDrafts";
+import { LocalShapedRepliesSwitch } from "./LocalShapedReplies";
+import { LocalThinkingSwitch } from "./LocalThinking";
+import { MeaningSearchSettings } from "./MeaningSearch";
+import { ScorecardButton } from "./ScorecardButton";
 import { ProcessInventoryView } from "./ProcessInventoryView";
 import { canListen, canSpeak, isEcho, Listener, parseVoiceCommand, RESUME_AFTER_MS, startsInterrupt, voiceOn } from "./voice";
 import { onSpecialistVoice, refreshVoicePacks, VoiceDirector } from "./voice-packs";
-import { VoicePackPrompt, VoicePacksSettings } from "./VoicePacksSettings";
+import { VoicePackPrompt } from "./VoicePackPrompt";
 import { azureSpeechRegion } from "./azure-speech";
-import { VoiceSettings } from "./voicesettings";
-import { TrainingPacks } from "./TrainingPacks";
-import { MemoryInspector } from "./MemoryInspector";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
@@ -90,6 +105,8 @@ import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHoo
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
+import { addBelow, createDeliver, putBack } from "./deliver.mjs";
+import { OPEN_DIALOG, UNSAVED_EDIT, mayInterrupt, type HeldWork } from "./may-interrupt.mjs";
 import { installHoverTips } from "./tooltip";
 import { buildFeatureRequest, FEATURE_DESCRIPTION_MAX, FEATURE_NAME_MAX, wrappedFocusIndex } from "./feature-request.mjs";
 import { composerRoundCount, composerTargetIds, isFullCouncilSelection } from "./composer-routing.mjs";
@@ -98,8 +115,14 @@ import { MessagingIndicator, MessagingSettings } from "./messaging";
 import { ReleaseBuildBadge } from "./ReleaseBuildBadge";
 import { LinkIndicator, LinkSettings } from "./link";
 import { ConversationList } from "./ConversationList";
+import { ConversationSearch } from "./ConversationSearch";
+import { ActivityFeed } from "./ActivityFeed";
+import { StopButton, StoppedNote, useStopState } from "./StopButton";
+import { ResearchMenu } from "./ResearchMenu";
+import { MenuButtons, MenuReturn, useSideMenu } from "./SideMenu";
+import "./side-menu.css";
+import { messageElementId } from "./conversation-search.mjs";
 import type { BackdropMode, BackdropPrefs } from "./TelemetryBackdrop";
-import { ToolsSettings } from "./tools";
 import { MaterialCard } from "./MaterialCard";
 import { CardReveal, RevealOnArrival, commandRevealOutcomes, commandRevealReceipt, createCardArrivals, nestedRevealStyle, type CardArrivals, type CommandRevealState } from "./CardReveal";
 import { ChatAttachments } from "./ChatAttachments";
@@ -109,21 +132,23 @@ import { CiBadge, ProjectVersions } from "./projects";
 import { useCommandProgress, useMessageProgress } from "./LiveProgress";
 import { StatusBoxCard, StatusDock } from "./StatusBox";
 import { isStatusLanguage } from "./status-boxes.mjs";
+import { ACTION_PREFIX, CHANGE_ACTION, actionLine, isWidgetEditLanguage, isWidgetLanguage } from "./genui.mjs";
+import { WidgetActionLine, WidgetCard, WidgetEditCard, WidgetStage, useWidgetHub } from "./WidgetCard";
+import { SCENE_ACTION_PREFIX, isSceneLanguage } from "./scene.mjs";
+import { SceneActionLine, SceneChip, useAureliaScenes } from "./SceneChip";
 import { TaskBoardPanel } from "./tasks";
 import { WindowBridgeContext } from "./WindowBridge";
 import { aisForWindow, computerForWindow, runningForWindow, tasksForWindow, type BridgeSources } from "./window-bridge.mjs";
 import { estimate as estimateProgress, liveProgress } from "./live-progress.mjs";
-import { RepoDrawer } from "./repo";
-import { BranchesDrawer } from "./branches";
-import { CustomAiForm } from "./customai";
-import { demoAddAi, demoDraft, demoRuleBooks, demoSettings, demoTheme } from "./demo";
+import { demoData } from "./demo-data";
+import { DEMO_TOUR, IN_SHELL, playDemo, takeDemoReturn } from "./demo-guard.mjs";
 import { ProjectWorkspacePanel, createProjectWorkspaceActions, useProjectWorkspace } from "./ProjectWorkspace";
-import { workspaceIsOpen } from "./workspace-state.mjs";
+import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
-import { activityColorGroup, activityLegendText } from "./activity-colors.mjs";
+import { activityColorGroup } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
 import { explainabilityRow } from "./explainability-rows.mjs";
-import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeInline } from "./chat-highlights.mjs";
+import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeStyled } from "./chat-highlights.mjs";
 import {
   EXPLAINABILITY_SETTLE_MS,
   createSlotFloorState,
@@ -131,12 +156,31 @@ import {
   slotMinBlockSize,
   type SlotFloorState,
 } from "./explainability-layout.mjs";
+// Last, so that it keeps the last word over the panels' own styles.
+import "./styles.css";
 
+const demoTour = DEMO_TOUR !== null;
+const { demoAddAi = false, demoDraft = "", demoRuleBooks = false, demoSettings = false, demoTheme = null } = demoData() ?? {};
+const ApprovalInbox = later(() => import("./ApprovalInbox").then((module) => module.ApprovalInbox));
+const BranchesDrawer = later(() => import("./branches").then((module) => module.BranchesDrawer));
+const CustomAiForm = later(() => import("./customai").then((module) => module.CustomAiForm));
+const DemoDirector = later(() => import("./DemoDirector").then((module) => module.DemoDirector));
+const MemoryInspector = later(() => import("./MemoryInspector").then((module) => module.MemoryInspector));
+const MissionPanel = later(() => import("./MissionPanel").then((module) => module.MissionPanel));
+const NightShiftPanel = later(() => import("./NightShift").then((module) => module.NightShiftPanel));
+const RepoDrawer = later(() => import("./repo").then((module) => module.RepoDrawer));
+const RuleBooks = later(() => import("./RuleBooks").then((module) => module.RuleBooks));
+const ToolsSettings = later(() => import("./tools").then((module) => module.ToolsSettings));
+const TrainingPacks = later(() => import("./TrainingPacks").then((module) => module.TrainingPacks));
+const VoicePacksSettings = later(() => import("./VoicePacksSettings").then((module) => module.VoicePacksSettings));
+const VoiceSettings = later(() => import("./voicesettings").then((module) => module.VoiceSettings));
 const UpgradeProgress = lazy(() => import("./UpgradeProgress"));
 const WINDOW_CONTROL = (OS === "mac" || OS === "windows") && IN_APP;
 const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
+const AppHarness = lazy(() => import("./AppHarness"));
+const McpServers = lazy(() => import("./McpServers"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 const AgentRoster = lazy(() => import("./AgentRoster"));
 
@@ -192,6 +236,8 @@ function loadPrefs(): Prefs {
 // Where the human was before a screen update reloaded the page (read once, at load). It stays
 // saved until this screen confirms it started, so a rolled-back swap still restores it.
 const RESUME = IN_APP ? peekResume(sessionStorage) : null;
+// Back from the demo: the conversation and unsent message that were open when it started.
+const BACK = IN_APP && !RESUME ? takeDemoReturn() : null;
 
 function savePrefs(p: Prefs) {
   try {
@@ -386,20 +432,18 @@ function formatTokens(n: number): string {
   return num(n);
 }
 
-/** A line of text with `inline code` spans and @participant mentions rendered cleanly. */
+/** A line of text with `inline code` spans, **bold** and @participant mentions rendered cleanly. */
 type InlineProgress = { visible: number; cursor: boolean };
 
 function Inline({ text, agents = [], writingDelay, progress }: { text: string; agents?: readonly AgentInfo[]; writingDelay?: number; progress?: InlineProgress }) {
-  const tokens = tokenizeInline(text, agents);
-  if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text") {
+  const tokens = tokenizeStyled(text, agents);
+  if (writingDelay !== undefined && tokens.length === 1 && tokens[0].type === "text" && !tokens[0].bold) {
     return <CardWriting text={tokens[0].text} enabled delay={writingDelay} />;
   }
   const render = (length: number) => {
-    let offset = 0;
-    return tokens.map((tok, i) => {
+    const drawn = tokens.map((tok, i) => {
         const codeMark = tok.type === "code" ? 1 : 0;
-        const shown = tok.text.slice(0, Math.max(0, length - offset - codeMark));
-        offset += tok.text.length + 2 * codeMark;
+        const shown = tok.text.slice(0, Math.max(0, length - tok.at - codeMark));
         if (!shown) return null;
         if (tok.type === "code") return <code key={i}>{shown}</code>;
         if (tok.type === "mention") {
@@ -416,6 +460,7 @@ function Inline({ text, agents = [], writingDelay, progress }: { text: string; a
         }
         return shown;
     });
+    return drawn.map((part, i) => part !== null && tokens[i].bold ? <strong key={i}>{part}</strong> : part);
   };
   if (progress && (progress.visible < text.length || progress.cursor)) {
     return <CardWritingView full={render(text.length)} visible={render(progress.visible)} cursor={progress.cursor} />;
@@ -478,6 +523,36 @@ function requestText(line: string): string | null {
   return /^\s*REQUEST:\s*(\S.*)$/i.exec(line)?.[1].trim() ?? null;
 }
 
+/** One line of a message that the request scans act on: a REQUEST or a WITHDRAW, and which line it is. */
+type RequestLine = { line: number; request: string; withdrawal?: undefined } | { line: number; withdrawal: string; request?: undefined };
+
+/**
+ * The REQUEST and WITHDRAW lines of one message, read once. Three scans below run for every event
+ * that arrives, and each cut every message of the conversation into lines again: about 70 ms an
+ * event at 5,000 long messages. A message's text is not changed after it is written, so its lines
+ * are kept beside it for as long as the message itself is, and the text is compared in case one
+ * ever is. The table hangs on this function, not beside it, because
+ * tests/request-tray-replay.test.mjs lifts these functions out of the file by name.
+ */
+function requestLines(event: ChatEvent): readonly RequestLine[] {
+  const self = requestLines as typeof requestLines & { kept?: WeakMap<ChatEvent, { text: string; lines: readonly RequestLine[] }> };
+  const kept = (self.kept ??= new WeakMap());
+  const known = kept.get(event);
+  if (known && known.text === event.text) return known.lines;
+  const lines: RequestLine[] = [];
+  for (const [line, text] of event.text.split(/\r?\n/).entries()) {
+    const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
+    if (withdrawal) {
+      lines.push({ line, withdrawal });
+      continue;
+    }
+    const request = requestText(text);
+    if (request) lines.push({ line, request });
+  }
+  kept.set(event, { text: event.text, lines });
+  return lines;
+}
+
 /**
  * Stable identity of the ordinary local requests that should wake an already-enabled Auto-run
  * chat. Depending on the request keys, rather than only whether one exists, also wakes when one
@@ -502,8 +577,7 @@ function localAutoApprovalSignature(
     if (event.ts < freshAfter || event.source_event) continue;
     if (memberIds && !memberIds.includes(event.sender)) continue;
     let requestIndex = 0;
-    for (const [index, line] of event.text.split(/\r?\n/).entries()) {
-      const request = requestText(line);
+    for (const { line: index, request } of requestLines(event)) {
       if (!request) continue;
       const structured = event.requests?.[requestIndex++] === request;
       const key = requestKey(event.id, index);
@@ -628,8 +702,7 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     if (e.sender !== "human") {
       const me = `${e.sender}|${e.via ?? ""}`;
       let requestIndex = 0;
-      for (const [line, text] of e.text.split(/\r?\n/).entries()) {
-        const withdrawal = /^\s*WITHDRAW:\s*(.+)$/i.exec(text)?.[1].trim();
+      for (const { line, request, withdrawal } of requestLines(e)) {
         if (withdrawal) {
           for (const [request, keys] of [...waiting]) {
             if (!withdraws(withdrawal, request)) continue;
@@ -643,7 +716,6 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
           }
           continue;
         }
-        const request = requestText(text);
         if (!request) continue;
         const key = requestKey(e.id, line);
         const entry = { key, request, sender: e.sender };
@@ -683,8 +755,7 @@ function pendingRequests(events: ChatEvent[], answered: Map<string, RequestResol
   for (const e of events) {
     if ((e.seq <= afterSeq && e.ts < freshAfter) || (e.kind !== "message" && e.kind !== "error") || e.sender === "human") continue;
     let requestIndex = 0;
-    for (const [line, text] of e.text.split(/\r?\n/).entries()) {
-      const request = requestText(text);
+    for (const { line, request } of requestLines(e)) {
       if (!request) continue;
       const structured = e.requests?.[requestIndex++] === request;
       // The historical migration floor must not discard a fresh structured request on a
@@ -741,7 +812,11 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
         if (fi !== undefined) {
           const fence = fences[fi];
           if (fence.closed && isStatusLanguage(fence.lang)) return <StatusBoxCard key={i} source={fence.code} at={event.ts} />;
+          if (fence.closed && isWidgetLanguage(fence.lang)) return <WidgetCard key={i} source={fence.code} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isWidgetEditLanguage(fence.lang)) return <WidgetEditCard key={i} source={fence.code} eventId={event.id} by={senderName(event.sender, [...agents])} at={event.ts} reveal={reveal} writing={writing && netrunner} order={fi} />;
+          if (fence.closed && isSceneLanguage(fence.lang)) return <SceneChip key={i} source={fence.code} conversation={event.conversation} />;
           if (fence.closed && isMaterialLanguage(fence.lang)) return <MaterialCard key={i} source={fence.code} reveal={reveal} order={fi} writing={writing && netrunner} />;
+          if (isMcpCall(fence)) return <McpCallBox key={i} event={event} code={fence.code} index={fi} />;
           if (isComputerControl(fence)) return <ComputerControlBox key={i} event={event} fence={fence} index={fi}
             actions={WINDOW_CONTROL && isLocalControlRequest(event) ? controls : undefined} />;
           const commandOutput = fence.closed && fence.lang === "text" ? output : undefined;
@@ -776,6 +851,8 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
           );
         }
         if (inside.has(i)) return null;
+        if (event.sender === "human" && line.includes(ACTION_PREFIX)) return <div key={i}><WidgetActionLine text={line} /></div>;
+        if (event.sender === "human" && line.includes(SCENE_ACTION_PREFIX)) return <div key={i}><SceneActionLine text={line} /></div>;
         if (/^\s*\(command ref [^\s#)]+#\d+\)\s*$/.test(line)) return null;
         const add = /^\s*ADD_AI:\s*(.*)$/i.exec(line);
         if (add && add[1].trim()) {
@@ -1316,6 +1393,7 @@ function agentState(a: AgentInfo): "ready" | "signin" | "missing" | "benched" {
 function isExhausted(a: AgentInfo): boolean {
   if (isLocalOffline(a)) return false;
   if (agentState(a) === "benched") return true;
+  if (a.id === "gemini" && a.gemini_lowest_retry) return false;
   const u = a.usage;
   if (!u) return false;
   return (u.overall?.remaining_percent ?? u.remaining_percent) <= 0;
@@ -2362,7 +2440,7 @@ const TranscriptRow = memo(function TranscriptRow({
     <Fragment>
     <RevealOnArrival arrivals={cardArrivals} eventId={e.id} surface="message" enabled={cardReveal} readyToReveal={readyForArrival} activeDuration={netrunnerReveal ? NETRUNNER_REVEAL_ACTIVE_MS : undefined}>
       {(active, waiting) => e.kind === "message" ? (
-        <article key={e.id} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
+        <article key={e.id} id={messageElementId(e.id)} className={`msg from-${e.sender}`} data-hud-node={e.sender.toUpperCase()}
           data-reveal="message" data-reveal-active={active ? "true" : undefined}
           data-reveal-waiting={waiting ? "true" : undefined}
           data-reveal-speaker={e.sender === "human" ? "human" : e.sender === "consilium" ? "system" : "ai"}>
@@ -2513,6 +2591,8 @@ const DraftBox = memo(
   ),
 );
 
+const NO_CHAT_TO_ATTACH = "Couldn't attach: open a conversation first.";
+
 function folderName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
@@ -2578,8 +2658,10 @@ export default function App() {
   const [turn, setTurn] = useState<TurnState | null>(null);
   const [activities, setActivities] = useState<Record<string, AgentActivity>>({});
   const draftBox = useRef<DraftHandle>(null);
-  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? "" : demoDraft).trim());
+  const [draftEmpty, setDraftEmpty] = useState(!(IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft).trim());
   const setDraft = useCallback((text: string) => draftBox.current?.set(text), []);
+  /** Text a card or a window offers for the message box: it never replaces what is there. */
+  const offerDraft = useCallback((text: string) => setDraft(addBelow(draftBox.current?.get() ?? "", text)), [setDraft]);
   // The reply arrow on a message: addresses its sender (an AI on this computer) and quotes it in
   // the prompt box, keeping whatever was already typed below the quote.
   const replyTo = useCallback((e: ChatEvent) => {
@@ -2625,6 +2707,9 @@ export default function App() {
   };
   const agentNames = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, a.name])), [agents]);
   const [error, setError] = useState<string | null>(null);
+  // Everything the window sends goes through this one: a second click joins the first, a failure
+  // puts back what was taken, and it is shown (deliver.mjs).
+  const [deliver] = useState(() => createDeliver(setError));
   const [showSettings, setShowSettings] = useState(!IN_APP && demoSettings);
   const [showLocalAiPreferences, setShowLocalAiPreferences] = useState(false);
   const [showRuleBooks, setShowRuleBooks] = useState(!IN_APP && demoRuleBooks);
@@ -2654,6 +2739,20 @@ export default function App() {
   const [budgetWarning, setBudgetWarning] = useState<{ id: string; text: string; message: string } | null>(null);
   const budgetCheck = useRef(false);
   const [showPalette, setShowPalette] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [showInbox, setShowInbox] = useState(false);
+  const inbox = useWaitingApprovals();
+  const [showCatchUp, setShowCatchUp] = useState(false);
+  const catchUp = useCatchUp();
+  useEffect(() => {
+    document.addEventListener("keydown", keepTabInDialog);
+    return () => document.removeEventListener("keydown", keepTabInDialog);
+  }, []);
+  const [showMission, setShowMission] = useState(false);
+  const mission = useMissions(current);
+  const [showNight, setShowNight] = useState(false);
+  const night = useNightShift();
+  const waitingHere = inbox.waiting?.groups.find((group) => group.conversation === current)?.items.length ?? 0;
   // Voice chat: whether replies are being read aloud right now, and what the recogniser is hearing.
   const [speakingAgent, setSpeakingAgent] = useState<string | null>(null);
   const [speakingName, setSpeakingName] = useState<string | null>(null);
@@ -2900,19 +2999,29 @@ export default function App() {
   // moment, with no dialog open and nothing half-typed outside the draft. The open conversation
   // and the draft come back after the reload.
   const lastActivity = useRef(Date.now());
-  const autoApply = useRef<() => void>(() => undefined);
-  autoApply.current = () => {
+  /** What the person would lose or be pulled away from right now (may-interrupt.mjs). */
+  const heldWork = useRef(() => ({}) as Required<HeldWork>);
+  heldWork.current = () => {
     const active = document.activeElement as HTMLElement | null;
     const editable = active && (active.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
+    return {
+      draft: draftBox.current?.get() ?? "",
+      attachments: pending.length,
+      sending: deliver.sending(),
+      unsavedEdits: document.querySelectorAll(UNSAVED_EDIT).length,
+      dialogOpen: Boolean(document.querySelector(OPEN_DIALOG)),
+      editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
+      capturing: voiceRef.current || Boolean(heard) || speakingAgent !== null,
+    };
+  };
+  const autoApply = useRef<() => void>(() => undefined);
+  autoApply.current = () => {
     const ready = readyToApply({
+      ...heldWork.current(),
       enabled: prefs.autoApplyUi,
       staged: Boolean(stagedUi) && !staged,
       updating,
-      dialogOpen: Boolean(document.querySelector('[aria-modal="true"]')),
-      editingOther: Boolean(editable && !active!.hasAttribute("data-draft")),
       reading: !followRef.current,
-      attachments: pending.length,
-      capturing: voiceRef.current || Boolean(heard) || speakingAgent !== null,
       idleMs: Date.now() - lastActivity.current,
     });
     if (!ready || autoApplySkipped.current === (stagedUi?.version ?? "")) return;
@@ -3050,10 +3159,10 @@ export default function App() {
       await api.tasksApply(conversation, op);
     },
     say: (text) => {
-      draftBox.current?.set(text);
+      offerDraft(text);
       draftBox.current?.focus();
     },
-  }), []);
+  }), [offerDraft]);
   const [reducedMotion, setReducedMotion] = useState(() => typeof window !== "undefined"
     && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
   useEffect(() => {
@@ -3357,7 +3466,7 @@ export default function App() {
       void azureSpeechRegion();
       if (IN_APP) void refreshVoicePacks().catch(() => undefined);
       // After a screen update, reopen the conversation the human had open.
-      const first = list.find((c) => c.id === RESUME?.conversation) ?? list[0] ?? (await api.create());
+      const first = list.find((c) => c.id === (RESUME?.conversation ?? BACK?.conversation)) ?? list[0] ?? (await api.create());
       if (!list.length) await refreshList();
       setCurrent(first.id);
     }).catch((e) => setError(`Couldn't load your conversations: ${e}. Sending a message will try again.`));
@@ -3407,6 +3516,10 @@ export default function App() {
       if (e.kind === "message" && e.sender !== "human") pollStaged();
       // A note from Consilium (an AI ran out of usage, or is back, or council on/off changed) changes the AIs' status.
       if (e.sender === "consilium") {
+        if (e.kind === "system" && e.text.startsWith("Model fallback:")) {
+          setToast(e.text);
+          setTimeout(() => setToast((current) => current === e.text ? null : current), 8000);
+        }
         refreshAgents();
         if (currentRef.current) api.switchedOff(currentRef.current).then(setOffHere).catch(() => setOffHere([]));
       }
@@ -3483,11 +3596,16 @@ export default function App() {
     });
     const un4 = onReconnectFocus(async (focus) => {
       const list = await refreshList().catch(() => [] as Conversation[]);
-      if (disposed || !list.some((conversation) => conversation.id === focus.conversation)) return;
-      if (currentRef.current !== focus.conversation) {
-        setCurrent(focus.conversation);
-        setToast("Reconnected and opened the newest synced chat.");
+      const newest = list.find((conversation) => conversation.id === focus.conversation);
+      if (disposed || !newest || currentRef.current === newest.id) return;
+      // Opening another chat drops its attachments and unsaved workspace edits, so with anything
+      // in hand the person is told and stays where they are.
+      if (!mayInterrupt(heldWork.current())) {
+        showReconnectToast(`Reconnected. The newest synced chat is “${newest.title}”.`, 6500);
+        return;
       }
+      setCurrent(newest.id);
+      showReconnectToast("Reconnected and opened the newest synced chat.", 3500);
     });
     const lastReconnectSeen = new Map<string, number>();
     const showReconnectToast = (message: string, delay: number) => {
@@ -3848,8 +3966,13 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
+        setShowPalette(false);
+        setShowSearch((shown) => !shown);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowSearch(false);
         setShowPalette((prev) => {
           if (!prev) {
             setPaletteQuery("");
@@ -3908,6 +4031,8 @@ export default function App() {
     window.addEventListener("pointerup", stop, { once: true });
   };
   const busy = turn?.state === "running" && turn.conversation === current;
+  const { state: stopState, stop: stopChat } = useStopState(current, busy, events[events.length - 1]?.id);
+  const runningMission = mission.missions.find((item) => item.state === "working");
   // Every AI answers at the same time, so several can be thinking at once.
   const thinkingIds = busy ? (turn?.agents?.length ? turn.agents : turn?.agent ? [turn.agent] : []) : [];
   const progressPeers = linkStatus?.enabled ? linkStatus.peers : [];
@@ -3923,6 +4048,7 @@ export default function App() {
       name: senderName(id, agents),
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "thinking",
+      at: activity?.updated_at,
       ...explainabilityRow(task, percent, activity, "Thinking"),
     })),
     ...peerProgress.map(({ id, node, computer, activity, task, percent }) => ({
@@ -3930,6 +4056,7 @@ export default function App() {
       name: `${senderName(id, agents)} (${computer})`,
       nameColor: participantColor(id, agents),
       kind: activity?.kind ?? "working",
+      at: activity?.updated_at,
       ...explainabilityRow(task, percent, activity, "Working"),
     })),
   ].map((activity) => ({ ...activity, group: activityColorGroup(activity.kind, activity.colorLabel) }));
@@ -4060,7 +4187,8 @@ export default function App() {
       setOpenModelPicker(id);
       setOpenAccessPicker(null);
       setPickerAnchorRect(el.getBoundingClientRect());
-      if (!modelChoices[id]) {
+      // Refresh after a CLI update, account change or a failed/empty catalog read.
+      if (!loadingModels[id]) {
         setLoadingModels((prev) => ({ ...prev, [id]: true }));
         api.listModels(id)
           .then((choices) => setModelChoices((prev) => ({ ...prev, [id]: choices })))
@@ -4110,7 +4238,9 @@ export default function App() {
         setPickerAnchorRect(null);
       }
     }
-    function handleScrollOrResize() {
+    function handleScrollOrResize(e: Event) {
+      // A live Codex catalog can overflow the model menu; scrolling its choices must not close it.
+      if (e.type === "scroll" && e.target instanceof Element && e.target.closest(".picker-popover")) return;
       setOpenModelPicker(null);
       setOpenAccessPicker(null);
       setPickerAnchorRect(null);
@@ -4248,26 +4378,30 @@ export default function App() {
       }
       return;
     }
-    // Enter used to do nothing at all when no conversation was open (for example when the list
-    // failed to load at startup). Open the newest one, or start one, and send there instead.
-    let id = current;
-    if (!id) {
-      try {
-        const list = await refreshList();
-        id = (list[0] ?? (await api.create())).id;
-        setCurrent(id);
-      } catch (e) {
-        setError(`Couldn't send: no conversation is open, and opening one failed (${e}). Your message is still in the box.`);
-        return;
-      }
-    }
     setError(null);
+    // Taken before anything is waited for, so a second Enter finds an empty box.
     const files = pending;
     setDraft("");
     setPending([]);
+    let id = current;
+    // Attachments stay with the conversation they were made in.
+    const filesFit = () => !files.length || id === currentRef.current;
     // If the app's engine doesn't answer, say so instead of leaving the box empty and silent.
     const slow = window.setTimeout(() => setError("Your message is taking unusually long to send. It will appear here once Consilium accepts it."), 15000);
-    try {
+    await deliver(async () => {
+      // Enter used to do nothing at all when no conversation was open (for example when the list
+      // failed to load at startup). Open the newest one, or start one, and send there instead.
+      // A message sent while that is under way waits for the same conversation.
+      id ??= await deliver.once("open-chat", async () => {
+        try {
+          const list = await refreshList();
+          const opened = (list[0] ?? (await api.create())).id;
+          setCurrent(opened);
+          return opened;
+        } catch (e) {
+          throw new Error(`Couldn't send: no conversation is open, and opening one failed (${e}). Your message is still in the box.`);
+        }
+      });
       const { to, useLocalFallback } = composerTargets();
       ownSendRef.current = true;
       const message = await api.send(
@@ -4275,14 +4409,15 @@ export default function App() {
       );
       showSentMessage(message);
       setError((e) => (e?.startsWith("Your message is taking") ? null : e));
-    } catch (e) {
-      ownSendRef.current = false;
-      setDraft(text);
-      setPending(files);
-      setError(String(e));
-    } finally {
-      window.clearTimeout(slow);
-    }
+    }, {
+      back: () => {
+        ownSendRef.current = false;
+        setDraft(putBack(draftBox.current?.get() ?? "", text));
+        if (filesFit()) setPending((since) => [...files, ...since]);
+      },
+      failed: (why) => filesFit() ? why : `${why.replace(/[.\s]+$/, "")}. Your message is back in the box. Its files belong to the other conversation: attach them again there.`,
+    });
+    window.clearTimeout(slow);
   }
 
   async function launchModule(prompt: string, attachments: Attachment[]) {
@@ -4303,34 +4438,30 @@ export default function App() {
     if (!current || !members.length || requestingStatus) return;
     setRequestingStatus(true);
     setError(null);
-    try {
+    return deliver(async () => {
       await api.send(
         current,
         "Status request: Each AI, report only your own work now. Include what is done, what is in progress, any blocker, uncommitted changes, and your next step. Be concise and do not duplicate another AI's report.",
         members.map((member) => member.id),
         1,
       );
-    } catch (e) {
-      setError(`Couldn't request status: ${e}`);
-    } finally {
-      setRequestingStatus(false);
-    }
+    }, { key: "status-request", failed: (why) => `Couldn't request status: ${why}` }).finally(() => setRequestingStatus(false));
   }
 
   // Request Update: install what's already built, or else ask the council to find, build and stage the next one.
   // Every linked computer is asked to update too, first, since installing here quits the app.
   async function requestUpdate() {
     if (updating || requestingUpdate) return;
-    const peers = await api.requestPeerUpdate().catch((e) => {
-      setError(`Couldn't ask the linked computers to update: ${e}`);
-      return 0;
-    });
-    if (staged) return updateNow();
-    if (stagedUi) return applyUi();
-    if (!current || !members.length) return;
     setRequestingUpdate(true);
     setError(null);
-    try {
+    return deliver(async () => {
+      const peers = await api.requestPeerUpdate().catch((e) => {
+        setError(`Couldn't ask the linked computers to update: ${e}`);
+        return 0;
+      });
+      if (staged) return updateNow();
+      if (stagedUi) return applyUi();
+      if (!current || !members.length) return;
       await api.send(
         current,
         (peers
@@ -4342,11 +4473,7 @@ export default function App() {
         members.map((member) => member.id),
         1,
       );
-    } catch (e) {
-      setError(`Couldn't request an update: ${e}`);
-    } finally {
-      setRequestingUpdate(false);
-    }
+    }, { key: "update-request", failed: (why) => `Couldn't request an update: ${why}` }).finally(() => setRequestingUpdate(false));
   }
 
   // The update button's hover menu: focus on chosen projects, or review every GitHub project.
@@ -4390,7 +4517,8 @@ export default function App() {
 
   async function attachPaths(paths: string[]) {
     const conversation = current;
-    if (!conversation || !paths.length) return;
+    if (!paths.length) return;
+    if (!conversation) return setError(NO_CHAT_TO_ATTACH);
     const result = await attachPathBatch(
       paths,
       (path) => api.attachFiles(conversation, [path]),
@@ -4405,7 +4533,11 @@ export default function App() {
   }
 
   async function attachPicked() {
-    attachPaths(await api.pickFiles());
+    try {
+      await attachPaths(await api.pickFiles());
+    } catch (e) {
+      setError(`Couldn't attach files: ${e}`);
+    }
   }
 
   // Pasted files (a screenshot, say) are attached; pasted text goes into the message as usual.
@@ -4433,7 +4565,7 @@ export default function App() {
   attachPastedRef.current = attachPasted;
 
   async function attachPasted(files: File[]) {
-    if (!current) return;
+    if (!current) return setError(NO_CHAT_TO_ATTACH);
     for (const f of files) {
       try {
         const data = Array.from(new Uint8Array(await f.arrayBuffer()));
@@ -4506,6 +4638,18 @@ export default function App() {
   // Attachments belong to the conversation they were made in.
   useEffect(() => setPending([]), [current]);
 
+  // A click in a widget (WidgetCard.tsx) goes to the AI that drew it, as one typed line. So does
+  // an answer given in the widget's window on the Aurelia HUD, which may belong to a
+  // conversation that is not the one open: `conversation` then says which.
+  useWidgetHub(events, (action, _widget, author, conversation = current ?? undefined) => {
+    if (!conversation) throw new Error("No conversation is open.");
+    // An answer goes to the AI that asked. A change request goes to whoever you are asking in
+    // the message box, so any of them can take the card on.
+    const to = action.action !== CHANGE_ACTION && author && agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
+    if (conversation === currentRef.current) ownSendRef.current = true;
+    return api.send(conversation, actionLine(action), to, 1).then(showSentMessage);
+  }, (sender) => senderName(sender, agents));
+
   // A spoken message is sent as soon as the human pauses.
   sendTextRef.current = (text: string) => {
     if (!current) return;
@@ -4516,6 +4660,13 @@ export default function App() {
   };
 
   const voice = useMemo(() => voiceOn(events), [events]);
+  // A `scene` fence goes to the Aurelia HUD (SceneChip.tsx). A choice made there comes back to
+  // the AI that drew the scene, in the conversation it belongs to, as one typed line.
+  useAureliaScenes(events, current, voice, (conversation, line, author) => {
+    const to = agents.some((agent) => agent.id === author) ? [author] : composerTargets().to;
+    if (conversation === currentRef.current) ownSendRef.current = true;
+    return api.send(conversation, line, to, 1).then(showSentMessage);
+  });
   const playbackSpectrum = usePlaybackSpectrum(voice, current);
   const dictation = useLocalDictation(voice && canListen);
   voiceRef.current = voice;
@@ -4620,6 +4771,22 @@ export default function App() {
         return next;
       });
     }
+  }
+
+  // An answer from the inbox, for any conversation. It goes through the command the item's own card
+  // uses, so the back end reads the stored message again and refuses what was already answered.
+  function decideWaiting(conversation: string, item: WaitingItem, approved: boolean): Promise<unknown> {
+    const { to, useLocalFallback } = answerTargets(item, members.map((member) => member.id));
+    if (item.kind === "request") {
+      return api.send(conversation, decisionText(item.text, approved), to, 1, false, [], useLocalFallback, requestKey(item.event, item.index));
+    }
+    if (item.kind === "tool") {
+      return approved ? api.runMcpCall(conversation, item.event, item.index) : api.denyMcpCall(conversation, item.event, item.index);
+    }
+    if (item.kind !== "command") return Promise.reject(new Error("Open its conversation to review window control."));
+    return approved
+      ? api.runCommand(conversation, item.event, item.index)
+      : api.send(conversation, deniedText(senderName(item.sender, agents), item.event, item.index), members.some((m) => m.id === item.sender) ? [item.sender] : [], 1);
   }
 
   // A custom response resolves the request just like Approve/Deny, while preserving the exact
@@ -4966,6 +5133,39 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowStart]);
 
+  // A search result the human opened. The message may be in another conversation that is still
+  // loading, or in the part of this one that is not drawn, so the jump waits for it to be on the
+  // page and gives up quietly after a few seconds.
+  const [searchJump, setSearchJump] = useState<{ conversation: string; event: string; until: number } | null>(null);
+  function openSearchResult(conversation: string, event: string | null) {
+    if (conversation !== current) setCurrent(conversation);
+    setSearchJump(event ? { conversation, event, until: Date.now() + 6000 } : null);
+  }
+  useEffect(() => {
+    if (!searchJump) return;
+    if (Date.now() > searchJump.until) {
+      setSearchJump(null);
+      return;
+    }
+    if (current !== searchJump.conversation) return;
+    const at = events.findIndex((e) => e.id === searchJump.event);
+    if (at < 0) return;
+    const start = startForIndex(windowStart, at);
+    followRef.current = false;
+    if (start !== windowStart) {
+      setWindowStart(start);
+      return;
+    }
+    const el = document.getElementById(messageElementId(searchJump.event));
+    if (!el) return;
+    setSearchJump(null);
+    el.scrollIntoView({ behavior: "auto", block: "center" });
+    el.classList.remove("search-flash");
+    void el.offsetWidth;
+    el.classList.add("search-flash");
+    window.setTimeout(() => el.classList.remove("search-flash"), 1600);
+  }, [searchJump, current, events, windowStart]);
+
   function focusTray(index: number) {
     const n = pendingItems.length;
     if (!n) return;
@@ -5019,9 +5219,11 @@ export default function App() {
   }
 
   async function newConversation() {
-    const c = await api.create();
-    await refreshList();
-    setCurrent(c.id);
+    return deliver(async () => {
+      const c = await api.create();
+      await refreshList();
+      setCurrent(c.id);
+    }, { key: "new-chat", failed: (why) => `Couldn't open a new conversation. ${why}` });
   }
 
   async function exportCurrent() {
@@ -5037,16 +5239,19 @@ export default function App() {
   }
 
   // Deleting asks first in an in-app dialog (confirm() isn't reliably shown in the app window).
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // It keeps the conversation it was opened for: another one may open behind it.
+  const [confirmDelete, setConfirmDelete] = useState<{ id: string; title: string } | null>(null);
   function deleteCurrent() {
-    if (current && meta) setConfirmDelete(true);
+    if (current && meta) setConfirmDelete({ id: current, title: meta.title });
   }
   async function deleteConfirmed() {
-    setConfirmDelete(false);
-    if (!current || !meta) return;
+    if (!confirmDelete) return;
+    const { id } = confirmDelete;
+    setConfirmDelete(null);
     try {
-      await api.remove(current);
+      await api.remove(id);
       const list = await refreshList();
+      if (currentRef.current !== id) return;
       if (list.length) setCurrent(list[0].id);
       else newConversation();
     } catch (e) {
@@ -5094,10 +5299,7 @@ export default function App() {
       const removed = await api.removeAll(operationId);
       const peerCount = deleteAllPlan.peers.length;
       const summary = `${removed} conversation${removed === 1 ? "" : "s"} deleted`;
-      await newConversation().catch((e) => {
-        setError(`Couldn't open a new conversation. ${e}`);
-        void refreshList().catch(() => undefined);
-      });
+      if (!(await newConversation()).ok) void refreshList().catch(() => undefined);
       resetDeleteAll();
       setToast(peerCount ? `${summary} here. Deletion requested on ${peerCount} linked computer${peerCount === 1 ? "" : "s"}.` : summary);
       setTimeout(() => setToast(null), 2500);
@@ -5404,8 +5606,10 @@ export default function App() {
 
   async function clearFolder() {
     if (!current) return;
-    await api.setWorkspace(current, null);
-    refreshList();
+    return deliver(async () => {
+      await api.setWorkspace(current, null);
+      await refreshList();
+    }, { key: "clear-folder", failed: (why) => `Couldn't remove the folder: ${why}` });
   }
 
   async function setupAgent(a: AgentInfo, action?: "install" | "signin" | "update") {
@@ -5431,6 +5635,12 @@ export default function App() {
 
   const paletteCommands = useMemo(() => [
     { id: "new-conv", name: "New Conversation", hint: "Start a fresh topic", run: () => { newConversation(); } },
+    { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
+    { id: "catch-up", name: "Catch Me Up", hint: "What finished, failed and changed in the last 24 hours, from saved records", run: () => { inbox.refresh(); setShowCatchUp(true); } },
+    { id: "mission", name: "Mission", hint: "Give the council one job, with a checked end, a report and undo", run: () => { if (current) setShowMission(true); } },
+    { id: "night-shift", name: "Night Shift", hint: "A list of jobs the council does while you are away, each checked, reviewed and kept on a branch", run: () => setShowNight(true) },
+    { id: "workspace", name: "Workspace", hint: "Open or close the workspace beside the chat: files, web pages, maps, AI-built windows", run: () => { if (current) projectWorkspace.update(toggleWorkspace); } },
+    { id: "search", name: "Search Every Conversation", hint: `Find a message in any conversation (${searchKeyWords})`, run: () => setShowSearch(true) },
     { id: "status", name: "Request Council Status", hint: "Ask every AI for its current work and next step", run: () => { requestStatus(); } },
     { id: "branches", name: "AI Branches & Worktrees", hint: "Review, merge or discard isolated copies made by Full-capacity AIs", run: () => setBranchesOpen(true) },
     { id: "repo", name: "Inspect a GitHub repo", hint: "Sandboxed clone and report: languages, licence, build files, risks", run: () => setRepoOpen(true) },
@@ -5453,7 +5663,8 @@ export default function App() {
     { id: "theme-glass", name: "Theme: GlassOS", hint: "Translucent spatial panes and liquid glass", run: () => setPrefs((p) => ({ ...p, theme: "glass" })) },
     { id: "theme-retro84", name: "Theme: Retro '84", hint: "Synthwave CRT, neon frames and terminal readouts", run: () => setPrefs((p) => ({ ...p, theme: "retro84" })) },
     { id: "theme-netrunner", name: "Theme: Netrunner", hint: "Tactical cyberdeck HUD and dense telemetry", run: () => setPrefs((p) => ({ ...p, theme: "netrunner" })) },
-  ], [current, discuss, members, openUsage, requestingStatus]);
+  // Every value the commands above read when they run, or they act on an old one.
+  ], [council, current, discuss, inbox.refresh, inbox.waiting, members, openUsage, pressure, requestingStatus, turn]);
 
   // Spoken commands: "Consilium, open settings", "Computer, open Safari", "Consilium, stop".
   // Returns false for ordinary speech, which goes to the AIs as a message.
@@ -5510,6 +5721,7 @@ export default function App() {
 
   const sidebarRef = useRef<HTMLElement | null>(null);
   useSidebarFit(sidebarRef);
+  const sideMenu = useSideMenu(sidebarRef);
   // The council list rests on the top-most AI that is working, or else on the top-most one that
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
@@ -5531,7 +5743,8 @@ export default function App() {
   const askChips = members.filter((a) => !isLocalOffline(a));
 
   return (
-    <div className="app" data-backdrop={prefs.backdrop.enabled ? prefs.backdrop.mode : undefined}>
+    <div className="app" data-backdrop={prefs.backdrop.enabled ? prefs.backdrop.mode : undefined}
+      data-menu={sideMenu.mode} data-menu-out={sideMenu.out || undefined}>
       <ChatQuickHints key={current ?? ""} />
       {prefs.backdrop.enabled && prefs.backdrop.mode !== "stealth" && (
         <Suspense fallback={null}>
@@ -5556,9 +5769,23 @@ export default function App() {
             </span>
           )}
         </div>
-        <button title="Start a new, empty conversation with the council" className="btn primary wide" onClick={newConversation}>
-          + New conversation
+        <MenuButtons menu={sideMenu} />
+        <div className="menu-pair">
+        <button title="Start a new, empty conversation with the council" aria-label="New conversation" className="btn primary wide" onClick={newConversation}>
+          + New chat
         </button>
+        <button
+          type="button"
+          className="btn wide search-conversations"
+          title={`Find a message in any conversation (${searchKeyWords})`}
+          onClick={() => setShowSearch(true)}
+          aria-label="Search conversations"
+        >
+          Search
+        </button>
+        </div>
+        <CatchUpButton offer={catchUp.offer} onOpen={() => { inbox.refresh(); setShowCatchUp(true); }} onDismiss={catchUp.dismiss} />
+        <ApprovalInboxButton total={inbox.waiting?.total ?? 0} onOpen={() => { inbox.refresh(); setShowInbox(true); }} />
         <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
           type="button"
@@ -5725,7 +5952,7 @@ export default function App() {
                           left: pickerAnchorRect.right + 8 + 240 <= window.innerWidth
                             ? pickerAnchorRect.right + 8
                             : Math.max(10, pickerAnchorRect.left - 240),
-                          top: Math.max(10, Math.min(pickerAnchorRect.top - 10, window.innerHeight - 280)),
+                          top: Math.max(10, Math.min(pickerAnchorRect.top - 10, window.innerHeight - Math.min(460, window.innerHeight - 20) - 10)),
                           zIndex: 1000,
                           background: "var(--panel, #1e1e24)",
                           border: "1px solid var(--border, #333)",
@@ -5734,6 +5961,8 @@ export default function App() {
                           padding: "8px",
                           minWidth: "180px",
                           maxWidth: "240px",
+                          maxHeight: "min(460px, calc(100vh - 20px))",
+                          overflowY: "auto",
                           display: "flex",
                           flexDirection: "column",
                           gap: "4px",
@@ -5750,6 +5979,7 @@ export default function App() {
                           style={{
                             display: "flex",
                             alignItems: "center",
+                                flexShrink: 0,
                             justifyContent: "space-between",
                             padding: "4px 6px",
                             borderRadius: "4px",
@@ -5776,6 +6006,7 @@ export default function App() {
                               style={{
                                 display: "flex",
                                 alignItems: "center",
+                                flexShrink: 0,
                                 justifyContent: "space-between",
                                 padding: "4px 6px",
                                 borderRadius: "4px",
@@ -5881,7 +6112,7 @@ export default function App() {
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, state.on)}>Retry</button>
                     {state.on && <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)}>Stop</button>}
                   </> : <>
-                    <small className="muted">{state?.needs_new_request ? "Pairing changed. Choose a new switch." : state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
+                    <small className={state ? "muted" : "visually-hidden"}>{state?.needs_new_request ? "Pairing changed. Choose a new switch." : state ? state.applied ? `${state.on ? "Start" : "Stop"} confirmed` : "Switch declined" : "Chat switch unknown"}</small>
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, false)} aria-label={`Stop ${agent} on ${computer} in this chat`}>Stop</button>
                     <button className="btn small-btn" type="button" disabled={active} onClick={() => void switchLinkedAi(node, agent, true)} aria-label={`Start ${agent} on ${computer} in this chat`}>Start</button>
                   </>}
@@ -5889,6 +6120,7 @@ export default function App() {
               </div>;
             })}
           </div>}
+          <div className="council-links">
           {council && (
             <button
               type="button"
@@ -5904,6 +6136,7 @@ export default function App() {
           <button type="button" className="link" aria-haspopup="dialog" onClick={() => setShowAgentRoster(true)}>
             Agent Roster
           </button>
+          </div>
         </div>
         <div className="sidebar-foot">
         <SystemStatusBox pressure={pressure} wifi={wifi} names={agentNames} linkStatus={linkStatus} />
@@ -5913,7 +6146,7 @@ export default function App() {
         )}
         <div className="sidebar-actions">
           <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI or device">
-            Add <span aria-hidden="true">🤖 💻</span>
+            Add
           </button>
           <button
             title="Run installed optional workflows through the council"
@@ -5921,7 +6154,7 @@ export default function App() {
             onClick={() => setShowModules(true)}
             aria-haspopup="dialog"
           >
-            Modules <span aria-hidden="true">◇</span>
+            Modules
           </button>
           <button
             title="Theme, default folder, access level, shared memory, terminal command and updates"
@@ -5946,6 +6179,7 @@ export default function App() {
         style={wallpaper && prefs.bingWallpaper ? ({ "--bing-wallpaper": `url(${wallpaper.data_url})` } as React.CSSProperties) : undefined}
       >
         <header className="topbar">
+          <MenuReturn menu={sideMenu} />
           <div className="title-block">
             {meta
               ? <ConversationTitle key={meta.id} title={meta.title} rename={(title) => void saveTitle(meta.id, title)} />
@@ -5976,34 +6210,6 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-actions">
-            {current && (
-              <button
-                type="button"
-                className={`btn ghost compact-action workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
-                onClick={() => {
-                  if (!projectWorkspace.layout.panes.length) {
-                    // Opens or closes the empty box, where a web address, a map or a file is chosen.
-                    projectWorkspace.update((layout) => ({ ...layout, launcher: !layout.launcher, chatOnly: false }));
-                  } else {
-                    projectWorkspace.update((layout) => ({ ...layout, chatOnly: !layout.chatOnly }));
-                  }
-                }}
-                title={!projectWorkspace.layout.panes.length
-                  ? "Open a web page, a map or a project file beside the conversation"
-                  : projectWorkspace.layout.chatOnly
-                  ? "Restore the Project Workspace beside chat"
-                  : "Give chat the full window; keep workspace panes ready"}
-              >
-                <span className="topbar-action-icon" aria-hidden="true">▦</span>
-                <span className="topbar-action-label">
-                  {!projectWorkspace.layout.panes.length
-                    ? "Workspace"
-                    : projectWorkspace.layout.chatOnly
-                    ? `Show workspace (${projectWorkspace.layout.panes.length})`
-                    : `Chat full width (${projectWorkspace.layout.panes.length})`}
-                </span>
-              </button>
-            )}
             <div className="topbar-status">
               {Object.values(reconnectSync).map((status) => (
                 <span
@@ -6013,7 +6219,7 @@ export default function App() {
                   role="status"
                 >
                   <span className="reconnect-sync-icon" aria-hidden="true">{status.phase === "failed" ? "!" : status.phase === "waiting" ? "…" : "↻"}</span>
-                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "waiting" ? "Waiting to reconnect" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
+                  <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "slow" ? "Still syncing…" : status.phase === "waiting" ? "Waiting to reconnect" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
                 </span>
               ))}
               <ReleaseBuildBadge onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />
@@ -6123,12 +6329,14 @@ export default function App() {
           <RepoDrawer
             onClose={() => setRepoOpen(false)}
             onAsk={(text) => {
-              setDraft(text);
+              offerDraft(text);
               setRepoOpen(false);
             }}
           />
         )}
-        <div className="task-float-anchor">
+        <div className="task-float-anchor" style={projectWorkspaceVisible
+          ? ({ "--beside-workspace": `${100 - projectWorkspace.layout.chatPercent}%` } as CSSProperties)
+          : undefined}>
           <TaskBoardPanel
             key={current}
             conversation={current}
@@ -6219,7 +6427,8 @@ export default function App() {
         )}
         <section className="chat-column" aria-label="Conversation and Explainability">
         <StatusDock events={events} nameOf={(sender) => senderName(sender, agents)}
-          onSay={(text) => { draftBox.current?.set(text); draftBox.current?.focus(); }} />
+          onSay={(text) => { offerDraft(text); draftBox.current?.focus(); }} />
+        <WidgetStage />
         <section className="messages" ref={messagesRef} onScroll={onMessagesScroll}>
           {!events.length && (
             <div className="empty">
@@ -6274,6 +6483,7 @@ export default function App() {
               decide={rowDecide} respondToRequest={rowRespond} replyTo={replyTo} deleteMessage={rowDelete}
               bringIn={rowBringIn} setError={setError} />
           ))}
+          {current && <LiveDrafts key={current} conversation={current} agents={agents} colorOf={participantColor} />}
           {awayFromLatest && (
             <div className="jump-latest-wrap">
               <button type="button" className="jump-latest" onClick={scrollToLatest} title="Jump to the newest message" aria-label="Jump to the newest message">
@@ -6289,37 +6499,8 @@ export default function App() {
             <div className={`thinking ${busy && turn?.agent ? `from-${turn.agent}` : ""}`}
               style={leadActivityColor ? ({ "--activity": leadActivityColor } as CSSProperties) : undefined}>
               <span className="pulse" aria-hidden="true" />
-              <div className="thinking-text" tabIndex={0} role="region" aria-label="AI activity">
-                <div className="thinking-title" title={`Colors: ${activityLegendText()}`}>Explainability</div>
-                {activityLines.length > 0 ? (
-                  <div className="activity-lines">
-                    {activityLines.map((activity) => {
-                      const description = activity.detail ? `${activity.label} · ${activity.detail}` : activity.label;
-                      return (
-                        <span
-                          key={`${current}:${activity.key}`}
-                          className="activity-line"
-                          style={{ "--activity": activity.group.color } as CSSProperties}
-                          title={`${activity.name} · ${activity.group.label} · ${description}`}
-                          role="status"
-                        >
-                          <span className="visually-hidden">{activity.name} · {description}{activity.percent != null && ` · ${activity.percent}%`}</span>
-                          <span className="activity-agent" aria-hidden="true" style={{ color: activity.nameColor }}>{activity.name}</span>
-                          <span aria-hidden="true">{" · "}</span>
-                          <span className="activity-task" aria-hidden="true">
-                            <TypedText text={description} enabled />
-                          </span>{activity.percent != null && <>{" "}<span className="activity-percent" aria-hidden="true">{activity.percent}%</span></>}
-                        </span>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <span role="status"><span className="visually-hidden">Working</span><span aria-hidden="true"><TypedText text="Working" enabled /></span></span>
-                )}
-                {busy && turn && turn.rounds > 1 && (
-                  <div className="activity-round">round {turn.round} of {turn.rounds}</div>
-                )}
-              </div>
+              <ActivityFeed key={current} lines={activityLines}
+                round={busy && turn && turn.rounds > 1 ? `round ${turn.round} of ${turn.rounds}` : null} />
             </div>
           )}
         </div>
@@ -6330,6 +6511,7 @@ export default function App() {
               {error}
             </div>
           )}
+          <StoppedNote state={stopState} busy={busy} />
           {pendingItems.length > 0 && (council?.auto_run_commands || chatAutoRunFor === current) && (
             <RequestTray
               key={current ?? ""}
@@ -6380,6 +6562,40 @@ export default function App() {
                 Next request{totalUnanswered > 0 ? ` · ${totalUnanswered}` : ""}
               </button>
             )}
+            {current && (
+              <button type="button" className={`btn small-btn mission-open${runningMission ? " on" : ""}`} onClick={() => setShowMission(true)}
+                title={runningMission ? runningMission.goal : "Give the council one job and come back to a report of what is proved and what is not"}>
+                {runningMission ? `Mission: ${missionStatus(runningMission, { busy, waiting: waitingHere }).text}` : "Mission"}
+              </button>
+            )}
+            {shiftButton(night.view) && (
+              <button type="button" className={`btn small-btn mission-open${night.view?.running ? " on" : ""}`} onClick={() => setShowNight(true)}
+                title="What the council did and does while you are away">{shiftButton(night.view)}</button>
+            )}
+            {current && (
+              <button type="button" className={`btn small-btn workspace-toggle${projectWorkspaceVisible ? " on" : ""}`}
+                aria-pressed={projectWorkspaceVisible} onClick={() => projectWorkspace.update(toggleWorkspace)}
+                title={projectWorkspaceVisible
+                  ? "Close the workspace; what is open in it stays ready"
+                  : "Open the workspace beside the chat: project files, web pages, maps and windows the AIs build"}>
+                Workspace{projectWorkspace.layout.panes.length > 0 ? ` (${projectWorkspace.layout.panes.length})` : ""}
+              </button>
+            )}
+            <ResearchMenu
+              agents={agents}
+              conversations={conversations}
+              current={current}
+              workspace={meta?.workspace ?? null}
+              ready={agents.length > 0 && conversations.length > 0}
+              send={(conversation, text, to) => {
+                if (conversation === currentRef.current) ownSendRef.current = true;
+                return api.send(conversation, text, to, 1).then((sent) => {
+                  showSentMessage(sent);
+                  return sent?.id;
+                });
+              }}
+              onOpenMessage={openSearchResult}
+            />
             <button
               ref={featureRequestTrigger}
               type="button"
@@ -6390,8 +6606,9 @@ export default function App() {
               }}
               title="Describe a new button or feature and send it to the council to build"
               aria-haspopup="dialog"
+              aria-label="Add Button/Feature"
             >
-              <span aria-hidden="true">＋</span> Add Button/Feature
+              <span aria-hidden="true">＋</span> <span className="roomy">Add Button/</span>Feature
             </button>
             <UpdateMenu
               workspace={meta?.workspace ?? council?.default_workspace ?? null}
@@ -6535,7 +6752,7 @@ export default function App() {
           <div className="composer-row">
             <DraftBox
               ref={draftBox}
-              initial={IN_APP ? RESUME?.draft ?? "" : demoDraft}
+              initial={IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft}
               onEmptyChange={setDraftEmpty}
               onSend={() => sendRef.current()}
               onPasteFiles={(files) => attachPastedRef.current(files)}
@@ -6561,18 +6778,15 @@ export default function App() {
                   📋
                 </button>
               </div>
-              {busy && (
-                <button
-                  className="btn stop"
-                  onClick={() => {
-                    speakerRef.current?.stop();
-                    if (current) api.stop(current);
-                  }}
-                  title="Stop the AIs now"
-                >
-                  Stop
-                </button>
-              )}
+              <StopButton
+                state={stopState}
+                busy={busy}
+                stop={(everywhere) => {
+                  speakerRef.current?.stop();
+                  return stopChat(everywhere);
+                }}
+                onError={(e) => setError(String(e))}
+              />
               <button
                 className="btn primary"
                 onClick={() => void send()}
@@ -6743,6 +6957,7 @@ export default function App() {
         />
       )}
       {showRuleBooks && <RuleBooks conversation={current} onClose={() => setShowRuleBooks(false)} />}
+      {demoTour && <DemoDirector />}
       {showSettings && !showRuleBooks && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
@@ -6782,6 +6997,11 @@ export default function App() {
               />
               Show persona and advanced chat controls
             </label>
+            <LiveRepliesSwitch
+              on={council?.live_replies ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, live_replies: on } : c))}
+              onError={setError}
+            />
             <label className="toggle">
               <input
                 type="checkbox"
@@ -6993,6 +7213,26 @@ export default function App() {
               AI's next reply are saved to <code>logs/handovers.jsonl</code> in Consilium's data folder, with keys and tokens masked.
               Nothing is uploaded. <code>scripts/curate-handovers.mjs</code> turns the log into training pairs for you to review.
             </p>
+            <LocalWorkLogSwitch
+              on={council?.local_work_log ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_work_log: on } : c))}
+              onError={setError}
+            />
+            <LocalThinkingSwitch
+              on={council?.local_thinking ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_thinking: on } : c))}
+              onError={setError}
+            />
+            <LocalShapedRepliesSwitch
+              on={council?.local_shaped_replies ?? false}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, local_shaped_replies: on } : c))}
+              onError={setError}
+            />
+            <MeaningSearchSettings
+              on={council?.meaning_search ?? false}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, meaning_search: on } : c))}
+              onError={setError}
+            />
             <div className="section-label">Rule books</div>
             <p className="muted small">
               The standards your AIs work to: coding, Git and CI, security, UI, verification and more. Local AIs get the core rules with
@@ -7004,6 +7244,16 @@ export default function App() {
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>
+            <GuidesSwitch
+              on={council?.guides_on_demand ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, guides_on_demand: on } : c))}
+              onError={setError}
+            />
+            <ShortHistorySwitch
+              on={council?.short_history ?? true}
+              onSaved={(on) => setCouncil((c) => (c ? { ...c, short_history: on } : c))}
+              onError={setError}
+            />
                 <div className="section-label">Council memory</div>
             <p className="muted small">
               Notes every AI receives in every conversation. They add to it with a REMEMBER: line; you can edit or clear it
@@ -7024,7 +7274,8 @@ export default function App() {
                 Save memory
               </button>
             </div>
-            <MemoryInspector conversation={current} agents={members.length ? members : agents} />
+            {/* This panel asks the app directly, so it is left out while the demo plays in the app. */}
+            {!(IN_SHELL && demoTour) && <MemoryInspector conversation={current} agents={members.length ? members : agents} />}
             <div className="section-label">Auto-continue</div>
             <label className="toggle">
               <input type="checkbox" checked={council?.auto_continue ?? true} onChange={(e) => toggleAutoContinue(e.target.checked)} />
@@ -7082,7 +7333,9 @@ export default function App() {
             <Suspense fallback={null}>
               <OfflineSkills copyText={copyText} />
               <EnvironmentAudit key={current ?? ""} conversation={current ?? undefined} />
+              <McpServers />
               <NetworkDisplays />
+              <AppHarness />
             </Suspense>
             <ToolsSettings
               ais={members.map((a) => ({ id: a.id, name: a.name }))}
@@ -7130,6 +7383,16 @@ export default function App() {
                 ? `Press ${OS === "mac" ? "Command+Option" : "Ctrl+Alt"}+Space to bring Consilium forward and focus the current draft.`
                 : "The global quick-summon shortcut is unavailable on this computer."}
             </p>
+            <div className="section-label">Demo</div>
+            <p className="muted small">
+              Watch Consilium build a 3D T. rex for a video game, or make a short anime film, start to finish. The conversation is scripted; every card, button and file in it is the app itself. Nothing you have here is touched, and the AIs' own work carries on.
+            </p>
+            <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "")}>
+              ▶ Play the demo
+            </button>{" "}
+            <button type="button" className="btn" onClick={() => playDemo(currentRef.current, draftBox.current?.get() ?? "", "anime")}>
+              ▶ Play the anime demo
+            </button>
             <div className="section-label">Updates</div>
             <label className="toggle">
               <input
@@ -7490,23 +7753,23 @@ export default function App() {
           </div>
         </div>
       )}
-      {confirmDelete && meta && (
-        <div className="modal-backdrop" onClick={() => setConfirmDelete(false)}>
+      {confirmDelete && (
+        <div className="modal-backdrop" onClick={() => setConfirmDelete(null)}>
           <div
             className="modal confirm-modal"
             role="alertdialog"
             aria-labelledby="confirm-delete-title"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setConfirmDelete(false);
+              if (e.key === "Escape") setConfirmDelete(null);
             }}
           >
             <h2 id="confirm-delete-title">Delete this conversation?</h2>
             <p>
-              <strong>{meta.title}</strong> and all of its messages will be deleted permanently. This can't be undone.
+              <strong>{confirmDelete.title}</strong> and all of its messages will be deleted permanently. This can't be undone.
             </p>
             <div className="confirm-actions">
-              <button className="btn" autoFocus onClick={() => setConfirmDelete(false)} title="Keep the conversation">
+              <button className="btn" autoFocus onClick={() => setConfirmDelete(null)} title="Keep the conversation">
                 Cancel
               </button>
               <button className="btn danger" onClick={deleteConfirmed} title="Delete the conversation permanently">
@@ -7811,12 +8074,36 @@ export default function App() {
               </div>
             ) : null}
             <div className="row end">
+              <ScorecardButton conversation={current} members={members} agents={agents} />
               <button title="Close the Usage panel" className="btn primary" onClick={() => setShowUsage(false)}>
                 Done
               </button>
             </div>
           </div>
         </div>
+      )}
+      {showInbox && (
+        <ApprovalInbox waiting={inbox.waiting} failed={inbox.failed} agents={agents} onDecide={decideWaiting} onRefresh={inbox.refresh}
+          onShow={(conversation, event) => { setShowInbox(false); openSearchResult(conversation, event); }} onClose={() => setShowInbox(false)} />
+      )}
+      {showCatchUp && (
+        <CatchUpPanel offer={catchUp.offer} waiting={inbox.waiting?.total ?? 0} agents={agents}
+          onShow={(conversation, event) => { setShowCatchUp(false); catchUp.dismiss(); openSearchResult(conversation, event); }}
+          onWaiting={() => { setShowCatchUp(false); catchUp.dismiss(); inbox.refresh(); setShowInbox(true); }}
+          onClose={() => { setShowCatchUp(false); catchUp.dismiss(); }} />
+      )}
+      {showMission && current && (
+        <MissionPanel key={current} conversation={current} missions={mission.missions} failed={mission.failed} agents={agents}
+          targets={composerTargets().to} workspace={meta?.workspace ?? null} autoRun={autoRunOn} busy={busy} waiting={waitingHere}
+          onRefresh={mission.refresh} onWaiting={() => { setShowMission(false); inbox.refresh(); setShowInbox(true); }}
+          onNight={() => { setShowMission(false); setShowNight(true); }} onClose={() => setShowMission(false)} />
+      )}
+      {showNight && (
+        <NightShiftPanel key={current ?? ""} conversation={current} workspace={meta?.workspace ?? null} view={night.view} failed={night.failed} agents={agents}
+          onRefresh={night.refresh} onOpen={(id) => { setShowNight(false); setCurrent(id); }} onClose={() => setShowNight(false)} />
+      )}
+      {showSearch && (
+        <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />
       )}
       {showPalette && (
         <div className="palette-backdrop" onClick={() => setShowPalette(false)}>
@@ -7874,6 +8161,14 @@ export default function App() {
           </div>
         </div>
       )}
+      <OllamaCard conversation={current} onChanged={refreshAgentsAfterPower}
+        onAsk={current ? (text) => {
+          // The AIs that need Ollama cannot answer this one.
+          const to = composerTargets().to.filter((id) => !agents.some((agent) => agent.id === id && agent.local_power));
+          if (!to.length) return Promise.reject(new Error("Choose a cloud AI in the message box first."));
+          ownSendRef.current = true;
+          return api.send(current, text, to, 1).then(showSentMessage);
+        } : null} />
       {toast && <div className="toast">{toast}</div>}
     </div>
   );

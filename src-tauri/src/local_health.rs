@@ -281,9 +281,17 @@ fn runner_of(base_url: &str) -> String {
 }
 
 /// Whether a program of this name is in a folder on PATH.
-fn on_path(program: &str) -> bool {
+pub(crate) fn on_path(program: &str) -> bool {
+    installed(program).is_some()
+}
+
+/// Where `program` is. An app opened from the Finder or a desktop menu has a shorter search path
+/// than a terminal, so the usual install folders are looked in too.
+pub(crate) fn installed(program: &str) -> Option<std::path::PathBuf> {
     let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&file).is_file()))
+    let own: Vec<_> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
+    let find = |dirs: Vec<std::path::PathBuf>| dirs.into_iter().map(|dir| dir.join(&file)).find(|path| path.is_file());
+    find(own).or_else(|| find(crate::searchpath::dirs()))
 }
 
 #[derive(Deserialize)]
@@ -370,7 +378,7 @@ pub async fn examine(entry: &CustomAi, data: &Path, ask: bool) -> Findings {
     };
     let Ok(client) = reqwest::Client::builder().user_agent("Consilium").timeout(PROBE_TIMEOUT).build() else { return found };
     let listed = match client.get(format!("{base}/models")).send().await {
-        Ok(response) if response.status().is_success() => response.json::<ModelList>().await.ok(),
+        Ok(response) if response.status().is_success() => crate::web_answer::json::<ModelList>(response).await.ok(),
         _ => None,
     };
     found.server_answers = listed.is_some();
@@ -402,13 +410,14 @@ pub async fn examine(entry: &CustomAi, data: &Path, ask: bool) -> Findings {
     if !entry.model.is_empty() {
         body["model"] = entry.model.clone().into();
     }
-    let answer = client.post(format!("{base}/chat/completions")).timeout(TEST_TIMEOUT).json(&body).send().await;
+    let answer = crate::ollama_window::request(&client, &base, &body).timeout(TEST_TIMEOUT).send().await;
     found.test = Some(match answer {
         Err(error) if error.is_timeout() => Err(format!("it timed out after {} s", TEST_TIMEOUT.as_secs())),
         Err(error) => Err(error.without_url().to_string()),
         Ok(response) => {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            // A test answer that broke off is a failed test; what it says then is why.
+            let text = crate::ollama_window::completion(crate::web_answer::refusal(response).await);
             let said = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
                 .and_then(|value| value["choices"][0]["message"].as_object().cloned())
@@ -607,7 +616,7 @@ pub async fn cleanup(data: &Path, busy: &[String], keep: &[String]) -> Cleaned {
     if let Ok(client) = reqwest::Client::builder().user_agent("Consilium").timeout(PROBE_TIMEOUT).build() {
         for endpoint in &endpoints {
             let loaded = match client.get(format!("{endpoint}/api/ps")).send().await {
-                Ok(response) => response.json::<Loaded>().await.map(|loaded| loaded.models).unwrap_or_default(),
+                Ok(response) => crate::web_answer::json::<Loaded>(response).await.map(|loaded| loaded.models).unwrap_or_default(),
                 Err(_) => continue,
             };
             for model in loaded {

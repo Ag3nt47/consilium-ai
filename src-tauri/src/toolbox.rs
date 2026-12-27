@@ -251,7 +251,17 @@ fn inventory_for(os: &str, dirs_: &[PathBuf]) -> Vec<(String, PathBuf)> {
 /// path snapshot so every answer does one filesystem pass instead of two.
 pub fn capability(os: &str) -> String {
     let dirs_ = search_dirs();
-    capability_in(os, &dirs_)
+    capability_in(os, &dirs_) + &catalog_note(&dirs_)
+}
+
+/// The catalogue of suggested tools as the AIs are told it, by itself.
+pub fn catalog_guide() -> String {
+    catalog_note(&search_dirs())
+}
+
+/// `capability` without the catalogue (see `guides::Guide::Tools`).
+pub fn capability_brief(os: &str) -> String {
+    capability_in(os, &search_dirs())
 }
 
 fn capability_in(os: &str, dirs_: &[PathBuf]) -> String {
@@ -284,8 +294,7 @@ exact request first, in this form: `REQUEST: Install <tool> from <source> to <pu
 scripts. Consilium blocks an unapproved install and lets the approved command run once, in the turn after the \
 human's `Approved:`. After installing, verify the tool runs and record it with a REMEMBER: line (name, source, \
 path). If an install needs administrator rights, use the elevated-command request instead.\n\
-Package managers and tools on this {os} host: {have}.{missing}{catalog}",
-        catalog = catalog_note(dirs_)
+Package managers and tools on this {os} host: {have}.{missing}"
     )
 }
 
@@ -704,15 +713,18 @@ mod tests {
         let brew = directory.join(if cfg!(windows) { "brew.exe" } else { "brew" });
         std::fs::write(&brew, b"").unwrap();
         let text = capability_in("macos", std::slice::from_ref(&directory));
+        let catalog = catalog_note(std::slice::from_ref(&directory));
         std::fs::remove_file(&brew).unwrap();
         std::fs::remove_dir(&directory).unwrap();
         assert!(text.contains(INSTALL_COMMAND_MARKER));
         assert!(text.contains(&format!("brew ({})", brew.display())));
         assert!(text.contains("Not installed:") && text.contains("pipx"));
         assert!(text.contains("without asking"));
-        assert!(text.contains("AnonRouter (https://anonrouter.ai"));
-        assert!(text.contains("Strata Local AI (https://github.com/Niko1221/Strata/releases/latest"));
-        assert!(text.contains("not bundled"));
+        assert!(catalog.contains("AnonRouter (https://anonrouter.ai"));
+        assert!(catalog.contains("Strata Local AI (https://github.com/Niko1221/Strata/releases/latest"));
+        assert!(catalog.contains("not bundled"));
+        // The rule for installing is in the part every AI always gets.
+        assert!(text.contains("needs one exact request first"));
     }
 
     #[test]

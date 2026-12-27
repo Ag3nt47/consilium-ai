@@ -391,8 +391,24 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
     // Those of them that are Consilium's own checks.
     let mut checks: HashSet<String> = HashSet::new();
     let mut own_references = HashSet::new();
+    // Tasks this AI has closed since the request, so closing one twice counts once.
+    let mut closed: HashSet<String> = HashSet::new();
     for e in events[at + 1..].iter().filter(|e| e.sender == me && e.kind == "message") {
         focus.said.insert(said(&e.text));
+        // A closed task ends that piece of work, and the next one gets its own share of looking.
+        // Without this, a model that read its way to an answer was held on its very next task,
+        // until the human wrote again. Only a task not closed before counts, so writing the
+        // same line again buys nothing, and what was already read still counts as read (`seen`).
+        let closes_one = crate::tasks::task_lines(&e.text).into_iter().any(|op| match op {
+            crate::tasks::Op::Done { task } | crate::tasks::Op::Block { task, .. } | crate::tasks::Op::Hand { task, .. } => {
+                closed.insert(task.trim().to_lowercase())
+            }
+            _ => false,
+        });
+        if closes_one {
+            focus.looks = 0;
+            focus.recent.clear();
+        }
         // What was handed over is no longer this model's to count.
         if says_beyond(&e.text) {
             failing.clear();
@@ -458,9 +474,12 @@ pub fn focus(events: &[Event], me: &str, can_act: bool) -> Option<Focus> {
             }
         }
     }
+    let newest = events.last().map(|event| event.id.as_str());
     focus.latest_receipt = events[at + 1..].iter().rev().find_map(|event| {
         let (header, output, reference) = prompt::command_output(event)?;
         if !own_references.contains(reference) { return None; }
+        // The newest message stands whole just above; its output is not said twice.
+        if newest == Some(event.id.as_str()) { return Some(clipped(header, 150)); }
         Some(format!("{} {}", clipped(header, 150), clipped(&crate::redact::scrub(output), 280)))
     });
     focus.failed_checks = failing.iter().filter(|stuck| checks.contains(&stuck.command)).map(|stuck| (stuck.command.clone(), stuck.times)).collect();
@@ -513,6 +532,11 @@ impl Focus {
     pub fn in_mode(mut self, chosen: Mode) -> Self {
         self.mode = asked_mode(&self.task).unwrap_or(chosen);
         self
+    }
+
+    /// How it works on this request: the mode from Settings, or the one the request named.
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// A command box the mode does not allow: in plan mode one that changes, builds or runs
@@ -827,15 +851,7 @@ be run until something has been seen to fail.",
     pub fn settle(&self, first: AgentReply, second: Result<AgentReply, String>) -> Result<AgentReply, String> {
         let mut reply = match second {
             Ok(mut second) => {
-                second.usage = match (first.usage, second.usage) {
-                    (Some(mut total), Some(again)) => {
-                        let rate = again.output_rate_milli.or(total.output_rate_milli);
-                        total.add(again);
-                        total.output_rate_milli = rate;
-                        Some(total)
-                    }
-                    (first, second) => second.or(first),
-                };
+                second.usage = crate::store::usage_of_both(first.usage, second.usage);
                 second
             }
             Err(error) if error == "stopped" => return Err(error),
@@ -1739,7 +1755,7 @@ fn surveys(pipeline: &[Vec<String>], windows: bool) -> bool {
 /// reply works, and how to act through command boxes. A capability's instructions are added only
 /// when the current request is about it, so a small context window holds the request and not a
 /// manual.
-pub fn system(me: &str, round: u32, rounds: u32, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
+pub fn system(me: &str, ctx: &Context, focus: Option<&Focus>, os: &str, auto_run: bool) -> String {
     let others: Vec<String> = ctx
         .members
         .iter()
@@ -1811,6 +1827,10 @@ rather than guessing."
     if prompt::may_prepare_offline_update(true, ctx) && about(&["update", "upgrade", "offline"]) {
         s.push_str(prompt::OFFLINE_UPDATE_GUIDANCE);
     }
+    if ctx.workspace.is_some() {
+        // An installed app (Blender, ffmpeg, ...) the request names: how to hand it a script.
+        s.push_str(&crate::app_harness::guidance_about(&topic));
+    }
     if about(&["remember", "from now on", "always ", "never ", "prefer"]) {
         s.push_str(
             "\n\nTo save one fact every participant should know in later conversations, put it on its own line starting \
@@ -1823,7 +1843,6 @@ REMEMBER:. One short sentence; never a password or key.",
     if let Some(memory) = ctx.memory {
         s.push_str(&format!("\n\nCOUNCIL MEMORY (notes kept across conversations; newest last):\n{memory}"));
     }
-    s.push_str(&prompt::discussion_round(me, round, rounds, ctx));
     s
 }
 
@@ -2290,6 +2309,42 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_task_starts_the_count_of_looks_again_once() {
+        let commands = ["git status --short", "ls src", "cat src/pager.rs", "cat src/lib.rs", "cat src/main.rs", "ls tests"];
+        let next = boxed("cat docs/paging.md");
+        let mut events = worked(TASK, &commands);
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // An answer in words alone does not: look, talk, look would have no end.
+        events.push(ev("a-talk", "qwen", "Still reading; the bound looks wrong somewhere."));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Taking a task does not either: a task can be taken again and again.
+        events.push(ev("a-take", "qwen", "TASK: take #4"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Closing one does, and the next task has its own six.
+        events.push(ev("a-done", "qwen", "The bound on line 44 is one short.\nTASK: done #4"));
+        let f = focus(&events, "qwen", true).unwrap();
+        assert_eq!(f.looks, 0);
+        assert_eq!(f.review(&next), None);
+        assert!(f.review(&boxed("cat src/pager.rs")).is_some(), "what was read before the task closed is still a repeat");
+        // The same line again buys nothing.
+        let more = ["cat a.md", "cat b.md", "cat c.md", "cat d.md", "cat e.md", "cat f.md"];
+        for (n, command) in more.iter().enumerate() {
+            let id = format!("b{n}");
+            events.push(ev(&id, "qwen", &boxed(command)));
+            events.push(ev(&format!("r{n}"), "human", &format!("Ran command from Qwen's message (exit 0, succeeded, 0.1 s):\n```text\nok\n```\n{}", runcmd::reference(&id, 0))));
+        }
+        assert_eq!(focus(&events, "qwen", true).unwrap().looks, 6);
+        events.push(ev("a-again", "qwen", "TASK: done #4"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // A line inside a code block is an example, not a closed task.
+        events.push(ev("a-fenced", "qwen", "```text\nTASK: done #5\n```"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), Some(Drift::Looking(7)));
+        // Handing a different task on closes it for this AI.
+        events.push(ev("a-hand", "qwen", "TASK: hand #5 to @claude"));
+        assert_eq!(focus(&events, "qwen", true).unwrap().review(&next), None);
+    }
+
+    #[test]
     fn looking_without_end_is_sent_back_and_then_held() {
         let commands = ["git status --short", "ls src", "cat src/pager.rs", "cat src/lib.rs", "cat src/main.rs", "ls tests"];
         let f = focus(&worked(TASK, &commands[..5]), "qwen", true).unwrap();
@@ -2505,7 +2560,7 @@ Shall I proceed with these changes?",
             read_attachments: false,
         };
         let f = focus(&[ev("h1", "human", TASK)], "qwen", true).unwrap();
-        let s = system("qwen", 1, 1, &ctx, Some(&f), "linux", true);
+        let s = system("qwen", &ctx, Some(&f), "linux", true);
         assert!(s.starts_with("You are ") && s.contains("Claude (@claude)"));
         assert!(s.contains("```bash box") && s.contains("in /proj") && s.contains("by itself") && s.contains("sed -n with the actual file and line range"));
         assert!(!s.contains("fix-login") && !s.contains("path/to/file"));
@@ -2517,21 +2572,20 @@ Shall I proceed with these changes?",
         }
         // Small models reach for REQUEST: first when it is offered, so nothing they read offers it.
         assert!(!f.brief().contains("REQUEST:") && !Drift::Asking(1).correction().contains("REQUEST:"));
-        let full = prompt::system("qwen", 1, 1, &ctx);
+        let full = prompt::system("qwen", &ctx);
         assert!(s.chars().count() * 2 < full.chars().count(), "{} of {} characters", s.chars().count(), full.chars().count());
         assert!(s.chars().count() < 3_600, "{} characters", s.chars().count());
         // A capability's instructions come with a request about it.
-        let about = |task: &str| system("qwen", 1, 1, &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
+        let about = |task: &str| system("qwen", &ctx, focus(&[ev("h1", "human", task)], "qwen", true).as_ref(), "windows", false);
         let diagram = about("Draw me a diagram of how the pager fits together");
         assert!(diagram.contains("Generative materials") && diagram.contains("```powershell box") && diagram.contains("clicks Run"));
         assert!(about("Prepare the offline update for Consilium").contains("npm run update:offline"));
         assert!(about("Show me a preview of docs/index.html beside the chat").contains("WORKSPACE: open"));
         assert!(about("From now on remember that we deploy on Fridays").contains("REMEMBER:"));
-        // Without a project folder there is nothing to act on, and a discussion keeps its round note.
+        // Without a project folder there is nothing to act on.
         let chat = Context { workspace: None, ..ctx };
-        let s = system("qwen", 2, 3, &chat, None, "linux", false);
+        let s = system("qwen", &chat, None, "linux", false);
         assert!(s.contains("You have no tools here") && !s.contains("WORKING ON THE PROJECT"));
-        assert!(s.contains("This is round 2 of 3"));
     }
     /// The request, then each command as a message from `qwen` with a report that it passed or
     /// failed with `output`.

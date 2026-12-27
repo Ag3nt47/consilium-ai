@@ -129,6 +129,12 @@ pub(crate) fn open_requests_after(
         .collect()
 }
 
+/// Every request nobody has answered or withdrawn, with its place among the requests of its
+/// message. Requests from linked computers are included: the person sees and answers those too.
+pub(crate) fn waiting_requests(events: &[Event], fresh_after: u64) -> Vec<(&Event, usize)> {
+    pending_requests_after(events, fresh_after, true, true).into_iter().map(|request| (request.event, request.index)).collect()
+}
+
 fn pending_owned_after(
     since_human: &[Event],
     fresh_after: u64,
@@ -528,6 +534,8 @@ pub(crate) fn waiting_boxes_where(
     mut eligible: impl FnMut(&Event, &[crate::runcmd::Block], &crate::runcmd::Block) -> bool,
 ) -> Vec<(String, usize)> {
     let mut out = Vec::new();
+    // Built for the first box that needs it, then shared: most calls find no box at all.
+    let mut handled: Option<crate::runcmd::Handled> = None;
     for (idx, e) in events.iter().enumerate().skip(from) {
         if e.kind != "message" || e.sender == "human" || e.sender == CONSILIUM || e.via.is_some() {
             continue;
@@ -540,7 +548,11 @@ pub(crate) fn waiting_boxes_where(
         }
         let blocks = crate::runcmd::fenced_blocks(&e.text);
         for (i, b) in blocks.iter().enumerate() {
-            if b.closed && eligible(e, &blocks, b) && crate::runcmd::check(b).is_ok() && !crate::runcmd::handled(events, &e.id, i) {
+            if b.closed
+                && eligible(e, &blocks, b)
+                && crate::runcmd::check(b).is_ok()
+                && !handled.get_or_insert_with(|| crate::runcmd::Handled::of(events)).has(&e.id, i)
+            {
                 out.push((e.id.clone(), i));
             }
         }

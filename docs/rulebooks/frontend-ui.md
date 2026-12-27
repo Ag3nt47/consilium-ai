@@ -1,7 +1,7 @@
 # Frontend, UI and design systems
 
 Design tokens, components, accessibility, responsive layout, UI states, performance, theming and charts.
-Keywords: ui, frontend, front end, css, component, react, design, layout, style, accessibility, a11y, responsive, mobile, dark mode, theme, chart, button, form, page, screen, tailwind, html
+Keywords: ui, frontend, front end, css, component, react, design, layout, style, accessibility, a11y, responsive, mobile, dark mode, theme, chart, button, web page, webpage, web form, screen size, tailwind, html, .css, .tsx, .jsx, .vue, .svelte
 
 ## Checklist
 

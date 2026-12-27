@@ -1,0 +1,20 @@
+/* The briefing after an absence (CatchUp.tsx). */
+.catch-up-offer { display: flex; align-items: center; gap: 4px; }
+.catch-up-offer .btn { flex: 1; border-color: var(--accent); }
+.catch-up { width: min(720px, 94vw); max-height: 86vh; display: flex; flex-direction: column; }
+.catch-up:focus { outline: none; }
+.catch-up-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.catch-up-head h2 { margin: 0; }
+.catch-up-list { overflow-y: auto; min-height: 0; display: grid; gap: 10px; }
+.catch-up-list section { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; }
+.catch-up-list h3 { margin: 0 0 6px; font-size: 13px; overflow-wrap: anywhere; }
+.catch-up-list ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.catch-up-list li { border-left: 3px solid var(--border); padding-left: 8px; overflow-wrap: anywhere; }
+.catch-up-list li[data-tone="good"] { border-color: #3fbf7f; }
+.catch-up-list li[data-tone="warn"] { border-color: #e0a63a; }
+.catch-up-list li[data-tone="bad"] { border-color: var(--danger); }
+.catch-up-list li[data-tone="muted"] { color: var(--muted); }
+.catch-up-list blockquote { margin: 8px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.catch-up-list section .btn { margin: 8px 0 0; }
+.catch-up-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.catch-up-actions .btn { margin: 0; }
