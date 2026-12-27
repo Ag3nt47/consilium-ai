@@ -2478,6 +2478,12 @@ fn streamed_command(kind: Kind, line: &str) -> Option<String> {
             .map(str::to_string),
         Kind::Antigravity if v["event"] == "step_update" => {
             let step = &v["step_update"];
+            // Antigravity 1.6.4 repeats the complete command in its DONE update. Only ACTIVE is
+            // pre-execution; checking DONE would consume a one-use grant twice after the command
+            // already ran. Older stream events had no state and remain supported below.
+            if step["state"].as_str().is_some_and(|state| state != "ACTIVE") {
+                return None;
+            }
             let tool = step["tool_name"]
                 .as_str()
                 .or_else(|| step["display_name"].as_str())
@@ -4208,6 +4214,14 @@ mod plan_tests {
             Some("git reset --hard"),
             "Antigravity 1.6.4 nests the command under tool_info.parameters.CommandLine"
         );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            ),
+            None,
+            "the repeated DONE event is after execution and must not re-enter the guard"
+        );
     }
 
     #[test]
@@ -5100,6 +5114,39 @@ touch "$(dirname "$0")/executed""#,
         assert!(error.contains("safety stop") && error.contains("git reset --hard"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!marker.exists(), "the fake provider reached command execution after its ACTIVE event");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn antigravity_granted_command_is_checked_once_at_the_active_boundary() {
+        let command = "sudo apt-get install widget";
+        let script = format!(
+            r#"cat >/dev/null
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","error":""}}}}'"#,
+        );
+        let ws = std::env::temp_dir().join(format!("consilium-agy-grant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = fake(&script);
+        let reply = run_at_with_usage(
+            &p,
+            Kind::Antigravity,
+            Access::Unrestricted,
+            Some(&ws),
+            "system",
+            "prompt",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            RUN_TIMEOUT,
+            None,
+            vec![command.into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "done");
         let _ = std::fs::remove_dir_all(ws);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
