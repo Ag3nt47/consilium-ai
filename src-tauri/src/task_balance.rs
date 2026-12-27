@@ -51,6 +51,11 @@ pub fn plan(board: &Board, work: &[usize], ready: &[String], capacity: &HashMap<
 
 pub fn plan_with_active(board: &Board, work: &[usize], ready: &[String], capacity: &HashMap<String, u8>,
     keys: &BTreeMap<u32, String>, active: &[Claim]) -> Vec<(usize, String)> {
+    plan_with_active_using(board, work, ready, capacity, keys, active, crate::agents::is_local_id)
+}
+
+fn plan_with_active_using(board: &Board, work: &[usize], ready: &[String], capacity: &HashMap<String, u8>,
+    keys: &BTreeMap<u32, String>, active: &[Claim], local: impl Fn(&str) -> bool) -> Vec<(usize, String)> {
     let mut seen = HashSet::new();
     let candidates: Vec<_> = ready.iter().filter_map(|owner| {
         let agent = owner_agent(owner)?;
@@ -83,15 +88,25 @@ pub fn plan_with_active(board: &Board, work: &[usize], ready: &[String], capacit
     for &index in work {
         let Some(task) = board.tasks.get(index) else { continue };
         let effort = task.effort.weight();
-        let target = candidates.iter().enumerate().min_by(|(ai, a), (bi, b)| {
-            let a_projected = groups.get(a.1).copied().unwrap_or(0).saturating_add(effort);
-            let b_projected = groups.get(b.1).copied().unwrap_or(0).saturating_add(effort);
-            (u128::from(a_projected) * u128::from(b.2))
-                .cmp(&(u128::from(b_projected) * u128::from(a.2)))
-                .then_with(|| devices.get(a.0.as_str()).copied().unwrap_or(0)
-                    .cmp(&devices.get(b.0.as_str()).copied().unwrap_or(0)))
-                .then_with(|| ai.cmp(bi))
-        }).map(|(_, candidate)| candidate).expect("nonempty candidates");
+        // A local model may continue work it already owns, but unowned or reassigned work is
+        // offered to it automatically only when the task is explicitly light. A human can still
+        // name a larger task for a local model; `request_claims` treats that one as assigned for
+        // this request without changing the saved board.
+        let target = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, agent, _))| task.effort == crate::tasks::Effort::Light || !local(agent))
+            .min_by(|(ai, a), (bi, b)| {
+                let a_projected = groups.get(a.1).copied().unwrap_or(0).saturating_add(effort);
+                let b_projected = groups.get(b.1).copied().unwrap_or(0).saturating_add(effort);
+                (u128::from(a_projected) * u128::from(b.2))
+                    .cmp(&(u128::from(b_projected) * u128::from(a.2)))
+                    .then_with(|| devices.get(a.0.as_str()).copied().unwrap_or(0)
+                        .cmp(&devices.get(b.0.as_str()).copied().unwrap_or(0)))
+                    .then_with(|| ai.cmp(bi))
+            })
+            .map(|(_, candidate)| candidate);
+        let Some(target) = target else { continue };
         let load = groups.entry(target.1).or_default();
         *load = load.saturating_add(effort);
         let load = devices.entry(target.0.as_str()).or_default();
@@ -345,9 +360,18 @@ pub fn dispatch_snapshot(data: &std::path::Path, conversations: &std::path::Path
 }
 
 /// A request may work only on free tasks assigned or recommended to its local owner.
+pub struct ClaimRequest<'a> {
+    pub agent: &'a str,
+    pub limit: usize,
+    pub named: &'a HashSet<u32>,
+}
+
 pub fn request_claims(board: &Board, ready: &[String], capacity: &HashMap<String, u8>,
-    keys: &BTreeMap<u32, String>, active: &[Claim], agent: &str, limit: usize) -> Vec<Claim> {
-    let view = dispatch_with_active(board, ready, capacity, keys, active);
+    keys: &BTreeMap<u32, String>, active: &[Claim], request: ClaimRequest<'_>) -> Vec<Claim> {
+    let ClaimRequest { agent, limit, named } = request;
+    let mut request_board = board.clone();
+    assign_named_local(&mut request_board, agent, named, crate::agents::is_local_id(agent));
+    let view = dispatch_with_active(&request_board, ready, capacity, keys, active);
     let view = crate::autocontinue::local_board(&view, &[agent.to_string()], &crate::prompt::here_slug());
     let mut tasks: Vec<_> = view.tasks.iter().filter(|task| {
         matches!(task.status, Status::Todo | Status::Doing)
@@ -362,6 +386,16 @@ pub fn request_claims(board: &Board, ready: &[String], capacity: &HashMap<String
     tasks.into_iter().take(limit).filter_map(|task| keys.get(&task.id).map(|key| Claim {
         task: Some(key.clone()), provider: agent.to_string(), effort: task.effort.weight(),
     })).collect()
+}
+
+fn assign_named_local(board: &mut Board, agent: &str, named: &HashSet<u32>, local: bool) {
+    if local {
+        for task in &mut board.tasks {
+            if task.owner.is_none() && named.contains(&task.id) {
+                task.owner = Some(agent.to_string());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -404,7 +438,9 @@ mod active_work_tests {
             &[active(Some("same-stable-key"), 3)]);
         assert!(view.tasks.iter().all(|task| task.id != 9));
         let claims = request_claims(&board, &ready, &HashMap::new(), &keys,
-            &[active(Some("same-stable-key"), 3)], "gemini", usize::MAX);
+            &[active(Some("same-stable-key"), 3)], ClaimRequest {
+                agent: "gemini", limit: usize::MAX, named: &HashSet::new(),
+            });
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].task.as_deref(), Some("free-key"));
     }
@@ -424,11 +460,34 @@ mod active_work_tests {
             &HashMap::new(),
             &keys,
             &[],
-            "gpt",
-            crate::tasks::LOCAL_OPEN_IN_PROMPT,
+            ClaimRequest {
+                agent: "gpt",
+                limit: crate::tasks::LOCAL_OPEN_IN_PROMPT,
+                named: &HashSet::new(),
+            },
         );
         assert_eq!(claims.len(), crate::tasks::LOCAL_OPEN_IN_PROMPT);
         assert!(claims.iter().any(|claim| claim.task.as_deref() == Some("stable-30")));
+    }
+    #[test]
+    fn local_fallback_gets_only_light_or_explicitly_named_new_work() {
+        let mut board = Board { tasks: vec![
+            row(1, None, Effort::Heavy),
+            row(2, None, Effort::Normal),
+            row(3, None, Effort::Light),
+            row(4, Some("gpt"), Effort::Heavy),
+        ], next: 4 };
+        let keys = BTreeMap::from([
+            (1, "heavy".into()), (2, "normal".into()), (3, "light".into()), (4, "owned".into()),
+        ]);
+        let ready = vec!["gpt".into()];
+        let assignments = plan_with_active_using(
+            &board, &[0, 1, 2], &ready, &HashMap::new(), &keys, &[], |id| id == "gpt");
+        assert_eq!(assignments, vec![(2, "gpt".into())]);
+
+        assign_named_local(&mut board, "qwen", &HashSet::from([1]), true);
+        assert_eq!(board.tasks[0].owner.as_deref(), Some("qwen"));
+        assert!(board.tasks[1].owner.is_none(), "an unnamed normal task stays unassigned");
     }
     #[test]
     fn extreme_recorded_effort_does_not_overflow() {

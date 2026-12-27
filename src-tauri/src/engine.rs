@@ -3052,14 +3052,14 @@ impl RealHost {
             let now = store::now_ms();
             let blocked = council::policy_blocks(events);
             let config = self.config.get();
-            if agents::is_local(agent) && config.local_focus {
-                if let Some(focus) = crate::local_focus::focus(events, agent.id, true) {
-                    let scoped = focus.explicit_task_numbers();
-                    if !scoped.is_empty() {
-                        board.tasks.retain(|task| scoped.contains(&task.id));
-                        keys.retain(|number, _| scoped.contains(number));
-                    }
-                }
+            let named = agents::is_local(agent)
+                .then(|| crate::local_focus::focus(events, agent.id, true))
+                .flatten()
+                .map(|focus| focus.explicit_task_numbers())
+                .unwrap_or_default();
+            if agents::is_local(agent) && config.local_focus && !named.is_empty() {
+                board.tasks.retain(|task| named.contains(&task.id));
+                keys.retain(|number, _| named.contains(number));
             }
             let local_priority = config.auto_local_backup_priority();
             let threshold = if local_priority.is_empty() { 0 } else { config.local_backup_cloud_below_percent };
@@ -3087,7 +3087,8 @@ impl RealHost {
                 usize::MAX
             };
             let mut claims = crate::task_balance::request_claims(
-                &board, &ready, &capacity, &keys, active, agent.id, claim_limit);
+                &board, &ready, &capacity, &keys, active,
+                crate::task_balance::ClaimRequest { agent: agent.id, limit: claim_limit, named: &named });
             if claims.is_empty() {
                 // Already-started requests retain their provider path if placement changed.
                 claims.push(crate::task_reservations::Claim {
@@ -3974,6 +3975,10 @@ checking what it would remove (list the folder first), so everything else still 
                     held.push(format!("Consilium held {count} non-command shell box(es) from {}. Use shell syntax for commands and report task results in prose after verifying evidence.", agent.name));
                     work_log.held("protocol_box", held.last().map_or("", String::as_str));
                 }
+                if let Some((text, count)) = local.then(|| crate::local_focus::replace_unknown_command_refs(&answer.text, &events)).flatten() {
+                    answer.text = text;
+                    held.push(format!("Consilium replaced {count} command reference(s) from {} that match no command box in this chat.", agent.name));
+                }
                 if let Some((text, count)) = crate::local_focus::hold_local_denied_commands(local, &answer.text, &events, agent.id) {
                     answer.text = text;
                     held.push(format!("Consilium held {count} repeated denied command box(es) from {}. Use the denial evidence, continue only the assigned work, or report the remaining blocker.", agent.name));
@@ -4177,6 +4182,16 @@ checking what it would remove (list the folder first), so everything else still 
         if !ops.is_empty() {
             let events = self.store.load(&self.conversation).unwrap_or_default();
             if agents::is_local(agent) {
+                let named = crate::local_focus::focus(&events, agent.id, false)
+                    .map(|focus| focus.explicit_task_numbers()).unwrap_or_default();
+                let board = crate::tasks::load(self.store.dir(), &self.conversation);
+                let held = crate::tasks::retain_light_ops(&mut ops, &board, agent.id, &named);
+                if held > 0 {
+                    let note = format!("Consilium held {held} task update(s) from {}. Local AIs can take only light tasks, their own tasks, or tasks the human names by number, and cannot change the effort of an unnamed task.", agent.name);
+                    if !events.iter().rev().take(12).any(|event| event.sender == council::CONSILIUM && event.text.contains(&note)) {
+                        notes.push(note);
+                    }
+                }
                 if let Some(focus) = crate::local_focus::focus(&events, agent.id, false) {
                     let held = crate::tasks::retain_numbered_ops(&mut ops, &focus.explicit_task_numbers());
                     if held > 0 {

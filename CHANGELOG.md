@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Local AIs take on only light tasks by themselves. They can still work on a task they already own or one you name by number, but they can no longer claim larger work, receive it from automatic scheduling, relabel it as light or pass it to another local AI.
+- A local AI can no longer cite a command that was never in the chat. A made-up command reference in its reply is replaced with "unknown command reference", and a note says so. Commands themselves are never changed.
+
 ## 0.5.3
 
 - **Gemini lowest-model fallback before benching.** If Gemini reports exhausted quota, Consilium selects the lowest eligible model the installed CLI advertises (Flash-Lite if listed, otherwise the lowest Flash tier, or the lowest remaining Gemini tier). It gives that model real work before handing off to another council member, including when a background usage check says the shared quota is zero. The displayed quota remains unchanged. An actual rejection ends the trial until its cooldown/reset, and the trial state survives restarts. A model switch is announced in the chat and app notification. Other providers keep their existing fallback behavior.
@@ -258,7 +263,6 @@ Repairs only: no new features and no change to how anything is saved. The whole 
 - Consilium's own "running" box no longer appears over the chat. The list it showed is still kept, and the progress window in `docs/window-starters` shows it when you or an AI opens that window in the workspace. Status boxes an AI draws are not affected.
 - A local AI's reply no longer starts with its own name in brackets. Small models sometimes copy the chat's own labelling and open with `[Phi] …`; that tag is now removed, so the name is not shown twice. Anything else in brackets is left alone.
 - A third starter window, a progress view, sits beside the task board and the dashboard in `docs/window-starters`. Opened in the workspace it lists what is running, how far along each item is, about how long it has left and how long it has taken, with the times counting on between updates and a button that puts a question about an item in your message box. It is the replacement for the progress pill that was switched off in 0.3.89, made as a window an AI can change.
-
 ## 0.3.90
 
 - Local AIs are no longer told to ask you for permission. A command that needs approval already waits for it, and a decision they cannot make is handed to a cloud AI. Small models used to ask a question instead of doing the task.

@@ -6192,8 +6192,9 @@ button.attachment {
 /* Usage meters and the reset line always stay visible: when space runs out the council list
    scrolls (level 4) rather than collapsing every card to its name. */
 .sidebar[data-fit="3"] .agent, .sidebar[data-fit="4"] .agent { padding: 3px 8px; }
-.sidebar[data-fit="4"] .agents { flex: 1 1 auto; min-height: 60px; }
+.sidebar[data-fit="4"] .agents { flex: 1 1 auto; min-height: 95px; }
 .sidebar[data-fit="4"] .agent-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
+.sidebar[data-fit="4"] .system-status { margin-block: 0; }
 
 /* An AI that is out of usage: its Ask chip is switched off and dimmed until its limit resets. */
 .chip.chip-exhausted { opacity: 0.5; text-decoration: line-through; }

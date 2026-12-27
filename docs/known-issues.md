@@ -9,9 +9,11 @@ library on every start, so it is replaced on update. Add new findings to
 ## Gemini / Antigravity
 - **"Gemini tried to use a tool its access doesn't allow (Bash / ReadFile) and wrote no reply."**
   Cause: in print mode (`agy -p`), `--dangerously-skip-permissions` makes Antigravity refuse shell
-  commands and reads outside the workspace (`denied_actions`). Fix (0.3.49): Unrestricted passes
-  explicit `--settings` allow rules (`read_file(*)`, `write_file(*)`, `edit_file(*)`,
-  `run_command(*)`) on every OS. A completed inline answer after only file-write or edit refusals
+  commands and reads outside the workspace (`denied_actions`). Fix (0.3.49): Unrestricted began
+  passing explicit `--settings` allow rules for reads, writes, edits and `run_command(*)` on every
+  OS. Antigravity 1.6.4 later changed the permission it authorizes to `command(*)`, although its
+  stream still names the tool `run_command`; the current fix grants both exact permission names.
+  A completed inline answer after only file-write or edit refusals
   is shown with a refusal notice. Command and read refusals, unknown refusals, and refusals without
   a completed answer remain errors without a retry. Code: `agents.rs` `antigravity_allow_rules`,
   `antigravity_reply`.
