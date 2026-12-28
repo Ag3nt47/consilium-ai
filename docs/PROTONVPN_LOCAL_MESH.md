@@ -46,8 +46,9 @@ policy, DNS, the default route, or kill-switch policy.
 
 The scripts refuse public peer addresses and never change Proton settings, DNS, the default route,
 or kill-switch state. `fix` adds only a temporary `/32` host route to a physical adapter. Windows
-also adds one named inbound TCP 8470 rule on that adapter's Private firewall profile. Each created
-object is recorded, and `undo` removes only those exact objects.
+also adds one named inbound TCP 8470 rule on that adapter's Private firewall profile. The scripts
+record the exact objects before changing them. If the repair is interrupted or cleanup fails, the
+record remains available for `undo`. Once the recorded objects are absent, `undo` clears the record.
 
 Windows PowerShell:
 

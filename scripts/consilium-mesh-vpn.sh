@@ -12,13 +12,14 @@ state_file="$state_dir/mesh-vpn-repair.state"
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 ip_number() {
+    case $1 in ''|.*|*.|*..*|*[!0-9.]*) return 1;; esac
     old_ifs=$IFS
     IFS=.
     set -- $1
     IFS=$old_ifs
     [ "$#" -eq 4 ] || return 1
     for octet in "$@"; do
-        case $octet in ''|*[!0-9]*) return 1;; esac
+        case $octet in 0[0-9]*|????*) return 1;; esac
         [ "$octet" -le 255 ] || return 1
     done
     printf '%s\n' "$((($1 << 24) | ($2 << 16) | ($3 << 8) | $4))"
@@ -91,43 +92,73 @@ show_check() {
     fi
 }
 
+lock_repair() {
+    [ "$(/usr/bin/id -u)" -eq 0 ] || fail 'Changing the host route needs one human-approved sudo invocation.'
+    /bin/mkdir -p "$state_dir"
+    umask 077
+    /usr/bin/shlock -p "$$" -f "$state_file.lock" || fail 'Another mesh repair or undo is running.'
+    trap '/bin/rm -f "$state_file.lock"' EXIT
+    trap 'exit 1' HUP INT TERM
+}
+
+matching_host_route() {
+    table=$(/usr/sbin/netstat -rn -f inet) || return 2
+    printf '%s\n' "$table" | awk -v peer="$1" -v device="${2:-}" \
+        '$1 == peer && (device == "" || ($3 ~ /H/ && $3 ~ /S/ && $4 == device)) { found=1 } END{ exit !found }'
+}
+
 fix_route() {
     private_peer "$peer" || fail 'Give one private, link-local, or Tailscale IPv4 peer address.'
-    [ "$(/usr/bin/id -u)" -eq 0 ] || fail 'fix needs one human-approved sudo invocation for one exact host route.'
+    lock_repair
     [ ! -e "$state_file" ] || fail "A prior repair exists at $state_file; run undo first."
     device=$(direct_device || true)
     [ -n "$device" ] || fail 'No active physical Ethernet adapter shares the peer subnet; no gateway or broad route was guessed.'
     # Refuse to replace an exact route owned by the VPN or another administrator. A broader VPN
     # route is safely superseded by this /32 route and remains untouched for undo.
-    if /usr/sbin/netstat -rn -f inet | awk -v peer="$peer" '$1 == peer { found=1 } END{ exit !found }'; then
+    if matching_host_route "$peer"; then
         fail 'An exact route for this peer already exists; it was left unchanged.'
+    elif [ "$?" -ne 1 ]; then
+        fail 'macOS could not verify the current routes; no repair was attempted.'
     fi
-    /bin/mkdir -p "$state_dir"
-    umask 077
     pending_state="$state_file.$$"
-    printf 'schema=1\npeer=%s\ndevice=%s\n' "$peer" "$device" > "$pending_state"
-    if ! /sbin/route -n add -host "$peer" -interface "$device" >/dev/null; then
+    # Publish undo state first so an interrupted command can still be undone.
+    if ! printf 'schema=1\npeer=%s\ndevice=%s\n' "$peer" "$device" > "$pending_state" ||
+        ! /bin/mv -f "$pending_state" "$state_file"; then
         /bin/rm -f "$pending_state"
-        fail 'macOS refused the exact host route; no state was changed.'
+        fail 'The repair state could not be saved; no route was changed.'
     fi
-    if ! /bin/mv -f "$pending_state" "$state_file"; then
-        /sbin/route -n delete -host "$peer" -interface "$device" >/dev/null 2>&1 || true
-        /bin/rm -f "$pending_state"
-        fail 'The repair state could not be saved, so the host route was rolled back.'
+    if ! /sbin/route -n add -host "$peer" -interface "$device" >/dev/null; then
+        if matching_host_route "$peer" "$device"; then
+            fail 'macOS could not confirm the host route was added. Repair state was retained; run undo to retry cleanup.'
+        elif [ "$?" -ne 1 ]; then
+            fail 'macOS could not verify the host route. Repair state was retained; run undo to retry cleanup.'
+        fi
+        /bin/rm -f "$state_file"
+        fail 'macOS refused the exact host route; no route was changed.'
     fi
     show_check
 }
 
 undo_route() {
-    [ "$(/usr/bin/id -u)" -eq 0 ] || fail 'undo needs one human-approved sudo invocation because fix did.'
+    lock_repair
     [ -f "$state_file" ] || fail "No repair state exists at $state_file."
     schema=$(awk -F= '$1=="schema"{print $2}' "$state_file")
     saved_peer=$(awk -F= '$1=="peer"{print $2}' "$state_file")
     device=$(awk -F= '$1=="device"{print $2}' "$state_file")
     private_peer "$saved_peer" || fail 'The saved state is invalid; nothing was removed.'
-    case $device in en[0-9]*|bridge[0-9]*) ;; *) fail 'The saved state is invalid; nothing was removed.';; esac
+    case $device in
+        en[0-9]*) index=${device#en};;
+        bridge[0-9]*) index=${device#bridge};;
+        *) fail 'The saved state is invalid; nothing was removed.';;
+    esac
+    case $index in *[!0-9]*) fail 'The saved state is invalid; nothing was removed.';; esac
     [ "$schema" = 1 ] || fail 'The saved state is invalid; nothing was removed.'
-    /sbin/route -n delete -host "$saved_peer" -interface "$device" >/dev/null
+    if matching_host_route "$saved_peer" "$device"; then
+        /sbin/route -n delete -host "$saved_peer" -interface "$device" >/dev/null ||
+            fail 'macOS could not remove the recorded route. Repair state was retained; run undo to retry.'
+    elif [ "$?" -ne 1 ]; then
+        fail 'macOS could not verify the recorded route. Repair state was retained; run undo to retry.'
+    fi
     /bin/rm -f "$state_file"
     printf '%s\n' 'Removed only the exact Consilium host route recorded by fix.'
 }
@@ -135,9 +166,13 @@ undo_route() {
 self_test() {
     private_peer 10.1.2.3
     private_peer 100.64.1.2
-    ! private_peer 8.8.8.8
+    if private_peer 8.8.8.8 || private_peer 10.008.1.1; then
+        fail 'Self-test failed to reject a public or ambiguous IPv4 address.'
+    fi
     same_subnet 192.168.4.2 192.168.4.90 0xffffff00
-    ! same_subnet 192.168.4.2 192.168.5.90 0xffffff00
+    if same_subnet 192.168.4.2 192.168.5.90 0xffffff00; then
+        fail 'Self-test incorrectly matched different subnets.'
+    fi
     ports=$(printf '%s\n' \
         'Hardware Port: USB 10/100/1000 LAN' 'Device: en4' \
         'Hardware Port: Thunderbolt Bridge' 'Device: bridge0' \
