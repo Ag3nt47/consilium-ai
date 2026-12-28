@@ -2023,7 +2023,46 @@ fn follow_up_parent(board: &Board, who: &str, ops: &[Op]) -> Option<u32> {
     (referenced.len() == 1).then(|| *referenced.iter().next().unwrap())
 }
 
-/// All checks use the locked shared board, including changes earlier in this reply.
+/// A check can fail without identifying one current assignment. Keep that distinct from
+/// an ordinary reply, which may legitimately update several tasks.
+#[derive(Debug)]
+pub enum CheckHandoff {
+    Unresolved,
+    Reserved { id: u32, binding: String },
+}
+
+impl CheckHandoff {
+    pub(crate) fn number(&self) -> Option<u32> {
+        match self {
+            Self::Reserved { id, .. } => Some(*id),
+            Self::Unresolved => None,
+        }
+    }
+
+    /// The model can give a title for a blocker it already supplied. Use the same lookup
+    /// as hand_over before the numbered-assignment filter, only for the reserved task.
+    pub(crate) fn normalize(&self, board: &Board, ops: &mut [Op]) {
+        let Some(id) = self.number() else { return };
+        for op in ops {
+            if let Op::Block { task, .. } | Op::Hand { task, .. } = op {
+                if board.reference_matches(task, id) {
+                    *task = format!("#{id}");
+                }
+            }
+        }
+    }
+
+    fn current(&self, stored: &StoredBoard, who: &str) -> Result<Option<u32>, String> {
+        let Self::Reserved { id, binding } = self else { return Ok(None) };
+        if !stored.board.tasks.iter().any(|row| row.id == *id && row.status == Status::Doing
+            && row.owner.as_deref() == Some(who)) {
+            return Ok(None);
+        }
+        let assignments = handoff::assignment_bindings(stored, &dispatch_keys(stored)?)?;
+        Ok(assignments.get(id).filter(|assignment| handoff::issued_binding(assignment, *id) == *binding).map(|_| *id))
+    }
+}
+
 pub(crate) fn apply_with_additions(
     conversations: &Path,
     conversation: &str,
@@ -2031,18 +2070,44 @@ pub(crate) fn apply_with_additions(
     ops: &[Op],
     permission: Additions,
 ) -> Result<(Option<String>, HeldAdditions), String> {
+    apply_reply(conversations, conversation, who, ops, permission, None)
+}
+
+/// Validate the original assignment under the same lock as the write. A correction to a
+/// failed check may transfer or block that task once, never change another task.
+pub(crate) fn apply_reply(
+    conversations: &Path,
+    conversation: &str,
+    who: &str,
+    ops: &[Op],
+    permission: Additions,
+    check: Option<&CheckHandoff>,
+) -> Result<(Option<String>, HeldAdditions), String> {
     if ops.is_empty() {
         return Ok((None, HeldAdditions::default()));
     }
     let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
+    let mut held = HeldAdditions::default();
+    let ops = if let Some(check) = check {
+        let current = check.current(&stored, who)?;
+        let mut eligible = ops.iter().filter(|op| matches!(op,
+            Op::Hand { task, .. } | Op::Block { task, .. }
+                if current.is_some_and(|id| exact_task_number(task) == Some(id))));
+        let (Some(selected), None) = (eligible.next(), eligible.next()) else {
+            held.hold("failed check", "task assignment changed or handoff is ambiguous");
+            return Ok((None, held));
+        };
+        std::slice::from_ref(selected)
+    } else {
+        ops
+    };
     let before = stored.board.clone();
     let board = &mut stored.board;
     let now = crate::store::now_ms();
     let mut said = Vec::new();
     let mut merges = Vec::new();
     let mut transferred = HashSet::new();
-    let mut held = HeldAdditions::default();
     let mut new_ids = HashSet::new();
     let parent = (permission == Additions::FollowUp).then(|| follow_up_parent(&before, who, ops)).flatten();
     for op in ops {

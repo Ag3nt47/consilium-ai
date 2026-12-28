@@ -43,12 +43,14 @@ pub struct CompletedReply {
     /// Set by the engine from the access used for this call, never from transcript text.
     pub needs_project_folder: bool,
     pub workload: Option<crate::task_reservations::Lease>,
+    /// Trusted assignment at check time. Never recover this from model text.
+    pub check_handoff: Option<crate::tasks::CheckHandoff>,
     pub maintenance: Option<crate::cli_updates::Lease>,
 }
 
 impl From<AgentReply> for CompletedReply {
     fn from(reply: AgentReply) -> Self {
-        Self { reply: Ok(reply), needs_project_folder: false, workload: None, maintenance: None }
+        Self { reply: Ok(reply), needs_project_folder: false, workload: None, check_handoff: None, maintenance: None }
     }
 }
 
@@ -106,7 +108,7 @@ pub trait Host: Send + Sync + 'static {
     /// Saves an answer's REMEMBER: lines to council memory; returns the note to show, if any.
     fn remember(&self, agent: &'static Agent, reply: &str) -> Option<String>;
     /// Applies an answer's TASK: lines to the conversation's task board; returns the note to show.
-    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event) -> Option<String> {
+    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> Option<String> {
         None
     }
     /// Carries out an answer's `LOCAL_AI:` lines (check, start, force, stop, clean up). `busy` are
@@ -1041,9 +1043,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         } else {
             s.host.ask(agent, n, rounds, events, mine)
         };
-        let (result, needs_project_folder, _workload, _maintenance) = match request.await {
-            Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance),
-            Err(error) => (Err(error), false, None, None),
+        let (result, needs_project_folder, _workload, _maintenance, check_handoff) = match request.await {
+            Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance, completed.check_handoff),
+            Err(error) => (Err(error), false, None, None, None),
         };
         // A malformed review response must be inert before WAIT/PASS parsing and before the
         // Store extracts REQUEST lines. Valid decisions retain their exact JSON payload.
@@ -1196,7 +1198,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }
-                    if let Some(note) = s.host.tasks(agent, &public_reply, &ev) {
+                    if let Some(note) = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref()) {
                         if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
                             s.host.event(&e);
                         }
@@ -1803,7 +1805,7 @@ mod tests {
             let r = (self.script)(agent.id, answer, &events).map(|text| AgentReply { text, usage, model: None }).map(CompletedReply::from);
             let r = match r {
                 Err(error) if self.needs_project_folder => Ok(CompletedReply {
-                    reply: Err(error), needs_project_folder: true, workload: None, maintenance: None,
+                    reply: Err(error), needs_project_folder: true, workload: None, check_handoff: None, maintenance: None,
                 }),
                 other => other,
             };
@@ -2041,7 +2043,7 @@ mod tests {
                 self.inner.event(event);
             }
 
-            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event) -> Option<String> {
+            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> Option<String> {
                 self.assert_reserved();
                 let note = crate::tasks::apply(
                     self.store.dir(), &self.conversation, agent.id,

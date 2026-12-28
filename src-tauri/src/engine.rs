@@ -3154,6 +3154,28 @@ impl TaskNote {
         let assignment = current.bindings.get(&id)?;
         (crate::tasks::handoff::issued_binding(assignment, id) == *issued).then_some(id)
     }
+
+    fn check_handoff(&self, focus: &crate::local_focus::Focus, report: &str, conversations: &Path) -> crate::tasks::CheckHandoff {
+        use crate::tasks::CheckHandoff;
+        match self.failed_check_task(focus, report, conversations) {
+            Some(id) => CheckHandoff::Reserved { id, binding: self.bindings[&id].clone() },
+            None => CheckHandoff::Unresolved,
+        }
+    }
+
+    fn correction_handoff(&self, focus: &crate::local_focus::Focus, report: &str, correction: &str, conversations: &Path)
+        -> Option<crate::tasks::CheckHandoff> {
+        use crate::tasks::{self, CheckHandoff, Op};
+        let beyond = crate::local_focus::beyond_in(correction);
+        if beyond.is_none() && !tasks::task_lines(correction).iter().any(|op| matches!(op, Op::Hand { .. } | Op::Block { .. })) {
+            return None;
+        }
+        let handoff = self.check_handoff(focus, report, conversations);
+        match beyond {
+            Some((Some(number), _)) if Some(number) != handoff.number() => Some(CheckHandoff::Unresolved),
+            _ => Some(handoff),
+        }
+    }
 }
 
 /// What asks `agent` in a trial with a real model (`local_trial_tests`).
@@ -3512,7 +3534,7 @@ impl council::Host for RealHost {
             .then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some()))
             .flatten()
             .map(|focus| focus.in_mode(settings.local_mode));
-        let mut continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
+        let continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
         // What a hand-over is logged with, when the person turned the log on.
         let handover_request = focus.as_ref().filter(|_| settings.handover_log).map(|focus| focus.task.clone());
         let handover_model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
@@ -3831,7 +3853,7 @@ checking what it would remove (list the folder first), so everything else still 
                     if let Some(text) = assist.answer {
                         let reply = Ok(agents::AgentReply { text, usage: None, model: None });
                         work_log.finish(&reply);
-                        return Ok(council::CompletedReply { reply, needs_project_folder: false, workload: Some(workload), maintenance });
+                        return Ok(council::CompletedReply { reply, needs_project_folder: false, workload: Some(workload), check_handoff: None, maintenance });
                     }
                     super_hint = assist.hint;
                 }
@@ -4050,6 +4072,7 @@ checking what it would remove (list the folder first), so everything else still 
             // A local model that reports its work finished has the project's checks run on it.
             // A failure goes back to it once in this turn with only the lines that say what
             // failed; "done" is held until the checks pass, and a check at its cap hands over.
+            let mut check_handoff = None;
             let reply = match (focus.as_ref(), checked_project.as_deref(), reply) {
                 (Some(focus), Some(project), Ok(first)) if focus.reports_finished(&first.text) => {
                     let checks = crate::work_check::plan(project, std::env::consts::OS, &crate::skills::library_dir(&data));
@@ -4080,9 +4103,9 @@ checking what it would remove (list the folder first), so everything else still 
                             work_log.checked(Some((&check, times)));
                             if times >= crate::local_focus::RETRY_CAP {
                                 let mut first = first;
-                                let task = task_note.failed_check_task(focus, &first.text, workload_host.store.dir());
-                                // An unresolved check belongs to the request, never the first row on the board.
-                                continuing = false;
+                                let handoff = task_note.check_handoff(focus, &first.text, workload_host.store.dir());
+                                let task = handoff.number();
+                                check_handoff = Some(handoff);
                                 first.text = format!(
                                     "{}\n\n{note}\n\n{}",
                                     crate::work_check::hold_done(first.text.trim_end()),
@@ -4119,6 +4142,9 @@ checking what it would remove (list the folder first), so everything else still 
                                 // The fix the model answers with is posted under the note; with
                                 // no second answer, its report stands with "done" held back.
                                 settled.map(|mut fixed| {
+                                    check_handoff = task_note.correction_handoff(
+                                        focus, &first.text, &fixed.text, workload_host.store.dir(),
+                                    );
                                     let fixed_text = if fixed.text == first.text { String::new() } else { fixed.text.trim().to_string() };
                                     fixed.text = if fixed_text.is_empty() {
                                         format!("{}\n\n{note}", crate::work_check::hold_done(first.text.trim_end()))
@@ -4139,7 +4165,9 @@ checking what it would remove (list the folder first), so everything else still 
                 if let Some(members) = council_members.as_ref().filter(|_| crate::local_focus::says_beyond(&reply.text)) {
                     let board = crate::tasks::load(workload_host.store.dir(), &workload_host.conversation);
                     let cloud = workload_host.cloud_helper(members, &|a| agents::installed(a));
-                    if let Some(text) = crate::local_focus::hand_over(&reply.text, agent.id, &board, cloud.as_deref(), continuing) {
+                    if let Some(text) = crate::local_focus::hand_over(
+                        &reply.text, agent.id, &board, cloud.as_deref(), continuing, check_handoff.as_ref(),
+                    ) {
                         work_log.handed_over(cloud.as_deref(), &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default());
                         if let Some(request) = handover_request.as_deref() {
                             crate::handover_log::record(&data, &crate::handover_log::Handover {
@@ -4261,6 +4289,7 @@ checking what it would remove (list the folder first), so everything else still 
                 reply,
                 needs_project_folder,
                 workload: Some(workload),
+                check_handoff,
                 maintenance,
             })
         })
@@ -4423,7 +4452,7 @@ checking what it would remove (list the folder first), so everything else still 
         Some(Box::pin(async move { crate::local_health::trouble(&conversation, &id, &data).await }))
     }
 
-    fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event) -> Option<String> {
+    fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event, check: Option<&crate::tasks::CheckHandoff>) -> Option<String> {
         let mut ops = crate::tasks::task_lines(reply);
         let mut notes = Vec::new();
         if !ops.is_empty() {
@@ -4432,6 +4461,7 @@ checking what it would remove (list the folder first), so everything else still 
                 let named = crate::local_focus::focus(&events, agent.id, false)
                     .map(|focus| focus.explicit_task_numbers()).unwrap_or_default();
                 let board = crate::tasks::load(self.store.dir(), &self.conversation);
+                if let Some(check) = check { check.normalize(&board, &mut ops); }
                 let held = crate::tasks::retain_light_ops(&mut ops, &board, agent.id, &named);
                 if held > 0 {
                     let note = format!("Consilium held {held} task update(s) from {}. Local AIs can take only light tasks, their own tasks, or tasks the human names by number, and cannot change the effort of an unnamed task.", agent.name);
@@ -4450,7 +4480,7 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
             let permission = task_addition_permission(&events, event, agents::is_local(agent));
-            if let Ok((note, held)) = crate::tasks::apply_with_additions(self.store.dir(), &self.conversation, agent.id, &ops, permission) {
+            if let Ok((note, held)) = crate::tasks::apply_reply(self.store.dir(), &self.conversation, agent.id, &ops, permission, check) {
                 if let Some(note) = note {
                     notes.push(note);
                     self.ui.task_board_changed();
@@ -5795,12 +5825,36 @@ mod tests {
         let ask = engine.store.append(&conv, "human", "message", vec![who.into()], "Fix task #2 and check it").unwrap();
         let named = crate::local_focus::focus(&[ask], who, true).unwrap();
         assert_eq!(note.failed_check_task(&named, "Done.", root), Some(2));
+        let guard = note.check_handoff(&named, report, root);
+        for action in ["TASK: blocked #1 - failed", "TASK: hand #1 to @claude"] {
+            let handoff = note.correction_handoff(&focus, report, action, root).unwrap();
+            let (change, held) = tasks::apply_reply(root, &conv, who, &tasks::task_lines(action),
+                tasks::additions::Additions::Hold, Some(&handoff)).unwrap();
+            assert!(change.is_none() && held.count == 1, "{action}");
+        }
+        assert!(note.correction_handoff(&focus, report, "Checking again.", root).is_none());
+        let mut ops = tasks::task_lines("TASK: blocked Second active task - check failed");
+        guard.normalize(&tasks::load(root, &conv), &mut ops);
+        assert_eq!(tasks::retain_numbered_ops(&mut ops, &named.explicit_task_numbers()), 0);
+        assert!(matches!(ops.as_slice(), [Op::Block { task, .. }] if task == "#2"));
+        let apply = |moves: &[Op], check: &tasks::CheckHandoff| {
+            tasks::apply_reply(root, &conv, who, moves, tasks::additions::Additions::Hold, Some(check)).unwrap()
+        };
+        assert!(apply(&ops, &tasks::CheckHandoff::Unresolved).0.is_none());
+        assert!(apply(&tasks::task_lines("TASK: blocked #1 - wrong row"), &guard).0.is_none());
+        assert!(apply(&tasks::task_lines("TASK: blocked #2 - waiting\nTASK: hand #2 to @claude"), &guard).0.is_none());
         // Same visible owner and number, but the original assignment is no longer valid.
         for to in ["claude", who] {
             tasks::apply(root, &conv, "human", &[Op::Hand { task: "#2".into(), to: to.into() }]).unwrap();
             assert_eq!(note.failed_check_task(&named, report, root), None);
+            let (changed, held) = apply(&ops, &guard);
+            assert!(changed.is_none() && held.count == 1);
         }
         drop(lease);
+        let (_lease, fresh) = host.reserve_work(agents::by_id(who).unwrap(), &[]).unwrap();
+        let fresh = fresh.check_handoff(&named, report, root);
+        assert!(apply(&ops, &fresh).0.is_some());
+        drop(_lease);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5824,9 +5878,17 @@ mod tests {
         engine.store.append(&conv, "human", "message", vec![who.into()],
             "Fix task #2 and make the width check pass").unwrap();
         let failed = crate::work_check::failed_note(check, "width error");
-        for _ in 0..2 {
-            ran_ok(&engine, &conv, who, "LocalHandoff", &format!("{failed}\n\n```bash\ntouch width\n```"), 1);
-        }
+        let attempt = format!("{failed}\n\n```bash\ntouch width\n```");
+        ran_ok(&engine, &conv, who, "LocalHandoff", &attempt, 1);
+        let (corrected, prompts) = ask_local_model(&engine, &conv, "LocalHandoff",
+            vec!["Changed the width.\nTASK: done #2", "BEYOND: width check still fails"]).await;
+        assert_eq!(prompts.len(), 2, "{}", corrected.text);
+        assert!(matches!(tasks::task_lines(&corrected.text).as_slice(),
+            [Op::Hand { task, .. } | Op::Block { task, .. }] if task == "#2"), "{}", corrected.text);
+        let (conflict, _) = ask_local_model(&engine, &conv, "LocalHandoff",
+            vec!["Changed the width.\nTASK: done #2", "BEYOND: #1 width check still fails"]).await;
+        assert!(tasks::task_lines(&conflict.text).is_empty(), "{}", conflict.text);
+        ran_ok(&engine, &conv, who, "LocalHandoff", &attempt, 1);
         let (mixed, _) = ask_local_model(&engine, &conv, "LocalHandoff",
             vec!["TASK: complete #2\nBEYOND: #2 needs a dependency"]).await;
         assert!(matches!(tasks::task_lines(&mixed.text).as_slice(),

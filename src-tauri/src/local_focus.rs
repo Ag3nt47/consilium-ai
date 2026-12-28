@@ -1201,7 +1201,7 @@ pub(crate) fn hold_bare_local_requests(local: bool, reply: &str) -> Option<(Stri
 }
 
 /// The `BEYOND:` line of a reply: the task number it names, if any, and the reason.
-fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
+pub(crate) fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
     let mut fenced = false;
     for line in reply.lines() {
         let line = line.trim();
@@ -1257,13 +1257,18 @@ pub fn says_beyond(reply: &str) -> bool {
 /// human's own, the thing beyond it is that request, whatever the board says. A task that is
 /// someone else's is never moved. Returns the reply with those lines added, or None when it has
 /// no `BEYOND:` line.
-pub fn hand_over(reply: &str, me: &str, board: &crate::tasks::Board, cloud: Option<&str>, continuing: bool) -> Option<String> {
+pub fn hand_over(
+    reply: &str, me: &str, board: &crate::tasks::Board, cloud: Option<&str>,
+    continuing: bool, check: Option<&crate::tasks::CheckHandoff>,
+) -> Option<String> {
     use crate::tasks::{Op, Status};
     let (number, why) = beyond_in(reply)?;
+    // A corrective reply may omit the number. Use only the original check's assignment.
+    let number = check.map_or(number, crate::tasks::CheckHandoff::number);
     let mine = |t: &&crate::tasks::Task| t.owner.as_deref().is_none_or(|owner| owner == me);
     let task = match number {
         Some(n) => board.tasks.iter().filter(mine).find(|t| t.id == n && t.status != Status::Done),
-        None if continuing => {
+        None if continuing && check.is_none() => {
             let mut active = board.tasks.iter().filter(|t| t.owner.as_deref() == Some(me) && t.status == Status::Doing);
             let first = active.next();
             first.filter(|_| active.next().is_none())
@@ -2539,7 +2544,7 @@ Shall I proceed with these changes?",
         assert_eq!(looked.review(&again), Some(Drift::Repeat("cat src/pager.rs".into())));
         assert!(looked.hold(&again).unwrap().contains("```text\ncat src/pager.rs"));
         // Working the board, the task this AI is doing goes to the cloud AI, which is told why.
-        let handed = hand_over(reply, "qwen", &board, Some("claude"), true).unwrap();
+        let handed = hand_over(reply, "qwen", &board, Some("claude"), true, None).unwrap();
         assert!(handed.starts_with(reply));
         assert!(handed.ends_with(
             "\nTASK: hand #4 to @claude\n@claude #4 is beyond a local model (it needs the internet to download the font files). It is yours when you can take it."
@@ -2550,39 +2555,39 @@ Shall I proceed with these changes?",
         let mut multiple = board.clone();
         multiple.tasks.push(task(6, Some("qwen"), Status::Doing));
         for cloud in [None, Some("claude")] {
-            let ambiguous = hand_over(reply, "qwen", &multiple, cloud, true).unwrap();
+            let ambiguous = hand_over(reply, "qwen", &multiple, cloud, true, None).unwrap();
             assert_eq!(crate::tasks::task_lines(&ambiguous), crate::tasks::task_lines(reply));
             let capped = check_gave_up("cargo check", RETRY_CAP, "type error", Some(6));
             let mixed = format!("TASK: blocked #4 - waiting for review\n{capped}");
-            let resolved = hand_over(&mixed, "qwen", &multiple, cloud, true).unwrap();
+            let resolved = hand_over(&mixed, "qwen", &multiple, cloud, true, None).unwrap();
             assert!(matches!(crate::tasks::task_lines(&resolved).as_slice(),
                 [crate::tasks::Op::Block { task: first, .. }, crate::tasks::Op::Hand { task, .. } | crate::tasks::Op::Block { task, .. }]
                     if first == "#4" && task == "#6"));
             let already = format!("TASK: blocked Task 6 - waiting for review\n{capped}");
-            assert_eq!(hand_over(&already, "qwen", &multiple, cloud, true), Some(already));
+            assert_eq!(hand_over(&already, "qwen", &multiple, cloud, true, None), Some(already));
         }
         // After a request of the human's own, the thing beyond it is that request: the task this
         // AI happens to be doing stays where it is.
-        let asked = hand_over(reply, "qwen", &board, Some("claude"), false).unwrap();
+        let asked = hand_over(reply, "qwen", &board, Some("claude"), false, None).unwrap();
         assert!(!asked.contains("TASK: hand") && asked.ends_with("@claude this request is beyond a local model (it needs the internet to download the font files). Please take it when you can."), "{asked}");
         // A task it names is handed whichever round this is; a finished one, or one that is
         // someone else's, is never moved or called anyone's.
-        assert!(hand_over("BEYOND: #5 - needs a design decision", "qwen", &board, Some("gpt"), false).unwrap().contains("TASK: hand #5 to @gpt"));
+        assert!(hand_over("BEYOND: #5 - needs a design decision", "qwen", &board, Some("gpt"), false, None).unwrap().contains("TASK: hand #5 to @gpt"));
         let mut finished = board.clone();
         finished.tasks[1].status = Status::Done;
-        let none = hand_over("BEYOND: #4: too large", "qwen", &finished, Some("claude"), true).unwrap();
+        let none = hand_over("BEYOND: #4: too large", "qwen", &finished, Some("claude"), true, None).unwrap();
         assert!(!none.contains("TASK:") && none.contains("@claude this request is beyond a local model (too large)"));
-        let theirs = hand_over("BEYOND: #3 is too large", "qwen", &board, Some("gpt"), true).unwrap();
+        let theirs = hand_over("BEYOND: #3 is too large", "qwen", &board, Some("gpt"), true, None).unwrap();
         assert!(!theirs.contains("TASK:") && !theirs.contains("#3 is beyond") && theirs.contains("@gpt this request is beyond a local model"), "{theirs}");
         // Without a cloud AI the board says why, and the human is told.
-        let alone = hand_over(reply, "qwen", &board, None, true).unwrap();
+        let alone = hand_over(reply, "qwen", &board, None, true, None).unwrap();
         assert!(alone.contains("\nTASK: blocked #4 - beyond a local model: it needs the internet to download the font files"));
         assert!(alone.ends_with("Add one, or do this part yourself."));
         // A hand-off the model wrote itself is left as it wrote it: not doubled, and nobody else
         // is told the task is theirs.
         let own = "BEYOND: no network\nTASK: hand #4 to @gpt";
-        assert_eq!(hand_over(own, "qwen", &board, Some("claude"), true).as_deref(), Some(own));
-        assert_eq!(hand_over("All good.", "qwen", &board, Some("claude"), true), None);
+        assert_eq!(hand_over(own, "qwen", &board, Some("claude"), true, None).as_deref(), Some(own));
+        assert_eq!(hand_over("All good.", "qwen", &board, Some("claude"), true, None), None);
         assert_eq!(beyond_in("beyond: #12").unwrap(), (Some(12), "no reason given".to_string()));
     }
 
@@ -2806,7 +2811,7 @@ Shall I proceed with these changes?",
         assert!(settled.starts_with("One more idea.\n```text\nsed -i"), "{settled}");
         assert!(runcmd::fenced_blocks(&settled).iter().all(|block| step_of(block).is_none()), "no command is left to run");
         assert!(settled.ends_with("so nothing above was run and the request is handed over.\nBEYOND: `cargo test pager` fails 3 times: test pager::last ... FAILED"), "{settled}");
-        let handed = hand_over(&settled, "qwen", &crate::tasks::Board::default(), Some("claude"), false).unwrap();
+        let handed = hand_over(&settled, "qwen", &crate::tasks::Board::default(), Some("claude"), false, None).unwrap();
         assert!(handed.ends_with("@claude this request is beyond a local model (`cargo test pager` fails 3 times: test pager::last ... FAILED). Please take it when you can."), "{handed}");
         // A reply that hands over by itself is posted as written.
         assert_eq!(thrice.settle(reply(&again), Ok(reply(beyond))).unwrap().text, beyond);
