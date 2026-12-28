@@ -2249,6 +2249,7 @@ function EthernetRecoveryControl() {
         : await api.ethernetRecoveryInstall());
     } catch (reason) {
       setError(String(reason));
+      await api.ethernetRecoveryStatus().then(setStatus, () => {});
     } finally {
       setBusy(false);
     }

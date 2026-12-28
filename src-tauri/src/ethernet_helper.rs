@@ -133,7 +133,8 @@ fn task_sddl(sid: &str) -> String {
     // SYSTEM owns the task. SYSTEM and an elevated administrator may maintain it; the signed-in
     // account may only inspect and run it. A split-token, medium-integrity process therefore
     // cannot rewrite the highest-privilege action through the account's creator permissions.
-    format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;{sid})")
+    // Store FILE_GENERIC_READ | FILE_GENERIC_EXECUTE as an explicit access mask.
+    format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;{sid})")
 }
 
 #[cfg(windows)]
@@ -144,8 +145,8 @@ fn task_verification_script(helper: &Path, sid: &str) -> String {
 
 #[cfg(any(windows, test))]
 fn task_verification_script_with_helper(helper: &str, sid: &str) -> String {
+    let verify_permissions = task_permissions_script(sid);
     let sid = sid.replace('\'', "''");
-    let sddl = task_sddl(&sid).replace('\'', "''");
     format!(
         "$definition = $registered.Definition\n\
          if ($definition.Actions.Count -ne 1) {{ throw 'The Ethernet recovery task action count changed.' }}\n\
@@ -154,9 +155,26 @@ fn task_verification_script_with_helper(helper: &str, sid: &str) -> String {
          $registeredSid = $definition.Principal.UserId\n\
          try {{ $registeredSid = ([Security.Principal.NTAccount]$registeredSid).Translate([Security.Principal.SecurityIdentifier]).Value }} catch {{ }}\n\
          if ($registeredSid -ne '{sid}' -or $definition.Principal.LogonType -ne 3 -or $definition.Principal.RunLevel -ne 1) {{ throw 'The Ethernet recovery task principal changed.' }}\n\
-         $expectedDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new('{sddl}').GetSddlForm([Security.AccessControl.AccessControlSections]::All)\n\
-         $actualDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new($registered.GetSecurityDescriptor(7)).GetSddlForm([Security.AccessControl.AccessControlSections]::All)\n\
-         if ($actualDescriptor -cne $expectedDescriptor) {{ throw 'The Ethernet recovery task permissions changed.' }}"
+         $actualDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new($registered.GetSecurityDescriptor(7))\n\
+         {verify_permissions}"
+    )
+}
+
+#[cfg(any(windows, test))]
+fn task_permissions_script(sid: &str) -> String {
+    // Task Scheduler may normalize the descriptor. Compare each ACE's binary meaning and
+    // require the exact set, regardless of order or SDDL spelling.
+    let sddl = task_sddl(sid).replace('\'', "''");
+    format!(
+        "$expectedDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new('{sddl}')\n\
+         $protected = [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected\n\
+         $permissionError = 'The Ethernet recovery task permissions changed.'\n\
+         if ($actualDescriptor.Owner -ne $expectedDescriptor.Owner -or $actualDescriptor.Group -ne $expectedDescriptor.Group -or -not ($actualDescriptor.ControlFlags -band $protected) -or $null -eq $actualDescriptor.DiscretionaryAcl -or $actualDescriptor.DiscretionaryAcl.Count -ne $expectedDescriptor.DiscretionaryAcl.Count) {{ throw $permissionError }}\n\
+         $expectedEntries = [Collections.Generic.List[Security.AccessControl.GenericAce]]::new()\n\
+         foreach ($entry in $expectedDescriptor.DiscretionaryAcl) {{ $expectedEntries.Add($entry) }}\n\
+         foreach ($entry in $actualDescriptor.DiscretionaryAcl) {{\n\
+           if (-not $expectedEntries.Remove($entry)) {{ throw $permissionError }}\n\
+         }}"
     )
 }
 
@@ -316,15 +334,15 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
     let digest = digest.replace('\'', "''");
     let sid = sid.replace('\'', "''");
     let operation = if remove {
-        "$task = Get-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue\n\
+        "$task = Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue\n\
          if ($task) {\n\
            Stop-ScheduledTask -InputObject $task -ErrorAction SilentlyContinue\n\
            $wait = [Diagnostics.Stopwatch]::StartNew()\n\
-           while ((Get-ScheduledTask -TaskName 'Consilium Ethernet Recovery').State -eq 'Running') {\n\
+           while ((Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery').State -eq 'Running') {\n\
              if ($wait.Elapsed.TotalSeconds -ge 10) { throw 'The Ethernet helper did not stop; nothing was removed.' }\n\
              Start-Sleep -Milliseconds 100\n\
            }\n\
-           Unregister-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -Confirm:$false\n\
+           Unregister-ScheduledTask -InputObject $task -Confirm:$false\n\
          }\n\
          if (Test-Path -LiteralPath $helperDir) { Remove-Item -LiteralPath $helperDir -Recurse -Force }"
             .to_owned()
@@ -335,7 +353,7 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
             "$source = {source}\n\
              if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {{ throw 'The approved Consilium build is no longer present.' }}\n\
              if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne '{digest}') {{ throw 'The Consilium build changed before authorization; nothing was installed.' }}\n\
-             if ((Get-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $helperDir)) {{ throw 'An existing or incomplete Ethernet helper must be removed before installation.' }}\n\
+             if ((Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $helperDir)) {{ throw 'An existing or incomplete Ethernet helper must be removed before installation.' }}\n\
              try {{\n\
                New-Item -ItemType Directory -Path $helperDir -Force | Out-Null\n\
                $staged = Join-Path $helperDir ('helper-' + [Guid]::NewGuid().ToString('N') + '.tmp')\n\
@@ -364,7 +382,7 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
                $installError = $_.Exception.Message\n\
                $rollbackErrors = @()\n\
                try {{\n\
-                 $partialTask = Get-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue\n\
+                 $partialTask = Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue\n\
                  if ($partialTask) {{ Unregister-ScheduledTask -InputObject $partialTask -Confirm:$false }}\n\
                }} catch {{ $rollbackErrors += $_.Exception.Message }}\n\
                try {{\n\
@@ -376,7 +394,8 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
         )
     };
     format!(
-        "$ErrorActionPreference = 'Stop'\n\
+        "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')\n\
+         $ErrorActionPreference = 'Stop'\n\
          $expectedSid = '{sid}'\n\
          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()\n\
          $principalNow = [Security.Principal.WindowsPrincipal]::new($identity)\n\
@@ -387,6 +406,30 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
          $helperDir = Join-Path $programFiles '{HELPER_DIR}'\n\
          $helper = Join-Path $helperDir '{HELPER_EXE}'\n\
          {operation}\n"
+    )
+}
+
+#[cfg(any(windows, test))]
+fn elevation_script(shell: &Path, encoded: &str) -> String {
+    // The shell reports the native cancellation on a Win32Exception, which PowerShell can wrap
+    // when invoking the .NET method. Keep that code distinct from a failed setup script.
+    let shell = crate::update::ps_quote(shell);
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $start = [Diagnostics.ProcessStartInfo]::new({shell}, '-NoProfile -NonInteractive -EncodedCommand {encoded}')\n\
+         $start.UseShellExecute = $true\n\
+         $start.Verb = 'runas'\n\
+         $start.WorkingDirectory = $PSHOME\n\
+         $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden\n\
+         try {{ $process = [Diagnostics.Process]::Start($start) }} catch {{\n\
+           $cause = $_.Exception\n\
+           while ($null -ne $cause) {{\n\
+             if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223) {{ exit 1223 }}\n\
+             $cause = $cause.InnerException\n\
+           }}\n\
+           throw\n\
+         }}\n\
+         try {{ $process.WaitForExit(); exit $process.ExitCode }} finally {{ $process.Dispose() }}"
     )
 }
 
@@ -423,14 +466,8 @@ fn authorize(remove: bool) -> Result<Status, String> {
         .flat_map(u16::to_le_bytes)
         .collect::<Vec<_>>();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-    let encoded = format!("'{encoded}'");
-
     let shell = powershell()?;
-    let elevated = format!(
-        "try {{ $p = Start-Process -FilePath {} -Verb RunAs -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',{}) -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} catch {{ if ($_.Exception.NativeErrorCode -eq 1223) {{ exit 1223 }}; throw }}",
-        crate::update::ps_quote(&shell),
-        encoded,
-    );
+    let elevated = elevation_script(&shell, &encoded);
     let mut command = std::process::Command::new(&shell);
     command.args(["-NoProfile", "-NonInteractive", "-Command", &elevated]);
     hidden(&mut command);
@@ -512,8 +549,9 @@ mod tests {
         assert!(script.contains("$definition.Principal.LogonType = 3"));
         assert!(script.contains("$definition.Principal.RunLevel = 1"));
         assert!(script.contains(", 18,"));
-        assert!(script.contains("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;S-1-5-21-1234)"));
+        assert!(script.contains("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;S-1-5-21-1234)"));
         assert!(script.contains("GetSecurityDescriptor(7)"));
+        assert!(script.starts_with("$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')\n"));
         assert!(script.contains("$identity.User.Value -ne $expectedSid"));
         assert!(script.contains("[Environment+SpecialFolder]::ProgramFiles"));
         assert!(!script.contains("$env:ProgramFiles"));
@@ -554,42 +592,116 @@ mod tests {
     #[test]
     fn removal_script_deletes_only_the_fixed_task_and_helper_folder() {
         let script = setup_script(Path::new("unused"), "unused", "S-1-5-21-1234", true);
-        assert!(script.contains("Unregister-ScheduledTask -TaskName 'Consilium Ethernet Recovery'"));
+        assert!(script.starts_with("$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')\n"));
+        assert!(script
+            .contains("Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery'"));
+        assert!(script.contains("Unregister-ScheduledTask -InputObject $task"));
         assert!(script.contains("Remove-Item -LiteralPath $helperDir"));
         assert!(!script.contains("Remove-Item -LiteralPath $env:ProgramFiles"));
+    }
+
+    #[test]
+    fn elevation_reports_native_cancellation_separately_from_helper_failure() {
+        let shell = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let script = elevation_script(shell, "YWJj");
+        assert!(script.contains("$start.Verb = 'runas'"));
+        assert!(script.contains("-NoProfile -NonInteractive -EncodedCommand YWJj"));
+        assert!(script.contains("$cause = $cause.InnerException"));
+        assert!(script.contains("$cause.NativeErrorCode -eq 1223) { exit 1223 }"));
+        assert!(script.contains("exit $process.ExitCode"));
+    }
+
+    #[cfg(windows)]
+    fn run_powershell_test(source: &str, command: &str) -> std::process::Output {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let shell = powershell().expect("resolve the system PowerShell for non-mutating tests");
+        let mut child = Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 
     #[cfg(windows)]
     #[test]
     fn authorization_scripts_parse_in_windows_powershell() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let shell = powershell().expect("resolve the system PowerShell for script parsing");
-        for remove in [false, true] {
-            let script = setup_script(
-                Path::new(r"C:\ProgramData\Consilium\consilium.exe"),
-                &"a".repeat(64),
-                "S-1-5-21-1234",
-                remove,
+        let source = Path::new(r"C:\ProgramData\Consilium\consilium.exe");
+        let digest = "a".repeat(64);
+        let sid = "S-1-5-21-1234";
+        let shell = powershell().unwrap();
+        for script in [
+            setup_script(source, &digest, sid, false),
+            setup_script(source, &digest, sid, true),
+            elevation_script(&shell, "YWJj"),
+        ] {
+            let output = run_powershell_test(
+                &script,
+                "$source = [Console]::In.ReadToEnd(); [void][ScriptBlock]::Create($source)",
             );
-            let mut child = Command::new(&shell)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "$source = [Console]::In.ReadToEnd(); [void][ScriptBlock]::Create($source)",
-                ])
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(script.as_bytes())
-                .unwrap();
-            assert!(child.wait().unwrap().success());
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn task_permissions_allow_equivalent_descriptors_and_reject_changed_access() {
+        let sid = "S-1-5-21-1234";
+        let verify = task_permissions_script(sid);
+        for (descriptor, expected) in [
+            (task_sddl(sid), true),
+            (
+                format!("O:SYG:SYD:P(A;;FRFX;;;{sid})(A;;FA;;;BA)(A;;FA;;;SY)"),
+                true,
+            ),
+            (
+                format!("O:{sid}G:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{sid})"),
+                false,
+            ),
+            (
+                format!("O:SYG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{sid})"),
+                false,
+            ),
+            (
+                format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})"),
+                false,
+            ),
+            (
+                format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;SY)(A;;FRFX;;;{sid})"),
+                false,
+            ),
+        ] {
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'\n\
+                 $actualDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new('{descriptor}')\n\
+                 {verify}"
+            );
+            let output = run_powershell_test(
+                &script,
+                "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))",
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !expected {
+                assert!(
+                    stderr.contains("The Ethernet recovery task permissions changed."),
+                    "{descriptor}: {stderr}"
+                );
+            }
+            assert_eq!(output.status.success(), expected, "{descriptor}: {stderr}");
         }
     }
 }
