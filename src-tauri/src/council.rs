@@ -1955,21 +1955,34 @@ mod tests {
     #[tokio::test]
     async fn checked_handoff_wakes_only_the_saved_local_recipient() {
         use crate::tasks::{self, handoff, CheckHandoff};
+        use Offer::*;
+        #[derive(Clone, Copy, Debug)]
+        enum Offer { Explicit(&'static str), Automatic, Ambiguous, Reassigned }
         struct Trial {
             inner: Fake,
             store: Arc<Store>,
             binding: String,
+            offer: Offer,
         }
 
         impl Host for Trial {
             fn resolve_agent(&self, id: &str) -> Option<&'static Agent> { self.inner.resolve_agent(id) }
             fn ask(&self, agent: &'static Agent, n: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+                let board = tasks::load(self.store.dir(), &events[0].conversation);
                 let reply = self.inner.ask(agent, n, rounds, events, cancel);
-                let guard = agents::is_local(agent).then(|| CheckHandoff::Reserved {
-                    id: 2, binding: self.binding.clone(),
+                let guard = agents::is_local(agent).then(|| match self.offer {
+                    Ambiguous => CheckHandoff::Unresolved,
+                    _ => CheckHandoff::Reserved { id: 2, binding: self.binding.clone() },
                 });
                 Box::pin(async move {
                     let mut done = reply.await?;
+                    if let (Some(check), Ok(answer)) = (&guard, &mut done.reply) {
+                        if let Some(text) = crate::local_focus::hand_over(
+                            &answer.text, agent.id, &board, Some("gpt"), true, Some(check),
+                        ) {
+                            answer.text = text;
+                        }
+                    }
                     done.check_handoff = guard;
                     Ok(done)
                 })
@@ -1985,17 +1998,24 @@ mod tests {
         }
 
         let local = power_fixture("hostlocal");
-        for (recipient, stale, expected) in [
-            ("@ChatGPT", false, Some("gpt")),
-            ("@gpt", false, Some("gpt")),
-            ("@ChatGPT", true, None),
-            ("@ChatGPT-other-host", false, Some("gpt-other-host")),
-            ("@ChatGPT-other-host", true, None),
+        for (offer, stale, expected) in [
+            (Explicit("@ChatGPT"), false, Some("gpt")),
+            (Explicit("@gpt"), false, Some("gpt")),
+            (Explicit("@ChatGPT"), true, None),
+            (Explicit("@ChatGPT-other-host"), false, Some("gpt-other-host")),
+            (Explicit("@ChatGPT-other-host"), true, None),
+            (Automatic, false, Some("gpt")),
+            (Automatic, true, None),
+            (Ambiguous, false, None),
+            (Reassigned, false, Some("gemini")),
         ] {
             let (store, c) = setup();
             tasks::apply(store.dir(), &c, local.id, &tasks::task_lines("TASK: take First\nTASK: take Second")).unwrap();
             let snapshot = handoff::load_dispatch(store.dir()).unwrap();
             let binding = handoff::issued_binding(&snapshot.bindings[&2], 2);
+            if matches!(offer, Reassigned) {
+                tasks::apply(store.dir(), &c, "human", &tasks::task_lines("TASK: hand #2 to @gemini")).unwrap();
+            }
             if stale {
                 for owner in ["gemini", local.id] {
                     tasks::apply(store.dir(), &c, "human", &tasks::task_lines(&format!("TASK: hand #2 to @{owner}"))).unwrap();
@@ -2005,9 +2025,12 @@ mod tests {
                 crate::waiting::set_ci(store.dir(), &c, waiter, "abc1234").unwrap();
             }
             let inner = powered_fake(move |id, _, _| Ok(if id == local.id {
-                format!("TASK: hand #1 to @claude\nTASK: hand #2 to {recipient}")
+                match offer {
+                    Explicit(recipient) => format!("TASK: hand #1 to @claude\nTASK: hand #2 to {recipient}"),
+                    _ => "BEYOND: the check still fails".into(),
+                }
             } else { "acknowledged".into() }), &[local], &[]);
-            let host = Arc::new(Trial { inner, store: store.clone(), binding });
+            let host = Arc::new(Trial { inner, store: store.clone(), binding, offer });
             let turn = Turn { conversation: c.clone(), targets: ids(&[local.id]), rounds: 1,
                 members: ids(&[local.id, "gpt", "claude"]) };
             tokio::time::timeout(HANG_LIMIT, run(turn, store.clone(), Arc::new(Bench::new()), host.clone(),
@@ -2017,7 +2040,13 @@ mod tests {
             assert_eq!(board.tasks[1].owner.as_deref(), Some(expected.unwrap_or(local.id)));
             let wake = expected == Some("gpt");
             assert!(store.is_waiting(&c, "claude"));
-            assert_eq!(store.is_waiting(&c, "gpt"), !wake);
+            assert_eq!(store.is_waiting(&c, "gpt"), !wake, "{offer:?}");
+            let events = store.load(&c).unwrap();
+            let saved = events.iter().find(|e| e.sender == local.id).unwrap();
+            assert!(saved.to.is_empty(), "{offer:?}: {:?}", saved.to);
+            if !matches!(offer, Explicit(_)) {
+                assert!(!saved.text.lines().any(|line| line.starts_with('@')), "{}", saved.text);
+            }
             let calls = host.inner.asked.lock().unwrap().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
             assert_eq!(calls, if wake { ids(&[local.id, "gpt"]) } else { ids(&[local.id]) });
             std::fs::remove_dir_all(store.dir()).unwrap();

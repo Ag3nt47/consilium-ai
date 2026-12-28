@@ -5806,7 +5806,8 @@ mod tests {
         let (reply, prompts) = ask_local_model(&engine, &conv, "CheckB", vec!["It should pass now.", fix]).await;
         assert_eq!(prompts.len(), 1, "no third try: {}", prompts.last().map(|(_, prompt)| &prompt[prompt.len().saturating_sub(900)..]).unwrap_or_default());
         assert!(prompts[0].1.contains(&format!("`{FAILS}` has failed 2 times")), "the brief warned that this was the last try");
-        assert!(reply.text.contains(&format!("The check `{FAILS}` has failed 3 times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: `{FAILS}` fails 3 times: {WHY}")), "{}", reply.text);
+        assert!(reply.text.contains(&format!("The check `{FAILS}` has failed 3 times for this request, which is the limit for a local AI.\nBEYOND: `{FAILS}` fails 3 times: {WHY}")), "{}", reply.text);
+        assert!(crate::prompt::mentioned_agents(&reply.text).is_empty(), "{}", reply.text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5979,6 +5980,7 @@ mod tests {
         let (conflict, _) = ask_local_model(&engine, &conv, "LocalHandoff",
             vec!["Changed the width.\nTASK: done #2", "BEYOND: #1 width check still fails"]).await;
         assert!(tasks::task_lines(&conflict.text).is_empty(), "{}", conflict.text);
+        assert!(crate::prompt::mentioned_agents(&conflict.text).is_empty(), "{}", conflict.text);
         ran_ok(&engine, &conv, who, "LocalHandoff", &attempt, 1);
         let (mixed, _) = ask_local_model(&engine, &conv, "LocalHandoff",
             vec!["TASK: complete #2\nBEYOND: #2 needs a dependency"]).await;

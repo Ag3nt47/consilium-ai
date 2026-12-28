@@ -1229,13 +1229,12 @@ pub(crate) fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
     None
 }
 
-/// What is added to a reply when one of Consilium's checks has failed `times` times for the
-/// request, which is the cap: the request is handed over, with a `BEYOND:` line for `hand_over`.
+/// Report the retry cap without claiming a transfer before the board accepts it.
 pub fn check_gave_up(check: &str, times: usize, evidence: &str, task: Option<u32>) -> String {
     let target = task.map(|id| format!("#{id} ")).unwrap_or_default();
     let first = evidence.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no output");
     format!(
-        "[Consilium focus] The check `{check}` has failed {times} times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: {target}`{check}` fails {times} times: {}",
+        "[Consilium focus] The check `{check}` has failed {times} times for this request, which is the limit for a local AI.\nBEYOND: {target}`{check}` fails {times} times: {}",
         clipped(first, EVIDENCE_CHARS)
     )
 }
@@ -1255,8 +1254,8 @@ pub fn says_beyond(reply: &str) -> bool {
 /// board shows why and the next task can start. A line that names no task hands over a single
 /// active task only when the model is working the board (`continuing`): after a request of the
 /// human's own, the thing beyond it is that request, whatever the board says. A task that is
-/// someone else's is never moved. Returns the reply with those lines added, or None when it has
-/// no `BEYOND:` line.
+/// someone else's is never moved. Returns None when there is no BEYOND line or a failed
+/// check no longer identifies an active assignment. The caller keeps the original reply.
 pub fn hand_over(
     reply: &str, me: &str, board: &crate::tasks::Board, cloud: Option<&str>,
     continuing: bool, check: Option<&crate::tasks::CheckHandoff>,
@@ -1275,6 +1274,11 @@ pub fn hand_over(
         }
         None => None,
     };
+    // A bare helper mention would bypass the checked board write and clear the helper's
+    // wait. Only ordinary requests may fall back to an unnumbered cloud question.
+    if check.is_some() && task.is_none_or(|t| t.owner.as_deref() != Some(me) || t.status != Status::Doing) {
+        return None;
+    }
     // The model may have moved the task itself; never do it twice, and never tell one AI a task
     // is its own that the model gave to another.
     let moved = crate::tasks::task_lines(reply).iter().any(|op| match op {
@@ -1287,10 +1291,10 @@ pub fn hand_over(
     match (task, cloud) {
         _ if moved => {}
         (Some(task), Some(cloud)) => {
-            out.push_str(&format!(
-                "\nTASK: hand #{} to @{cloud}\n@{cloud} #{} is beyond a local model ({why}). It is yours when you can take it.",
-                task.id, task.id
-            ));
+            out.push_str(&format!("\nTASK: hand #{} to @{cloud}", task.id));
+            if check.is_none() {
+                out.push_str(&format!("\n@{cloud} #{} is beyond a local model ({why}). It is yours when you can take it.", task.id));
+            }
         }
         (Some(task), None) => {
             out.push_str(&format!("\nTASK: blocked #{} - beyond a local model: {why}", task.id));
@@ -2579,6 +2583,13 @@ Shall I proceed with these changes?",
         assert!(!none.contains("TASK:") && none.contains("@claude this request is beyond a local model (too large)"));
         let theirs = hand_over("BEYOND: #3 is too large", "qwen", &board, Some("gpt"), true, None).unwrap();
         assert!(!theirs.contains("TASK:") && !theirs.contains("#3 is beyond") && theirs.contains("@gpt this request is beyond a local model"), "{theirs}");
+        // Failed checks differ from ordinary questions. No fallback request or handover log
+        // for an ambiguous, missing, reassigned, completed or unowned reservation.
+        use crate::tasks::CheckHandoff;
+        let reserved = |id| CheckHandoff::Reserved { id, binding: "issued".into() };
+        for guard in [CheckHandoff::Unresolved, reserved(99), reserved(3), reserved(4), reserved(5)] {
+            assert_eq!(hand_over(reply, "qwen", &finished, Some("gpt"), true, Some(&guard)), None, "{guard:?}");
+        }
         // Without a cloud AI the board says why, and the human is told.
         let alone = hand_over(reply, "qwen", &board, None, true, None).unwrap();
         assert!(alone.contains("\nTASK: blocked #4 - beyond a local model: it needs the internet to download the font files"));
