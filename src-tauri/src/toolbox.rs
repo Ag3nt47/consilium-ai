@@ -573,7 +573,7 @@ fn changes_directory(segment: &str) -> bool {
 
 fn install_command_inner_in(command: &str, workspace: Option<&Path>) -> bool {
     let mut workspace = workspace;
-    for segment in command.split(['&', ';', '\n', '|']) {
+    for segment in command.split(['&', ';', '\n', '|', '(', ')', '{', '}', '`']) {
         if install_segment_in(segment, workspace) {
             return true;
         }
@@ -717,8 +717,128 @@ pub fn install_command(command: &str) -> bool {
 
 /// Whether a command installs software outside `workspace`. A direct pip install through an
 /// already-created `.venv` or `venv` is project-local and does not cross the install boundary.
+///
+/// This checks a whole command from an AI's own tool, so inert here-document bodies read by `git`
+/// or `gh` (such as PR descriptions and commit messages) are not misread as shell pipelines.
+/// `install_command` stays strict for command boxes.
 pub fn install_command_in(command: &str, workspace: &Path) -> bool {
-    install_command_with_workspace(command, Some(workspace))
+    let stripped = without_inert_heredocs_for(command, &["git", "gh"]);
+    install_command_with_workspace(&stripped, Some(workspace))
+}
+
+/// Drops here-document bodies read by known non-shell `readers`, so prose or another language's
+/// source isn't split into fake shell segments. Anything uncertain is kept and scanned: a body with
+/// command substitution, an unknown reader, a missing end marker, a line continuation on the
+/// header, a pipe from the header, or a command that also names a shell which could run the body.
+pub(crate) fn without_inert_heredocs_for(command: &str, readers: &[&str]) -> String {
+    const SHELLS: &[&str] = &[
+        "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "source", ".", "eval",
+        "exec", "xargs", "ssh", "chmod", "tcsh", "csh", "ash", "busybox", "$SHELL", "${SHELL}",
+    ];
+    let lines: Vec<&str> = command.split('\n').collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped = false;
+    let mut quote = None;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        kept.push(line);
+        index += 1;
+        let Some((reader, marker, literal, tabs)) = heredoc_start(line, &mut quote) else { continue };
+        if !readers.contains(&reader.as_str()) {
+            continue;
+        }
+        let ends = |line: &&str| {
+            let line = line.trim_end_matches('\r');
+            (if tabs { line.trim_start_matches('\t') } else { line }) == marker
+        };
+        let Some(length) = lines[index..].iter().position(ends) else { continue };
+        let body = &lines[index..index + length];
+        if !literal && body.iter().any(|line| line.contains("$(") || line.contains('`')) {
+            continue;
+        }
+        index += length + 1;
+        dropped = true;
+    }
+    let outside = kept.join("\n");
+    let names_shell = outside
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`' | '\'' | '"'))
+        .any(|word| SHELLS.contains(&word.rsplit('/').next().unwrap_or(word)));
+    if dropped && !names_shell { outside } else { command.to_string() }
+}
+
+/// The reading program, end marker, whether the marker is quoted (no expansion) and whether tabs
+/// are stripped, when this line opens exactly one here-document. `quote` carries across lines.
+fn heredoc_start(line: &str, quote: &mut Option<char>) -> Option<(String, String, bool, bool)> {
+    let mut starts = Vec::new();
+    let mut segment = 0;
+    let mut piped = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if let Some(open) = *quote {
+            if ch == open {
+                *quote = None;
+            } else if ch == '\\' && open == '"' {
+                chars.next();
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => *quote = Some(ch),
+            '\\' => {
+                chars.next();
+            }
+            ';' | '&' => segment = at + 1,
+            '|' => {
+                if chars.peek().is_some_and(|(_, next)| *next == '|') {
+                    chars.next();
+                    segment = at + 2;
+                } else {
+                    segment = at + 1;
+                    // Whatever reads the pipe could run the body, whichever program that is.
+                    piped |= !starts.is_empty();
+                }
+            }
+            '<' if line[at..].starts_with("<<") => {
+                let mut width = 0;
+                while chars.peek().is_some_and(|(_, next)| *next == '<') {
+                    chars.next();
+                    width += 1;
+                }
+                if width == 1 {
+                    starts.push((segment, at));
+                }
+            }
+            _ => {}
+        }
+    }
+    let [(segment, at)] = starts[..] else { return None };
+    if piped || line.trim_end_matches('\r').ends_with('\\') {
+        return None;
+    }
+    let reader = line[segment..at].split_whitespace().next()?;
+    let reader = reader.rsplit('/').next().unwrap_or(reader).to_string();
+    let after = &line[at + 2..];
+    let tabs = after.starts_with('-');
+    let after = after.strip_prefix('-').unwrap_or(after).trim_start();
+    let (marker, rest, literal) = match after.chars().next()? {
+        mark @ ('\'' | '"') => {
+            let (marker, rest) = after[1..].split_once(mark)?;
+            (marker, rest, true)
+        }
+        _ => {
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], &after[end..], false)
+        }
+    };
+    // A marker glued to more text (`<<'EOF'x`, `<<END-1`) ends on another line than this reads.
+    let glued = rest
+        .chars()
+        .next()
+        .is_some_and(|c| !(c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')')));
+    (!marker.is_empty() && !glued).then(|| (reader, marker.to_string(), literal, tabs))
 }
 
 fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bool {
@@ -917,6 +1037,45 @@ mod tests {
             r#"Get-Content curl-output.txt | sh"#,
         ] {
             assert!(!install_command(command), "maintenance is not an install: {command}");
+        }
+    }
+
+    #[test]
+    fn inert_git_and_gh_heredocs_do_not_trigger_install_approval() {
+        let pr_create = concat!(
+            "cd /tmp/consilium-install-guard && git status -sb | head -3 && ",
+            "gh pr create --head ai/claude-lukes-mbp/install-guard --base main ",
+            "--title \"Stop reading quoted search patterns as pipelines in the install guard\" ",
+            "--body-file - <<'EOF'\n",
+            "An AI's read-only search such as `rg 'npm i|brew install' docs` was stopped with \"install approval required\".\n",
+            "- The guard now also catches `curl … | sh; echo ok` or `| sh>/dev/null`.\n",
+            "🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+            "EOF"
+        );
+        let git_commit = "git commit -F - <<'EOF'\nAvoid brew install jq false positives\nEOF";
+        let git_tabbed = "git commit -F - <<-'END'\n\tExample: rg 'a|pip install foo'\n\tEND";
+        for command in [pr_create, git_commit, git_tabbed] {
+            assert!(!install_command_in(command, Path::new("/project")), "prose heredoc should pass: {command}");
+        }
+        // Command boxes keep the strict check even for heredocs.
+        assert!(install_command(pr_create));
+    }
+
+    #[test]
+    fn heredoc_bypasses_and_non_inert_readers_still_require_approval() {
+        for command in [
+            "gh pr create --body-file - <<'EOF' | sh\nbrew install jq\nEOF",
+            "gh pr create --body-file - <<'EOF' | python3\nbrew install jq\nEOF",
+            "gh pr create --body-file - <<'EOF' \\\n| python3\nbrew install jq\nEOF",
+            "gh pr create --body-file - <<EOF\n$(brew install jq)\nEOF",
+            "gh pr create --body-file - <<EOF\n`brew install jq`\nEOF",
+            "gh pr create --body-file - <<'EOF' && brew install jq\nbody\nEOF",
+            "gh pr create --body-file - <<'EOF'\nbody\nEOF\nbrew install jq",
+            "gh pr create --body-file - <<'EOF'\nbrew install jq",
+            "cat <<'EOF' > install.sh\nbrew install jq\nEOF",
+            "bash <<'EOF'\nbrew install jq\nEOF",
+        ] {
+            assert!(install_command_in(command, Path::new("/project")), "must still need approval: {command}");
         }
     }
 
