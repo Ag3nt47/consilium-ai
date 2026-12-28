@@ -326,11 +326,9 @@ pub fn is_powered_off(id: &str) -> bool {
     controlled(id) && !is_on(id)
 }
 
-/// Keep manual-only and archived cards out of the standby queue, including saved old rankings.
+/// Keep archived cards out of the standby queue, including saved old rankings.
 pub(crate) fn automatic_start_allowed(id: &str) -> bool {
-    crate::customai::entry(id).is_none_or(|entry| {
-        crate::red_team::member_id(&entry).is_none() && !crate::model_archive::archived_entry(&entry)
-    })
+    crate::customai::entry(id).is_none_or(|entry| !crate::model_archive::archived_entry(&entry))
 }
 
 /// "on", "off" or "starting" for a local model on this computer; None for every other AI.
@@ -1282,9 +1280,6 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
     if let Some(entry) = crate::customai::entry(id) {
         if crate::model_archive::archived_entry(&entry) {
             return Err("This model is archived. Restore it from its Council card first.".into());
-        }
-        if fallback && crate::red_team::member_id(&entry).is_some() {
-            return Err("Red Team AI cards require an explicit start.".into());
         }
     }
     let cancel = with_power(|power| {

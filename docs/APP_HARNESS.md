@@ -11,8 +11,8 @@ unassigned and choose one later.
 Every app under **Settings → Tools and terminal → App harness** has the same picker. Selecting
 a pilot there adds the harness to the Council or updates its existing row. You can save a pilot
 before installing an app. Use **Refresh apps** after installing software or adding an adapter.
-An app needs a detected installation and a command adapter to run. The four reference cards
-under **Red Team AI** can save a pilot and join the Council, but have no runnable adapters.
+An app needs a detected installation and a command adapter to run. The four Red Team AI harnesses
+under **Red Team AI** can save a pilot, join the Council, and run tasks through their chosen AI.
 
 In **Council → Harnesses**, hover over the harness or activate **Choose Pilot Ai** with a click or
 Enter. The menu groups ready AIs by cloud and local and shows their current access. Select an AI

@@ -29,17 +29,20 @@ test("Red Team AI starts with four numbered stars and has exactly eleven other c
     assert.equal(redTeamCard(`owner/${card.id}:latest`), card);
     assert.equal(redTeamCard(`owner/${card.id}:q4`), card);
     assert.equal(redTeamCard(card.name), card);
+    if (card.shortName) assert.equal(redTeamCard(card.shortName), card);
     assert.equal(redTeamCard(`${card.id}-extra`), undefined);
   }
 });
 
-test("every catalogue harness can save a pilot from the ready Council without starting an adapter", () => {
+test("every catalogue harness and configured or local Red Team model works without reference-only blocks", () => {
   const section = readFileSync(new URL("../src/RedTeamSection.tsx", import.meta.url), "utf8");
   const picker = readFileSync(new URL("../src/PilotPicker.tsx", import.meta.url), "utf8");
-  assert.match(app, /harnessAgents = councilList\.ordered\.filter\(readyInChat\)/);
-  assert.match(section, /Harness · Off/);
+  assert.match(app, /harnessAgents = \[\.\.\.councilList\.ordered, \.\.\.councilList\.redTeam\]\.filter\(harnessPilotReady\)/);
+  assert.match(section, /Harness · Ready/);
   assert.match(section, /references\.map\([\s\S]*<CatalogPilot menu=\{pilots\} harness=\{card\}/);
-  assert.match(section, /Reference only\. No runnable adapter is connected\./);
+  assert.doesNotMatch(section, /Reference only/);
+  assert.doesNotMatch(section, /redTeamCard\(item\.model\)\?\.source/);
+  assert.match(section, /configuredMatch/);
   assert.doesNotMatch(section, /runCouncilHarness/);
   assert.match(picker, /No AIs available/);
   assert.match(picker, /<PilotPicker [^>]*name=\{harness\.name\}/);

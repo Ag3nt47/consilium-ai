@@ -1,4 +1,4 @@
-//! A display catalogue, never a source of council members or automatic power requests.
+//! Bundled Red Team AI catalogue for matching local models and harnesses.
 use serde::Deserialize;
 use std::sync::OnceLock;
 
@@ -6,6 +6,8 @@ use std::sync::OnceLock;
 struct Card {
     id: String,
     name: String,
+    #[serde(rename = "shortName")]
+    short_name: Option<String>,
 }
 
 pub(crate) fn catalog_id(model: &str) -> Option<&'static str> {
@@ -16,7 +18,11 @@ pub(crate) fn catalog_id(model: &str) -> Option<&'static str> {
     let name = name.split(':').next()?;
     cards
         .iter()
-        .find(|c| name == c.id || name.eq_ignore_ascii_case(&c.name))
+        .find(|c| {
+            name == c.id
+                || name.eq_ignore_ascii_case(&c.name)
+                || c.short_name.as_deref().is_some_and(|short| name.eq_ignore_ascii_case(short))
+        })
         .map(|c| c.id.as_str())
 }
 
@@ -37,6 +43,9 @@ mod tests {
         assert_eq!(cards.len(), 15);
         for card in cards {
             assert_eq!(catalog_id(&card.name), Some(card.id.as_str()));
+            if let Some(short) = card.short_name.as_deref() {
+                assert_eq!(catalog_id(short), Some(card.id.as_str()));
+            }
             assert_eq!(catalog_id(&format!("org/{}:latest", card.id)), Some(card.id.as_str()));
             assert_eq!(catalog_id(&format!("org/{}:q4", card.id)), Some(card.id.as_str()));
             assert_eq!(catalog_id(&format!("{}-other", card.id)), None);

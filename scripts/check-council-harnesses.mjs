@@ -101,7 +101,7 @@ try {
     await button("Add to Council", dialog).click();
     await dialog.getByRole("heading", { name, exact: true }).waitFor();
     expected[name] = agent;
-    if (reference) assert.equal(await button("Run harness", dialog).count(), 0);
+    if (reference) assert.equal(await button("Run harness", dialog).count(), 1);
     await button(/Add harness/, dialog).click();
   }
   await button("Close harnesses", dialog).click();

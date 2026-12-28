@@ -46,7 +46,12 @@ export function PilotOptions({ agents, name, value, choose, children }: PilotPro
       const label = local ? "Local AIs" : "Cloud AIs";
       return group.length > 0 && <div key={label} role="group" aria-label={label}>
         <div className="harness-group-label">{label}</div>
-        {group.map((a) => option(a.id, a.name, ACCESS_LEVELS.find((level) => level.id === a.access)?.name))}
+        {group.map((a) => {
+          const access = ACCESS_LEVELS.find((level) => level.id === a.access)?.name;
+          const power = a.local_power === "off" ? "Off" : a.local_power === "starting" ? "Starting…" : "";
+          const detail = [access, power].filter(Boolean).join(" · ") || undefined;
+          return option(a.id, a.name, detail);
+        })}
       </div>;
     })}
     {option("", "No pilot assigned")}
@@ -59,7 +64,8 @@ export function PilotPicker({ agents, name, value, choose, disabled }: PilotProp
   const popup = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const pilot = agents.find((a) => a.id === value);
-  const status = pilot ? pilot.name : value ? `${value} · Unavailable in this chat`
+  const pilotPower = pilot?.local_power === "off" ? " · Off" : pilot?.local_power === "starting" ? " · Starting…" : "";
+  const status = pilot ? `${pilot.name}${pilotPower}` : value ? `${value} · Unavailable in this chat`
     : agents.length ? "No pilot assigned" : "No AIs available";
 
   function dismiss() {

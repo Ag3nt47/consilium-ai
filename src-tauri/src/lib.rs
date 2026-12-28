@@ -2035,7 +2035,7 @@ async fn local_power_on(
 /// The local models on this computer whose power Consilium controls.
 fn controlled_local_ais() -> Vec<String> {
     customai::local_power_entries().into_iter()
-        .filter(|entry| red_team::member_id(entry).is_none() && !model_archive::archived_entry(entry))
+        .filter(|entry| !model_archive::archived_entry(entry))
         .map(|entry| entry.id).filter(|id| localpower::controlled(id)).collect()
 }
 

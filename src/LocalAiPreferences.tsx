@@ -1,6 +1,5 @@
 import { useId, useRef, useState } from "react";
 import { api, type AgentInfo, type ScoutCandidate, type ScoutReport } from "./api";
-import { redTeamCard } from "./council-groups.mjs";
 import { hiveCapacity } from "./hive-fit.mjs";
 import { wrappedFocusIndex } from "./feature-request.mjs";
 import { later } from "./later";
@@ -90,7 +89,7 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
 
   async function scanModels() {
     const next = await onScout();
-    const candidates = next.candidates.filter((item) => !redTeamCard(item.model));
+    const candidates = next.candidates;
     setSplitMb(candidates.some((item) => item.fit === "too_big") ? await hiveCapacity(api, next.machine) : 0);
     setReport({ ...next, candidates });
   }

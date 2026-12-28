@@ -49,8 +49,8 @@ export function ArchiveActions({ item, recover }: { item: ArchiveCard; recover: 
   return <div className="model-card-actions">
     <button type="button" className="link" onClick={() => recover(item, "Restore")}
       aria-label={`Restore ${item.name} from ${item.folder}`}>Restore</button>
-    {!item.red_team && <button type="button" className="link" onClick={() => recover(item, "Redownload")}
-      aria-label={`Redownload ${item.name} from Ollama`}>Redownload</button>}
+    <button type="button" className="link" onClick={() => recover(item, "Redownload")}
+      aria-label={`Redownload ${item.name} from Ollama`}>Redownload</button>
   </div>;
 }
 

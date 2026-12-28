@@ -19,9 +19,6 @@ fn eligible(model: &str, receipts: &[Receipt]) -> Result<(), String> {
         || base.ends_with("-cloud")
         || tag == "cloud"
         || tag.ends_with("-cloud")
-        || [model, namespace, base, tag]
-            .iter()
-            .any(|name| crate::red_team::catalog_id(name).is_some())
     {
         return Err("This tag can only be restored from its archive.".into());
     }
@@ -111,18 +108,26 @@ mod tests {
     }
 
     #[test]
-    fn catalog_entries_are_restore_only_even_under_a_namespace_or_different_tag() {
+    fn archived_catalog_entries_can_redownload_when_not_remote_or_cloud() {
         let cards: Vec<serde_json::Value> = serde_json::from_str(include_str!("red_team.json")).unwrap();
         for card in cards {
             let id = card["id"].as_str().unwrap();
-            for model in [id.to_owned(), format!("org/{id}:7b"), format!("{id}/demo:latest")] {
+            for model in [id.to_owned(), format!("org/{id}:7b"), format!("demo:{id}")] {
                 let receipt = Receipt {
                     model: model.clone(),
                     bytes: 123,
                     folder: String::new(),
                 };
-                assert!(eligible(&model, &[receipt]).is_err());
+                assert!(eligible(&model, &[receipt]).is_ok(), "{model}");
             }
+            // A dot in the namespace component still fails the host-like registry guard.
+            let namespaced = format!("{id}/demo:latest");
+            let receipt = Receipt {
+                model: namespaced.clone(),
+                bytes: 123,
+                folder: String::new(),
+            };
+            assert_eq!(eligible(&namespaced, &[receipt]).is_ok(), !id.contains('.'), "{namespaced}");
         }
     }
 

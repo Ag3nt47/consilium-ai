@@ -16,13 +16,12 @@ The Council keeps the model's card even when the drive is disconnected.
 from the archived version. A private or custom tag may only be available from
 the archive. Neither operation turns the model on.
 
-**Red Team AI** keeps a separate list. Its four numbered harnesses need another
-AI to run. They have no model weights of their own. **Available AIs** previews
-the Council members ready in this chat. It does not connect or launch a harness.
-Reference cards do not install software or start services.
-**Model files** opens the publisher's
-files for supported entries. A publisher's source weights may require a
-compatible runner or conversion before Ollama can list the model. Use
+**Red Team AI** keeps a dedicated catalogue section. Its four numbered harnesses
+run through an assigned Council AI. All models in the catalogue can connect to
+configured or Ollama local models, join the Council, use bulk power and automatic
+backup, and restore or redownload from verified archives. **Model files** opens
+the publisher's files for supported entries. A publisher's source weights may
+require a compatible runner or conversion before Ollama can list the model. Use
 **Check installed models** to find matching Ollama tags. The archive tools
 handle standard local Ollama model manifests, not arbitrary download folders.
 
