@@ -442,7 +442,7 @@ export interface Council {
   auto_update_agent_clis?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
-  /** Run the built-in Super Harness on ordinary local turns by default. */
+  /** Run the built-in SwitchBlade on ordinary local turns by default. */
   super_harness?: boolean;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
   local_checks?: boolean;

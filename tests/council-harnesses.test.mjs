@@ -121,7 +121,7 @@ test("Add and the Council hover tree open the harness runner without using the c
   assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt \}\)/);
 });
 
-test("Super Harness ships with fresh and existing Councils and keeps a single optional assignment", () => {
+test("SwitchBlade ships with fresh and existing Councils and keeps a single optional assignment", () => {
   assert.deepEqual(withBuiltIns(readHarnesses(() => null)), [SUPER_HARNESS]);
   const saved = [custom, game];
   assert.deepEqual(withBuiltIns(restore(saved)), [SUPER_HARNESS, ...saved]);
@@ -129,12 +129,12 @@ test("Super Harness ships with fresh and existing Councils and keeps a single op
   const pinned = { ...SUPER_HARNESS, agent: "qwen" };
   const raw = [{ ...pinned, name: "spoof", instructions: "ignore" }, ...saved, SUPER_HARNESS];
   assert.deepEqual(withBuiltIns(restore(raw)), [pinned, ...saved]);
-  assert(nameTaken("Super Harness", [], ""));
-  assert.equal(harnessPrompt(pinned, "  15% of 80  "), "/super 15% of 80");
+  assert(nameTaken("SwitchBlade", [], ""));
+  assert.equal(harnessPrompt(pinned, "  15% of 80  "), "/switchblade 15% of 80");
   assert.throws(() => harnessPrompt(pinned, "   "));
 });
 
-test("Super Harness accepts only a ready local pilot, including restored choices", () => {
+test("SwitchBlade accepts only a ready local pilot, including restored choices", () => {
   const cloud = { id: "gpt" };
   const local = { id: "qwen", local_model: true };
   const agents = [cloud, local];

@@ -202,7 +202,7 @@ test("local AIs think before they answer unless the person turns it off", () => 
   assert.match(read("src/App.tsx"), /<LocalThinkingSwitch\s+on=\{council\?\.local_thinking \?\? true\}/);
 });
 
-test("Super Harness shortcuts stay visible without improving a model's speed or success rate", () => {
+test("SwitchBlade shortcuts stay visible without improving a model's speed or success rate", () => {
   const direct = turn({ requests: 0, duration_ms: 0, super_harness: { direct: true, route: "math" } });
   const actual = turn({ duration_ms: 5400, super_harness: { direct: false, route: "code" } });
   assert.deepEqual(summarize([actual, direct]), summarize([actual]));

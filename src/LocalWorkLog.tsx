@@ -29,7 +29,7 @@ function TurnDetail({ turn, detailed }: { turn: LocalWorkTurn; detailed: boolean
         <dt>Asked</dt>
         <dd>{turn.asked || "Nothing was recorded."}</dd>
         {run && <>
-          <dt>Super Harness</dt>
+          <dt>SwitchBlade</dt>
           <dd>
             {run.route} · {run.routing_us.toLocaleString()} µs routing · {run.direct ? "Solved locally, no model call" : `${run.added_chars} characters added`}
             {run.location && ` · Line ${run.location[0]}${run.location[1] ? `, column ${run.location[1]}` : ""}`}
@@ -214,7 +214,7 @@ export function LocalWorkLog({ onClose }: { onClose: () => void }) {
               ))}
             </div>
             <p className="muted small">
-              Over {turns.length === view.kept ? `all ${view.kept}` : `the newest ${turns.length} of ${view.kept}`} turns kept. Exact Super Harness results are excluded from model summaries. Clean means it answered
+              Over {turns.length === view.kept ? `all ${view.kept}` : `the newest ${turns.length} of ${view.kept}`} turns kept. Exact SwitchBlade results are excluded from model summaries. Clean means it answered
               with nothing sent back, held or handed over. Speed is the reply's tokens over the wait unless the model's server measures it.
             </p>
             <div className="row local-work-filters">
@@ -241,7 +241,7 @@ export function LocalWorkLog({ onClose }: { onClose: () => void }) {
                 {shown.map((turn) => {
                   const isOpen = open === turn.id;
                   const marks = [
-                    turn.super_harness ? `Super Harness · ${turn.super_harness.route}` : "",
+                    turn.super_harness ? `SwitchBlade · ${turn.super_harness.route}` : "",
                     turn.corrections.length ? `${turn.corrections.length} corrected` : "",
                     turn.thinking_chars > 0 ? "thinking" : "",
                   ].filter(Boolean).join(", ");

@@ -1,12 +1,12 @@
-# Super Harness
+# SwitchBlade
 
-Super Harness is built into Consilium for Windows, macOS and Linux. Add or turn on a local model as you normally would. It can be a custom local model. No extra binary, key, subscription, model download or update scheduler is required.
+SwitchBlade is built into Consilium for Windows, macOS and Linux. Add or turn on a local model as you normally would. It can be a custom local model. No extra binary, key, subscription, model download or update scheduler is required.
 
 ## Three ways to use it
 
-- Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use Super Harness automatically with local AIs**.
-- Pick **Council → Harnesses → Super Harness**, choose an available local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer.
-- Start a message to a local AI with **/super** for one explicit request.
+- Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use SwitchBlade automatically with local AIs**.
+- Pick **Council → Harnesses → SwitchBlade**, choose an available local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer.
+- Start a message to a local AI with **/switchblade** for one explicit request.
 
 | Try this | What happens |
 |---|---|
@@ -21,7 +21,7 @@ The router runs in the desktop process on fresh local requests. It skips attachm
 
 ## Diagnose a slow or incorrect answer
 
-Open the work log under **Local AIs** and expand the turn. Look for the Super Harness route, processing time in microseconds, added characters and any diagnostic line and column. Compare these with the model's elapsed time, tokens, requests and errors. A direct result has zero model calls and is excluded from model summaries. Existing work-log privacy, retention and deletion controls apply, including the option to switch logging off. The log can include snippets of your messages and replies.
+Open the work log under **Local AIs** and expand the turn. Look for the SwitchBlade route, processing time in microseconds, added characters and any diagnostic line and column. Compare these with the model's elapsed time, tokens, requests and errors. A direct result has zero model calls and is excluded from model summaries. Existing work-log privacy, retention and deletion controls apply, including the option to switch logging off. The log can include snippets of your messages and replies.
 
 ## How it ships
 

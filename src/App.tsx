@@ -7298,11 +7298,11 @@ export default function App() {
                   api.setSuperHarness(on).then(() => setCouncil((c) => (c ? { ...c, super_harness: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
                 }}
               />
-              Use Super Harness automatically with local AIs
+              Use SwitchBlade automatically with local AIs
             </label>
             <p className="muted small">
               Solve supported calculations locally and add short guidance for coding, reasoning and writing.
-              You can still run Super Harness from Harnesses when this is off. See the Local AI work log for diagnostics when logging is on.
+              You can still run SwitchBlade from Harnesses when this is off. See the Local AI work log for diagnostics when logging is on.
             </p>
             <label className="toggle">
               <input

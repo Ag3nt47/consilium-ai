@@ -84,7 +84,7 @@ pub struct Council {
     /// existing installs.
     #[serde(default = "yes")]
     pub local_focus: bool,
-    /// Apply Super Harness to ordinary local turns, including on existing installations.
+    /// Apply SwitchBlade to ordinary local turns, including on existing installations.
     #[serde(default = "yes")]
     pub super_harness: bool,
     /// When a local model reports its work finished in a chat with Auto-run on, Consilium runs

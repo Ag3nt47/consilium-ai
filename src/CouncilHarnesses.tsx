@@ -241,7 +241,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
           </> : <>
             {selected.kind === "builtin" ? <p>
               Give a local AI short coding, reasoning or writing guidance. Supported calculations run directly.
-              Super Harness installs and updates with Consilium. This run works even when automatic use is off.
+              SwitchBlade installs and updates with Consilium. This run works even when automatic use is off.
             </p> : selected.kind === "custom" ? <details>
               <summary>Saved instructions</summary><p>{selected.instructions}</p>
             </details> : selected.kind === "app" ? <div className="harness-row">

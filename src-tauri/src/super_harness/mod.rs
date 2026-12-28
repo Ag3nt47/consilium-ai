@@ -1,4 +1,4 @@
-//! In-process Local A.I. Super Harness. The pure router in harness.rs and exact.rs
+//! In-process SwitchBlade. The pure router in harness.rs and exact.rs
 //! is vendored from Ag3nt47/Local-A.I.-Super-Harness (see THIRD_PARTY_NOTICES.md).
 //! Consilium supplies context, tools, permissions, verification and model transport.
 mod harness;
@@ -42,7 +42,7 @@ pub fn prepare(
         .and_then(|s| s.strip_prefix(char::is_whitespace))
         .map(str::trim_start)
         .unwrap_or(text);
-    let explicit = task.strip_prefix("/super ");
+    let explicit = task.strip_prefix("/switchblade ");
     if explicit.is_none() && (!enabled || harness_turn) {
         return None;
     }
@@ -51,7 +51,7 @@ pub fn prepare(
     let hint = if plan.hint.is_empty() {
         String::new()
     } else {
-        format!("\n\n[Super Harness] {}\n", plan.hint)
+        format!("\n\n[SwitchBlade] {}\n", plan.hint)
     };
     Some(Assistance {
         log: Run {

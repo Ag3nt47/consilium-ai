@@ -27,7 +27,7 @@ export type Harness = { id: string; name: string; agent: string } & (
   | { kind: "custom"; instructions: string }
 );
 
-export const SUPER_HARNESS: Harness = { kind: "builtin", id: "super", name: "Super Harness", agent: "" };
+export const SUPER_HARNESS: Harness = { kind: "builtin", id: "super", name: "SwitchBlade", agent: "" };
 
 /** The built-in ships with the app. Only an explicit pilot assignment needs storage. */
 export function withBuiltIns(saved: Harness[]): Harness[] {
@@ -100,7 +100,7 @@ export function nameTaken(name: string, saved: Harness[], editing: string, adapt
 
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
   adapters: HarnessAdapter[] | undefined): string {
-  if (harness.kind === "builtin" && !runner?.local_model) return "Choose a ready local AI to run Super Harness.";
+  if (harness.kind === "builtin" && !runner?.local_model) return "Choose a ready local AI to run SwitchBlade.";
   if (harness.kind === "reference") return "Reference only. No runnable adapter is connected to this entry.";
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
@@ -119,7 +119,7 @@ export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, 
 export function harnessPrompt(harness: Harness, task: string): string {
   if (harness.kind === "reference") throw new Error("This reference has no runnable adapter.");
   if (!task.trim()) throw new Error("Provide a task to run.");
-  if (harness.kind === "builtin") return `/super ${task.trim()}`;
+  if (harness.kind === "builtin") return `/switchblade ${task.trim()}`;
   const instructions = harness.kind === "custom" ? harness.instructions : harness.kind === "app"
     ? `Use the ${harness.name} app harness in this project. Follow its adapter guidance and cautions. Show any script and expected output location, use a command box for the app, and verify the result. If the app or guidance is unavailable, report what is missing.`
     : PRESETS.find((preset) => preset.id === harness.id)?.instructions;

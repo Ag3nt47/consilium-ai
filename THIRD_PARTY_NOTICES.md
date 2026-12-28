@@ -39,8 +39,8 @@ The offline JavaScript and TypeScript outline worker includes Microsoft's TypeSc
 licensed under Apache 2.0. The distributed frontend includes the compiler's license and
 third-party notices in its `licenses` directory.
 
-## Local A.I. Super Harness
+## SwitchBlade
 
 The routing and exact calculation modules in src-tauri/src/super_harness are from
-[Local A.I. Super Harness 0.1.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/9e6da822213591f9b7238c4343a1d77cbf9c357b/src).
+[SwitchBlade core 0.1.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/9e6da822213591f9b7238c4343a1d77cbf9c357b/src).
 Copyright (c) 2026 Local A.I. Super Harness contributors. [MIT license](src-tauri/src/super_harness/LICENSE).

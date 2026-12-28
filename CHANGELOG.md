@@ -2,7 +2,7 @@
 
 ## 0.5.5
 
-- **Super Harness** is a free, built-in Council harness for local AIs on Windows, macOS and Linux. It handles exact calculations, validates JSON and solves ordering constraints locally. For model requests it can select a short coding, reasoning or writing hint within the existing context budget.
+- **SwitchBlade** is a free, built-in Council harness for local AIs on Windows, macOS and Linux. It handles exact calculations, validates JSON and solves ordering constraints locally. For model requests it can select a short coding, reasoning or writing hint within the existing context budget.
 - Settings lets you turn off automatic use while keeping the manual harness available. The local work log shows the route, processing time, added characters and diagnostic line and column where available. Model scores exclude exact answers.
 
 ## 0.5.4
