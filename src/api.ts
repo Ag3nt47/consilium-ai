@@ -756,6 +756,7 @@ export interface WifiStatus {
 export interface EthernetRecoveryStatus {
   supported: boolean;
   installed: boolean;
+  needs_cleanup: boolean;
   detail: string;
 }
 

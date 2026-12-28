@@ -18,6 +18,7 @@ pub(crate) const WORKER_ARG: &str = "--ethernet-recovery-worker";
 pub(crate) struct Status {
     supported: bool,
     installed: bool,
+    needs_cleanup: bool,
     detail: String,
 }
 
@@ -35,52 +36,115 @@ fn hidden(command: &mut std::process::Command) {
 }
 
 #[cfg(windows)]
-fn powershell() -> PathBuf {
-    std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+fn system_tool(relative: &str) -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut directory = vec![0_u16; 32_768];
+    // SAFETY: `directory` is writable for the length passed to the Windows API.
+    let length = unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) };
+    let length = usize::try_from(length)
+        .map_err(|_| "Windows returned an invalid system directory length.".to_owned())?;
+    if length == 0 || length >= directory.len() {
+        return Err("Windows could not locate its protected system directory.".into());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&directory[..length])).join(relative))
 }
 
 #[cfg(windows)]
-fn schtasks() -> PathBuf {
-    std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\schtasks.exe")
+fn powershell() -> Result<PathBuf, String> {
+    system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
 #[cfg(windows)]
-fn helper_path() -> PathBuf {
-    std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join(HELPER_DIR)
-        .join(HELPER_EXE)
+fn schtasks() -> Result<PathBuf, String> {
+    system_tool("schtasks.exe")
 }
 
 #[cfg(windows)]
-fn task_exists() -> bool {
-    let mut command = std::process::Command::new(schtasks());
+fn program_files() -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    // SAFETY: Windows allocates the returned known-folder string. It is copied before the
+    // matching COM allocator releases it once.
+    unsafe {
+        let folder = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).map_err(
+            |error| format!("Windows could not locate protected Program Files: {error}"),
+        )?;
+        let path = PathBuf::from(OsString::from_wide(folder.as_wide()));
+        CoTaskMemFree(Some(folder.0.cast()));
+        if path.as_os_str().is_empty() {
+            Err("Windows returned an empty protected Program Files path.".into())
+        } else {
+            Ok(path)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn helper_path() -> Result<PathBuf, String> {
+    Ok(program_files()?.join(HELPER_DIR).join(HELPER_EXE))
+}
+
+#[cfg(windows)]
+fn task_exists() -> Result<bool, String> {
+    let mut command = std::process::Command::new(schtasks()?);
     command.args(["/Query", "/TN", TASK]);
     hidden(&mut command);
-    command.status().is_ok_and(|status| status.success())
+    command
+        .status()
+        .map(|status| status.success())
+        .map_err(|error| format!("Windows could not inspect the Ethernet recovery task: {error}"))
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Installation {
+    Absent,
+    Installed,
+    Partial,
+}
+
+#[cfg(windows)]
+fn installation() -> Result<Installation, String> {
+    match (task_exists()?, helper_path()?.is_file()) {
+        (false, false) => Ok(Installation::Absent),
+        (true, true) => Ok(Installation::Installed),
+        _ => Ok(Installation::Partial),
+    }
 }
 
 #[cfg(windows)]
 pub(crate) fn status() -> Status {
-    if task_exists() && helper_path().is_file() {
-        Status {
+    match installation() {
+        Ok(Installation::Installed) => Status {
             supported: true,
             installed: true,
+            needs_cleanup: false,
             detail: "Automatic Ethernet recovery is allowed for this Windows account.".into(),
-        }
-    } else {
-        Status {
+        },
+        Ok(Installation::Partial) => Status {
             supported: true,
             installed: false,
+            needs_cleanup: true,
+            detail: "An incomplete Ethernet recovery setup was preserved. Clean it up before allowing recovery again.".into(),
+        },
+        Ok(Installation::Absent) => Status {
+            supported: true,
+            installed: false,
+            needs_cleanup: false,
             detail: "Allow once so Consilium can turn on a disabled physical Ethernet adapter when a saved computer is offline.".into(),
-        }
+        },
+        Err(error) => Status {
+            supported: true,
+            installed: false,
+            needs_cleanup: false,
+            detail: error,
+        },
     }
 }
 
@@ -89,19 +153,24 @@ pub(crate) fn status() -> Status {
     Status {
         supported: false,
         installed: false,
+        needs_cleanup: false,
         detail: "The one-time Ethernet recovery helper is available on Windows.".into(),
     }
 }
 
 #[cfg(windows)]
 pub(crate) fn request() -> Result<(), String> {
-    if !status().installed {
-        return Err(
+    match installation()? {
+        Installation::Installed => {}
+        Installation::Partial => {
+            return Err("Automatic Ethernet recovery has an incomplete setup. Clean it up in System Status > Ethernet before trying again.".into());
+        }
+        Installation::Absent => return Err(
             "Automatic Ethernet recovery needs one-time permission in System Status > Ethernet."
                 .into(),
-        );
+        ),
     }
-    let mut command = std::process::Command::new(schtasks());
+    let mut command = std::process::Command::new(schtasks()?);
     command.args(["/Run", "/TN", TASK]);
     hidden(&mut command);
     let output = command
@@ -116,7 +185,7 @@ pub(crate) fn request() -> Result<(), String> {
     } else {
         detail
     };
-    let guidance = if task_exists() {
+    let guidance = if task_exists().unwrap_or(false) {
         "Windows refused the installed Ethernet recovery helper"
     } else {
         "Automatic Ethernet recovery needs one-time permission in System Status > Ethernet"
@@ -130,7 +199,7 @@ pub(crate) fn request() -> Result<(), String> {
 
 #[cfg(windows)]
 pub(crate) fn cancel() -> Result<(), String> {
-    let mut command = std::process::Command::new(schtasks());
+    let mut command = std::process::Command::new(schtasks()?);
     command.args(["/End", "/TN", TASK]);
     hidden(&mut command);
     let output = command
@@ -146,7 +215,7 @@ pub(crate) fn cancel() -> Result<(), String> {
 #[cfg(windows)]
 fn current_user_sid() -> Result<String, String> {
     let script = "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
-    let mut command = std::process::Command::new(powershell());
+    let mut command = std::process::Command::new(powershell()?);
     command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     hidden(&mut command);
     let output = command.output().map_err(|error| error.to_string())?;
@@ -186,15 +255,30 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
             "$source = {source}\n\
              if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {{ throw 'The approved Consilium build is no longer present.' }}\n\
              if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne '{digest}') {{ throw 'The Consilium build changed before authorization; nothing was installed.' }}\n\
-             New-Item -ItemType Directory -Path $helperDir -Force | Out-Null\n\
-             $staged = Join-Path $helperDir ('helper-' + [Guid]::NewGuid().ToString('N') + '.tmp')\n\
-             Copy-Item -LiteralPath $source -Destination $staged -Force\n\
-             if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne '{digest}') {{ throw 'The protected Ethernet helper copy did not verify.' }}\n\
-             Move-Item -LiteralPath $staged -Destination $helper -Force\n\
-             $action = New-ScheduledTaskAction -Execute $helper -Argument '{WORKER_ARG}'\n\
-             $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest\n\
-             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)\n\
-             Register-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -Action $action -Principal $principal -Settings $settings -Force | Out-Null"
+             if ((Get-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $helperDir)) {{ throw 'An existing or incomplete Ethernet helper must be removed before installation.' }}\n\
+             try {{\n\
+               New-Item -ItemType Directory -Path $helperDir -Force | Out-Null\n\
+               $staged = Join-Path $helperDir ('helper-' + [Guid]::NewGuid().ToString('N') + '.tmp')\n\
+               Copy-Item -LiteralPath $source -Destination $staged -Force\n\
+               if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne '{digest}') {{ throw 'The protected Ethernet helper copy did not verify.' }}\n\
+               Move-Item -LiteralPath $staged -Destination $helper -Force\n\
+               $action = New-ScheduledTaskAction -Execute $helper -Argument '{WORKER_ARG}'\n\
+               $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest\n\
+               $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)\n\
+               Register-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -Action $action -Principal $principal -Settings $settings | Out-Null\n\
+             }} catch {{\n\
+               $installError = $_.Exception.Message\n\
+               $rollbackErrors = @()\n\
+               try {{\n\
+                 $partialTask = Get-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue\n\
+                 if ($partialTask) {{ Unregister-ScheduledTask -InputObject $partialTask -Confirm:$false }}\n\
+               }} catch {{ $rollbackErrors += $_.Exception.Message }}\n\
+               try {{\n\
+                 if (Test-Path -LiteralPath $helperDir) {{ Remove-Item -LiteralPath $helperDir -Recurse -Force }}\n\
+               }} catch {{ $rollbackErrors += $_.Exception.Message }}\n\
+               if ($rollbackErrors.Count -gt 0) {{ throw ('Ethernet helper installation failed: ' + $installError + '; rollback is incomplete: ' + ($rollbackErrors -join '; ')) }}\n\
+               throw ('Ethernet helper installation failed and was rolled back: ' + $installError)\n\
+             }}"
         )
     };
     format!(
@@ -247,9 +331,9 @@ fn authorize(remove: bool) -> Result<Status, String> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
     let encoded = format!("'{encoded}'");
 
-    let shell = powershell();
+    let shell = powershell()?;
     let elevated = format!(
-        "$p = Start-Process -FilePath {} -Verb RunAs -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',{}) -Wait -PassThru; exit $p.ExitCode",
+        "try {{ $p = Start-Process -FilePath {} -Verb RunAs -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',{}) -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} catch {{ if ($_.Exception.NativeErrorCode -eq 1223) {{ exit 1223 }}; throw }}",
         crate::update::ps_quote(&shell),
         encoded,
     );
@@ -266,11 +350,17 @@ fn authorize(remove: bool) -> Result<Status, String> {
             format!("Windows did not complete Ethernet helper authorization ({exit}).")
         });
     }
+    let state = installation()?;
     let result = status();
-    if result.installed == !remove {
-        Ok(result)
-    } else {
-        Err("Windows finished authorization but the Ethernet helper state did not verify.".into())
+    match (remove, state) {
+        (false, Installation::Installed) | (true, Installation::Absent) => Ok(result),
+        (_, Installation::Partial) => Err(format!(
+            "Windows finished authorization but preserved an incomplete Ethernet helper state. {}",
+            result.detail
+        )),
+        _ => Err(
+            "Windows finished authorization but the Ethernet helper state did not verify.".into(),
+        ),
     }
 }
 
@@ -328,6 +418,8 @@ mod tests {
         assert!(script.contains("$identity.User.Value -ne $expectedSid"));
         assert!(script.contains("[Environment+SpecialFolder]::ProgramFiles"));
         assert!(!script.contains("$env:ProgramFiles"));
+        assert!(script.contains("rollback is incomplete"));
+        assert!(script.contains("Unregister-ScheduledTask -InputObject $partialTask"));
         assert!(!script.contains("Enable-NetAdapter"));
     }
 

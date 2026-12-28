@@ -2212,7 +2212,7 @@ function EthernetRecoveryControl() {
     setBusy(true);
     setError("");
     try {
-      setStatus(status.installed
+      setStatus(status.installed || status.needs_cleanup
         ? await api.ethernetRecoveryRemove()
         : await api.ethernetRecoveryInstall());
     } catch (reason) {
@@ -2225,9 +2225,9 @@ function EthernetRecoveryControl() {
     <div className="pc-detail-action">
       <p className="muted small" role="status">{error || status.detail}</p>
       <button type="button" className="secondary" disabled={busy} onClick={() => void change()}>
-        {busy ? "Waiting for Windows…" : status.installed ? "Remove automatic recovery" : "Allow automatic recovery once"}
+        {busy ? "Waiting for Windows…" : status.installed ? "Remove automatic recovery" : status.needs_cleanup ? "Clean up incomplete recovery" : "Allow automatic recovery once"}
       </button>
-      {!status.installed && <p className="muted small">Windows shows its normal administrator prompt. The permission can only turn on a disabled physical Ethernet adapter.</p>}
+      {!status.installed && !status.needs_cleanup && <p className="muted small">Windows shows its normal administrator prompt. The permission can only turn on a disabled physical Ethernet adapter.</p>}
     </div>
   );
 }
