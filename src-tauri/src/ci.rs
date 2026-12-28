@@ -113,8 +113,48 @@ pub(crate) fn capped_run_with_timeout(program: &Path, dir: &Path, args: &[&str],
     }
 }
 
+const GH_MISSING: &str = "The GitHub CLI (gh) is not installed. Install it, run gh auth login for github.com and try again.";
+const GH_SIGNED_OUT: &str = "The GitHub CLI is not signed in to github.com. Run gh auth login for github.com and try again.";
+const GH_UNREACHABLE: &str = "Could not reach GitHub. Check this computer's connection and try again.";
+const GH_LIMITED: &str = "GitHub is limiting requests from this account right now. Try again in a few minutes.";
+const GH_REFUSED: &str = "GitHub could not complete the request. Try again; if it keeps failing, run gh auth status to check the sign-in.";
+const GH_SLOW: &str = "GitHub did not answer within 20 seconds. This computer or its connection may be busy; try again shortly. The sign-in was not checked.";
+
+/// Why `gh` exited with an error, from its exit code and what it printed. The text it printed is
+/// only matched, never shown, so nothing from it can reach the window or a conversation.
+/// `gh` exits with 4 when a command needs a sign-in it doesn't have.
+fn gh_failure(code: Option<i32>, stderr: &str) -> &'static str {
+    let said = stderr.to_ascii_lowercase();
+    let says = |needles: &[&str]| needles.iter().any(|needle| said.contains(needle));
+    if code == Some(4) || says(&["gh auth login", "bad credentials", "http 401"]) {
+        GH_SIGNED_OUT
+    } else if says(&["rate limit"]) {
+        GH_LIMITED
+    } else if says(&["error connecting", "internet connection", "dial tcp", "no such host", "tls handshake", "i/o timeout", "connection refused", "connection reset", "network is unreachable"]) {
+        GH_UNREACHABLE
+    } else {
+        GH_REFUSED
+    }
+}
+
+#[test]
+fn a_failed_github_request_names_its_own_cause() {
+    assert_eq!(gh_failure(Some(4), "To get started with GitHub CLI, please run:  gh auth login"), GH_SIGNED_OUT);
+    assert_eq!(gh_failure(Some(1), "gh: Bad credentials (HTTP 401)"), GH_SIGNED_OUT);
+    assert_eq!(gh_failure(Some(1), "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com"), GH_UNREACHABLE);
+    assert_eq!(gh_failure(Some(1), "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"), GH_UNREACHABLE);
+    assert_eq!(gh_failure(Some(1), "gh: API rate limit exceeded for user ID 1. (HTTP 403)"), GH_LIMITED);
+    assert_eq!(gh_failure(Some(1), "gh: Something went wrong (HTTP 502)"), GH_REFUSED);
+    assert_eq!(gh_failure(None, ""), GH_REFUSED);
+    assert!(GH_SLOW.contains(&format!("{} seconds", GH_TIMEOUT.as_secs())));
+    // Only a missing sign-in sends the reader to gh auth login.
+    for other in [GH_UNREACHABLE, GH_LIMITED, GH_REFUSED, GH_SLOW] {
+        assert!(!other.contains("gh auth login"), "{other}");
+    }
+}
+
 pub(crate) async fn github_output(data: &Path, args: &[&str]) -> Result<String, String> {
-    let gh = gh().ok_or("Install and sign in to the GitHub CLI.")?;
+    let gh = gh().ok_or(GH_MISSING)?;
     let mut command = tokio::process::Command::new(&gh);
     command.current_dir(data).args(args).env("GH_PROMPT_DISABLED", "1");
     let output = one_shot::run(command, None, Limits { time: GH_TIMEOUT, keep: one_shot::ANSWER, stop: None })
@@ -122,9 +162,9 @@ pub(crate) async fn github_output(data: &Path, args: &[&str]) -> Result<String, 
         .map_err(|_| "Could not start the GitHub CLI.")?;
     match output.end {
         End::Exited(status) if status.success() => {}
-        End::Exited(_) => return Err("GitHub could not complete the request. Check the connection and GitHub CLI sign-in.".into()),
+        End::Exited(status) => return Err(gh_failure(status.code(), &output.stderr.text()).into()),
         End::TooMuch => return Err("GitHub returned an invalid response.".into()),
-        End::OutOfTime | End::Stopped => return Err("GitHub did not answer in time.".into()),
+        End::OutOfTime | End::Stopped => return Err(GH_SLOW.into()),
     }
     String::from_utf8(output.stdout.into_bytes()).map_err(|_| "GitHub returned an invalid response.".into())
 }

@@ -71,7 +71,7 @@ struct OwnedRepository {
 
 fn owned(repository: &str, result: &str) -> Result<String, String> {
     let viewer: Viewer = serde_json::from_str(result)
-        .map_err(|_| "Could not verify your GitHub account. Sign in with gh auth login and try again.")?;
+        .map_err(|_| "GitHub returned an unexpected answer while verifying your account. Try again.")?;
     if !repository.split_once('/').is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&viewer.login)) {
         return Err("Choose a repository owned by the signed-in GitHub user, or switch accounts with gh auth switch.".into());
     }
@@ -96,7 +96,7 @@ pub(crate) async fn verify(data: &Path, repository: &str) -> Result<String, Stri
         "api", "--hostname", "github.com", "graphql", "-f",
         "query=query($name:String!){viewer{login repository(name:$name){nameWithOwner visibility}}}",
         "-f", &format!("name={name}"), "--jq", ".data.viewer",
-    ]).await.map_err(|_| "Cannot verify your GitHub repository. Install GitHub CLI, run gh auth login for github.com and check your connection.")?;
+    ]).await.map_err(|why| format!("Cannot verify your GitHub repository. {why}"))?;
     owned(repository, &result)
 }
 
