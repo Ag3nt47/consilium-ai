@@ -42,5 +42,5 @@ third-party notices in its `licenses` directory.
 ## SwitchBlade
 
 The routing and exact calculation modules in src-tauri/src/super_harness are from
-[SwitchBlade core 0.1.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/9e6da822213591f9b7238c4343a1d77cbf9c357b/src).
+[SwitchBlade core 0.2.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/e991b7c5c7fe7c59d9372f0d27866e1eb55672b0/src).
 Copyright (c) 2026 Local A.I. Super Harness contributors. [MIT license](src-tauri/src/super_harness/LICENSE).

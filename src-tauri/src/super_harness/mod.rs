@@ -1,4 +1,4 @@
-//! In-process SwitchBlade. The pure router in harness.rs and exact.rs
+//! In-process SwitchBlade. The pure router and its solver modules
 //! is vendored from Ag3nt47/Local-A.I.-Super-Harness (see THIRD_PARTY_NOTICES.md).
 //! Consilium supplies context, tools, permissions, verification and model transport.
 mod harness;
