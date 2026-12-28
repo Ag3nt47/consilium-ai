@@ -494,8 +494,9 @@ impl Engine {
             }
         }
         let lock = self.store.try_turn_lock(id).ok_or(busy)?;
+        // The human picked this AI, so only a used-up plan rules it out, not the backup threshold.
         if !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), id, agent)
-            || !ranked_provider_ready(&self.bench, agent, store::now_ms()) || !self.is_available(agent)
+            || !ranked_provider_ready(&self.bench, agent, 0, store::now_ms()) || !self.is_available(agent)
         {
             return Err("The selected AI is unavailable in this conversation. Choose an available Council AI.".into());
         }
