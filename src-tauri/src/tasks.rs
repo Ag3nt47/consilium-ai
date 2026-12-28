@@ -2929,12 +2929,15 @@ pub fn title_line(text: &str) -> Option<String> {
 }
 
 fn split_reason(arg: &str) -> (String, Option<String>) {
-    for sep in [" — ", " -- ", " - ", ": ", " because "] {
-        if let Some((task, why)) = arg.split_once(sep) {
-            return (task.trim().into(), Some(why.trim().into()));
-        }
+    // Prefer an explicit #n over separators in the evidence (e.g. cargo test -- ...).
+    // For titles, keep the first match in the existing delimiter order.
+    let parts = [" — ", " -- ", " - ", ": ", " because "].into_iter()
+        .filter_map(|sep| arg.split_once(sep))
+        .min_by_key(|(task, _)| exact_task_number(task).is_none());
+    match parts {
+        Some((task, why)) => (task.trim().into(), Some(why.trim().into())),
+        None => (arg.into(), None),
     }
-    (arg.into(), None)
 }
 
 /// The board and how to change it, for an AI's instructions.
@@ -5094,6 +5097,40 @@ mod tests {
         assert_eq!(owners, vec!["gpt", "gemini"]);
         assert_eq!(copy.tasks[0].by, "claude-msi-agent47");
         assert_eq!(name("gemini-lukes-mbp"), "Gemini (lukes-mbp)");
+    }
+
+    #[test]
+    fn numbered_blockers_keep_separators_inside_the_reason() {
+        for sep in [" - ", " -- ", " — ", ": ", " because "] {
+            let reason = "cargo test -- --nocapture — failed: check #1 - missing file";
+            let arg = format!("#2{sep}{reason}");
+            assert_eq!(split_reason(&arg), ("#2".into(), Some(reason.into())), "{arg}");
+        }
+        // A title can itself contain a colon or a hyphen.
+        assert_eq!(split_reason("UI: editor - selection — needs review"),
+            ("UI: editor - selection".into(), Some("needs review".into())));
+    }
+
+    #[test]
+    fn failed_check_without_cloud_blocks_only_the_reserved_row_with_the_full_reason() {
+        let d = dir();
+        let who = "qwen";
+        apply(&d, "chat", who, &task_lines("TASK: take Review docs\nTASK: take Repair parser")).unwrap();
+        let snapshot = handoff::load_dispatch(&d).unwrap();
+        let guard = CheckHandoff::Reserved {
+            id: 2, binding: handoff::issued_binding(&snapshot.bindings[&2], 2),
+        };
+        let failed = crate::local_focus::check_gave_up("cargo test -- --nocapture", 3, "missing file", Some(2));
+        let reply = crate::local_focus::hand_over(&failed, who, &snapshot.board, None, true, Some(&guard)).unwrap();
+        let (change, held) = apply_reply(&d, "chat", who, &task_lines(&reply), Additions::Hold, Some(&guard)).unwrap();
+        assert!(change.is_some() && held.count == 0, "{reply}");
+        let board = load(&d, "chat");
+        assert_eq!(board.tasks.len(), 2);
+        assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+        assert_eq!(board.tasks[1].status, Status::Blocked);
+        assert_eq!(board.tasks[1].note.as_deref(),
+            Some("beyond a local model: `cargo test -- --nocapture` fails 3 times: missing file"));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
