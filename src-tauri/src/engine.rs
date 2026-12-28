@@ -44,8 +44,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(5);
 const WATCH_EVERY: Duration = Duration::from_millis(400);
 /// What a start is refused with while Stop is still saving which receipts it cancelled.
 const STOP_RECORDING: &str = "The council is still recording stopped Signal receipts.";
-/// How long a message written right after Stop waits for that record, a few of its retries.
-const STOP_RECORDING_WAIT: Duration = Duration::from_secs(3);
+/// How long an ordinary message waits for a refusal that passes by itself before it is reported.
+const ADMISSION_WAIT: Duration = Duration::from_secs(3);
 const STOP_CURSOR_TRIES: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -752,8 +752,8 @@ impl Engine {
         let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
             && dispatch.comes_from_signal(&self.store.load(id)?);
         let mut tried: Option<String> = None;
-        let mut admission_retries = 0;
-        let mut stop_wait: Option<std::time::Instant> = None;
+        let mut admission_retries = 0u64;
+        let mut first_refused: Option<std::time::Instant> = None;
         loop {
             let mut running = self.running.lock().unwrap();
             let lock = match running.get(id) {
@@ -819,21 +819,22 @@ impl Engine {
                 // A stopped-cursor snapshot deliberately uses try-locks while holding the turn
                 // table. The human message is already durable. Retry that same event after
                 // releasing the table rather than making the human send it a second time.
-                if admission_retries < 3 && matches!(error.as_str(),
-                    "The conversation is appending a message." | "A local send is being recorded.") {
+                // Right after Stop, the turn it ended can also still be saving that. A busy computer
+                // takes longer over either, so an ordinary message waits by the clock. A linked
+                // receipt is deferred below instead and has its own recovery.
+                let retry = match error.as_str() {
+                    "The conversation is appending a message." | "A local send is being recorded." if require_saved => {
+                        admission_retries < 3
+                    }
+                    "The conversation is appending a message." | "A local send is being recorded." | STOP_RECORDING => {
+                        !require_saved && first_refused.get_or_insert_with(std::time::Instant::now).elapsed() < ADMISSION_WAIT
+                    }
+                    _ => false,
+                };
+                if retry {
                     admission_retries += 1;
                     drop(running);
-                    std::thread::sleep(Duration::from_millis(20 * admission_retries));
-                    continue;
-                }
-                // Stop was pressed a moment ago and the turn it ended is still saving that. The
-                // message is already in the chat, so wait briefly instead of leaving it unanswered.
-                // A linked receipt is deferred below and has its own recovery.
-                if !require_saved && error == STOP_RECORDING
-                    && stop_wait.get_or_insert_with(std::time::Instant::now).elapsed() < STOP_RECORDING_WAIT
-                {
-                    drop(running);
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(20 * admission_retries.min(3)));
                     continue;
                 }
                 self.mine.lock().unwrap().remove(&event.id);
