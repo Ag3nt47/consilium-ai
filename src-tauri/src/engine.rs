@@ -811,11 +811,12 @@ impl Engine {
                 &mut running, Pending::for_event(id, targets.clone(), rounds, &event), lock, event.seq, None, require_saved,
             );
             if let Err(error) = begun {
-                // A stopped-cursor snapshot deliberately uses try-locks while holding the turn
-                // table. The human message is already durable. Retry that same event after
-                // releasing the table rather than making the human send it a second time.
+                // Stop can still be committing receipts or taking its try-locked snapshot.
+                // Retry the already appended event without holding the turn table. Never
+                // bypass the receipt barrier or append the message a second time.
                 if admission_retries < 3 && matches!(error.as_str(),
-                    "The conversation is appending a message." | "A local send is being recorded.") {
+                    "The conversation is appending a message." | "A local send is being recorded."
+                    | "The council is still recording stopped Signal receipts.") {
                     admission_retries += 1;
                     drop(running);
                     std::thread::sleep(Duration::from_millis(20 * admission_retries));
@@ -2287,11 +2288,20 @@ impl Engine {
     /// Stops the AIs in a conversation, whichever process is running them. Returns at once,
     /// with whether there was anything to stop.
     pub fn stop(self: &Arc<Self>, id: &str) -> bool {
-        if self.running.lock().unwrap().contains_key(id) {
+        // Stop owns the turn visible to the caller. An immediate new message must
+        // neither join that closing turn nor be stopped by its deferred cleanup.
+        let stopping = {
+            let running = self.running.lock().unwrap();
+            running.get(id).map(|active| {
+                active.council.request_stop_record();
+                active.turn.clone()
+            })
+        };
+        if let Some(turn) = stopping {
             let engine = self.clone();
             let id = id.to_string();
             (self.spawn)(Box::pin(async move {
-                engine.stop_and_wait(&id).await;
+                engine.stop_and_wait_for(&id, STOP_GRACE, Some(&turn)).await;
             }));
             return true;
         }
@@ -7749,6 +7759,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             until_idle(&[&app, &term], &conv).await;
+            assert_eq!(said(&app, &conv).iter().filter(|line| line.contains("heard: second")).count(), 1);
+            assert_eq!(app.store.load(&conv).unwrap().iter()
+                .filter(|event| event.sender == "human" && event.text == "second").count(), 1);
         }
         let _ = std::fs::remove_dir_all(dir);
     }

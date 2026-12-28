@@ -633,6 +633,15 @@ impl Council {
         let s = &self.shared;
         if !s.cancel.is_cancelled() {
             s.stop_record_pending.store(true, Ordering::Release);
+            // A desktop turn usually has no linked receipts. Close it immediately under
+            // the same state lock as admission, without waiting on a blocking worker.
+            // Contention or any receipt still goes through durable recording.
+            if let Ok(state) = s.state.try_lock() {
+                if state.peer_receipts.is_empty() {
+                    s.cancel.cancel();
+                    s.stop_record_pending.store(false, Ordering::Release);
+                }
+            }
         }
     }
 
