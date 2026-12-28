@@ -934,12 +934,29 @@ impl Store {
             }
             Err(error) => return Err(format!("Could not read the conversation log: {error}")),
         };
-        let mut events = complete_event_lines(&data)
+        self.parse_recovery_events(id, &data).map(Some)
+    }
+
+    /// A missing event can trigger publication. Require an intact journal,
+    /// including its final record, before making that decision.
+    pub(crate) fn load_for_reassignment(&self, id: &str) -> Result<Vec<Event>, String> {
+        // This guard is released before append_note_about acquires its lock.
+        let _guard = self.try_append_lock(id)?;
+        let data = fs::read_to_string(self.log_path(id))
+            .map_err(|error| format!("Could not read the conversation log: {error}"))?;
+        if !data.is_empty() && !data.ends_with('\n') {
+            return Err("The conversation log ends with an incomplete event.".into());
+        }
+        self.parse_recovery_events(id, &data)
+    }
+
+    fn parse_recovery_events(&self, id: &str, data: &str) -> Result<Vec<Event>, String> {
+        let mut events = complete_event_lines(data)
             .map(|line| serde_json::from_str(line).map_err(|error| format!("Could not read a complete conversation event: {error}")))
             .collect::<Result<Vec<Event>, String>>()?;
         let retracted = self.retracted_checked(id)?;
         events.retain(|event| !retracted.contains(&event.id));
-        self.with_attachment_repairs(id, events).map(Some)
+        self.with_attachment_repairs(id, events)
     }
 
     fn with_attachment_repairs(&self, id: &str, mut events: Vec<Event>) -> Result<Vec<Event>, String> {
