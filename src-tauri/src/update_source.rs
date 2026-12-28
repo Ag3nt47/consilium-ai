@@ -96,7 +96,7 @@ pub(crate) async fn verify(data: &Path, repository: &str) -> Result<String, Stri
         "api", "--hostname", "github.com", "graphql", "-f",
         "query=query($name:String!){viewer{login repository(name:$name){nameWithOwner visibility}}}",
         "-f", &format!("name={name}"), "--jq", ".data.viewer",
-    ]).await.map_err(|_| "Cannot verify your GitHub repository. Install GitHub CLI, run gh auth login for github.com and check your connection.")?;
+    ]).await.map_err(|cause| format!("Cannot verify your GitHub repository. {cause}"))?;
     owned(repository, &result)
 }
 

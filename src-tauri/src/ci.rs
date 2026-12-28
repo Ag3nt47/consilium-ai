@@ -114,7 +114,7 @@ pub(crate) fn capped_run_with_timeout(program: &Path, dir: &Path, args: &[&str],
 }
 
 pub(crate) async fn github_output(data: &Path, args: &[&str]) -> Result<String, String> {
-    let gh = gh().ok_or("Install and sign in to the GitHub CLI.")?;
+    let gh = gh().ok_or("Consilium could not find the GitHub CLI (gh). Install it and sign in with gh auth login.")?;
     let mut command = tokio::process::Command::new(&gh);
     command.current_dir(data).args(args).env("GH_PROMPT_DISABLED", "1");
     let output = one_shot::run(command, None, Limits { time: GH_TIMEOUT, keep: one_shot::ANSWER, stop: None })
@@ -122,11 +122,27 @@ pub(crate) async fn github_output(data: &Path, args: &[&str]) -> Result<String, 
         .map_err(|_| "Could not start the GitHub CLI.")?;
     match output.end {
         End::Exited(status) if status.success() => {}
-        End::Exited(_) => return Err("GitHub could not complete the request. Check the connection and GitHub CLI sign-in.".into()),
+        End::Exited(_) => return Err(gh_failure(&output.stderr.text())),
         End::TooMuch => return Err("GitHub returned an invalid response.".into()),
         End::OutOfTime | End::Stopped => return Err("GitHub did not answer in time.".into()),
     }
     String::from_utf8(output.stdout.into_bytes()).map_err(|_| "GitHub returned an invalid response.".into())
+}
+
+/// What a failed `gh` call tells the person: its own first line of error text, which names the
+/// cause (not signed in, no connection, repository not found), after the general advice.
+fn gh_failure(stderr: &str) -> String {
+    const ADVICE: &str = "GitHub could not complete the request. Check the connection and GitHub CLI sign-in.";
+    let said: String = stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("").chars().take(160).collect();
+    if said.is_empty() { ADVICE.into() } else { format!("{ADVICE} GitHub CLI said: {said}") }
+}
+
+#[test]
+fn a_failed_gh_call_reports_what_gh_said() {
+    assert_eq!(gh_failure(" \n"), "GitHub could not complete the request. Check the connection and GitHub CLI sign-in.");
+    let told = gh_failure("\nerror connecting to api.github.com\ncheck your internet connection\n");
+    assert!(told.ends_with("GitHub CLI said: error connecting to api.github.com"), "{told}");
+    assert!(gh_failure(&"x".repeat(900)).len() < 300);
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
