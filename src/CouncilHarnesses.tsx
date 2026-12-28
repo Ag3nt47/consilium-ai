@@ -6,6 +6,8 @@ import { HarnessIcon } from "./HarnessIcon";
 import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, pilotsFor, presetHarness, references, type Harness } from "./council-harnesses";
 
 interface Props {
+  versionMark?: React.ReactNode;
+  switchBladeUpdates?: React.ReactNode;
   pilots: PilotMenu;
   save: (next: Harness[]) => void;
   initial: string;
@@ -17,7 +19,7 @@ interface Props {
   close: () => void;
 }
 
-export default function CouncilHarnesses({ pilots, save, initial, back, conversation, workspace, busy, launch, close }: Props) {
+export default function CouncilHarnesses({ pilots, save, initial, back, conversation, workspace, busy, launch, close, versionMark, switchBladeUpdates }: Props) {
   const { saved } = pilots;
   const dialog = useRef<HTMLDialogElement>(null);
   const openedIn = useRef(conversation);
@@ -157,7 +159,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
         <div className="section-label">In Council</div>
         {saved.map((h) => <button type="button" key={h.id} disabled={pending} aria-current={active === h.id}
           onClick={() => choose(h.id)}>
-          <strong>{h.name}</strong>
+          <strong>{h.name}{h.kind === "builtin" && versionMark}</strong>
           <small>{h.agent ? pilotsFor(h, pilots.agents).find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
         </button>)}
         <button type="button" disabled={pending} aria-current={!active} onClick={() => choose("")}>＋ Add harness</button>
@@ -227,11 +229,12 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
           {back && <button type="button" className="link harness-back" onClick={back}>Back</button>}
         </> : <>
           <div className="harness-row">
-            <h3>{selected.name}</h3>
+            <h3>{selected.name}{selected.kind === "builtin" && versionMark}</h3>
             {selected.kind === "custom" && <button type="button" className="link" disabled={pending} onClick={editCustom}>Edit</button>}
             {selected.kind === "builtin" ? <span className="harness-included">Free · Built in</span> :
               <button type="button" className="link" disabled={pending} onClick={() => setRemoving(true)}>Remove</button>}
           </div>
+          {selected.kind === "builtin" && switchBladeUpdates}
           {removing ? <>
             <p>Remove {selected.name} from the Council?{selected.kind === "custom" && " This also deletes its saved instructions."} Past chats stay intact.</p>
             <div className="harness-row">

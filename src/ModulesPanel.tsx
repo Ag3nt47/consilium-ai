@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
@@ -15,37 +15,13 @@ import { builtinModuleReleaseUrl, moduleActionAllowed, moduleFileName, moduleLau
 
 type Launch = (prompt: string, attachments: Attachment[]) => Promise<void>;
 
-function ModuleReleaseLink({ module, setError }: {
-  module: InstalledModule;
-  setError: (error: string | null) => void;
-}) {
-  const url = module.builtin ? builtinModuleReleaseUrl(module.id) : null;
-  if (!url) return null;
-
-  async function openReleases(event: MouseEvent<HTMLAnchorElement>, releaseUrl: string) {
-    if (!IN_APP) return;
-    event.preventDefault();
-    setError(null);
-    try {
-      await openUrl(releaseUrl);
-    } catch (error) {
-      setError(`Couldn't open ${module.name} releases: ${error}`);
-    }
+async function ownedRepositories(): Promise<string[]> {
+  if (!IN_APP) return [];
+  try {
+    return (await api.githubAccountProjects(null)).map(project => project.github);
+  } catch {
+    return [];
   }
-
-  return (
-    <div className="module-card-controls">
-      <a
-        className="btn ghost small-btn"
-        href={url}
-        target="_blank"
-        rel="noreferrer"
-        onClick={(event) => void openReleases(event, url)}
-      >
-        View GitHub releases
-      </a>
-    </div>
-  );
 }
 
 function actionKey(module: InstalledModule, action: ModuleAction): string {
@@ -74,6 +50,8 @@ export default function ModulesPanel({ conversation, launch, close }: {
   close: () => void;
 }) {
   const [catalog, setCatalog] = useState<ModuleCatalog | null>(null);
+  const [repositories, setRepositories] = useState<string[]>([]);
+  const releaseRequest = useRef(0);
   const [publishers, setPublishers] = useState<TrustedPublisher[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [picked, setPicked] = useState<Record<string, string[]>>({});
@@ -100,11 +78,42 @@ export default function ModulesPanel({ conversation, launch, close }: {
         if (!live) return;
         setCatalog(loadedCatalog);
         setPublishers(loadedPublishers);
+        if (loadedCatalog.modules.some(module => module.builtin)) {
+          void ownedRepositories().then(owned => { if (live) setRepositories(owned); });
+        }
       })
       .catch((error) => { if (live) setLoadError(String(error)); });
     heading.current?.focus({ preventScroll: true });
-    return () => { live = false; };
+    return () => { live = false; releaseRequest.current++; };
   }, []);
+
+  async function openReleases(module: InstalledModule, url: string) {
+    const request = ++releaseRequest.current;
+    setActionError(null);
+    const owned = await ownedRepositories();
+    if (request !== releaseRequest.current) return;
+    setRepositories(owned);
+    if (!module.builtin || builtinModuleReleaseUrl(module.id, owned) !== url) {
+      setActionError("Could not verify this repository in your current GitHub account.");
+      return;
+    }
+    try {
+      await openUrl(url);
+    } catch (error) {
+      if (request === releaseRequest.current) setActionError(`Couldn't open ${module.name} releases: ${error}`);
+    }
+  }
+
+  function releaseLink(module: InstalledModule) {
+    const url = module.builtin ? builtinModuleReleaseUrl(module.id, repositories) : null;
+    return url && (
+      <div className="module-card-controls">
+        <button type="button" className="btn ghost small-btn" title={url} onClick={() => void openReleases(module, url)}>
+          View releases in your repository
+        </button>
+      </div>
+    );
+  }
 
   const actionCount = useMemo(
     () => catalog?.modules.reduce((count, module) => count + module.actions.length, 0) ?? 0,
@@ -326,7 +335,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
             <form className="module-publisher-form" onSubmit={(event) => void addPublisher(event)}>
               <input
                 type="text"
-                placeholder="Publisher ID (e.g. ag3nt47)"
+                placeholder="Publisher ID"
                 value={publisherId}
                 onChange={(event) => setPublisherId(event.target.value)}
                 required
@@ -431,7 +440,7 @@ export default function ModulesPanel({ conversation, launch, close }: {
                   </span>
                 )}
               </div>
-              <ModuleReleaseLink module={module} setError={setActionError} />
+              {releaseLink(module)}
               {!module.builtin && (
                 <div className="module-card-controls">
                   <button

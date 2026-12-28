@@ -10,6 +10,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readUpdateRepository } from "../scripts/offline-update.mjs";
+import { validRepository } from "../src/update-repository.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..");
@@ -65,15 +67,43 @@ if (!audit.missing) {
   }
 }
 
-// 3. GitHub security alerts, if the GitHub CLI is installed and signed in.
-const repo = "Ag3nt47/consilium-ai";
-const alertSources = [
+// 3. Read alerts only for the selected owner's repository. The weekly Actions
+// job uses its repository-scoped installation token instead of a desktop profile.
+function verifiedRepository() {
+  const env = process.env;
+  const actions = env.GITHUB_ACTIONS === "true";
+  const repo = actions ? env.GITHUB_REPOSITORY : readUpdateRepository();
+  if (!validRepository(repo)) return null;
+  const [owner, name] = repo.split("/");
+  const gh = (...args) => {
+    const result = run("gh", ["api", "--hostname", "github.com", ...args]);
+    return result.ok ? JSON.parse(result.out) : null;
+  };
+  try {
+    if (actions) {
+      const id = env.GITHUB_REPOSITORY_ID;
+      if (!env.GH_TOKEN || env.GITHUB_SERVER_URL !== "https://github.com" || !/^[1-9]\d*$/.test(id)
+        || env.GITHUB_REPOSITORY_OWNER !== owner) return null;
+      const project = gh(`repositories/${id}`);
+      return String(project?.id) === id && project.full_name === repo && project.owner?.login === owner ? repo : null;
+    }
+    const viewer = gh("graphql", "-f", "query=query($name:String!){viewer{login repository(name:$name){nameWithOwner visibility}}}",
+      "-f", `name=${name}`, "--jq", ".data.viewer");
+    if (viewer?.login !== owner || viewer.repository?.nameWithOwner !== repo || viewer.repository.visibility !== "PUBLIC") return null;
+    return readUpdateRepository() === repo ? repo : null;
+  } catch {
+    return null;
+  }
+}
+const repo = verifiedRepository();
+const alertSources = repo ? [
   ["dependabot", `repos/${repo}/dependabot/alerts?state=open`, (a) => ({ id: `dependabot-${a.number}`, severity: a.security_advisory?.severity ?? "unknown", title: a.security_advisory?.summary ?? "Dependabot alert", evidence: `${a.dependency?.package?.name ?? "?"} (${a.html_url ?? ""})` })],
   ["code scanning", `repos/${repo}/code-scanning/alerts?state=open`, (a) => ({ id: `codeql-${a.number}`, severity: a.rule?.security_severity_level ?? a.rule?.severity ?? "unknown", title: a.rule?.description ?? "Code scanning alert", evidence: `${a.most_recent_instance?.location?.path ?? "?"}:${a.most_recent_instance?.location?.start_line ?? "?"}` })],
   ["secret scanning", `repos/${repo}/secret-scanning/alerts?state=open`, (a) => ({ id: `secret-${a.number}`, severity: "critical", title: `Exposed secret: ${a.secret_type_display_name ?? a.secret_type}`, evidence: a.html_url ?? "" })],
-];
+] : [];
 for (const [source, path, map] of alertSources) {
-  const r = run("gh", ["api", path]);
+  if (process.env.GITHUB_ACTIONS !== "true" && readUpdateRepository() !== repo) break;
+  const r = run("gh", ["api", "--hostname", "github.com", path]);
   if (r.missing || !r.ok) continue; // not installed, not signed in, or feature off
   try {
     for (const a of JSON.parse(r.out)) add({ source, ...map(a) });
