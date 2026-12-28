@@ -33,6 +33,13 @@ approval, run a redacted command or infer permission from an example.
 Wait for the result. Give the task number, revision, check, observed result and
 any remaining blocker. Respect the project's tests, review and release requirements.
 
+If you cannot finish a task you own, name the current task and the failed check.
+For example, replace 123 and the reason with the actual number and failure.
+
+    BEYOND: #123 The empty-list test still fails after the correction.
+
+Leave completion lines out of a handoff. Report verified completions separately.
+
 # Leave a checkpoint
 
 When handing off unfinished work you own, replace 123 with its actual number.
@@ -59,10 +66,10 @@ Leave out credentials, private paths, conversation logs and unrelated tasks.
     Blocker: Windows check pending
     END HANDOFF
 
-Automatic reassignment checks the most recent 256 events in this chat. The number,
-current previous owner and exact stable task binding must all match. Missing or
-changed display numbers are left for human review. The board holds a reference,
-and the next owner needs the original synced message for details.
+Automatic reassignment checks the most recent 256 events in this chat. A saved
+checkpoint can survive renumbering when its author, original number and binding
+match the assignment. Use the current number that Consilium shows for the handoff.
+The next owner needs the original synced message for details.
 
 If the chat says “Automatic handoff paused”, leave the receipt intact for a
 human to review. Older receipts can refer to task numbers that have since

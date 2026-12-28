@@ -43,12 +43,14 @@ pub struct CompletedReply {
     /// Set by the engine from the access used for this call, never from transcript text.
     pub needs_project_folder: bool,
     pub workload: Option<crate::task_reservations::Lease>,
+    /// Trusted assignment at check time. Never recover this from model text.
+    pub check_handoff: Option<crate::tasks::CheckHandoff>,
     pub maintenance: Option<crate::cli_updates::Lease>,
 }
 
 impl From<AgentReply> for CompletedReply {
     fn from(reply: AgentReply) -> Self {
-        Self { reply: Ok(reply), needs_project_folder: false, workload: None, maintenance: None }
+        Self { reply: Ok(reply), needs_project_folder: false, workload: None, check_handoff: None, maintenance: None }
     }
 }
 
@@ -105,9 +107,9 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Saves an answer's REMEMBER: lines to council memory; returns the note to show, if any.
     fn remember(&self, agent: &'static Agent, reply: &str) -> Option<String>;
-    /// Applies an answer's TASK: lines to the conversation's task board; returns the note to show.
-    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event) -> Option<String> {
-        None
+    /// Apply TASK lines and report the recipient of any committed checked handoff.
+    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
+        crate::tasks::TaskUpdate::default()
     }
     /// Carries out an answer's `LOCAL_AI:` lines (check, start, force, stop, clean up). `busy` are
     /// the AIs answering now; once `stop` is cancelled no further line is carried out. The future
@@ -351,7 +353,8 @@ pub struct Progress {
 /// Whether `e` asks the council for a fresh round: the human's message, or a Consilium note
 /// addressed to the council (auto-continue, failed GitHub checks). Answers before it don't count.
 fn starts_turn(e: &Event) -> bool {
-    (e.sender == "human" && e.kind == "message") || (e.sender == CONSILIUM && e.kind == "system" && !e.to.is_empty())
+    (e.sender == "human" && e.kind == "message")
+        || (e.sender == CONSILIUM && e.kind == "system" && !e.to.is_empty() && !crate::prompt::is_handoff_receipt(e))
 }
 
 pub fn progress(events: &[Event]) -> Progress {
@@ -584,6 +587,21 @@ impl Council {
                     queue.push_back(dispatch.clone());
                     changed = true;
                 }
+            }
+            // Rechecking an approval already queued for every recipient
+            // must preserve the active workers and their reply budgets.
+            if !changed
+                && !targets.is_empty()
+                && !dispatch.is_peer_receipt()
+                && crate::autocontinue::is_recoverable_auto_run_approval(message)
+                && !crate::cloud_review::invitation_for_dispatch(&events, &dispatch.id)
+                && targets.iter().all(|target| {
+                    dispatches.get(target).is_some_and(|queue| {
+                        queue.iter().any(|waiting| waiting.id == dispatch.id)
+                    })
+                })
+            {
+                return JoinResult::Joined;
             }
             if let Some(proposed) = proposed {
                 if changed {
@@ -888,6 +906,20 @@ enum AnswerOutcome {
     ReviewFailed,
 }
 
+/// A rejected transfer must not clear a wait or wake its proposed recipient. Keep
+/// ordinary mentions separate until the board confirms who actually received the task.
+fn defer_handoff_mentions(text: &str, to: &mut Vec<String>) -> Vec<String> {
+    let mut deferred = Vec::new();
+    for target in crate::tasks::handoff_targets(text) {
+        for id in prompt::mentioned_agents(&target) {
+            if let Some(index) = to.iter().position(|agent| agent == &id) {
+                deferred.push(to.remove(index));
+            }
+        }
+    }
+    deferred
+}
+
 /// Answers until there is nothing new to react to; returns its outcome and newest read message.
 async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (AnswerOutcome, Option<u64>) {
     let agent = s.host.resolve_agent(&id).expect("known agent");
@@ -984,7 +1016,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         let mut events = s.store.load(&s.turn.conversation).unwrap_or_default();
         last_seen = Some(events.last().map_or(0, |e| e.seq));
         if let Some(dispatch) = &dispatch {
-            if dispatch.requires_exact_reply(&events) {
+            if dispatch.requires_history_cutoff(&events) {
                 events.retain(|event| event.seq <= dispatch.seq);
             }
         }
@@ -1020,6 +1052,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         // Delivery provenance comes from dispatch, even if the bounded transcript omitted it.
         // The human context used for receipts and deletion remains limited to visible requests.
         let trigger = dispatch.as_ref().map(|cause| cause.id.clone());
+        let approval = dispatch.as_ref().is_some_and(|cause| cause.is_recoverable_approval(&events));
         let cloud_review = trigger.as_deref().is_some_and(|id| crate::cloud_review::invitation_for_dispatch(&events, id));
         let human_context: Vec<String> = dispatch.iter()
             .filter(|cause| visible.contains(&cause.id))
@@ -1041,9 +1074,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         } else {
             s.host.ask(agent, n, rounds, events, mine)
         };
-        let (result, needs_project_folder, _workload, _maintenance) = match request.await {
-            Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance),
-            Err(error) => (Err(error), false, None, None),
+        let (result, needs_project_folder, _workload, _maintenance, check_handoff) = match request.await {
+            Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance, completed.check_handoff),
+            Err(error) => (Err(error), false, None, None, None),
         };
         // A malformed review response must be inert before WAIT/PASS parsing and before the
         // Store extracts REQUEST lines. Valid decisions retain their exact JSON payload.
@@ -1081,8 +1114,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     break;
                 }
                 // The WAIT text stays out of the chat and future prompts, but its provider usage
-                // remains part of the conversation's accounting.
-                if let Ok(e) = s.store.append_hidden_usage(&s.turn.conversation, &id, reply.usage) {
+                // remains part of the conversation's accounting. An approval
+                // also needs a durable outcome after the CI wait is cleared.
+                let receipt = s.store.append_hidden_usage_with_trigger(
+                    &s.turn.conversation, &id, reply.usage, trigger.filter(|_| approval),
+                );
+                if let Ok(e) = receipt {
                     s.host.event(&e);
                 }
                 let mut st = s.state.lock().unwrap();
@@ -1176,8 +1213,16 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 // A reviewer can quote handles or task directives from the evidence.
                 // Keep them as text instead of starting another provider or changing the board.
                 let specialist = crate::red_team::specialist(&id);
-                let to = if cloud_review || specialist { vec![] } else { prompt::mentioned_agents(&public_reply) };
-                let displayed = if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
+                let mut to = if cloud_review || specialist { vec![] } else { prompt::mentioned_agents(&public_reply) };
+                let deferred = if check_handoff.is_some() {
+                    defer_handoff_mentions(&public_reply, &mut to)
+                } else { vec![] };
+                let checked = check_handoff.is_some() && crate::tasks::handoff_targets(&public_reply).next().is_some();
+                let proposal;
+                let displayed = if checked {
+                    proposal = format!("{}{public_reply}", prompt::HANDOFF_PROPOSAL);
+                    &proposal
+                } else if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
                 let Ok(ev) = s.store.append_answer_with_trigger(
                     &s.turn.conversation, &id, to.clone(), displayed, reply.usage, human_context, trigger,
                 )
@@ -1185,7 +1230,21 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
                     break;
                 };
+                // Share one answer, after the board records its decision. The saved
+                // answer stays inert if interrupted before the receipt is written.
+                let checked_note = if checked && !s.cancel.is_cancelled() && !cloud_review && !specialist {
+                    let update = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref());
+                    let remote = match update.checked_recipient {
+                        Some(id) if deferred.contains(&id) => { to.push(id); None }
+                        Some(id) if prompt::checked_remote_owner(&public_reply, &id) => Some(id),
+                        _ => None,
+                    };
+                    let note = update.note.as_deref().unwrap_or("[Consilium check] No handoff was saved.");
+                    s.store.append_handoff_note(&ev, note, task_context.clone(), remote)
+                        .inspect_err(|error| eprintln!("consilium: could not save handoff receipt: {error}")).ok()
+                } else { None };
                 s.host.event(&ev);
+                if let Some(note) = checked_note { s.host.event(&note); }
                 // A reply that finished after the turn was stopped (the human pressed Stop or
                 // deleted the message it answers) is kept as text, but its memory and TASK
                 // lines aren't acted on: a stop must win over work committed afterwards.
@@ -1196,9 +1255,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }
-                    if let Some(note) = s.host.tasks(agent, &public_reply, &ev) {
-                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
-                            s.host.event(&e);
+                    if !checked {
+                        let update = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref());
+                        if let Some(note) = update.note {
+                            if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
+                                s.host.event(&e);
+                            }
                         }
                     }
                     if let Some(note) = s.host.rulebooks(agent, &public_reply) {
@@ -1803,7 +1865,7 @@ mod tests {
             let r = (self.script)(agent.id, answer, &events).map(|text| AgentReply { text, usage, model: None }).map(CompletedReply::from);
             let r = match r {
                 Err(error) if self.needs_project_folder => Ok(CompletedReply {
-                    reply: Err(error), needs_project_folder: true, workload: None, maintenance: None,
+                    reply: Err(error), needs_project_folder: true, workload: None, check_handoff: None, maintenance: None,
                 }),
                 other => other,
             };
@@ -1929,6 +1991,124 @@ mod tests {
         (store, c)
     }
 
+    #[tokio::test]
+    async fn checked_handoff_wakes_only_the_saved_local_recipient() {
+        use crate::tasks::{self, handoff, CheckHandoff};
+        use Offer::*;
+        #[derive(Clone, Copy, Debug)]
+        enum Offer { Explicit(&'static str), Automatic, Ambiguous, AmbiguousRemote, Reassigned }
+        struct Trial {
+            inner: Fake,
+            store: Arc<Store>,
+            binding: String,
+            offer: Offer,
+        }
+
+        impl Host for Trial {
+            fn resolve_agent(&self, id: &str) -> Option<&'static Agent> { self.inner.resolve_agent(id) }
+            fn ask(&self, agent: &'static Agent, n: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+                let board = tasks::load(self.store.dir(), &events[0].conversation);
+                let reply = self.inner.ask(agent, n, rounds, events, cancel);
+                let guard = agents::is_local(agent).then(|| match self.offer {
+                    Ambiguous | AmbiguousRemote => CheckHandoff::Unresolved,
+                    _ => CheckHandoff::Reserved { id: 2, binding: self.binding.clone() },
+                });
+                Box::pin(async move {
+                    let mut done = reply.await?;
+                    if let (Some(check), Ok(answer)) = (&guard, &mut done.reply) {
+                        if let Some(text) = crate::local_focus::hand_over(
+                            &answer.text, agent.id, &board, Some("gpt"), true, Some(check),
+                        ) {
+                            answer.text = text;
+                        }
+                    }
+                    done.check_handoff = guard;
+                    Ok(done)
+                })
+            }
+            fn tasks(&self, agent: &'static Agent, text: &str, event: &Event, check: Option<&CheckHandoff>) -> tasks::TaskUpdate {
+                tasks::apply_reply(self.store.dir(), &event.conversation, agent.id, &tasks::task_lines(text),
+                    tasks::additions::Additions::Hold, check).unwrap().0
+            }
+            fn event(&self, _: &Event) {}
+            fn thinking(&self, _: Vec<String>, _: u32) {}
+            fn installed(&self, agent: &'static Agent) -> bool { self.inner.installed(agent) }
+            fn remember(&self, _: &'static Agent, _: &str) -> Option<String> { None }
+        }
+
+        let local = power_fixture("hostlocal");
+        for (offer, stale, expected) in [
+            (Explicit("@ChatGPT"), false, Some("gpt")),
+            (Explicit("@gpt"), false, Some("gpt")),
+            (Explicit("@ChatGPT"), true, None),
+            (Explicit("@ChatGPT-other-host"), false, Some("gpt-other-host")),
+            (Explicit("@ChatGPT-other-host"), true, None),
+            (Automatic, false, Some("gpt")),
+            (Automatic, true, None),
+            (Ambiguous, false, None),
+            (AmbiguousRemote, false, None),
+            (Reassigned, false, Some("gemini")),
+        ] {
+            let (store, c) = setup();
+            tasks::apply(store.dir(), &c, local.id, &tasks::task_lines("TASK: take First\nTASK: take Second")).unwrap();
+            let snapshot = handoff::load_dispatch(store.dir()).unwrap();
+            let binding = handoff::issued_binding(&snapshot.bindings[&2], 2);
+            if matches!(offer, Reassigned) {
+                tasks::apply(store.dir(), &c, "human", &tasks::task_lines("TASK: hand #2 to @gemini")).unwrap();
+            }
+            if stale {
+                for owner in ["gemini", local.id] {
+                    tasks::apply(store.dir(), &c, "human", &tasks::task_lines(&format!("TASK: hand #2 to @{owner}"))).unwrap();
+                }
+            }
+            for waiter in ["gpt", "claude"] {
+                crate::waiting::set_ci(store.dir(), &c, waiter, "abc1234").unwrap();
+            }
+            let inner = powered_fake(move |id, _, _| Ok(if id == local.id {
+                match offer {
+                    Explicit(recipient) => format!("TASK: hand #1 to @claude\nTASK: hand #2 to {recipient}"),
+                    AmbiguousRemote => "TASK: hand #2 to @ChatGPT-other-host\n@gpt-other-host please take it".into(),
+                    _ => "BEYOND: the check still fails".into(),
+                }
+            } else { "acknowledged".into() }), &[local], &[]);
+            let host = Arc::new(Trial { inner, store: store.clone(), binding, offer });
+            let turn = Turn { conversation: c.clone(), targets: ids(&[local.id]), rounds: 1,
+                members: ids(&[local.id, "gpt", "claude"]) };
+            tokio::time::timeout(HANG_LIMIT, run(turn, store.clone(), Arc::new(Bench::new()), host.clone(),
+                CancellationToken::new())).await.unwrap();
+            let board = tasks::load(store.dir(), &c);
+            assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+            assert_eq!(board.tasks[1].owner.as_deref(), Some(expected.unwrap_or(local.id)));
+            let wake = expected == Some("gpt");
+            assert!(store.is_waiting(&c, "claude"));
+            assert_eq!(store.is_waiting(&c, "gpt"), !wake, "{offer:?}");
+            let events = store.load(&c).unwrap();
+            let saved = events.iter().find(|e| e.sender == local.id && e.kind == "message").unwrap();
+            assert!(saved.to.is_empty(), "{offer:?}: {:?}", saved.to);
+            if !matches!(offer, Explicit(_) | AmbiguousRemote) {
+                assert!(!saved.text.lines().any(|line| line.starts_with('@')), "{}", saved.text);
+            }
+            assert_eq!(events.iter().filter(|e| e.sender == local.id && e.kind == "message").count(), 1);
+            assert_eq!(progress(&events).answered.get(local.id), Some(&1), "a receipt must not reset the turn");
+            let owner = prompt::handoff_receipt(saved, &events).unwrap_or_default();
+            let remote = prompt::mentioned_on(&saved.text, "other-host", &owner);
+            assert_eq!(remote, if expected == Some("gpt-other-host") { ids(&["gpt"]) } else { vec![] },
+                "linked dispatch for {offer:?}, stale={stale}");
+            let calls = host.inner.asked.lock().unwrap().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            assert_eq!(calls, if wake { ids(&[local.id, "gpt"]) } else { ids(&[local.id]) });
+            std::fs::remove_dir_all(store.dir()).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_check_defers_handoff_mentions_but_keeps_independent_questions() {
+        let text = "@gemini check the log\nTASK: hand #1 to @claude\nTASK: hand #2 to @gpt\n@gpt please take it";
+        let mut to = prompt::mentioned_agents(text);
+        let deferred = defer_handoff_mentions(text, &mut to);
+        assert_eq!(to, ["gemini"]);
+        assert_eq!(deferred, ["claude", "gpt"]);
+    }
+
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -2041,7 +2221,7 @@ mod tests {
                 self.inner.event(event);
             }
 
-            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event) -> Option<String> {
+            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
                 self.assert_reserved();
                 let note = crate::tasks::apply(
                     self.store.dir(), &self.conversation, agent.id,
@@ -2053,7 +2233,7 @@ mod tests {
                 );
                 self.assert_reserved();
                 self.checked.lock().unwrap().push("tasks saved");
-                note
+                crate::tasks::TaskUpdate { note, checked_recipient: None }
             }
 
             fn thinking(&self, agents: Vec<String>, round: u32) {

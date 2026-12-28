@@ -498,7 +498,7 @@ let liveCount = 0;
 // delivered live, by `play`, by `window.__consiliumDemo.next()` or by Run on a command box.
 let scriptNext = isBuild ? activeState.events.length : 0;
 const scriptSent = new Set<string>();
-const demoRunning = new Set<string>();
+const demoRunning = new Map<string, Set<string>>();
 function deliverScripted(event: ChatEvent): ChatEvent {
   scriptSent.add(event.id);
   liveListeners.event.forEach((listener) => listener(event));
@@ -1322,16 +1322,24 @@ export const demoApi = {
   previewAttachment: async () => { throw new Error("Attachment previews are not available in the browser demo"); },
   openApp: async () => undefined,
   // The demo runs nothing. Where the script holds a command's result, Run delivers it after a pause.
-  runCommand: async (_id: string, eventId: string, index: number) => {
+  runCommand: async (conversation: string, eventId: string, index: number) => {
     const key = `${eventId}#${index}`;
     const result = isBuild ? buildScript.find((event) => !scriptSent.has(event.id) && event.text.endsWith(`(command ref ${key})`)) : undefined;
     if (!result || buildScript.indexOf(result) < scriptNext) throw new Error("Run works in the app, not the demo");
-    demoRunning.add(key);
-    await new Promise((resolve) => setTimeout(resolve, 2600));
-    demoRunning.delete(key);
-    return scriptSent.has(result.id) ? result : deliverScripted(result);
+    if (result.conversation !== conversation) throw new Error("Command belongs to another conversation");
+    const active = demoRunning.get(conversation) ?? new Set<string>();
+    if (active.has(key)) throw new Error("This command is already running");
+    demoRunning.set(conversation, active);
+    active.add(key);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2600));
+      return scriptSent.has(result.id) ? result : deliverScripted(result);
+    } finally {
+      active.delete(key);
+      if (!active.size) demoRunning.delete(conversation);
+    }
   },
-  runningCommands: async () => [...demoRunning],
+  runningCommands: async (conversation: string) => [...(demoRunning.get(conversation) ?? [])],
   runEditedCommand: async () => { throw new Error("Run edited works in the app, not the demo"); },
   pickFiles: async () => [],
   setResetForecast: async () => undefined,

@@ -274,7 +274,7 @@ pub(crate) fn next_invitation_where(
                 || block.code.len() > MAX_PROPOSAL
                 || runcmd::handled(events, &event.id, index)
                 || started(&event.id, index)
-                || runcmd::is_running(&event.id, index)
+                || runcmd::is_running(&event.conversation, &event.id, index)
             {
                 continue;
             }

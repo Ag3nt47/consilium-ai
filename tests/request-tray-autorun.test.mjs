@@ -40,7 +40,7 @@ test("each chat gets its own tray, so a manual expand doesn't carry into the nex
 });
 
 test("the tray leaves out boxes auto-run is running but keeps ones the human started", () => {
-  assert.match(app, /api\.runningCommands\(\)/);
+  assert.match(app, /pollCommandKeys\(conversation,\s*api\.runningCommands,/);
   assert.match(app, /if \(cmd\.has\(key\) && !hiddenFromTray\(key, backendRunning, runningCommands\)\) found\.push/);
   assert.match(app, /running: busyCommands,/);
 });

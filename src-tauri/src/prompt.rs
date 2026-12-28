@@ -1776,7 +1776,7 @@ const COMMAND_BOXES_LISTED: usize = 8;
 /// The state of the AI's own recent command boxes on this computer, newest last: finished (with
 /// the result line from the human's Ran message), denied, running now, or not run yet. Without it
 /// AIs kept writing "still waiting on the output" after the output had already arrived.
-fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, usize) -> bool) -> String {
+fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, &str, usize) -> bool) -> String {
     let mut lines: Vec<String> = Vec::new();
     'messages: for e in events.iter().rev().filter(|e| e.sender == me && e.kind == "message" && e.via.is_none()) {
         for (i, b) in crate::runcmd::fenced_blocks(&e.text).iter().enumerate().rev() {
@@ -1795,7 +1795,7 @@ fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, usize) 
                         format!("FINISHED {result}; its output is in the human's message above")
                     }
                 }
-                None if running(&e.id, i) => "RUNNING now; its output arrives when it ends".to_string(),
+                None if running(&e.conversation, &e.id, i) => "RUNNING now; its output arrives when it ends".to_string(),
                 None => "NOT RUN yet (waiting for the human or for auto-run)".to_string(),
             };
             let first_line = b.code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -1882,6 +1882,24 @@ pub(crate) fn harness_message(agent: &str, body: &str, peers: &[(String, String)
     message
 }
 
+fn handle_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Resolve a single @handle before task ownership and effort checks. Use the
+/// same id as the mention that wakes the recipient, keeping any computer suffix.
+/// Unknown handles can belong to a model known only on the other computer.
+pub(crate) fn handoff_target(target: &str) -> String {
+    if target.strip_prefix('@').is_some_and(|token| token.chars().all(handle_char)) {
+        match mentions(target).as_slice() {
+            [(id, None)] => return format!("@{id}"),
+            [(id, Some(computer))] if !slug(computer).is_empty() => return handle(id, computer),
+            _ => {}
+        }
+    }
+    target.to_string()
+}
+
 /// Every @mention in `text`, in order: (agent id, the computer it names, if any). "@claude" is
 /// (claude, None); "@claude-lukes-mbp" is (claude, Some("lukes-mbp")); "@all" names every AI.
 fn mentions(text: &str) -> Vec<(String, Option<String>)> {
@@ -1893,8 +1911,12 @@ fn mentions(text: &str) -> Vec<(String, Option<String>)> {
             i += 1;
             continue;
         }
-        let token: String = chars[i + 1..].iter().take_while(|c| c.is_alphanumeric() || **c == '_' || **c == '-').collect();
-        i += 1 + token.len();
+        let start = i + 1;
+        i = start;
+        while i < chars.len() && handle_char(chars[i]) {
+            i += 1;
+        }
+        let token: String = chars[start..i].iter().collect();
         let token = token.trim_end_matches('-');
         let all = agents::all();
         // The whole token as a name first, so an AI whose id has a "-" in it is still found.
@@ -1973,17 +1995,90 @@ pub(crate) fn mentions_other_computer(text: &str, peers: &[(String, String)]) ->
 
 /// This computer's AIs addressed by handle in a message from another computer, such as
 /// "@claude-<this computer>". A plain "@claude" there means that computer's own Claude.
+#[cfg(test)]
 pub fn mentioned_here(text: &str) -> Vec<String> {
-    let here = here();
+    mentioned_on(text, &here(), &[])
+}
+
+pub(crate) const HANDOFF_PROPOSAL: &str = "[Consilium check] Handoff proposed.\n";
+
+pub(crate) fn checked_proposal(text: &str) -> bool {
+    text.starts_with(HANDOFF_PROPOSAL)
+        || (text.contains(crate::work_check::MARK) && crate::tasks::handoff_targets(text).next().is_some()
+            && crate::work_check::recorded(text).iter().any(|r| matches!(r, crate::work_check::Recorded::Failed { .. })))
+}
+
+/// A receiver also knows its own custom models. The saved owner must be a
+/// literal single handle, never a broadcast, trailing prose, or a local id.
+pub(crate) fn checked_remote_owner(text: &str, owner: &str) -> bool {
+    owner.contains('-') && agents::by_id(owner).is_none()
+        && !owner.starts_with("all-") && !owner.starts_with("everyone-")
+        && crate::tasks::handoff_targets(text).any(|target| {
+            target.strip_prefix('@').is_some_and(|token| token.chars().all(handle_char))
+                && handoff_target(&target).trim_start_matches('@').to_lowercase() == owner
+        })
+}
+
+pub(crate) fn is_handoff_receipt(note: &Event) -> bool {
+    note.kind == "system" && note.sender == crate::council::CONSILIUM
+        && note.via.is_none() && note.source_event.is_none() && note.trigger.is_some()
+        && note.text.ends_with(HANDOFF_RECORDED)
+}
+
+pub(crate) const HANDOFF_RECORDED: &str = "\n[Consilium check] Handoff decision recorded.";
+
+/// The sender's local system note is the only source for a linked recipient.
+/// Use the same lookup for live delivery and retransmission after restart.
+pub(crate) fn handoff_receipt(answer: &Event, events: &[Event]) -> Option<Vec<String>> {
+    events.iter().rev().find(|note| is_handoff_receipt(note) && note.conversation == answer.conversation
+        && note.trigger.as_deref() == Some(answer.id.as_str()) && note.seq > answer.seq)
+        .map(|note| note.to.clone())
+}
+
+pub(crate) fn linked_mentions(event: &Event) -> Vec<String> {
+    mentioned_on(&event.text, &here(), &event.to)
+}
+
+pub(crate) fn mentioned_on(text: &str, here: &str, recipients: &[String]) -> Vec<String> {
     if here.is_empty() {
         return vec![];
     }
-    dedup(mentions(text).into_iter().filter(|(_, c)| c.as_ref().is_some_and(|c| slug(c) == here)).map(|(id, _)| id))
+    let addressed = |body: &str| mentions(body).into_iter()
+        .filter(|(_, c)| c.as_ref().is_some_and(|c| slug(c) == here)).map(|(id, _)| id);
+    let mut ids = dedup(addressed(text));
+    if checked_proposal(text) {
+        if crate::peer_sync::truncated_chat(text) { return vec![]; }
+        for target in crate::tasks::handoff_targets(text) {
+            for deferred in addressed(&target) {
+                ids.retain(|id| id != &deferred);
+            }
+        }
+        // Older senders did not distinguish an offer from an accepted assignment.
+        // Never replay their local recipients as a confirmed linked handoff.
+        let [owner] = recipients else { return ids };
+        let Some(id) = owner.strip_suffix(format!("-{here}").as_str()) else { return ids };
+        if text.starts_with(HANDOFF_PROPOSAL) && agents::by_id(id).is_some() && !ids.iter().any(|other| other == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_checked_handoff_defers_aliases_but_preserves_independent_questions() {
+        let text = format!("{HANDOFF_PROPOSAL}@ChatGPT-host take this\nTASK: give #3 to @gpt-host\n@claude-host review it");
+        assert_eq!(mentioned_on(&text, "host", &[]), ["claude"]);
+        assert_eq!(mentioned_on(&text, "host", &["gpt-host".into()]), ["claude", "gpt"]);
+        assert!(mentioned_on(&text, "another", &["gpt-host".into()]).is_empty());
+        assert!(checked_remote_owner("TASK: hand #3 to @unknownmodel-host", "unknownmodel-host"));
+        assert!(!checked_remote_owner("TASK: hand #3 to @all-host", "all-host"));
+        assert!(!checked_remote_owner("TASK: hand #3 to @gpt-host extra", "gpt-host extra"));
+        assert!(!checked_remote_owner("TASK: hand #3 to @gpt-host", "claude-host"));
+    }
 
     #[test]
     fn scene_guidance_is_given_only_while_aurelia_is_running() {
@@ -2149,13 +2244,13 @@ mod tests {
             with_id("h2", "human", "Denied command from Claude's message.\n(command ref abcdef1234#1)"),
             with_id("other", "gemini", &format!("```{shell}\nwhoami\n```")),
         ];
-        let note = command_boxes_note(&events, "claude", |id, i| id == "abcdef1234" && i == 3);
+        let note = command_boxes_note(&events, "claude", |_, id, i| id == "abcdef1234" && i == 3);
         assert!(note.contains(&format!("#0 ({shell}, starts `ls -la`): FINISHED (exit 0, succeeded, 1.2 s)")), "{note}");
         assert!(note.contains(&format!("#1 ({shell}, starts `git status`): DENIED")), "{note}");
         assert!(!note.contains("not a command"), "text blocks aren't commands");
         assert!(note.contains(&format!("#3 ({shell}, starts `date`): RUNNING")), "{note}");
         assert!(!note.contains("whoami"), "other AIs' boxes are theirs");
-        assert!(command_boxes_note(&events, "gpt", |_, _| false).is_empty());
+        assert!(command_boxes_note(&events, "gpt", |_, _, _| false).is_empty());
     }
 
     #[test]
@@ -2166,7 +2261,7 @@ mod tests {
             ..ev("claude", &format!("```{shell}\necho command-{i:02}\n```"))
         }).collect();
         let checked = std::cell::Cell::new(0);
-        let note = command_boxes_note(&events, "claude", |_, _| {
+        let note = command_boxes_note(&events, "claude", |_, _, _| {
             checked.set(checked.get() + 1);
             false
         });
@@ -2880,9 +2975,18 @@ mod tests {
     fn mentions_resolve_names_ids_and_all() {
         assert_eq!(mentioned_agents("@claude and @GPT"), vec!["claude", "gpt"]);
         assert_eq!(mentioned_agents("@ChatGPT please"), vec!["gpt"]);
+        assert_eq!(mentioned_agents("@東京 @ChatGPT"), vec!["gpt"]);
         assert_eq!(mentioned_agents("@all"), vec!["gpt", "claude", "gemini", "grok", "deepseek"]);
         assert!(mentioned_agents("ping me at team@claude").is_empty());
         assert!(mentioned_agents("Claude said so").is_empty());
+    }
+
+    #[test]
+    fn only_a_single_known_handoff_handle_is_normalized() {
+        assert_eq!(handoff_target("@ChatGPT-Other_Host"), "@gpt-other-host");
+        for other in ["@everyone", "@all", "@ChatGPT and @claude", "ChatGPT", "@external-other-host"] {
+            assert_eq!(handoff_target(other), other);
+        }
     }
 
     #[test]

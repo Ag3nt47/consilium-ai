@@ -114,6 +114,105 @@ fn auto_approvable_request(local: bool, request: &str) -> bool {
     !local && !crate::prompt::requires_human_approval(request)
 }
 
+/// Collect ordinary approvals independently of turn admission and provider capacity.
+fn approval_batch(pending: &[PendingRequest<'_>]) -> Option<(Vec<String>, String)> {
+    let mut targets = Vec::new();
+    let mut references = Vec::new();
+    let mut requests = Vec::new();
+    for request in pending.iter().filter(|request| request.auto_approvable()) {
+        if !targets.contains(&request.event.sender) {
+            targets.push(request.event.sender.clone());
+        }
+        references.push((request.event.id.clone(), request.index));
+        requests.push(request.text.to_owned());
+    }
+    if requests.is_empty() {
+        return None;
+    }
+    Some((targets, approval_note(&requests, &references)))
+}
+
+const DEFERRED_AUTO_RUN: &str =
+    "Auto-run will follow up after the current turn ends.";
+const IDLE_AUTO_RUN: &str = "Auto-run will follow up with the requesters.";
+
+/// An idle decision may be durable before its turn journal is. Only mark new,
+/// local approvals, never an ordinary task round or a delegated decision.
+pub(crate) fn mark_idle_approval(note: &str) -> std::borrow::Cow<'_, str> {
+    if note.starts_with(&format!("{PREFIX}: {AUTO_APPROVED}:\n")) {
+        format!("{note}\n{IDLE_AUTO_RUN}").into()
+    } else {
+        note.into()
+    }
+}
+
+/// Approve only ordinary requests in the filtered local history, without
+/// selecting anyone else for a new task round.
+pub(crate) fn auto_run_approval(
+    events: &[Event],
+    now: u64,
+) -> Option<(Vec<String>, String)> {
+    let pending = pending_owned_after(
+        events,
+        now.saturating_sub(crate::prompt::STALE_REQUEST_MS),
+        false,
+    );
+    approval_batch(&pending)
+}
+
+pub(crate) fn deferred_auto_run_approval(
+    events: &[Event],
+    now: u64,
+) -> Option<(Vec<String>, String)> {
+    let (targets, note) = auto_run_approval(events, now)?;
+    Some((targets, format!("{note}\n{DEFERRED_AUTO_RUN}")))
+}
+
+/// Replay is opt-in. Never start a new turn from a legacy or delegated receipt.
+pub(crate) fn is_recoverable_auto_run_approval(event: &Event) -> bool {
+    event.kind == "system"
+        && event.via.is_none()
+        && event.source_event.is_none()
+        && !event.to.is_empty()
+        && matches!(event.text.lines().last(), Some(DEFERRED_AUTO_RUN | IDLE_AUTO_RUN))
+        && approval_refs(event).is_some_and(|refs| !refs.is_empty())
+}
+
+/// An idle round may also target task owners. A receipt can only replay the
+/// approval for an actual requester, even if Auto-continue has since changed.
+pub(crate) fn approval_requesters<'a>(receipt: &'a Event, history: &[Event]) -> Vec<&'a String> {
+    let Some(refs) = approval_refs(receipt) else { return vec![]; };
+    // The recipient sees the entire note. One current request cannot make a
+    // mixed batch with a stopped or retracted request safe to replay.
+    let mut requesters = std::collections::HashSet::new();
+    for (event_id, index) in refs {
+        let Some(source) = history.iter().rev().find(|source| source.id == event_id) else { return vec![]; };
+        if source.seq >= receipt.seq || source.via.is_some() || source.source_event.is_some()
+            || !source.requests.get(index).is_some_and(|text|
+                auto_approvable_request(crate::agents::is_local_id(&source.sender), text))
+        {
+            return vec![];
+        }
+        requesters.insert(source.sender.as_str());
+    }
+    receipt.to.iter().filter(|id| requesters.contains(id.as_str())).collect()
+}
+
+/// A terminal error and a hidden WAIT reply both finish a dispatch. A normal
+/// read receipt or a namesake on another machine never finishes it.
+pub(crate) fn approval_outcome(event: &Event) -> Option<(&str, &str)> {
+    if event.via.is_some() || event.source_event.is_some()
+        || matches!(event.sender.as_str(), "human" | CONSILIUM)
+    {
+        return None;
+    }
+    match event.kind.as_str() {
+        "message" | "error" => Some((&event.sender, event.trigger.as_deref()?)),
+        "seen" if event.seen.is_empty() => Some((&event.sender, event.trigger.as_deref()?)),
+        _ => None,
+    }
+}
+
 fn unanswered_owned_after(since_human: &[Event], fresh_after: u64) -> Vec<(String, String)> {
     open_requests_after(since_human, fresh_after, false)
 }
@@ -132,7 +231,7 @@ pub(crate) fn open_requests_after(
 /// Every request nobody has answered or withdrawn, with its place among the requests of its
 /// message. Requests from linked computers are included: the person sees and answers those too.
 pub(crate) fn waiting_requests(events: &[Event], fresh_after: u64) -> Vec<(&Event, usize)> {
-    pending_requests_after(events, fresh_after, true, true).into_iter().map(|request| (request.event, request.index)).collect()
+    pending_requests_after(events, fresh_after, true, true, None).into_iter().map(|request| (request.event, request.index)).collect()
 }
 
 fn pending_owned_after(
@@ -140,7 +239,7 @@ fn pending_owned_after(
     fresh_after: u64,
     include_legacy_text: bool,
 ) -> Vec<PendingRequest<'_>> {
-    pending_requests_after(since_human, fresh_after, include_legacy_text, false)
+    pending_requests_after(since_human, fresh_after, include_legacy_text, false, None)
 }
 
 fn source_node(event: &Event) -> Option<&str> {
@@ -155,6 +254,7 @@ fn peer_resolved_request(request: &PendingRequest<'_>, references: &std::collect
 
 fn pending_requests_after(
     since_human: &[Event], fresh_after: u64, include_legacy_text: bool, include_peer: bool,
+    stopped: Option<u64>,
 ) -> Vec<PendingRequest<'_>> {
     let mut asked: Vec<PendingRequest<'_>> = Vec::new();
     let mut peer_approved = std::collections::HashSet::new();
@@ -228,6 +328,12 @@ fn pending_requests_after(
             if include_legacy_text && !matches!(e.kind.as_str(), "message" | "error") {
                 continue;
             }
+            // Exclude stopped automatic requests before matching later human decisions.
+            // Otherwise a denial can be consumed by an older, same-worded request.
+            let eligible = |request: &PendingRequest<'_>| {
+                (stopped.is_none_or(|seq| e.seq > seq) || !request.auto_approvable())
+                    && !peer_resolved_request(request, &peer_approved, &peer_reviews)
+            };
             let mut request_index = 0;
             for line in e.text.lines().map(str::trim) {
                 if let Some(withdrawal) = crate::prompt::strip_prefix_ci(line, "WITHDRAW:") {
@@ -252,11 +358,11 @@ fn pending_requests_after(
                     None => continue,
                 };
                 let request = PendingRequest { event: e, index, text };
-                if !peer_resolved_request(&request, &peer_approved, &peer_reviews) { asked.push(request); }
+                if eligible(&request) { asked.push(request); }
             }
             asked.extend(e.requests.iter().enumerate().skip(request_index).map(|(index, text)| {
                 PendingRequest { event: e, index, text }
-            }).filter(|request| !peer_resolved_request(request, &peer_approved, &peer_reviews)));
+            }).filter(eligible));
         }
     }
     asked.retain(|request| request.event.ts >= fresh_after);
@@ -267,6 +373,7 @@ fn pending_requests_after(
 /// originating computer. Only exact authenticated peer sources are eligible, never a local
 /// request or a request already answered by a human or by an imported proof.
 pub(crate) struct RemoteApprovalRequest {
+    pub seq: u64,
     pub source: String,
     pub sender: String,
     pub index: usize,
@@ -275,8 +382,7 @@ pub(crate) struct RemoteApprovalRequest {
 
 impl RemoteApprovalRequest {
     pub(crate) fn fresh_and_ready(&self, now: u64) -> bool {
-        let age = now.saturating_sub(self.ts);
-        (AUTO_RUN_DELAY_SECS * 1000..crate::prompt::STALE_REQUEST_MS).contains(&age)
+        now.checked_sub(self.ts).is_some_and(|age| age < crate::prompt::STALE_REQUEST_MS)
     }
 }
 
@@ -290,12 +396,12 @@ fn latest_human_decisions(events: &[Event]) -> std::collections::HashMap<&str, u
 pub(crate) fn remote_approval_candidates(events: &[Event], now: u64) -> Vec<RemoteApprovalRequest> {
     let cutoff = now.saturating_sub(crate::prompt::STALE_REQUEST_MS);
     let decisions = latest_human_decisions(events);
-    pending_requests_after(events, cutoff, true, true).into_iter().filter_map(|request| {
+    pending_requests_after(events, cutoff, true, true, None).into_iter().filter_map(|request| {
         let event = request.event;
         if event.via.is_none() || source_node(event).is_none()
             || crate::prompt::requires_human_approval(request.text)
             || decisions.get(request.text.trim()).is_some_and(|seq| *seq > event.seq) { return None; }
-        Some(RemoteApprovalRequest { source: event.source_event.clone()?, sender: event.sender.clone(), index: request.index, ts: event.ts })
+        Some(RemoteApprovalRequest { seq: event.seq, source: event.source_event.clone()?, sender: event.sender.clone(), index: request.index, ts: event.ts })
     }).collect()
 }
 
@@ -397,25 +503,26 @@ pub fn wake(
     auto_run: bool,
     is_waiting: impl Fn(&str) -> bool,
 ) -> Wake {
-    wake_at(events, local, candidates, auto_run, 0, is_waiting)
+    wake_at(events, local, candidates, auto_run, 0, None, is_waiting)
 }
 
 /// Auto-approval catch-up and wake selection must use the same whole-journal freshness cutoff.
 pub(crate) fn wake_with_fresh_requests(
     events: &[Event], local: &Board, candidates: &[String], auto_run: bool,
+    stopped: Option<u64>,
     is_waiting: impl Fn(&str) -> bool,
 ) -> Wake {
-    wake_at(events, local, candidates, auto_run, request_cutoff(), is_waiting)
+    wake_at(events, local, candidates, auto_run, request_cutoff(), stopped, is_waiting)
 }
 
 fn wake_at(
     events: &[Event], local: &Board, candidates: &[String], auto_run: bool,
-    fresh_after: u64, is_waiting: impl Fn(&str) -> bool,
+    fresh_after: u64, stopped: Option<u64>, is_waiting: impl Fn(&str) -> bool,
 ) -> Wake {
     let open: Vec<_> = local.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since = &events[since_human_start(events)..];
     let asking: Vec<(String, String)> = if auto_run {
-        pending_owned_after(events, fresh_after, false)
+        pending_requests_after(events, fresh_after, false, false, stopped)
             .into_iter()
             .filter(PendingRequest::auto_approvable)
             .map(|request| (request.event.sender.clone(), request.text.to_owned()))
@@ -574,11 +681,11 @@ pub fn decide(events: &[Event], board: &Board, auto_run: bool) -> Decision {
 
 /// `decide`, knowing whether a command box is still due to report back (`pending_boxes`).
 pub fn decide_with(events: &[Event], board: &Board, auto_run: bool, boxes_pending: bool) -> Decision {
-    decide_with_request_cutoff(events, board, auto_run, boxes_pending, 0)
+    decide_with_request_cutoff(events, board, auto_run, boxes_pending, 0, None)
 }
 
-pub(crate) fn decide_with_fresh_requests(events: &[Event], board: &Board, boxes_pending: bool) -> Decision {
-    decide_with_request_cutoff(events, board, true, boxes_pending, request_cutoff())
+pub(crate) fn decide_with_fresh_requests(events: &[Event], board: &Board, boxes_pending: bool, stopped: Option<u64>) -> Decision {
+    decide_with_request_cutoff(events, board, true, boxes_pending, request_cutoff(), stopped)
 }
 
 pub(crate) fn request_cutoff() -> u64 {
@@ -591,34 +698,25 @@ fn decide_with_request_cutoff(
     auto_run: bool,
     boxes_pending: bool,
     fresh_after: u64,
+    stopped: Option<u64>,
 ) -> Decision {
-    let mut approval_references = Vec::new();
-    let mut auto_approvable = Vec::new();
     let mut open: Vec<_> = board.tasks.iter().filter(|t| matches!(t.status, Status::Todo | Status::Doing)).collect();
     let since_human = &events[since_human_start(events)..];
-    let waiting = if auto_run {
-        let pending = pending_owned_after(events, fresh_after, false);
-        for request in pending.iter().filter(|request| request.auto_approvable()) {
-            approval_references.push((request.event.id.clone(), request.index));
-            auto_approvable.push(request.text.to_owned());
-        }
-        pending.into_iter().map(|request| request.text.to_owned()).collect()
+    let (waiting, approval) = if auto_run {
+        let pending = pending_requests_after(events, fresh_after, false, false, stopped);
+        let approval = approval_batch(&pending);
+        let waiting = pending.into_iter().map(|request| request.text.to_owned()).collect();
+        (waiting, approval)
     } else {
-        unanswered(since_human)
+        (unanswered(since_human), None)
     };
-    if open.is_empty() && (auto_approvable.is_empty() || !auto_run) {
+    if let Some((_, note)) = approval {
+        return Decision::Continue(note);
+    }
+    if open.is_empty() {
         return Decision::Stop;
     }
-    // In an auto-run chat ordinary requests are approved, every time, however many rounds have
-    // run; approvals don't count as rounds. Human-only, install, and elevation requests still
-    // wait for the human.
-    if !auto_approvable.is_empty() && auto_run {
-        return Decision::Continue(approval_note(&auto_approvable, &approval_references));
-    }
-    // In an auto-run chat a box that is running, or about to, reports back by itself and starts
-    // its AI's next turn; a round now would only have every AI say it's waiting.
-    // If the box never reports (skipped, lost in a restart), the recheck carries on once it ages
-    // out after PENDING_MS instead of leaving the chat stopped for good.
+
     if auto_run && boxes_pending {
         return Decision::Recheck;
     }
@@ -940,15 +1038,42 @@ mod tests {
             ev(3, 30, "human", "message", "unrelated status update", vec![]),
         ];
         let board = Board::default();
-        assert_eq!(wake_at(&events, &board, &members, true, 15, |_| false).woken, ids(&["claude"]));
-        let Decision::Continue(note) = decide_with_request_cutoff(&events, &board, true, false, 15) else {
+        assert_eq!(wake_at(&events, &board, &members, true, 15, None, |_| false).woken, ids(&["claude"]));
+        let Decision::Continue(note) = decide_with_request_cutoff(&events, &board, true, false, 15, None) else {
             panic!("a recent unanswered request still belongs to the active asker");
         };
         assert!(note.contains("Approved: continue this task?"));
         assert!(!note.contains("stale?"));
         let mut decided = events;
         decided.push(ev(4, 40, "human", "message", "Denied: continue this task?", vec![]));
-        assert!(wake_at(&decided, &board, &members, true, 15, |_| false).woken.is_empty());
+        assert!(wake_at(&decided, &board, &members, true, 15, None, |_| false).woken.is_empty());
+    }
+
+    #[test]
+    fn pre_stop_duplicates_cannot_consume_a_denial_for_a_new_request() {
+        let ask = |seq| ev(seq, 50, "claude", "message", "REQUEST: Continue?", vec!["Continue?".into()]);
+        let events = [
+            ask(1), ask(2), ev(3, 50, "human", "message", "Denied: Continue?", vec![]),
+        ];
+        let board = Board::default();
+        assert!(wake_at(&events, &board, &ids(&["claude"]), true, 0, Some(1), |_| false).woken.is_empty());
+        assert!(matches!(decide_with_request_cutoff(&events, &board, true, false, 0, Some(1)), Decision::Stop));
+    }
+
+    #[test]
+    fn remote_approval_is_immediate_but_rejects_future_and_stale_requests() {
+        let request = crate::autocontinue::RemoteApprovalRequest {
+            seq: 1,
+            source: "ev:node-b/request".into(),
+            sender: "gpt".into(),
+            index: 0,
+            ts: 100,
+        };
+        assert!(!request.fresh_and_ready(99));
+        assert!(request.fresh_and_ready(100));
+        assert!(request.fresh_and_ready(101));
+        assert!(request.fresh_and_ready(100 + crate::prompt::STALE_REQUEST_MS - 1));
+        assert!(!request.fresh_and_ready(100 + crate::prompt::STALE_REQUEST_MS));
     }
 
     #[test]
@@ -960,7 +1085,7 @@ mod tests {
         other.via = Some("Mac".into());
         other.source_event = Some("ev:mac/manual-id".into());
         let mut events = vec![remote.clone(), other];
-        assert!(remote_approval_refs(&events, 12_000).is_empty(), "the human has time to deny");
+        assert_eq!(remote_approval_refs(&events, 10_000), vec![("ev:mac/remote-id".into(), 0)], "eligible immediately on arrival");
         assert_eq!(remote_approval_refs(&events, 20_000), vec![("ev:mac/remote-id".into(), 0)]);
         let note = format!("Auto-continue: peer approval\n{PEER_APPROVAL_REFS}[[\"ev:mac/remote-id\",0]]");
         let mut proof = ev(3, 20_000, CONSILIUM, "system", &note, vec![]);
@@ -1214,6 +1339,59 @@ mod tests {
     }
 
     #[test]
+    fn identical_approval_consumes_only_the_exact_event_and_index() {
+        let question = "Continue the next step?";
+        let message = "REQUEST: Continue the next step?\nREQUEST: Continue the next step?";
+        let mut events = vec![
+            ev(1, 10, "claude", "message", message, vec![question.into(); 2]),
+            ev(2, 20, "claude", "message", message, vec![question.into(); 2]),
+            ev(3, 30, "consilium", "system", "", vec![]),
+        ];
+        for event in &mut events {
+            event.id = uuid::Uuid::new_v4().to_string();
+        }
+        events[2].to = vec!["claude".into()];
+
+        let mut all = vec![
+            (events[0].id.clone(), 0usize),
+            (events[0].id.clone(), 1usize),
+            (events[1].id.clone(), 0usize),
+            (events[1].id.clone(), 1usize),
+        ];
+        all.sort();
+
+        let identities = |events: &[crate::store::Event]| {
+            let mut ids: Vec<_> = super::waiting_requests(events, 0)
+                .into_iter()
+                .map(|(event, index)| (event.id.clone(), index))
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        assert_eq!(identities(&events[..2]), all);
+
+        for selected in &all {
+            events[2].text = super::approval_note(
+                &[question.to_owned()],
+                std::slice::from_ref(selected),
+            );
+            assert_eq!(
+                super::approval_refs(&events[2]),
+                Some(vec![selected.clone()]),
+            );
+
+            let mut expected = all.clone();
+            expected.retain(|identity| identity != selected);
+            assert_eq!(
+                identities(&events),
+                expected,
+                "approval consumed the wrong request for {selected:?}",
+            );
+        }
+    }
+
+    #[test]
     fn waits_for_an_unanswered_request() {
         let events = vec![
             ev(1, 10, "human", "message", "go", vec![]),
@@ -1318,7 +1496,7 @@ mod tests {
         assert!(pending_owned_after(&events, 0, false).is_empty());
         assert!(crate::prompt::open_requests(&events, 30, 10).is_empty());
         assert!(matches!(
-            decide_with_request_cutoff(&events, &Board::default(), true, false, 20),
+            decide_with_request_cutoff(&events, &Board::default(), true, false, 20, None),
             Decision::Stop
         ));
 
@@ -1336,7 +1514,7 @@ mod tests {
             vec![("claude".to_string(), request.to_string())]
         );
         let Decision::Continue(receipt) =
-            decide_with_request_cutoff(&events, &Board::default(), true, false, 20)
+            decide_with_request_cutoff(&events, &Board::default(), true, false, 20, None)
         else {
             panic!("the repeated request should be auto-approved");
         };
@@ -1366,7 +1544,7 @@ mod tests {
         );
 
         let Decision::Continue(receipt) =
-            decide_with_request_cutoff(&events, &Board::default(), true, false, 20)
+            decide_with_request_cutoff(&events, &Board::default(), true, false, 20, None)
         else {
             panic!("the fresh request should be auto-approved");
         };
