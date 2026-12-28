@@ -2264,25 +2264,28 @@ impl Engine {
     ) -> bool {
         let events = self.store.load(conv).unwrap_or_default();
         let human = |e: &Event| e.sender == "human" && e.kind == "message";
-        let entry = self.running.lock().unwrap().get(conv).cloned();
-        let Some(live) = entry else {
+        let running = self.running.lock().unwrap();
+        let Some(live) = running.get(conv) else {
+            drop(running);
             let later = events.iter().any(|e| e.seq > seq && human(e));
             let stopped = !later && self.store.turn_locked(conv) && self.stop(conv);
             after(stopped);
             return stopped;
         };
         if !turn_answers(&events, live.start, seq) {
-            drop(live);
+            drop(running);
             after(false);
             return false;
         }
-        // Don't keep the stopped turn's lock alive in the task below; the restart needs it.
+        // Close admission now. The deferred stop must never cancel a replacement turn.
+        live.council.request_stop_record();
+        let turn = live.turn.clone();
         let rounds = live.rounds;
-        drop(live);
+        drop(running);
         let engine = self.clone();
         let conv = conv.to_string();
         (self.spawn)(Box::pin(async move {
-            engine.stop_and_wait(&conv).await;
+            engine.stop_and_wait_for(&conv, STOP_GRACE, Some(&turn)).await;
             after(true);
             // The running entry goes before the stopped turn's task drops its last handle on the
             // turn lock (and Windows can release the file lock a little later still). Wait for the
@@ -2302,20 +2305,19 @@ impl Engine {
     /// After a deletion stopped a turn: start one for newer human messages nobody has answered.
     fn restart_after_deletion(self: &Arc<Self>, conv: &str, seq: u64, rounds: u32) {
         let events = self.store.load(conv).unwrap_or_default();
-        // A real reply, not the empty placeholder or "Stopped …" note the stopped turn left.
-        let replied_after = |n: u64| {
-            events.iter().any(|e| {
-                e.seq > n
-                    && e.kind == "message"
-                    && !e.text.trim().is_empty()
-                    && e.sender != "human"
-                    && e.sender != council::CONSILIUM
-            })
-        };
+        // The old worker can finish writing after a new message arrives. Only a reply
+        // to that particular message covers its recipient, even for a shared request.
         let newer: Vec<Event> = events
             .iter()
-            .filter(|e| e.seq > seq && e.sender == "human" && e.kind == "message" && !replied_after(e.seq))
-            .cloned()
+            .filter(|e| e.seq > seq && e.sender == "human" && e.kind == "message")
+            .filter_map(|request| {
+                let mut remaining = request.clone();
+                remaining.to.retain(|agent| !events.iter().any(|reply| {
+                    reply.seq > request.seq && reply.kind == "message" && !reply.text.trim().is_empty()
+                        && reply.sender == *agent && reply.trigger.as_deref() == Some(request.id.as_str())
+                }));
+                (!remaining.to.is_empty()).then_some(remaining)
+            })
             .collect();
         let pending = self.pending_for_messages(conv, &newer, rounds);
         if pending.targets.is_empty() {
@@ -9021,15 +9023,18 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_the_ask_a_turn_is_answering_stops_it_and_restarts_the_newer_message() {
-        let (app, term, dir) = pair(1_500);
+        let gate = GateEcho::new();
+        let (app, term, dir) = pair_with_test_host(gate.clone());
         let conv = app.store.create("x").unwrap().id;
         let first = app.send(&conv, "first", vec!["gpt".into()], 1).unwrap();
-        assert!(app.running_here(&conv));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await.unwrap();
+        let token = app.running.lock().unwrap()[&conv].token.clone();
         // A newer ask is taken into the running turn, then the human deletes the old one.
         app.send(&conv, "second", vec!["claude".into()], 1).unwrap();
         app.store.retract(&conv, &first.id).unwrap();
         assert!(app.stop_for_deleted(&conv, first.seq, Box::new(|_| {})), "the running turn was answering the deleted ask");
+        tokio::time::timeout(Duration::from_secs(10), token.cancelled()).await.unwrap();
+        gate.release.notify_one();
         // The stop and the restart are two steps, so wait for the answer rather than for idle.
         let started = std::time::Instant::now();
         while !said(&app, &conv).iter().any(|m| m.contains("heard: second")) && started.elapsed() < Duration::from_secs(10) {
@@ -9039,6 +9044,27 @@ mod tests {
         let all = said(&app, &conv);
         assert!(all.iter().all(|m| !m.contains("heard: first")), "{all:?}");
         assert!(all.contains(&"claude: Claude heard: second".to_string()), "the newer ask still gets answered: {all:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_ignores_late_answers_to_the_deleted_ask_and_keeps_completed_recipients() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("late answer").unwrap().id;
+        let first = app.store.append(&conv, "human", "message", vec!["claude".into()], "first").unwrap();
+        let second = app.store.append(&conv, "human", "message", vec!["gpt".into(), "claude".into()], "second").unwrap();
+        app.store.retract(&conv, &first.id).unwrap();
+        app.store.append_answer_with_trigger(&conv, "claude", vec![], "late answer", None, vec![], Some(first.id)).unwrap();
+        app.store.append_answer_with_trigger(&conv, "gpt", vec![], "already answered", None, vec![], Some(second.id.clone())).unwrap();
+        app.restart_after_deletion(&conv, first.seq, 1);
+        until_idle(&[&app, &term], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        let mut recipients: Vec<_> = events.iter().filter(|e| {
+            e.kind == "message" && e.trigger.as_deref() == Some(second.id.as_str())
+        }).map(|e| e.sender.as_str()).collect();
+        recipients.sort_unstable();
+        assert_eq!(recipients, ["claude", "gpt"]);
+        assert!(said(&app, &conv).contains(&"claude: Claude heard: second".to_string()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

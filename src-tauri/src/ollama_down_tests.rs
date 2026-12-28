@@ -79,8 +79,23 @@ fn a_restart_that_fails_keeps_the_question_for_the_ais_that_are_still_off() {
 
 #[tokio::test]
 async fn a_closed_port_is_refused_and_a_silent_one_is_not() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    assert_eq!(reach(&format!("http://127.0.0.1:{closed}/v1"), Duration::from_secs(5)).await, Reach::Refused);
+    // A bound socket is not a stopped server. In particular, macOS may silently
+    // drop its SYNs. Close a real listener and verify the fixture before testing
+    // how the HTTP probe classifies that condition.
+    let closed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            // Windows takes about two seconds to return ConnectionRefused on loopback.
+            let check = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(address)).await;
+            if matches!(check, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused) {
+                break address;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("the OS never returned a loopback connection refusal");
+    assert_eq!(reach(&format!("http://{closed}/v1"), Duration::from_secs(5)).await, Reach::Refused);
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = silent.local_addr().unwrap().port();
     assert_eq!(reach(&format!("http://127.0.0.1:{port}/v1/"), Duration::from_millis(300)).await, Reach::Unsure);
