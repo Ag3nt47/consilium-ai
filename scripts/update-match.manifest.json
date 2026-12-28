@@ -32,6 +32,11 @@
         "task": "https://github.com/Ag3nt47/consilium-ai/pull/574",
         "reason": "Optional module renderers require a native subframe navigation guard. Windows has the WebView2 guard; macOS and Linux withhold renderer documents and file bytes pending equivalent isolation. Built-in previews remain available."
       },
+      "src-tauri/src/ethernet_helper.rs": {
+        "maxChecks": 35,
+        "task": "#5159",
+        "reason": "Windows checks the helper directory and verifies the scheduled task action, principal and permissions before recovery. macOS uses native service authorization. Linux stays observation-only pending a bounded NetworkManager and polkit implementation."
+      },
       "src-tauri/src/wifi/ethernet.rs": {
         "maxChecks": 19,
         "task": "#5159",
