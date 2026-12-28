@@ -496,3 +496,51 @@ test("the notice goes to the conversation used last, through the consilium comma
     rmSync(data, { recursive: true, force: true });
   }
 });
+
+test("Windows cleanup uses the installed exe without a shell or a working PATH shim", () => {
+  const env = { LOCALAPPDATA: "C:\\Users\\Test User\\AppData\\Local", ProgramFiles: "C:\\Program Files" };
+  const conversation = "11111111-1111-4111-8111-111111111111";
+  const text = 'Space is low & "quoted" | 5% <free> (check)';
+  const calls = [];
+  const exec = (command, args, options) => {
+    calls.push(command);
+    assert.deepEqual(args, ["say", "-c", conversation, text]);
+    assert.ok(!options.shell);
+    assert.equal(options.windowsHide, true);
+    assert.equal(options.timeout, 60_000);
+  };
+  assert.equal(postNote("", text, { platform: "win32", env, conversation, exec }), null);
+  assert.deepEqual(calls, ["C:\\Users\\Test User\\AppData\\Local\\Consilium\\consilium.exe"]);
+});
+
+test("cleanup falls back only when the executable is missing", () => {
+  const env = { LOCALAPPDATA: "D:\\Apps", ProgramFiles: "C:\\Program Files" };
+  const calls = [];
+  const opts = {
+    platform: "win32", env, conversation: "fixture",
+    exec(command) {
+      calls.push(command);
+      if (command !== "consilium") throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    },
+  };
+  assert.equal(postNote("", "hello", opts), null);
+  assert.deepEqual(calls, [
+    "D:\\Apps\\Consilium\\consilium.exe",
+    "D:\\Apps\\Programs\\Consilium\\consilium.exe",
+    "C:\\Program Files\\Consilium\\consilium.exe",
+    "consilium",
+  ]);
+  calls.length = 0;
+  assert.equal(postNote("", "hello", { ...opts, env: { LOCALAPPDATA: "relative" } }), null);
+  assert.deepEqual(calls, ["consilium"]);
+
+  calls.length = 0;
+  const error = postNote("", "hello", {
+    ...opts, exec(command) {
+      calls.push(command);
+      throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT", stderr: Buffer.alloc(0) });
+    },
+  });
+  assert.equal(error, "ETIMEDOUT");
+  assert.deepEqual(calls, ["D:\\Apps\\Consilium\\consilium.exe"]);
+});

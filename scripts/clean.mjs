@@ -10,7 +10,7 @@
 //   node scripts/clean.mjs --worktrees  Finished agent worktrees (branches kept) and idle worktree build caches
 //   node scripts/clean.mjs --data     App-data upkeep: old session-safety snapshots and stray temporary files
 //   node scripts/clean.mjs --long-run Everything a council needs to keep running for days: safe clean, --worktrees, --data
-//   node scripts/clean.mjs --post-update Only old, generated output in this source checkout
+//   node scripts/clean.mjs --post-update Idle checkout output and configured Cargo builds
 //   node scripts/clean.mjs --report   Health report: free disk, long conversations, worktrees; deletes nothing
 //   node scripts/clean.mjs --if-due 2 Do nothing unless the last --if-due run was 2 days ago or the disk is nearly full (for the schedule)
 //   node scripts/clean.mjs --notify   After a run that mattered, post a summary in the newest conversation for every linked computer
@@ -21,9 +21,10 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WORKTREE_MIN_IDLE_MS, inspectWorktrees, pruneWorktrees, removeWorktree, runGit } from "./clean-worktrees.mjs";
+import { configuredTargets, inspectBuild } from "./clean-builds.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
 const ID = "io.github.ag3nt47.consilium";
@@ -69,9 +70,7 @@ const ATOMIC_TMP = /\.\d+-[0-9a-f]+\.tmp$/;
 const LONG_CONVERSATION_BYTES = 5 * 1024 * 1024;
 const LOW_DISK_BYTES = 15 * 1024 * 1024 * 1024;
 
-// The schedule (scripts/schedule-clean.mjs) starts this script every day, and `--if-due N` lets it
-// through every N days. A daily check survives restarts and nights the computer was off, which a
-// plain "every N days" timer does not on any of the three systems.
+// The scheduler checks hourly. Version changes are independent of the regular N-day cadence.
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LAST_RUN_FILE = "clean-last-run.txt";
 const CLEANED_VERSION_FILE = "clean-observed-version.txt";
@@ -174,22 +173,29 @@ function activity(processes = processList()) {
   return { buildActive, turnActive, testActive };
 }
 
-function inspectPath(path, device = null) {
+function inspectPath(path, device = null, links = null) {
   let bytes = 0;
   let newestMtimeMs = 0;
   try {
     const st = device === null ? statSync(path) : lstatSync(path);
     // A source cleanup refuses links, mounted filesystems and incomplete scans.
-    if (device !== null && (st.dev !== device || (!st.isDirectory() && !st.isFile()) || (st.isFile() && st.nlink > 1))) return null;
+    if (device !== null && (st.dev !== device || (!st.isDirectory() && !st.isFile()))) return null;
     newestMtimeMs = st.mtimeMs;
+    if (device !== null && st.isFile() && st.nlink > 1) {
+      if (!links) return null;
+      const inode = lstatSync(path, { bigint: true }).ino;
+      const remaining = links.get(inode) ?? st.nlink;
+      links.set(inode, remaining - 1);
+      return { bytes: remaining === st.nlink ? st.size : 0, newestMtimeMs };
+    }
     if (!st.isDirectory()) return { bytes: st.size, newestMtimeMs };
-    bytes += st.size;
+    if (!links) bytes += st.size;
     const entries = readdirSync(path, { withFileTypes: true });
     for (const entry of entries) {
       const full = join(path, entry.name);
       try {
         if (entry.isDirectory() || device !== null) {
-          const child = inspectPath(full, device);
+          const child = inspectPath(full, device, links);
           if (!child) return null;
           bytes += child.bytes;
           newestMtimeMs = Math.max(newestMtimeMs, child.newestMtimeMs);
@@ -208,7 +214,15 @@ function inspectPath(path, device = null) {
   return { bytes, newestMtimeMs };
 }
 
-function postUpdateOutput(rootDir, relative, git = runGit) {
+// Cargo creates sibling .lib and .a names for one file. Count it once and
+// refuse the profile if any of those names live outside the inspected tree.
+function inspectCargoTree(path, device) {
+  const links = new Map();
+  const result = inspectPath(path, device, links);
+  return [...links.values()].every(n => n === 0) ? result : null;
+}
+
+function postUpdateOutput(rootDir, relative, git = runGit, inspect = inspectPath) {
   try {
     const root = realpathSync.native(rootDir);
     const path = join(root, relative);
@@ -232,7 +246,7 @@ function postUpdateOutput(rootDir, relative, git = runGit) {
     }
     const trackedPath = `:(${OS === "win32" ? "icase," : ""}literal)${relative}`;
     if (git(root, ["ls-files", "-z", "--", trackedPath])) return { state: "protected" };
-    const info = inspectPath(path, statSync(root).dev);
+    const info = inspect(path, statSync(root).dev);
     return info ? { state: "output", path, ...info } : { state: "protected" };
   } catch {
     return { state: "retry" };
@@ -273,11 +287,13 @@ export function runScheduledPostUpdate(dataDir, opts = {}) {
   if ((opts.buildActive ?? buildActive) || testActive) return { result: null, skipCheckoutOutputs: true };
 
   opts.onCleanup?.(version);
-  const result = runClean({ ...opts, postUpdate: true });
+  let scanDeferred = false;
+  const result = runClean({ ...opts, customDataDir: dataDir, postUpdate: true, onBuildBusy: () => { scanDeferred = true; } });
   const rootDir = opts.customRootDir || ROOT;
   // Unreadable output is unresolved, whereas a known tracked or linked path is protected.
   // Keep the old version when fresh output, failed removal or inspection still needs a retry.
-  if (!opts.dryRun && !POST_UPDATE_OUTPUTS.some(([relative]) => {
+  const deferredBuild = result.targets.some(item => item.cargo && !result.removed.includes(item));
+  if (!opts.dryRun && !scanDeferred && !deferredBuild && !POST_UPDATE_OUTPUTS.some(([relative]) => {
     const { state } = postUpdateOutput(rootDir, relative, opts.git);
     return state === "output" || state === "retry";
   })) {
@@ -325,6 +341,7 @@ export function findCleanableTargets(opts = {}) {
   const detected = activity(opts.customProcessList);
   const buildActive = opts.buildActive ?? (detected.buildActive || detected.testActive);
   const turnActive = opts.turnActive ?? detected.turnActive;
+  if (postUpdate && (buildActive || detected.testActive)) opts.onBuildBusy?.();
 
   const addGuardedCheckoutOutput = (relative, category) => {
     if (buildActive || detected.testActive) return;
@@ -333,6 +350,27 @@ export function findCleanableTargets(opts = {}) {
       targets.push({ path: item.path, bytes: item.bytes, category, postUpdateOutput: relative });
     }
   };
+
+  const scanned = new Set();
+  const addCargoProfiles = (targetDir) => {
+    if (buildActive || detected.testActive) return;
+    const key = OS === "win32" ? targetDir.toLowerCase() : targetDir;
+    if (scanned.has(key)) return;
+    scanned.add(key);
+    // Explicitly configuring a checkout must never bypass the Git checks.
+    const checkout = basename(targetDir).toLowerCase() === "target" &&
+      basename(dirname(targetDir)).toLowerCase() === "src-tauri" ? dirname(dirname(targetDir)) : null;
+    for (const profile of ["debug", "release"]) {
+      const output = inspectBuild(targetDir, profile, inspectCargoTree, nowMs);
+      if (!output) continue;
+      if (checkout && postUpdateOutput(checkout, "src-tauri/target/" + profile, opts.git, inspectCargoTree).state !== "output") continue;
+      targets.push({ ...output, checkout });
+    }
+  };
+  if ((postUpdate || scheduled) && !skipCheckoutOutputs && !buildActive && !detected.testActive) {
+    addCargoProfiles(join(rootDir, "src-tauri", "target"));
+    for (const path of configuredTargets(dataDir)) addCargoProfiles(path);
+  }
 
   if (postUpdate) {
     for (const [relative, category] of POST_UPDATE_OUTPUTS) {
@@ -473,7 +511,8 @@ export function findCleanableTargets(opts = {}) {
       if (wt.state === "ignored") console.log(`Kept: ${wt.path} (${wt.reason})`);
       // A worktree that stays keeps its source, but a day-old Rust build cache is only disk space.
       const cache = join(wt.path, "src-tauri", "target");
-      if (existsSync(cache)) add(cache, "idle worktree build cache", { aged: true, minAge: WORKTREE_MIN_IDLE_MS, buildSensitive: true });
+      if (scheduled) addCargoProfiles(cache);
+      else if (existsSync(cache)) add(cache, "idle worktree build cache", { aged: true, minAge: WORKTREE_MIN_IDLE_MS, buildSensitive: true });
     }
   }
 
@@ -597,21 +636,38 @@ export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, w
   return `[Consilium cleanup on ${computer} | automatic] Ran because ${why}. ${did}${now} Conversations and task boards were not touched; worktrees with uncommitted files or unmerged commits were left alone.${still}`;
 }
 
+function notificationCommands(os = OS, env = process.env) {
+  if (os === "darwin") return ["consilium", "/Applications/Consilium.app/Contents/MacOS/consilium"];
+  if (os !== "win32") return ["consilium"];
+
+  // install-cli puts a .cmd shim on PATH. Task Scheduler may lack that PATH, and
+  // execFileSync cannot run the shim directly. Keep the notice out of a shell.
+  const commands = [];
+  if (env.LOCALAPPDATA && win32.isAbsolute(env.LOCALAPPDATA)) {
+    commands.push(win32.join(env.LOCALAPPDATA, "Consilium", "consilium.exe"));
+    commands.push(win32.join(env.LOCALAPPDATA, "Programs", "Consilium", "consilium.exe"));
+  }
+  if (env.ProgramFiles && win32.isAbsolute(env.ProgramFiles)) {
+    commands.push(win32.join(env.ProgramFiles, "Consilium", "consilium.exe"));
+  }
+  return [...commands, "consilium"];
+}
+
 /** Posts `text` in the conversation with the `consilium` command, which also sends it to linked computers. */
 export function postNote(dataDir, text, opts = {}) {
   const conversation = opts.conversation ?? newestConversation(dataDir);
   if (!conversation) return "there is no conversation to post in";
-  const commands = opts.commands ?? ["consilium", ...(OS === "darwin" ? ["/Applications/Consilium.app/Contents/MacOS/consilium"] : [])];
-  let failure = "the consilium command was not found";
+  const commands = opts.commands ?? notificationCommands(opts.platform, opts.env);
   for (const command of commands) {
     try {
       (opts.exec || execFileSync)(command, ["say", "-c", conversation, text], { stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, windowsHide: true });
       return null;
     } catch (err) {
-      if (err.code !== "ENOENT") failure = String(err.stderr || err.message || err).trim().split("\n")[0];
+      // A command that started may already have delivered the notice. Never send it twice.
+      if (err.code !== "ENOENT") return String(err.stderr || "").trim().split(/\r?\n/)[0] || err.code || "consilium failed";
     }
   }
-  return failure;
+  return "the consilium command was not found";
 }
 
 export function runClean(opts = {}) {
@@ -633,6 +689,14 @@ export function runClean(opts = {}) {
           (opts.removeWorktree || removeWorktree)(item.worktreeOf, item.path, opts.git || runGit);
           prune = item.worktreeOf;
         } else {
+          if (item.cargo) {
+            const { target, profile } = item.cargo;
+            const current = inspectBuild(target, profile, inspectCargoTree, opts.nowMs ?? Date.now());
+            if (!current || current.path !== item.path || current.bytes !== item.bytes) continue;
+            if (item.checkout && postUpdateOutput(item.checkout, "src-tauri/target/" + profile, opts.git, inspectCargoTree).state !== "output") continue;
+            const { buildActive, testActive } = activity(opts.customProcessList);
+            if (buildActive || testActive) continue;
+          }
           if (item.postUpdateOutput) {
             const current = postUpdateOutput(opts.customRootDir || ROOT, item.postUpdateOutput, opts.git);
             if (current.state !== "output" || current.path !== item.path || (opts.nowMs ?? Date.now()) - current.newestMtimeMs < DEFAULT_MIN_AGE_MS) continue;
@@ -688,8 +752,8 @@ Options:
   --worktrees Remove finished agent worktrees and idle worktree build caches
   --data      App-data upkeep: old session-safety snapshots, interrupted saves
   --long-run  Safe clean plus --worktrees and --data, for councils that run for days
-  --post-update  Remove this checkout's ignored build/test output idle for an hour
-                 (only combine with --dry-run)
+  --post-update  Remove ignored build/test output idle for an hour and Cargo
+                 profiles idle for a day (only combine with --dry-run)
   --report    Health report (disk, long conversations, worktrees); deletes nothing
   --if-due N  Run only when the last --if-due run was N or more days ago, or sooner when
               the disk is nearly full, and log to clean.log in the Consilium data folder
