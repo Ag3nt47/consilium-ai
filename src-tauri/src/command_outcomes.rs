@@ -248,7 +248,7 @@ mod tests {
             guard,
             || {
                 executions.set(executions.get() + 1);
-                assert!(runcmd::is_running(&f.command.id, 0));
+                assert!(runcmd::is_running(&f.conversation, &f.command.id, 0));
                 assert!(runcmd::was_started(
                     &f.receipts(),
                     &f.conversation,
@@ -264,12 +264,12 @@ mod tests {
             |outcome| {
                 persistences.set(persistences.get() + 1);
                 assert_eq!(outcome, "executed outcome");
-                assert!(runcmd::is_running(&f.command.id, 0));
+                assert!(runcmd::is_running(&f.conversation, &f.command.id, 0));
                 Err("injected result-save failure".to_owned())
             },
             || {
                 reconciliations.set(reconciliations.get() + 1);
-                assert!(!runcmd::is_running(&f.command.id, 0));
+                assert!(!runcmd::is_running(&f.conversation, &f.command.id, 0));
                 assert!(runcmd::was_started(
                     &f.receipts(),
                     &f.conversation,
@@ -280,7 +280,7 @@ mod tests {
                     &f.store,
                     &f.receipts(),
                     &f.conversation,
-                    runcmd::is_running,
+                    |id, index| runcmd::is_running(&f.conversation, id, index),
                     |text| f.save_note(text),
                 )
                 .unwrap();
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(executions.get(), 1);
         assert_eq!(persistences.get(), usize::from(!execution_fails));
         assert_eq!(reconciliations.get(), 1, "reconcile before returning");
-        assert!(!runcmd::is_running(&f.command.id, 0));
+        assert!(!runcmd::is_running(&f.conversation, &f.command.id, 0));
         assert!(runcmd::was_started(
             &f.receipts(),
             &f.conversation,

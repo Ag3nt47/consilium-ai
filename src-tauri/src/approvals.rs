@@ -96,7 +96,7 @@ pub(crate) fn items(engine: &Engine, conversation: &str, events: &[Event], now: 
     if !crate::peer_sync::is_mirror(conversation) {
         let started = engine.data.join("run-started");
         for (id, index) in autocontinue::waiting_boxes(events, 0, now, FRESH_MS) {
-            if runcmd::is_running(&id, index) || runcmd::was_started(&started, conversation, &id, index) {
+            if runcmd::is_running(conversation, &id, index) || runcmd::was_started(&started, conversation, &id, index) {
                 continue;
             }
             let Some(at) = place(&id) else { continue };

@@ -292,9 +292,10 @@ pub struct Engine {
     /// Conversations whose Auto-continue check is running now. The window's recheck and the end
     /// of a turn can both schedule one a few milliseconds apart; only one may post an approval.
     continuing: InFlight,
+    saved_deliveries: Arc<InFlight>,
     /// One delayed Auto-continue check per conversation. A true value means that the check was
     /// requested solely for Auto-run approvals and can be dropped when Auto-run is turned off.
-    rechecking: Mutex<HashMap<String, bool>>,
+    rechecking: Mutex<HashMap<String, (bool, Arc<tokio::sync::Notify>)>>,
 }
 
 /// A set of conversation ids, each held by at most one caller at a time.
@@ -371,6 +372,7 @@ impl Engine {
             #[cfg(test)]
             after_stopped_snapshot: Mutex::new(None),
             continuing: InFlight::default(),
+            saved_deliveries: Arc::new(InFlight::default()),
             rechecking: Mutex::default(),
         })
     }
@@ -1460,7 +1462,8 @@ impl Engine {
 
     /// After a turn ends, waits a little (so the human can step in), then starts another round if
     /// the task board still has open work. See `autocontinue`.
-    /// With Auto-continue off, the same call only runs the completion check.
+    /// With Auto-continue off, ordinary Auto-run approvals and the completion
+    /// check remain independent of automatic task rounds.
     pub(crate) fn schedule_auto_continue(self: &Arc<Self>, conv: &str) {
         let wait = crate::autocontinue::delay_secs(crate::auto_run::is_on(self.store.dir(), conv));
         self.schedule_auto_continue_after(conv, wait, crate::autocontinue::RECHECK_SECS, false);
@@ -1476,13 +1479,67 @@ impl Engine {
         store::valid_id(conv)
             && !self.held(conv)
             && crate::auto_run::is_on(self.store.dir(), conv)
-            && self.config.get().auto_continue
             && self.store.meta(conv).is_ok()
+    }
+
+    /// Approve only the askers. A busy turn needs a durable deferred receipt,
+    /// while an idle chat can take the turn lease before recording the decision.
+    fn process_auto_run_requests(
+        self: &Arc<Self>,
+        conv: &str,
+        busy: bool,
+    ) -> Result<bool, String> {
+        if !self.can_recheck_auto_run(conv) || crate::peer_sync::is_mirror(conv) {
+            return Ok(false);
+        }
+
+        let events = self.store.approval_events(conv)?;
+        let Some(through) = events.last().map(|event| event.seq) else {
+            return Ok(false);
+        };
+
+        // Keep the complete journal sequence for the conditional append.
+        // Only eligible local members contribute approval requests.
+        let config = self.config.regular();
+        let mut members = self.automatic_members(conv, &config.members);
+        members.retain(|id| !self.store.is_waiting(conv, id));
+        if members.is_empty() {
+            return Ok(false);
+        }
+        let local = crate::autocontinue::local_events(&events, &members);
+        let now = crate::store::now_ms();
+        let approval = if busy {
+            crate::autocontinue::deferred_auto_run_approval(&local, now)
+        } else {
+            crate::autocontinue::auto_run_approval(&local, now)
+        };
+        let Some((targets, note)) = approval else { return Ok(false) };
+        if targets.is_empty() || targets.iter().any(|id| !members.contains(id)) {
+            return Ok(false);
+        }
+        if !busy {
+            if !self.note_for_idle_auto_continue(conv, &note, targets, through)? {
+                let wait = crate::autocontinue::RECHECK_SECS;
+                self.schedule_auto_run_recheck_after(conv, wait, wait);
+            }
+            return Ok(true);
+        }
+
+        // Recheck Auto-run, Hold, switched-off targets and the journal
+        // sequence through the existing conditional persistence path.
+        let saved = self.persist_approval_if_current(
+            conv, &note, &targets, through, false, None,
+        )?;
+        if let Some(event) = saved {
+            self.schedule_saved_approval(event);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// The window owns this wake even if this process or the terminal currently owns the turn.
     pub(crate) fn schedule_auto_run_recheck(self: &Arc<Self>, conv: &str) {
-        self.schedule_auto_run_recheck_after(conv, crate::autocontinue::AUTO_RUN_DELAY_SECS, crate::autocontinue::RECHECK_SECS);
+        self.schedule_auto_run_recheck_after(conv, 0, crate::autocontinue::RECHECK_SECS);
     }
 
     fn schedule_auto_run_recheck_after(self: &Arc<Self>, conv: &str, delay: u64, retry: u64) {
@@ -1492,18 +1549,32 @@ impl Engine {
     }
 
     fn schedule_auto_continue_after(self: &Arc<Self>, conv: &str, delay: u64, retry: u64, auto_run_only: bool) {
-        {
+        let signal = {
             let mut pending = self.rechecking.lock().unwrap();
-            if let Some(existing) = pending.get_mut(conv) {
-                *existing &= auto_run_only;
+            if let Some((only, signal)) = pending.get_mut(conv) {
+                *only &= auto_run_only;
+                // An immediate approval check must interrupt an existing wait.
+                if delay == 0 {
+                    signal.notify_one();
+                }
                 return;
             }
-            pending.insert(conv.to_string(), auto_run_only);
-        }
+            let signal = Arc::new(tokio::sync::Notify::new());
+            pending.insert(conv.to_string(), (auto_run_only, signal.clone()));
+            signal
+        };
         let engine = self.clone();
         let conv = conv.to_string();
         (self.spawn)(Box::pin(async move {
-            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let signal = &signal;
+            let sleep_or_wake = |seconds| async move {
+                tokio::select! {
+                    biased;
+                    _ = signal.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(seconds)) => {},
+                }
+            };
+            sleep_or_wake(delay).await;
             loop {
                 // This or another process can release the turn lock before the delayed task that
                 // normally follows a turn fires. Keep this process's one check alive until the
@@ -1512,10 +1583,13 @@ impl Engine {
                 if engine.can_recheck_auto_run(&conv)
                     && (engine.running_here(&conv) || engine.store.turn_locked(&conv))
                 {
-                    tokio::time::sleep(Duration::from_secs(retry)).await;
+                    if let Err(error) = engine.process_auto_run_requests(&conv, true) {
+                        eprintln!("auto-run deferred approval: {error}");
+                    }
+                    sleep_or_wake(retry).await;
                     continue;
                 }
-                let auto_run_only = engine.rechecking.lock().unwrap().remove(&conv).unwrap_or(true);
+                let auto_run_only = engine.rechecking.lock().unwrap().remove(&conv).is_none_or(|(only, _)| only);
                 if engine.store.meta(&conv).is_ok() && (!auto_run_only || engine.can_recheck_auto_run(&conv)) {
                     engine.auto_continue(&conv);
                 }
@@ -1639,10 +1713,10 @@ impl Engine {
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
         let started = self.data.join("run-started");
         let pending = auto_run && crate::autocontinue::pending_boxes(&events, now, |id, i| {
-            crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(id, i)
+            crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(conv, id, i)
         });
         let decision = if auto_run {
-            crate::autocontinue::decide_with_fresh_requests(&events, &local, pending)
+            crate::autocontinue::decide_with_fresh_requests(&events, &local, pending, self.store.approval_stop_through(conv)?)
         } else {
             crate::autocontinue::decide_with(&events, &local, false, pending)
         };
@@ -1711,11 +1785,199 @@ impl Engine {
         Ok(true)
     }
 
+    // Walk backwards so only replies later than the saved receipt count.
+    // A restart can lose several delivery workers, even with Auto-run now off.
+    fn unanswered_saved_approvals<'a>(
+        events: &'a [Event],
+        members: &[String],
+    ) -> Vec<&'a Event> {
+        let mut answered = HashSet::new();
+        let mut pending = Vec::new();
+        for event in events.iter().rev() {
+            if let Some(outcome) = crate::autocontinue::approval_outcome(event) {
+                answered.insert(outcome);
+                continue;
+            }
+            let missing = |id: &String| members.contains(id)
+                && !answered.contains(&(id.as_str(), event.id.as_str()));
+            if crate::autocontinue::is_recoverable_auto_run_approval(event)
+                && event.to.iter().any(missing)
+                && crate::autocontinue::approval_requesters(event, events).into_iter().any(missing) {
+                pending.push(event);
+            }
+        }
+        pending.reverse();
+        pending
+    }
+
+    // The saved approval is the dispatch cause. Never append it again.
+    // A competing turn or changed journal leaves delivery for a later wake.
+    fn deliver_deferred_auto_run(
+        self: &Arc<Self>,
+        conv: &str,
+    ) -> Result<bool, String> {
+        if !self.can_recheck_auto_run(conv) || crate::peer_sync::is_mirror(conv) {
+            return Ok(false);
+        }
+        self.deliver_saved_approval(conv)
+    }
+
+    // Replay only a recorded approval. Never create a new
+    // approval from requests discovered during startup.
+    fn deliver_saved_approval(self: &Arc<Self>, conv: &str) -> Result<bool, String> {
+        let events = self.store.approval_events(conv)?;
+        let config = self.config.regular();
+        let members = self.automatic_members(conv, &config.members);
+        let pending = Self::unanswered_saved_approvals(&events, &members);
+        for &event in &pending {
+            if !self.try_saved_approval(event)? {
+                self.schedule_saved_approval(event.clone());
+            }
+        }
+        // A receipt waiting for CI must not prevent unrelated approvals.
+        if pending.is_empty() { return Ok(false); }
+        let ready: Vec<_> = members.iter().filter(|id| !self.store.is_waiting(conv, id)).cloned().collect();
+        Ok(ready.len() == members.len() || !Self::unanswered_saved_approvals(&events, &ready).is_empty())
+    }
+
+    // Delivery is scoped to an approval already recorded in the log.
+    // Changing Auto-run must prevent new decisions without losing this one.
+    fn schedule_saved_approval(self: &Arc<Self>, saved: Event) {
+        let engine = Arc::downgrade(self);
+        let deliveries = self.saved_deliveries.clone();
+        (self.spawn)(Box::pin(async move {
+            let key = format!("{}:{}", saved.conversation, saved.id);
+            let Some(_guard) = deliveries.enter(&key) else {
+                return;
+            };
+            let mut delay = Duration::from_millis(125);
+            loop {
+                {
+                    let Some(engine) = engine.upgrade() else {
+                        return;
+                    };
+                    match engine.try_saved_approval(&saved) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!("saved approval delivery: {error}");
+                        }
+                    }
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        }));
+    }
+
+    // true means delivered or no longer eligible. false means retry this ID.
+    fn try_saved_approval(self: &Arc<Self>, saved: &Event) -> Result<bool, String> {
+        let conv = saved.conversation.as_str();
+        if !store::valid_id(conv)
+            || self.held(conv)
+            || crate::peer_sync::is_mirror(conv)
+            || !crate::autocontinue::is_recoverable_auto_run_approval(saved)
+        {
+            return Ok(true);
+        }
+
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(conv) {
+            return Ok(false);
+        }
+        let Some(lock) = self.store.try_turn_lock(conv) else {
+            return Ok(false);
+        };
+        if self.held(conv) {
+            return Ok(true);
+        }
+        // The journal belongs to its existing turn until recovery finishes.
+        // A deferred approval must never replace that turn.
+        if let Some(pending) = self.journal.pending_checked(conv)
+            .map_err(|error| error.to_string())?
+        {
+            // Stopped turns have a separate recovery path. An unfinished
+            // ordinary turn is transient and should be retried.
+            return Ok(pending.stopped);
+        }
+
+        let events = self.store.approval_events(conv)?;
+        let through = events.last().map_or(0, |event| event.seq);
+        let Some((index, event)) = events.iter().enumerate()
+            .find(|(_, event)| event.id == saved.id)
+        else {
+            return Ok(true);
+        };
+        if event.conversation != saved.conversation
+            || event.seq != saved.seq
+            || event.text != saved.text
+            || event.to != saved.to
+            || event.trigger != saved.trigger
+            || !crate::autocontinue::is_recoverable_auto_run_approval(event)
+        {
+            return Ok(true);
+        }
+
+        let remaining: Vec<String> = crate::autocontinue::approval_requesters(event, &events[..index]).into_iter()
+            .filter(|id| !events[index + 1..].iter().any(|reply| {
+                crate::autocontinue::approval_outcome(reply) == Some((id.as_str(), event.id.as_str()))
+            }))
+            .cloned()
+            .collect();
+        if remaining.is_empty() {
+            return Ok(true);
+        }
+
+        let config = self.config.regular();
+        let members = self.automatic_members(conv, &config.members);
+        let mut targets: Vec<String> = remaining.iter()
+            .filter(|id| members.contains(*id)
+                && self.config.is_member(id)
+                && !crate::switched::is_off(self.store.dir(), conv, id))
+            .cloned()
+            .collect();
+        if self.held(conv)
+            || self.store.approval_stop_through(conv)?.is_some_and(|cutoff| saved.seq <= cutoff)
+        {
+            return Ok(true);
+        }
+        // A durable wait can begin after the receipt was saved. Deliver to
+        // ready recipients now, then retry the same ID for the rest.
+        let eligible = targets.len();
+        targets.retain(|id| !self.store.is_waiting(conv, id));
+        let complete = targets.len() == eligible;
+        if targets.is_empty() {
+            return Ok(complete);
+        }
+        if self.store.last_seq(conv) != through {
+            return Ok(false);
+        }
+
+        // The receipt is the cause, but only new appends belong to the live
+        // watcher. Rejoining later, already handled messages clears CI waits.
+        let mut pending = Pending::for_event(conv, targets, 1, event);
+        pending.after = Some(through);
+        self.begin(&mut running, pending, Arc::new(lock), through)?;
+        Ok(complete)
+    }
+
     fn auto_continue_once(self: &Arc<Self>, conv: &str) {
-        if self.running_here(conv) || self.held(conv) {
+        if self.held(conv) {
             return;
         }
-        if self.store.turn_locked(conv) {
+        // Switching a member back on releases Hold without appending a new
+        // event. Retrying the same cancelled snapshot can never admit a turn.
+        if crate::auto_run::is_on(self.store.dir(), conv) {
+            match self.store.approval_stop_through(conv) {
+                Ok(Some(cutoff)) if self.store.last_seq(conv) <= cutoff => return,
+                Err(error) => {
+                    eprintln!("auto-run cancellation check: {error}");
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.running_here(conv) || self.store.turn_locked(conv) {
             if self.can_recheck_auto_run(conv) {
                 self.schedule_auto_run_recheck(conv);
             }
@@ -1724,6 +1986,16 @@ impl Engine {
         // A claim that the mission is done is looked at before anyone is given another round.
         if self.review_mission(conv) {
             return;
+        }
+        match self.deliver_deferred_auto_run(conv) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("auto-run deferred delivery: {error}");
+                let wait = crate::autocontinue::RECHECK_SECS;
+                self.schedule_auto_run_recheck_after(conv, wait, wait);
+                return;
+            }
         }
         let config = self.config.regular();
         // An exact owner-authorized review can finish in a mirror with its own Auto-run off.
@@ -1734,6 +2006,16 @@ impl Engine {
             if self.review_local_items(conv, &events, &members, None) { return; }
         }
         if !config.auto_continue {
+            match self.process_auto_run_requests(conv, false) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("auto-run approval: {error}");
+                    let wait = crate::autocontinue::RECHECK_SECS;
+                    self.schedule_auto_run_recheck_after(conv, wait, wait);
+                    return;
+                }
+            }
             // The completion check doesn't depend on Auto-continue: it runs whenever the board
             // reaches 100%, even when no further automatic rounds will follow.
             self.audit_outside_turn(conv);
@@ -1791,6 +2073,14 @@ impl Engine {
         let events = self.store.load(conv).unwrap_or_default();
         let board = crate::tasks::load(self.store.dir(), conv);
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
+        // Read after the snapshot. A newer Stop during admission also invalidates
+        // its sequence under the append lock, even if Hold has already been released.
+        let stopped = if auto_run {
+            match self.store.approval_stop_through(conv) {
+                Ok(cutoff) => cutoff,
+                Err(error) => { eprintln!("auto-run cancellation check: {error}"); return; }
+            }
+        } else { None };
         // Review uses the actual journal, including held items from stopped local models, before
         // the usual owner/tier filter removes them. Only the invited cloud member can decide.
         if auto_run && self.review_local_items(conv, &events, &members, None) {
@@ -1808,7 +2098,7 @@ impl Engine {
         if self.completion_audit(conv, &members) {
             return;
         }
-        let eligible = crate::autocontinue::wake_with_fresh_requests(&events, &local, &members, auto_run, |agent| {
+        let eligible = crate::autocontinue::wake_with_fresh_requests(&events, &local, &members, auto_run, stopped, |agent| {
             self.store.is_waiting(conv, agent)
         });
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
@@ -1827,7 +2117,7 @@ impl Engine {
             }
         };
         let dispatch = crate::autocontinue::local_board(&dispatch, &members, &prompt::here_slug());
-        let wake = crate::autocontinue::wake_with_fresh_requests(&events, &dispatch, &members, auto_run, |agent| {
+        let wake = crate::autocontinue::wake_with_fresh_requests(&events, &dispatch, &members, auto_run, stopped, |agent| {
             self.store.is_waiting(conv, agent)
         });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
@@ -1840,7 +2130,7 @@ impl Engine {
         let started = self.data.join("run-started");
         let pending = auto_run
             && crate::autocontinue::pending_boxes(&events, crate::store::now_ms(), |id, i| {
-                crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(id, i)
+                crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(conv, id, i)
             });
         // Model quota can be empty while the overall plan is not benched.
         // Keep checking this queue so a reset or refreshed reading can resume it.
@@ -1863,7 +2153,7 @@ impl Engine {
             }
         }
         let decision = if auto_run {
-            crate::autocontinue::decide_with_fresh_requests(&decision_events, &board, pending)
+            crate::autocontinue::decide_with_fresh_requests(&decision_events, &board, pending, stopped)
         } else {
             crate::autocontinue::decide_with(&decision_events, &board, false, pending)
         };
@@ -2426,7 +2716,11 @@ impl Engine {
         // Saved first, so nothing starts while the turn ends. The turn ends even if saving fails.
         let news = crate::held::hold(self.store.dir(), id, everywhere);
         let stopping = self.stop(id);
-        Ok((news?, stopping))
+        // Signal the live turn before waiting for the append lock.
+        let cancellation = self.store.record_approval_stop(id);
+        let news = news?;
+        cancellation?;
+        Ok((news, stopping))
     }
 
     /// What the Stop button shows.
@@ -2639,6 +2933,34 @@ don't repeat changes that are already made.",
                 eprintln!("council turn resumption: {error}");
             }
         }
+
+        // Resume existing journal turns first. A saved approval can
+        // survive a restart before its own journal turn was created.
+        if let Some(conv) = only {
+            self.resume_saved_approval(conv);
+        } else {
+            let engine = Arc::downgrade(self);
+            (self.spawn)(Box::pin(async move {
+                let Some(engine) = engine.upgrade() else { return };
+                for meta in engine.store.list() {
+                    engine.resume_saved_approval(&meta.id);
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+    }
+
+    fn resume_saved_approval(self: &Arc<Self>, conv: &str) {
+        if !store::valid_id(conv)
+            || self.held(conv)
+            || crate::peer_sync::is_mirror(conv)
+            || self.store.meta(conv).is_err()
+        {
+            return;
+        }
+        if let Err(error) = self.deliver_saved_approval(conv) {
+            eprintln!("saved approval recovery: {error}");
+        }
     }
 
     fn stopped_snapshot(&self, conversation: &str) -> Result<StoppedSnapshot<'_>, String> {
@@ -2712,6 +3034,9 @@ don't repeat changes that are already made.",
             let mine = self.mine.lock().unwrap();
             self.recover_dispatches_in(pending, previous, through, &events, &stopped_receipts, &mine)
         };
+        // Stop can outlive the Hold and a crashed worker's journal entry.
+        // Include queued dispatches inherited from a predecessor above.
+        pending.prune_finished_approvals(self.store.approval_stop_through(&conversation)?, &events);
         if recovered {
             let _ = crate::waiting::clear_conversation(self.store.dir(), &conversation);
         }
@@ -2901,7 +3226,8 @@ don't repeat changes that are already made.",
     /// before appending one, so another process cannot accept the same request or strand it
     /// behind a turn that starts between the idle probe and the note.
     fn note_for_idle_auto_continue(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, through: u64) -> Result<bool, String> {
-        self.admit_idle_approval(conversation, text, targets, through, false, None)
+        let text = crate::autocontinue::mark_idle_approval(text);
+        self.admit_idle_approval(conversation, &text, targets, through, false, None)
     }
 
     /// The authenticated owner authorized only exact ordinary requests in this mirror. It does
@@ -2909,7 +3235,7 @@ don't repeat changes that are already made.",
     pub(crate) fn approve_peer_requests(self: &Arc<Self>, conversation: &str, references: &[(String, usize)]) {
         let Some(_guard) = self.continuing.enter(conversation) else { return };
         if self.busy(conversation) || self.held(conversation) { return; }
-        let Ok(events) = self.store.load(conversation) else { return };
+        let Ok(events) = self.store.approval_events(conversation) else { return };
         let mut members = self.automatic_members(conversation, &self.config.get().members);
         members.retain(|id| !self.store.is_waiting(conversation, id) && !agents::is_local_id(id));
         let Some((note, targets)) = crate::autocontinue::delegated_approval(&events, references, &members) else { return };
@@ -2925,16 +3251,65 @@ don't repeat changes that are already made.",
             return Ok(false);
         }
         let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(false) };
+        let Some(event) = self.persist_approval_if_current(
+            conversation, text, &targets, through, peer_owner, review,
+        )? else {
+            return Ok(false);
+        };
+        if let Err(error) = self.begin(
+            &mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq,
+        ) {
+            // The decision is durable. Retry only its delivery, even if the
+            // person turns Auto-run off while the journal is unavailable.
+            if crate::autocontinue::is_recoverable_auto_run_approval(&event) {
+                self.schedule_saved_approval(event);
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Save against the exact event snapshot used for the approval decision.
+    /// The caller owns delivery of the saved event.
+    fn persist_approval_if_current(
+        self: &Arc<Self>,
+        conversation: &str,
+        text: &str,
+        targets: &[String],
+        through: u64,
+        peer_owner: bool,
+        review: Option<&crate::cloud_review::Item>,
+    ) -> Result<Option<Event>, String> {
         if self.store.last_seq(conversation) != through
             || (!peer_owner && !review.map_or_else(|| self.can_recheck_auto_run(conversation), |item| self.can_review_item(conversation, item)))
             || targets.iter().any(|id| crate::switched::is_off(self.store.dir(), conversation, id))
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let event = self.store.append(conversation, council::CONSILIUM, "system", targets.clone(), text)?;
+        let Some(event) = self.store.append_system_if_unchanged(
+            conversation, council::CONSILIUM, targets.to_vec(), text, through,
+            // The switch and CI waits can change without a journal append
+            // while another process holds the append lock.
+            || {
+                // The owner can authorize a decision with the mirror's Auto-run off.
+                // Recipient eligibility still belongs to this computer at append time.
+                let authorized = if peer_owner {
+                    targets.iter().all(|id| !agents::is_local_id(id))
+                        && self.automatic_members(conversation, targets).len() == targets.len()
+                } else {
+                    // Review grants were checked above. Their metadata lookup can
+                    // itself take the append lock during conversation recovery.
+                    review.is_some() || crate::auto_run::is_on(self.store.dir(), conversation)
+                };
+                authorized && targets.iter().all(|id| self.config.is_member(id)
+                    && !crate::switched::is_off(self.store.dir(), conversation, id)
+                    && !self.store.is_waiting(conversation, id))
+            },
+        )? else {
+            return Ok(None);
+        };
         self.ui.event(&event);
-        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &event), Arc::new(lock), event.seq)?;
-        Ok(true)
+        Ok(Some(event))
     }
 
     /// The AIs switched off in this conversation with the Stop button in their council box.
@@ -3291,6 +3666,7 @@ impl RealHost {
             let local_events = crate::autocontinue::local_events(events, &candidates);
             let eligible = crate::autocontinue::wake_with_fresh_requests(&local_events, &local, &candidates,
                 crate::auto_run::is_on(self.store.dir(), &self.conversation),
+                self.store.approval_stop_through(&self.conversation).unwrap_or(Some(u64::MAX)),
                 |id| self.store.is_waiting(&self.conversation, id));
             let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
             let capacity = if local_priority.is_empty() {
@@ -9010,6 +9386,341 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn idle_auto_run_without_auto_continue_answers_only_the_ordinary_asker_once() {
+        let dir = std::env::temp_dir().join(format!("consilium-idle-approval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"),
+            r#"{"members":["claude","gpt"],"auto_continue":false}"#).unwrap();
+        let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        let conv = app.store.create("idle approval only").unwrap().id;
+        save_board(&app, &conv, "gpt", crate::tasks::Status::Doing);
+        let ask = app.store.append(&conv, "claude", "message", vec![],
+            "REQUEST: Continue this step?\nREQUEST: [HUMAN_ONLY] Publish the build?").unwrap();
+        let manual = app.store.append(&conv, "gpt", "message", vec![],
+            "REQUEST: Install jq? INSTALL_COMMAND_JSON: \"pip3 install jq==1.0\"").unwrap();
+
+        // The last turn ended before the GUI checked for ordinary requests.
+        app.auto_continue(&conv);
+        assert_eq!(app.store.last_seq(&conv), manual.seq, "Auto-run is still off");
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        app.auto_continue(&conv);
+        until_idle(&[&app], &conv).await;
+        app.auto_continue(&conv);
+        assert!(!app.busy(&conv), "no automatic task round or duplicate approval");
+        let events = app.store.load(&conv).unwrap();
+        let receipts: Vec<_> = events.iter().filter_map(crate::autocontinue::approval_refs).collect();
+        assert_eq!(receipts, vec![vec![(ask.id, 0)]]);
+        let saved = events.iter().find(|e| crate::autocontinue::approval_refs(e).is_some()).unwrap();
+        assert_eq!(saved.to, ["claude"]);
+        let replies: Vec<_> = events.iter().filter(|e| e.seq > manual.seq && e.kind == "message").collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].sender, "claude");
+        assert_eq!(replies[0].trigger.as_deref(), Some(saved.id.as_str()));
+        assert_eq!(crate::autocontinue::waiting_requests(&events, 0).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn idle_approval_survives_journal_failure_without_replaying_other_task_owners() {
+        let dir = std::env::temp_dir().join(format!("consilium-idle-restart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["claude","gpt"],"auto_continue":true}"#).unwrap();
+        // Discard the first process's retry worker to simulate interruption.
+        let first = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(drop)).unwrap()
+            .with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let conv = first.store.create("idle approval restart").unwrap().id;
+        crate::auto_run::set(first.store.dir(), &conv, true).unwrap();
+        let ask = first.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+        let (mut recipients, note) = crate::autocontinue::auto_run_approval(
+            std::slice::from_ref(&ask), store::now_ms(),
+        ).unwrap();
+        recipients.push("gpt".into()); // unrelated task owner in the same automatic round
+        let turns = dir.join("turns.json");
+        std::fs::create_dir(&turns).unwrap();
+        assert!(first.note_for_idle_auto_continue(&conv, &note, recipients, ask.seq).is_err());
+        assert!(!first.busy(&conv));
+        let saved = first.store.load(&conv).unwrap().into_iter()
+            .find(crate::autocontinue::is_recoverable_auto_run_approval).unwrap();
+        crate::auto_run::set(first.store.dir(), &conv, false).unwrap();
+        drop(first);
+        std::fs::remove_dir(turns).unwrap();
+
+        let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        app.resume_interrupted(Some(&conv));
+        until_idle(&[&app], &conv).await;
+        app.resume_interrupted(Some(&conv));
+        assert!(!app.busy(&conv));
+        let log = app.store.load(&conv).unwrap();
+        assert_eq!(log.iter().filter_map(crate::autocontinue::approval_refs).count(), 1);
+        let replies: Vec<_> = log.iter().filter(|e| e.kind == "message" && e.seq > saved.seq)
+            .map(|e| (e.sender.as_str(), e.trigger.as_deref())).collect();
+        assert_eq!(replies, [("claude", Some(saved.id.as_str()))]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn saved_approval_watch_starts_after_completed_external_messages_and_preserves_ci_waits() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("approval watcher").unwrap().id;
+        let request = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+        let (targets, note) = crate::autocontinue::deferred_auto_run_approval(&[request], store::now_ms()).unwrap();
+        let saved = app.store.append(&conv, council::CONSILIUM, "system", targets, &note).unwrap();
+        let later = term.store.append(&conv, "human", "message", vec!["gpt".into()], "Check CI").unwrap();
+        let done = term.store.append_answer_with_trigger(&conv, "gpt", vec![], "Checked", None, vec![],
+            Some(later.id.clone())).unwrap();
+        crate::waiting::set_ci(app.store.dir(), &conv, "gpt", "abc1234").unwrap();
+        assert!(app.try_saved_approval(&saved).unwrap());
+        let cursor = *app.running.lock().unwrap()[&conv].cursor.lock().unwrap();
+        assert_eq!(cursor, done.seq);
+        assert!(app.sent_elsewhere(&conv, cursor).0.is_empty());
+        until_idle(&[&app, &term], &conv).await;
+        let log = app.store.load(&conv).unwrap();
+        assert!(app.store.is_waiting(&conv, "gpt"));
+        assert_eq!(log.iter().filter(|e| e.trigger.as_ref() == Some(&later.id)).count(), 1);
+        assert_eq!(log.iter().filter(|e| e.trigger.as_ref() == Some(&saved.id)).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn saved_approval_finishes_on_invalid_and_valid_ci_waits_even_after_restart() {
+        struct WaitHost;
+        impl council::Host for WaitHost {
+            fn ask(&self, agent: &'static Agent, _: u32, _: u32, _: Vec<Event>, _: CancellationToken) -> council::Reply {
+                let text = if agent.id == "claude" { "WAIT: ci abc1234" } else { "WAIT: ci invalid" };
+                Box::pin(async move { Ok(council::CompletedReply::from(AgentReply {
+                    text: text.into(), usage: None, model: None,
+                })) })
+            }
+            fn event(&self, _: &Event) {}
+            fn thinking(&self, _: Vec<String>, _: u32) {}
+            fn installed(&self, _: &'static Agent) -> bool { true }
+            fn remember(&self, _: &'static Agent, _: &str) -> Option<String> { None }
+        }
+        let (app, term, dir) = pair_with_test_host(Arc::new(WaitHost));
+        let conv = app.store.create("terminal approval outcomes").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        for agent in ["claude", "gpt"] {
+            app.store.append(&conv, agent, "message", vec![], "REQUEST: Continue?").unwrap();
+        }
+        let (targets, note) = crate::autocontinue::deferred_auto_run_approval(
+            &app.store.load(&conv).unwrap(), store::now_ms(),
+        ).unwrap();
+        let saved = app.store.append(&conv, council::CONSILIUM, "system", targets, &note).unwrap();
+        assert!(app.try_saved_approval(&saved).unwrap());
+        until_idle(&[&app, &term], &conv).await;
+        let log = app.store.load(&conv).unwrap();
+        for (agent, kind) in [("claude", "seen"), ("gpt", "error")] {
+            assert_eq!(log.iter().filter(|e| e.sender == agent && e.kind == kind
+                && e.trigger.as_ref() == Some(&saved.id)).count(), 1);
+        }
+        assert!(app.store.is_waiting(&conv, "claude"));
+        crate::waiting::clear_agents(app.store.dir(), &conv, &["claude".into()]).unwrap();
+        assert!(app.try_saved_approval(&saved).unwrap());
+        app.auto_continue(&conv);
+        assert!(!app.busy(&conv), "a completed delivery cannot start another automatic turn");
+
+        // Crash on either side of the journal update that removes a finished dispatch.
+        for cleared in [false, true] {
+            let pending = Pending::for_event(&conv, saved.to.clone(), 1, &saved);
+            app.journal.begin_scoped(pending.clone(), None, None).unwrap();
+            if cleared {
+                app.journal.dispatches(&conv, &pending.turn, &Default::default()).unwrap();
+            }
+            term.resume_interrupted(Some(&conv));
+            assert!(!term.busy(&conv));
+            assert!(term.journal.pending(&conv).is_none());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn auto_run_stop_release_unrelated_event_and_restart_exclude_old_requests() {
+        for mode in ["busy", "idle", "round", "delegated"] {
+            let dir = std::env::temp_dir().join(format!("consilium-stop-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("council.json"), serde_json::json!({
+                "members":["claude","gpt"], "auto_continue": mode == "round",
+            }).to_string()).unwrap();
+            // Drop scheduled workers to interrupt between decision and delivery.
+            let first = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(drop)).unwrap()
+                .with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+            let conv = first.store.create("Stop then unrelated update").unwrap().id;
+            crate::auto_run::set(first.store.dir(), &conv, mode != "delegated").unwrap();
+            let old = first.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            first.stop_by_person(&conv).unwrap();
+            first.let_go(&conv);
+            let update = first.store.append(&conv, "gpt", "message", vec![], "Unrelated update").unwrap();
+            match mode {
+                "busy" => { first.process_auto_run_requests(&conv, true).unwrap(); }
+                "delegated" => first.approve_peer_requests(&conv, &[(old.id.clone(), 0)]),
+                _ => first.auto_continue(&conv),
+            }
+            drop(first);
+            let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+            app.resume_interrupted(Some(&conv));
+            until_idle(&[&app], &conv).await;
+            assert_eq!(app.store.last_seq(&conv), update.seq, "{mode} must not approve or wake the old requester");
+            let fresh = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            if mode == "delegated" {
+                app.approve_peer_requests(&conv, &[(old.id, 0), (fresh.id.clone(), 0)]);
+            } else {
+                app.auto_continue(&conv);
+            }
+            until_idle(&[&app], &conv).await;
+            let log = app.store.load(&conv).unwrap();
+            assert_eq!(log.iter().filter_map(crate::autocontinue::approval_refs).collect::<Vec<_>>(),
+                [vec![(fresh.id, 0)]], "{mode} should approve only the new occurrence");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_approval_after_stop_cannot_replay_an_earlier_request() {
+        for (journaled, mixed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = std::env::temp_dir().join(format!("consilium-old-receipt-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("council.json"), r#"{"members":["claude","gpt"],"auto_continue":false}"#).unwrap();
+            let open = || manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+            let app = open();
+            let conv = app.store.create("old approval").unwrap().id;
+            let old = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            app.stop_by_person(&conv).unwrap();
+            app.let_go(&conv);
+            app.store.append(&conv, "gpt", "message", vec![], "Unrelated update").unwrap();
+            // Reproduce a receipt left by an older build after the unrelated append.
+            let mut requests = vec![old];
+            if mixed {
+                requests.push(app.store.append(&conv, "claude", "message", vec![], "REQUEST: New step?").unwrap());
+            }
+            let (targets, note) = crate::autocontinue::deferred_auto_run_approval(&requests, store::now_ms()).unwrap();
+            let saved = app.store.append(&conv, council::CONSILIUM, "system", targets, &note).unwrap();
+            if journaled {
+                app.journal.begin_scoped(Pending::for_event(&conv, saved.to.clone(), 1, &saved), None, None).unwrap();
+            }
+            drop(app);
+            let restarted = open();
+            restarted.resume_interrupted(Some(&conv));
+            assert!(!restarted.busy(&conv));
+            assert!(restarted.journal.pending_checked(&conv).unwrap().is_none());
+            assert!(restarted.try_saved_approval(&saved).unwrap());
+            assert!(!restarted.busy(&conv), "a delayed worker cannot deliver a cancelled request");
+            assert!(!restarted.store.load(&conv).unwrap().iter().any(|e| e.trigger.as_ref() == Some(&saved.id)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_peer_approval_rechecks_recipient_at_append() {
+        for change in ["wait", "off", "removed", "exhausted"] {
+            let (app, other, dir) = pair(1);
+            let conv = app.store.create("delegated recipient race").unwrap().id;
+            let ask = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            let id = conv.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let current = Arc::clone(&app);
+            app.store.before_append_lock_for_test(move || {
+                match change {
+                    "wait" => { crate::waiting::set_ci(other.store.dir(), &id, "claude", "abc1234").unwrap(); }
+                    "off" => { crate::switched::set(other.store.dir(), &id, "claude", false).unwrap(); }
+                    "exhausted" => { current.bench.bench("claude", store::now_ms() + 60_000, true); }
+                    _ => { other.config.set_member("claude", false).unwrap(); }
+                }
+                tx.send(()).unwrap();
+            });
+            app.approve_peer_requests(&conv, &[(ask.id, 0)]);
+            rx.try_recv().expect("eligibility changed at append");
+            assert_eq!(app.store.last_seq(&conv), ask.seq, "{change} must leave the request pending");
+            assert!(!app.busy(&conv));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_run_stop_release_without_a_new_event_does_not_reschedule_a_cancelled_decision() {
+        let (app, _, dir) = pair(1);
+        let conv = app.store.create("cancelled approval").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        let ask = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+        app.stop_by_person(&conv).unwrap();
+        app.let_go(&conv);
+        app.auto_continue(&conv);
+        assert!(!app.rechecking.lock().unwrap().contains_key(&conv));
+        assert_eq!(app.store.last_seq(&conv), ask.seq);
+        assert!(!app.busy(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn auto_run_rechecks_authority_and_ci_wait_under_the_append_lock() {
+        let (app, other, dir) = pair(1);
+        for disable in [true, false] {
+            let conv = app.store.create("approval admission").unwrap().id;
+            crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+            let ask = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            let id = conv.clone();
+            let other = other.clone();
+            app.store.before_append_lock_for_test(move || {
+                if disable {
+                    crate::auto_run::set(other.store.dir(), &id, false).unwrap();
+                } else {
+                    crate::waiting::set_ci(other.store.dir(), &id, "claude", "abc1234").unwrap();
+                }
+            });
+            assert!(!app.process_auto_run_requests(&conv, true).unwrap());
+            assert_eq!(app.store.last_seq(&conv), ask.seq);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn busy_auto_run_does_not_consume_a_durable_waiters_request() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("waiting approval").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue this step?").unwrap();
+        crate::waiting::set_ci(app.store.dir(), &conv, "claude", "abc1234").unwrap();
+        let lock = term.store.try_turn_lock(&conv).unwrap();
+        app.process_auto_run_requests(&conv, true).unwrap();
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(crate::autocontinue::waiting_requests(&events, 0).len(), 1);
+        assert!(app.store.is_waiting(&conv, "claude"));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn saved_approval_delivers_ready_recipients_and_retries_only_the_waiter() {
+        let dir = std::env::temp_dir().join(format!("consilium-approval-wait-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"),
+            r#"{"members":["claude","gpt"],"auto_continue":false}"#).unwrap();
+        let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+        let conv = app.store.create("wait after approval").unwrap().id;
+        for sender in ["claude", "gpt"] {
+            app.store.append(&conv, sender, "message", vec![], "REQUEST: Continue?").unwrap();
+        }
+        let (targets, note) = crate::autocontinue::deferred_auto_run_approval(
+            &app.store.load(&conv).unwrap(), store::now_ms(),
+        ).unwrap();
+        let saved = app.store.append(&conv, council::CONSILIUM, "system", targets, &note).unwrap();
+        crate::waiting::set_ci(app.store.dir(), &conv, "claude", "abc1234").unwrap();
+        let replies = || app.store.load(&conv).unwrap().into_iter()
+            .filter(|e| e.trigger.as_deref() == Some(saved.id.as_str()) && e.kind == "message")
+            .map(|e| e.sender).collect::<Vec<_>>();
+        assert!(!app.try_saved_approval(&saved).unwrap(), "one recipient still needs delivery");
+        until_idle(&[&app], &conv).await;
+        assert_eq!(replies(), ["gpt"]);
+        assert!(!app.try_saved_approval(&saved).unwrap());
+        assert!(!app.busy(&conv));
+        crate::waiting::clear_agents(app.store.dir(), &conv, &["claude".into()]).unwrap();
+        assert!(app.try_saved_approval(&saved).unwrap());
+        until_idle(&[&app], &conv).await;
+        assert!(app.try_saved_approval(&saved).unwrap());
+        assert_eq!(replies(), ["gpt", "claude"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn auto_run_request_without_a_task_resumes_its_asker_once() {
         let (app, term, dir) = pair(1);
@@ -9055,12 +9766,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn gui_auto_run_recheck_survives_a_foreign_turn_and_approves_once() {
+        check_auto_run_during_foreign_turn(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_run_approves_during_a_foreign_turn_with_auto_continue_off() {
+        check_auto_run_during_foreign_turn(false).await;
+    }
+
+    async fn check_auto_run_during_foreign_turn(auto_continue: bool) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = std::env::temp_dir().join(format!("consilium-approval-wake-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"),
-            r#"{"members":["claude","gpt"],"auto_continue":true}"#).unwrap();
+            serde_json::json!({"members":["claude","gpt"],"auto_continue":auto_continue}).to_string()).unwrap();
         let spawned = Arc::new(AtomicUsize::new(0));
         let count = spawned.clone();
         let scheduled = Arc::new(Mutex::new(None));
@@ -9088,14 +9808,27 @@ mod tests {
         app.schedule_auto_run_recheck_after(&conv, 0, 1);
         app.schedule_auto_run_recheck(&conv);
         app.schedule_auto_run_recheck(&conv);
+        // Count timer submissions before polling the wake. Saving an approval
+        // also spawns an independent delivery worker for that receipt.
+        assert_eq!(spawned.load(Ordering::SeqCst), 1, "duplicate wake-ups share one GUI timer");
         let mut wake = scheduled.lock().unwrap().take().expect("GUI owns the scheduled wake");
         assert!(tokio::time::timeout(Duration::from_millis(100), &mut wake).await.is_err(),
             "the actual GUI task must keep waiting for the foreign lease");
-        assert_eq!(spawned.load(Ordering::SeqCst), 1, "duplicate wake-ups share one GUI timer");
         assert!(app.rechecking.lock().unwrap().contains_key(&conv), "timer survives the foreign lease");
-        assert_eq!(app.store.last_seq(&conv), manual.seq, "no approval is posted before turn admission");
+        let before_release = app.store.load(&conv).unwrap();
+        let saved: Vec<_> = before_release.iter().filter(|event|
+            event.sender == council::CONSILIUM
+            && event.text.lines().any(|line| line == "Approved: continue this work?")
+        ).collect();
+        assert_eq!(saved.len(), 1, "save the eligible approval while another turn owns the lease");
+        assert!(saved[0].text.contains(&ordinary.id));
+        assert!(!saved[0].text.contains(human_only));
+        assert!(!before_release.iter().any(|event| event.kind == "message"
+            && event.sender == "claude" && event.seq > manual.seq),
+            "the follow-up must respect the existing turn lease");
         drop(external_lock);
-        tokio::spawn(wake);
+        tokio::time::timeout(Duration::from_secs(10), wake).await
+            .expect("the GUI timer must finish after the foreign lease is released");
 
         let started = std::time::Instant::now();
         loop {
@@ -9120,8 +9853,422 @@ mod tests {
         // The council also appends a Claude `seen` receipt before asking its provider.
         // Count actual replies, so the fixture still fails if the provider runs twice.
         assert_eq!(events.iter().filter(|event| event.kind == "message" && event.sender == "claude" && event.seq > manual.seq).count(), 1);
+        let reply = events.iter().find(|event| {
+            event.kind == "message" && event.sender == "claude" && event.seq > manual.seq
+        }).unwrap();
+        assert_eq!(reply.trigger.as_deref(), Some(saved[0].id.as_str()),
+            "the follow-up must reference the approval saved during the foreign turn");
         assert_eq!(crate::prompt::open_requests(&events, store::now_ms(), crate::prompt::STALE_REQUEST_MS)
             .into_iter().map(|(_, text)| text).collect::<Vec<_>>(), vec![human_only.to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_approval_recovers_on_cli_restart_with_auto_run_off() {
+        check_saved_approval_restart(|app, conv, _, _| {
+            app.resume_interrupted(Some(conv));
+            app.resume_interrupted(Some(conv));
+        });
+    }
+
+    #[tokio::test]
+    async fn saved_approvals_restart_skips_stopped_turn_and_delivers_each_later_receipt_once() {
+        let dir = std::env::temp_dir().join(format!("consilium-multi-approval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"),
+            r#"{"members":["claude","gpt"],"auto_continue":false}"#).unwrap();
+        let open = || Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(|task| {
+            tokio::spawn(task);
+        })).unwrap().with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let app = open();
+        let conv = app.store.create("restart after Stop").unwrap().id;
+        let save = |sender: &str, text: &str| {
+            let request = app.store.append(
+                &conv, sender, "message", vec![], &format!("REQUEST: {text}"),
+            ).unwrap();
+            let (targets, note) = crate::autocontinue::deferred_auto_run_approval(
+                &[request], store::now_ms(),
+            ).unwrap();
+            app.store.append(&conv, council::CONSILIUM, "system", targets, &note).unwrap()
+        };
+        let stopped = save("claude", "Old step?");
+        app.journal.begin_scoped(
+            Pending::for_event(&conv, stopped.to.clone(), 1, &stopped), None, None,
+        ).unwrap();
+        app.stop_by_person(&conv).unwrap();
+        app.let_go(&conv);
+        let first = save("gpt", "First new step?");
+        let second = save("claude", "Second new step?");
+        drop(app);
+
+        let restarted = open();
+        assert!(!crate::auto_run::is_on(restarted.store.dir(), &conv));
+        restarted.resume_interrupted(Some(&conv));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let log = restarted.store.load(&conv).unwrap();
+                if !restarted.busy(&conv) && restarted.journal.pending_checked(&conv).unwrap().is_none()
+                    && log.iter().any(|event| event.kind == "message"
+                        && event.trigger.as_deref() == Some(second.id.as_str()))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("restart stranded a saved approval");
+        restarted.resume_interrupted(Some(&conv));
+        assert!(!restarted.busy(&conv));
+        assert!(restarted.journal.pending_checked(&conv).unwrap().is_none());
+        let log = restarted.store.load(&conv).unwrap();
+        let replies: Vec<_> = log.iter()
+            .filter(|event| event.kind == "message" && event.trigger.is_some())
+            .map(|event| (event.sender.as_str(), event.trigger.as_deref()))
+            .collect();
+        assert_eq!(replies, vec![
+            ("gpt", Some(first.id.as_str())), ("claude", Some(second.id.as_str())),
+        ]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_approval_recovers_on_gui_restart_with_auto_run_off() {
+        check_saved_approval_restart(|app, _, _, _| {
+            app.resume_interrupted(None);
+            app.resume_interrupted(None);
+        });
+    }
+
+    #[test]
+    fn saved_approval_preserves_unrelated_unfinished_journal_turn() {
+        check_saved_approval_restart(|app, conv, saved, later| {
+            let unrelated = super::Pending::for_event(
+                conv, vec!["gpt".into()], 1, later,
+            );
+            app.journal.begin_scoped(unrelated, None, None).unwrap();
+            let before = app.journal.pending(conv).unwrap();
+            let snapshot = serde_json::to_value(&before).unwrap();
+
+            assert!(!app.try_saved_approval(saved).unwrap(),
+                "an unfinished journal turn must defer approval delivery");
+            let after = app.journal.pending(conv).unwrap();
+            assert_eq!(serde_json::to_value(&after).unwrap(), snapshot,
+                "approval recovery changed an unrelated saved turn");
+            assert!(!app.running.lock().unwrap().contains_key(conv));
+
+            app.journal.finish(conv, &before.turn);
+            assert!(app.journal.pending(conv).is_none());
+            assert!(app.try_saved_approval(saved).unwrap());
+        });
+    }
+
+    fn check_saved_approval_restart(
+        dispatch: impl FnOnce(&Arc<Engine>, &str, &super::Event, &super::Event),
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-approval-restart-{}", uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"),
+            serde_json::json!({
+                "members":["claude","gpt"],
+                "auto_continue":false
+            }).to_string()).unwrap();
+
+        let runtime = || tokio::runtime::Builder::new_current_thread()
+            .enable_all().build().unwrap();
+        struct ApprovalEcho {
+            calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        }
+
+        impl council::Host for ApprovalEcho {
+            fn ask(
+                &self, agent: &'static Agent, answer: u32, rounds: u32,
+                events: Vec<Event>, cancel: CancellationToken,
+            ) -> council::Reply {
+                let conversation = events.last()
+                    .map(|event| event.conversation.clone())
+                    .unwrap_or_default();
+                self.calls.lock().unwrap().push((
+                    conversation, agent.id.to_owned(),
+                ));
+                <Echo as council::Host>::ask(
+                    &Echo { delay: 1 }, agent, answer, rounds, events, cancel,
+                )
+            }
+
+            fn event(&self, _event: &Event) {}
+            fn thinking(&self, _agents: Vec<String>, _round: u32) {}
+            fn installed(&self, _agent: &'static Agent) -> bool { true }
+            fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> {
+                None
+            }
+        }
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        type RestartTasks = std::sync::mpsc::Sender<tokio::task::JoinHandle<()>>;
+        let open = |submitted: Option<RestartTasks>| {
+            let calls = calls.clone();
+            Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(move |task| {
+                let handle = tokio::spawn(task);
+                if let Some(sender) = &submitted {
+                    sender.send(handle).expect("restart task receiver dropped");
+                }
+            })).unwrap().with_host(Box::new(move |_, _| {
+                Arc::new(ApprovalEcho { calls: calls.clone() })
+            })))
+        };
+
+        let first = runtime();
+        let (conv, saved, external_lock, previous) = first.block_on(async {
+            let app = open(None);
+            let term = Arc::new(Engine::open(
+                &dir, Arc::new(Quiet), Box::new(|_| {})
+            ).unwrap());
+            let conv = app.store.create("restart after approval").unwrap().id;
+            crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+            let request = app.store.append(&conv, "claude", "message", vec![],
+                "REQUEST: Continue the saved step?").unwrap();
+            let external_lock = term.store.try_turn_lock(&conv).unwrap();
+
+            app.schedule_auto_run_recheck_after(&conv, 0, 1);
+            let saved = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(receipt) = app.store.load(&conv).unwrap().into_iter()
+                        .find(crate::autocontinue::is_recoverable_auto_run_approval)
+                    {
+                        break receipt;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("approval was not saved before restart");
+
+            assert_eq!(crate::autocontinue::approval_refs(&saved), Some(vec![(request.id.clone(), 0usize)]));
+            crate::auto_run::set(app.store.dir(), &conv, false).unwrap();
+            assert!(app.journal.pending(&conv).is_none());
+            (conv, saved, external_lock, Arc::downgrade(&app))
+        });
+
+        // Destroy the original scheduler while dispatch is still impossible.
+        drop(first);
+        assert!(previous.upgrade().is_none(), "original engine survived restart");
+        assert!(calls.lock().unwrap().is_empty(),
+            "approval reached a host before the foreign lock was released");
+        drop(external_lock);
+
+        runtime().block_on(async {
+            let (submitted, scheduled) = std::sync::mpsc::channel();
+            let app = open(Some(submitted));
+            assert!(!crate::auto_run::is_on(app.store.dir(), &conv));
+            assert!(app.journal.pending(&conv).is_none());
+
+            let later = "Approve a separate later step?";
+            let later_request = app.store.append(
+                &conv, "gpt", "message", vec![], &format!("REQUEST: {later}"),
+            ).unwrap();
+
+            dispatch(&app, &conv, &saved, &later_request);
+
+            let assert_recovered = || {
+                assert!(!app.busy(&conv), "restart left the conversation busy");
+                assert!(app.journal.pending_checked(&conv).expect("restart journal read failed").is_none(),
+                    "restart left an unfinished journal turn");
+
+                assert_eq!(
+                    calls.lock().unwrap().as_slice(),
+                    &[(conv.clone(), "claude".to_owned())],
+                    "restart must invoke exactly the approved conversation and agent once",
+                );
+
+                let events = app.store.load(&conv).unwrap();
+                assert_eq!(events.iter().filter(|event|
+                    crate::autocontinue::is_recoverable_auto_run_approval(event)
+                ).count(), 1);
+                assert_eq!(events.iter().filter(|event|
+                    event.kind == "message" && event.sender == "claude"
+                        && event.trigger.as_deref() == Some(saved.id.as_str())
+                ).count(), 1);
+                assert!(crate::prompt::open_requests(
+                    &events, store::now_ms(), crate::prompt::STALE_REQUEST_MS
+                ).into_iter().any(|(_, text)| text == later));
+                assert!(!crate::auto_run::is_on(app.store.dir(), &conv));
+            };
+
+            // A completed turn schedules a delayed continuation even with
+            // Auto-run off. Wake that check only after recovery has succeeded.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let check = app.rechecking.lock().unwrap()
+                        .get(&conv).cloned();
+
+                    if let Some((false, signal)) = check {
+                        if !app.busy(&conv)
+                            && app.journal.pending_checked(&conv)
+                                .expect("restart journal read failed").is_none()
+                            && app.store.load(&conv).unwrap().iter().any(|event|
+                                event.kind == "message"
+                                    && event.sender == "claude"
+                                    && event.trigger.as_deref() == Some(saved.id.as_str())
+                            )
+                        {
+                            assert_recovered();
+                            signal.notify_one();
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+
+                // Include work submitted by either restart scan and any
+                // additional work submitted while a parent is being joined.
+                let mut joined = 0usize;
+                while let Ok(handle) = scheduled.try_recv() {
+                    handle.await.expect("restart task panicked or was cancelled");
+                    joined += 1;
+                }
+                assert!(joined > 0, "restart scheduled no recovery work");
+            }).await.expect("restart recovery or continuation did not finish");
+
+            assert!(!app.rechecking.lock().unwrap().contains_key(&conv),
+                "restart left a continuation registered");
+            assert_recovered();
+        });
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn saved_approval_survives_auto_run_disable() {
+        let dir = std::env::temp_dir().join(format!(
+            "consilium-approval-disable-{}", uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"),
+            serde_json::json!({
+                "members":["claude","gpt"],
+                "auto_continue":false
+            }).to_string()).unwrap();
+
+        let app = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(|task| {
+            tokio::spawn(task);
+        })).unwrap().with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let term = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap());
+        let conv = app.store.create("disable after approval").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        let request = app.store.append(&conv, "claude", "message", vec![],
+            "REQUEST: Continue the first step?").unwrap();
+        let external_lock = term.store.try_turn_lock(&conv).unwrap();
+
+        app.schedule_auto_run_recheck_after(&conv, 0, 1);
+        let saved = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(receipt) = app.store.load(&conv).unwrap().into_iter()
+                    .find(crate::autocontinue::is_recoverable_auto_run_approval)
+                {
+                    break receipt;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("approval was not saved during the foreign turn");
+        assert!(saved.text.contains(&request.id));
+
+        crate::auto_run::set(app.store.dir(), &conv, false).unwrap();
+        let later = "Approve a separate second step?";
+        let later_request = app.store.append(&conv, "gpt", "message", vec![],
+            &format!("REQUEST: {later}")).unwrap();
+        assert!(later_request.seq > saved.seq);
+        drop(external_lock);
+
+        // The existing wake must deliver without another manual kick.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = app.store.load(&conv).unwrap();
+                if events.iter().any(|event| {
+                    event.kind == "message" && event.sender == "claude"
+                        && event.trigger.as_deref() == Some(saved.id.as_str())
+                }) && !app.busy(&conv) && app.journal.pending(&conv).is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("disabling Auto-run stranded the saved approval");
+
+        app.auto_continue(&conv);
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(events.iter().filter(|event|
+            crate::autocontinue::is_recoverable_auto_run_approval(event)
+        ).count(), 1);
+        assert_eq!(events.iter().filter(|event|
+            event.kind == "message" && event.sender == "claude"
+                && event.trigger.as_deref() == Some(saved.id.as_str())
+        ).count(), 1);
+        assert!(crate::prompt::open_requests(
+            &events, store::now_ms(), crate::prompt::STALE_REQUEST_MS
+        ).into_iter().any(|(_, text)| text == later));
+        assert!(!crate::auto_run::is_on(app.store.dir(), &conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_run_stop_and_release_before_append_rejects_stale_approval() {
+        let (app, other, dir) = pair(1);
+        let conv = app.store.create("approval stop-release race").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        let request = app.store.append(
+            &conv, "claude", "message", vec![], "REQUEST: continue after stop?",
+        ).unwrap();
+
+        let competing_conv = conv.clone();
+        let (ran, observed) = std::sync::mpsc::channel();
+        app.store.before_append_lock_for_test(move || {
+            other.stop_by_person(&competing_conv).unwrap();
+            assert!(other.held(&competing_conv));
+            other.let_go(&competing_conv);
+            assert!(!other.held(&competing_conv));
+            ran.send(()).unwrap();
+        });
+
+        let admitted = app.admit_idle_approval(
+            &conv, "Approved: continue after stop?", vec!["claude".into()],
+            request.seq, false, None,
+        ).unwrap();
+        observed.try_recv().expect("the append hook must have run");
+        assert!(!admitted, "Stop must invalidate the pre-Stop decision");
+        let events = app.store.load(&conv).unwrap();
+        assert!(!events.iter().any(|event| {
+            event.sender == council::CONSILIUM
+                && event.text.contains("Approved: continue after stop?")
+        }), "a released Hold must not resurrect a stale approval");
+        assert!(!app.busy(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_run_concurrent_denial_wins_before_approval_append() {
+        let (app, other, dir) = pair(1);
+        let conv = app.store.create("approval denial race").unwrap().id;
+        crate::auto_run::set(app.store.dir(), &conv, true).unwrap();
+        let request = app.store.append(
+            &conv, "claude", "message", vec![], "REQUEST: continue this work?",
+        ).unwrap();
+
+        let competing_conv = conv.clone();
+        app.store.before_append_lock_for_test(move || {
+            other.store.append(
+                &competing_conv, "human", "message", vec![], "Denied: continue this work?",
+            ).unwrap();
+        });
+
+        let admitted = app.admit_idle_approval(
+            &conv, "Approved: continue this work?", vec!["claude".into()],
+            request.seq, false, None,
+        ).unwrap();
+        assert!(!admitted, "a stale approval must not start a turn");
+        let events = app.store.load(&conv).unwrap();
+        assert!(events.iter().any(|e| e.text == "Denied: continue this work?"));
+        assert!(!events.iter().any(|e| {
+            e.sender == council::CONSILIUM && e.text.contains("Approved: continue this work?")
+        }));
+        assert!(!app.busy(&conv));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9160,24 +10307,46 @@ mod tests {
 
         // This is the GUI callback used for a request that becomes visible while its producing
         // turn is still winding down. It must register one durable wake instead of dropping it.
+        // An immediate approval must preempt an outstanding slow retry.
+        app.schedule_auto_run_recheck_after(&conv, 30, 30);
         app.schedule_auto_run_recheck_after(&conv, 0, 1);
         app.schedule_auto_run_recheck_after(&conv, 0, 1);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(app.rechecking.lock().unwrap().contains_key(&conv));
-        assert_eq!(app.store.last_seq(&conv), request.seq, "no approval is posted during the active turn");
+        let observed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let events = app.store.load(&conv).unwrap();
+                if let Some(receipt) = events.into_iter().find(|event| {
+                    event.seq > request.seq
+                        && event.sender == council::CONSILIUM
+                        && event.text.lines().any(|line| {
+                            line == "Approved: continue this queued work?"
+                        })
+                }) {
+                    break receipt;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
 
+        let early_reply = app.store.load(&conv).unwrap().iter().any(|event| {
+            event.seq > request.seq && event.sender == "claude" && event.kind == "message"
+        });
         gate.release.notify_one();
+        assert!(!early_reply, "the requester must wait for the active turn to release");
+        let receipt = observed.expect("approval must be visible before the active turn ends");
+        assert_eq!(receipt.to, vec!["claude".to_string()]);
+        let is_reply = |event: &crate::store::Event| {
+            event.seq > receipt.seq
+                && event.sender == "claude"
+                && event.kind == "message"
+        };
         let started = std::time::Instant::now();
         loop {
             let events = app.store.load(&conv).unwrap();
-            let approved = events.iter().any(|event| {
-                event.sender == council::CONSILIUM
-                    && event
-                        .text
-                        .lines()
-                        .any(|line| line == "Approved: continue this queued work?")
-            });
-            if approved && !app.busy(&conv) && !app.rechecking.lock().unwrap().contains_key(&conv) {
+            if events.iter().any(&is_reply)
+                && !app.busy(&conv)
+                && !app.rechecking.lock().unwrap().contains_key(&conv)
+            {
                 break;
             }
             // One pause of AUTO_RUN_DELAY_SECS is always waited through here, and two when a slow
@@ -9187,7 +10356,20 @@ mod tests {
         }
 
         app.auto_continue(&conv);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while app.busy(&conv) || app.rechecking.lock().unwrap().contains_key(&conv) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("replayed approval wake did not settle");
         let events = app.store.load(&conv).unwrap();
+        assert_eq!(
+            events.iter().filter(|event| is_reply(event)).count(),
+            1,
+            "the requester receives exactly one follow-up, including after replay",
+        );
+        let reply = events.iter().find(|event| is_reply(event)).unwrap();
+        assert_eq!(reply.trigger.as_deref(), Some(receipt.id.as_str()),
+            "the follow-up must reference the approval saved during the busy turn");
         assert_eq!(
             events
                 .iter()

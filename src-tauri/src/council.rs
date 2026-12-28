@@ -588,6 +588,21 @@ impl Council {
                     changed = true;
                 }
             }
+            // Rechecking an approval already queued for every recipient
+            // must preserve the active workers and their reply budgets.
+            if !changed
+                && !targets.is_empty()
+                && !dispatch.is_peer_receipt()
+                && crate::autocontinue::is_recoverable_auto_run_approval(message)
+                && !crate::cloud_review::invitation_for_dispatch(&events, &dispatch.id)
+                && targets.iter().all(|target| {
+                    dispatches.get(target).is_some_and(|queue| {
+                        queue.iter().any(|waiting| waiting.id == dispatch.id)
+                    })
+                })
+            {
+                return JoinResult::Joined;
+            }
             if let Some(proposed) = proposed {
                 if changed {
                     if let Err(error) = admit(&proposed) {
@@ -1001,7 +1016,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         let mut events = s.store.load(&s.turn.conversation).unwrap_or_default();
         last_seen = Some(events.last().map_or(0, |e| e.seq));
         if let Some(dispatch) = &dispatch {
-            if dispatch.requires_exact_reply(&events) {
+            if dispatch.requires_history_cutoff(&events) {
                 events.retain(|event| event.seq <= dispatch.seq);
             }
         }
@@ -1037,6 +1052,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         // Delivery provenance comes from dispatch, even if the bounded transcript omitted it.
         // The human context used for receipts and deletion remains limited to visible requests.
         let trigger = dispatch.as_ref().map(|cause| cause.id.clone());
+        let approval = dispatch.as_ref().is_some_and(|cause| cause.is_recoverable_approval(&events));
         let cloud_review = trigger.as_deref().is_some_and(|id| crate::cloud_review::invitation_for_dispatch(&events, id));
         let human_context: Vec<String> = dispatch.iter()
             .filter(|cause| visible.contains(&cause.id))
@@ -1098,8 +1114,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     break;
                 }
                 // The WAIT text stays out of the chat and future prompts, but its provider usage
-                // remains part of the conversation's accounting.
-                if let Ok(e) = s.store.append_hidden_usage(&s.turn.conversation, &id, reply.usage) {
+                // remains part of the conversation's accounting. An approval
+                // also needs a durable outcome after the CI wait is cleared.
+                let receipt = s.store.append_hidden_usage_with_trigger(
+                    &s.turn.conversation, &id, reply.usage, trigger.filter(|_| approval),
+                );
+                if let Ok(e) = receipt {
                     s.host.event(&e);
                 }
                 let mut st = s.state.lock().unwrap();

@@ -1776,7 +1776,7 @@ const COMMAND_BOXES_LISTED: usize = 8;
 /// The state of the AI's own recent command boxes on this computer, newest last: finished (with
 /// the result line from the human's Ran message), denied, running now, or not run yet. Without it
 /// AIs kept writing "still waiting on the output" after the output had already arrived.
-fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, usize) -> bool) -> String {
+fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, &str, usize) -> bool) -> String {
     let mut lines: Vec<String> = Vec::new();
     'messages: for e in events.iter().rev().filter(|e| e.sender == me && e.kind == "message" && e.via.is_none()) {
         for (i, b) in crate::runcmd::fenced_blocks(&e.text).iter().enumerate().rev() {
@@ -1795,7 +1795,7 @@ fn command_boxes_note(events: &[Event], me: &str, running: impl Fn(&str, usize) 
                         format!("FINISHED {result}; its output is in the human's message above")
                     }
                 }
-                None if running(&e.id, i) => "RUNNING now; its output arrives when it ends".to_string(),
+                None if running(&e.conversation, &e.id, i) => "RUNNING now; its output arrives when it ends".to_string(),
                 None => "NOT RUN yet (waiting for the human or for auto-run)".to_string(),
             };
             let first_line = b.code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
@@ -2244,13 +2244,13 @@ mod tests {
             with_id("h2", "human", "Denied command from Claude's message.\n(command ref abcdef1234#1)"),
             with_id("other", "gemini", &format!("```{shell}\nwhoami\n```")),
         ];
-        let note = command_boxes_note(&events, "claude", |id, i| id == "abcdef1234" && i == 3);
+        let note = command_boxes_note(&events, "claude", |_, id, i| id == "abcdef1234" && i == 3);
         assert!(note.contains(&format!("#0 ({shell}, starts `ls -la`): FINISHED (exit 0, succeeded, 1.2 s)")), "{note}");
         assert!(note.contains(&format!("#1 ({shell}, starts `git status`): DENIED")), "{note}");
         assert!(!note.contains("not a command"), "text blocks aren't commands");
         assert!(note.contains(&format!("#3 ({shell}, starts `date`): RUNNING")), "{note}");
         assert!(!note.contains("whoami"), "other AIs' boxes are theirs");
-        assert!(command_boxes_note(&events, "gpt", |_, _| false).is_empty());
+        assert!(command_boxes_note(&events, "gpt", |_, _, _| false).is_empty());
     }
 
     #[test]
@@ -2261,7 +2261,7 @@ mod tests {
             ..ev("claude", &format!("```{shell}\necho command-{i:02}\n```"))
         }).collect();
         let checked = std::cell::Cell::new(0);
-        let note = command_boxes_note(&events, "claude", |_, _| {
+        let note = command_boxes_note(&events, "claude", |_, _, _| {
             checked.set(checked.get() + 1);
             false
         });

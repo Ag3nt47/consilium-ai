@@ -1283,7 +1283,14 @@ impl Store {
     /// hidden receipt kind keeps it out of the UI and AI transcript while usage reports still sum
     /// it. An empty `seen` list distinguishes it from a read receipt.
     pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None, DeliveryContext::default())
+        self.append_hidden_usage_with_trigger(id, sender, usage, None)
+    }
+
+    pub(crate) fn append_hidden_usage_with_trigger(
+        &self, id: &str, sender: &str, usage: Option<TokenUsage>, trigger: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None,
+            DeliveryContext { trigger, signal_group: None })
     }
 
     /// Source lookup and append share the deletion lock. Files are copied only for a new source.
@@ -1398,6 +1405,86 @@ impl Store {
         Self::check(id)?;
         // Everything in a conversation is sent to every AI's provider, so secrets are masked first.
         let text = &crate::redact::scrub(text);
+        let _lock = self.lock_event_append(id)?;
+        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context)
+    }
+
+    /// Record a decision only if the conversation still matches the reviewed snapshot.
+    /// A concurrent denial, withdrawal or other append requires a fresh decision.
+    pub(crate) fn append_system_if_unchanged(
+        &self,
+        id: &str,
+        sender: &str,
+        to: Vec<String>,
+        text: &str,
+        through: u64,
+        authorized: impl FnOnce() -> bool,
+    ) -> Result<Option<Event>, String> {
+        Self::check(id)?;
+        let text = crate::redact::scrub(text);
+        let _lock = self.lock_event_append(id)?;
+        if last_seq(&self.log_path(id)) != through
+            || crate::held::is_held(self.dir(), id)
+            || self.approval_stop_through(id)?.is_some_and(|cutoff| through <= cutoff)
+            || !authorized()
+        {
+            return Ok(None);
+        }
+        self.append_full_locked(
+            id, sender, "system", to, &text, None, vec![], vec![],
+            None, false, None, None, DeliveryContext::default(),
+        ).map(Some)
+    }
+
+    /// A decision and the requests it cites must both be newer than the last Stop.
+    /// Use only for approval selection and replay. Normal chat views retain all events.
+    pub(crate) fn approval_events(&self, id: &str) -> Result<Vec<Event>, String> {
+        let mut events = self.load(id)?;
+        if let Some(cutoff) = self.approval_stop_through(id)? {
+            events.retain(|event| event.seq > cutoff);
+        }
+        Ok(events)
+    }
+
+    /// A released Hold must not revive work cancelled by an earlier Stop.
+    pub(crate) fn approval_stop_through(&self, id: &str) -> Result<Option<u64>, String> {
+        Self::check(id)?;
+        let path = self.log_path(id).with_extension("approval-stop");
+        match std::fs::read_to_string(path) {
+            Ok(value) => value.trim().parse::<u64>().map(Some)
+                .map_err(|_| "invalid approval cancellation cutoff".to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    pub(crate) fn record_approval_stop(&self, id: &str) -> Result<(), String> {
+        Self::check(id)?;
+        // Serialize with conditional approval appends across GUI and CLI processes.
+        let _lock = self.lock_event_append(id)?;
+        let log = self.log_path(id);
+        let through = last_seq(&log);
+        if through == 0 {
+            match std::fs::metadata(&log) {
+                Ok(meta) if meta.len() > 0 => {
+                    return Err("could not establish approval cancellation cutoff".into());
+                }
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.to_string());
+                }
+                _ => {}
+            }
+        }
+        if self.approval_stop_through(id)?.is_some_and(|old| old >= through) {
+            return Ok(());
+        }
+        write_atomic(
+            &log.with_extension("approval-stop"),
+            through.to_string().as_bytes(),
+        ).map_err(|error| error.to_string())
+    }
+
+    fn lock_event_append(&self, id: &str) -> Result<fs::File, String> {
         // The conversation's OS lock serializes same-log writers, in this process and across
         // processes. Waiting for it must leave appends to other conversations independent.
         let lock = OpenOptions::new()
@@ -1412,7 +1499,7 @@ impl Store {
             if let Some(hook) = hook { hook(); }
         }
         lock.lock().map_err(|e| e.to_string())?;
-        self.append_full_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context)
+        Ok(lock)
     }
 
     #[cfg(test)]

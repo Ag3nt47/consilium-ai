@@ -735,7 +735,7 @@ struct Outbox {
     cursors: HashMap<String, u64>,
     retry_after: HashMap<String, Instant>,
     /// One in-progress notice per active command, discarded when its claim is released.
-    running_notices: HashSet<String>,
+    running_notices: HashSet<crate::runcmd::RunningKey>,
 }
 
 #[derive(Default)]
@@ -1202,8 +1202,9 @@ fn forward_with(
 
         // A saved result takes precedence. The durable start receipt distinguishes an accepted
         // run from a transient claim while someone is denying or validating a suggestion.
-        for key in &running {
-            if out.running_notices.contains(key) {
+        for claim in &running {
+            let (owner, key) = claim;
+            if owner != &conv.id || out.running_notices.contains(claim) {
                 continue;
             }
             let Some((id, index)) = key.rsplit_once('#') else { continue };
@@ -1211,7 +1212,7 @@ fn forward_with(
             let Some((suggestion, shell)) = find_command(&events, id, index) else { continue };
             if suggestion.via.is_some()
                 || !crate::runcmd::was_started(&data.join("run-started"), &conv.id, id, index)
-                || !crate::runcmd::is_running(id, index)
+                || !crate::runcmd::is_running(&conv.id, id, index)
                 || crate::runcmd::handled(&events, id, index)
             {
                 continue;
@@ -1219,7 +1220,7 @@ fn forward_with(
             let Some(group) = reply_group(&events, suggestion, groups) else { continue };
             let text = signal_text::CommandStatus::InProgress.notice(Some(shell), index);
             match send(group, &text, &[]) {
-                Ok(()) => { out.running_notices.insert(key.clone()); }
+                Ok(()) => { out.running_notices.insert(claim.clone()); }
                 Err(error) => {
                     eprintln!("signal chat: couldn't send command status to the Signal group: {error}");
                     out.retry_after.insert(conv.id.clone(), Instant::now() + Duration::from_secs(10));
@@ -1456,6 +1457,111 @@ mod tests {
         assert!(command_outcome(&ev(4, "human", "message", "Ran command from Claude's message (exit 0, succeeded, 1.0 s):\n```text\ncut off", vec![])).is_none());
     }
 
+    fn fixture_shell() -> &'static str {
+        ["powershell", "sh"].into_iter().find(|tag| {
+            crate::runcmd::check(&crate::runcmd::Block {
+                lang: (*tag).into(), code: "echo fixture".into(), closed: true,
+            }).is_ok()
+        }).expect("one of the built-in shells is available")
+    }
+
+    #[test]
+    fn running_notices_are_isolated_for_identical_command_keys() {
+        use crate::runcmd;
+        use crate::store::DeliveryContext;
+        use std::cell::RefCell;
+
+        let root = std::env::temp_dir().join(format!(
+            "consilium-signal-isolation-{}", uuid::Uuid::new_v4()
+        ));
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let lang = fixture_shell();
+        let body = format!("\x60\x60\x60{lang}\necho fixture\n\x60\x60\x60");
+
+        let seed = |group: &str| {
+            let conv = store.create("Signal isolation fixture").unwrap();
+            let prompt = store.append_human_with_context(
+                &conv.id, vec!["claude".into()], "Check fixture", vec![],
+                Some("Signal"), None,
+                DeliveryContext {
+                    signal_group: Some(group.into()),
+                    ..Default::default()
+                },
+            ).unwrap();
+            let answer = store.append_answer_with_trigger(
+                &conv.id, "claude", vec![], &body, None, vec![], Some(prompt.id),
+            ).unwrap();
+            (conv.id, answer.id)
+        };
+        let (a, id) = seed("CLAUDE=");
+        let (b, other_id) = seed("MAIN=");
+        assert_ne!(a, b);
+        assert_ne!(id, other_id);
+
+        // Store normally creates fresh UUIDs. Force a collision only in
+        // this temporary journal, preserving B's own prompt and trigger.
+        let journal = root.join("conversations").join(format!("{b}.jsonl"));
+        let contents = std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(contents.matches(other_id.as_str()).count(), 1);
+        std::fs::write(
+            &journal, contents.replacen(other_id.as_str(), &id, 1),
+        ).unwrap();
+
+        let events_a = store.load(&a).unwrap();
+        let events_b = store.load(&b).unwrap();
+        assert!(events_a.iter().any(|e| e.id == id && e.conversation == a));
+        assert!(events_b.iter().any(|e| e.id == id && e.conversation == b));
+
+        let groups = groups();
+        let receipts = root.join("run-started");
+        let scan = |out: &mut Outbox| {
+            let sent = RefCell::new(Vec::<String>::new());
+            forward_with(
+                &store, &root, &groups, out, |_| false,
+                |group: &str, _text: &str, files: &[String]| {
+                    assert!(files.is_empty());
+                    sent.borrow_mut().push(group.to_owned());
+                    Ok(())
+                },
+            );
+            sent.into_inner()
+        };
+
+        let mut out = Outbox::default();
+        let mut independent = Outbox::default();
+        let _ = scan(&mut out);
+        let _ = scan(&mut independent);
+
+        let (_, _, guard_a) = runcmd::take(&events_a, &id, 0).unwrap();
+        assert!(scan(&mut out).is_empty(), "claim alone is insufficient");
+        runcmd::mark_started(&receipts, &a, &id, 0).unwrap();
+        assert!(!runcmd::was_started(&receipts, &b, &id, 0));
+        assert_eq!(scan(&mut out), vec!["CLAUDE="]);
+        assert!(scan(&mut out).is_empty(), "A must be announced once");
+
+        let (_, _, guard_b) = runcmd::take(&events_b, &id, 0).unwrap();
+        assert!(scan(&mut out).is_empty(), "B needs its own receipt");
+        runcmd::mark_started(&receipts, &b, &id, 0).unwrap();
+        assert_eq!(scan(&mut out), vec!["MAIN="]);
+        assert!(scan(&mut out).is_empty(), "B must be announced once");
+
+        drop(guard_a);
+        assert!(scan(&mut out).is_empty());
+        assert_eq!(
+            scan(&mut independent), vec!["MAIN="],
+            "A's stale receipt must not borrow B's active claim"
+        );
+        assert!(scan(&mut independent).is_empty());
+
+        drop(guard_b);
+        assert!(scan(&mut out).is_empty());
+        assert!(scan(&mut independent).is_empty());
+        assert!(out.running_notices.is_empty());
+        assert!(independent.running_notices.is_empty());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn phone_delivery_uses_the_requesting_group_and_only_sends_prose_and_run_status() {
         use crate::runcmd::{self, Outcome};
@@ -1481,9 +1587,7 @@ mod tests {
             &conv.id, vec![], "A different question in the Council group", vec![], Some("Signal"), None,
             DeliveryContext { signal_group: Some("MAIN=".into()), ..Default::default() },
         ).unwrap();
-        let tag = ["powershell", "sh"].into_iter().find(|tag| {
-            runcmd::check(&runcmd::Block { lang: (*tag).into(), code: "echo fixture".into(), closed: true }).is_ok()
-        }).expect("one of the built-in shells is available");
+        let tag = fixture_shell();
         let source = format!("Checking health.\n```{tag}\n# private script label\necho private_script\n```\nReady to check.");
         let suggestion = store.append_answer_with_trigger(
             &conv.id, "claude", vec![], &source, None, vec![], Some(prompt.id),

@@ -2505,8 +2505,8 @@ fn aurelia_scene_bus() -> Option<aurelia_scene::SceneBus> {
 /// Which command boxes are running on this computer now (`{event_id}#{index}`), whether a Run
 /// click or auto-run started them.
 #[tauri::command]
-fn running_commands() -> Vec<String> {
-    runcmd::running_keys()
+fn running_commands(conversation: String) -> Vec<String> {
+    runcmd::running_keys_for(&conversation)
 }
 
 /// "Always run" (Settings): once the human turned it on, command boxes in a reply from a
@@ -2680,7 +2680,7 @@ fn load_reconciled_conversation(engine: &Engine, conversation: &str) -> Result<V
         &engine.store,
         &engine.data.join("run-started"),
         conversation,
-        runcmd::is_running,
+        |id, index| runcmd::is_running(conversation, id, index),
         |text| engine.note(conversation, text).map(|_| ()),
     )
 }
