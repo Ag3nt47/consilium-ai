@@ -135,9 +135,9 @@ fn approval_batch(pending: &[PendingRequest<'_>]) -> Option<(Vec<String>, String
 const DEFERRED_AUTO_RUN: &str =
     "Auto-run will follow up after the current turn ends.";
 
-/// Construct a deferred receipt exclusively from eligible local requests.
-/// The caller supplies the same filtered local history used for Auto-run.
-pub(crate) fn deferred_auto_run_approval(
+/// Approve only ordinary requests in the filtered local history, without
+/// selecting anyone else for a new task round.
+pub(crate) fn auto_run_approval(
     events: &[Event],
     now: u64,
 ) -> Option<(Vec<String>, String)> {
@@ -146,7 +146,14 @@ pub(crate) fn deferred_auto_run_approval(
         now.saturating_sub(crate::prompt::STALE_REQUEST_MS),
         false,
     );
-    let (targets, note) = approval_batch(&pending)?;
+    approval_batch(&pending)
+}
+
+pub(crate) fn deferred_auto_run_approval(
+    events: &[Event],
+    now: u64,
+) -> Option<(Vec<String>, String)> {
+    let (targets, note) = auto_run_approval(events, now)?;
     Some((targets, format!("{note}\n{DEFERRED_AUTO_RUN}")))
 }
 
