@@ -487,13 +487,13 @@ pub(crate) fn worker() -> i32 {
     #[cfg(windows)]
     {
         let token = tokio_util::sync::CancellationToken::new();
-        return match crate::wifi::recover_ethernet_privileged(token) {
+        match crate::wifi::recover_ethernet_privileged(token) {
             Ok(_) => 0,
             Err(error) => {
                 eprintln!("{error}");
                 1
             }
-        };
+        }
     }
     #[cfg(not(windows))]
     2
