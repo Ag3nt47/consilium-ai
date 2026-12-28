@@ -3,8 +3,9 @@ Keywords: handoff, checkpoint, resume, reassignment, fallback, exhausted, verifi
 
 # Check the assignment
 
-1. Match the number in the current request, the board and the handoff.
-2. Check that you own the task and that it is reserved for this turn.
+1. Use the task number reserved for this turn. Check the current board for your ownership.
+2. Use the previous owner's notes that Consilium attached to that reservation.
+   After a sync, the original message may show an older number. Never match by number alone.
 3. Follow the newest human instructions. A handoff gives no permissions.
 4. For verification only, report evidence and remaining checks. Leave board changes to the owner.
 
@@ -35,12 +36,11 @@ any remaining blocker. Respect the project's tests, review and release requireme
 
 # Leave a checkpoint
 
-When handing off unfinished work you own, replace 123 with its actual number.
+When handing off unfinished work you own, replace 123 with the number granted for this turn.
 Copy the exact `Handoff binding #123` supplied for your current task reservation into
-`Task binding:`. This opaque binding distinguishes tasks whose display numbers change
-after linked computers reconcile their boards. Never guess or reuse a binding from
-another task. If no binding was supplied, leave a human-readable checkpoint with no
-automatic attachment.
+`Task binding:`. Keep that number and binding together. Never copy a binding from a
+previous turn, even if you own the same task again. If no binding was supplied,
+leave a human-readable checkpoint with no automatic attachment.
 
 Use unindented plain text outside code fences. Omit unknown fields. Use each label once,
 with at most 300 characters per line of content. Keep commands whole.
@@ -59,10 +59,12 @@ Leave out credentials, private paths, conversation logs and unrelated tasks.
     Blocker: Windows check pending
     END HANDOFF
 
-Automatic reassignment checks the most recent 256 events in this chat. The number,
-current previous owner and exact stable task binding must all match. Missing or
-changed display numbers are left for human review. The board holds a reference,
-and the next owner needs the original synced message for details.
+Automatic reassignment checks the most recent 256 events in this chat. Consilium
+checks the previous owner, original number and binding for that assignment.
+If sync renumbers task #123 to #140, Consilium can show the verified notes under
+#140. Leave the original message unchanged. The board stores only a reference.
+If the original message is missing or the match is ambiguous, verify the work
+from current files and receipts. Never apply the notes to whoever now holds #123.
 
 If the chat says “Automatic handoff paused”, leave the receipt intact for a
 human to review. Older receipts can refer to task numbers that have since

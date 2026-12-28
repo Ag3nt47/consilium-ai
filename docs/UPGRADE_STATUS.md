@@ -300,23 +300,29 @@ row stays partially verified until it has been tried on an installed build.
 | Council check-up and controls for local models | 🟡 | `local_health.rs`: a **Local AI check** note when a local model fails to start or answer, and `LOCAL_AI: check/start/force/stop/cleanup` lines for council members. Clean-up unloads idle Ollama models, turns off idle servers Consilium started and removes its own stale temporary files. Next: a button for the human in the council box that runs the same check; disk clean-up beyond Consilium's own files stays a command the human approves. |
 | Demo scene and README media for the local-AI flow | ✅ | `?scene=local&step=N` in the browser demo; `docs/media/local-ai-demo.gif`, `local-ai-focus.png`, `local-ai-scout.png` and a refreshed `netrunner.png`. |
 
-**Verification queue - #4017 reservation locks (2026-12-27)**
+**Verification queue - #4017 local AI tools and handoffs (2026-12-28)**
 
 - Owner: ChatGPT (Windows).
 - Scope: Release admission and task locks when the creating guard drops,
   even when a duplicate descriptor remains open. Preserve parent ownership
   when an inherited guard is dropped by another process.
-- Files: `src-tauri/src/task_reservations.rs` and this verification record.
+- Reservation fix: `src-tauri/src/task_reservations.rs` (PR #717).
+  PR #711 binds checkpoints to assignments across task renumbering.
 - Baseline: `ba50a41d`. The retained task-handle regression failed before
   the correction while all five existing tests passed.
 - Verification: Rust 1.100.0 standalone reservation tests on Windows,
   eight tests across 31 suites, 248 passing executions, zero failures
   and zero ignored tests. Includes contention, cancellation, failed launch,
   retained handles on both locks and simulated non-creator guard cleanup.
-- Remaining: Hosted cross-platform checks and independent macOS
-  confirmation. The earlier Intel CI failure has no confirmed attribution.
-- Next: Review the checked correction before integration and verify the
-  combined desktop candidate.
+- [Main CI at `d1c39ab9`](https://github.com/Ag3nt47/consilium-ai/actions/runs/52345178090)
+  passed the same 48 selected checks on Windows, macOS and Linux. They cover
+  8 reservation tests, 7 handoff tests, 13 reassignment journal tests, 8 skill
+  tests, 11 work checks and the engine test for checking local work before completion.
+  The Windows job failed separately in the deleted-message restart test.
+- Remaining: Verify the combined desktop build with a local model. Transfer a
+  task after a sync changes its number, check that the new owner sees its notes
+  once under the current number and confirm that a failing project check holds
+  completion until the fix passes. Record the installed version and results.
 
 ## Rule books for local AIs
 
