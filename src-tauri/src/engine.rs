@@ -374,7 +374,7 @@ impl Engine {
             self.deferred_peer_receipts.lock().unwrap().remove(&event.id);
             return Ok(());
         };
-        if !Dispatch::from(saved).comes_from_signal(&events)
+        if !Dispatch::from(saved).comes_from_local_signal(&events)
             || self.store.stopped_peer_receipts(conversation)?.contains(&saved.id)
             || events.iter().any(|answer| {
                 answer.seq > saved.seq && answer.kind == "message" && answer.sender != "human"
@@ -2610,7 +2610,7 @@ don't repeat changes that are already made.",
         &self, pending: &mut Pending, previous: Option<&Pending>, through: Option<u64>,
         events: &[Event], stopped_receipts: &HashSet<String>, mine: &HashSet<String>,
     ) -> (u64, bool) {
-        pending.prune_stopped_peer_receipts(stopped_receipts);
+        pending.prune_peer_receipts(stopped_receipts, events);
         let events = if let Some(through) = through {
             // Later appends still belong to the live watcher, including ordinary desktop messages.
             &events[..events.partition_point(|event| event.seq <= through)]
@@ -2924,9 +2924,16 @@ don't repeat changes that are already made.",
                 let mut all = true;
                 let mut stopped_receipts = None;
                 for m in messages {
-                    if is_linked_report(&m) && self.store.load(conv).is_ok_and(|events| is_passive_report(&m, &events)) {
-                        *c = m.seq;
-                        continue;
+                    if is_linked_report(&m) {
+                        let Ok(events) = self.store.load(conv) else {
+                            // Keep the cursor here until the origin can be proven.
+                            all = false;
+                            break;
+                        };
+                        if is_passive_report(&m, &events) {
+                            *c = m.seq;
+                            continue;
+                        }
                     }
                     if Dispatch::from(&m).is_peer_receipt() {
                         let receipts = stopped_receipts.get_or_insert_with(|| self.store.stopped_peer_receipts(conv));
@@ -2943,7 +2950,13 @@ don't repeat changes that are already made.",
                             Ok(_) => {}
                         }
                     }
-                    let targets = self.addressed(m.to.clone(), &m.text);
+                    // Output can quote another AI's handle. The receipt already
+                    // names the AI that proposed the command.
+                    let targets = if is_command_report(&m) {
+                        m.to.iter().filter(|id| self.config.is_member(id)).cloned().collect()
+                    } else {
+                        self.addressed(m.to.clone(), &m.text)
+                    };
                     let targets: Vec<String> = targets.into_iter().filter(|t| !crate::switched::is_off(self.store.dir(), conv, t)).collect();
                     if targets.is_empty() {
                         *c = m.seq;
@@ -7796,6 +7809,58 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn copied_signal_command_receipts_do_not_queue_a_second_answer_on_the_mirror() {
+        let (app, _term, dir) = pair(1);
+        let conv = app.store.create("Signal replay on a second computer").unwrap().id;
+        let root = app.store.append_imported_with_trigger(
+            &conv, "human", "message", vec!["gpt".into()], "Please check the project",
+            Some("Signal".into()), Some("ev:owner/root".into()), None, Some("A=".into()),
+        ).unwrap();
+        let command = uuid::Uuid::new_v4().to_string();
+        let source = format!("ev:owner/{command}");
+        app.store.append_imported_with_trigger(
+            &conv, "gpt", "message", vec![], "Command suggestion", Some("Owner".into()),
+            Some(source.clone()), root.source_event.clone(), None,
+        ).unwrap();
+        let report = crate::runcmd::report("ChatGPT", &command, 0, &crate::runcmd::Outcome {
+            code: Some(0), output: "checked @claude".into(), elapsed: Duration::ZERO, timed_out: false,
+        }, false);
+        let receipt = app.store.append_imported_with_trigger(
+            &conv, "human", "message", vec!["gpt".into()], &report, Some("Owner".into()),
+            Some("ev:owner/result".into()), Some(source), None,
+        ).unwrap();
+        let mut events = app.store.load(&conv).unwrap();
+        assert!(Dispatch::from(&receipt).comes_from_signal(&events));
+        assert!(is_passive_report(&receipt, &events));
+        assert!(!is_passive_report(&root, &events), "the direct Signal request still reaches its recipients");
+        let mut local = receipt.clone();
+        local.via = None;
+        local.source_event = None;
+        assert!(!is_passive_report(&local, &events), "commands executed here retain their own follow-up");
+        assert!(app.pending_for_messages(&conv, std::slice::from_ref(&receipt), 1).targets.is_empty());
+
+        // A previous build could already have placed the copied receipt in the restart queue.
+        let saved = Pending::for_event(&conv, vec!["gpt".into()], 1, &receipt);
+        let mut pending = saved.clone();
+        app.recover_dispatches_in(&mut pending, Some(&saved), None, &events, &HashSet::new(), &HashSet::new());
+        assert!(pending.targets.is_empty() && pending.dispatches.is_empty());
+        let mut mixed = saved.clone();
+        mixed.dispatches.get_mut("gpt").unwrap().push_back(Dispatch::from(&root));
+        mixed.prune_peer_receipts(&HashSet::new(), &events);
+        assert_eq!(mixed.dispatches["gpt"].len(), 1);
+        assert_eq!(mixed.dispatches["gpt"][0].id, root.id);
+
+        // The original recipient still handles a genuine peer result before peer sync starts.
+        events.iter_mut().find(|e| e.id == root.id).unwrap().source_event = None;
+        events.iter_mut().find(|e| e.sender == "gpt").unwrap().trigger = Some(root.id);
+        assert!(!is_passive_report(&receipt, &events));
+        let mut owner = saved;
+        owner.prune_peer_receipts(&HashSet::new(), &events);
+        assert_eq!(owner.dispatches["gpt"][0].id, receipt.id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_linked_computers_command_report_wakes_nobody_here() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("a command on the other computer").unwrap().id;
@@ -8949,7 +9014,7 @@ fn is_linked_report(event: &Event) -> bool {
 /// and wakes nobody: the AI it names is that computer's, not the one of the same name here. Only
 /// a command asked for over Signal is answered here, by the computer that has the conversation.
 fn is_passive_report(event: &Event, events: &[Event]) -> bool {
-    is_linked_report(event) && !Dispatch::from(event).comes_from_signal(events)
+    is_linked_report(event) && !Dispatch::from(event).comes_from_local_signal(events)
 }
 
 #[cfg(test)]
