@@ -1642,9 +1642,10 @@ impl Engine {
         if running.contains_key(conv) { return Ok(false); }
         let Some(lock) = self.store.try_turn_lock(conv) else { return Ok(false); };
         let through = events.last().map_or(0, |event| event.seq);
-        let latest = self.config.get();
+        let latest = self.config.regular();
         if self.store.last_seq(conv) != through || !(latest.auto_continue || for_the_night) || self.store.meta(conv).is_err()
             || !latest.members.contains(id) || !latest.auto_local_backup_priority().contains(id)
+            || !crate::localpower::automatic_start_allowed(id)
             || crate::switched::is_chat_off(self.store.dir(), conv, id) {
             return Ok(false);
         }
@@ -4208,8 +4209,14 @@ checking what it would remove (list the folder first), so everything else still 
 
     fn power_on_local(&self, id: &str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
         let id = id.to_string();
-        let min_free_ram_mb = self.config.get().local_backup_min_free_ram_mb;
+        let config = self.config.clone();
         Box::pin(async move {
+            let settings = config.regular();
+            if !settings.members.contains(&id) || !settings.auto_local_backup_priority().contains(&id)
+                || !crate::localpower::automatic_start_allowed(&id) {
+                return Err("That local AI is no longer eligible for automatic backup.".into());
+            }
+            let min_free_ram_mb = settings.local_backup_min_free_ram_mb;
             match crate::localpower::turn_on_for_fallback_with_reserve(&id, min_free_ram_mb).await {
                 Ok(report) if report.state == "on" => Ok(()),
                 Ok(report) => Err(report.detail),
@@ -5898,6 +5905,89 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "the turn never ended");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    fn harness_pair_with_capacity(left: u8) -> (Arc<Engine>, Arc<Engine>, PathBuf) {
+        use crate::agents::{UsageMeter, UsageStatus, UsageWindow};
+
+        let (app, other, dir) = pair(1);
+        let now = store::now_ms();
+        let windows = vec![UsageWindow {
+            label: "Weekly limit".into(),
+            remaining_percent: left,
+            resets_at: None,
+        }];
+        let mut usage = crate::usage::Snapshot { at: now, ..Default::default() };
+        usage.agents.insert("gpt".into(), UsageStatus {
+            remaining_percent: left,
+            windows: windows.clone(),
+            model: None,
+            overall: Some(UsageMeter {
+                label: "ChatGPT".into(),
+                remaining_percent: left,
+                windows,
+                shared: false,
+            }),
+            resets_available: None,
+        });
+        std::fs::write(dir.join("usage.json"), serde_json::to_vec(&usage).unwrap()).unwrap();
+        assert_eq!(crate::usage::load(&dir).agents["gpt"].remaining_percent, left);
+        (app, other, dir)
+    }
+
+    #[tokio::test]
+    async fn council_harness_allows_explicit_cloud_runner_below_backup_threshold() {
+        let (app, other, dir) = harness_pair_with_capacity(5);
+        let conv = app.store.create("Low cloud capacity").unwrap().id;
+        let candidates = vec!["gpt".to_owned()];
+        let backup = crate::customai::test_member(crate::customai::CustomAi {
+            id: "harness4401".into(),
+            name: "Harness4401".into(),
+            base_url: "http://127.0.0.1:18083/v1".into(),
+            model: "test-local".into(),
+            local: true,
+            host: None,
+            launcher: None,
+        });
+        assert!(crate::agents::is_local_id(backup.id));
+        let set_threshold = |percent| {
+            let config = app.config.set_local_ai_backup_preferences(
+                None, vec![backup.id.into()], Some(true), None, Some(percent),
+            ).unwrap();
+            assert!(!config.auto_local_backup_priority().is_empty());
+        };
+
+        set_threshold(1);
+        assert_eq!(app.automatic_members(&conv, &candidates), candidates);
+        set_threshold(15);
+        assert!(app.bench.measured_below("gpt", 15, store::now_ms()));
+        assert!(!app.bench.measured_exhausted("gpt", store::now_ms()));
+        assert!(app.automatic_members(&conv, &candidates).is_empty());
+
+        app.run_council_harness(&conv, "gpt", "Review this file").unwrap();
+        until_idle(&[&app, &other], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e.sender == "gpt" && e.kind == "message").count(),
+            1,
+            "the explicitly selected runner must answer exactly once",
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_rejects_measured_zero_capacity_without_posting() {
+        let (app, _other, dir) = harness_pair_with_capacity(0);
+        let conv = app.store.create("Exhausted cloud capacity").unwrap().id;
+        let now = store::now_ms();
+        assert!(app.bench.measured_exhausted("gpt", now));
+        assert!(app.bench.until("gpt", now).is_none(), "no separate cooldown");
+
+        let error = app.run_council_harness(&conv, "gpt", "Review this file")
+            .err().expect("an exhausted runner must be rejected");
+        assert!(error.contains("unavailable"));
+        assert!(app.store.load(&conv).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -8997,6 +9087,11 @@ mod tests {
         assert_eq!(step(&none, &none, &all, &[], true), FallbackStep::PowerOn("big".into()));
         // ...or the next one if the top one can't start.
         assert_eq!(step(&none, &none, &|id| id == "small", &[], true), FallbackStep::PowerOn("small".into()));
+        // A newly enrolled model does not inherit a removed or unavailable favorite’s ranking.
+        assert_eq!(
+            local_fallback_step(&members, &["big".to_string()], is_local, none, none, |id| id == "small", &[]),
+            FallbackStep::Nothing
+        );
         // A local model already on covers the turn.
         assert_eq!(step(&none, &|id| id == "small", &all, &[], true), FallbackStep::Nothing);
         // A cloud AI is still working: leave the local models alone.
@@ -9262,7 +9357,7 @@ fn local_fallback_step(
     }
     local
         .into_iter()
-        .filter(|id| can_power_on(id))
+        .filter(|id| priority.contains(id) && can_power_on(id))
         .min_by_key(|id| crate::task_balance::local_rank(priority, id))
         .map_or(FallbackStep::Nothing, |id| FallbackStep::PowerOn(id.clone()))
 }
@@ -9342,6 +9437,7 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
             |id| installed(id) && !crate::localpower::is_powered_off(id) && bench.local_unavailable_until(id, now).is_none(),
             |id| !paused
                 && crate::localpower::is_powered_off(id)
+                && crate::localpower::automatic_start_allowed(id)
                 && bench.local_unavailable_until(id, now).is_none()
                 && !failed.contains_key(id),
             &releasable,
@@ -9354,6 +9450,11 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
         };
         match step {
             FallbackStep::PowerOn(id) => {
+                // The board scan above can outlive a settings or Council membership change.
+                let current = engine.config.regular();
+                if current != config || !crate::localpower::automatic_start_allowed(&id) {
+                    continue;
+                }
                 let name = crate::localpower::display_name(&id);
                 let reason = if threshold > 0 {
                     format!("Cloud AI availability is at or below {threshold}%, so Consilium is turning on local model {name} to keep working.")
@@ -9361,7 +9462,11 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
                     format!("Every cloud AI is out right now, so Consilium is turning on local model {name} to keep working.")
                 };
                 say(&reason);
-                let result = crate::localpower::turn_on_for_fallback_with_reserve(&id, config.local_backup_min_free_ram_mb).await;
+                // Publishing the note can wait on the journal. Honor changes made during that wait.
+                if engine.config.regular() != current || !crate::localpower::automatic_start_allowed(&id) {
+                    continue;
+                }
+                let result = crate::localpower::turn_on_for_fallback_with_reserve(&id, current.local_backup_min_free_ram_mb).await;
                 say(&crate::localpower::status_note(&name, &result));
                 match result {
                     Ok(ref report) if report.state == "on" => {
