@@ -43,6 +43,7 @@ mod lan_notes;
 mod live_turns;
 mod listening;
 mod local_focus;
+mod super_harness;
 mod local_health;
 mod local_scout;
 mod model_archive;
@@ -722,6 +723,11 @@ fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
 #[tauri::command]
 fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_auto_run_commands(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_super_harness(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_super_harness(on).map(|_| ())
 }
 
 #[tauri::command]
@@ -3971,6 +3977,7 @@ pub fn run() {
             set_isolate_agents,
             set_auto_run_commands,
             set_local_focus,
+            set_super_harness,
             set_local_checks,
             set_project_memory,
             set_local_mode,
