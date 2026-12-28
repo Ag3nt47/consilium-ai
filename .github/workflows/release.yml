@@ -108,13 +108,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-15-intel
+          - platform: macos-26-intel
             args: --target universal-apple-darwin
           - platform: windows-latest
             args: ""
           - platform: ubuntu-22.04
             args: ""
-    runs-on: ${{ matrix.platform }}
+    # If GitHub cannot allocate Intel hardware, a rerun uses the Apple Silicon pool.
+    runs-on: ${{ matrix.platform == 'macos-26-intel' && github.run_attempt > 1 && 'macos-26' || matrix.platform }}
     steps:
       - uses: actions/checkout@v7
         with:
