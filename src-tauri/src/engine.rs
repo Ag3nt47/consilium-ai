@@ -4706,6 +4706,17 @@ mod tests {
         assert!(log.entries[0].super_harness.as_ref().unwrap().direct);
         assert!(crate::local_work_log::since(&engine.data, 0).is_empty());
 
+        let event = post("What does this Python code print? Output only.\nprint(sum(range(5)))");
+        let assist = crate::super_harness::prepare(&event, "smalla", true, false).unwrap();
+        assert_eq!(assist.log.route, "trace");
+        assert!(assist.log.direct);
+        assert_eq!(assist.answer.as_deref(), Some("10"));
+        assert_eq!(assist.log.added_chars, 0);
+        let event = post("What time is 35 minutes before 00:15?");
+        let assist = crate::super_harness::prepare(&event, "smalla", true, false).unwrap();
+        assert_eq!(assist.answer.as_deref(), Some("23:40"));
+        assert!(crate::super_harness::prepare(&event, "smalla", false, false).is_none());
+
         post("Debug src/cache.rs:43:11");
         let (_, sent) = ask_local_model(&engine, &conv, "SmallB", vec!["The issue is a missing value."]).await;
         assert_eq!(sent.len(), 1);

@@ -1,6 +1,16 @@
-//! Shared, stateless Super Harness. No file, model or network access.
+//! Shared, stateless SwitchBlade. No file, model or network access.
+#[path = "constraints.rs"]
+mod constraints;
+#[path = "discrete.rs"]
+mod discrete;
 #[path = "exact.rs"]
 mod exact;
+#[path = "trace.rs"]
+mod trace;
+#[path = "transform.rs"]
+mod transform;
+#[path = "word_math.rs"]
+mod word_math;
 
 #[derive(Debug)]
 pub struct Plan {
@@ -12,6 +22,20 @@ pub struct Plan {
 }
 
 fn direct(route: &'static str, answer: String) -> Plan {
+    // The desktop host interprets several words as workflow instructions.
+    let upper = answer.to_ascii_uppercase();
+    if upper.contains("BEYOND")
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| s == "TASK")
+    {
+        return Plan {
+            route: "pass",
+            answer: None,
+            hint: String::new(),
+            location: None,
+        };
+    }
     Plan {
         route,
         answer: Some(answer),
@@ -21,7 +45,12 @@ fn direct(route: &'static str, answer: String) -> Plan {
 }
 
 // Kahn's algorithm, with stable ties and an explicit warning when the order isn't unique.
-fn order(input: &str) -> Option<String> {
+struct Graph {
+    nodes: Vec<String>,
+    unique: bool,
+}
+
+fn graph(input: &str) -> Option<Graph> {
     let mut names = Vec::new();
     let mut edges = Vec::new();
     for pair in input.split(',').take(65) {
@@ -52,24 +81,31 @@ fn order(input: &str) -> Option<String> {
             !sorted.contains(i) && !edges.iter().any(|(a, b)| b == i && !sorted.contains(a))
         });
         let Some(next) = ready.next() else {
-            return Some("No valid order (cyclic constraints).".into());
+            return Some(Graph {
+                nodes: Vec::new(),
+                unique: false,
+            });
         };
         unique &= ready.next().is_none();
         sorted.push(next);
     }
-    let label = if unique {
+    Some(Graph {
+        nodes: sorted.into_iter().map(|i| names[i].clone()).collect(),
+        unique,
+    })
+}
+
+fn order(input: &str) -> Option<String> {
+    let graph = graph(input)?;
+    if graph.nodes.is_empty() {
+        return Some("No valid order (cyclic constraints).".into());
+    }
+    let label = if graph.unique {
         "Only order"
     } else {
         "One valid order"
     };
-    Some(format!(
-        "{label} → {}",
-        sorted
-            .iter()
-            .map(|&i| names[i].as_str())
-            .collect::<Vec<_>>()
-            .join(" → ")
-    ))
+    Some(format!("{label} → {}", graph.nodes.join(" → ")))
 }
 
 fn diagnostic(text: &str) -> Option<(u32, u32)> {
@@ -93,9 +129,8 @@ fn diagnostic(text: &str) -> Option<(u32, u32)> {
     None
 }
 
-fn skill(t: &str) -> (&'static str, &'static str) {
-    let any = |terms: &[&str]| terms.iter().any(|s| t.contains(s));
-    if any(&[
+fn structured(t: &str) -> bool {
+    [
         "only json",
         "json only",
         "only a json",
@@ -105,8 +140,142 @@ fn skill(t: &str) -> (&'static str, &'static str) {
         "csv only",
         "only xml",
         "xml only",
+    ]
+    .iter()
+    .any(|s| t.contains(s))
+}
+
+// Short models often spend their budget explaining an answer the user
+// asked to receive alone. Only reinforce explicit, short output contracts.
+fn concise(t: &str) -> bool {
+    if t.len() > 2048
+        || t.contains("json")
+        || t.contains("xml")
+        || t.contains("csv")
+        || t.contains("explain ")
+        || t.contains("how to ")
+    {
+        return false;
+    }
+    static SPEC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+          r"(?:^|[.?!]\s+)(?:(?:respond|answer|reply|return|provide|give|supply|output|write|print)(?: only)?(?: with)? )?",
+          r"(?:(?:only|just) )?(?:the |an? |its )?(?:final |printed |numeric |resulting |corrected |missing |single |full |24-hour |decimal )?",
+          r"(?:number|integer|fraction|digit|value|letter|score|time|amount|count|yes or no|yes/no|index|result|",
+          r"big o(?: expression)?|operator|word|argument|answer|printed text|line number|weekday|name)",
+          r"(?: as [a-z:/ ]+| in [a-z:/ ]+)?(?: alone| only)?(?:,? (?:no |without )[a-z ,]+)?[.!]?$"
+        )).unwrap()
+    });
+    let spec = t.lines().next().unwrap_or("").trim();
+    [" only", "only ", " alone", "just ", "no explanation"]
+        .iter()
+        .any(|s| spec.contains(s))
+        && SPEC.is_match(spec)
+}
+
+fn skill(t: &str) -> (&'static str, &'static str) {
+    let any = |terms: &[&str]| terms.iter().any(|s| t.contains(s));
+    if concise(t) && !t.contains("logic puzzle") {
+        return ("concise", "Answer only. No explanation.");
+    }
+    // A repair plan, test suggestion or explanation conflicts with a
+    // single-value output contract. Keep the actual question prominent.
+    if any(&[
+        " only",
+        "only ",
+        "just the ",
+        "just a ",
+        "no explanation",
+        "nothing else",
     ]) {
+        if any(&[
+            "method name",
+            "function name",
+            "which method",
+            "which built-in",
+        ]) {
+            return ("code", "Check the API.");
+        }
+        if any(&["yes or no", "yes/no", "necessarily", "logic puzzle"]) {
+            return ("reason", "Check for a counterexample.");
+        }
+        if any(&["how many ", "what is ", "find the "]) {
+            if any(&["left over", "remainder", "remain undistributed"]) {
+                return ("reason", "Use the remainder after whole groups.");
+            }
+            if any(&["at least", "minimum", "fewest"])
+                && any(&[" per ", " each ", "holds ", "fits "])
+            {
+                return ("reason", "Round capacity requirements up.");
+            }
+            if any(&["discount", "% off"]) && !t.contains("how much is the discount") {
+                return ("reason", "Separate savings from final price.");
+            }
+        }
+        if any(&[
+            "return expression",
+            "corrected line",
+            "fixed line",
+            "missing code",
+        ]) {
+            return ("repair", "Only the replacement. No markdown.");
+        }
+        if any(&[
+            "print(",
+            "console.log",
+            "what is printed",
+            "trace this",
+            "output of",
+        ]) {
+            return ("trace", "");
+        }
+        if any(&["sql query", "only sql", "only the sql"]) {
+            return ("sql", "");
+        }
+        if any(&[
+            "how many ",
+            "probability",
+            "calculate ",
+            "at least ",
+            "at most ",
+            "solve ",
+        ]) {
+            return ("reason", "Check units and constraints.");
+        }
         return ("pass", "");
+    }
+    if any(&[
+        "traceback (most recent",
+        "error:",
+        "error[e",
+        "debug ",
+        "fix ",
+        "exception:",
+    ]) {
+        if any(&["division by zero", "zerodivisionerror"]) {
+            return (
+                "debug",
+                "Find the zero denominator. Define empty-input behavior first.",
+            );
+        }
+        if any(&["not iterable", "not subscriptable"]) {
+            return (
+                "debug",
+                "Check the producer's return type and all missing return paths.",
+            );
+        }
+        if any(&["borrow of moved value", "use of moved value", "e0382"]) {
+            return (
+                "debug",
+                "Locate the move. Borrow if the callee only reads the value.",
+            );
+        }
+        if any(&["race condition", "data race", "deadlock"]) {
+            return (
+                "debug",
+                "Trace competing operations and lock order. Test a failing interleaving.",
+            );
+        }
     }
     if any(&[
         "traceback (most recent",
@@ -141,9 +310,15 @@ fn skill(t: &str) -> (&'static str, &'static str) {
         "review this patch",
         "review this function",
     ]) {
-        ("review","Prioritize concrete regressions. Cite the line, failing input and expected behavior. Avoid speculative findings.")
+        (
+            "review",
+            "Show concrete regressions with the line, failing input and expected behavior.",
+        )
     } else if any(&["unit test", "test cases", "write tests", "regression test"]) {
-        ("test","Use the existing test framework. Check a normal case, a boundary and a failure with explicit assertions.")
+        (
+            "test",
+            "Use the project's framework. Assert normal, boundary and failure cases.",
+        )
     } else if any(&["sql query", "select * from", "sql join", "write sql"]) {
         (
             "sql",
@@ -166,7 +341,17 @@ fn skill(t: &str) -> (&'static str, &'static str) {
         ".py ",
         ".tsx ",
     ]) {
-        ("code","Preserve the public API. Cover a boundary case. Distinguish proposed tests from checks actually run.")
+        if any(&["what does", "what will", "trace this", "output of"]) {
+            (
+                "trace",
+                "Track values in execution order. Check indices and types.",
+            )
+        } else {
+            (
+                "code",
+                "Preserve the API. Check edge cases. Report only tests actually run.",
+            )
+        }
     } else if any(&["compare ", "trade-off", "tradeoff", "versus ", " vs "]) {
         ("compare","Use the same criteria for each option. Name the constraint that changes the recommendation.")
     } else if any(&[
@@ -182,7 +367,10 @@ fn skill(t: &str) -> (&'static str, &'static str) {
         "at most ",
         "what is the total",
     ]) {
-        ("reason","Check each constraint and unit. Verify by substitution or a counterexample before answering.")
+        (
+            "reason",
+            "Check units and constraints. Test the result against the question.",
+        )
     } else if any(&["summarize", "summarise", "meeting notes", "extract action"]) {
         ("summary","Preserve names, amounts and dates. Separate decisions from open questions. Use only supplied facts.")
     } else if any(&[
@@ -210,6 +398,21 @@ pub fn plan(task: &str) -> Plan {
         if let Some(result) = task.strip_prefix("/order ").and_then(order) {
             return direct("order", result);
         }
+        if let Some((route, result)) = constraints::solve(task) {
+            return direct(route, result);
+        }
+        if let Some(result) = word_math::solve(task) {
+            return direct("quantity", result);
+        }
+        if let Some((route, result)) = discrete::solve(task) {
+            return direct(route, result);
+        }
+        if let Some(result) = trace::solve(task) {
+            return direct("trace", result);
+        }
+        if let Some((route, result)) = transform::solve(task) {
+            return direct(route, result);
+        }
     }
     if task.len() <= 65536 {
         if let Some(input) = task.strip_prefix("/json ") {
@@ -227,20 +430,56 @@ pub fn plan(task: &str) -> Plan {
         }
     }
     let excerpt = &task[..task.floor_char_boundary(task.len().min(8192))];
-    let (mut route, guide) = skill(&excerpt.to_ascii_lowercase());
+    let lower = excerpt.to_ascii_lowercase();
     let location = diagnostic(excerpt);
+    if structured(&lower) {
+        return Plan {
+            route: "pass",
+            answer: None,
+            hint: String::new(),
+            location,
+        };
+    }
+    let (mut route, guide) = skill(&lower);
     let mut hint = guide.to_owned();
     if let Some((row, col)) = location {
+        let advice = if route == "debug" {
+            guide
+        } else {
+            "Test a minimal reproduction."
+        };
         route = "debug";
-        hint=format!("Check the reported line {row}{} first. Trace the cause and verify with the smallest failing input.",if col==0 {String::new()} else {format!(", column {col}")});
+        let column = if col == 0 {
+            String::new()
+        } else {
+            format!(", column {col}")
+        };
+        hint = format!("Check the reported line {row}{column} first. {advice}");
     }
-    if let Some(result) = excerpt
-        .split_once("[[calc:")
-        .and_then(|(_, s)| s.split_once("]]"))
-        .and_then(|(expr, _)| exact::solve(expr.trim()))
+    // Preserve slot numbers so an invalid earlier calculation cannot shift
+    // the interpretation of later results. Only emit solver-generated text.
+    if excerpt.contains("[[calc:") {
+        let values = excerpt
+            .split("[[calc:")
+            .skip(1)
+            .take(4)
+            .enumerate()
+            .filter_map(|(i, part)| {
+                let result = exact::solve(part.split_once("]]")?.0.trim())?;
+                Some(format!("#{} = {result}", i + 1))
+            })
+            .collect::<Vec<_>>();
+        if !values.is_empty() {
+            route = "reason";
+            hint = format!("Checked [[calc]] results in order: {}.", values.join(", "));
+        }
+    } else if let Some(value) = task
+        .strip_prefix("Explain how to calculate ")
+        .or_else(|| task.strip_prefix("Explain "))
+        .and_then(exact::solve)
     {
         route = "reason";
-        hint=format!("Checked value of the first [[calc:…]] expression = {result}. Use it with the stated units.");
+        hint = format!("Verified result = {value}. Explain the calculation.");
     }
     Plan {
         route,
@@ -258,10 +497,41 @@ mod tests {
         assert_eq!(plan("hi").route, "pass");
         assert!(plan("Rewrite this. Output only JSON.").hint.is_empty());
         assert!(plan("hi").hint.is_empty());
+        assert!(
+            plan("What does this Python code print? Output only.\nprint(unknown())")
+                .hint
+                .is_empty()
+        );
+        assert!(plan("Summarize in JSON only").hint.is_empty());
+        assert_eq!(
+            plan("Count paths in this graph. Give only the integer.").route,
+            "concise"
+        );
+        assert_ne!(
+            plan("Explain how to format a decimal number.").route,
+            "concise"
+        );
+        assert!(
+            plan("Summarize in JSON only. File foo.py:12:3 [[calc:2+3]]")
+                .hint
+                .is_empty()
+        );
+        assert!(plan("/order Verify<BEYOND").answer.is_none());
+        assert!(plan("error[E0382]: borrow of moved value at src/a.rs:15:4")
+            .hint
+            .contains("Locate the move"));
+        assert_eq!(plan("What does this Python function do?").route, "trace");
         assert_eq!(plan("Fix a Python function").route, "code");
         assert_eq!(plan("Compare these two options").route, "compare");
         assert_eq!(plan("Summarize the attached notes").route, "summary");
         assert!(plan("Explain [[calc: 18*7]] results").hint.contains("126"));
+        assert!(plan("[[calc: bad]] [[calc: 2*3]] [[calc: 1+2]]")
+            .hint
+            .contains("#2 = 6, #3 = 3"));
+        assert!(plan("Fix TypeError: object is not iterable")
+            .hint
+            .contains("return type"));
+        assert!(plan("Explain 2 * (4 + 1)").hint.contains("10"));
         assert_eq!(
             plan("error[E1234]\n --> src/lib.rs:19:8").location,
             Some((19, 8))
