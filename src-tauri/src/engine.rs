@@ -1724,6 +1724,13 @@ impl Engine {
             Ok(note) => note.is_some(),
             Err(error) => {
                 eprintln!("task reassignment: {error}");
+                if error.starts_with(crate::tasks::REASSIGNMENT_REVIEW) {
+                    match crate::tasks::warn_reassignment_review(&self.store, conv) {
+                        Ok(Some(event)) => self.ui.event(&event),
+                        Ok(None) => {}
+                        Err(warning) => eprintln!("task reassignment warning: {warning}"),
+                    }
+                }
                 self.recheck_auto_continue(conv);
                 return;
             }
@@ -8108,6 +8115,32 @@ mod tests {
         assert_eq!(board.tasks[0].status, crate::tasks::Status::Blocked);
         assert_eq!(board.tasks[0].note.as_deref(), Some("GitHub checks are running"));
         assert!(said(&app, &conv).is_empty(), "a transferred block must still wait");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_transfer_warns_once_across_engines_and_preserves_the_board() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("Review older transfer").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        let before = crate::tasks::load_checked(app.store.dir()).unwrap();
+        let path = app.store.dir().join(format!("{conv}.tasks-reassignment.json"));
+        // Original on-disk schema has no task key, assignment identity or receipt ID.
+        let legacy = br#"{"note":"unverified transfer","changes":[{"task":1,"from":"claude","to":"gpt","status":"doing","note":null,"updated":2}]}"#;
+        std::fs::write(&path, legacy).unwrap();
+        for engine in [&app, &term, &app] {
+            engine.auto_continue(&conv);
+            until_idle(&[&app, &term], &conv).await;
+            assert_eq!(crate::tasks::load_checked(engine.store.dir()).unwrap(), before);
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), legacy);
+        }
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sender, council::CONSILIUM);
+        assert!(events[0].text.contains("Automatic handoff paused"));
+        assert!(events[0].text.contains(&format!("{conv}.tasks-reassignment.json")));
+        assert!(events[0].text.contains(".saved"));
+        assert!(!events[0].text.contains("unverified transfer"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

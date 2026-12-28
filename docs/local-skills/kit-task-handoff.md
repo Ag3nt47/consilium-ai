@@ -63,3 +63,10 @@ Automatic reassignment checks the most recent 256 events in this chat. The numbe
 current previous owner and exact stable task binding must all match. Missing or
 changed display numbers are left for human review. The board holds a reference,
 and the next owner needs the original synced message for details.
+
+If the chat says “Automatic handoff paused”, leave the receipt intact for a
+human to review. Older receipts can refer to task numbers that have since
+changed. Compare the board with the original messages, including newer blockers.
+The human can correct assignments on the board, close all Consilium windows and
+CLI sessions, then append `.saved` to the named receipt in the conversations
+folder and restart. Keep that copy. Never reconstruct a binding from a number.

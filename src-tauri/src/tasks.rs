@@ -55,6 +55,9 @@ struct ReassignmentChange {
     recipient_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_binding: Option<String>,
+    // Same-owner edits keep the assignment binding but change the record revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_revision: Option<Revision>,
     task: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_key: Option<String>,
@@ -768,11 +771,7 @@ pub(crate) fn reassign_with_capacity(
         )
     };
     if let Some(mut pending) = load_pending_reassignment(conversations, conversation)? {
-        let review = |reason: &str| {
-            format!(
-                "Pending task reassignment needs manual review because {reason}. The receipt was retained."
-            )
-        };
+        let review = |reason: &str| format!("{REASSIGNMENT_REVIEW} {reason}. The receipt was retained.");
         if pending.changes.is_empty() {
             return Err(review("the receipt contains no changes"));
         }
@@ -860,7 +859,7 @@ pub(crate) fn reassign_with_capacity(
         // A journal read failure must leave both receipt and board untouched.
         let board_changed = preview != stored.board;
         let before = std::mem::replace(&mut stored.board, preview);
-        let rebound = prepare_recipient_assignments(
+        let (rebound, changed) = prepare_recipient_assignments(
             &mut stored,
             &before,
             &mut pending.changes,
@@ -890,8 +889,7 @@ pub(crate) fn reassign_with_capacity(
             save_pending_reassignment(conversations, conversation, &pending)?;
         }
         if board_changed {
-
-
+            record_workspace_tasks(conversations, conversation, changed)?;
             save_stored(conversations, &stored)?;
         }
         return Ok(Some(pending.publication_key()));
@@ -906,6 +904,7 @@ pub(crate) fn reassign_with_capacity(
     let mut stored = load_stored(conversations)?;
     let keys = dispatch_keys(&stored)?;
     let mut outgoing_bindings = handoff::assignment_bindings(&stored, &keys)?;
+    let prefix = format!("{}:", stored.id);
     let before = stored.board.clone();
     let board = &mut stored.board;
     let mut work: Vec<usize> = board
@@ -937,6 +936,9 @@ pub(crate) fn reassign_with_capacity(
         let target = target.as_str();
         let task = &mut board.tasks[task_index];
         let task_key = keys.get(&task.id).ok_or("A task is missing its stable identity")?;
+        let record = task_key.strip_prefix(&prefix)
+            .and_then(|key| stored.records.get(key))
+            .ok_or(REASSIGNMENT_REVIEW)?;
         let previous = task.owner.replace(target.to_string()).unwrap_or_default();
         let source_binding = outgoing_bindings
             .remove(&task.id)
@@ -949,6 +951,7 @@ pub(crate) fn reassign_with_capacity(
         task.updated = now.saturating_add(offset as u64);
         receipt_changes.push(ReassignmentChange {
             source_binding: Some(source_binding),
+            source_revision: Some(record.revision.clone()),
             recipient_binding: None,
             task: task.id,
             task_key: Some(task_key.clone()),
@@ -966,13 +969,13 @@ pub(crate) fn reassign_with_capacity(
             note: note.clone(),
             changes: receipt_changes,
         };
-    prepare_recipient_assignments(
+    let (_, changed) = prepare_recipient_assignments(
         &mut stored,
         &before,
         &mut publication_receipt.changes,
     )?;
     save_pending_reassignment(conversations, conversation, &publication_receipt)?;
-
+    record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
     Ok(Some(publication_receipt.publication_key()))
 }
@@ -1554,13 +1557,13 @@ fn prepare_recipient_assignments(
     stored: &mut StoredBoard,
     before: &Board,
     changes: &mut [ReassignmentChange],
-) -> Result<bool, String> {
+) -> Result<(bool, BTreeSet<String>), String> {
     let transferred = validate_reassignment_batch(stored, before, changes)?;
     if transferred.is_empty() {
-        return Ok(false);
+        return Ok((false, BTreeSet::new()));
     }
 
-    record_changes_with_transfers(stored, before, &transferred)?;
+    let changed = record_changes_with_transfers(stored, before, &transferred)?;
     let prepared_keys = dispatch_keys(stored)?;
     let prepared = handoff::assignment_bindings(stored, &prepared_keys)?;
     let mut rebound = false;
@@ -1606,11 +1609,45 @@ fn prepare_recipient_assignments(
             rebound = true;
         }
     }
-    Ok(rebound)
+    Ok((rebound, changed))
 }
 
-const REASSIGNMENT_REVIEW: &str =
-        "Task reassignment identity changed. The receipt needs manual review.";
+pub(crate) const REASSIGNMENT_REVIEW: &str = "Pending task reassignment needs manual review.";
+
+/// One warning per saved receipt across both engines. Never publish the unverified
+/// transfer text or let a warning count as acknowledgement of the transfer.
+pub(crate) fn warn_reassignment_review(
+    store: &crate::store::Store,
+    conversation: &str,
+) -> Result<Option<crate::store::Event>, String> {
+    use sha2::{Digest, Sha256};
+    let _guard = lock_board(store.dir())?;
+    let Some(pending) = load_pending_reassignment(store.dir(), conversation)? else {
+        return Ok(None);
+    };
+    // A peer may have repaired or superseded the failed receipt before we got the lock.
+    let stored = load_stored_with(store.dir(), false)?;
+    if validate_reassignment_batch(&stored, &stored.board, &pending.changes).is_ok() {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&pending).map_err(|e| e.to_string())?;
+    let fingerprint = crate::watchdog::hex_encode(&Sha256::digest(bytes));
+    let marker = format!("task-transfer-review:{fingerprint}");
+    if store.load_for_reassignment(conversation)?.iter().any(|event| {
+        event.sender == crate::council::CONSILIUM && event.kind == "system"
+            && event.seen.contains(&marker)
+    }) {
+        return Ok(None);
+    }
+    let text = format!(
+        "Automatic handoff paused. Consilium could not match a saved transfer to the current tasks. \
+         Check the owners and blockers on the task board against the chat. Keep the newer work. \
+         After resolving the assignments, close Consilium and its CLI, rename \
+         {conversation}.tasks-reassignment.json in the conversations folder to end in .saved, \
+         then reopen Consilium. Keep the file for recovery."
+    );
+    store.append_note_about(conversation, crate::council::CONSILIUM, &text, vec![marker]).map(Some)
+}
 
 /// Validate every assignment before recovery or publication.
 /// Returns the task IDs whose transfers have not yet been committed.
@@ -1633,6 +1670,7 @@ fn validate_reassignment_batch(
     let mut seen = HashSet::new();
 
     // Validate the complete batch before allocating any new revision.
+    let prefix = format!("{}:", stored.id);
     for change in changes.iter() {
         let id = change.task;
         let key = keys.get(&id).ok_or(REASSIGNMENT_REVIEW)?;
@@ -1646,7 +1684,10 @@ fn validate_reassignment_batch(
             return Err(REASSIGNMENT_REVIEW.into());
         }
         if owner == change.from.as_str() {
-            if source != current {
+            let record = key.strip_prefix(&prefix)
+                .and_then(|key| stored.records.get(key))
+                .ok_or(REASSIGNMENT_REVIEW)?;
+            if source != current || change.source_revision.as_ref() != Some(&record.revision) {
                 return Err(REASSIGNMENT_REVIEW.into());
             }
             transferred.insert(id);
@@ -2947,6 +2988,11 @@ Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>`
 mod tests {
     use super::*;
 
+    fn source_revision(d: &Path, id: u32) -> Revision {
+        load_stored(d).unwrap().records.into_values()
+            .find(|record| record.task.id == id).unwrap().revision
+    }
+
     mod reassignment_journal_tests {
         use super::*;
         use crate::store::Store;
@@ -2983,6 +3029,7 @@ mod tests {
                 note: "Tasks: fixture reassignment #2".into(),
                 changes: vec![ReassignmentChange {
                     source_binding: Some(dispatch.bindings[&2].clone()),
+                    source_revision: Some(source_revision(&d, 2)),
                     recipient_binding: None,
                     task: 2,
                     task_key: Some(keys[&2].clone()),
@@ -3003,6 +3050,15 @@ mod tests {
 
         fn events(store: &Store, conversation: &str) -> Vec<crate::store::Event> {
             store.load(conversation).unwrap()
+        }
+
+        #[test]
+        fn a_delayed_warning_does_not_flag_a_repaired_transfer() {
+            let (d, store, c, pending) = fixture();
+            assert!(warn_reassignment_review(&store, &c).unwrap().is_none());
+            assert!(events(&store, &c).is_empty());
+            assert!(pending.publication_key().publish_reassignment(&store, &c).unwrap().unwrap().appended);
+            let _ = std::fs::remove_dir_all(d);
         }
 
         #[test]
@@ -4125,6 +4181,37 @@ mod tests {
     }
 
     #[test]
+    fn automatic_handoffs_record_workspace_keys_on_first_save_and_recovery() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Managed handoff").unwrap().id;
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        let other = store.create("Original chat").unwrap().id;
+        apply(d, &other, "claude", &task_lines("TASK: take Review changes")).unwrap();
+        let before = load_stored(d).unwrap();
+        let expected: Vec<_> = before.records.keys().cloned().collect();
+        assert_eq!(expected.len(), 1);
+        let key = reassign_unavailable(d, &id, &["claude".into()], &["gpt".into()])
+            .unwrap().unwrap();
+        let evidence = || serde_json::from_slice::<WorkspaceTasks>(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(evidence().keys, expected);
+
+        // Reproduce an interrupted transfer whose workspace evidence cannot yet be saved.
+        save_stored(d, &before).unwrap();
+        std::fs::write(&file, b"{").unwrap();
+        assert!(reassign_unavailable(d, &id, &[], &[]).is_err());
+        assert_eq!(load_checked(d).unwrap(), before.board);
+        assert_eq!(std::fs::read(&file).unwrap(), b"{");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(reassign_unavailable(d, &id, &[], &[]).unwrap(), Some(key));
+        assert_eq!(evidence().keys, expected);
+        assert_eq!(load_checked(d).unwrap().tasks[0].owner.as_deref(), Some("gpt"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn managed_chats_accumulate_only_changed_record_keys_on_the_shared_board() {
         let root = dir();
         let store = crate::store::Store::new(root.join("conversations")).unwrap();
@@ -4741,6 +4828,7 @@ mod tests {
             note: "Tasks: fixture reassignment".into(),
             changes: vec![ReassignmentChange {
                 source_binding: Some(dispatch.bindings[&2].clone()),
+                source_revision: Some(source_revision(&d, 2)),
                 recipient_binding: None,
                 task: 1,
                 task_key: Some(keys[&2].clone()),
@@ -4767,7 +4855,9 @@ mod tests {
 
         let mut unbound_source = pending.clone();
         unbound_source.changes[0].source_binding = None;
-        for receipt in [empty, legacy, mixed, unbound_source] {
+        let mut unversioned = pending.clone();
+        unversioned.changes[0].source_revision = None;
+        for receipt in [empty, legacy, mixed, unbound_source, unversioned] {
             save_pending_reassignment(&d, "c", &receipt).unwrap();
             let saved = std::fs::read(&path).unwrap();
             for _ in 0..2 {
@@ -5593,6 +5683,28 @@ mod dispatch_identity_tests {
     impl Drop for Temp {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
+    #[test]
+    fn older_doing_receipt_cannot_overwrite_a_same_owner_blocker() {
+        let temp = Temp::new();
+        let d = &temp.0;
+        apply(d, "c", "claude", &task_lines("TASK: take Review work")).unwrap();
+        let before = load_stored(d).unwrap();
+        let binding = handoff::load_dispatch(d).unwrap().bindings;
+        reassign_unavailable(d, "c", &["claude".into()], &["gpt".into()]).unwrap().unwrap();
+        let path = reassignment_path(d, "c");
+        let receipt = std::fs::read(&path).unwrap();
+        save_stored(d, &before).unwrap();
+        apply(d, "c", "claude", &task_lines("TASK: blocked #1 - Waiting for approval")).unwrap();
+        let blocked = load_stored(d).unwrap();
+        assert_eq!(blocked.board.tasks[0].status, Status::Blocked);
+        assert_eq!(handoff::load_dispatch(d).unwrap().bindings, binding);
+        for _ in 0..2 {
+            assert_eq!(reassign_unavailable(d, "c", &[], &[]).unwrap_err(), REASSIGNMENT_REVIEW);
+            assert_eq!(load_stored(d).unwrap(), blocked);
+            assert_eq!(std::fs::read(&path).unwrap(), receipt);
+        }
+    }
+
     #[test]
     fn invalid_reassignment_batch_preserves_board_and_receipt() {
         let temp = Temp::new();
