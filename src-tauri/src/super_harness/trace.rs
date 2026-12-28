@@ -100,7 +100,7 @@ fn question<'a>(text: &'a str, language: &mut Language) -> Option<Goal<'a>> {
         Regex::new(
             r"(?ix-u)^what\s+(?:does|will)\s+
         (?:(?:(?:this|the|following|python3?|javascript|js)\s+)*function\s+return\s+for\s+)?
-        `?([a-z_]\w*)\s*\(([\x20-\x7e\t]*)\)`?(?:\s+return)?$",
+        `?([a-z_]\w*)\s*\(((?u:[^\r\n]*))\)`?(?:\s+return)?$",
         )
         .unwrap()
     });
@@ -242,7 +242,7 @@ pub(super) fn isolated(task: &str) -> Option<String> {
 
 fn interpret(task: &str, guest: bool) -> Option<String> {
     if task.len() > 4096
-        || !task.is_ascii()
+        || (!guest && !task.is_ascii())
         || task.replace("\r\n", "\n").contains('\r')
         || task
             .bytes()
@@ -1503,7 +1503,10 @@ fn run_guest(
             evaluate(&format!("{code}\n{name}"), mode)?
         }
         Goal::Call(name, args)
-            if identifier(name, false) && code.starts_with(&format!("def {name}(")) =>
+            if identifier(name, false)
+                && code
+                    .lines()
+                    .any(|line| line.starts_with(&format!("def {name}("))) =>
         {
             evaluate(&format!("{code}\n{name}({args})"), mode)?
         }
