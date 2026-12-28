@@ -2323,6 +2323,14 @@ impl Engine {
                                 || !exact && events.iter().any(|later| {
                                     later.id == trigger && later.seq > request.seq && later.seq < reply.seq
                                         && later.sender == "human" && later.kind == "message"
+                                        // A request with its own exact reply (such as Signal) keeps
+                                        // the queue separate, so nothing collapsed across it.
+                                        && !events.iter().any(|between| {
+                                            between.seq > request.seq && between.seq <= later.seq
+                                                && between.sender == "human" && between.kind == "message"
+                                                && (between.id == later.id || between.to.contains(agent))
+                                                && Dispatch::from(between).requires_exact_reply(&events)
+                                        })
                                 })
                         })
                 }));
@@ -9097,6 +9105,35 @@ mod tests {
         assert_eq!(replies("claude").len(), 1);
         assert_eq!(replies("claude")[0].trigger.as_deref(), Some(second.id.as_str()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_keeps_an_ordinary_request_a_signal_reply_did_not_answer() {
+        // The reply names the Signal request itself, or an ordinary one queued behind it.
+        for ordinary_after_signal in [false, true] {
+            let (app, term, dir) = pair(1);
+            let conv = app.store.create("signal is separate").unwrap().id;
+            let first = app.store.append(&conv, "human", "message", vec!["gpt".into()], "first").unwrap();
+            let ordinary = app.store.append(&conv, "human", "message", vec!["gpt".into()], "ordinary").unwrap();
+            let signal = app.store.append_human_with_context(
+                &conv, vec!["gpt".into()], "from Signal", vec![], Some("Signal"), None,
+                DeliveryContext { trigger: None, signal_group: Some("B=".into()) },
+            ).unwrap();
+            app.store.append_answer_with_trigger(&conv, "gpt", vec![], "signal answer", None, vec![], Some(signal.id.clone())).unwrap();
+            if ordinary_after_signal {
+                let last = app.store.append(&conv, "human", "message", vec!["gpt".into()], "last").unwrap();
+                app.store.append_answer_with_trigger(&conv, "gpt", vec![], "last answer", None, vec![], Some(last.id)).unwrap();
+            }
+            app.store.retract(&conv, &first.id).unwrap();
+            app.restart_after_deletion(&conv, first.seq, 1);
+            until_idle(&[&app, &term], &conv).await;
+            let events = app.store.load(&conv).unwrap();
+            let replies_to = |id: &str| events.iter()
+                .filter(|e| e.kind == "message" && e.sender == "gpt" && e.trigger.as_deref() == Some(id)).count();
+            assert_eq!(replies_to(&ordinary.id), 1, "the ordinary request still needs its answer");
+            assert_eq!(replies_to(&signal.id), 1, "the Signal request was already answered");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
