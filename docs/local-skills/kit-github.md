@@ -82,16 +82,18 @@ After a push GitHub builds and tests the commit. Read the result with one comman
 {tool:ci-status}
 ```
 
-Its last line says what to do:
+Read the result before changing anything. The command can succeed even when a check fails.
 
 | RESULT | What you do |
 |---|---|
 | `ALL PASSED` | Say so in one line. The work is checked. |
 | `STILL RUNNING` | Do not run it again at once. Take another task, or say it is running and stop. |
-| `FAILED` | The end of the failing log is printed. Fix the FIRST error, run that test here (`kit-run-tests`), commit, push, check again. |
+| `FAILED` | Read the failed job's log or follow the job link if the log is unavailable. Reproduce the first error locally with `kit-run-tests` before making a fix. |
 | `none have started` | Wait a minute and try once more; some projects only check pull requests. |
 
-By hand: `gh run list --limit 5`, then `gh run view RUN_ID --log-failed | tail -40`.
+For a specific commit, append its SHA to the tool command. On Windows PowerShell 5.1,
+use `ConvertFrom-Json` for GitHub responses. Double quotes inside a native command argument
+can be lost before the GitHub CLI receives a filter. Keep the CLI's terminal protections on.
 
 ## Get a copy of a project
 
