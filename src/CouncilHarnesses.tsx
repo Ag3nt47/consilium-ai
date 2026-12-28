@@ -3,7 +3,8 @@ import { api } from "./api";
 import { PILOT_ACTION, PilotPicker, type PilotMenu } from "./PilotPicker";
 import { sortAdapters, triedMark, type HarnessAdapter } from "./app-harness.mjs";
 import { HarnessIcon } from "./HarnessIcon";
-import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, pilotsFor, presetHarness, references, type Harness } from "./council-harnesses";
+import { connectAgentToHarnesses, harnessPilotNote } from "./harness-adapter.mjs";
+import { PRESETS, SUPER_HARNESS, appHarness, harnessBlocker, harnessPrompt, nameTaken, pilotsFor, presetHarness, references, type Harness } from "./council-harnesses";
 
 interface Props {
   versionMark?: React.ReactNode;
@@ -34,6 +35,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const [instructions, setInstructions] = useState("");
   const [catalogId, setCatalogId] = useState("");
   const [pilotDrafts, setPilotDrafts] = useState<Record<string, string>>({});
+  const [connectAllAgent, setConnectAllAgent] = useState("");
   const [newPilot, setNewPilot] = useState("");
   const [adapters, setAdapters] = useState<HarnessAdapter[]>();
   const [appError, setAppError] = useState("");
@@ -53,9 +55,9 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const blocker = !conversation ? "Open a conversation before running a harness."
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
     : busy ? "Wait for the current turn to finish before running a harness."
-    : !agents.length && selected?.kind === "builtin" ? "Add a local model to the Council or turn one on in this chat."
-    : !agents.length ? "No Council AI is ready. Check sign-in, usage and the power switches in this chat."
+    : !agents.length ? "No AI is ready. Check sign-in, usage and the power switches in this chat."
     : selected ? harnessBlocker(selected, runner, workspace, adapters) : "";
+  const pilotNote = selected ? harnessPilotNote(runner) : "";
 
   useLayoutEffect(() => {
     const element = dialog.current!;
@@ -123,6 +125,19 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     add(next);
   }
 
+  function connectAllHarnesses() {
+    if (!connectAllAgent) return;
+    const allTargets: Harness[] = [
+      SUPER_HARNESS,
+      ...PRESETS.map(presetHarness),
+      ...(adapters?.map(appHarness) ?? []),
+      ...references,
+      ...saved.filter((h) => h.kind === "custom"),
+    ];
+    save(connectAgentToHarnesses(saved, allTargets, connectAllAgent));
+    setError("");
+  }
+
   function remove() {
     const next = saved.filter((h) => h.id !== active);
     save(next);
@@ -187,7 +202,13 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
           </div>
         </> : !selected ? <>
           <h3>Add a harness to the Council</h3>
-          <p>Choose a cloud or local AI for each harness now or later in the Council.</p>
+          <p>Choose any cloud or local AI for each harness, or connect one AI to all harnesses at once.</p>
+          <div className="harness-row">
+            <PilotPicker agents={pilots.agents} name="all harnesses" value={connectAllAgent} choose={setConnectAllAgent} />
+            <button type="button" className="btn" disabled={!connectAllAgent} onClick={connectAllHarnesses}>
+              Connect to all harnesses
+            </button>
+          </div>
           <div className="harness-presets">
             {PRESETS.map((p) => {
               const added = saved.find((h) => h.id === p.id);
@@ -246,7 +267,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div>
           </> : <>
             {selected.kind === "builtin" ? <p>
-              Give a local AI short coding, reasoning or writing guidance. Supported calculations run directly.
+              Give any cloud or local AI short coding, reasoning or writing guidance. Supported calculations run directly.
               SwitchBlade installs and updates with Consilium. This run works even when automatic use is off.
             </p> : selected.kind === "custom" ? <details>
               <summary>Saved instructions</summary><p>{selected.instructions}</p>
@@ -257,6 +278,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </p> : preset && <p>{preset.description}</p>}
             <PilotPicker agents={agents} name={selected.name} disabled={pending} value={selected.agent}
               choose={(agent) => { pilots.assign(selected, agent); setError(""); }} />
+            {pilotNote && <small role="status">{pilotNote}</small>}
             <label>Task
               <textarea rows={4} maxLength={12000} disabled={pending} value={task}
                 placeholder={selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}

@@ -78,6 +78,7 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
+import { connectAgentToHarnesses, eligibleHarnessAgents } from "./harness-adapter.mjs";
 import { CouncilSection } from "./CouncilSection";
 import { BlueTeamContents } from "./BlueTeamContents";
 import { TransferMark, type TransferState } from "./TransferMark";
@@ -6072,11 +6073,14 @@ export default function App() {
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
   const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
-  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && !offHere.includes(a.id) && (a.available || isLocalOffline(a));
-  const harnessAgents = councilList.ordered.filter(harnessPilotReady);
+  const harnessAgents = eligibleHarnessAgents(agents, {
+    exhaustedIds: agents.filter(isExhausted).map((a) => a.id),
+    offHereIds: offHere,
+  });
   const pilots = {
     agents: harnessAgents, saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
+    assignMany: (targets: Harness[], agent: string) => saveHarnesses(connectAgentToHarnesses(harnesses, targets, agent)),
   };
   const switchBladeState: TransferState | null = updating && staged ? "installing"
     : downloadingUpdate ? "downloading" : checkingUpdate ? "checking"

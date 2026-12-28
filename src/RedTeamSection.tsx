@@ -6,7 +6,7 @@ import { ArchiveActions, type Recovery, type TransferFor } from "./ModelStorage"
 import { TransferMark } from "./TransferMark";
 import { CouncilSection } from "./CouncilSection";
 import { references } from "./council-harnesses";
-import { CatalogPilot, type PilotMenu } from "./PilotPicker";
+import { CatalogPilot, PilotPicker, type PilotMenu } from "./PilotPicker";
 
 /** Red Team AI harnesses can connect to configured local models and Council pilots. */
 export function RedTeamSection({ agents, archives, recover, move, pilots, openHarness, conversation, onChanged, onError, transferFor }: {
@@ -22,6 +22,7 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
   transferFor?: TransferFor;
 }) {
   const [busy, setBusy] = useState(false);
+  const [connectAllPilot, setConnectAllPilot] = useState("");
   const localHeading = useRef<HTMLHeadingElement>(null);
   const stored = archives.filter((item) => item.red_team);
   const live = agents.filter((agent) => agent.local_model && agent.red_team && agent.local_power &&
@@ -49,6 +50,14 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
       <button type="button" className="link" onClick={() => localHeading.current?.scrollIntoView({ block: "start" })}>
         Local AIs ({locals.length})
       </button>
+    </div>}
+    {pilots && <div className="red-team-actions">
+      <PilotPicker agents={pilots.agents} name="all Red Team harnesses" value={connectAllPilot} choose={setConnectAllPilot} />
+      <button type="button" className="link" disabled={!connectAllPilot} onClick={() => {
+        if (!connectAllPilot) return;
+        if (pilots.assignMany) pilots.assignMany(references, connectAllPilot);
+        else for (const card of references) pilots.assign(card, connectAllPilot);
+      }}>Connect to all Red Team</button>
     </div>}
     <div className="red-team-list">
       <ol aria-label="Harnesses">

@@ -23,9 +23,13 @@ const MINI_SCANNER_MANIFEST: &[u8] =
 const OPTIMUS_STATUS_ID: &str = "optimus-status";
 const OPTIMUS_STATUS_MANIFEST: &[u8] =
     include_bytes!("../builtin-modules/optimus-status.json");
-const BUILTIN_MODULES: [(&str, &[u8]); 2] = [
+const HARNESS_AI_ADAPTER_ID: &str = "harness-ai-adapter";
+const HARNESS_AI_ADAPTER_MANIFEST: &[u8] =
+    include_bytes!("../builtin-modules/harness-ai-adapter.json");
+const BUILTIN_MODULES: [(&str, &[u8]); 3] = [
     (crate::module_connectors::ANGERONA_MINI_SCANNER, MINI_SCANNER_MANIFEST),
     (OPTIMUS_STATUS_ID, OPTIMUS_STATUS_MANIFEST),
+    (HARNESS_AI_ADAPTER_ID, HARNESS_AI_ADAPTER_MANIFEST),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

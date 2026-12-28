@@ -34,8 +34,8 @@ export function withBuiltIns(saved: Harness[]): Harness[] {
   return [builtIn, ...saved.filter((h) => h.id !== SUPER_HARNESS.id)];
 }
 
-export function pilotsFor(harness: Harness, agents: AgentInfo[]): AgentInfo[] {
-  return harness.kind === "builtin" ? agents.filter((a) => a.local_model) : agents;
+export function pilotsFor(_harness: Harness, agents: AgentInfo[]): AgentInfo[] {
+  return agents;
 }
 
 export function presetHarness(preset: Preset): Harness {
@@ -103,9 +103,10 @@ export function nameTaken(name: string, saved: Harness[], editing: string, adapt
 
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
   adapters: HarnessAdapter[] | undefined): string {
-  if (harness.kind === "builtin" && !runner?.local_model) return "Choose a ready local AI to run SwitchBlade.";
-  if (runner?.local_power === "off") return "The assigned local AI is switched off. Turn it on in the Council before running.";
   if (runner?.local_power === "starting") return "The assigned local AI is still starting.";
+  if (runner && !runner.local_model && !runner.available) {
+    return "The assigned cloud AI is unavailable. Check sign-in or usage.";
+  }
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
     const match = adapters.find((a) => appHarness(a).id === harness.id && a.name === harness.name);

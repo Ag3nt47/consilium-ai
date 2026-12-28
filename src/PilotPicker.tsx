@@ -6,6 +6,7 @@ export interface PilotMenu {
   agents: AgentInfo[];
   saved: Harness[];
   assign: (harness: Harness, agent: string) => void;
+  assignMany?: (targets: Harness[], agent: string) => void;
   error: string;
 }
 

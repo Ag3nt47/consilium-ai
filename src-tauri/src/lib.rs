@@ -1411,12 +1411,21 @@ async fn send_message(
     )
 }
 
-/// Recheck the selected provider, including sign-in, before reserving a harness turn.
+/// Recheck the selected provider, auto-connecting non-members and powering on controlled local
+/// models when needed, before reserving a harness turn.
 #[tauri::command]
 async fn run_council_harness(state: State<'_, AppState>, id: String, agent: String, prompt: String) -> Result<Event, String> {
     let engine = &state.engine;
-    let runner = agents::by_id(&agent).filter(|_| engine.config.is_member(&agent))
-        .ok_or("Choose an AI on the Council.")?;
+    let runner = agents::by_id(&agent).ok_or("Choose a configured cloud or local AI.")?;
+    if !engine.config.is_member(&agent) {
+        engine.config.set_member(&agent, true)?;
+    }
+    if localpower::controlled(&agent) && !localpower::is_on(&agent) {
+        let report = power_on_local(&state, &agent, false, false, Some(&id)).await?;
+        if report.state != "on" {
+            return Err(format!("{} could not be started ({}).", runner.name, report.state));
+        }
+    }
     if !agents::status(runner, true, engine.config.access(&agent)).await.available {
         return Err(format!("{} is unavailable. Check its Council status and try again.", runner.name));
     }

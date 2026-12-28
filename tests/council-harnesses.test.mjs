@@ -42,9 +42,9 @@ test("Red Team catalogue harnesses accept pilots and build runnable prompts with
   for (const card of references) {
     const [item] = restore([{ ...card, name: "renamed", instructions: "override", agent: "gpt" }]);
     assert.deepEqual(item, { ...card, agent: "gpt" });
-    assert.equal(harnessBlocker(item, { id: "gpt", access: "edit" }, "/test", [adapter]), "");
-    assert.match(harnessBlocker(item, { id: "qwen", access: "edit", local_power: "off" }, "/test", [adapter]), /switched off/);
-    assert.match(harnessBlocker(item, { id: "qwen", access: "edit", local_power: "starting" }, "/test", [adapter]), /starting/);
+    assert.equal(harnessBlocker(item, { id: "gpt", access: "edit", available: true }, "/test", [adapter]), "");
+    assert.equal(harnessBlocker({ ...item, agent: "qwen" }, { id: "qwen", access: "edit", local_model: true, local_power: "off" }, "/test", [adapter]), "");
+    assert.match(harnessBlocker({ ...item, agent: "qwen" }, { id: "qwen", access: "edit", local_model: true, local_power: "starting" }, "/test", [adapter]), /starting/);
     const prompt = harnessPrompt(item, "Test");
     assert.match(prompt, new RegExp(`Run the ${card.name} harness\\.`));
     assert.match(prompt, /Red Team AI harness workflow/);
@@ -66,8 +66,9 @@ test("unreadable storage, stale IDs, blank workflows and duplicate entries are h
 });
 
 test("a missing runner stays unassigned and app harnesses require a live matching command adapter and suitable access", () => {
-  const ai = { id: "gpt", access: "edit" };
+  const ai = { id: "gpt", access: "edit", available: true };
   assert.match(harnessBlocker(custom, undefined, null, []), /unavailable/);
+  assert.match(harnessBlocker(custom, { id: "gpt", access: "edit", available: false }, null, []), /unavailable/);
   assert.equal(harnessBlocker(code, undefined, null, undefined), "");
   assert.match(harnessBlocker(app, ai, null, [adapter]), /project folder/);
   assert.match(harnessBlocker(app, ai, "/test", undefined), /Waiting/);
@@ -100,7 +101,7 @@ test("Add and the Council hover tree open the harness runner without using the c
   const ui = read("App.tsx");
   assert.match(ui, /setAddPanel\("harness"\)[\s\S]{0,100}Add New Harnesses/);
   assert.match(ui, /<CouncilControlTree name=\{harness\.name\} card=\{card\}/);
-  assert.match(ui, /harnessAgents = councilList\.ordered\.filter\(harnessPilotReady\)/);
+  assert.match(ui, /harnessAgents = eligibleHarnessAgents\(agents/);
   assert.match(ui, /<HarnessRow [^>]*agents=\{harnessAgents\}/);
   assert.match(ui, /menuLabel=\{pilotLabel\(harness\.name\)\}/);
   assert.match(ui, /<PilotOptions agents=\{agents\} name=\{harness\.name\} value=\{harness\.agent\} choose=\{open\}/);
@@ -138,13 +139,13 @@ test("SwitchBlade ships with fresh and existing Councils and keeps a single opti
   assert.throws(() => harnessPrompt(pinned, "   "));
 });
 
-test("SwitchBlade accepts only a ready local pilot, including restored choices", () => {
-  const cloud = { id: "gpt" };
-  const local = { id: "qwen", local_model: true };
+test("SwitchBlade and all harnesses accept any ready cloud or local pilot", () => {
+  const cloud = { id: "gpt", available: true };
+  const local = { id: "qwen", local_model: true, local_power: "off" };
   const agents = [cloud, local];
-  assert.deepEqual(pilotsFor(SUPER_HARNESS, agents), [local]);
+  assert.deepEqual(pilotsFor(SUPER_HARNESS, agents), agents);
   assert.deepEqual(pilotsFor(game, agents), agents);
-  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, cloud, null), /local AI/);
-  assert.match(harnessBlocker(SUPER_HARNESS, undefined, null), /local AI/);
+  assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, cloud, null), "");
   assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, local, null), "");
+  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, { id: "gpt", available: false }, null), /unavailable/);
 });

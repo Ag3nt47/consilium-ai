@@ -530,9 +530,6 @@ impl Engine {
     /// another turn or wake a standby AI, neither of which honours the selected runner.
     pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
         let prompt = prompt.trim();
-        if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
-            return Err("Choose a local AI for SwitchBlade.".into());
-        }
         if prompt.is_empty() {
             return Err("Give the harness a task to run.".into());
         }
@@ -4268,7 +4265,7 @@ checking what it would remove (list the folder first), so everything else still 
             // An exact answer uses the same admission and durable commit leases as a
             // model response. No project scan, server probe or extra inference is needed.
             let mut super_hint = String::new();
-            if local && !reviewing && answer == 1 && !cancel.is_cancelled() {
+            if (local || workload_host.harness_turn) && !reviewing && answer == 1 && !cancel.is_cancelled() {
                 if let Some(assist) = events.last().and_then(|e| {
                     crate::super_harness::prepare(e, agent.id, settings.super_harness, workload_host.harness_turn)
                 }) {
@@ -5418,7 +5415,7 @@ mod tests {
         assert_eq!(crate::super_harness::prepare(&event, "smalld", false, true).unwrap().answer.as_deref(), Some("5"));
         event.sender = "other".into();
         assert!(crate::super_harness::prepare(&event, "smalld", true, false).is_none());
-        assert!(Arc::new(engine).run_council_harness(&conv, "gpt", "/switchblade hello").is_err());
+        assert!(Arc::new(engine).run_council_harness(&conv, "gpt", "/switchblade hello").is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 
