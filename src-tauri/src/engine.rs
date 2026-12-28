@@ -42,6 +42,10 @@ pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// How often `watch` looks for what the other process has done.
 const WATCH_EVERY: Duration = Duration::from_millis(400);
+/// What a start is refused with while Stop is still saving which receipts it cancelled.
+const STOP_RECORDING: &str = "The council is still recording stopped Signal receipts.";
+/// How long an ordinary message waits for a refusal that passes by itself before it is reported.
+const ADMISSION_WAIT: Duration = Duration::from_secs(3);
 const STOP_CURSOR_TRIES: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -748,7 +752,8 @@ impl Engine {
         let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
             && dispatch.comes_from_signal(&self.store.load(id)?);
         let mut tried: Option<String> = None;
-        let mut admission_retries = 0;
+        let mut admission_retries = 0u64;
+        let mut first_refused: Option<std::time::Instant> = None;
         loop {
             let mut running = self.running.lock().unwrap();
             let lock = match running.get(id) {
@@ -811,15 +816,21 @@ impl Engine {
                 &mut running, Pending::for_event(id, targets.clone(), rounds, &event), lock, event.seq, None, require_saved,
             );
             if let Err(error) = begun {
-                // Stop can still be committing receipts or taking its try-locked snapshot.
-                // Retry the already appended event without holding the turn table. Never
-                // bypass the receipt barrier or append the message a second time.
-                if admission_retries < 3 && matches!(error.as_str(),
-                    "The conversation is appending a message." | "A local send is being recorded."
-                    | "The council is still recording stopped Signal receipts.") {
+                // Retry this saved message outside the turn table while Stop commits its receipts.
+                // Linked receipts keep their own durable deferral path.
+                let retry = match error.as_str() {
+                    "The conversation is appending a message." | "A local send is being recorded." if require_saved => {
+                        admission_retries < 3
+                    }
+                    "The conversation is appending a message." | "A local send is being recorded." | STOP_RECORDING => {
+                        !require_saved && first_refused.get_or_insert_with(std::time::Instant::now).elapsed() < ADMISSION_WAIT
+                    }
+                    _ => false,
+                };
+                if retry {
                     admission_retries += 1;
                     drop(running);
-                    std::thread::sleep(Duration::from_millis(20 * admission_retries));
+                    std::thread::sleep(Duration::from_millis(20 * admission_retries.min(3)));
                     continue;
                 }
                 self.mine.lock().unwrap().remove(&event.id);
@@ -1192,7 +1203,7 @@ impl Engine {
         if running.get(&pending.conversation).is_some_and(|active| {
             Arc::ptr_eq(&active.lock, &lock) && active.council.stop_record_pending()
         }) {
-            return Err("The council is still recording stopped Signal receipts.".into());
+            return Err(STOP_RECORDING.into());
         }
         // Every start owns the conversation turn lock here. A failed handoff can leave a saved
         // predecessor behind, regardless of what finally starts the replacement turn.
@@ -7763,6 +7774,42 @@ mod tests {
             assert_eq!(app.store.load(&conv).unwrap().iter()
                 .filter(|event| event.sender == "human" && event.text == "second").count(), 1);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_waits_for_a_stop_that_is_still_being_recorded() {
+        let (app, term, dir) = pair(300);
+        let conv = app.store.create("stop still recording").unwrap().id;
+        let (suggestion, report) = queued_peer_receipt(&app, &conv);
+        let receipt = app.send_with_delivery_context(
+            &conv, &report, vec![], vec!["gpt".into()], 1, Some("Mac"), Some("ev:peer/stop-write"),
+            DeliveryContext { trigger: Some(suggestion), signal_group: None },
+        ).unwrap();
+        // A folder where the record belongs keeps the stop from being saved until it is removed.
+        let record = app.store.dir().join(format!("{conv}.stopped-peer-receipts.json"));
+        std::fs::create_dir(&record).unwrap();
+        let council = app.running.lock().unwrap()[&conv].council.clone();
+        app.stop_by_person(&conv).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !council.stop_record_pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let unblock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            std::fs::remove_dir(&record).unwrap();
+        });
+        app.send(&conv, "second", vec!["gpt".into()], 1).unwrap();
+        unblock.join().unwrap();
+        assert!(app.store.stopped_peer_receipts(&conv).unwrap().contains(&receipt.id));
+        let started = std::time::Instant::now();
+        while !said(&app, &conv).iter().any(|line| line.contains("heard: second")) {
+            assert!(started.elapsed() < Duration::from_secs(30), "the newer message was never answered");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        until_idle(&[&app, &term], &conv).await;
+        assert_eq!(said(&app, &conv).iter().filter(|line| line.contains("heard: second")).count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
