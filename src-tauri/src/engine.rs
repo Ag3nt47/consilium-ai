@@ -2312,9 +2312,19 @@ impl Engine {
             .filter(|e| e.seq > seq && e.sender == "human" && e.kind == "message")
             .filter_map(|request| {
                 let mut remaining = request.clone();
+                // Ordinary messages waiting for the same AI collapse into the newest one, so its
+                // one reply names only that message although it answers the earlier ones too.
+                let exact = Dispatch::from(request).requires_exact_reply(&events);
                 remaining.to.retain(|agent| !events.iter().any(|reply| {
                     reply.seq > request.seq && reply.kind == "message" && !reply.text.trim().is_empty()
-                        && reply.sender == *agent && reply.trigger.as_deref() == Some(request.id.as_str())
+                        && reply.sender == *agent
+                        && reply.trigger.as_deref().is_some_and(|trigger| {
+                            trigger == request.id
+                                || !exact && events.iter().any(|later| {
+                                    later.id == trigger && later.seq > request.seq && later.seq < reply.seq
+                                        && later.sender == "human" && later.kind == "message"
+                                })
+                        })
                 }));
                 (!remaining.to.is_empty()).then_some(remaining)
             })
@@ -9065,6 +9075,27 @@ mod tests {
         recipients.sort_unstable();
         assert_eq!(recipients, ["claude", "gpt"]);
         assert!(said(&app, &conv).contains(&"claude: Claude heard: second".to_string()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_does_not_repeat_a_message_answered_through_a_later_one() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("superseded").unwrap().id;
+        let first = app.store.append(&conv, "human", "message", vec!["gpt".into()], "first").unwrap();
+        let second = app.store.append(&conv, "human", "message", vec!["gpt".into(), "claude".into()], "second").unwrap();
+        let third = app.store.append(&conv, "human", "message", vec!["gpt".into()], "third").unwrap();
+        app.store.retract(&conv, &first.id).unwrap();
+        // GPT's queue kept only "third", so this one reply covers "second" as well.
+        app.store.append_answer_with_trigger(&conv, "gpt", vec![], "both answered", None, vec![], Some(third.id)).unwrap();
+        app.restart_after_deletion(&conv, first.seq, 1);
+        until_idle(&[&app, &term], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        let replies = |who: &str| events.iter().filter(|e| e.kind == "message" && e.sender == who).collect::<Vec<_>>();
+        assert_eq!(replies("gpt").len(), 1, "GPT must not answer the same messages twice");
+        // Claude was asked only in "second", and nobody else's reply stands in for its own.
+        assert_eq!(replies("claude").len(), 1);
+        assert_eq!(replies("claude")[0].trigger.as_deref(), Some(second.id.as_str()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
