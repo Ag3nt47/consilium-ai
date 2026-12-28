@@ -141,8 +141,8 @@ fn recover_windows(
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::{
         IpHelper::{
-            FreeMibTable, GetIfEntry, GetIfTable2, SetIfEntry, MIB_IFROW,
-            MIB_IF_ADMIN_STATUS_UP, MIB_IF_TABLE2,
+            FreeMibTable, GetIfEntry, GetIfTable2, SetIfEntry, MIB_IFROW, MIB_IF_ADMIN_STATUS_UP,
+            MIB_IF_TABLE2,
         },
         Ndis::NET_IF_ADMIN_STATUS_DOWN,
     };
@@ -176,7 +176,9 @@ fn recover_windows(
         return Ok(false);
     };
     if authorized.is_cancelled() {
-        return Err("Automatic Ethernet recovery was cancelled before changing the adapter.".into());
+        return Err(
+            "Automatic Ethernet recovery was cancelled before changing the adapter.".into(),
+        );
     }
     let mut row = MaybeUninit::<MIB_IFROW>::zeroed();
     // SAFETY: zeroed MIB_IFROW is valid and dwIndex selects the interface to query.
@@ -211,7 +213,9 @@ fn recover_windows(
             if code == ERROR_ACCESS_DENIED {
                 let _ = crate::ethernet_helper::cancel();
             }
-            return Err("Automatic Ethernet recovery was cancelled while verifying the adapter.".into());
+            return Err(
+                "Automatic Ethernet recovery was cancelled while verifying the adapter.".into(),
+            );
         }
         thread::sleep(Duration::from_millis(250));
         let mut readback = MaybeUninit::<MIB_IFROW>::zeroed();
@@ -343,7 +347,9 @@ pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
         ));
     }
     if authorized.is_cancelled() {
-        return Err("Automatic Ethernet recovery was cancelled before changing the service.".into());
+        return Err(
+            "Automatic Ethernet recovery was cancelled before changing the service.".into(),
+        );
     }
     super::run_tool(
         "/usr/sbin/networksetup",
@@ -354,7 +360,9 @@ pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
     .ok_or_else(|| format!("macOS could not enable Ethernet service {service:?}."))?;
     for _ in 0..8 {
         if authorized.is_cancelled() {
-            return Err("Automatic Ethernet recovery was cancelled while verifying the service.".into());
+            return Err(
+                "Automatic Ethernet recovery was cancelled while verifying the service.".into(),
+            );
         }
         std::thread::sleep(Duration::from_millis(250));
         let state = super::run_tool(
@@ -368,7 +376,9 @@ pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
             return Ok(true);
         }
     }
-    Err(format!("macOS did not verify that Ethernet service {service:?} was enabled."))
+    Err(format!(
+        "macOS did not verify that Ethernet service {service:?} was enabled."
+    ))
 }
 
 #[cfg(any(target_os = "macos", test))]
