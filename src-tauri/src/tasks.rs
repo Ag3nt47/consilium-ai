@@ -2502,6 +2502,20 @@ impl Board {
         self.find(reference).is_some_and(|index| self.tasks[index].id == id)
     }
 
+    /// Resolve completion references as find_or_add does, and transfers as Op::Hand does.
+    /// Compare the whole reply before either operation can change the task.
+    pub(crate) fn handed_off_in(&self, completion: &str, ops: &[Op]) -> bool {
+        let Some(completion) = clean(completion) else { return false };
+        let row = self.find(&completion);
+        ops.iter().any(|op| match op {
+            Op::Hand { task, .. } => match row {
+                Some(index) => self.find(task) == Some(index),
+                None => task.eq_ignore_ascii_case(&completion),
+            },
+            _ => false,
+        })
+    }
+
     fn find(&self, reference: &str) -> Option<usize> {
         let r = reference.trim().trim_end_matches('.');
         let digits = r.strip_prefix('#').unwrap_or(r);

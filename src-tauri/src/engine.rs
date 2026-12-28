@@ -4215,10 +4215,10 @@ checking what it would remove (list the folder first), so everything else still 
                 // a rejected command is a receipt, even if the project was clean beforehand.
                 if local && crate::local_focus::proposes_action(&answer.text) {
                     answer.text = crate::work_check::hold_done_for_command(&answer.text);
-                } else if local && crate::local_focus::says_beyond(&answer.text) {
-                    // A handoff skips verification. A competing completion would close the
-                    // task before the board can apply the handoff or blocker.
-                    answer.text = crate::work_check::hold_done_for_handoff(&answer.text);
+                } else if local {
+                    if let Some(text) = crate::work_check::hold_done_for_handoff(&answer.text, workload_host.store.dir()) {
+                        answer.text = text;
+                    }
                 }
                 if let Some((text, count)) = crate::local_focus::hold_local_command_batch(local, &answer.text) {
                     answer.text = text;
@@ -5917,6 +5917,36 @@ mod tests {
         assert_eq!(tasks::load(engine.store.dir(), &conv).tasks[0].priority, Priority::Normal);
         drop(done.workload);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_local_handoffs_hold_only_the_matching_completion_in_either_order() {
+        use crate::tasks::{self, Op, Status};
+        for text in [
+            "TASK: done #2\nTASK: hand #2 to @gpt\nTASK: done #1",
+            "TASK: handoff #2 to @ChatGPT\nTASK: finished #2\nTASK: did #1",
+            "TASK: COMPLETE: Second task\nTASK: give #2 to @gpt\nTASK: finish #1",
+            "TASK: give Second task to @gpt\nTASK: completed 2.\nTASK: done #1",
+        ] {
+            let dir = std::env::temp_dir().join(format!("consilium-explicit-hand-{}", uuid::Uuid::new_v4()));
+            let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+            let conv = engine.store.create("Explicit handoff").unwrap().id;
+            let root = engine.store.dir();
+            let who = "localexplicit";
+            tasks::apply(root, &conv, who, &tasks::task_lines("TASK: take First task\nTASK: take Second task\nTASK: take Third task")).unwrap();
+            let before = tasks::load(root, &conv);
+            engine.store.append(&conv, "human", "message", vec![who.into()], "Report progress on your tasks").unwrap();
+            let (reply, _) = ask_local_model(&engine, &conv, "LocalExplicit", vec![text]).await;
+            let ops = tasks::task_lines(&reply.text);
+            assert!(matches!(ops.as_slice(), [Op::Hand { .. }, Op::Done { task }] if task == "#1"), "{}", reply.text);
+            tasks::apply(root, &conv, who, &ops).unwrap();
+            let after = tasks::load(root, &conv);
+            assert_eq!(after.tasks[0].status, Status::Done);
+            assert_eq!(after.tasks[1].status, Status::Doing);
+            assert_eq!(after.tasks[1].owner.as_deref(), Some("gpt"));
+            assert_eq!(after.tasks[2], before.tasks[2]);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

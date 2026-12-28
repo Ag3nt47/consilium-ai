@@ -543,19 +543,33 @@ pub fn recorded(text: &str) -> Vec<Recorded> {
 /// `reply` with its `TASK: done` lines held back, so the board keeps the task open until the
 /// checks pass. Lines inside a block are left alone.
 pub fn hold_done(reply: &str) -> String {
-    hold_done_until(reply, "the check passes")
+    hold_done_until(reply, "the check passes", |_| true)
 }
 
 /// A proposed command cannot supply its own receipt, even if an earlier check passed.
 pub(crate) fn hold_done_for_command(reply: &str) -> String {
-    hold_done_until(reply, "the command has run and its result is verified")
+    hold_done_until(reply, "the command has run and its result is verified", |_| true)
 }
 
-pub(crate) fn hold_done_for_handoff(reply: &str) -> String {
-    hold_done_until(reply, "the handoff is resolved and the work is verified")
+pub(crate) fn hold_done_for_handoff(reply: &str, conversations: &Path) -> Option<String> {
+    use crate::tasks::{self, Op};
+    let condition = "the handoff is resolved and the work is verified";
+    // BEYOND skips verification altogether. An explicit transfer alone only conflicts
+    // with completions for the same task, regardless of directive order.
+    if crate::local_focus::says_beyond(reply) {
+        return Some(hold_done_until(reply, condition, |_| true));
+    }
+    let ops = tasks::task_lines(reply);
+    if !ops.iter().any(|op| matches!(op, Op::Hand { .. })) || !ops.iter().any(|op| matches!(op, Op::Done { .. })) {
+        return None;
+    }
+    let board = tasks::load_checked(conversations).ok();
+    Some(hold_done_until(reply, condition, |task| {
+        board.as_ref().is_none_or(|board| board.handed_off_in(task, &ops))
+    }))
 }
 
-fn hold_done_until(reply: &str, condition: &str) -> String {
+fn hold_done_until(reply: &str, condition: &str, hold: impl Fn(&str) -> bool) -> String {
     let mut fenced = false;
     let mut out = String::with_capacity(reply.len());
     for line in reply.split_inclusive('\n') {
@@ -564,7 +578,7 @@ fn hold_done_until(reply: &str, condition: &str) -> String {
             fenced = !fenced;
         } else if !fenced && trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TASK:")) {
             // Use the board parser so aliases such as "finished" cannot bypass the hold.
-            if matches!(crate::tasks::task_lines(trimmed).as_slice(), [crate::tasks::Op::Done { .. }]) {
+            if matches!(crate::tasks::task_lines(trimmed).as_slice(), [crate::tasks::Op::Done { task }] if hold(task)) {
                 let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
                 out.push_str(&format!("(Consilium held back \u{201c}{}\u{201d} until {condition}.){ending}", trimmed[5..].trim()));
                 continue;
@@ -698,6 +712,31 @@ mod tests {
             assert!(held.contains("until the command has run and its result is verified"));
             assert!(matches!(crate::tasks::task_lines(&held).as_slice(), [crate::tasks::Op::Take { .. }]));
         }
+    }
+
+    #[test]
+    fn explicit_local_handoffs_cover_all_verbs_and_ignore_fenced_examples() {
+        use crate::tasks::{self, Op};
+        let dir = scratch("handoff");
+        tasks::apply(&dir, "c", "qwen", &tasks::task_lines("TASK: take First task\nTASK: take Second task")).unwrap();
+        let example = "```text\r\nTASK: give #1 to @gpt\r\nTASK: done #2\r\n```\r\n";
+        for done in ["done", "did", "FINISHED:", "finish", "complete", "completed"] {
+            for hand in ["hand", "HANDOFF:", "give"] {
+                let complete = format!("task: {done} #2");
+                let transfer = format!("Task: {hand} Second task to @gpt");
+                for (first, last) in [(&complete, &transfer), (&transfer, &complete)] {
+                    let text = format!("{first}\r\n{example}TASK: done #1\r\n{last}");
+                    let held = hold_done_for_handoff(&text, &dir).unwrap();
+                    assert!(held.contains(example), "{held}");
+                    let ops = tasks::task_lines(&held);
+                    assert_eq!(ops.len(), 2, "{held}");
+                    assert!(ops.contains(&Op::Done { task: "#1".into() }), "{held}");
+                    assert!(ops.contains(&Op::Hand { task: "Second task".into(), to: "@gpt".into() }), "{held}");
+                }
+            }
+        }
+        assert!(hold_done_for_handoff(&format!("{example}TASK: done #1"), &dir).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
