@@ -42,6 +42,10 @@ pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// How often `watch` looks for what the other process has done.
 const WATCH_EVERY: Duration = Duration::from_millis(400);
+/// What a start is refused with while Stop is still saving which receipts it cancelled.
+const STOP_RECORDING: &str = "The council is still recording stopped Signal receipts.";
+/// How long a message written right after Stop waits for that record, a few of its retries.
+const STOP_RECORDING_WAIT: Duration = Duration::from_secs(3);
 const STOP_CURSOR_TRIES: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -749,6 +753,7 @@ impl Engine {
             && dispatch.comes_from_signal(&self.store.load(id)?);
         let mut tried: Option<String> = None;
         let mut admission_retries = 0;
+        let mut stop_wait: Option<std::time::Instant> = None;
         loop {
             let mut running = self.running.lock().unwrap();
             let lock = match running.get(id) {
@@ -819,6 +824,16 @@ impl Engine {
                     admission_retries += 1;
                     drop(running);
                     std::thread::sleep(Duration::from_millis(20 * admission_retries));
+                    continue;
+                }
+                // Stop was pressed a moment ago and the turn it ended is still saving that. The
+                // message is already in the chat, so wait briefly instead of leaving it unanswered.
+                // A linked receipt is deferred below and has its own recovery.
+                if !require_saved && error == STOP_RECORDING
+                    && stop_wait.get_or_insert_with(std::time::Instant::now).elapsed() < STOP_RECORDING_WAIT
+                {
+                    drop(running);
+                    std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
                 self.mine.lock().unwrap().remove(&event.id);
@@ -1191,7 +1206,7 @@ impl Engine {
         if running.get(&pending.conversation).is_some_and(|active| {
             Arc::ptr_eq(&active.lock, &lock) && active.council.stop_record_pending()
         }) {
-            return Err("The council is still recording stopped Signal receipts.".into());
+            return Err(STOP_RECORDING.into());
         }
         // Every start owns the conversation turn lock here. A failed handoff can leave a saved
         // predecessor behind, regardless of what finally starts the replacement turn.
@@ -7750,6 +7765,36 @@ mod tests {
             }
             until_idle(&[&app, &term], &conv).await;
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_waits_for_a_stop_that_is_still_being_recorded() {
+        let (app, term, dir) = pair(300);
+        let conv = app.store.create("stop still recording").unwrap().id;
+        // A folder where the record belongs keeps the stop from being saved until it is removed.
+        let record = app.store.dir().join(format!("{conv}.stopped-peer-receipts.json"));
+        std::fs::create_dir(&record).unwrap();
+        app.send(&conv, "first", vec!["gpt".into()], 1).unwrap();
+        let council = app.running.lock().unwrap()[&conv].council.clone();
+        app.stop_by_person(&conv).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !council.stop_record_pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let unblock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            std::fs::remove_dir(&record).unwrap();
+        });
+        app.send(&conv, "second", vec!["gpt".into()], 1).unwrap();
+        unblock.join().unwrap();
+        let started = std::time::Instant::now();
+        while !said(&app, &conv).iter().any(|line| line.contains("heard: second")) {
+            assert!(started.elapsed() < Duration::from_secs(30), "the newer message was never answered");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        until_idle(&[&app, &term], &conv).await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
