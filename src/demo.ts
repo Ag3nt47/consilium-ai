@@ -1215,6 +1215,7 @@ export const demoApi = {
   removeCustomAi: async () => undefined,
   updateAvailable: async () => null,
   updateDownloadStatus: async () => ({ active: false, version: "" }),
+  cleanupStatus: async () => null,
   updateNow: async () => undefined,
   uiUpdateAvailable: async () => null,
   uiUpdateApply: async () => "",

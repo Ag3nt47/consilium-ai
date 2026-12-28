@@ -7,6 +7,7 @@ import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
 import type { CiStatus } from "./projects";
 import { invoke } from "@tauri-apps/api/core";
+import type { CleanupStatus } from "./cleanup-notice.mjs";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { demoData } from "./demo-data";
@@ -1483,6 +1484,7 @@ const appApi = {
   updateAvailable: () => invoke<StagedUpdate | null>("update_available"),
   /** Whether a GitHub release installer is currently downloading. */
   updateDownloadStatus: () => invoke<UpdateDownloadStatus>("update_download_status"),
+  cleanupStatus: () => invoke<CleanupStatus | null>("cleanup_status"),
   requestDraftInstallers: () => invoke<string | null>("request_draft_installers"),
   /** Pauses the AIs, installs the staged build and relaunches; their turns resume afterwards. */
   updateNow: () => invoke<void>("update_now"),

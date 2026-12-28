@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Cleanup notices** — Consilium shows how much space is free when cleanup starts. The closing notice shows free space before and after, how much was removed, and whether any cleanup step failed. Scheduled checks that have nothing due stay quiet.
+
 ## 0.5.7
 
 - **Your GitHub account** — Choose a public installer repository you own in Settings → Updates. Fresh installations make no release or build-status requests until connected. Changing repositories clears the previous lookup and release links.
