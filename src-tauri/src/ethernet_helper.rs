@@ -86,11 +86,6 @@ fn program_files() -> Result<PathBuf, String> {
 }
 
 #[cfg(windows)]
-fn helper_path() -> Result<PathBuf, String> {
-    Ok(helper_dir()?.join(HELPER_EXE))
-}
-
-#[cfg(windows)]
 fn helper_dir() -> Result<PathBuf, String> {
     Ok(program_files()?.join(HELPER_DIR))
 }
