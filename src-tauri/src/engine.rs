@@ -1144,8 +1144,11 @@ impl Engine {
         if ready.is_empty() && !pending {
             return Ok(None);
         }
-        let events = (!pending).then(|| self.store.load(conversation).unwrap_or_default());
-        let Some(note) = crate::tasks::reassign_with_capacity(
+        // A failed journal read must never look like an empty checkpoint history.
+        let events = (!pending)
+            .then(|| self.store.load_for_reassignment(conversation))
+            .transpose()?;
+        let Some(key) = crate::tasks::reassign_with_capacity(
             self.store.dir(),
             conversation,
             unavailable,
@@ -1156,21 +1159,15 @@ impl Engine {
             return Ok(None);
         };
         self.ui.task_board_changed();
-        let event = self
-            .store
-            .load(conversation)?
-            .into_iter()
-            .rev()
-            .find(|event| {
-                event.sender == council::CONSILIUM
-                    && event.kind == "system"
-                    && event.text == note
-            })
-            .map(Ok)
-            .unwrap_or_else(|| self.note(conversation, &note))?;
+        let Some(publication) = key.publish_reassignment(&self.store, conversation)? else {
+            return Ok(None);
+        };
+        if publication.appended {
+            self.ui.event(&publication.event);
+        }
         crate::peer_sync::share_board(conversation);
-        crate::tasks::acknowledge_reassignment(self.store.dir(), conversation, &note)?;
-        Ok(Some(event))
+        crate::tasks::acknowledge_reassignment(self.store.dir(), conversation, &key)?;
+        Ok(Some(publication.event))
     }
 
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
@@ -1721,7 +1718,23 @@ impl Engine {
             })
             .cloned()
             .collect();
-        let reassigned = self.reassign_unavailable_tasks(conv, &unavailable).ok().flatten().is_some();
+        // The board can already name the new owner while publication is pending.
+        // Do not start that owner until its handoff is durable in the conversation.
+        let reassigned = match self.reassign_unavailable_tasks(conv, &unavailable) {
+            Ok(note) => note.is_some(),
+            Err(error) => {
+                eprintln!("task reassignment: {error}");
+                if error.starts_with(crate::tasks::REASSIGNMENT_REVIEW) {
+                    match crate::tasks::warn_reassignment_review(&self.store, conv) {
+                        Ok(Some(event)) => self.ui.event(&event),
+                        Ok(None) => {}
+                        Err(warning) => eprintln!("task reassignment warning: {warning}"),
+                    }
+                }
+                self.recheck_auto_continue(conv);
+                return;
+            }
+        };
         let events = self.store.load(conv).unwrap_or_default();
         let board = crate::tasks::load(self.store.dir(), conv);
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
@@ -3141,10 +3154,14 @@ impl RealHost {
         let mut note = String::new();
         let mut numbers = HashMap::new();
         let mut handoffs = HashMap::new();
+        let mut handoff_bindings = HashMap::<u32, String>::new();
         let mut handoff_guidance = "";
         let lease = crate::task_reservations::reserve(&self.data.join("task-reservations"), |active| {
-            let (mut board, mut keys) = crate::tasks::load_dispatch_snapshot(self.store.dir())
+            let dispatch = crate::tasks::handoff::load_dispatch(self.store.dir())
                 .map_err(std::io::Error::other)?;
+            let mut board = dispatch.board;
+            let mut keys = dispatch.keys;
+            let mut bindings = dispatch.bindings;
             let now = store::now_ms();
             let blocked = council::policy_blocks(events);
             let config = self.config.regular();
@@ -3210,7 +3227,25 @@ impl RealHost {
                 note.push_str(&format!("\nTasks running in other requests: {}. Leave that work to its running request.",
                     busy.join(", ")));
             }
-            handoffs = crate::tasks::handoff::owned(&board, agent.id, &reserved);
+            handoffs = crate::tasks::handoff::owned(
+                &board,
+                agent.id,
+                &reserved,
+                &keys,
+                &bindings,
+                &dispatch.incoming,
+            );
+            handoff_bindings = board.tasks.iter()
+                .filter(|task| reserved.contains(&task.id)
+                    && task.owner.as_deref() == Some(agent.id))
+                .filter_map(|task| {
+                    let assignment = bindings.remove(&task.id)?;
+                    Some((
+                        task.id,
+                        crate::tasks::handoff::issued_binding(&assignment, task.id),
+                    ))
+                })
+                .collect();
             // Cloud AIs have the format in their full instructions. A local AI's window is small,
             // so it gets the format only with a task it could hand off.
             if agents::is_local(agent) {
@@ -3227,6 +3262,12 @@ impl RealHost {
                 let labels = granted.iter().map(|id| format!("#{id}")).collect::<Vec<_>>();
                 note.push_str(&format!("\nTasks reserved for this request: {}. Existing ownership remains authoritative; claim unowned work with TASK: take.",
                     labels.join(", ")));
+                // Only granted work owned by this agent gets a checkpoint binding.
+                for id in &granted {
+                    if let Some(binding) = handoff_bindings.get(id) {
+                        note.push_str(&format!("\nHandoff binding #{id}: {binding}"));
+                    }
+                }
                 note.push_str(&crate::tasks::handoff::for_granted(&handoffs, &granted, events));
                 note.push_str(handoff_guidance);
             }
@@ -5889,15 +5930,20 @@ mod tests {
 
     /// Two engines on one data folder, standing for the app and the terminal command.
     fn pair(delay: u64) -> (Arc<Engine>, Arc<Engine>, PathBuf) {
+        pair_with_test_host(Arc::new(Echo { delay }))
+    }
+
+    fn pair_with_test_host(host: Arc<dyn council::Host>) -> (Arc<Engine>, Arc<Engine>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("consilium-engine-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("council.json"), r#"{"members":["gpt","claude"]}"#).unwrap();
         let make = || {
+            let host = Arc::clone(&host);
             let e = Engine::open(&dir, Arc::new(Quiet), Box::new(|t| {
                 tokio::spawn(t);
             }))
             .unwrap()
-            .with_host(Box::new(move |_, _| Arc::new(Echo { delay })));
+            .with_host(Box::new(move |_, _| Arc::clone(&host)));
             let e = Arc::new(e);
             tokio::spawn(e.clone().watch(true));
             e
@@ -8073,29 +8119,261 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn saved_reassignment_retries_publication_and_dispatch_after_append_failure() {
+    async fn legacy_transfer_warns_once_across_engines_and_preserves_the_board() {
         let (app, term, dir) = pair(1);
+        let conv = app.store.create("Review older transfer").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        let before = crate::tasks::load_checked(app.store.dir()).unwrap();
+        let path = app.store.dir().join(format!("{conv}.tasks-reassignment.json"));
+        // Original on-disk schema has no task key, assignment identity or receipt ID.
+        let legacy = br#"{"note":"unverified transfer","changes":[{"task":1,"from":"claude","to":"gpt","status":"doing","note":null,"updated":2}]}"#;
+        std::fs::write(&path, legacy).unwrap();
+        for engine in [&app, &term, &app] {
+            engine.auto_continue(&conv);
+            until_idle(&[&app, &term], &conv).await;
+            assert_eq!(crate::tasks::load_checked(engine.store.dir()).unwrap(), before);
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), legacy);
+        }
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sender, council::CONSILIUM);
+        assert!(events[0].text.contains("Automatic handoff paused"));
+        assert!(events[0].text.contains(&format!("{conv}.tasks-reassignment.json")));
+        assert!(events[0].text.contains(".saved"));
+        assert!(!events[0].text.contains("unverified transfer"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fresh_reassignment_requires_a_readable_complete_journal() {
+        use crate::tasks::handoff;
+
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("initial reassignment read failure").unwrap().id;
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        app.bench.bench("claude", store::now_ms() + 600_000, true);
+
+        let before = handoff::load_dispatch(app.store.dir()).unwrap();
+        let binding = handoff::issued_binding(&before.bindings[&1], 1);
+        let packet = format!(
+            "HANDOFF #1\nTask binding: {binding}\nRemaining steps: Resume saved work\nEND HANDOFF"
+        );
+        let checkpoint = app.store.append(
+            &conv, "claude", "message", vec![], &packet,
+        ).unwrap();
+
+        let log = app.store.dir().join(format!("{conv}.jsonl"));
+        let saved_log = log.with_extension("jsonl.saved");
+        let original = std::fs::read(&log).unwrap();
+        let unavailable = vec!["claude".to_owned()];
+
+        let assert_refused = || {
+            assert!(app.reassign_unavailable_tasks(&conv, &unavailable).is_err());
+            let after = handoff::load_dispatch(app.store.dir()).unwrap();
+            assert_eq!(after.board, before.board);
+            assert_eq!(after.keys, before.keys);
+            assert_eq!(after.bindings, before.bindings);
+            assert!(!crate::tasks::has_pending_reassignment(app.store.dir(), &conv));
+            assert!(!app.busy(&conv));
+        };
+
+        // A concurrent append must also leave ownership untouched.
+        let writing = term.store.try_append_lock(&conv).unwrap();
+        assert_refused();
+        drop(writing);
+
+        // Missing and unreadable journals must leave ownership untouched.
+        std::fs::rename(&log, &saved_log).unwrap();
+        assert_refused();
+        assert!(!log.exists());
+        std::fs::create_dir(&log).unwrap();
+        assert_refused();
+        std::fs::remove_dir(&log).unwrap();
+        assert_eq!(std::fs::read(&saved_log).unwrap(), original);
+        std::fs::rename(&saved_log, &log).unwrap();
+
+        // Exercise incomplete and malformed events after a valid checkpoint.
+        for suffix in [b"{".as_slice(), b"{\n".as_slice()] {
+            let mut damaged = original.clone();
+            damaged.extend_from_slice(suffix);
+            std::fs::write(&log, &damaged).unwrap();
+            assert_refused();
+            assert_eq!(std::fs::read(&log).unwrap(), damaged);
+        }
+
+        std::fs::write(&log, &original).unwrap();
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+
+        let restored = handoff::load_dispatch(app.store.dir()).unwrap();
+        assert_eq!(restored.keys, before.keys);
+        assert_eq!(restored.board.tasks[0].owner.as_deref(), Some("gpt"));
+        assert!(!crate::tasks::has_pending_reassignment(app.store.dir(), &conv));
+
+        let events = app.store.load(&conv).unwrap();
+        // Give both requests the same checkpoint history. Only a real
+        // reservation grant may expose the saved work in the task note.
+        let other = term.store.create("Competing checkpoint request").unwrap().id;
+        let owner = RealHost::new(&app, &Pending::new(&conv, vec!["gpt".into()], 1));
+        let competitor = RealHost::new(&term, &Pending::new(&other, vec!["gpt".into()], 1));
+        let agent = agents::by_id("gpt").unwrap();
+        let task_key = restored.keys.get(&1).unwrap();
+
+        let acquire = |host: &RealHost| {
+            let (lease, note) = host.reserve_work(agent, &events).unwrap();
+            let lease = lease.expect("reservation must return a lease");
+            assert!(lease.claims().iter().any(|claim|
+                claim.task.as_deref() == Some(task_key.as_str())));
+            assert!(note.contains("Handoff binding #1:"));
+            assert_eq!(note.matches("Handoff #1 from claude").count(), 1);
+            assert_eq!(note.matches("Remaining steps: Resume saved work").count(), 1);
+            lease
+        };
+
+        let granted = acquire(&owner);
+        let (blocked, note) = competitor.reserve_work(agent, &events).unwrap();
+        let blocked = blocked.expect("competing request must retain its request lease");
+        assert!(blocked.claims().iter().all(|claim| claim.task.is_none()));
+        assert!(note.contains("Tasks running in other requests: #1"));
+        assert!(!note.contains("Handoff binding #1:"));
+        assert!(!note.contains("Handoff #1 from claude"));
+        assert!(!note.contains("Resume saved work"));
+
+        // Prove the exclusion was caused by the outstanding reservation.
+        drop((blocked, granted));
+        drop(acquire(&competitor));
+
+        let notes = events.iter()
+            .filter(|event| event.sender == council::CONSILIUM
+                && event.text.contains("reassigned #1 owned work"))
+            .count();
+        assert_eq!(notes, 1);
+
+        let messages: Vec<_> = events.iter()
+            .filter(|event| event.kind == "message")
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, checkpoint.id);
+        assert_eq!(messages[0].text, packet);
+        assert_eq!(messages[0].sender, "claude");
+        assert_eq!(messages[1].sender, "gpt");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_reassignment_retries_publication_and_dispatch_after_append_failure() {
+        fn transfer_note(event: &Event) -> bool {
+            event.sender == council::CONSILIUM
+                && event.text.contains("reassigned #1 owned work")
+        }
+
+        #[derive(Default)]
+        struct StartProbe {
+            journal: std::sync::OnceLock<(std::sync::Weak<Engine>, String)>,
+            starts: std::sync::Mutex<Vec<(String, bool)>>,
+        }
+
+        impl council::Host for StartProbe {
+            fn ask(
+                &self, agent: &'static Agent, answer: u32, rounds: u32,
+                events: Vec<Event>, cancel: CancellationToken,
+            ) -> council::Reply {
+                let mut starts = self.starts.lock().unwrap();
+                let (engine, conv) = self.journal.get().unwrap();
+                let published = engine.upgrade().unwrap().store.load(conv)
+                    .is_ok_and(|events| events.iter().any(transfer_note));
+                starts.push((agent.id.to_string(), published));
+                drop(starts);
+                council::Host::ask(&Echo { delay: 1 }, agent, answer, rounds, events, cancel)
+            }
+
+            fn event(&self, _event: &Event) {}
+            fn thinking(&self, _agents: Vec<String>, _round: u32) {}
+            fn installed(&self, _agent: &'static Agent) -> bool { true }
+            fn remember(&self, _agent: &'static Agent, _reply: &str) -> Option<String> { None }
+        }
+
+        let probe = Arc::new(StartProbe::default());
+        let (app, term, dir) = pair_with_test_host(probe.clone());
         let conv = app.store.create("recover quota failover").unwrap().id;
+        probe.journal.set((Arc::downgrade(&app), conv.clone())).unwrap();
         save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
         app.bench.bench("claude", store::now_ms() + 600_000, true);
         let log = app.store.dir().join(format!("{conv}.jsonl"));
         let saved_log = app.store.dir().join(format!("{conv}.jsonl.before-append-failure"));
-        std::fs::rename(&log, &saved_log).unwrap();
-        std::fs::create_dir(&log).unwrap();
+        let original = std::fs::read(&log).unwrap();
+        assert!(!crate::tasks::has_pending_reassignment(app.store.dir(), &conv));
 
-        app.auto_continue(&conv);
-        assert_eq!(
-            crate::tasks::load(app.store.dir(), &conv).tasks[0].owner.as_deref(),
-            Some("gpt"),
-            "the ownership save precedes the injected note failure",
+        // Leave both journal reads intact. Only the append path takes this hook.
+        let fail_next_append = || {
+            let target = log.clone();
+            let backup = saved_log.clone();
+            app.store.before_append_lock_for_test(move || {
+                std::fs::rename(&target, &backup).unwrap();
+                std::fs::create_dir(&target).unwrap();
+            });
+        };
+        let verify_failure_and_restore = || {
+            assert!(log.is_dir(), "publication never reached the append hook");
+            assert_eq!(std::fs::read(&saved_log).unwrap(), original);
+            assert_eq!(
+                crate::tasks::load(app.store.dir(), &conv).tasks[0].owner.as_deref(),
+                Some("gpt"),
+                "the ownership transfer must survive failed publication",
+            );
+            assert!(crate::tasks::has_pending_reassignment(app.store.dir(), &conv));
+            assert!(!app.busy(&conv));
+            assert!(!term.busy(&conv));
+            assert!(
+                probe.starts.lock().unwrap().is_empty(),
+                "a provider started before reassignment publication succeeded",
+            );
+            std::fs::remove_dir(&log).unwrap();
+            std::fs::rename(&saved_log, &log).unwrap();
+        };
+
+        fail_next_append();
+        let error = app.reassign_unavailable_tasks(&conv, &["claude".to_owned()])
+            .err().expect("fresh reassignment must report the append failure");
+        assert!(
+            error.starts_with("The message could not be saved:"),
+            "unexpected publication error: {error}",
         );
-        assert!(crate::tasks::has_pending_reassignment(app.store.dir(), &conv));
-        assert!(!app.busy(&conv));
+        verify_failure_and_restore();
 
-        std::fs::remove_dir(&log).unwrap();
-        std::fs::rename(&saved_log, &log).unwrap();
+        // The journal is writable and GPT owns the work. A damaged receipt
+        // must still block dispatch until we can publish the original transfer.
+        let receipt = app.store.dir().join(format!("{conv}.tasks-reassignment.json"));
+        let intact = std::fs::read(&receipt).unwrap();
+        std::fs::write(&receipt, b"{").unwrap();
         app.auto_continue(&conv);
         until_idle(&[&app, &term], &conv).await;
+        assert!(probe.starts.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(&log).unwrap(), original);
+        assert_eq!(std::fs::read(&receipt).unwrap(), b"{");
+        assert!(app.rechecking.lock().unwrap().contains_key(&conv));
+        std::fs::remove_file(&receipt).unwrap();
+        std::fs::create_dir(&receipt).unwrap();
+        app.auto_continue(&conv);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(probe.starts.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(&log).unwrap(), original);
+        std::fs::remove_dir(&receipt).unwrap();
+        std::fs::write(&receipt, intact).unwrap();
+
+        // A pending transfer must attempt publication again before dispatch.
+        fail_next_append();
+        app.auto_continue(&conv);
+        verify_failure_and_restore();
+
+        // A newly opened engine must recover from disk, without the retry
+        // timer or the original engine's in-memory quota information.
+        let host = probe.clone();
+        let restarted = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(|task| {
+            tokio::spawn(task);
+        })).unwrap().with_host(Box::new(move |_, _| host.clone())));
+        restarted.auto_continue(&conv);
+        until_idle(&[&app, &term, &restarted], &conv).await;
 
         assert!(!crate::tasks::has_pending_reassignment(app.store.dir(), &conv));
         let notes: Vec<_> = app
@@ -8103,9 +8381,14 @@ mod tests {
             .load(&conv)
             .unwrap()
             .into_iter()
-            .filter(|event| event.sender == council::CONSILIUM && event.text.contains("reassigned #1 owned work"))
+            .filter(transfer_note)
             .collect();
         assert_eq!(notes.len(), 1, "the durable retry publishes one transfer note");
+        assert_eq!(
+            probe.starts.lock().unwrap().as_slice(),
+            &[("gpt".to_owned(), true)],
+            "GPT must start exactly once with the transfer note already saved",
+        );
         assert_eq!(said(&app, &conv), vec!["gpt: ChatGPT heard: ".to_string()]);
         let _ = std::fs::remove_dir_all(dir);
     }

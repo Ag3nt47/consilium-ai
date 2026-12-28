@@ -165,9 +165,10 @@ Unix subprocess fixtures remain hosted-runtime checks. The observed Mac hang
 has not been captured in a live thread sample; hosted
 platform checks and installed Mac window/send verification remain deployment
 steps. Native Bluetooth work is isolated from this repair.
-The Mac CI/build jobs use GitHub's standard `macos-15-intel` runner after repeated
-Apple Silicon runner allocation stalls. The release still installs both Rust
-targets and builds the universal Intel/Apple Silicon installer.
+Mac checks and installer builds use GitHub’s standard `macos-26-intel` runner.
+On a rerun, they use `macos-26` on Apple Silicon so an Intel allocation failure
+doesn't block a retry. Both builds use the same universal Intel and Apple Silicon
+installer target.
 
 Matrix rain follow-up: decorative code trails remain visible through the glass
 surfaces, frame pacing preserves the selected 15/30/60 FPS cadence, and completion
