@@ -7771,25 +7771,26 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_waits_for_a_stop_that_is_still_being_recorded() {
-        let (app, term, dir) = pair(300);
+        let (app, term, dir) = pair(1_000);
         let conv = app.store.create("stop still recording").unwrap().id;
-        // A folder where the record belongs keeps the stop from being saved until it is removed.
-        let record = app.store.dir().join(format!("{conv}.stopped-peer-receipts.json"));
-        std::fs::create_dir(&record).unwrap();
         app.send(&conv, "first", vec!["gpt".into()], 1).unwrap();
-        let council = app.running.lock().unwrap()[&conv].council.clone();
-        app.stop_by_person(&conv).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !council.stop_record_pending() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        let (turn, council) = {
+            let running = app.running.lock().unwrap();
+            (running[&conv].turn.clone(), running[&conv].council.clone())
+        };
+        // Stop has been asked for, and saving it takes longer than the few short retries used to.
+        council.request_stop_record();
+        assert!(council.stop_record_pending());
+        let stopping = tokio::spawn({
+            let (app, conv) = (app.clone(), conv.clone());
+            async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                app.stop_and_wait_for(&conv, STOP_GRACE, Some(&turn)).await
             }
-        }).await.unwrap();
-        let unblock = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            std::fs::remove_dir(&record).unwrap();
         });
         app.send(&conv, "second", vec!["gpt".into()], 1).unwrap();
-        unblock.join().unwrap();
+        assert!(!council.stop_record_pending(), "the message started a turn before the stop was saved");
+        stopping.await.unwrap();
         let started = std::time::Instant::now();
         while !said(&app, &conv).iter().any(|line| line.contains("heard: second")) {
             assert!(started.elapsed() < Duration::from_secs(30), "the newer message was never answered");
