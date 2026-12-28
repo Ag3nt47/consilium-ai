@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.9
+
+- **Red Team AI & Harnesses** — Removed the `Reference only` restriction on Red Team cards so they run with their assigned AI using the chat's existing tools and permissions, and connected configured local models (including offline local AI runners in SwitchBlade and other harnesses).
+- **Local mesh recovery** — Improved local mesh recovery across Ethernet and Proton VPN transitions.
+- **Auto-run approvals** — Recovered Auto-run approvals across busy turns and restarts.
+- **Deletion restart** — Preserved unanswered requests (including failed and separately addressed Council requests) after message deletion without repeating messages already answered through a later one.
+- **Local AI & Windows CI checks** — Kept failed local checks and handoffs on the assigned task, and restored Windows PowerShell GitHub CI check reporting with links to unavailable job logs.
+
 ## 0.5.8
 
 - **Cleanup notices** — Consilium shows how much space is free when cleanup starts. The closing notice shows free space before and after, how much was removed, and whether any cleanup step failed. Scheduled checks that have nothing due stay quiet.
