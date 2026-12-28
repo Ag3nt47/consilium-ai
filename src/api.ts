@@ -424,6 +424,9 @@ export interface Council {
   members: string[];
   local_ai_favorite?: string | null;
   local_ai_fallback_order?: string[];
+  auto_local_backup?: boolean;
+  local_backup_min_free_ram_mb?: number;
+  local_backup_cloud_below_percent?: number;
   access: Record<string, Access>;
   default_workspace: string | null;
   default_access: Access;
@@ -1353,8 +1356,22 @@ const appApi = {
   getCouncil: () => invoke<Council>("get_council"),
   getUpdateRepository: () => invoke<string | null>("get_update_repository"),
   setUpdateRepository: (repository: string | null) => invoke<string | null>("set_update_repository", { repository }),
-  setLocalAiPreferences: (favorite: string | null, order: string[]) =>
-    invoke<Council>("set_local_ai_preferences", { favorite, order }),
+  setLocalAiPreferences: (
+    favorite: string | null,
+    order: string[],
+    options?: {
+      autoBackup?: boolean;
+      minFreeRamMb?: number;
+      cloudBelowPercent?: number;
+    },
+  ) =>
+    invoke<Council>("set_local_ai_preferences", {
+      favorite,
+      order,
+      autoBackup: options?.autoBackup,
+      minFreeRamMb: options?.minFreeRamMb,
+      cloudBelowPercent: options?.cloudBelowPercent,
+    }),
   setDefaultAccess: (access: Access) => invoke<void>("set_default_access", { access }),
   setDefaultWorkspace: (folder: string | null) => invoke<string | null>("set_default_workspace", { folder }),
   getMemory: () => invoke<string>("get_memory"),
