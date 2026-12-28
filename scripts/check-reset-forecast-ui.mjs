@@ -16,13 +16,23 @@ assert.ok(signalLiteral, "Use the exact regression signal from the unit test");
 const signal = runInNewContext(`(${signalLiteral[1]})`);
 const serializedSignal = JSON.stringify(signal);
 
+const mockReleaseRuns = `<script>
+const fetchPage = window.fetch.bind(window);
+window.fetch = (url, options) => typeof url === "string" &&
+  url.startsWith("https://api.github.com/repos/Ag3nt47/consilium-ai/actions/workflows/release.yml/runs?")
+    ? Promise.resolve(Response.json({workflow_runs:[]}))
+    : fetchPage(url, options);
+</script>`;
+
 await writeFile(join(folder, "index.html"), `<!doctype html><html><body><div id="root"></div>
+${mockReleaseRuns}
 <script type="module">
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { demoApi } from "/src/demo";
-import App from "/src/App";
+import { loadDemo } from "/src/demo-data";
 import "/src/styles.css";
+await loadDemo();
+const { demoApi } = await import("/src/demo");
 const scenario = new URLSearchParams(location.search).get("scenario") || "normal";
 const official = scenario === "normal" ? ${JSON.stringify(serializedSignal)}
   : scenario === "long" ? "Reset window is expected after the next scheduled deployment. ".repeat(160)
@@ -33,6 +43,7 @@ demoApi.resetForecast = async () => {
   return { chance_24h: 65, chance_48h: 88, confidence: "high", last_reset_at: null,
     official, fetched_at: 1796083200000 };
 };
+const { default: App } = await import("/src/App");
 createRoot(document.getElementById("root")).render(React.createElement(App));
 </script></body></html>`);
 

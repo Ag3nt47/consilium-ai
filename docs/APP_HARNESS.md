@@ -1,5 +1,37 @@
 # App harness
 
+## Run a harness from the Council
+
+Open **Add → Add New Harnesses**. Choose **Game Development** to implement and playtest a feature,
+**Code Analysis** to request a review without edits, or **Create custom harness** to save your own
+instructions. You can also select an app or catalogue entry. Use **Choose Pilot Ai** on the harness
+to pick a cloud or local Council member, then select **Add to Council**. You can leave the pilot
+unassigned and choose one later.
+
+Every app under **Settings → Tools and terminal → App harness** has the same picker. Selecting
+a pilot there adds the harness to the Council or updates its existing row. You can save a pilot
+before installing an app. Use **Refresh apps** after installing software or adding an adapter.
+An app needs a detected installation and a command adapter to run. The four reference cards
+under **Red Team AI** can save a pilot and join the Council, but have no runnable adapters.
+
+In **Council → Harnesses**, hover over the harness or activate **Choose Pilot Ai** with a click or
+Enter. The menu groups ready AIs by cloud and local and shows their current access. Select an AI
+to open the task form. **Run or manage** keeps the previous assignment. **No pilot assigned**
+clears the choice for just that harness. Escape closes the menu without changing the pilot.
+Enter a task and select **Run harness**. Only that button submits work. The task and instructions
+appear in the shared chat. The regular message draft, attachments and AI selections stay in place.
+
+Start a run in an idle chat on the computer that owns it. The picker lists ready Council members
+that are on in that chat. If the selected AI becomes unavailable, choose another or turn it back on.
+App adapters require a project folder and at least **Edit project** access. Normal command approvals
+and access settings still apply. Without a project, the other workflows can use the text in the chat.
+
+Each computer remembers its own harnesses and chosen AIs. Use **Edit** to change custom instructions
+or **Remove** to take a harness off the Council. These actions leave past messages and installed
+apps intact.
+
+## How app adapters work
+
 The app harness lets the AIs in a conversation drive creative, engineering and game software on
 your computer, in the background wherever the app has a way to do that: Blender, ffmpeg, Godot, Unreal Engine, Unity,
 DaVinci Resolve, FreeCAD, OpenSCAD, ImageMagick, Inkscape, GIMP, MLT (Kdenlive and Shotcut

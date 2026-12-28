@@ -129,7 +129,8 @@ test("every correction the engine writes has words, and the window knows each en
     ...[...recorder.matchAll(/self\.corrected\("([a-z_]+)"\)/g)].map((match) => match[1]),
     ...[...engine.matchAll(/work_log\.held\("([a-z_]+)"/g)].map((match) => match[1]),
   ]);
-  assert.equal(names.size, 18, [...names].join(" "));
+  assert.equal(names.size, 19, [...names].join(" "));
+  assert.equal(correctionLabel("missing_checkout"), "tried to pull updates outside a Git checkout");
   for (const name of names) assert.notEqual(correctionLabel(name), name.replace(/_/g, " "), `${name} has no wording`);
   const outcomes = recorder.match(/pub enum Outcome \{([\s\S]*?)\n\}/)[1].match(/^\s+[A-Z]\w+,/gm).map((line) => line.trim().replace(",", ""));
   assert.deepEqual(outcomes.map((name) => name.replace(/[A-Z]/g, (letter, at) => (at ? "_" : "") + letter.toLowerCase())), OUTCOMES.map((outcome) => outcome.id));
@@ -199,4 +200,12 @@ test("local AIs think before they answer unless the person turns it off", () => 
   assert.match(read("src/demo.ts"), /setLocalThinking: async/);
   assert.match(read("src-tauri/src/lib.rs"), /^\s+set_local_thinking,$/m);
   assert.match(read("src/App.tsx"), /<LocalThinkingSwitch\s+on=\{council\?\.local_thinking \?\? true\}/);
+});
+
+test("SwitchBlade shortcuts stay visible without improving a model's speed or success rate", () => {
+  const direct = turn({ requests: 0, duration_ms: 0, super_harness: { direct: true, route: "math" } });
+  const actual = turn({ duration_ms: 5400, super_harness: { direct: false, route: "code" } });
+  assert.deepEqual(summarize([actual, direct]), summarize([actual]));
+  assert.deepEqual(summarize([direct]), []);
+  assert.equal(filterTurns([actual, direct], { model: "", outcome: "" }).length, 2);
 });

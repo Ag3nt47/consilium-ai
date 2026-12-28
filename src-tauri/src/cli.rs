@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "model-archive", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -34,6 +34,8 @@ Usage:
   consilium status                   the council: who is in it, signed in, access
   consilium check                    one tiny test message to every AI (uses a little allowance)
   consilium task-audit               review the shared task ledger and duplicate candidates (JSON)
+  consilium model-archive move|restore MODEL FOLDER [--apply]
+                                     preview an Ollama model transfer or apply it with --apply
   consilium install-cli              install this `consilium` command for your terminal
   consilium watchdog-signal setup    set up the private Signal restart group (Windows)
   consilium watchdog-signal commands post the Watchdog command list to Signal
@@ -67,6 +69,35 @@ const CHAT_HELP: &str = "  /to NAMES       who is asked: gpt, claude, gemini, co
   /status         the council
   /quit           leave (Ctrl-D too); AIs still answering are stopped
 @name in a message also asks that AI.";
+
+const ARCHIVE_USAGE: &str = "Usage: consilium model-archive move|restore MODEL FOLDER [--apply]
+Provide the model tag and an existing parent folder for Consilium-models.
+Without --apply, both commands preview the transfer and leave files unchanged.";
+
+struct ArchiveOptions {
+    model: String,
+    folder: PathBuf,
+    restore: bool,
+    apply: bool,
+}
+
+fn parse_model_archive(args: &[String]) -> Result<ArchiveOptions, &'static str> {
+    let [action, model, folder, flags @ ..] = args else { return Err(ARCHIVE_USAGE) };
+    let restore = match action.as_str() {
+        "move" => false,
+        "restore" => true,
+        _ => return Err(ARCHIVE_USAGE),
+    };
+    let apply = match flags {
+        [] => false,
+        [flag] if flag == "--apply" => true,
+        _ => return Err(ARCHIVE_USAGE),
+    };
+    if [model, folder].iter().any(|arg| arg.trim().is_empty() || arg.starts_with('-')) {
+        return Err(ARCHIVE_USAGE);
+    }
+    Ok(ArchiveOptions { model: model.clone(), folder: expand(folder), restore, apply })
+}
 
 #[derive(Debug, Default, PartialEq)]
 struct Opts {
@@ -480,6 +511,41 @@ pub fn main(args: Vec<String>) -> i32 {
         }
         _ => {}
     }
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => return fail(&e.to_string()),
+    };
+    // Archive transfers use the local model store directly, without opening a council or conversation.
+    if command == "model-archive" {
+        if matches!(&args[1..], [flag] if flag == "--help" || flag == "-h") {
+            print(&format!("{ARCHIVE_USAGE}\n"));
+            return 0;
+        }
+        let opts = match parse_model_archive(&args[1..]) {
+            Ok(opts) => opts,
+            Err(usage) => {
+                eprintln!("{usage}");
+                return 2;
+            }
+        };
+        let result = rt.block_on(crate::model_archive::transfer(opts.model, opts.folder, opts.restore, opts.apply));
+        rt.shutdown_timeout(Duration::from_secs(1));
+        return match result {
+            Ok(report) => {
+                let action = if opts.restore { "Restore" } else { "Move" };
+                let status = if opts.apply { "complete" } else { "preview" };
+                print(&format!(
+                    "{action} {status} for {} ({} bytes)\nArchive folder: {}\n{}\n",
+                    report.model, report.bytes, report.folder, report.message
+                ));
+                if !opts.apply {
+                    print("No files changed. Repeat the command with --apply to proceed.\n");
+                }
+                0
+            }
+            Err(error) => fail(&error),
+        };
+    }
     let opts = match parse(&args[1..]) {
         Ok(o) => o,
         Err(e) => {
@@ -488,10 +554,6 @@ pub fn main(args: Vec<String>) -> i32 {
         }
     };
     let Some(data) = crate::data_dir() else { return fail("couldn't find this computer's app data folder") };
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(e) => return fail(&e.to_string()),
-    };
     let paint = Paint::new();
     let term = Arc::new(Term { paint, conversation: Mutex::new(String::new()), thinking: Mutex::new(vec![]) });
     let code = rt.block_on(async {
@@ -1142,6 +1204,35 @@ mod tests {
         assert!(wants_cli(&args("--unix-handoff-worker update /profile nonce")), "native handoff workers bypass the GUI lock");
         assert!(wants_cli(&args("--publish-macos-stage /profile /bundle build 0")), "native staging publishers bypass the GUI lock");
         assert!(wants_cli(&args("--version --verify-staged-build build")), "copied-build proofs bypass the GUI lock");
+    }
+
+    #[test]
+    fn model_archive_only_applies_when_explicitly_requested() {
+        assert!(wants_cli(&args("model-archive")));
+        for action in ["move", "restore"] {
+            let mut input = vec![action.to_string(), "org/example:7b".to_string(), "External Drive".to_string()];
+            let preview = parse_model_archive(&input).unwrap();
+            assert_eq!(preview.model, "org/example:7b");
+            assert_eq!(preview.folder, PathBuf::from("External Drive"));
+            assert_eq!(preview.restore, action == "restore");
+            assert!(!preview.apply);
+            input.push("--apply".into());
+            let apply = parse_model_archive(&input).unwrap();
+            assert!(apply.apply);
+            assert_eq!(apply.restore, preview.restore);
+        }
+    }
+
+    #[test]
+    fn model_archive_rejects_missing_arguments_and_unexpected_flags() {
+        for input in [
+            "", "move", "restore example", "delete example drive", "move --apply drive",
+            "move example --apply", "move example drive --force", "restore example drive --apply --apply",
+            "move example drive extra", "move example drive --apply extra",
+        ] {
+            assert!(parse_model_archive(&args(input)).is_err(), "{input}");
+        }
+        assert!(parse_model_archive(&["move".into(), "example".into(), " ".into()]).is_err());
     }
 
     #[test]

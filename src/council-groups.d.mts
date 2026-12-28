@@ -1,10 +1,27 @@
 interface CouncilGroupMember {
   local_model?: boolean;
+  name?: string;
+  ollama_tag?: string;
+  red_team?: string;
   local_power?: "on" | "off" | "starting" | null;
 }
 
-/** Cloud AIs first, then local AIs; `ordered` is the order the cards are drawn in. */
-export function councilGroups<T extends CouncilGroupMember>(members: readonly T[]): { cloud: T[]; local: T[]; ordered: T[] };
+export interface RedTeamCard {
+  id: string;
+  name: string;
+  kind?: "harness";
+  priority?: number;
+  shortName?: string;
+  source?: string;
+  sizeGiB?: number;
+}
+export const redTeamCards: readonly RedTeamCard[];
+export function redTeamCard(model: string): RedTeamCard | undefined;
+type Archive = { model: string; bytes: number; folder: string };
+export type ArchiveCard = Archive & { name: string; red_team?: string };
+export function councilGroups<T extends CouncilGroupMember>(members: readonly T[], archives?: readonly Archive[]): {
+  cloud: T[]; local: T[]; redTeam: T[]; archived: ArchiveCard[]; ordered: T[];
+};
 
 /** What the Local AIs divider's Turn on and Turn off buttons can do right now. */
 export function localPowerSwitches(

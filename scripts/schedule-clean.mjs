@@ -13,9 +13,9 @@
 // macOS uses a launchd agent, Windows a Task Scheduler task and Linux a systemd user timer, all
 // for the current user only: nothing here needs administrator rights.
 //
-// Each system starts the script often (hourly on macOS and Linux, nightly and at logon on
-// Windows), and `clean.mjs --if-due N` lets a run
-// through every N days, or sooner when the disk is nearly full. A plain "every N days" timer
+// Each system checks hourly for post-update cleanup. Windows also checks at logon.
+// `clean.mjs --if-due N` lets regular upkeep run every N days, or sooner when the disk
+// is nearly full. A plain "every N days" timer
 // starts counting again after a restart on all three systems, so a computer restarted daily
 // would never be cleaned. `--notify` posts a summary of a run that mattered in the newest
 // conversation, where every linked computer and AI sees it.
@@ -54,7 +54,7 @@ export function parseDays(value) {
   return days;
 }
 
-/** What the schedule runs each day: the cleanup, let through every `days` days. */
+/** What each check runs. The cleanup script decides whether any work is due. */
 export function cleanArgs(script, days) {
   return [script, "--long-run", "--if-due", String(days), "--notify"];
 }
@@ -98,13 +98,18 @@ ${args}
 `;
 }
 
-/** A current-user task that catches up after a missed night, without stored credentials. */
+/** Repeat the daily trigger hourly. A separate logon check never starts a second timer. */
 export function schtasksXml({ node, script, root, days, user }) {
   const [file, ...rest] = cleanArgs(script, days);
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <CalendarTrigger>
+      <Repetition>
+        <Interval>PT1H</Interval>
+        <Duration>P1D</Duration>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
       <StartBoundary>2020-01-01T03:30:00</StartBoundary>
       <Enabled>true</Enabled>
       <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
@@ -324,7 +329,10 @@ function selftest(p, { strictRun }) {
       if (!/<StartWhenAvailable>true<\/StartWhenAvailable>/.test(registered) || !/<LogonTrigger[\s>]/.test(registered)) {
         throw new Error("Task Scheduler did not register missed-run catch-up and the logon trigger");
       }
-      say("ok: Task Scheduler catches up after a missed night and at logon");
+      if (!/<CalendarTrigger[\s>][\s\S]*?<Interval>PT1H<\/Interval>/.test(registered)) {
+        throw new Error("Task Scheduler did not register hourly checks");
+      }
+      say("ok: Task Scheduler checks hourly, catches up after missed checks and runs at logon");
     }
     run({ ...p.start, optional: true });
     // Starting is what proves the schedule. A real cleanup can take minutes on a busy computer,
@@ -388,7 +396,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     } else if (action === "install") {
       const p = plan({ root: stableRoot(), days });
       install(p);
-      console.log(`Scheduled: the ${p.kind} checks ${p.os === "win32" ? "each night and at logon, catching up after a missed night" : "every hour"}, and runs the long-run cleanup every ${days} day(s) or sooner when the disk is nearly full. Its log is ${p.log}.`);
+      console.log(`The ${p.kind} checks for updates and low space every hour${p.os === "win32" ? " and at logon" : ""}. Regular cleanup runs every ${days} day(s) or sooner when the disk is nearly full. Its log is ${p.log}.`);
       console.log("It removes finished worktrees (branches kept), idle build caches and old snapshots, never touches conversations or task boards, and posts a summary in the newest conversation after a run that mattered.");
     } else if (action === "selftest") {
       // `--here` proves a checkout that is not the main one yet (a branch under review).

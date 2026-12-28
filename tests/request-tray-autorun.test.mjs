@@ -13,6 +13,17 @@ test("the request tray starts minimized and follows auto-run", () => {
   assert.match(app, /autoRun=\{!!council\?\.auto_run_commands \|\| chatAutoRun\}/);
 });
 
+test("resting the mouse on the folded tray opens it, and its buttons wait until it has settled", () => {
+  const tray = app.slice(app.indexOf("function RequestTray("), app.indexOf("function agentState("));
+  assert.match(tray, /const open = !collapsed \|\| peek;/);
+  assert.match(tray, /onPointerEnter=\{enter\} onPointerLeave=\{leave\}/);
+  assert.match(tray, /event\.pointerType === "touch"\) return;/);
+  assert.match(tray, /inert=\{!collapsed \|\| \(peek && armed\) \? undefined : true\}/);
+  assert.match(tray, /contains\(document\.activeElement\)\) setPeek\(false\)/, "typing an answer keeps it open");
+  const ms = (name) => Number(app.match(new RegExp(`const ${name} = (\\d+);`))[1]);
+  assert.ok(ms("TRAY_ARM_MS") > 280, "longer than the 280ms opening movement in styles.css");
+});
+
 test("the tray waits for a chat's auto-run setting so it never flashes open", () => {
   assert.match(app, /\.finally\(\(\) => \{ if \(live\) setChatAutoRunFor\(current\); \}\)/);
   assert.match(app, /pendingItems\.length > 0 && \(council\?\.auto_run_commands \|\| chatAutoRunFor === current\) && \(/);

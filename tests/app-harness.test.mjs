@@ -127,7 +127,8 @@ test("the window, the commands, the demo and the back end name the same things",
   assert.deepEqual(variants("VersionFrom"), ["asked", "folder"]);
   // Settings → Tools holds the list; App.tsx only loads and mounts it.
   assert.match(app, /const AppHarness = lazy\(\(\) => import\("\.\/AppHarness"\)\);/);
-  assert.match(app, /<NetworkDisplays \/>\s+<AppHarness \/>\s+<\/Suspense>/);
+  assert.match(app, /<NetworkDisplays \/>\s+<AppHarness pilots=\{pilots\} \/>\s+<\/Suspense>/);
+  assert.match(panel, /shown\.map\(\(adapter\)[\s\S]*<CatalogPilot menu=\{pilots\} harness=\{appHarness\(adapter\)\} \/>/);
   assert.equal(app.match(/AppHarness/g).length, 3);
   for (const words of [
     "An adapter runs nothing by itself.",

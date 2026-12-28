@@ -543,22 +543,32 @@ pub fn recorded(text: &str) -> Vec<Recorded> {
 /// `reply` with its `TASK: done` lines held back, so the board keeps the task open until the
 /// checks pass. Lines inside a block are left alone.
 pub fn hold_done(reply: &str) -> String {
+    hold_done_until(reply, "the check passes")
+}
+
+/// A proposed command cannot supply its own receipt, even if an earlier check passed.
+pub(crate) fn hold_done_for_command(reply: &str) -> String {
+    hold_done_until(reply, "the command has run and its result is verified")
+}
+
+fn hold_done_until(reply: &str, condition: &str) -> String {
     let mut fenced = false;
-    let mut out = Vec::new();
-    for line in reply.lines() {
+    let mut out = String::with_capacity(reply.len());
+    for line in reply.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             fenced = !fenced;
         } else if !fenced && trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("TASK:")) {
-            let rest = trimmed[5..].trim();
-            if rest.get(..4).is_some_and(|verb| verb.eq_ignore_ascii_case("done")) {
-                out.push(format!("(Consilium held back \u{201c}{}\u{201d} until the check passes.)", rest));
+            // Use the board parser so aliases such as "finished" cannot bypass the hold.
+            if matches!(crate::tasks::task_lines(trimmed).as_slice(), [crate::tasks::Op::Done { .. }]) {
+                let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                out.push_str(&format!("(Consilium held back \u{201c}{}\u{201d} until {condition}.){ending}", trimmed[5..].trim()));
                 continue;
             }
         }
-        out.push(line.to_string());
+        out.push_str(line);
     }
-    out.join("\n")
+    out
 }
 
 /// What the model is told when a check fails, for one more reply in the same turn. It is added
@@ -673,6 +683,17 @@ mod tests {
         assert!(recorded("The [Consilium check] is a good idea.").is_empty());
         // Blocks runnable as commands never come from a note.
         assert!(crate::runcmd::fenced_blocks(&failed).iter().all(|block| crate::runcmd::shell_for(&block.lang).is_none()));
+    }
+
+    #[test]
+    fn local_command_receipts_hold_every_completion_alias_and_preserve_the_command() {
+        for verb in ["done", "did", "FINISHED:", "finish", "complete", "completed"] {
+            let command = "```powershell\r\nWrite-Output 'TASK: done #2'\r\n```\r\n";
+            let held = hold_done_for_command(&format!("Task: {verb} #1\r\n{command}TASK: take #3\r\n"));
+            assert!(held.contains(command), "{held}");
+            assert!(held.contains("until the command has run and its result is verified"));
+            assert!(matches!(crate::tasks::task_lines(&held).as_slice(), [crate::tasks::Op::Take { .. }]));
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
+import { appHarness } from "./council-harnesses";
+import { CatalogPilot, type PilotMenu } from "./PilotPicker";
 import {
   SHOWS, doorAbout, doorLabel, filterAdapters, guidanceWords, lookedWords, sortAdapters, sourceLabel, stateLabel, summaryWords,
   triedMark, triedWords, versionWords, type HarnessAdapter, type HarnessShow, type HarnessView,
@@ -44,7 +46,7 @@ function AdapterFacts({ adapter }: { adapter: HarnessAdapter }) {
  * Each app has an adapter, which only describes it. This list shows what was found; it starts
  * no app and runs no script. An AI's script still goes through a command box the person approves.
  */
-export default function AppHarness() {
+export default function AppHarness({ pilots }: { pilots: PilotMenu }) {
   const [view, setView] = useState<HarnessView>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
@@ -99,6 +101,7 @@ export default function AppHarness() {
         </label>
       </div>
       {error && <p role="alert">{error}</p>}
+      {pilots.error && <p role="alert">{pilots.error}</p>}
       {view === undefined ? (
         !error && <p className="muted small" role="status">Looking for apps…</p>
       ) : (
@@ -123,6 +126,7 @@ export default function AppHarness() {
                       {version && ` · ${version}`}
                     </div>
                     {adapter.found && <div className="muted small"><code>{adapter.found}</code></div>}
+                    <CatalogPilot menu={pilots} harness={appHarness(adapter)} />
                     <details className="app-harness-more">
                       <summary>What it can do and how it is run</summary>
                       <AdapterFacts adapter={adapter} />

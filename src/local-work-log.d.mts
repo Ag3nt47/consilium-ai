@@ -16,6 +16,13 @@ export interface LocalWorkTurn {
   prompt_tokens: number | null;
   reply_tokens: number | null;
   requests: number;
+  super_harness?: {
+    route: string;
+    routing_us: number;
+    added_chars: number;
+    direct: boolean;
+    location: [number, number] | null;
+  };
   duration_ms: number;
   /** Always null today: replies are not streamed. */
   first_token_ms: number | null;

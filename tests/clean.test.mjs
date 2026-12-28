@@ -520,3 +520,132 @@ test("scheduled notifications include transition-only and combined cleanup resul
     result: { ...transitionOnly, totalBytes: 128 * 1024 * 1024 }, freeBefore: null, freeAfter: null,
   }), /Ran because Consilium was updated\. Removed 1 idle generated output\(s\) and freed 128\.0 MB\./);
 });
+
+function cargoFixture(t) {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "clean-builds-")));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const data = join(base, "data");
+  const root = join(base, "repo");
+  const jobs = join(base, "jobs");
+  const standalone = join(base, "standalone");
+  for (const dir of [data, root, jobs, standalone]) mkdirSync(dir);
+  const config = join(data, "clean-build-roots.json");
+  writeFileSync(config, JSON.stringify({ targets: [standalone], jobRoots: [jobs] }));
+  writeFileSync(join(data, "last-version.txt"), "1.2.1");
+  const stamp = join(data, "clean-observed-version.txt");
+  writeFileSync(stamp, "1.2.0");
+  const opts = {
+    customRootDir: root, customDataDir: data, customProcessList: "",
+    customTmpDirs: [], customWorktrees: [], nowMs: Date.now() + 48 * 3600_000,
+  };
+  return { data, root, jobs, standalone, stamp, config, opts };
+}
+
+function cargoProfile(target, profile = "debug") {
+  const path = join(target, profile);
+  mkdirSync(join(path, "build"), { recursive: true });
+  writeFileSync(join(target, ".rustc_info.json"), '{"rustc_fingerprint":123}');
+  writeFileSync(join(path, ".cargo-lock"), "");
+  writeFileSync(join(path, "build", "generated.obj"), "generated");
+  return path;
+}
+
+test("an update reclaims only old Cargo profiles and keeps the job's source backups and logs", t => {
+  const { jobs, data, standalone, stamp, opts } = cargoFixture(t);
+  const job = join(jobs, "job-one");
+  const paths = [cargoProfile(job), cargoProfile(join(job, "target")), cargoProfile(standalone, "release")];
+  for (const file of ["test.log", "script.ps1", "original.rs.bak"]) writeFileSync(join(job, file), "keep");
+  const preview = runScheduledPostUpdate(data, { ...opts, dryRun: true });
+  assert.equal(preview.result.count, 3);
+  assert.ok(paths.every(existsSync));
+  assert.equal(readFileSync(stamp, "utf8").trim(), "1.2.0");
+  assert.equal(runScheduledPostUpdate(data, opts).result.count, 3);
+  assert.ok(paths.every(path => !existsSync(path)));
+  for (const file of ["test.log", "script.ps1", "original.rs.bak"]) assert.equal(readFileSync(join(job, file), "utf8"), "keep");
+  assert.equal(readFileSync(stamp, "utf8").trim(), "1.2.1");
+  assert.equal(runScheduledPostUpdate(data, opts).result, null);
+});
+
+test("scheduled cleanup protects recent output, mixed folders, installers and malformed metadata", t => {
+  const { jobs, opts } = cargoFixture(t);
+  const fresh = cargoProfile(join(jobs, "fresh"));
+  const now = opts.nowMs / 1000;
+  utimesSync(join(fresh, "build", "generated.obj"), now, now);
+  writeFileSync(join(cargoProfile(join(jobs, "mixed")), "private.txt"), "keep");
+  mkdirSync(join(cargoProfile(join(jobs, "staged"), "release"), "bundle"));
+  const invalid = join(jobs, "invalid");
+  cargoProfile(invalid);
+  writeFileSync(join(invalid, ".rustc_info.json"), "{}");
+  const ok = cargoProfile(join(jobs, "safe"));
+  const result = runClean({ ...opts, scheduled: true });
+  assert.deepEqual(result.removed.map(x => x.path), [ok]);
+  assert.ok(existsSync(fresh));
+});
+
+test("links inside a build or pointing at an entire job are protected", t => {
+  const { root, jobs, opts } = cargoFixture(t);
+  const path = cargoProfile(join(jobs, "job"));
+  const outside = join(root, "outside");
+  cargoProfile(outside);
+  const type = process.platform === "win32" ? "junction" : "dir";
+  symlinkSync(outside, join(path, "build", "redirect"), type);
+  symlinkSync(outside, join(jobs, "redirect"), type);
+  assert.equal(runClean({ ...opts, postUpdate: true }).count, 0);
+  assert.ok(existsSync(join(outside, "debug")));
+});
+
+test("unreadable activity and builds that start during cleanup defer the version stamp", t => {
+  const { data, stamp, standalone, opts } = cargoFixture(t);
+  const path = cargoProfile(standalone);
+  for (const customProcessList of [null, "cargo.exe build", "node --test"]) {
+    assert.equal(runScheduledPostUpdate(data, { ...opts, customProcessList }).result, null);
+  }
+  for (const start of [2, 3]) {
+    let probes = 0;
+    const customProcessList = () => ++probes === start ? "rustc.exe" : "";
+    assert.equal(runScheduledPostUpdate(data, { ...opts, customProcessList }).result.count, 0);
+    assert.ok(existsSync(path));
+    assert.equal(readFileSync(stamp, "utf8").trim(), "1.2.0");
+  }
+  assert.equal(runScheduledPostUpdate(data, opts).result.count, 1);
+});
+
+test("the checkout must ignore a Cargo profile with no tracked content", t => {
+  const { root, opts, config } = cargoFixture(t);
+  const path = cargoProfile(join(root, "src-tauri", "target"));
+  writeFileSync(config, JSON.stringify({ targets: [join(root, "src-tauri", "target")] }));
+  const run = git => runClean({ ...opts, postUpdate: true, git });
+  assert.equal(run(() => { throw Object.assign(new Error("not ignored"), { status: 1 }); }).count, 0);
+  assert.equal(run((_, args) => args[0] === "ls-files" ? "tracked" : "").count, 0);
+  assert.ok(existsSync(path));
+  assert.equal(run(() => "").count, 1);
+});
+
+test("scheduled worktree cleanup never removes a protected profile via its parent", t => {
+  const { root, opts, config } = cargoFixture(t);
+  const wt = join(root, "worktree");
+  const target = join(wt, "src-tauri", "target");
+  const debug = cargoProfile(target);
+  const release = cargoProfile(target, "release");
+  mkdirSync(join(release, "bundle"));
+  writeFileSync(config, JSON.stringify({ targets: [target] }));
+  const result = runClean({ ...opts, git: () => "", scheduled: true, worktrees: true,
+    customWorktrees: [{ path: wt, state: "dirty", removable: false }] });
+  assert.deepEqual(result.removed.map(item => item.path), [debug]);
+  assert.ok(existsSync(join(release, "bundle")));
+});
+
+test("Cargo sibling hardlinks count once, but a link outside the profile blocks cleanup", t => {
+  const { root, opts } = cargoFixture(t);
+  const target = join(root, "src-tauri", "target");
+  const profile = cargoProfile(target);
+  const scan = () => runClean({ ...opts, dryRun: true, postUpdate: true, git: () => "" });
+  const file = join(profile, "build", "generated.obj");
+  linkSync(file, join(profile, "build", "generated.lib"));
+  assert.equal(scan().count, 1);
+  const bytes = scan().totalBytes;
+  linkSync(file, join(profile, "build", "generated.a"));
+  assert.equal(scan().totalBytes, bytes);
+  linkSync(file, join(root, "external"));
+  assert.equal(scan().count, 0);
+});

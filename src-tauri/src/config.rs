@@ -84,6 +84,9 @@ pub struct Council {
     /// existing installs.
     #[serde(default = "yes")]
     pub local_focus: bool,
+    /// Apply SwitchBlade to ordinary local turns, including on existing installations.
+    #[serde(default = "yes")]
+    pub super_harness: bool,
     /// When a local model reports its work finished in a chat with Auto-run on, Consilium runs
     /// the project's own checks and holds "done" until they pass (see `work_check`). On by
     /// default, including for existing installs.
@@ -181,6 +184,7 @@ impl Default for Council {
             auto_install_updates: true,
             auto_update_agent_clis: true,
             local_focus: true,
+            super_harness: true,
             local_checks: true,
             project_memory: true,
             local_mode: crate::local_focus::Mode::Code,
@@ -467,6 +471,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.auto_update_agent_clis = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_super_harness(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.super_harness = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)

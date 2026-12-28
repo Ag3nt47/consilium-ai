@@ -51,20 +51,30 @@ impl Dispatch {
         self.recovered || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
     }
 
-    /// Follow exact earlier journal links, including the suggestion behind a command receipt.
     pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
+        self.signal_origin(events).is_some()
+    }
+
+    /// An imported Signal request is still a real request. Only the machine that
+    /// received it from Signal should answer command receipts from other computers.
+    /// The journal retains that distinction even before peer sync starts on resume.
+    pub(crate) fn comes_from_local_signal(&self, events: &[crate::store::Event]) -> bool {
+        self.signal_origin(events).is_some_and(|root| root.source_event.is_none())
+    }
+
+    /// Follow exact earlier journal links, including the suggestion behind a command receipt.
+    fn signal_origin<'a>(&self, events: &'a [crate::store::Event]) -> Option<&'a crate::store::Event> {
         let mut trigger = self.id.as_str();
         for event in events.iter().rev().filter(|event| event.seq <= self.seq) {
             if event.id != trigger && event.source_event.as_deref() != Some(trigger) {
                 continue;
             }
             if event.kind == "message" && event.sender == "human" && event.signal_group.is_some() {
-                return true;
+                return Some(event);
             }
-            let Some(previous) = event.trigger.as_deref() else { return false; };
-            trigger = previous;
+            trigger = event.trigger.as_deref()?;
         }
-        false
+        None
     }
 }
 
@@ -103,6 +113,9 @@ pub struct Pending {
     /// A standby-card activation before normal task ownership/dispatch is recomputed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fallback_activation: Option<String>,
+    /// A harness is assigned to one AI. Keep that limit when rebuilding its Council on restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) harness_agent: Option<String>,
     /// Dispatches already admitted in this turn, including ones that have left the queue.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     recorded_dispatches: HashMap<String, HashSet<String>>,
@@ -117,6 +130,7 @@ impl Pending {
             dispatches: HashMap::new(),
             dispatch_start: None,
             fallback_activation: None,
+            harness_agent: None,
             recorded_dispatches: HashMap::new(),
         }
     }
@@ -131,11 +145,14 @@ impl Pending {
 
     /// A Stop can be durable even when retiring the pending turn failed. A target still
     /// needed by another queued request keeps its place in the turn.
-    pub(crate) fn prune_stopped_peer_receipts(&mut self, stopped: &HashSet<String>) {
+    pub(crate) fn prune_peer_receipts(&mut self, stopped: &HashSet<String>, events: &[crate::store::Event]) {
         let mut emptied = HashSet::new();
         self.dispatches.retain(|agent, queue| {
             let before = queue.len();
-            queue.retain(|dispatch| !dispatch.is_peer_receipt() || !stopped.contains(&dispatch.id));
+            // Older builds queued the owner's reports on a mirror as well. Retire
+            // those replies without discarding any other work waiting for this AI.
+            queue.retain(|dispatch| !dispatch.is_peer_receipt() || (!stopped.contains(&dispatch.id)
+                && dispatch.signal_origin(events).is_none_or(|root| root.source_event.is_none())));
             if before != 0 && queue.is_empty() {
                 emptied.insert(agent.clone());
                 return false;

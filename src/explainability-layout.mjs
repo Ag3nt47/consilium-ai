@@ -43,3 +43,67 @@ export function nextSlotFloor(state, { active, contentHeight, width }) {
 export function slotMinBlockSize(floor) {
   return floor > EXPLAINABILITY_BASELINE_HEIGHT ? `${Math.ceil(floor)}px` : "";
 }
+
+/**
+ * Observes `element` and its direct children for layout changes.
+ *
+ * ResizeObserver notifications are deferred and deduplicated to the next
+ * animation frame so updating `minBlockSize` on the slot does not mutate an
+ * observed parent synchronously inside a child's resize delivery.
+ */
+export function observeExplainabilitySlot(element, apply, observers = globalThis) {
+  const { ResizeObserver: Sizes, MutationObserver: Changes } = observers;
+  if (typeof Sizes !== "function") return () => {};
+  const view = element.ownerDocument?.defaultView ?? globalThis;
+  const raf =
+    observers.requestAnimationFrame ??
+    (typeof view.requestAnimationFrame === "function"
+      ? view.requestAnimationFrame.bind(view)
+      : (cb) => setTimeout(cb, 0));
+  const cancelRaf =
+    observers.cancelAnimationFrame ??
+    (typeof view.cancelAnimationFrame === "function"
+      ? view.cancelAnimationFrame.bind(view)
+      : clearTimeout);
+
+  let frame = 0;
+  const cancel = () => {
+    if (!frame) return;
+    cancelRaf(frame);
+    frame = 0;
+  };
+  const schedule = () => {
+    if (frame) return;
+    frame = raf(() => {
+      frame = 0;
+      if (element.isConnected !== false) apply();
+    });
+  };
+
+  const ro = new Sizes(schedule);
+  ro.observe(element);
+  for (const child of Array.from(element.children ?? [])) ro.observe(child);
+
+  let mo;
+  if (typeof Changes === "function") {
+    mo = new Changes((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes ?? []) {
+          if (node?.nodeType === 1) ro.observe(node);
+        }
+        for (const node of record.removedNodes ?? []) {
+          if (node?.nodeType === 1) ro.unobserve(node);
+        }
+      }
+      cancel();
+      apply();
+    });
+    mo.observe(element, { childList: true });
+  }
+
+  return () => {
+    ro.disconnect();
+    mo?.disconnect();
+    cancel();
+  };
+}

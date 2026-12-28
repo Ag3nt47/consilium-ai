@@ -1854,6 +1854,34 @@ pub fn wait_reply(text: &str) -> Option<WaitReply> {
     Some(WaitReply::Ci(commit.to_ascii_lowercase()))
 }
 
+/// A bare local handle tells linked Councils that this request is already addressed here.
+/// Treat handles quoted in task data as text, including a peer's unknown custom AI name
+/// qualified with a computer. Preserve ordinary email addresses and package references.
+pub(crate) fn harness_message(agent: &str, body: &str, peers: &[(String, String)]) -> String {
+    let mut message = format!("@{agent} ");
+    let mut start = 0;
+    for (at, _) in body.match_indices('@') {
+        if body[..at].ends_with(char::is_alphanumeric) {
+            continue;
+        }
+        let rest = &body[at + 1..];
+        let len = rest.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').unwrap_or(rest.len());
+        let handle = &body[at..at + 1 + len];
+        // An unknown hyphenated token may be a custom AI on another computer. In a
+        // scoped import like @react-three/fiber, check the computer before changing it.
+        let qualified = handle.split_once('-').is_some_and(|(_, computer)| {
+            !rest[len..].starts_with('/') || names_enrolled_computer(computer, peers)
+        });
+        if qualified || !mentions(handle).is_empty() {
+            message.push_str(&body[start..at]);
+            message.push('＠');
+            start = at + 1;
+        }
+    }
+    message.push_str(&body[start..]);
+    message
+}
+
 /// Every @mention in `text`, in order: (agent id, the computer it names, if any). "@claude" is
 /// (claude, None); "@claude-lukes-mbp" is (claude, Some("lukes-mbp")); "@all" names every AI.
 fn mentions(text: &str) -> Vec<(String, Option<String>)> {

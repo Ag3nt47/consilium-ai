@@ -1,7 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.5.5
 
+- **SwitchBlade** is a free, built-in Council harness for local AIs on Windows, macOS and Linux. It handles exact calculations, validates JSON and solves ordering constraints locally. For model requests it can select a short coding, reasoning or writing hint within the existing context budget.
+- Settings lets you turn off automatic use while keeping the manual harness available. The local work log shows the route, processing time, added characters and diagnostic line and column where available. Model scores exclude exact answers.
+
+## 0.5.4
+
+- **Red Team AI** has a separate red-highlighted section in the Council with eleven model cards and four starred harness references. These entries start off. The reference cards can remember an AI selection but have no runnable adapters.
+- **Council harnesses** let you save a cloud or local AI for each workflow. The new menu includes game development, code analysis, and custom instructions.
+- **Local AIs** can move installed Ollama models to a secondary drive. Consilium verifies the copy and keeps a Council card for restoring the model or downloading it again. The scan also estimates whether a model might fit across linked computers.
+
+- The waiting-requests box above the message box opens when you rest the mouse on it and folds when you move away. The ▴ button keeps it open. Its buttons take no clicks until the box has finished opening, and it stays open while you type an answer.
 - Local AIs take on only light tasks by themselves. They can still work on a task they already own or one you name by number, but they can no longer claim larger work, receive it from automatic scheduling, relabel it as light or pass it to another local AI.
 - A local AI can no longer cite a command that was never in the chat. A made-up command reference in its reply is replaced with "unknown command reference", and a note says so. Commands themselves are never changed.
 

@@ -122,6 +122,11 @@ pub struct AgentInfo {
     pub gemini_lowest_retry: bool,
     /// The model chosen in its council box (#29), or None for the CLI's own default.
     pub model: Option<String>,
+    /// Stable local identity, even when no chat-specific model override was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_team: Option<String>,
     /// For a local model on this computer: "on", "off" or "starting" (see `localpower`).
     /// None for every other AI.
     #[serde(default)]
@@ -865,6 +870,8 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         reset_known: false,
         gemini_lowest_retry: false,
         model: None,
+        ollama_tag: None,
+        red_team: None,
         local_power: None,
     };
     let Ok(_maintenance_lease) = crate::cli_updates::try_shared() else {
@@ -952,6 +959,8 @@ async fn api_status(
         reset_known: false,
         gemini_lowest_retry: false,
         model: None,
+        ollama_tag: None,
+        red_team: None,
         local_power: power.map(str::to_string),
     };
     if info.local_power.as_deref().is_some_and(|p| p != "on") {
@@ -1738,8 +1747,17 @@ async fn execute(
     let mut watch_output = true;
     let mut activity_tracker = ActivityTracker::default();
     let mut draft_reader = cli_draft::Reader::default();
+    let mut last_codex_message = None;
 
-    let mut check_stream = |line: &str, watchdog: &mut RunDeadline| -> Result<bool, String> {
+    let mut check_stream = |line: &str,
+                            watchdog: &mut RunDeadline,
+                            last_codex_message: &mut Option<String>|
+     -> Result<bool, String> {
+        if kind == Kind::Codex {
+            if let Some(message) = completed_codex_message(line) {
+                *last_codex_message = Some(message);
+            }
+        }
         if draft_reader.line(kind, line) {
             // A piece of a message. The finished message follows, and is what the checks below
             // read; until then, writing it is progress.
@@ -1780,7 +1798,7 @@ async fn execute(
                         ));
                     }
                 }
-                if !elevated_command(command) && crate::toolbox::install_command(command) {
+                if !elevated_command(command) && crate::toolbox::install_command_in(command, dir) {
                     if let Some(index) = elevated_commands
                         .iter()
                         .position(|grant| install_grant_matches(&normalized, grant))
@@ -1826,7 +1844,11 @@ async fn execute(
                 .is_ok_and(|event| event["type"] == "result"))
     };
 
-    let mut process_chunk = |pipe: OutputPipe, chunk: &[u8], watchdog: &mut RunDeadline| -> Result<bool, String> {
+    let mut process_chunk = |pipe: OutputPipe,
+                             chunk: &[u8],
+                             watchdog: &mut RunDeadline,
+                             last_codex_message: &mut Option<String>|
+     -> Result<bool, String> {
         let mut completed = false;
         let text = match pipe {
             OutputPipe::Stdout => stdout_letters.decode(chunk),
@@ -1847,7 +1869,7 @@ async fn execute(
                 let line = activity_output[..end].trim_end_matches('\r').to_string();
                 activity_output.drain(..=end);
                 from = 0;
-                completed |= check_stream(&line, watchdog)?;
+                completed |= check_stream(&line, watchdog, last_codex_message)?;
             }
         }
         if let Some(line) = interactive_prompt(&recent_output) {
@@ -1863,23 +1885,28 @@ async fn execute(
     let outcome = 'watch: loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => break Err("stopped".to_string()),
-            _ = &mut deadline => break Err(watchdog.message(std::time::Instant::now())),
+            _ = cancel.cancelled() => break Err(("stopped".to_string(), false)),
+            _ = &mut deadline => break Err((watchdog.message(std::time::Instant::now()), true)),
             chunk = chunk_rx.recv(), if watch_output => {
                 let Some((pipe, chunk)) = chunk else {
                     watch_output = false;
                     continue;
                 };
-                let completed = match process_chunk(pipe, &chunk, &mut watchdog) {
+                let completed = match process_chunk(
+                    pipe,
+                    &chunk,
+                    &mut watchdog,
+                    &mut last_codex_message,
+                ) {
                     Ok(completed) => completed,
-                    Err(why) => break 'watch Err(why),
+                    Err(why) => break 'watch Err((why, false)),
                 };
                 if completed {
                     // Claude's result record is terminal and contains the complete reply and usage.
                     // Give the CLI a moment for ordinary shutdown, then preserve that completed
                     // result even if the provider process hangs while exiting.
                     let status = tokio::select! {
-                        _ = cancel.cancelled() => break 'watch Err("stopped".to_string()),
+                        _ = cancel.cancelled() => break 'watch Err(("stopped".to_string(), false)),
                         status = child.wait() => Some(status),
                         _ = tokio::time::sleep(CLAUDE_RESULT_EXIT_GRACE) => None,
                     };
@@ -1892,7 +1919,7 @@ async fn execute(
                 let remaining = watchdog.remaining(now);
                 // A busy pipe must not keep resetting an expired timer ahead of its next tick.
                 if remaining.is_zero() {
-                    break 'watch Err(watchdog.message(now));
+                    break 'watch Err((watchdog.message(now), true));
                 }
                 deadline.as_mut().reset(tokio::time::Instant::now() + remaining);
             }
@@ -1902,11 +1929,20 @@ async fn execute(
     let status = match outcome {
         Ok(Some(status)) => Some(status.map_err(|e| e.to_string())?),
         Ok(None) => None,
-        Err(why) => {
+        Err((why, timed_out)) => {
             kill_tree(pid, &mut child).await;
             writer.abort();
             out_task.abort();
             err_task.abort();
+            if timed_out {
+                if let Some(message) = last_codex_message.as_deref() {
+                    return Ok(AgentReply {
+                        text: unfinished_codex_reply(message, &why),
+                        usage: None,
+                        model: None,
+                    });
+                }
+            }
             return Err(why);
         }
     };
@@ -1924,7 +1960,12 @@ async fn execute(
         _ = cancel.cancelled() => return Err("stopped".to_string()),
     }
     while let Ok((pipe, chunk)) = chunk_rx.try_recv() {
-        if let Err(why) = process_chunk(pipe, &chunk, &mut watchdog) {
+        if let Err(why) = process_chunk(
+            pipe,
+            &chunk,
+            &mut watchdog,
+            &mut last_codex_message,
+        ) {
             kill_tree(pid, &mut child).await;
             return Err(why);
         }
@@ -1932,7 +1973,7 @@ async fn execute(
     if !activity_output.trim().is_empty() {
         let line = activity_output.trim().to_string();
         activity_output.clear();
-        if let Err(why) = check_stream(&line, &mut watchdog) {
+        if let Err(why) = check_stream(&line, &mut watchdog, &mut last_codex_message) {
             kill_tree(pid, &mut child).await;
             return Err(why);
         }
@@ -2069,6 +2110,32 @@ const CODEX_POLICY_BLOCK: &str = "Codex policy block: ";
 
 pub(crate) fn is_codex_policy_block(error: &str) -> bool {
     error.starts_with(CODEX_POLICY_BLOCK)
+}
+
+/// A message is safe to preserve from a timed-out Codex turn only after Codex marks the whole
+/// item complete. Token deltas and started/updated items may end midway through a sentence or a
+/// command and are deliberately ignored.
+fn completed_codex_message(line: &str) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if event["type"] != "item.completed" || event["item"]["type"] != "agent_message" {
+        return None;
+    }
+    let text = event["item"]["text"].as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Show the last completed commentary when Codex reaches its runtime deadline without treating
+/// the interrupted turn as a finished answer. Quoting every line makes fences and council
+/// directives inert: this text is evidence for the person, not executable model output.
+fn unfinished_codex_reply(message: &str, reason: &str) -> String {
+    let quoted = message
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "[Unfinished Codex message preserved after the turn timed out: {reason}. Its quoted commands and directives were not run.]\n\n{quoted}"
+    )
 }
 
 fn codex_empty_reply(stdout: &str) -> String {
@@ -2478,17 +2545,31 @@ fn streamed_command(kind: Kind, line: &str) -> Option<String> {
             .map(str::to_string),
         Kind::Antigravity if v["event"] == "step_update" => {
             let step = &v["step_update"];
+            // Antigravity 1.6.4 repeats the complete command in its DONE update. Only ACTIVE is
+            // pre-execution; checking DONE would consume a one-use grant twice after the command
+            // already ran. Older stream events had no state and remain supported below.
+            if step["state"].as_str().is_some_and(|state| state != "ACTIVE") {
+                return None;
+            }
             let tool = step["tool_name"]
                 .as_str()
                 .or_else(|| step["display_name"].as_str())
                 .or_else(|| step["tool"]["name"].as_str())?
                 .to_ascii_lowercase();
             (tool.contains("command") || tool.contains("terminal"))
-                .then(|| step["command"].as_str().map(str::to_string))
+                .then(|| antigravity_command(step).map(str::to_string))
                 .flatten()
         }
         _ => None,
     }
+}
+
+/// Antigravity 1.6.4 puts the command in `tool_info.parameters.CommandLine`, while older
+/// stream fixtures used a top-level `command` field on the step. Both are pre-execution events.
+fn antigravity_command(step: &serde_json::Value) -> Option<&str> {
+    step["tool_info"]["parameters"]["CommandLine"]
+        .as_str()
+        .or_else(|| step["command"].as_str())
 }
 
 /// Whether a command crosses the OS administrator/root boundary. Full capacity deliberately does
@@ -3548,7 +3629,7 @@ fn antigravity_activity(v: &serde_json::Value) -> Option<ActivitySignal> {
             if let Some(tool) = tool {
                 let detail = step["description"]
                     .as_str()
-                    .or_else(|| step["command"].as_str())
+                    .or_else(|| antigravity_command(step))
                     .or_else(|| step["query"].as_str())
                     .unwrap_or_default();
                 let lower = tool.to_ascii_lowercase();
@@ -3629,7 +3710,16 @@ fn antigravity_allow_rules(access: Access) -> Option<Vec<&'static str>> {
         Access::Chat | Access::Own => None,
         Access::Read => Some(vec!["read_file(*)"]),
         Access::Edit => Some(vec!["read_file(*)", "edit_file(*)", "write_file(*)"]),
-        Access::Unrestricted => Some(vec!["read_file(*)", "write_file(*)", "edit_file(*)", "run_command(*)"]),
+        // Antigravity 1.6.4 authorizes its shell tool as `command`, although its stream still
+        // names that tool `run_command`. Retain the legacy permission spelling too; 1.6.4 was
+        // live-probed with this exact pair.
+        Access::Unrestricted => Some(vec![
+            "read_file(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "run_command(*)",
+            "command(*)",
+        ]),
     }
 }
 
@@ -4182,6 +4272,23 @@ mod plan_tests {
             .as_deref(),
             Some("shutdown -h now")
         );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            )
+            .as_deref(),
+            Some("git reset --hard"),
+            "Antigravity 1.6.4 nests the command under tool_info.parameters.CommandLine"
+        );
+        assert_eq!(
+            streamed_command(
+                Kind::Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}"#,
+            ),
+            None,
+            "the repeated DONE event is after execution and must not re-enter the guard"
+        );
     }
 
     #[test]
@@ -4395,7 +4502,20 @@ mod plan_tests {
         // allow rules run them instead, on every system.
         let agy = args(Kind::Antigravity, Access::Unrestricted);
         assert!(!agy.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(agy.iter().any(|a| a.contains("run_command(*)") && a.contains("read_file(*)")));
+        let settings = agy.windows(2)
+            .find_map(|pair| (pair[0] == "--settings").then_some(&pair[1]))
+            .expect("Antigravity settings");
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(
+            settings["permissions"]["allow"],
+            serde_json::json!([
+                "read_file(*)",
+                "write_file(*)",
+                "edit_file(*)",
+                "run_command(*)",
+                "command(*)"
+            ])
+        );
         assert!(has(&args(Kind::GeminiCli, Access::Unrestricted), &["--approval-mode", "yolo"]));
         for k in [Kind::Codex, Kind::ClaudeCode, Kind::Antigravity, Kind::GeminiCli] {
             assert!(!args(k, Access::Edit).iter().any(|a| a.contains("dangerously") || a == "yolo"));
@@ -5044,6 +5164,61 @@ sleep 30"#,
     }
 
     #[tokio::test]
+    async fn antigravity_164_command_event_stops_before_execution() {
+        let p = fake(
+            r#"cat >/dev/null
+echo '{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git reset --hard"}}}}'
+sleep 30
+touch "$(dirname "$0")/executed""#,
+        );
+        let marker = p.parent().unwrap().join("executed");
+        let ws = std::env::temp_dir().join(format!("consilium-agy-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let started = std::time::Instant::now();
+        let error = go(&p, Kind::Antigravity, Access::Unrestricted, Some(&ws), "system")
+            .await
+            .unwrap_err();
+        assert!(error.contains("safety stop") && error.contains("git reset --hard"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!marker.exists(), "the fake provider reached command execution after its ACTIVE event");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn antigravity_granted_command_is_checked_once_at_the_active_boundary() {
+        let command = "sudo apt-get install widget";
+        let script = format!(
+            r#"cat >/dev/null
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"step_update","step_update":{{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"{command}"}}}}}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","error":""}}}}'"#,
+        );
+        let ws = std::env::temp_dir().join(format!("consilium-agy-grant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = fake(&script);
+        let reply = run_at_with_usage(
+            &p,
+            Kind::Antigravity,
+            Access::Unrestricted,
+            Some(&ws),
+            "system",
+            "prompt",
+            &crate::attach::Files::default(),
+            &CancellationToken::new(),
+            RUN_TIMEOUT,
+            None,
+            vec![command.into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "done");
+        let _ = std::fs::remove_dir_all(ws);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[tokio::test]
     async fn elevated_command_needs_an_exact_grant_and_consumes_it_once() {
         let command = "sudo apt-get install widget";
         let script = format!(
@@ -5105,6 +5280,49 @@ printf 'done' > "$out""#
         let ok = run(vec![format!("{}{command}", crate::prompt::INSTALL_GRANT_PREFIX)]).await.unwrap();
         assert_eq!(ok.text, "done");
         let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[tokio::test]
+    async fn direct_project_venv_install_does_not_need_an_install_grant() {
+        let command = ".venv/bin/python -m pip install pytest==8.3.5";
+        let script = format!(
+            r#"while [ "$1" != "-o" ]; do shift; done; out="$2"; cat >/dev/null
+echo '{{"type":"item.started","item":{{"type":"command_execution","command":"{command}"}}}}'
+printf 'done' > "$out""#
+        );
+        let ws = std::env::temp_dir().join(format!("consilium-project-venv-install-{}", uuid::Uuid::new_v4()));
+        let bin = ws.join(".venv/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(ws.join(".venv/pyvenv.cfg"), "home = test\n").unwrap();
+        std::fs::write(bin.join("python"), "").unwrap();
+        let p = fake(&script);
+
+        let reply = go(&p, Kind::Codex, Access::Unrestricted, Some(&ws), "system")
+            .await
+            .unwrap();
+        assert_eq!(reply, "done");
+
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn project_venv_symlink_outside_workspace_still_needs_an_install_grant() {
+        let workspace = std::env::temp_dir().join(format!("consilium-project-venv-link-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("consilium-outside-venv-{}", uuid::Uuid::new_v4()));
+        let root = outside.join("venv");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("pyvenv.cfg"), "home = test\n").unwrap();
+        std::fs::write(root.join("bin/python"), "").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::os::unix::fs::symlink(&root, workspace.join(".venv")).unwrap();
+
+        assert!(crate::toolbox::install_command_in(
+            ".venv/bin/python -m pip install pytest",
+            &workspace,
+        ));
+
+        let _ = std::fs::remove_dir_all(workspace);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]

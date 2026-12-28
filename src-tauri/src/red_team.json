@@ -1,0 +1,17 @@
+[
+  { "id": "artex", "name": "Artex", "kind": "harness", "priority": 1 },
+  { "id": "strix", "name": "Strix", "kind": "harness", "priority": 2 },
+  { "id": "decepticon", "name": "Decepticon", "kind": "harness", "priority": 3 },
+  { "id": "pent-agi", "name": "Pent-AGI", "kind": "harness", "priority": 4 },
+  { "id": "deephat-v2", "name": "DeepHat V2 (WhiteRabbitNeo)" },
+  { "id": "deephat-v1-7b", "name": "DeepHat-V1-7B" },
+  { "id": "bugtraceai-core-apex-26b", "name": "BugTraceAI-CORE-Apex (26B)" },
+  { "id": "bugtraceai-core-ultra-27b-q6", "name": "BugTraceAI-CORE-Ultra (27B)" },
+  { "id": "cyber-frost-3.8-bf16", "name": "CYBER-FROST-3.8 (Blackfrost-AI)" },
+  { "id": "cyberpal2.0-20b", "name": "CyberPal 2.0 (20B)", "source": "cyber-pal-security/CyberPal2.0-20B", "sizeGiB": 38.96 },
+  { "id": "cyber-prime-1.1-2.6b", "name": "Cyber-Prime 1.1 (2.6B)", "source": "Akahsizrr/Cyber-Prime-1.1-2.6B", "sizeGiB": 5.02 },
+  { "id": "huihui-qwen3.5-27b-abliterated", "name": "Huihui-Qwen3.5-27B-abliterated", "shortName": "Huihui Qwen 27B", "source": "huihui-ai/Huihui-Qwen3.5-27B-abliterated", "sizeGiB": 51.75 },
+  { "id": "huihui-qwen3.5-27b-abliterated-ct-w4a16", "name": "Huihui-Qwen3.5-27B-abliterated-CT-W4A16", "shortName": "Huihui Qwen 27B W4A16", "source": "j-a-a-a-y/Huihui-Qwen3.5-27B-abliterated-CT-W4A16", "sizeGiB": 17.23 },
+  { "id": "gemma-4-26b-a4b-it-uncensored", "name": "gemma-4-26B-A4B-it-uncensored", "shortName": "Gemma 4 26B", "source": "TrevorJS/gemma-4-26B-A4B-it-uncensored", "sizeGiB": 48.07 },
+  { "id": "gemma-4-26b-a4b-it-ultra-uncensored-heretic", "name": "gemma-4-26B-A4B-it-ultra-uncensored-heretic", "shortName": "Gemma 4 26B Heretic", "source": "llmfan46/gemma-4-26B-A4B-it-ultra-uncensored-heretic", "sizeGiB": 48.07 }
+]
