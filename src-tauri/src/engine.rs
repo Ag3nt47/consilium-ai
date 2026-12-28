@@ -7958,7 +7958,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_waits_for_a_stop_that_is_still_being_recorded() {
-        let (app, term, dir) = pair(300);
+        let (app, term, dir) = pair(1_000);
         let conv = app.store.create("stop still recording").unwrap().id;
         let (suggestion, report) = queued_peer_receipt(&app, &conv);
         let receipt = app.send_with_delivery_context(
@@ -7981,6 +7981,7 @@ mod tests {
         });
         app.send(&conv, "second", vec!["gpt".into()], 1).unwrap();
         unblock.join().unwrap();
+        assert!(!council.stop_record_pending(), "the message started a turn before the stop was saved");
         assert!(app.store.stopped_peer_receipts(&conv).unwrap().contains(&receipt.id));
         let started = std::time::Instant::now();
         while !said(&app, &conv).iter().any(|line| line.contains("heard: second")) {
