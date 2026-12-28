@@ -590,7 +590,7 @@ impl Council {
             if !changed
                 && !targets.is_empty()
                 && !dispatch.is_peer_receipt()
-                && crate::autocontinue::is_deferred_auto_run_approval(message)
+                && crate::autocontinue::is_recoverable_auto_run_approval(message)
                 && !crate::cloud_review::invitation_for_dispatch(&events, &dispatch.id)
                 && targets.iter().all(|target| {
                     dispatches.get(target).is_some_and(|queue| {
@@ -1035,6 +1035,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         // Delivery provenance comes from dispatch, even if the bounded transcript omitted it.
         // The human context used for receipts and deletion remains limited to visible requests.
         let trigger = dispatch.as_ref().map(|cause| cause.id.clone());
+        let approval = dispatch.as_ref().is_some_and(|cause| cause.is_recoverable_approval(&events));
         let cloud_review = trigger.as_deref().is_some_and(|id| crate::cloud_review::invitation_for_dispatch(&events, id));
         let human_context: Vec<String> = dispatch.iter()
             .filter(|cause| visible.contains(&cause.id))
@@ -1096,8 +1097,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     break;
                 }
                 // The WAIT text stays out of the chat and future prompts, but its provider usage
-                // remains part of the conversation's accounting.
-                if let Ok(e) = s.store.append_hidden_usage(&s.turn.conversation, &id, reply.usage) {
+                // remains part of the conversation's accounting. An approval
+                // also needs a durable outcome after the CI wait is cleared.
+                let receipt = s.store.append_hidden_usage_with_trigger(
+                    &s.turn.conversation, &id, reply.usage, trigger.filter(|_| approval),
+                );
+                if let Ok(e) = receipt {
                     s.host.event(&e);
                 }
                 let mut st = s.state.lock().unwrap();

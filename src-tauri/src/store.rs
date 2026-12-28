@@ -1271,7 +1271,14 @@ impl Store {
     /// hidden receipt kind keeps it out of the UI and AI transcript while usage reports still sum
     /// it. An empty `seen` list distinguishes it from a read receipt.
     pub fn append_hidden_usage(&self, id: &str, sender: &str, usage: Option<TokenUsage>) -> Result<Event, String> {
-        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None, DeliveryContext::default())
+        self.append_hidden_usage_with_trigger(id, sender, usage, None)
+    }
+
+    pub(crate) fn append_hidden_usage_with_trigger(
+        &self, id: &str, sender: &str, usage: Option<TokenUsage>, trigger: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(id, sender, "seen", vec![], "", usage, vec![], vec![], None, false, None, None,
+            DeliveryContext { trigger, signal_group: None })
     }
 
     /// Source lookup and append share the deletion lock. Files are copied only for a new source.
@@ -1399,6 +1406,7 @@ impl Store {
         to: Vec<String>,
         text: &str,
         through: u64,
+        authorized: impl FnOnce() -> bool,
     ) -> Result<Option<Event>, String> {
         Self::check(id)?;
         let text = crate::redact::scrub(text);
@@ -1406,6 +1414,7 @@ impl Store {
         if last_seq(&self.log_path(id)) != through
             || crate::held::is_held(self.dir(), id)
             || self.approval_stop_through(id)?.is_some_and(|cutoff| through <= cutoff)
+            || !authorized()
         {
             return Ok(None);
         }

@@ -134,6 +134,17 @@ fn approval_batch(pending: &[PendingRequest<'_>]) -> Option<(Vec<String>, String
 
 const DEFERRED_AUTO_RUN: &str =
     "Auto-run will follow up after the current turn ends.";
+const IDLE_AUTO_RUN: &str = "Auto-run will follow up with the requesters.";
+
+/// An idle decision may be durable before its turn journal is. Only mark new,
+/// local approvals, never an ordinary task round or a delegated decision.
+pub(crate) fn mark_idle_approval(note: &str) -> std::borrow::Cow<'_, str> {
+    if note.starts_with(&format!("{PREFIX}: {AUTO_APPROVED}:\n")) {
+        format!("{note}\n{IDLE_AUTO_RUN}").into()
+    } else {
+        note.into()
+    }
+}
 
 /// Approve only ordinary requests in the filtered local history, without
 /// selecting anyone else for a new task round.
@@ -157,14 +168,42 @@ pub(crate) fn deferred_auto_run_approval(
     Some((targets, format!("{note}\n{DEFERRED_AUTO_RUN}")))
 }
 
-/// Deferred delivery is opt-in. Ordinary idle and delegated approvals
-/// retain their original format and cannot enter this duplicate path.
-pub(crate) fn is_deferred_auto_run_approval(event: &Event) -> bool {
-    event.via.is_none()
+/// Replay is opt-in. Never start a new turn from a legacy or delegated receipt.
+pub(crate) fn is_recoverable_auto_run_approval(event: &Event) -> bool {
+    event.kind == "system"
+        && event.via.is_none()
         && event.source_event.is_none()
         && !event.to.is_empty()
-        && event.text.lines().last() == Some(DEFERRED_AUTO_RUN)
+        && matches!(event.text.lines().last(), Some(DEFERRED_AUTO_RUN | IDLE_AUTO_RUN))
         && approval_refs(event).is_some_and(|refs| !refs.is_empty())
+}
+
+/// An idle round may also target task owners. A receipt can only replay the
+/// approval for an actual requester, even if Auto-continue has since changed.
+pub(crate) fn approval_requesters<'a>(receipt: &'a Event, history: &[Event]) -> Vec<&'a String> {
+    let Some(refs) = approval_refs(receipt) else { return vec![]; };
+    receipt.to.iter().filter(|id| history.iter().rev().any(|source| {
+        source.seq < receipt.seq && source.via.is_none() && source.source_event.is_none()
+            && source.sender == **id && refs.iter().any(|(event_id, index)| {
+                source.id == *event_id && source.requests.get(*index).is_some_and(|text|
+                    auto_approvable_request(crate::agents::is_local_id(&source.sender), text))
+            })
+    })).collect()
+}
+
+/// A terminal error and a hidden WAIT reply both finish a dispatch. A normal
+/// read receipt or a namesake on another machine never finishes it.
+pub(crate) fn approval_outcome(event: &Event) -> Option<(&str, &str)> {
+    if event.via.is_some() || event.source_event.is_some()
+        || matches!(event.sender.as_str(), "human" | CONSILIUM)
+    {
+        return None;
+    }
+    match event.kind.as_str() {
+        "message" | "error" => Some((&event.sender, event.trigger.as_deref()?)),
+        "seen" if event.seen.is_empty() => Some((&event.sender, event.trigger.as_deref()?)),
+        _ => None,
+    }
 }
 
 fn unanswered_owned_after(since_human: &[Event], fresh_after: u64) -> Vec<(String, String)> {

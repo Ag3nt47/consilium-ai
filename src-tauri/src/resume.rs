@@ -48,22 +48,22 @@ impl Dispatch {
     }
 
     pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
-        self.has_scoped_history(events) || self.is_deferred_approval(events)
+        self.has_scoped_history(events) || self.is_recoverable_approval(events)
     }
 
-    fn is_deferred_approval(&self, events: &[crate::store::Event]) -> bool {
+    pub(crate) fn is_recoverable_approval(&self, events: &[crate::store::Event]) -> bool {
         !self.is_peer_receipt()
             && events.iter().rev().any(|event| {
                 event.seq == self.seq
                     && event.id == self.id
-                    && crate::autocontinue::is_deferred_auto_run_approval(event)
+                    && crate::autocontinue::is_recoverable_auto_run_approval(event)
             })
     }
 
     // Recovery can mark a deferred dispatch as recovered. Its exact
     // identity must survive without hiding newer human instructions.
     pub(crate) fn requires_history_cutoff(&self, events: &[crate::store::Event]) -> bool {
-        self.has_scoped_history(events) && !self.is_deferred_approval(events)
+        self.has_scoped_history(events) && !self.is_recoverable_approval(events)
     }
 
     fn has_scoped_history(&self, events: &[crate::store::Event]) -> bool {
@@ -166,19 +166,43 @@ impl Pending {
     /// needed by another queued request keeps its place in the turn.
     pub(crate) fn prune_peer_receipts(&mut self, stopped: &HashSet<String>, events: &[crate::store::Event]) {
         // Older builds queued the owner's reports on a mirror as well.
-        self.retain_dispatches(|dispatch| !dispatch.is_peer_receipt() || (!stopped.contains(&dispatch.id)
+        self.retain_dispatches(|_, dispatch| !dispatch.is_peer_receipt() || (!stopped.contains(&dispatch.id)
             && dispatch.signal_origin(events).is_none_or(|root| root.source_event.is_none())));
     }
 
-    pub(crate) fn prune_stopped_approvals(&mut self, cutoff: u64, events: &[crate::store::Event]) {
-        self.retain_dispatches(|dispatch| dispatch.seq > cutoff || !dispatch.is_deferred_approval(events));
+    /// The journal can still contain a dispatch that just finished, or have
+    /// an empty queue with its original target while the turn is winding down.
+    pub(crate) fn prune_finished_approvals(&mut self, cutoff: Option<u64>, events: &[crate::store::Event]) {
+        let mut outcomes = HashSet::new();
+        let mut retired = HashSet::new();
+        for event in events.iter().rev() {
+            if self.dispatch_start.is_some_and(|start| event.seq < start) { break; }
+            if let Some(outcome) = crate::autocontinue::approval_outcome(event) {
+                outcomes.insert(outcome);
+            } else if crate::autocontinue::is_recoverable_auto_run_approval(event) {
+                for agent in &event.to {
+                    let key = (agent.as_str(), event.id.as_str());
+                    if cutoff.is_some_and(|seq| event.seq <= seq) || outcomes.contains(&key) {
+                        retired.insert(key);
+                    }
+                }
+            }
+        }
+        if retired.is_empty() { return; }
+        self.retain_dispatches(|agent, dispatch| !retired.contains(&(agent, dispatch.id.as_str())));
+        self.targets.retain(|agent| {
+            self.dispatches.contains_key(agent) || self.extra.contains_key(agent)
+                || !self.recorded_dispatches.get(agent).is_some_and(|recorded| {
+                    !recorded.is_empty() && recorded.iter().all(|id| retired.contains(&(agent.as_str(), id.as_str())))
+                })
+        });
     }
 
-    fn retain_dispatches(&mut self, mut keep: impl FnMut(&Dispatch) -> bool) {
+    fn retain_dispatches(&mut self, mut keep: impl FnMut(&str, &Dispatch) -> bool) {
         let mut emptied = HashSet::new();
         self.dispatches.retain(|agent, queue| {
             let before = queue.len();
-            queue.retain(&mut keep);
+            queue.retain(|dispatch| keep(agent, dispatch));
             if before != 0 && queue.is_empty() {
                 emptied.insert(agent.clone());
                 return false;
@@ -255,7 +279,10 @@ impl Pending {
                     if accepts(event, agent, true) && !answered.contains(&(agent.as_str(), dispatch.id.as_str()))
                         && dispatch.requires_exact_reply(events)
                     {
-                        recovered |= self.insert_dispatch(agent, dispatch);
+                        // Only a new external request supersedes a CI wait.
+                        // An inherited approval must still respect that wait.
+                        recovered |= self.insert_dispatch(agent, dispatch)
+                            && !crate::autocontinue::is_recoverable_auto_run_approval(event);
                     }
                 }
             }
