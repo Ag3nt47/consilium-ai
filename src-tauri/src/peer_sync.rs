@@ -3066,11 +3066,15 @@ impl Sync {
     }
 
     fn owner_approval_packet(&self, conversation: &str, peer: &str, requests: &[crate::autocontinue::RemoteApprovalRequest], now: u64) -> Option<Value> {
-        if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation) { return None; }
+        if self.is_mirror(conversation) || !crate::auto_run::is_on(self.store.dir(), conversation)
+            || crate::held::is_held(self.store.dir(), conversation) { return None; }
+        // A cached candidate list can outlive a Stop without any log append.
+        let stopped = self.store.approval_stop_through(conversation).ok()?;
         let me = self.me.lock().unwrap().clone();
         if me.is_empty() { return None; }
         let local_models = self.peer_local_review_agents(peer);
         let refs: Vec<_> = requests.iter().filter(|request| request.fresh_and_ready(now)
+            && stopped.is_none_or(|seq| request.seq > seq)
             && !local_models.contains(&request.sender)
             && source_parts(&request.source).is_some_and(|(node, _)| node == peer))
             .take(MAX_APPROVAL_REFS).map(|request| (&request.source, request.index)).collect();
@@ -7032,6 +7036,10 @@ mod tests {
         origin.file(&expired, "Windows").unwrap();
         assert_eq!(dispatched.lock().unwrap().len(), 1);
         assert!(!crate::auto_run::is_on(origin.store.dir(), &mirror));
+        owner.store.record_approval_stop(&conv.id).unwrap();
+        owner.store.append(&conv.id, "gpt", "message", vec![], "Other work").unwrap();
+        assert!(owner.owner_approval_packet(&conv.id, "node-b", &requests, now).is_none(),
+            "a cached peer request cannot cross the owner's Stop");
         crate::auto_run::set(owner.store.dir(), &conv.id, false).unwrap();
         assert!(owner.owner_approval_packet(&conv.id, "node-b", &requests, now).is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -7609,8 +7617,8 @@ mod tests {
         let now = crate::store::now_ms();
         let ts = now.saturating_sub(crate::autocontinue::AUTO_RUN_DELAY_SECS * 1000);
         let requests = vec![
-            crate::autocontinue::RemoteApprovalRequest { source: "ev:node-windows/qwen-request".into(), sender: "qwen".into(), index: 0, ts },
-            crate::autocontinue::RemoteApprovalRequest { source: "ev:node-windows/claude-request".into(), sender: "claude".into(), index: 0, ts },
+            crate::autocontinue::RemoteApprovalRequest { source: "ev:node-windows/qwen-request".into(), sender: "qwen".into(), index: 0, ts, seq: 1 },
+            crate::autocontinue::RemoteApprovalRequest { source: "ev:node-windows/claude-request".into(), sender: "claude".into(), index: 0, ts, seq: 2 },
         ];
         let intent = b.owner_approval_packet(&conversation.id, "node-windows", &requests, now).unwrap();
         assert_eq!(intent["text"].as_str(), Some("[[\"ev:node-windows/claude-request\",0]]"));

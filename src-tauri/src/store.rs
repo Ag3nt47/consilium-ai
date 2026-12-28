@@ -1424,6 +1424,16 @@ impl Store {
         ).map(Some)
     }
 
+    /// A decision and the requests it cites must both be newer than the last Stop.
+    /// Use only for approval selection and replay. Normal chat views retain all events.
+    pub(crate) fn approval_events(&self, id: &str) -> Result<Vec<Event>, String> {
+        let mut events = self.load(id)?;
+        if let Some(cutoff) = self.approval_stop_through(id)? {
+            events.retain(|event| event.seq > cutoff);
+        }
+        Ok(events)
+    }
+
     /// A released Hold must not revive work cancelled by an earlier Stop.
     pub(crate) fn approval_stop_through(&self, id: &str) -> Result<Option<u64>, String> {
         Self::check(id)?;

@@ -179,10 +179,18 @@ impl Pending {
             if self.dispatch_start.is_some_and(|start| event.seq < start) { break; }
             if let Some(outcome) = crate::autocontinue::approval_outcome(event) {
                 outcomes.insert(outcome);
-            } else if crate::autocontinue::is_recoverable_auto_run_approval(event) {
+            } else if let Some(refs) = crate::autocontinue::approval_refs(event) {
+                // An older build could save a receipt after Stop for an earlier
+                // request. The interrupted journal must not resurrect it either.
+                let cancelled = cutoff.is_some_and(|seq| event.seq <= seq || events.iter()
+                    .take_while(|source| source.seq <= seq)
+                    .any(|source| refs.iter().any(|(id, _)| source.id == *id)));
+                if !cancelled && !crate::autocontinue::is_recoverable_auto_run_approval(event) {
+                    continue;
+                }
                 for agent in &event.to {
                     let key = (agent.as_str(), event.id.as_str());
-                    if cutoff.is_some_and(|seq| event.seq <= seq) || outcomes.contains(&key) {
+                    if cancelled || outcomes.contains(&key) {
                         retired.insert(key);
                     }
                 }

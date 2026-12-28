@@ -1440,7 +1440,7 @@ impl Engine {
             return Ok(false);
         }
 
-        let events = self.store.load(conv).map_err(|error| error.to_string())?;
+        let events = self.store.approval_events(conv)?;
         let Some(through) = events.last().map(|event| event.seq) else {
             return Ok(false);
         };
@@ -1663,7 +1663,7 @@ impl Engine {
             crate::runcmd::was_started(&started, conv, id, i) && !crate::runcmd::is_running(conv, id, i)
         });
         let decision = if auto_run {
-            crate::autocontinue::decide_with_fresh_requests(&events, &local, pending)
+            crate::autocontinue::decide_with_fresh_requests(&events, &local, pending, self.store.approval_stop_through(conv)?)
         } else {
             crate::autocontinue::decide_with(&events, &local, false, pending)
         };
@@ -1772,10 +1772,7 @@ impl Engine {
     // Replay only a recorded approval. Never create a new
     // approval from requests discovered during startup.
     fn deliver_saved_approval(self: &Arc<Self>, conv: &str) -> Result<bool, String> {
-        let mut events = self.store.load(conv).map_err(|error| error.to_string())?;
-        if let Some(cutoff) = self.store.approval_stop_through(conv)? {
-            events.retain(|event| event.seq > cutoff);
-        }
+        let events = self.store.approval_events(conv)?;
         let config = self.config.regular();
         let members = self.automatic_members(conv, &config.members);
         let pending = Self::unanswered_saved_approvals(&events, &members);
@@ -1851,7 +1848,7 @@ impl Engine {
             return Ok(pending.stopped);
         }
 
-        let events = self.store.load(conv).map_err(|error| error.to_string())?;
+        let events = self.store.approval_events(conv)?;
         let through = events.last().map_or(0, |event| event.seq);
         let Some((index, event)) = events.iter().enumerate()
             .find(|(_, event)| event.id == saved.id)
@@ -2023,6 +2020,14 @@ impl Engine {
         let events = self.store.load(conv).unwrap_or_default();
         let board = crate::tasks::load(self.store.dir(), conv);
         let auto_run = crate::auto_run::is_on(self.store.dir(), conv);
+        // Read after the snapshot. A newer Stop during admission also invalidates
+        // its sequence under the append lock, even if Hold has already been released.
+        let stopped = if auto_run {
+            match self.store.approval_stop_through(conv) {
+                Ok(cutoff) => cutoff,
+                Err(error) => { eprintln!("auto-run cancellation check: {error}"); return; }
+            }
+        } else { None };
         // Review uses the actual journal, including held items from stopped local models, before
         // the usual owner/tier filter removes them. Only the invited cloud member can decide.
         if auto_run && self.review_local_items(conv, &events, &members, None) {
@@ -2040,7 +2045,7 @@ impl Engine {
         if self.completion_audit(conv, &members) {
             return;
         }
-        let eligible = crate::autocontinue::wake_with_fresh_requests(&events, &local, &members, auto_run, |agent| {
+        let eligible = crate::autocontinue::wake_with_fresh_requests(&events, &local, &members, auto_run, stopped, |agent| {
             self.store.is_waiting(conv, agent)
         });
         let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
@@ -2059,7 +2064,7 @@ impl Engine {
             }
         };
         let dispatch = crate::autocontinue::local_board(&dispatch, &members, &prompt::here_slug());
-        let wake = crate::autocontinue::wake_with_fresh_requests(&events, &dispatch, &members, auto_run, |agent| {
+        let wake = crate::autocontinue::wake_with_fresh_requests(&events, &dispatch, &members, auto_run, stopped, |agent| {
             self.store.is_waiting(conv, agent)
         });
         // Apply standby-model tiering after ownership: an unrelated flagship AI must not
@@ -2095,7 +2100,7 @@ impl Engine {
             }
         }
         let decision = if auto_run {
-            crate::autocontinue::decide_with_fresh_requests(&decision_events, &board, pending)
+            crate::autocontinue::decide_with_fresh_requests(&decision_events, &board, pending, stopped)
         } else {
             crate::autocontinue::decide_with(&decision_events, &board, false, pending)
         };
@@ -3188,7 +3193,7 @@ don't repeat changes that are already made.",
     pub(crate) fn approve_peer_requests(self: &Arc<Self>, conversation: &str, references: &[(String, usize)]) {
         let Some(_guard) = self.continuing.enter(conversation) else { return };
         if self.busy(conversation) || self.held(conversation) { return; }
-        let Ok(events) = self.store.load(conversation) else { return };
+        let Ok(events) = self.store.approval_events(conversation) else { return };
         let mut members = self.automatic_members(conversation, &self.config.get().members);
         members.retain(|id| !self.store.is_waiting(conversation, id) && !agents::is_local_id(id));
         let Some((note, targets)) = crate::autocontinue::delegated_approval(&events, references, &members) else { return };
@@ -3243,12 +3248,21 @@ don't repeat changes that are already made.",
             conversation, council::CONSILIUM, targets.to_vec(), text, through,
             // The switch and CI waits can change without a journal append
             // while another process holds the append lock.
-            || peer_owner || review.is_some() || (
-                crate::auto_run::is_on(self.store.dir(), conversation)
-                && targets.iter().all(|id| self.config.is_member(id)
+            || {
+                // The owner can authorize a decision with the mirror's Auto-run off.
+                // Recipient eligibility still belongs to this computer at append time.
+                let authorized = if peer_owner {
+                    targets.iter().all(|id| !agents::is_local_id(id))
+                        && self.automatic_members(conversation, targets).len() == targets.len()
+                } else {
+                    // Review grants were checked above. Their metadata lookup can
+                    // itself take the append lock during conversation recovery.
+                    review.is_some() || crate::auto_run::is_on(self.store.dir(), conversation)
+                };
+                authorized && targets.iter().all(|id| self.config.is_member(id)
                     && !crate::switched::is_off(self.store.dir(), conversation, id)
                     && !self.store.is_waiting(conversation, id))
-            ),
+            },
         )? else {
             return Ok(None);
         };
@@ -3547,6 +3561,7 @@ impl RealHost {
             let local_events = crate::autocontinue::local_events(events, &candidates);
             let eligible = crate::autocontinue::wake_with_fresh_requests(&local_events, &local, &candidates,
                 crate::auto_run::is_on(self.store.dir(), &self.conversation),
+                self.store.approval_stop_through(&self.conversation).unwrap_or(Some(u64::MAX)),
                 |id| self.store.is_waiting(&self.conversation, id));
             let capacity = crate::task_balance::capacities(&crate::usage::load(&self.data), &eligible.woken, now);
             let capacity = if local_priority.is_empty() {
@@ -9160,6 +9175,108 @@ mod tests {
             assert!(term.journal.pending(&conv).is_none());
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn auto_run_stop_release_unrelated_event_and_restart_exclude_old_requests() {
+        for mode in ["busy", "idle", "round", "delegated"] {
+            let dir = std::env::temp_dir().join(format!("consilium-stop-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("council.json"), serde_json::json!({
+                "members":["claude","gpt"], "auto_continue": mode == "round",
+            }).to_string()).unwrap();
+            // Drop scheduled workers to interrupt between decision and delivery.
+            let first = Arc::new(Engine::open(&dir, Arc::new(Quiet), Box::new(drop)).unwrap()
+                .with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+            let conv = first.store.create("Stop then unrelated update").unwrap().id;
+            crate::auto_run::set(first.store.dir(), &conv, mode != "delegated").unwrap();
+            let old = first.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            first.stop_by_person(&conv).unwrap();
+            first.let_go(&conv);
+            let update = first.store.append(&conv, "gpt", "message", vec![], "Unrelated update").unwrap();
+            match mode {
+                "busy" => { first.process_auto_run_requests(&conv, true).unwrap(); }
+                "delegated" => first.approve_peer_requests(&conv, &[(old.id.clone(), 0)]),
+                _ => first.auto_continue(&conv),
+            }
+            drop(first);
+            let app = manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+            app.resume_interrupted(Some(&conv));
+            until_idle(&[&app], &conv).await;
+            assert_eq!(app.store.last_seq(&conv), update.seq, "{mode} must not approve or wake the old requester");
+            let fresh = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            if mode == "delegated" {
+                app.approve_peer_requests(&conv, &[(old.id, 0), (fresh.id.clone(), 0)]);
+            } else {
+                app.auto_continue(&conv);
+            }
+            until_idle(&[&app], &conv).await;
+            let log = app.store.load(&conv).unwrap();
+            assert_eq!(log.iter().filter_map(crate::autocontinue::approval_refs).collect::<Vec<_>>(),
+                [vec![(fresh.id, 0)]], "{mode} should approve only the new occurrence");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_approval_after_stop_cannot_replay_an_earlier_request() {
+        for (journaled, mixed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = std::env::temp_dir().join(format!("consilium-old-receipt-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("council.json"), r#"{"members":["claude","gpt"],"auto_continue":false}"#).unwrap();
+            let open = || manual_echo_engine(&dir, Arc::new(Echo { delay: 1 }));
+            let app = open();
+            let conv = app.store.create("old approval").unwrap().id;
+            let old = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            app.stop_by_person(&conv).unwrap();
+            app.let_go(&conv);
+            app.store.append(&conv, "gpt", "message", vec![], "Unrelated update").unwrap();
+            // Reproduce a receipt left by an older build after the unrelated append.
+            let mut requests = vec![old];
+            if mixed {
+                requests.push(app.store.append(&conv, "claude", "message", vec![], "REQUEST: New step?").unwrap());
+            }
+            let (targets, note) = crate::autocontinue::deferred_auto_run_approval(&requests, store::now_ms()).unwrap();
+            let saved = app.store.append(&conv, council::CONSILIUM, "system", targets, &note).unwrap();
+            if journaled {
+                app.journal.begin_scoped(Pending::for_event(&conv, saved.to.clone(), 1, &saved), None, None).unwrap();
+            }
+            drop(app);
+            let restarted = open();
+            restarted.resume_interrupted(Some(&conv));
+            assert!(!restarted.busy(&conv));
+            assert!(restarted.journal.pending_checked(&conv).unwrap().is_none());
+            assert!(restarted.try_saved_approval(&saved).unwrap());
+            assert!(!restarted.busy(&conv), "a delayed worker cannot deliver a cancelled request");
+            assert!(!restarted.store.load(&conv).unwrap().iter().any(|e| e.trigger.as_ref() == Some(&saved.id)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_peer_approval_rechecks_recipient_at_append() {
+        for change in ["wait", "off", "removed", "exhausted"] {
+            let (app, other, dir) = pair(1);
+            let conv = app.store.create("delegated recipient race").unwrap().id;
+            let ask = app.store.append(&conv, "claude", "message", vec![], "REQUEST: Continue?").unwrap();
+            let id = conv.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let current = Arc::clone(&app);
+            app.store.before_append_lock_for_test(move || {
+                match change {
+                    "wait" => { crate::waiting::set_ci(other.store.dir(), &id, "claude", "abc1234").unwrap(); }
+                    "off" => { crate::switched::set(other.store.dir(), &id, "claude", false).unwrap(); }
+                    "exhausted" => { current.bench.bench("claude", store::now_ms() + 60_000, true); }
+                    _ => { other.config.set_member("claude", false).unwrap(); }
+                }
+                tx.send(()).unwrap();
+            });
+            app.approve_peer_requests(&conv, &[(ask.id, 0)]);
+            rx.try_recv().expect("eligibility changed at append");
+            assert_eq!(app.store.last_seq(&conv), ask.seq, "{change} must leave the request pending");
+            assert!(!app.busy(&conv));
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
