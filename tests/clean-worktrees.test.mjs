@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupDue, cleanupNote, findCleanableTargets, healthReport, markCleaned, newestConversation, postNote, runClean } from "../scripts/clean.mjs";
-import { inspectWorktrees, isInside, listWorktrees, removeWorktree, samePathKey, worktreeState } from "../scripts/clean-worktrees.mjs";
+import { inspectWorktrees, isInside, listWorktrees, removeWorktree, runGit, samePathKey, worktreeState } from "../scripts/clean-worktrees.mjs";
 
 const DAY = 24 * 60 * 60 * 1000;
 // Every git here, the cleanup's own included, ignores the machine's git settings: a fixed
@@ -257,6 +257,25 @@ test("a .env written after the inspection still stops the removal", () => {
     put(path, ".env", "KEY=1\n");
     assert.throws(() => removeWorktree(f.repo, path), /would be lost: \.env/);
     assert.ok(existsSync(join(path, ".env")));
+  } finally {
+    f.done();
+  }
+});
+
+test("git gets far longer to delete a worktree than to inspect one", () => {
+  const f = fixture();
+  try {
+    const path = f.worktree("slow");
+    const calls = [];
+    removeWorktree(f.repo, path, (cwd, args, options) => {
+      calls.push({ args, options });
+      return runGit(cwd, args, options);
+    });
+    const removal = calls.find(({ args }) => args[0] === "worktree" && args[1] === "remove");
+    // Stopped part-way, a removal leaves missing files that count as uncommitted work for good.
+    assert.ok(removal.options.timeout >= 10 * 60_000);
+    assert.ok(calls.filter((call) => call !== removal).every(({ options }) => options === undefined));
+    assert.ok(!existsSync(path));
   } finally {
     f.done();
   }
