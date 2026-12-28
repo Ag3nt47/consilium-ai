@@ -547,7 +547,9 @@ fn save_pending_reassignment(
 
 /// Whether a saved ownership transfer still needs its chat note and dispatch published.
 pub fn has_pending_reassignment(conversations: &Path, conversation: &str) -> bool {
-    reassignment_path(conversations, conversation).is_file()
+    // Unreadable metadata or a directory at the receipt path must go through
+    // the checked reader. Only a missing receipt permits a fresh dispatch.
+    reassignment_path(conversations, conversation).try_exists().unwrap_or(true)
 }
 
 /// Clears the durable transfer receipt only after its note, board share and dispatch are ready.
