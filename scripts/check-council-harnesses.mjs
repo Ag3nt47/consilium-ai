@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { preview } from "vite";
-import { HARNESS_KEY } from "../src/council-harnesses.ts";
+import { HARNESS_KEY, references } from "../src/council-harnesses.ts";
 
 const playwright = process.env.CONSILIUM_PLAYWRIGHT_MODULE
   ? await import(pathToFileURL(process.env.CONSILIUM_PLAYWRIGHT_MODULE).href)
@@ -14,10 +14,30 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  const saved = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), HARNESS_KEY);
-  const button = (name, root = page) => root.getByRole("button", { name });
+  const saved = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key)) ?? [], HARNESS_KEY);
+  const assignments = async () => Object.fromEntries((await saved()).map((item) => [item.name, item.agent]));
+  const button = (name, root = page) => root.getByRole("button", { name, exact: typeof name === "string" });
   const dialog = page.locator("dialog.council-harnesses");
-  const pilot = dialog.getByLabel("Choose Pilot AI");
+  const pilot = (name, root = dialog) => button(name ? `Choose Pilot Ai for ${name}` : "Choose Pilot Ai", root);
+  const menu = page.getByRole("menu").filter({ has: page.getByRole("menuitemradio") });
+  const option = (id) => menu.getByRole("menuitemradio").and(page.locator(`[value="${id}"]`));
+  const choose = async (trigger, agent) => {
+    await trigger.click();
+    await option(agent).click();
+    await menu.waitFor({ state: "hidden" });
+  };
+  const checkPilot = async (trigger, agent, unavailable = false) => {
+    await trigger.press("Enter");
+    const checked = menu.getByRole("menuitemradio", { checked: true });
+    assert.equal(await checked.getAttribute("value"), agent);
+    assert.equal(await checked.isDisabled(), unavailable);
+    if (unavailable) assert.match(await checked.innerText(), /unavailable/i);
+    assert.equal(await trigger.getAttribute("aria-expanded"), "true");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+    assert.ok(await trigger.evaluate((element) => element === document.activeElement));
+  };
   const open = async (scene) => {
     await page.goto(server.resolvedUrls.local[0] + "?step=0&theme=netrunner&scene=" + scene);
     await page.locator(".agents .agent").first().waitFor();
@@ -26,54 +46,113 @@ try {
   await open("local");
   await button("Add an AI, device or harness").click();
   await button(/Add New Harnesses/).click();
-  await pilot.selectOption("gpt");
-  await button(/Game Development/, dialog).click();
-  assert.equal(await pilot.inputValue(), "gpt");
+  await pilot("Game Development").press("ArrowDown");
+  const cloud = menu.getByRole("group", { name: "Cloud AIs" });
+  const local = menu.getByRole("group", { name: "Local AIs" });
+  await cloud.getByRole("menuitemradio", { name: /ChatGPT/ }).waitFor();
+  await cloud.getByRole("menuitemradio", { name: /Claude/ }).waitFor();
+  await local.getByRole("menuitemradio", { name: /Qwen Coder/ }).waitFor();
+  await menu.getByRole("menuitemradio", { name: "No pilot assigned" }).waitFor();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Enter");
+  await checkPilot(pilot("Code Analysis"), "");
+  await choose(pilot("Code Analysis"), "qwen");
+  assert.deepEqual(await saved(), []);
+  await button("Add Game Development to Council", dialog).click();
+  await checkPilot(pilot("Game Development"), "gpt");
   await button(/Add harness/, dialog).click();
-  await button(/Code Analysis/, dialog).click();
-  await pilot.selectOption("qwen");
+  await checkPilot(pilot("Code Analysis"), "qwen");
+  await pilot("Code Analysis").press("ArrowDown");
+  await page.keyboard.press("Tab");
+  await menu.waitFor({ state: "hidden" });
+  assert.ok(await button("Add Code Analysis to Council", dialog).evaluate((el) => el === document.activeElement));
+  await button("Add Code Analysis to Council", dialog).click();
+  await checkPilot(pilot("Code Analysis"), "qwen");
+  await choose(pilot("Code Analysis"), "");
+  assert.deepEqual(await assignments(), { "Game Development": "gpt", "Code Analysis": "" });
+  await choose(pilot("Code Analysis"), "qwen");
   await button(/Add harness/, dialog).click();
   await button(/Create custom harness/, dialog).click();
   await dialog.getByLabel("Name", { exact: true }).fill("Level checklist");
   await dialog.getByLabel("Reusable instructions").fill("Check level transitions.");
-  await pilot.selectOption("claude");
+  await choose(pilot(), "claude");
   await button("Add to Council", dialog).click();
-  await button("Close harnesses").click();
+  await checkPilot(pilot("Level checklist"), "claude");
+  await button("Edit", dialog).click();
+  await choose(pilot("Level checklist"), "gpt");
+  await button("Cancel", dialog).click();
+  await checkPilot(pilot("Level checklist"), "claude");
+
+  // Cover every demo adapter and reference, leaving one of each to add from its own catalogue.
+  const expected = { "Game Development": "gpt", "Code Analysis": "qwen", "Level checklist": "claude" };
+  await button(/Add harness/, dialog).click();
+  const catalog = dialog.getByLabel("App or catalogue harness");
+  await catalog.locator('option[value^="app:"]').first().waitFor({ state: "attached" });
+  const entries = await catalog.locator('option:not([value=""])').evaluateAll((options) =>
+    options.map((o) => ({ id: o.value, name: o.label.split(" · ")[0] })));
+  assert.equal(entries.filter(({ id }) => id.startsWith("reference:")).length, references.length);
+  for (const { id, name } of entries) {
+    if (id === references[0].id || name === "Godot") continue;
+    const reference = id.startsWith("reference:");
+    const agent = reference ? "qwen" : "gpt";
+    await catalog.selectOption(id);
+    await choose(pilot(name), agent);
+    assert.deepEqual(await assignments(), expected);
+    await button("Add to Council", dialog).click();
+    await dialog.getByRole("heading", { name, exact: true }).waitFor();
+    expected[name] = agent;
+    if (reference) assert.equal(await button("Run harness", dialog).count(), 0);
+    await button(/Add harness/, dialog).click();
+  }
+  await button("Close harnesses", dialog).click();
 
   await page.locator(".red-team-toggle").click();
   const cards = page.locator(".red-team-harness");
-  assert.equal(await cards.locator(".pilot-picker select").count(), 4);
-  await cards.first().getByLabel("Choose Pilot AI").selectOption("claude");
+  assert.equal(await cards.count(), references.length);
+  for (const card of references) assert.equal(await pilot(card.name, cards).count(), 1);
+  await choose(pilot(references[0].name, cards), "claude");
+  expected[references[0].name] = "claude";
   await page.locator(".red-team-toggle").click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const apps = page.locator(".app-harness");
   await apps.locator(":scope > summary").click();
-  const godot = apps.getByLabel("Choose Pilot AI for Godot");
+  const godot = pilot("Godot", apps);
   await godot.waitFor();
   const rows = apps.locator(".tool-list").first().locator(":scope > li");
-  assert.ok(await rows.count() > 1);
-  assert.equal(await rows.count(), await apps.locator(".pilot-picker select").count());
-  await godot.selectOption("gpt");
-  await godot.selectOption("qwen");
+  assert.equal(await rows.count(), entries.filter(({ id }) => id.startsWith("app:")).length);
+  for (const row of await rows.all()) {
+    const name = await row.locator(".tool-head b").innerText();
+    assert.equal(await pilot(name, row).count(), 1);
+  }
+  await choose(godot, "gpt");
+  await choose(godot, "qwen");
+  expected.Godot = "qwen";
   await page.reload();
-  const game = button("Game Development settings");
-  await game.waitFor();
-  assert.deepEqual((await saved()).map((item) => item.agent), ["gpt", "qwen", "claude", "claude", "qwen"]);
   const list = page.getByRole("list", { name: "Saved harnesses" });
-  assert.equal(await list.getByRole("listitem").count(), 5);
+  const game = pilot("Game Development", list);
+  await game.waitFor();
+  assert.deepEqual(await assignments(), expected);
+  assert.equal(await list.getByRole("listitem").count(), Object.keys(expected).length);
+  for (const name of Object.keys(expected)) assert.equal(await pilot(name, list).count(), 1);
 
   // Also check a row outside the initially visible scroll area.
-  await button("Godot settings").hover();
-  const flyout = page.locator(".council-control-panel").filter({ hasText: "Choose Pilot AI" });
-  await button(/Run or manage/, flyout).click();
+  await pilot("Godot", list).hover();
+  const manage = menu.getByRole("menuitem", { name: /Run or manage/ });
+  await manage.click();
   await dialog.getByText(/App not found/).waitFor();
   await dialog.getByLabel("Task", { exact: true }).fill("Test this level.");
   assert.ok(await button("Run harness", dialog).isDisabled());
   await page.keyboard.press("Escape");
-  await game.hover();
-  await button(/Qwen Coder/, flyout).click();
+  await game.press("ArrowDown");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
   await dialog.waitFor();
-  assert.equal(await pilot.inputValue(), "qwen");
+  assert.deepEqual(await assignments(), { ...expected, "Game Development": "" });
+  await page.keyboard.press("Escape");
+  await game.hover();
+  await menu.getByRole("menuitemradio", { name: /Qwen Coder/ }).click();
+  await dialog.waitFor();
+  await checkPilot(pilot("Game Development"), "qwen");
   await dialog.getByLabel("Task", { exact: true }).fill("Test jumping on a moving platform.");
   await button("Run harness", dialog).click();
   await page.getByText(/Test jumping on a moving platform/).first().waitFor();
@@ -83,9 +162,8 @@ try {
   await open("build");
   await game.focus();
   await page.keyboard.press("Enter");
-  await button(/Run or manage/, flyout).click();
-  assert.equal(await pilot.inputValue(), "qwen");
-  assert.ok(await pilot.locator("option:checked").isDisabled());
+  await manage.click();
+  await checkPilot(pilot("Game Development"), "qwen", true);
   await dialog.getByLabel("Task", { exact: true }).fill("Check the landing.");
   assert.ok(await button("Run harness", dialog).isDisabled());
   assert.deepEqual(errors, []);

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { PilotPicker, type PilotMenu } from "./PilotPicker";
+import { PILOT_ACTION, PilotPicker, type PilotMenu } from "./PilotPicker";
 import { sortAdapters, triedMark, type HarnessAdapter } from "./app-harness.mjs";
 import { HarnessIcon } from "./HarnessIcon";
 import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, presetHarness, references, type Harness } from "./council-harnesses";
@@ -31,6 +31,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const [name, setName] = useState("");
   const [instructions, setInstructions] = useState("");
   const [catalogId, setCatalogId] = useState("");
+  const [pilotDrafts, setPilotDrafts] = useState<Record<string, string>>({});
   const [newPilot, setNewPilot] = useState("");
   const [adapters, setAdapters] = useState<HarnessAdapter[]>();
   const [appError, setAppError] = useState("");
@@ -81,8 +82,16 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   }
 
   function add(item: Harness) {
-    pilots.assign(item, newPilot);
+    pilots.assign(item, pilotDrafts[item.id] ?? item.agent);
+    const remaining = { ...pilotDrafts };
+    delete remaining[item.id];
+    setPilotDrafts(remaining);
     choose(item.id);
+  }
+
+  function draftPicker(item: Harness) {
+    return <PilotPicker key={item.id} agents={agents} name={item.name} value={pilotDrafts[item.id] ?? ""}
+      choose={(agent) => setPilotDrafts({ ...pilotDrafts, [item.id]: agent })} />;
   }
 
   function editCustom() {
@@ -147,7 +156,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
         {saved.map((h) => <button type="button" key={h.id} disabled={pending} aria-current={active === h.id}
           onClick={() => choose(h.id)}>
           <strong>{h.name}</strong>
-          <small>{h.agent ? agents.find((a) => a.id === h.agent)?.name ?? "AI unavailable" : "Choose Pilot AI"}</small>
+          <small>{h.agent ? agents.find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
         </button>)}
         <button type="button" disabled={pending} aria-current={!active} onClick={() => choose("")}>＋ Add harness</button>
       </nav>}
@@ -161,7 +170,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             <textarea rows={6} maxLength={8000} value={instructions} onChange={(e) => setInstructions(e.target.value)}
               placeholder="Review the level layout for pacing, landmarks and difficulty spikes. Suggest three changes and a playtest for each." />
           </label>
-          <PilotPicker agents={agents} value={newPilot} choose={setNewPilot} />
+          <PilotPicker agents={agents} name={selected?.name} value={newPilot} choose={setNewPilot} />
           <small>Saved on this computer. Each run includes these instructions in the chat.</small>
           <div className="harness-row">
             <button type="button" className="btn ghost" onClick={() => choose(active)}>Cancel</button>
@@ -171,17 +180,22 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
           </div>
         </> : !selected ? <>
           <h3>Add a harness to the Council</h3>
-          <p>You can assign a cloud or local AI now, or hover over the harness in the Council later.</p>
-          <PilotPicker agents={agents} value={newPilot} choose={setNewPilot} />
+          <p>Choose a cloud or local AI for each harness now or later in the Council.</p>
           <div className="harness-presets">
             {PRESETS.map((p) => {
-              const added = saved.some((h) => h.id === p.id);
-              return <button type="button" key={p.id} disabled={added} onClick={() => add(presetHarness(p))}>
+              const added = saved.find((h) => h.id === p.id);
+              const item = presetHarness(p);
+              return <div className="harness-preset" key={p.id}>
                 <HarnessIcon id={p.id} />
                 <strong>{p.name}</strong>
                 <small>{p.description}</small>
-                <span>{added ? "✓ In Council" : "＋ Add to Council"}</span>
-              </button>;
+                {added ? <PilotPicker agents={agents} name={added.name} value={added.agent}
+                  choose={(agent) => pilots.assign(added, agent)} /> : draftPicker(item)}
+                {added ? <button type="button" className="link" aria-label={`Manage ${p.name} in Council`}
+                  onClick={() => choose(p.id)}>✓ In Council</button> :
+                  <button type="button" className="link" aria-label={`Add ${p.name} to Council`}
+                    onClick={() => add(item)}>＋ Add to Council</button>}
+              </div>;
             })}
           </div>
           <div className="harness-row">
@@ -203,6 +217,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
               </select>
               <button type="button" className="btn" disabled={!catalogItem} onClick={() => catalogItem && add(catalogItem)}>Add to Council</button>
             </div>
+            {catalogItem && draftPicker(catalogItem)}
             {app && <small>{app.can.join(" · ")} {triedMark(app)}</small>}
             {catalogItem?.kind === "reference" && <small>Reference only. You can save a pilot, but no runnable adapter is connected.</small>}
           </> : adapters && !appError && <small>No more apps to add. Manage adapters in Settings → Tools → App harness.</small>}

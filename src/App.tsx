@@ -78,6 +78,7 @@ import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
 import { HARNESS_KEY, assignPilot, readHarnesses, type Harness } from "./council-harnesses";
 import { HarnessIcon } from "./HarnessIcon";
+import { PILOT_ACTION, PilotOptions, pilotLabel } from "./PilotPicker";
 import "./council-harnesses.css";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLogSwitch";
@@ -1634,9 +1635,11 @@ function resetTime(ts: number): string {
 }
 
 /** Hovering the card previews its settings. Activating the member name opens them for interaction. */
-function CouncilControlTree({ name, label, card, children, onClose, pickerOpen }: {
+function CouncilControlTree({ name, label, menuLabel, description, card, children, onClose, pickerOpen }: {
   name: string;
   label?: React.ReactNode;
+  menuLabel?: string;
+  description?: string;
   card: React.RefObject<HTMLDivElement | null>;
   children: React.ReactNode;
   onClose?: () => void;
@@ -1747,9 +1750,17 @@ function CouncilControlTree({ name, label, card, children, onClose, pickerOpen }
         ref={trigger}
         type="button"
         className="council-name-trigger"
-        aria-label={`${name} settings`}
+        aria-label={menuLabel ?? `${name} settings`}
+        aria-description={description}
+        aria-haspopup={menuLabel ? "menu" : undefined}
         aria-expanded={!!mode}
         aria-controls={position ? panelId : undefined}
+        onKeyDown={(event) => {
+          if (menuLabel && event.key === "ArrowDown") {
+            event.preventDefault();
+            event.currentTarget.click();
+          }
+        }}
         onClick={() => {
           clearTimer();
           if (mode === "active") close();
@@ -1790,34 +1801,25 @@ function HarnessRow({ harness, agents, open }: {
 }) {
   const card = useRef<HTMLDivElement>(null);
   const runner = agents.find((a) => a.id === harness.agent);
-  const groups = councilGroups(agents);
   return <div ref={card} role="listitem" className="harness-row-trigger">
-    <CouncilControlTree name={harness.name} card={card} label={<>
+    <CouncilControlTree name={harness.name} card={card} menuLabel={pilotLabel(harness.name)}
+      description={runner?.name ?? (harness.agent ? "AI unavailable" : "No pilot assigned")} label={<>
       <HarnessIcon id={harness.id} />
       <span className="council-control-text">
         <b>{harness.name}</b>
-        <small>{runner ? `${runner.local_model ? "Local" : "Cloud"} · ${runner.name}`
-          : harness.agent ? "AI unavailable" : "Choose Pilot AI"}</small>
+        <small><span className="pilot-action">{PILOT_ACTION}</span>
+          {runner ? ` · ${runner.name}` : harness.agent ? " · AI unavailable" : ""}</small>
       </span>
       <span className="council-control-caret" aria-hidden="true">›</span>
     </>}>
-      <button type="button" className="council-control-action" onClick={() => open()}>
-        <span className="council-control-icon update" aria-hidden="true">▶</span>
-        <span className="council-control-text"><b>{harness.kind === "reference" ? "Manage harness…" : "Run or manage…"}</b>
-          <small>{runner?.name ?? "No ready pilot assigned"}</small></span>
-      </button>
-      <div className="harness-pilot-heading">Choose Pilot AI</div>
-      {!agents.length && <small className="harness-no-ai">No Council AIs are ready in this chat.</small>}
-      {[groups.cloud, groups.local].map((group, index) => group.length > 0 && (
-        <div key={index} role="group" aria-label={index ? "Local AIs" : "Cloud AIs"}>
-          <div className="harness-group-label">{index ? "Local AIs" : "Cloud AIs"}</div>
-          {group.map((a) => <button type="button" key={a.id} className="council-control-action"
-            aria-pressed={a.id === harness.agent} onClick={() => open(a.id)}>
-            <span className="council-control-icon" aria-hidden="true">{a.id === harness.agent ? "✓" : a.name.slice(0, 1)}</span>
-            <span className="council-control-text"><b>{a.name}</b><small>{ACCESS_LEVELS.find((l) => l.id === a.access)?.name}</small></span>
-          </button>)}
-        </div>
-      ))}
+      <PilotOptions agents={agents} name={harness.name} value={harness.agent} choose={open}>
+        <button type="button" role="menuitem" tabIndex={-1} className="council-control-action" onClick={() => open()}>
+          <span className="council-control-icon update" aria-hidden="true">▶</span>
+          <span className="council-control-text"><b>{harness.kind === "reference" ? "Manage harness…" : "Run or manage…"}</b>
+            <small>{runner?.name ?? "No ready pilot assigned"}</small></span>
+        </button>
+        <div className="harness-pilot-heading">{PILOT_ACTION}</div>
+      </PilotOptions>
     </CouncilControlTree>
   </div>;
 }
@@ -6251,7 +6253,7 @@ export default function App() {
             </div>
             <div ref={harnessRows} className="harness-rows" role="list" aria-label="Saved harnesses">
               {harnesses.map((h) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} open={(agent) => {
-                if (agent && h.agent !== agent) pilots.assign(h, agent);
+                if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
                 setHarnessPanel(h.id);
               }} />)}
             </div>

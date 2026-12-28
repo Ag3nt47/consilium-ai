@@ -4,8 +4,9 @@
 
 Open **Add → Add New Harnesses**. Choose **Game Development** to implement and playtest a feature,
 **Code Analysis** to request a review without edits, or **Create custom harness** to save your own
-instructions. You can also select an app and choose **Add to Council**. **Choose Pilot AI** lets
-you assign a cloud or local Council member now or later.
+instructions. You can also select an app or catalogue entry. Use **Choose Pilot Ai** on the harness
+to pick a cloud or local Council member, then select **Add to Council**. You can leave the pilot
+unassigned and choose one later.
 
 Every app under **Settings → Tools and terminal → App harness** has the same picker. Selecting
 a pilot there adds the harness to the Council or updates its existing row. You can save a pilot
@@ -13,8 +14,10 @@ before installing an app. Use **Refresh apps** after installing software or addi
 An app needs a detected installation and a command adapter to run. The four reference cards
 under **Red Team AI** can save a pilot and join the Council, but have no runnable adapters.
 
-Hover over the harness in **Council → Harnesses**, click the row or press Enter. Select an AI
-under **Choose Pilot AI** to open the task form. **Run or manage** keeps the previous assignment.
+In **Council → Harnesses**, hover over the harness or activate **Choose Pilot Ai** with a click or
+Enter. The menu groups ready AIs by cloud and local and shows their current access. Select an AI
+to open the task form. **Run or manage** keeps the previous assignment. **No pilot assigned**
+clears the choice for just that harness. Escape closes the menu without changing the pilot.
 Enter a task and select **Run harness**. Only that button submits work. The task and instructions
 appear in the shared chat. The regular message draft, attachments and AI selections stay in place.
 

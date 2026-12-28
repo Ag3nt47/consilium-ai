@@ -42,7 +42,7 @@ test("every catalogue harness can save a pilot from the ready Council without st
   assert.match(section, /Reference only\. No runnable adapter is connected\./);
   assert.doesNotMatch(section, /runCouncilHarness/);
   assert.match(picker, /No AIs available/);
-  assert.match(picker, /Choose Pilot AI for/);
+  assert.match(picker, /<PilotPicker [^>]*name=\{harness\.name\}/);
 });
 
 test("archived models keep a card, separate from the live list and ordinary power buttons", () => {
