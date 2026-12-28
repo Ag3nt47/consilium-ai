@@ -182,6 +182,13 @@ library on every start, so it is replaced on update. Add new findings to
   The repo is UTF-8 without BOM, LF. Write files with
   `[IO.File]::WriteAllText($p, $text, [Text.UTF8Encoding]::new($false))`, check `git diff --stat`.
 
+- **Cleanup reports a Git timeout during worktree removal.**
+  An interrupted removal can leave missing files that Git treats as uncommitted work.
+  Check the cleanup log, `git status --short`, and the worktree's branch and owner.
+  A deletion may be intentional. Restore only paths confirmed to have been removed by
+  the interruption. Leave uncertain changes for the owner to review. Cleanup allows
+  15 minutes for each removal and one minute for each inspection.
+
 ## Working together
 - Never delete a worktree, branch or folder you didn't create: another AI's uncommitted work was
   lost that way. `git worktree list` shows whose is whose (`ai/<agent>-<computer>/…` branches).

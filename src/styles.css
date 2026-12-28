@@ -2816,6 +2816,39 @@ pre {
   line-height: 1.5;
 }
 
+.cleanup-notice {
+  position: fixed;
+  right: 16px;
+  bottom: 76px;
+  z-index: 31;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: min(420px, calc(100vw - 32px));
+  box-sizing: border-box;
+  padding: 12px 14px;
+  background: var(--panel-raised);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px #0003;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.cleanup-notice strong { display: block; color: var(--accent); margin-bottom: 3px; }
+.cleanup-notice[data-state="failed"] { border-color: var(--danger, #e77a67); }
+.cleanup-notice[data-state="failed"] strong { color: var(--danger, #e77a67); }
+.cleanup-notice button {
+  color: inherit;
+  background: transparent;
+  border: none;
+  font-size: 20px;
+  line-height: 1;
+  padding: 2px 5px;
+  cursor: pointer;
+}
 .toast {
   position: fixed;
   bottom: 24px;

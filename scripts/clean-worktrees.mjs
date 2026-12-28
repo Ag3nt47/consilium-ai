@@ -42,10 +42,10 @@ export function isInside(inner, outer) {
 }
 
 /** Runs git in `cwd` and returns its output. Never takes locks or prompts, so it is safe beside a working AI. */
-export function runGit(cwd, args) {
+export function runGit(cwd, args, { timeout = 60_000 } = {}) {
   return execFileSync("git", ["-C", cwd, ...args], {
     encoding: "utf8",
-    timeout: 60_000,
+    timeout,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
@@ -203,6 +203,13 @@ const ignoredReason = (files) =>
   `ignored files that would be lost: ${files.slice(0, 3).join(", ")}${files.length > 3 ? ` and ${files.length - 3} more` : ""}`;
 
 /**
+ * How long git may take to delete a worktree. Stopping it part-way leaves a folder with files
+ * missing, which then counts as uncommitted work and is never removed, so this allows for a big
+ * worktree on a slow, busy disk.
+ */
+export const WORKTREE_REMOVE_TIMEOUT_MS = 15 * 60_000;
+
+/**
  * Removes one finished worktree. Git itself refuses if any file in it is modified or untracked,
  * but deletes ignored ones without a word, so they are looked for once more here.
  */
@@ -210,7 +217,7 @@ export function removeWorktree(repo, path, git = runGit) {
   const work = uncommittedWork(path, git);
   if (work === null) throw new Error("git could not inspect it");
   if (work.ignored.length) throw new Error(ignoredReason(work.ignored));
-  git(repo, ["worktree", "remove", path]);
+  git(repo, ["worktree", "remove", path], { timeout: WORKTREE_REMOVE_TIMEOUT_MS });
 }
 
 /** Forgets worktrees whose folders were already deleted. */
