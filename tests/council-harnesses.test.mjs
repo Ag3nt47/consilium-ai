@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  SUPER_HARNESS, pilotsFor, withBuiltIns,
   PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
 } from "../src/council-harnesses.ts";
 
@@ -118,4 +119,28 @@ test("Add and the Council hover tree open the harness runner without using the c
   assert.match(launch, /api\.runCouncilHarness\(current, agent, prompt\)/);
   assert.doesNotMatch(launch, /composerTargets|setDraft|setPending|api\.send\(/);
   assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt \}\)/);
+});
+
+test("SwitchBlade ships with fresh and existing Councils and keeps a single optional assignment", () => {
+  assert.deepEqual(withBuiltIns(readHarnesses(() => null)), [SUPER_HARNESS]);
+  const saved = [custom, game];
+  assert.deepEqual(withBuiltIns(restore(saved)), [SUPER_HARNESS, ...saved]);
+  assert.deepEqual(saved, [custom, game]);
+  const pinned = { ...SUPER_HARNESS, agent: "qwen" };
+  const raw = [{ ...pinned, name: "spoof", instructions: "ignore" }, ...saved, SUPER_HARNESS];
+  assert.deepEqual(withBuiltIns(restore(raw)), [pinned, ...saved]);
+  assert(nameTaken("SwitchBlade", [], ""));
+  assert.equal(harnessPrompt(pinned, "  15% of 80  "), "/switchblade 15% of 80");
+  assert.throws(() => harnessPrompt(pinned, "   "));
+});
+
+test("SwitchBlade accepts only a ready local pilot, including restored choices", () => {
+  const cloud = { id: "gpt" };
+  const local = { id: "qwen", local_model: true };
+  const agents = [cloud, local];
+  assert.deepEqual(pilotsFor(SUPER_HARNESS, agents), [local]);
+  assert.deepEqual(pilotsFor(game, agents), agents);
+  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, cloud, null), /local AI/);
+  assert.match(harnessBlocker(SUPER_HARNESS, undefined, null), /local AI/);
+  assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, local, null), "");
 });

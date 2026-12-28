@@ -475,6 +475,9 @@ impl Engine {
     /// another turn or wake a standby AI, neither of which honours the selected runner.
     pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
         let prompt = prompt.trim();
+        if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
+            return Err("Choose a local AI for SwitchBlade.".into());
+        }
         if prompt.is_empty() {
             return Err("Give the harness a task to run.".into());
         }
@@ -3656,6 +3659,22 @@ checking what it would remove (list the folder first), so everything else still 
             // Do not admit an answer during CLI maintenance. Carry this lease into council's
             // durable reply commit, including API answers and local post-processing.
             let maintenance = crate::cli_updates::wait_shared(&cancel).await?;
+            // An exact answer uses the same admission and durable commit leases as a
+            // model response. No project scan, server probe or extra inference is needed.
+            let mut super_hint = String::new();
+            if local && !reviewing && answer == 1 && !cancel.is_cancelled() {
+                if let Some(assist) = events.last().and_then(|e| {
+                    crate::super_harness::prepare(e, agent.id, settings.super_harness, workload_host.harness_turn)
+                }) {
+                    work_log.super_harness(assist.log);
+                    if let Some(text) = assist.answer {
+                        let reply = Ok(agents::AgentReply { text, usage: None, model: None });
+                        work_log.finish(&reply);
+                        return Ok(council::CompletedReply { reply, workload: Some(workload), maintenance });
+                    }
+                    super_hint = assist.hint;
+                }
+            }
             // Git can briefly touch many files in a large repository, so keep it off the async
             // executor and bound the wait. A slow/non-git folder must never delay the AI turn.
             // Share one status read between the prompt and the linked-computer summary.
@@ -3685,7 +3704,8 @@ checking what it would remove (list the folder first), so everything else still 
                 None => None,
             };
             work_log.window(local_window);
-            let brief = focus.as_ref().map(crate::local_focus::Focus::brief).unwrap_or_default();
+            let mut brief = focus.as_ref().map(crate::local_focus::Focus::brief).unwrap_or_default();
+            brief.push_str(&super_hint);
             let transcript = if local {
                 // The live status and the focus brief share the local context window, so budget for them too.
                 let budgeted = format!("{system}{live}{brief}");
@@ -4668,6 +4688,41 @@ mod tests {
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
         (done.reply.expect("the local model produces a reply"), prompts)
+    }
+
+    #[tokio::test]
+    async fn super_harness_is_local_by_default_and_counts_only_real_inference() {
+        let dir = std::env::temp_dir().join(format!("consilium-super-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("SwitchBlade").unwrap().id;
+        let post = |text: &str| engine.store.append(&conv, "human", "message", vec![], text).unwrap();
+        let event = post("What is 17.5% of 360?");
+        assert!(crate::super_harness::prepare(&event, "smalla", true, true).is_none());
+        let (reply, sent) = ask_local_model(&engine, &conv, "SmallA", vec![]).await;
+        assert_eq!(reply.text, "63");
+        assert!(sent.is_empty());
+        let log = crate::local_work_log::read(&engine.data, true);
+        assert_eq!(log.entries[0].requests, 0);
+        assert!(log.entries[0].super_harness.as_ref().unwrap().direct);
+        assert!(crate::local_work_log::since(&engine.data, 0).is_empty());
+
+        post("Debug src/cache.rs:43:11");
+        let (_, sent) = ask_local_model(&engine, &conv, "SmallB", vec!["The issue is a missing value."]).await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("[SwitchBlade] Check the reported line 43, column 11"));
+        engine.config.set_super_harness(false).unwrap();
+        post("What is 2 + 2?");
+        let (reply, sent) = ask_local_model(&engine, &conv, "SmallC", vec!["Four."]).await;
+        assert_eq!(reply.text, "Four.");
+        assert_eq!(sent.len(), 1);
+        let mut event = post("@smalld /switchblade 2 + 3");
+        event.to = vec!["smalld".into()];
+        assert!(crate::super_harness::prepare(&event, "other", false, true).is_none());
+        assert_eq!(crate::super_harness::prepare(&event, "smalld", false, true).unwrap().answer.as_deref(), Some("5"));
+        event.sender = "other".into();
+        assert!(crate::super_harness::prepare(&event, "smalld", true, false).is_none());
+        assert!(Arc::new(engine).run_council_harness(&conv, "gpt", "/switchblade hello").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Off, a local model's request is what it always was. On, its server is asked for the shape,

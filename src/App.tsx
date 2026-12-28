@@ -76,7 +76,7 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
-import { HARNESS_KEY, assignPilot, readHarnesses, type Harness } from "./council-harnesses";
+import { HARNESS_KEY, assignPilot, pilotsFor, readHarnesses, withBuiltIns, type Harness } from "./council-harnesses";
 import { HarnessIcon } from "./HarnessIcon";
 import { PILOT_ACTION, PilotOptions, pilotLabel } from "./PilotPicker";
 import "./council-harnesses.css";
@@ -1667,6 +1667,9 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
   const place = useCallback(() => {
     const rect = card.current?.getBoundingClientRect();
     if (!rect || !trigger.current) return;
+    // A preview for a scrolled-away harness must not capture the next row’s Run action.
+    const list = menuLabel && card.current?.closest(".harness-rows")?.getBoundingClientRect();
+    if (list && (rect.bottom <= list.top || rect.top >= list.bottom)) return close();
     const width = Math.min(244, window.innerWidth - 24);
     const height = panel.current?.getBoundingClientRect().height ?? 170;
     const side = rect.right + 8 + width <= window.innerWidth - 12 ? "right" : "left";
@@ -1674,7 +1677,7 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
     const top = Math.max(12, Math.min(rect.top, window.innerHeight - height - 12));
     setPosition((previous) => previous?.left === left && previous.top === top && previous.side === side
       ? previous : { left, top, side });
-  }, [card]);
+  }, [card, close, menuLabel]);
 
   const leave = useCallback((event: { pointerType: string; relatedTarget: EventTarget | null }) => {
     if (event.pointerType === "touch") return;
@@ -1682,6 +1685,7 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
     if (mode !== "hover") return;
     const next = event.relatedTarget;
     if (next instanceof Node && (card.current?.contains(next) || panel.current?.contains(next))) return;
+    if (next instanceof Element && next.closest(".harness-row-trigger")) return close();
     timer.current = window.setTimeout(close, FOLDER_HOVER_CLOSE_MS);
   }, [card, clearTimer, close, mode]);
 
@@ -1794,12 +1798,13 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
 }
 
 /** Harness rows share the Council's hover, keyboard, touch and flyout placement behavior. */
-function HarnessRow({ harness, agents, open }: {
+function HarnessRow({ harness, agents: ready, open }: {
   harness: Harness;
   agents: AgentInfo[];
   open: (agent?: string) => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
+  const agents = pilotsFor(harness, ready);
   const runner = agents.find((a) => a.id === harness.agent);
   return <div ref={card} role="listitem" className="harness-row-trigger">
     <CouncilControlTree name={harness.name} card={card} menuLabel={pilotLabel(harness.name)}
@@ -1807,7 +1812,7 @@ function HarnessRow({ harness, agents, open }: {
       <HarnessIcon id={harness.id} />
       <span className="council-control-text">
         <b>{harness.name}</b>
-        <small><span className="pilot-action">{PILOT_ACTION}</span>
+        <small><span className="pilot-action">{harness.kind === "builtin" ? "Free · Local AIs" : PILOT_ACTION}</span>
           {runner ? ` · ${runner.name}` : harness.agent ? " · AI unavailable" : ""}</small>
       </span>
       <span className="council-control-caret" aria-hidden="true">›</span>
@@ -2797,7 +2802,7 @@ export default function App() {
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showAgentRoster, setShowAgentRoster] = useState(false);
-  const [harnesses, setHarnesses] = useState(readHarnesses);
+  const [harnesses, setHarnesses] = useState(() => withBuiltIns(readHarnesses()));
   const harnessRows = useRef<HTMLDivElement>(null);
   const previousHarnessCount = useRef(harnesses.length);
   useLayoutEffect(() => {
@@ -2810,7 +2815,7 @@ export default function App() {
   function saveHarnesses(next: Harness[]) {
     setHarnesses(next);
     try {
-      localStorage.setItem(HARNESS_KEY, JSON.stringify(next));
+      localStorage.setItem(HARNESS_KEY, JSON.stringify(next.filter((h) => h.kind !== "builtin" || h.agent)));
       setHarnessSaveError("");
     } catch {
       setHarnessSaveError("Couldn’t save changes on this computer. They will last until this window reloads.");
@@ -5846,6 +5851,10 @@ export default function App() {
     agents: harnessAgents, saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
   };
+  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} open={(agent) => {
+    if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
+    setHarnessPanel(h.id);
+  }} />;
   const councilFocusId = councilFocus(councilList.ordered.map((a) => ({
     id: a.id,
     working: busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id)),
@@ -6243,7 +6252,7 @@ export default function App() {
               </div>;
             })}
           </div>}
-          {harnesses.length > 0 && <section className="harness-list" aria-label="Council harnesses">
+          <section className="harness-list" aria-label="Council harnesses">
             <div className="council-divider">
               <span className="council-divider-label">Harnesses</span>
               <span className="council-divider-status">{harnesses.length}</span>
@@ -6251,13 +6260,11 @@ export default function App() {
                 <button type="button" className="link" aria-haspopup="dialog" onClick={() => setHarnessPanel("")}>＋ Add</button>
               </span>
             </div>
-            <div ref={harnessRows} className="harness-rows" role="list" aria-label="Saved harnesses">
-              {harnesses.map((h) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} open={(agent) => {
-                if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
-                setHarnessPanel(h.id);
-              }} />)}
-            </div>
-          </section>}
+            <div role="list" aria-label="Built-in harnesses">{harnessRow(harnesses[0])}</div>
+            {harnesses.length > 1 && <div ref={harnessRows} className="harness-rows" role="list" aria-label="Saved harnesses">
+              {harnesses.slice(1).map(harnessRow)}
+            </div>}
+          </section>
           <div className="council-links">
           {council && (
             <button
@@ -6274,8 +6281,6 @@ export default function App() {
           <button type="button" className="link" aria-haspopup="dialog" onClick={() => setShowAgentRoster(true)}>
             Agent Roster
           </button>
-          {!harnesses.length && <button type="button" className="link" aria-haspopup="dialog"
-            title="Add a harness to the Council" onClick={() => setHarnessPanel("")}>Harnesses</button>}
           </div>
         </div>
         <div className="sidebar-foot">
@@ -7283,6 +7288,21 @@ export default function App() {
             <p className="muted small">
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
               Risky, administrator and install commands still wait for review. Local AI Git pushes wait too.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.super_harness ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setSuperHarness(on).then(() => setCouncil((c) => (c ? { ...c, super_harness: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Use SwitchBlade automatically with local AIs
+            </label>
+            <p className="muted small">
+              Solve supported calculations locally and add short guidance for coding, reasoning and writing.
+              You can still run SwitchBlade from Harnesses when this is off. See the Local AI work log for diagnostics when logging is on.
             </p>
             <label className="toggle">
               <input

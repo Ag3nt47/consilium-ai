@@ -1,5 +1,8 @@
+import switchBlade from "./assets/switchblade.svg";
+
 /** Keep the Council row recognizable when the list is condensed. */
 export function HarnessIcon({ id }: { id: string }) {
+  if (id === "super") return <img src={switchBlade} width={20} height={20} alt="" />;
   return <svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none"
     stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
     {id === "game" ? <>

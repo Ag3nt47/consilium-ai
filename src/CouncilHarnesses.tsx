@@ -3,7 +3,7 @@ import { api } from "./api";
 import { PILOT_ACTION, PilotPicker, type PilotMenu } from "./PilotPicker";
 import { sortAdapters, triedMark, type HarnessAdapter } from "./app-harness.mjs";
 import { HarnessIcon } from "./HarnessIcon";
-import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, presetHarness, references, type Harness } from "./council-harnesses";
+import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, pilotsFor, presetHarness, references, type Harness } from "./council-harnesses";
 
 interface Props {
   pilots: PilotMenu;
@@ -18,7 +18,7 @@ interface Props {
 }
 
 export default function CouncilHarnesses({ pilots, save, initial, back, conversation, workspace, busy, launch, close }: Props) {
-  const { saved, agents } = pilots;
+  const { saved } = pilots;
   const dialog = useRef<HTMLDialogElement>(null);
   const openedIn = useRef(conversation);
   const sending = useRef(false);
@@ -37,6 +37,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const [appError, setAppError] = useState("");
   const [scan, setScan] = useState(0);
   const selected = saved.find((h) => h.id === active);
+  const agents = selected ? pilotsFor(selected, pilots.agents) : pilots.agents;
   const runner = agents.find((a) => a.id === selected?.agent);
   const preset = PRESETS.find((p) => p.id === active);
   const task = drafts[active] ?? "";
@@ -47,6 +48,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const blocker = !conversation ? "Open a conversation before running a harness."
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
     : busy ? "Wait for the current turn to finish before running a harness."
+    : !agents.length && selected?.kind === "builtin" ? "Add a local model to the Council or turn one on in this chat."
     : !agents.length ? "No Council AI is ready. Check sign-in, usage and the power switches in this chat."
     : selected ? harnessBlocker(selected, runner, workspace, adapters) : "";
 
@@ -156,7 +158,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
         {saved.map((h) => <button type="button" key={h.id} disabled={pending} aria-current={active === h.id}
           onClick={() => choose(h.id)}>
           <strong>{h.name}</strong>
-          <small>{h.agent ? agents.find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
+          <small>{h.agent ? pilotsFor(h, pilots.agents).find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
         </button>)}
         <button type="button" disabled={pending} aria-current={!active} onClick={() => choose("")}>＋ Add harness</button>
       </nav>}
@@ -227,7 +229,8 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
           <div className="harness-row">
             <h3>{selected.name}</h3>
             {selected.kind === "custom" && <button type="button" className="link" disabled={pending} onClick={editCustom}>Edit</button>}
-            <button type="button" className="link" disabled={pending} onClick={() => setRemoving(true)}>Remove</button>
+            {selected.kind === "builtin" ? <span className="harness-included">Free · Built in</span> :
+              <button type="button" className="link" disabled={pending} onClick={() => setRemoving(true)}>Remove</button>}
           </div>
           {removing ? <>
             <p>Remove {selected.name} from the Council?{selected.kind === "custom" && " This also deletes its saved instructions."} Past chats stay intact.</p>
@@ -236,7 +239,10 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
               <button type="button" className="btn" onClick={remove}>Remove from Council</button>
             </div>
           </> : <>
-            {selected.kind === "custom" ? <details>
+            {selected.kind === "builtin" ? <p>
+              Give a local AI short coding, reasoning or writing guidance. Supported calculations run directly.
+              SwitchBlade installs and updates with Consilium. This run works even when automatic use is off.
+            </p> : selected.kind === "custom" ? <details>
               <summary>Saved instructions</summary><p>{selected.instructions}</p>
             </details> : selected.kind === "app" ? <div className="harness-row">
               <small>App harness</small>{refresh}
@@ -246,7 +252,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             {selected.kind === "reference" ? <p>Reference only. You can save a pilot, but no runnable adapter is connected.</p> : <>
             <label>Task
               <textarea rows={4} maxLength={12000} disabled={pending} value={task}
-                placeholder={preset?.example ?? "What should the AI do on this run?"}
+                placeholder={selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}
                 onChange={(e) => { setDrafts({ ...drafts, [active]: e.target.value }); setError(""); }} />
             </label>
             {blocker ? <small role="status">{blocker}</small> :
