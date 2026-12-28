@@ -69,7 +69,9 @@ The proxy does not implement the Responses API or the native Ollama API.
   Integer sharing, capacity, remainders, packs, inventory, recipes, ratios,
   prices, discounts, tax, rate changes, crew scaling and parallel work.
   Multi-leg travel and average speeds. Probabilities for colored objects,
-  including two draws with an explicit rule about replacement.
+  including two draws with an explicit rule about replacement. Selected
+  conditional pairs, staggered work rates, catch-up distances, round trips
+  with rest stops, compass displacement and room counts with cleanup time.
   Dates, weekday offsets, 24-hour clocks, overnight elapsed time, interval
   overlap, repeating schedules and selected time conversions.
   Sets, divisibility, combinations, stack/queue operations and postfix math.
@@ -165,7 +167,10 @@ Blue,pending,4
   json, object and csv. Use consistent types. Column names ignore case.
   String values retain case. Limits are 32 KiB, 512 rows, 32 columns and
   16 stages. The query can use 2 KiB and the result 4 KiB. Decimals can
-  have up to nine fractional places.
+  have up to nine fractional places. Natural questions can request a CSV
+  median for a category with an explicit missing marker. A midpoint may
+  need a tenth decimal place. For flat JSON settings, supply named layers
+  in priority order and specify whether a null value means inheritance.
 
 07  PROJECTS AND CUSTOM SKILLS
 

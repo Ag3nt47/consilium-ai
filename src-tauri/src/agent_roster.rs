@@ -685,7 +685,7 @@ fn choose_provider(
     config
         .members
         .iter()
-        .filter(|id| eligible(id))
+        .filter(|id| !crate::red_team::specialist(id) && eligible(id))
         .min_by_key(|id| {
             let mismatch = agents::is_local_id(id) != wants_local;
             let api_for_edit = blueprint.tool_allowlist.iter().any(|tool| tool == "edit")

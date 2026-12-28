@@ -48,6 +48,6 @@ Copyright (c) 2026 Local A.I. Super Harness contributors. [MIT license](src-taur
 
 The SwitchBlade Python guest uses [Monty 1.7.0](https://github.com/pydantic/monty)
 inside Wasmi. The [guest source, dependency lock and rebuild instructions](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/2c0db379f55784261a79ccfd6777fdaee78d7666/python-vm)
-accompany the reviewed release. See the [Monty license](public/licenses/switchblade/MONTY-LICENSE)
+are available at the pinned revision. See the [Monty license](public/licenses/switchblade/MONTY-LICENSE)
 and the [notice](public/licenses/switchblade/PYTHON-NOTICE) and [license](public/licenses/switchblade/PYTHON-LICENSE)
 for included CPython modules.

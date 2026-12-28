@@ -168,6 +168,26 @@ fn receipt_is_visible_only_while_the_model_is_absent_even_with_drive_disconnecte
 }
 
 #[test]
+fn archive_privacy_is_derived_even_without_an_active_member_and_ignores_untrusted_receipt_fields() {
+    let mut receipt: Receipt = serde_json::from_value(json!({
+        "model": "org/fixture-private-reviewer:latest", "folder": "drive", "bytes": 42, "red_team": "forged"
+    })).unwrap();
+    assert!(receipt.red_team.is_none());
+    receipt.classify(&[]);
+    assert_eq!(serde_json::to_value(&receipt).unwrap()["red_team"], "private");
+
+    receipt.model = "ordinary".into();
+    receipt.classify(&[]);
+    assert!(serde_json::to_value(&receipt).unwrap().get("red_team").is_none());
+    let local = crate::customai::LocalModel {
+        id: "fixture-archive".into(), name: "fixture-private-reviewer".into(),
+        model: "library/ordinary:latest".into(), runner: "ollama".into(), host: None,
+    };
+    receipt.classify(&[local]);
+    assert_eq!(receipt.red_team, Some("private"));
+}
+
+#[test]
 fn invalid_or_misnamed_receipts_are_ignored() {
     let fixture = Fixture::new();
     let marker = fixture.local.join(receipt_path("never-pulled"));

@@ -893,11 +893,7 @@ fn split_top<'a>(tokens: Tokens<'a>, seps: &[&str]) -> Option<(Tokens<'a>, Token
             "[" => stack.push("]"),
             "(" => stack.push(")"),
             "{" => stack.push("}"),
-            "]" | ")" | "}" => {
-                if stack.pop() != Some(tok) {
-                    return None;
-                }
-            }
+            "]" | ")" | "}" if stack.pop() != Some(tok) => return None,
             _ => (),
         }
     }

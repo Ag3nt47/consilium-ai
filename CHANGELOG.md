@@ -1,10 +1,24 @@
 # Changelog
 
-## 0.5.7
+## Unreleased
 
 - **SwitchBlade 0.3.0** can trace more Python questions in a bounded WebAssembly interpreter. It has no access to the host filesystem, network or shell. Python support is partial. The first use loads the interpreter.
 - Local tools can now calculate weighted paths, parallel schedules, travel and work rates, and query small CSV and JSON tables. See [the plain text capability guide](docs/CAPABILITIES.txt) for commands and limits.
 - The work log shows which local route handled each request. Explicit Python commands handled by SwitchBlade report a local error if they cannot run.
+
+## 0.5.7
+
+- **Your GitHub account** — Choose a public installer repository you own in Settings → Updates. Fresh installations make no release or build-status requests until connected. Changing repositories clears the previous lookup and release links.
+- The app no longer ships Red Team model names or download links. It retains locally configured models, existing harness tools, runners and saved assignments.
+
+- **SwitchBlade v0.2.0** — See the installed version beside the harness name and check for updates from its settings. Consilium checks for a fresh release at launch and installs the bundled harness with the desktop update when automatic updates are enabled.
+- Manual scrolling pauses Council tracking until the pointer leaves. In-app model downloads show a green arrow while downloading, a check after verification and a red X on failure.
+- Claude cyber policy refusals retain both diagnostic IDs and stop retries or automatic handoffs for the affected request.
+
+- **Council sidebar** — Preview Linked Council, Red Team AI, Blue Team AI and Harnesses on hover. Click to keep a section open. Regular Council messages, backup selection and bulk power controls exclude team specialists.
+- **Blue Team AI** — Select a supported local defensive model and send a focused review to it. Missing or unavailable models never trigger a substitute.
+- **Chat files** — Chats without a project or default folder receive an empty private working folder. Access is capped at Edit. Missing project access is explained without sending the Council into a repair loop.
+- **Scheduled cleanup** — Recheck finished chat work after seven idle days, protecting open tasks, personal files and unmerged changes. Windows users can opt into a separate archive check for oversized idle models.
 
 ## 0.5.6
 

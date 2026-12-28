@@ -328,8 +328,8 @@ pub fn is_powered_off(id: &str) -> bool {
 
 /// Keep manual-only and archived cards out of the standby queue, including saved old rankings.
 pub(crate) fn automatic_start_allowed(id: &str) -> bool {
-    crate::customai::entry(id).is_none_or(|entry| {
-        crate::red_team::member_id(&entry).is_none() && !crate::model_archive::archived_entry(&entry)
+    !crate::red_team::specialist(id) && crate::customai::entry(id).is_none_or(|entry| {
+        !crate::red_team::specialist_entry(&entry) && !crate::model_archive::archived_entry(&entry)
     })
 }
 
@@ -1285,6 +1285,9 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
         }
         if fallback && crate::red_team::member_id(&entry).is_some() {
             return Err("Red Team AI cards require an explicit start.".into());
+        }
+        if fallback && crate::red_team::specialist_entry(&entry) {
+            return Err("Blue Team AI cards require an explicit start.".into());
         }
     }
     let cancel = with_power(|power| {

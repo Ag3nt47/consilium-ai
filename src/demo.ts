@@ -765,6 +765,7 @@ function demoCouncil(): Council {
     members: isBuild ? ALL : ["gpt", "claude"],
     access: {},
     default_workspace: "/projects",
+    super_harness_version: "0.3.0",
     meaning_search: demoMeaning.on,
     default_access: "edit",
     cloud_turn_log: demoCloudTurnLogOn,
@@ -1281,8 +1282,12 @@ export const demoApi = {
   setMember: async () => undefined,
   setAccess: async () => undefined,
   setWorkspace: async () => conversations[0],
+  chatWorkFolder: async () => null,
   pickFolder: async () => null,
   getCouncil: async () => demoCouncil(),
+  getUpdateRepository: async () => null,
+  pinnedLocalModels: async () => [],
+  setUpdateRepository: async () => null,
   setLocalAiPreferences: async (favorite: string | null, order: string[]) => {
     demoLocalAiPreferences = { local_ai_favorite: favorite, local_ai_fallback_order: order };
     return demoCouncil();

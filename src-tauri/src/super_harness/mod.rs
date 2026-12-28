@@ -6,6 +6,11 @@ mod harness;
 use crate::store::Event;
 use serde::{Deserialize, Serialize};
 
+/// Version of the reviewed router and solvers pinned in THIRD_PARTY_NOTICES.md.
+pub(crate) const fn version() -> &'static str {
+    "0.3.0"
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     pub route: String,

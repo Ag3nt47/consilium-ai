@@ -4,6 +4,8 @@
 
 SwitchBlade is built into Consilium for Windows, macOS and Linux. Add or turn on a local model as you normally would. It can be a custom local model. No extra binary, key, subscription, model download or update scheduler is required.
 
+The version beside SwitchBlade comes from the running desktop engine. The **Check for updates** button in its settings checks for a Consilium release. With both automatic checks and automatic installation enabled, the app rechecks at launch, downloads a newer release and waits for active work to finish before restarting. A screen-only refresh leaves the engine version unchanged.
+
 ## Three ways to use it
 
 - Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use SwitchBlade automatically with local AIs**.
@@ -42,4 +44,4 @@ Open the work log under **Local AIs** and expand the turn. Look for the SwitchBl
 
 The [standalone project](https://github.com/Ag3nt47/Local-A.I.-Super-Harness) also offers an OpenAI-compatible proxy, a read-only project index, custom skills, a patch preview command and a comparison benchmark. Consilium embeds the same router and solvers. It uses its own model connections, project access, memory, skill library, command approvals, edits, checks and logging. There is no second server to start or separate installation inside the app.
 
-For an engine update, copy the thirteen Rust modules listed in the standalone src/harness.rs and that router itself, plus src/python.wasm and the project LICENSE, into src-tauri/src/super_harness. Preserve the app adapter mod.rs. Keep the Wasmi dependency and feature flags in sync. Update the bundled license texts, docs/CAPABILITIES.txt and the pinned revision in THIRD_PARTY_NOTICES.md. Run the Rust and UI tests. The engine fingerprint covers these sources and the WebAssembly binary. Consilium's full installer delivers each reviewed copy.
+For an engine update, copy the thirteen Rust modules listed in the standalone src/harness.rs and that router itself, plus src/python.wasm and the project LICENSE, into src-tauri/src/super_harness. Preserve the app adapter mod.rs and update its version and the demo version. Before advancing the engine, run the standalone [release check](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/blob/2c0db379f55784261a79ccfd6777fdaee78d7666/evals/UPDATES.md#release-readiness). All current tasks must pass, including those forwarded to the model. Keep the Wasmi dependency and feature flags in sync. Update the bundled license texts, docs/CAPABILITIES.txt and the pinned revision in THIRD_PARTY_NOTICES.md. Run the Rust and UI tests. The engine fingerprint covers these sources and the WebAssembly binary. Consilium's full installer delivers each reviewed copy.

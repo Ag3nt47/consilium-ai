@@ -626,7 +626,7 @@ fn set_folder(engine: &Engine, id: &str, folder: &str) -> Result<ConversationMet
 fn targets(engine: &Engine, chosen: &Option<Vec<String>>) -> Vec<String> {
     match chosen {
         Some(t) if !t.is_empty() => t.clone(),
-        _ => engine.config.get().members,
+        _ => engine.config.regular().members,
     }
 }
 

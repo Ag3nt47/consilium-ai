@@ -87,6 +87,9 @@ pub struct Council {
     /// Apply SwitchBlade to ordinary local turns, including on existing installations.
     #[serde(default = "yes")]
     pub super_harness: bool,
+    /// Supplied by the running engine for the UI. Saved settings cannot override it.
+    #[serde(skip_deserializing, default = "crate::super_harness::version", skip_serializing_if = "str::is_empty")]
+    pub super_harness_version: &'static str,
     /// When a local model reports its work finished in a chat with Auto-run on, Consilium runs
     /// the project's own checks and holds "done" until they pass (see `work_check`). On by
     /// default, including for existing installs.
@@ -185,6 +188,7 @@ impl Default for Council {
             auto_update_agent_clis: true,
             local_focus: true,
             super_harness: true,
+            super_harness_version: crate::super_harness::version(),
             local_checks: true,
             project_memory: true,
             local_mode: crate::local_focus::Mode::Code,
@@ -246,13 +250,29 @@ impl Config {
     }
 
     pub fn get(&self) -> Council {
-        self.current().clone()
+        let mut settings = self.current().clone();
+        // Old preferences can predate a specialist's addition to the catalogue.
+        settings.local_ai_favorite = settings.local_ai_favorite.filter(|id| !crate::red_team::specialist(id));
+        settings.local_ai_fallback_order.retain(|id| !crate::red_team::specialist(id));
+        settings
+    }
+
+    /// Broadcasts, fallback and automatic work use this roster. Explicit requests
+    /// and the settings window still see everyone the human enrolled.
+    pub(crate) fn regular(&self) -> Council {
+        let mut settings = self.get();
+        settings.members.retain(|id| !crate::red_team::specialist(id));
+        settings
     }
 
     /// Read-only, strict lookup for project preview authorization. A missing or malformed
     /// settings file must not authorize the previously cached default project.
     pub(crate) fn saved_default_workspace(&self) -> Result<Option<String>, String> {
-        let file = std::fs::File::open(&self.path).map_err(|error| error.to_string())?;
+        let file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && self.get().default_workspace.is_none() => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
         let saved: Council = serde_json::from_reader(std::io::BufReader::new(file))
             .map_err(|error| error.to_string())?;
         Ok(saved.default_workspace)
@@ -339,7 +359,7 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         for id in ids {
-            if next.local_joined.contains(id) {
+            if next.local_joined.contains(id) || crate::red_team::specialist(id) {
                 continue;
             }
             next.local_joined.push(id.clone());
@@ -359,8 +379,8 @@ impl Config {
         favorite: Option<String>,
         mut order: Vec<String>,
     ) -> Result<Council, String> {
-        if favorite.iter().chain(&order).any(|id| !crate::agents::is_local_id(id)) {
-            return Err("Local AI preferences require known local models.".into());
+        if favorite.iter().chain(&order).any(|id| !crate::agents::is_local_id(id) || crate::red_team::specialist(id)) {
+            return Err("Choose a regular local AI for automatic fallback.".into());
         }
         let mut seen = HashSet::new();
         order.retain(|id| seen.insert(id.clone()));
@@ -387,7 +407,9 @@ impl Config {
             Some(fault) => return Err(fault.of(&self.path)),
             None => {}
         }
-        let data = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
+        let mut saved = c.clone();
+        saved.super_harness_version = "";
+        let data = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
         crate::store::write_atomic(&self.path, &data).map_err(|e| e.to_string())
     }
 
@@ -703,6 +725,37 @@ mod tests {
     }
 
     #[test]
+    fn specialist_enrollment_is_explicit_and_does_not_enter_the_regular_roster_or_saved_fallback() {
+        let p = temp();
+        let config = Config::load(p.clone());
+        let mut ids = Vec::new();
+        for (id, model) in [("fixture-blue-roster", "library/blueteam-gguf:q8_0"), ("fixture-red-roster", "fixture-private-reviewer:latest")] {
+            crate::customai::test_member(crate::customai::CustomAi {
+                id: id.into(), name: "Review".into(), model: model.into(), local: true,
+                base_url: "http://localhost:11434/v1".into(), host: None, launcher: None,
+            });
+            ids.push(id.to_string());
+        }
+        config.join_local_models(&ids).unwrap();
+        for id in &ids {
+            assert!(!config.is_member(id));
+            config.set_member(id, true).unwrap();
+            assert!(config.is_member(id));
+            assert!(config.get().members.contains(id));
+            assert!(!config.regular().members.contains(id));
+            assert!(config.set_local_ai_preferences(Some(id.clone()), vec![]).is_err());
+        }
+        assert!(config.set_local_ai_preferences(None, ids.clone()).is_err());
+        let mut legacy = config.get();
+        legacy.local_ai_favorite = Some(ids[0].clone());
+        legacy.local_ai_fallback_order = ids;
+        config.save(&legacy).unwrap();
+        assert!(config.get().local_ai_priority().is_empty());
+        assert_eq!(config.regular().members, ["gpt", "claude"]);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
     fn local_fallback_favorite_always_leads_the_deduplicated_order() {
         let mut preferences = Council {
             local_ai_favorite: Some("favorite-a".into()),
@@ -714,6 +767,23 @@ mod tests {
         preferences.local_ai_favorite = Some("fallback-b".into());
         preferences.local_ai_fallback_order = vec!["favorite-a".into(), "fallback-b".into()];
         assert_eq!(preferences.local_ai_priority(), ["fallback-b", "favorite-a"]);
+    }
+
+    #[test]
+    fn switchblade_version_comes_from_the_running_engine_and_is_never_saved() {
+        let p = temp();
+        let installed = crate::super_harness::version();
+        assert_eq!(Council::default().super_harness_version, installed);
+        std::fs::write(&p, r#"{"members":["gpt"],"super_harness_version":"99.0.0"}"#).unwrap();
+        let config = Config::load(p.clone());
+        assert_eq!(config.get().super_harness_version, installed);
+        let updated = config.set_super_harness(false).unwrap();
+        assert_eq!(serde_json::to_value(updated).unwrap()["super_harness_version"], installed);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert!(saved.get("super_harness_version").is_none());
+        assert_eq!(saved["super_harness"], false);
+        assert_eq!(Config::load(p.clone()).get().super_harness_version, installed);
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
