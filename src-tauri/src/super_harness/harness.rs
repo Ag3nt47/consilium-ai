@@ -7,14 +7,22 @@ mod discrete;
 mod exact;
 #[path = "inference.rs"]
 mod inference;
+#[path = "multistep.rs"]
+mod multistep;
+#[path = "network.rs"]
+mod network;
 #[path = "quantities.rs"]
 mod quantities;
 #[path = "reference.rs"]
 mod reference;
+#[path = "table.rs"]
+mod table;
 #[path = "trace.rs"]
 mod trace;
 #[path = "transform.rs"]
 mod transform;
+#[path = "vm.rs"]
+mod vm;
 #[path = "word_math.rs"]
 mod word_math;
 
@@ -30,7 +38,9 @@ pub struct Plan {
 fn direct(route: &'static str, answer: String) -> Plan {
     // The desktop host interprets several words as workflow instructions.
     let upper = answer.to_ascii_uppercase();
-    if upper.contains("BEYOND")
+    if ["ADD_AI:", "REMEMBER:", "BEYOND"]
+        .iter()
+        .any(|w| upper.contains(w))
         || upper
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|s| s == "TASK")
@@ -396,13 +406,54 @@ fn skill(t: &str) -> (&'static str, &'static str) {
 
 /// Bound the work even for a pasted transcript. Never truncate a task before solving it.
 pub fn plan(task: &str) -> Plan {
+    plan_with_guest(task, true)
+}
+
+/// Explicit commands always stay local, even when execution is unavailable.
+pub fn python_command(task: &str) -> bool {
+    matches!(
+        task.trim_start().lines().next().map(str::trim),
+        Some("/python" | "/python literal")
+    )
+}
+
+pub fn may_run_guest(task: &str) -> bool {
+    task.len() <= 4096
+        && (task.contains("def ")
+            || task.contains("print(")
+            || task.to_ascii_lowercase().contains("python"))
+}
+
+/// Callers with history, tool protocols or output constraints may skip
+/// instantiating the isolated interpreter even for an explicit trace.
+pub fn plan_with_guest(task: &str, guest: bool) -> Plan {
     let task = task.trim();
+    if python_command(task) {
+        let value = if guest && task.len() <= 4096 {
+            let (cmd, code) = task.split_once('\n').unwrap_or(("", ""));
+            let mode = if cmd.trim() == "/python literal" {
+                vm::Output::Literal
+            } else {
+                vm::Output::Printed
+            };
+            vm::evaluate(code, mode).map(|v| direct("python", v))
+        } else {
+            None
+        };
+        return value.filter(|p|p.answer.is_some()).unwrap_or_else(|| direct("python-error", "SwitchBlade could not evaluate this snippet locally. Check Python support, output and resource limits.".into()));
+    }
+    if let Some(result) = table::solve(task) {
+        return direct("table", result);
+    }
     if task.len() <= 4096 {
         if let Some(result) = exact::solve(task) {
             return direct("math", result);
         }
         if let Some(result) = task.strip_prefix("/order ").and_then(order) {
             return direct("order", result);
+        }
+        if let Some(answer) = network::solve(task) {
+            return direct("graph", answer);
         }
         if let Some((route, result)) = constraints::solve(task) {
             return direct(route, result);
@@ -416,11 +467,19 @@ pub fn plan(task: &str) -> Plan {
         if let Some(result) = trace::solve(task) {
             return direct("trace", result);
         }
+        if guest && may_run_guest(task) {
+            if let Some(answer) = trace::isolated(task) {
+                return direct("python", answer);
+            }
+        }
         if let Some((route, result)) = transform::solve(task) {
             return direct(route, result);
         }
         if let Some(result) = quantities::solve(task) {
             return direct("quantity", result);
+        }
+        if let Some(answer) = multistep::solve(task) {
+            return direct("multistep", answer);
         }
         if let Some(result) = inference::solve(task) {
             return direct("logic", result);

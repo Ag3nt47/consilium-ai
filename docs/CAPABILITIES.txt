@@ -1,0 +1,227 @@
+SwitchBlade 0.3.0
+Free local AI harness | Windows, macOS and Linux
+https://github.com/Ag3nt47/Local-A.I.-Super-Harness
+
+WHAT IT DOES
+
+SwitchBlade sits between a local chat client and a model. On a supported
+request it computes the answer locally. Otherwise it can add a short skill,
+reference or project excerpt before forwarding one request. Ordinary chat
+uses zero or one model calls. No extra model is loaded for planning.
+
+The harness does not change weights or train on feedback. A correct tool
+answer measures the combined system. Accuracy and speed depend on the
+question, model, output limit, context, server and hardware.
+
+01  RUN IT
+
+Standalone
+  lash ask "What is 17.5% of 360?"                         -> 63
+  lash inspect "Debug src/cache.rs:43:11"                 -> route and hint
+  lash serve --base http://127.0.0.1:11434/v1             -> local proxy
+  lash ask --model MODEL --project . "Where is parseConfig defined?"
+  lash patch --model MODEL src/math.py "Handle empty lists"
+  lash ask --show-id "14 * 6"
+  lash rate REQUEST_ID correct
+  lash stats
+  lash bench
+  lash licenses
+
+Use lash --help or lash COMMAND --help for full syntax. A quoted multiline
+example below is the complete prompt. Paste it in chat or pass it as one
+argument to ask or inspect. The shell's quoting rules vary by OS.
+
+Consilium
+  Open Council, then Harnesses, then SwitchBlade. Pick a local AI.
+  Normal local turns have automatic assistance enabled by default.
+  Toggle it in Settings or start a local request with /switchblade.
+  The desktop app embeds the router, solvers and isolated Python guest.
+  It supplies its own model connection, work log, project permissions,
+  context, approved edits and checks. It needs no standalone proxy.
+  Standalone CLI commands and options do not become desktop commands.
+
+02  MODEL AND CLIENT CONNECTIONS
+
+Use an OpenAI-compatible chat server on loopback. Examples of upstream bases
+  Ollama                  http://127.0.0.1:11434/v1
+  LM Studio               http://127.0.0.1:1234/v1
+  llama.cpp server        http://127.0.0.1:8080/v1
+  vLLM / MLX              http://127.0.0.1:8000/v1  (or your configured port)
+
+Point the chat client at http://127.0.0.1:17982/v1 with the model ID your
+server exposes. GET /v1/models and POST /v1/chat/completions are supported,
+including streamed responses. Adjust --port for a different listener.
+Use LASH_MODEL and LASH_BASE for defaults. The upstream is HTTP loopback
+only. Redirects and environment proxies are disabled.
+
+No native model tool calling is required. The proxy preserves requests with
+tool protocols, constrained response formats, multiple choices and non-text
+final messages. System instructions, history, token limits, stop sequences
+and stream options can suppress direct answers. Explicit /python commands
+are local-only and return an error when they cannot be handled.
+The proxy does not implement the Responses API or the native Ollama API.
+
+03  COMPUTATION AND LOGIC
+
+  Arithmetic with checked fractions, decimals, signs, parentheses, percentage
+  and unit conversions. Linear equations, inequalities, means and medians.
+  Integer sharing, capacity, remainders, packs, inventory, recipes, ratios,
+  prices, discounts, tax, rate changes, crew scaling and parallel work.
+  Multi-leg travel and average speeds. Probabilities for colored objects,
+  including two draws with an explicit rule about replacement.
+  Dates, weekday offsets, 24-hour clocks, overnight elapsed time, interval
+  overlap, repeating schedules and selected time conversions.
+  Sets, divisibility, combinations, stack/queue operations and postfix math.
+  Logical implications, negation, necessity, possibility and comparisons.
+  Precedence constraints, cycle detection and non-unique order warnings.
+
+  Solve for x: 3x + 7 = x - 4                             -> -5.5
+  What time is 35 minutes before 00:15?                    -> 23:40
+  /order Test<Ship,Build<Test                             -> Build, Test, Ship
+  Use up to four [[calc: 24 * 7]] markers within a longer prompt to give
+  the model checked intermediate values. Invalid markers are skipped.
+
+04  ROUTES AND PROJECT SCHEDULES
+
+  Weighted shortest distances, unique routes, minimum completion time with
+  unlimited parallel work, earliest starts and finishes, and critical paths.
+  Use A-B for two-way travel, A->B for one-way travel, A<B for prerequisites.
+  Examples
+    /distance A D A-B:7,B-D:2,A-D:11                      -> 9
+    /path A D A->B:7,B->D:2,A->D:11                      -> A -> B -> D
+    /makespan A:2,B:5,C:3; A<C,B<C                        -> 8
+    /critical A:2,B:5,C:3; A<C,B<C                        -> B -> C
+  Up to 64 vertices and 128 directed arcs. Travel costs are nonnegative
+  integers. A zero-cost link is supported for distance only. Durations must
+  be positive. Ambiguity, unsupported constraints or overflow cause fallback.
+
+05  PROGRAMMING
+
+  A restricted Rust tracer handles short Python and JavaScript expressions,
+  integer arithmetic, branches, small function calls, lists, strings, slices,
+  sets, loops, comprehensions and selected array transformations.
+  A narrow repair tool can return just the requested Python expression.
+  Short reference hints cover Python, web programming, SQL and algorithms.
+  Other skills address debugging, code review, implementation, unit tests
+  and SQL. Location detection recognizes source file coordinates and common
+  Python tracebacks. Hints do not prove code correct.
+
+  For more involved Python traces, ask for an output or return value.
+  SwitchBlade can compute it in an isolated WebAssembly guest. For example
+
+    Python: What does squares([2, 3]) return? Return only the Python literal.
+    def squares(xs):
+        return {x: x*x for x in xs}
+
+  Explicitly request captured output or the last expression's Python literal
+
+    /python
+    print(sum(x*x for x in range(8)))
+
+    /python literal
+    [v.upper() for v in ['ash', 'oak']]
+
+  The guest uses Monty's Python subset inside Wasmi. No host Python install,
+  filesystem, network, shell, environment, real clock or package installation.
+  The guest has fresh memory per request and shares only its compiled module.
+  One active guest per process. Source prompts up to 4096 bytes, 24 MiB
+  linear memory, 25 million units of interpreter fuel and 1024 output bytes.
+  These limits apply to the guest. The host and model use additional memory.
+  The first eligible request loads the guest. Ordinary chat does not.
+  Unsupported syntax, ambiguous targets and over-budget natural questions
+  can go to the model. An explicit /python failure stays local. Python support
+  is partial and results can differ from your project's actual interpreter.
+
+  lash patch validates up to eight exact search/replace edits and prints a
+  preview for a UTF-8 file under 64 KiB. Missing, repeated or overlapping
+  targets and unchanged replacements fail. --retry allows one correction.
+  Review the candidate, then apply and test it yourself. Never redirect
+  this output onto the input file. The harness does not run proposed edits.
+
+06  TEXT AND DATA
+
+  Sort words, numbers and simple records. Filter sequences, find named
+  cells, extract initials, replace words, match assignments in short notes,
+  validate or transform simple JSON and answer selected SQL aggregates.
+  /json {bad} reports a parse error with line and column.
+  Skills can guide summaries, rewriting, planning and comparisons.
+
+  For CSV with a header or a JSON array of flat objects, try
+
+    /table where status=paid | group by team sum amount | sort sum desc, team asc | limit 2 | select team,sum | json
+    team,status,amount
+    Red,paid,7.50
+    Blue,paid,8
+    Red,paid,2
+    Blue,pending,4
+
+  Supported operations include filtering, grouping, counting, exact decimal
+  sums, sorting, limiting and field selection. Output choices include list,
+  json, object and csv. Use consistent types. Column names ignore case.
+  String values retain case. Limits are 32 KiB, 512 rows, 32 columns and
+  16 stages. Decimal arithmetic supports up to nine fractional places.
+
+07  PROJECTS AND CUSTOM SKILLS
+
+  --project DIRECTORY builds a read-only in-memory index ranked by source
+  declarations, identifier fragments and passage matches. Serving reuses one
+  snapshot until restart. The default excerpt budget is 720 characters.
+  --context-chars changes this limit. --lean disables hints and retrieval.
+  Index ceilings are 20,000 entries, 4,096 files, 16 MiB total text and
+  256 KiB per file. Hidden files, links and some sensitive/build files are
+  skipped on a best-effort basis. Git ignore rules are not interpreted.
+  Only index trusted directories. Clients can request indexed content.
+  --skills PATH reads a trusted JSON map of route names to short hints.
+  Each entry can contain up to 320 characters. Example
+    {"review":"Check cancellation and cleanup. Cite the affected lines."}
+  Skill routes include code, trace, repair, concise, recall, reference,
+  review, debug, test, sql, reason, compare, plan, write, summary and pass.
+
+08  PRIVACY, FEEDBACK AND PERFORMANCE
+
+  The standalone server listens on IPv4 loopback and rejects browser Origin
+  headers. Set LASH_TOKEN for local bearer authentication. It is required
+  when serving projects or custom skills. LASH_UPSTREAM_KEY authenticates
+  the upstream separately. Client credentials are not sent to that server.
+  A loopback server can itself use a remote provider. Verify its settings.
+
+  lash stats reports successful direct answers, failures, added text, median
+  and p95 routing time, first response byte and total latency by route.
+  The first byte of a stream may be metadata. Use --show-id or x-lash-id to
+  match a request. lash rate accepts correct, wrong, format and incomplete.
+  The latest label for a retained successful request counts. HTTP status
+  measures delivery. Ratings measure your assessment of the answer.
+
+  The standalone log defaults to ~/.lash/metrics.jsonl. Two rotating 1 MiB
+  files retain metrics, stages and optional line/column numbers without
+  prompt text, answers, model names or filenames. Use --log PATH consistently
+  or --no-log to opt out. Consilium has separate privacy and retention
+  settings. Its work log can include message and response snippets.
+  Benchmark JSONL and HTML reports intentionally include benchmark answers.
+
+09  FRAMEWORKS, TESTS AND DISTRIBUTION
+
+  Main implementation     Rust, Cargo, Clap, Tokio, Axum, Reqwest, Futures,
+                          regex and serde_json
+  Python guest            Monty, Ruff parser, Wasmi, WebAssembly
+  Guest development       python-vm/Cargo.toml and python-vm/build.sh
+  Desktop host            Consilium, Tauri 2, Rust, React and TypeScript
+  Library API             lash::harness::plan(task) returns route, answer,
+                          hint and optional diagnostic coordinates
+  Benchmarks              lash bench, benchmark.py, holdout.py,
+                          evals/compare.py, evals/crux.py, evals/viewer.py
+  Tests                   cargo test --locked, cargo clippy --all-targets,
+                          python3 -B -m unittest discover -s evals
+  Delivery                GitHub Actions, native executables and SHA256SUMS
+  Install and update      install.ps1 on Windows, install.sh on Mac/Linux
+  Optional daily check    Task Scheduler, launchd or systemd user timer
+  Desktop updates         Built-in copy updates with Consilium
+
+Windows x64, Intel and Apple Silicon Macs, and x64/ARM64 glibc Linux builds
+are targeted. Installers check SHA-256 and version. See INSTALL.md for
+system requirements, trust assumptions and opt-in automatic updates.
+
+For reproducible measurements see evals/ in the repository. A replay of
+development questions, an unseen multi-step test and a public Python sample
+measure different things. None establishes general intelligence, perfect
+accuracy, a guaranteed speedup or a change in a model's learned weights.
