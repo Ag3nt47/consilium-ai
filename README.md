@@ -49,6 +49,7 @@ Seven projects, each showing a different use for Consilium. They use the built-i
 ### A council that shares the work
 
 - **Any mix of AIs.** Connect provider command-line tools, any OpenAI-compatible endpoint, and local servers such as Ollama or LM Studio.
+- **[Super Harness](https://github.com/Ag3nt47/Local-A.I.-Super-Harness)** comes free with every desktop install and updates with the app. It is on by default for local AIs. Try **Council → Harnesses → Super Harness**, pick a local pilot and enter `17.5% of 360` or paste an error with a line number. [Usage and diagnostics](docs/SUPER_HARNESS.md).
 - **Council harnesses.** Open **Add → Add New Harnesses** for Game Development, Code Analysis, an [app harness](docs/APP_HARNESS.md), or your own reusable instructions. Use **Choose Pilot Ai** on any new or saved harness to pick a ready cloud or local AI. This computer remembers each choice. In the Council, open the harness, enter a task and select **Run harness**. The task and reply appear in the open chat.
 - **Search everything.** One search covers every conversation on the computer and opens a result at the message.
 - **Research jobs and routines.** **Research** hands one AI a job from a short form. It can run once, every day, or each time Consilium starts, and the AI says what it understood before it begins.

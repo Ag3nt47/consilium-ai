@@ -1,0 +1,30 @@
+# Super Harness
+
+Super Harness is built into Consilium for Windows, macOS and Linux. Add or turn on a local model as you normally would. It can be a custom local model. No extra binary, key, subscription, model download or update scheduler is required.
+
+## Three ways to use it
+
+- Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use Super Harness automatically with local AIs**.
+- Pick **Council → Harnesses → Super Harness**, choose an available local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer.
+- Start a message to a local AI with **/super** for one explicit request.
+
+| Try this | What happens |
+|---|---|
+| What is 17.5% of 360? | Returns 63 without generating tokens. |
+| /order test<ship,build<test | Checks the dependencies for cycles and reports whether the order is unique. |
+| /json {bad} | Identifies a JSON parse error by line and column. |
+| Estimate our weekly hours using [[calc: 5 * 7.5]] | Supplies a checked value with the request. |
+| Debug src/cache.rs:43:11 | Points the model at line 43, column 11 and asks for a reproduction. |
+| Review this function for regressions | Asks for a failing input, expected behavior and source evidence. |
+
+The router runs in the desktop process on fresh local requests. It skips attachments, review turns and other harnesses. It fits hints into the existing context budget. Normal chat may pass through unchanged. Hints can increase prompt processing time. There is no extra inference pass for routing. Consilium's own retries, handovers, project checks and approved command flows still use their existing settings. This feature neither grants access nor guarantees an offline conversation if you also use cloud services.
+
+## Diagnose a slow or incorrect answer
+
+Open the work log under **Local AIs** and expand the turn. Look for the Super Harness route, processing time in microseconds, added characters and any diagnostic line and column. Compare these with the model's elapsed time, tokens, requests and errors. A direct result has zero model calls and is excluded from model summaries. Existing work-log privacy, retention and deletion controls apply, including the option to switch logging off. The log can include snippets of your messages and replies.
+
+## How it ships
+
+The [standalone project](https://github.com/Ag3nt47/Local-A.I.-Super-Harness) also offers an OpenAI-compatible proxy, a read-only project index, custom skills, a patch preview command and a comparison benchmark. Consilium embeds the same router and solvers. It uses its own model connections, project access, memory, skill library, command approvals, edits, checks and logging. There is no second server to start or separate installation inside the app.
+
+For an engine update, copy src/harness.rs, src/exact.rs and LICENSE from a reviewed standalone revision to src-tauri/src/super_harness, leaving mod.rs intact. Update the pinned revision in THIRD_PARTY_NOTICES.md and run the Rust and UI tests. The engine fingerprint covers these sources. Consilium's normal full installer and automatic update process deliver each reviewed copy.

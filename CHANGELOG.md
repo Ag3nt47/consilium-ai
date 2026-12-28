@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.5
+
+- **Super Harness** is a free, built-in Council harness for local AIs on Windows, macOS and Linux. It handles exact calculations, validates JSON and solves ordering constraints locally. For model requests it can select a short coding, reasoning or writing hint within the existing context budget.
+- Settings lets you turn off automatic use while keeping the manual harness available. The local work log shows the route, processing time, added characters and diagnostic line and column where available. Model scores exclude exact answers.
+
 ## 0.5.4
 
 - **Red Team AI** has a separate red-highlighted section in the Council with eleven model cards and four starred harness references. These entries start off. The reference cards can remember an AI selection but have no runnable adapters.
