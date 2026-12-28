@@ -260,7 +260,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::super::worker_process::Job;
+    use crate::windows_job::Job;
     use std::io::{BufRead, Write};
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use std::process::{Command, Stdio};
