@@ -27,8 +27,8 @@ Standalone
   lash bench
   lash licenses
 
-Use lash --help or lash COMMAND --help for full syntax. A quoted multiline
-example below is the complete prompt. Paste it in chat or pass it as one
+Use lash --help or lash COMMAND --help for full syntax. Each multiline
+example below is a complete prompt. Paste it in chat or pass it as one
 argument to ask or inspect. The shell's quoting rules vary by OS.
 
 Consilium
@@ -51,14 +51,15 @@ Use an OpenAI-compatible chat server on loopback. Examples of upstream bases
 Point the chat client at http://127.0.0.1:17982/v1 with the model ID your
 server exposes. GET /v1/models and POST /v1/chat/completions are supported,
 including streamed responses. Adjust --port for a different listener.
-Use LASH_MODEL and LASH_BASE for defaults. The upstream is HTTP loopback
-only. Redirects and environment proxies are disabled.
+LASH_MODEL sets the default model for ask and patch. LASH_BASE selects
+the default HTTP loopback server. Redirects and environment proxies are off.
 
 No native model tool calling is required. The proxy preserves requests with
 tool protocols, constrained response formats, multiple choices and non-text
 final messages. System instructions, history, token limits, stop sequences
-and stream options can suppress direct answers. Explicit /python commands
-are local-only and return an error when they cannot be handled.
+and stream options can suppress direct answers. Use a plain text string with /python or /python literal on
+its own first line to keep that command local. Inline text, attachments
+and message content arrays can be sent to the upstream service.
 The proxy does not implement the Responses API or the native Ollama API.
 
 03  COMPUTATION AND LOGIC
@@ -77,7 +78,7 @@ The proxy does not implement the Responses API or the native Ollama API.
 
   Solve for x: 3x + 7 = x - 4                             -> -5.5
   What time is 35 minutes before 00:15?                    -> 23:40
-  /order Test<Ship,Build<Test                             -> Build, Test, Ship
+  /order Test<Ship,Build<Test                             -> Only order → Build → Test → Ship
   Use up to four [[calc: 24 * 7]] markers within a longer prompt to give
   the model checked intermediate values. Invalid markers are skipped.
 
@@ -109,17 +110,17 @@ The proxy does not implement the Responses API or the native Ollama API.
   For more involved Python traces, ask for an output or return value.
   SwitchBlade can compute it in an isolated WebAssembly guest. For example
 
-    Python: What does squares([2, 3]) return? Return only the Python literal.
-    def squares(xs):
-        return {x: x*x for x in xs}
+Python: What does squares([2, 3]) return? Return only the Python literal.
+def squares(xs):
+    return {x: x*x for x in xs}
 
   Explicitly request captured output or the last expression's Python literal
 
-    /python
-    print(sum(x*x for x in range(8)))
+/python
+print(sum(x*x for x in range(8)))
 
-    /python literal
-    [v.upper() for v in ['ash', 'oak']]
+/python literal
+[v.upper() for v in ['ash', 'oak']]
 
   The guest uses Monty's Python subset inside Wasmi. No host Python install,
   filesystem, network, shell, environment, real clock or package installation.
@@ -133,7 +134,7 @@ The proxy does not implement the Responses API or the native Ollama API.
   is partial and results can differ from your project's actual interpreter.
 
   lash patch validates up to eight exact search/replace edits and prints a
-  preview for a UTF-8 file under 64 KiB. Missing, repeated or overlapping
+  preview for NUL-free UTF-8 files up to 64 KiB. Missing, repeated or overlapping
   targets and unchanged replacements fail. --retry allows one correction.
   Review the candidate, then apply and test it yourself. Never redirect
   this output onto the input file. The harness does not run proposed edits.
@@ -148,31 +149,33 @@ The proxy does not implement the Responses API or the native Ollama API.
 
   For CSV with a header or a JSON array of flat objects, try
 
-    /table where status=paid | group by team sum amount | sort sum desc, team asc | limit 2 | select team,sum | json
-    team,status,amount
-    Red,paid,7.50
-    Blue,paid,8
-    Red,paid,2
-    Blue,pending,4
+/table where status=paid | group by team sum amount | sort sum desc, team asc | limit 2 | select team,sum | json
+team,status,amount
+Red,paid,7.50
+Blue,paid,8
+Red,paid,2
+Blue,pending,4
 
   Supported operations include filtering, grouping, counting, exact decimal
   sums, sorting, limiting and field selection. Output choices include list,
   json, object and csv. Use consistent types. Column names ignore case.
   String values retain case. Limits are 32 KiB, 512 rows, 32 columns and
-  16 stages. Decimal arithmetic supports up to nine fractional places.
+  16 stages. The query can use 2 KiB and the result 4 KiB. Decimals can
+  have up to nine fractional places.
 
 07  PROJECTS AND CUSTOM SKILLS
 
   --project DIRECTORY builds a read-only in-memory index ranked by source
   declarations, identifier fragments and passage matches. Serving reuses one
   snapshot until restart. The default excerpt budget is 720 characters.
-  --context-chars changes this limit. --lean disables hints and retrieval.
+  --context-chars changes this limit up to 8,192 characters. --lean turns
+  off both hints and retrieval.
   Index ceilings are 20,000 entries, 4,096 files, 16 MiB total text and
   256 KiB per file. Hidden files, links and some sensitive/build files are
   skipped on a best-effort basis. Git ignore rules are not interpreted.
   Only index trusted directories. Clients can request indexed content.
   --skills PATH reads a trusted JSON map of route names to short hints.
-  Each entry can contain up to 320 characters. Example
+  The file can use 64 KiB and each entry up to 320 characters. Example
     {"review":"Check cancellation and cleanup. Cite the affected lines."}
   Skill routes include code, trace, repair, concise, recall, reference,
   review, debug, test, sql, reason, compare, plan, write, summary and pass.
