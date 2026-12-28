@@ -85,7 +85,9 @@ function Get-PhysicalCandidate([string]$Address) {
 function Get-RouteSummary([string]$Address) {
     try {
         $route = Find-NetRoute -RemoteIPAddress $Address -ErrorAction Stop |
-            Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
+            Where-Object { $null -ne $_.PSObject.Properties['DestinationPrefix'] } |
+            Select-Object -First 1
+        if ($null -eq $route) { return $null }
         $adapter = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue |
             Where-Object { $_.ifIndex -eq $route.InterfaceIndex } | Select-Object -First 1
         return [pscustomobject]@{
@@ -239,6 +241,24 @@ function Invoke-SelfTest {
         (Test-SameSubnet '192.168.4.2' '192.168.4.3' 32) -or
         -not (Test-TunnelName 'ProtonVPN Tunnel')) {
         throw 'Self-test failed.'
+    }
+
+    # Find-NetRoute returns the local address and the selected route as separate objects.
+    function Find-NetRoute {
+        [CmdletBinding()]
+        param([string]$RemoteIPAddress)
+        [pscustomobject]@{ IPAddress = '10.8.0.3'; InterfaceIndex = 7 }
+        [pscustomobject]@{ DestinationPrefix = '10.8.0.0/24'; InterfaceIndex = 7; NextHop = '0.0.0.0' }
+    }
+    function Get-NetAdapter {
+        [CmdletBinding()]
+        param([switch]$IncludeHidden)
+        [pscustomobject]@{ ifIndex = 7; Name = 'ProtonVPN'; InterfaceDescription = 'Proton VPN Tunnel' }
+    }
+    $route = Get-RouteSummary '10.8.0.8'
+    if ($null -eq $route -or $route.Destination -ne '10.8.0.0/24' -or
+        $route.NextHop -ne '0.0.0.0' -or $route.InterfaceIndex -ne 7 -or -not $route.Tunnel) {
+        throw 'Self-test failed to extract the selected route from Find-NetRoute.'
     }
     'consilium-mesh-vpn.ps1 self-test passed'
 }

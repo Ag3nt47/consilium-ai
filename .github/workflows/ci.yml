@@ -95,6 +95,9 @@ jobs:
       - name: Voice playback and interruption
         if: runner.os == 'Windows' || runner.os == 'macOS'
         run: node --test tests/voice-playback.test.mjs
+      - name: Windows mesh VPN diagnostics
+        if: runner.os == 'Windows'
+        run: node --test tests/mesh-vpn-repair.test.mjs
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked
