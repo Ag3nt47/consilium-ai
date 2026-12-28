@@ -1798,7 +1798,7 @@ async fn execute(
                         ));
                     }
                 }
-                if !elevated_command(command) && crate::toolbox::install_command_in(command, dir) {
+                if !elevated_command(command) && streamed_install_command(kind, command, dir) {
                     if let Some(index) = elevated_commands
                         .iter()
                         .position(|grant| install_grant_matches(&normalized, grant))
@@ -2595,6 +2595,15 @@ fn antigravity_command(step: &serde_json::Value) -> Option<&str> {
     step["tool_info"]["parameters"]["CommandLine"]
         .as_str()
         .or_else(|| step["command"].as_str())
+}
+
+fn streamed_install_command(kind: Kind, command: &str, workspace: &Path) -> bool {
+    let shell_text = if cfg!(unix) && kind == Kind::ClaudeCode {
+        crate::toolbox::without_literal_pr_body(command)
+    } else {
+        None
+    };
+    crate::toolbox::install_command_in(shell_text.as_deref().unwrap_or(command), workspace)
 }
 
 /// Whether a command crosses the OS administrator/root boundary. Full capacity deliberately does
@@ -4328,6 +4337,15 @@ mod plan_tests {
             None,
             "the repeated DONE event is after execution and must not re-enter the guard"
         );
+    }
+
+    #[test]
+    fn claude_install_guard_checks_pr_body_as_data_on_unix() {
+        let command = "gh pr create --body-file - <<'EOF'\nbrew install example\nEOF";
+        let workspace = Path::new("/tmp");
+        assert_eq!(streamed_install_command(Kind::ClaudeCode, command, workspace), !cfg!(unix));
+        assert!(streamed_install_command(Kind::Codex, command, workspace));
+        assert!(streamed_install_command(Kind::ClaudeCode, "brew install example", workspace));
     }
 
     #[test]

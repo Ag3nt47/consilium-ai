@@ -721,6 +721,84 @@ pub fn install_command_in(command: &str, workspace: &Path) -> bool {
     install_command_with_workspace(command, Some(workspace))
 }
 
+/// Omit a literal Markdown body read directly by `gh pr create --body-file -`.
+/// This recognizes only a simple POSIX command with an optional read-only prelude. Other
+/// shell constructs and readers retain the original scan. The closing marker must match
+/// exactly, and any shell text after it is still checked.
+pub(crate) fn without_literal_pr_body(command: &str) -> Option<String> {
+    let (line, rest) = command.split_once('\n')?;
+    let (header, marker) = line.trim_end_matches([' ', '\t']).rsplit_once("<<'")?;
+    let marker = marker.strip_suffix('\'')?;
+    if marker.is_empty()
+        || !marker.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        || !header.ends_with([' ', '\t'])
+        || header.chars().any(|ch| (ch.is_control() || ch.is_whitespace()) && !matches!(ch, ' ' | '\t'))
+        || header.contains(['$', '`', '\\', '#', ';', '(', ')', '{', '}', '<', '>'])
+    {
+        return None;
+    }
+
+    let mut commands = header.rsplit("&&");
+    let create = commands.next()?.trim_start_matches([' ', '\t']);
+    if !create.starts_with("gh pr create ")
+        || create.contains(['&', '|'])
+        || commands.any(|segment| !pr_body_prelude(segment))
+    {
+        return None;
+    }
+
+    let mut quote = None;
+    for ch in create.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    let args = quoted_words(create);
+    let (options, remainder) = args.get(3..)?.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut reads_stdin = false;
+    for [flag, value] in options {
+        match flag.as_str() {
+            "--base" | "--head" | "--title" => {}
+            "--body-file" if value == "-" => reads_stdin = true,
+            _ => return None,
+        }
+    }
+    if !reads_stdin {
+        return None;
+    }
+
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.strip_suffix('\n').unwrap_or(line) == marker {
+            return Some(format!("{header}\n{}", &rest[offset..]));
+        }
+    }
+    None
+}
+
+fn pr_body_prelude(segment: &str) -> bool {
+    let words: Vec<&str> = segment.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        ["cd", path] => path.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte)),
+        ["git", "status", "-sb"] => true,
+        ["git", "status", "-sb", "|", "head", lines] => {
+            lines.strip_prefix('-').is_some_and(|count| {
+                !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        }
+        _ => false,
+    }
+}
+
 fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bool {
     let lower = command.to_ascii_lowercase();
     // Match complete tool names, including executable paths and Windows suffixes.
@@ -741,6 +819,42 @@ fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_guard_treats_a_literal_pr_body_as_data() {
+        let command = r#"cd /tmp/consilium-install-guard && git status -sb | head -3 && gh pr create --head topic --base main --title "Stop reading quoted search patterns as pipelines in the install guard" --body-file - <<'EOF'
+An AI's read-only search such as `rg 'npm i|brew install' docs` was stopped.
+The guard also catches `curl … | sh; echo ok` or `| sh>/dev/null`.
+EOF"#;
+        let workspace = Path::new("/tmp");
+        assert!(install_command_in(command, workspace));
+        let shell = without_literal_pr_body(command).unwrap();
+        assert!(!install_command_in(&shell, workspace));
+        assert!(shell.ends_with("--body-file - \n"));
+        assert!(install_command(command));
+
+        let with_followup = format!("{command}\nbrew install jq");
+        let shell = without_literal_pr_body(&with_followup).unwrap();
+        assert!(install_command_in(&shell, workspace));
+    }
+
+    #[test]
+    fn install_guard_still_scans_ambiguous_or_executable_heredocs() {
+        for opener in [
+            "gh pr create --body-file - <<EOF",
+            "gh pr create --body-file - <<'EOF'x",
+            "gh pr create --body-file - <<'OTHER'",
+            "gh pr create --body-file - <<'EOF' | sh",
+            "sh <<'EOF'",
+            "brew install jq && gh pr create --body-file - <<'EOF'",
+            "gh pr create --title 'unclosed --body-file - <<'EOF'",
+            "gh pr create --title '--body-file -' <<'EOF'",
+        ] {
+            let command = format!("{opener}\nbrew install jq\nEOF");
+            assert!(without_literal_pr_body(&command).is_none(), "{opener}");
+            assert!(install_command_in(&command, Path::new("/tmp")), "{opener}");
+        }
+    }
 
     #[test]
     fn system_installs_need_approval_and_project_work_does_not() {
