@@ -442,6 +442,8 @@ export interface Council {
   auto_update_agent_clis?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
+  /** Run the built-in Super Harness on ordinary local turns by default. */
+  super_harness?: boolean;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
   local_checks?: boolean;
   /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
@@ -1184,6 +1186,7 @@ const appApi = {
   setAutoContinue: (on: boolean) => invoke<void>("set_auto_continue", { on }),
   setIsolateAgents: (on: boolean) => invoke<void>("set_isolate_agents", { on }),
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
+  setSuperHarness: (on: boolean) => invoke<void>("set_super_harness", { on }),
   setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
   setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
   setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),

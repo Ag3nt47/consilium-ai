@@ -9,6 +9,7 @@
   .harness-rows { max-height: 42px; }
 }
 .harness-row-trigger { min-width: 0; }
+.harness-included { color: var(--accent); font-size: 12px; font-weight: 600; }
 .harness-row-trigger .council-name-trigger {
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr) 12px;

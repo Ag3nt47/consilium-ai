@@ -1315,6 +1315,7 @@ export const demoApi = {
   setAutoContinue: async () => undefined,
   setIsolateAgents: async () => undefined,
   setAutoRunCommands: async () => undefined,
+  setSuperHarness: async () => undefined,
   setLocalFocus: async () => undefined,
   setLocalChecks: async () => undefined,
   setProjectMemory: async () => undefined,

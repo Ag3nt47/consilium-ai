@@ -20,11 +20,24 @@ export const PRESETS = [
 
 type Preset = typeof PRESETS[number];
 export type Harness = { id: string; name: string; agent: string } & (
+  | { kind: "builtin" }
   | { kind: "preset" }
   | { kind: "app" }
   | { kind: "reference" }
   | { kind: "custom"; instructions: string }
 );
+
+export const SUPER_HARNESS: Harness = { kind: "builtin", id: "super", name: "Super Harness", agent: "" };
+
+/** The built-in ships with the app. Only an explicit pilot assignment needs storage. */
+export function withBuiltIns(saved: Harness[]): Harness[] {
+  const builtIn = saved.find((h) => h.id === SUPER_HARNESS.id) ?? SUPER_HARNESS;
+  return [builtIn, ...saved.filter((h) => h.id !== SUPER_HARNESS.id)];
+}
+
+export function pilotsFor(harness: Harness, agents: AgentInfo[]): AgentInfo[] {
+  return harness.kind === "builtin" ? agents.filter((a) => a.local_model) : agents;
+}
 
 export function presetHarness(preset: Preset): Harness {
   return { kind: "preset", id: preset.id, name: preset.name, agent: "" };
@@ -57,7 +70,9 @@ export function readHarnesses(read = () => localStorage.getItem(HARNESS_KEY)): H
       if (!item || typeof item.id !== "string" || saved.has(item.id)) continue;
       const agent = typeof item.agent === "string" ? item.agent : "";
       const preset = PRESETS.find((p) => p.id === item.id);
-      if (item.kind === "preset" && preset) {
+      if (item.kind === "builtin" && item.id === SUPER_HARNESS.id) {
+        saved.set(item.id, { ...SUPER_HARNESS, agent });
+      } else if (item.kind === "preset" && preset) {
         saved.set(item.id, { ...presetHarness(preset), agent });
       } else if (item.kind === "reference") {
         const card = references.find((ref) => ref.id === item.id);
@@ -80,11 +95,12 @@ export function readHarnesses(read = () => localStorage.getItem(HARNESS_KEY)): H
 
 export function nameTaken(name: string, saved: Harness[], editing: string, adapters: HarnessAdapter[] = []): boolean {
   const matches = (item: { name: string }) => item.name.toLowerCase() === name.trim().toLowerCase();
-  return PRESETS.some(matches) || references.some(matches) || adapters.some(matches) || saved.some((h) => h.id !== editing && matches(h));
+  return matches(SUPER_HARNESS) || PRESETS.some(matches) || references.some(matches) || adapters.some(matches) || saved.some((h) => h.id !== editing && matches(h));
 }
 
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
   adapters: HarnessAdapter[] | undefined): string {
+  if (harness.kind === "builtin" && !runner?.local_model) return "Choose a ready local AI to run Super Harness.";
   if (harness.kind === "reference") return "Reference only. No runnable adapter is connected to this entry.";
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
@@ -102,9 +118,11 @@ export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, 
 
 export function harnessPrompt(harness: Harness, task: string): string {
   if (harness.kind === "reference") throw new Error("This reference has no runnable adapter.");
+  if (!task.trim()) throw new Error("Provide a task to run.");
+  if (harness.kind === "builtin") return `/super ${task.trim()}`;
   const instructions = harness.kind === "custom" ? harness.instructions : harness.kind === "app"
     ? `Use the ${harness.name} app harness in this project. Follow its adapter guidance and cautions. Show any script and expected output location, use a command box for the app, and verify the result. If the app or guidance is unavailable, report what is missing.`
     : PRESETS.find((preset) => preset.id === harness.id)?.instructions;
-  if (!instructions || !task.trim()) throw new Error("Provide a harness and a task to run.");
+  if (!instructions) throw new Error("Provide a harness and a task to run.");
   return [`Run the ${harness.name} harness.`, instructions, `Task\n${task.trim()}`].join("\n\n");
 }
