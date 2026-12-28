@@ -112,7 +112,7 @@ mod tests {
         let cards: Vec<serde_json::Value> = serde_json::from_str(include_str!("red_team.json")).unwrap();
         for card in cards {
             let id = card["id"].as_str().unwrap();
-            for model in [id.to_owned(), format!("org/{id}:7b"), format!("{id}/demo:latest")] {
+            for model in [id.to_owned(), format!("org/{id}:7b"), format!("demo:{id}")] {
                 let receipt = Receipt {
                     model: model.clone(),
                     bytes: 123,
@@ -120,6 +120,14 @@ mod tests {
                 };
                 assert!(eligible(&model, &[receipt]).is_ok(), "{model}");
             }
+            // A dot in the namespace component still fails the host-like registry guard.
+            let namespaced = format!("{id}/demo:latest");
+            let receipt = Receipt {
+                model: namespaced.clone(),
+                bytes: 123,
+                folder: String::new(),
+            };
+            assert_eq!(eligible(&namespaced, &[receipt]).is_ok(), !id.contains('.'), "{namespaced}");
         }
     }
 
