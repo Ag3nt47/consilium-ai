@@ -570,6 +570,7 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
+        let shell = powershell().expect("resolve the system PowerShell for script parsing");
         for remove in [false, true] {
             let script = setup_script(
                 Path::new(r"C:\ProgramData\Consilium\consilium.exe"),
@@ -577,8 +578,7 @@ mod tests {
                 "S-1-5-21-1234",
                 remove,
             );
-            let shell = powershell().expect("Windows PowerShell should have a protected path");
-            let mut child = Command::new(shell)
+            let mut child = Command::new(&shell)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
