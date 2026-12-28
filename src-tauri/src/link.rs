@@ -760,7 +760,9 @@ impl SessionAdmission {
         match self {
             Self::Reconnect { generation, .. } => state.generation == *generation && state.tx.is_none(),
             #[cfg(any(windows, test))]
-            Self::WiredFailback { generation } => state.generation == *generation && state.tx.is_some(),
+            // The peer can close Wi-Fi after replying on Ethernet, before we publish the
+            // replacement. Ordinary closure preserves the generation. Stop advances it.
+            Self::WiredFailback { generation } => state.generation == *generation,
         }
     }
 }
@@ -4710,15 +4712,17 @@ mod tests {
     }
 
     #[test]
-    fn wired_failback_can_replace_only_the_wifi_session_it_checked() {
+    fn wired_failback_accepts_the_checked_generation_after_wifi_closes() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut state = PeerState { generation: 1, tx: Some(tx), ..PeerState::default() };
         let admission = SessionAdmission::WiredFailback { generation: 1 };
         assert!(admission.allows(Some(&state)));
+        state.tx = None;
+        assert!(admission.allows(Some(&state)));
         state.generation += 1;
         assert!(!admission.allows(Some(&state)));
-        state.generation = 1;
-        state.tx = None;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state.tx = Some(tx);
         assert!(!admission.allows(Some(&state)));
         assert!(!admission.allows(None));
     }
