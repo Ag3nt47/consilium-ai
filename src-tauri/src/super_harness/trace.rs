@@ -232,6 +232,9 @@ pub(super) fn isolated(task: &str) -> Option<String> {
     if let Some(value) = interpret(task, true) {
         return Some(value);
     }
+    if let Some(value) = described_python(task) {
+        return Some(value);
+    }
     // A plain "What does ... return?" paired with a single code block
     // also specifies a target. Do not rewrite additional instructions.
     if !task.contains("only") && task.lines().next()?.trim_end().ends_with('?') {
@@ -1533,6 +1536,134 @@ fn run_guest(
         return None;
     }
     Some(value)
+}
+
+// Output-only questions often begin with a description of the program. Accept
+// a single declarative context sentence and an explicit, whole-program target.
+// Never extract and execute just a convenient subset of the provided body.
+fn described_python(task: &str) -> Option<String> {
+    use super::vm::{evaluate, Output};
+    let (intro, body) = task.split_once('\n')?;
+    if intro.len() > 400 || !intro.is_ascii() || task.len() > 4096 {
+        return None;
+    }
+    let lower = intro.to_ascii_lowercase();
+    if !lower.contains("python")
+        || [
+            "javascript",
+            "before ",
+            "instead",
+            "unless ",
+            "after changing",
+            "should ",
+            "if ",
+            "except ",
+            "last line",
+            "first line",
+            "explain",
+            "ignore ",
+            "without ",
+            "debug ",
+            "correct ",
+            "modify ",
+            "replace ",
+            "assuming ",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        return None;
+    }
+    let body = body.trim();
+    let code = if let Some(block) = body.strip_prefix("```") {
+        let (label, text) = block.split_once('\n')?;
+        if !matches!(label.trim(), "py" | "python" | "python3" | "") {
+            return None;
+        }
+        text.strip_suffix("```")?.trim()
+    } else {
+        body
+    };
+    if code.contains('`') || code.contains("___") || code.contains("_sb_json") || code.is_empty() {
+        return None;
+    }
+    static ARRAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix-u)^(?:(?:I|we|our|my|this|the)\s+[a-z0-9'\x20-]{1,110}\.\s+)?
+        (?:in\s+python(?:\s*3)?,?\s+)?what\s+
+        (?:is\s+(?:the\s+)?(?:final\s+)?value\s+of|value\s+(?:ends\s+up|is\s+left)\s+in)
+        \s+`?([a-z_]\w*)`?(?:\s+(?:in|under)\s+python(?:\s*3)?|
+        \s+after\s+(?:this|the)\s+python(?:\s*3)?(?:\s+[a-z]+){1,4})?
+        \?\s+(?:(?:just\s+)?(?:reply|return|give|provide|answer|respond)(?:\s+with)?\s+)?
+        (?:only\s+(?:with\s+)?|just\s+)?(?:(?:a|an|the)\s+)?json\s+(array|object)
+        (?:\s+of\s+(numbers|integers|pairs|strings))?(?:\s+(?:only|alone))?[.!]?$",
+        )
+        .unwrap()
+    });
+    let intro = intro.trim();
+    if let Some(c) = ARRAY.captures(intro) {
+        if ![" only", " just", " alone", "just "]
+            .iter()
+            .any(|s| lower.contains(s))
+        {
+            return None;
+        }
+        let name = c.get(1)?.as_str();
+        if !identifier(name, false) || c[2].eq_ignore_ascii_case("object") && c.get(3).is_some() {
+            return None;
+        }
+        let source = format!("{code}\nimport json as _sb_json\n_sb_json.dumps({name})");
+        let answer = evaluate(&source, Output::Value)?;
+        let value: serde_json::Value = serde_json::from_str(&answer).ok()?;
+        if c[2].eq_ignore_ascii_case("object") {
+            value.as_object()?;
+        } else {
+            let items = value.as_array()?;
+            if let Some(shape) = c.get(3) {
+                let shape = shape.as_str().to_ascii_lowercase();
+                if !items.iter().all(|v| match shape.as_str() {
+                    "integers" => v.is_i64() || v.is_u64(),
+                    "numbers" => v.is_number(),
+                    "strings" => v.is_string(),
+                    "pairs" => v.as_array().is_some_and(|pair| pair.len() == 2),
+                    _ => false,
+                }) {
+                    return None;
+                }
+            }
+        }
+        return Some(value.to_string());
+    }
+    static PRINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix-u)^(?:(?:I|we|our|my|this|the)\s+[a-z0-9'\x20-]{1,110}\.\s+)?
+         (?:(?:in\s+python(?:\s*3)?,?\s+)?what\s+(?:(?:exact\s+)?(?:line|integers|output)\s+)?
+          (?:does|will)\s+(?:this|the)(?:\s+[a-z0-9_-]+){0,7}\s+print\?
+          |(?:trace\s+this|one|two|three|several|some|the|this)\s+[a-z0-9'\x20-]{1,90}\.)
+         \s+(?:return|give|reply|answer)(?:\s+with)?\s+(?:(only|just)\s+)?(?:the\s+|that\s+)?
+         (?:printed\s+)?(characters|(?:two\s+)?integers|line|(?:comma-separated\s+)?output)
+         (?:,?\s+(?:in\s+order|separated\s+by\s+a\s+space))?(?:\s+(only|alone))?[.!]?$",
+        )
+        .unwrap()
+    });
+    let caps = PRINT.captures(intro)?;
+    if (caps.get(1).is_none() && caps.get(3).is_none()) || !code.contains("print(") {
+        return None;
+    }
+    let answer = evaluate(code, Output::Printed)?;
+    if answer.trim() != answer || answer.is_empty() || answer.contains('\n') {
+        return None;
+    }
+    let shape = caps[2].to_ascii_lowercase();
+    if shape.ends_with("integers") {
+        let fields = answer.split(' ').collect::<Vec<_>>();
+        if shape.starts_with("two ") && fields.len() != 2
+            || fields.iter().any(|s| s.parse::<i128>().is_err())
+        {
+            return None;
+        }
+    }
+    Some(answer)
 }
 
 #[cfg(test)]

@@ -26,6 +26,9 @@ pub(super) fn solve(task: &str) -> Option<String> {
         "day",
         "mph",
         "km/h",
+        "straight line",
+        "straight-line",
+        "displacement",
     ]
     .iter()
     .any(|s| lower.contains(s))
@@ -47,11 +50,28 @@ pub(super) fn solve(task: &str) -> Option<String> {
     let body = body.strip_prefix("if ").unwrap_or(body);
     let [facts, query] = fields!(
         body,
-        r"(.+?)[.,;] ((?:(?:at (?:the same|this) rate|working together|if they work together), )?",
+        r"(.+?)[.,;] ((?:(?:at (?:the same|this) rate|at these constant rates|working together|if they work together|using a flat map|on a flat map), )?",
         r"(?:how|what|find|calculate) .+)"
     )?;
     let (expression, whole_items) = if query.contains("probability") {
-        (probability(facts, query)?, false)
+        (
+            probability(facts, query).or_else(|| conditional_pair(facts, query))?,
+            false,
+        )
+    } else if query.contains("straight line")
+        || query.contains("straight-line")
+        || query.contains("displacement")
+    {
+        (displacement(facts, query)?, false)
+    } else if query.contains("rooms") {
+        let rooms = room_count(facts, query)?;
+        return Some(if format.contains("fraction") {
+            format!("{rooms}/1")
+        } else {
+            rooms.to_string()
+        });
+    } else if facts.contains("runs alone") || facts.contains("works alone") {
+        (staggered(facts, query)?, false)
     } else if facts.contains("mph")
         || facts.contains("/h")
         || facts.contains("per hour")
@@ -88,7 +108,7 @@ fn format_body(text: &str) -> Option<&str> {
         Regex::new(concat!(
             r"^(?:(?:answer|give|reply|respond|return|output|write|express|provide)(?: only)?",
             r"(?: (?:your|the) (?:answer|probability))?(?: with| as)? )?(?:(?:only|just) )?(?:a |the )?",
-            r"(?:decimal(?: number)?|(?:reduced |simplified |common )?fraction(?: in (?:lowest terms|simplest form))?(?: as a/b)?)",
+            r"(?:decimal(?: number)?|(?:reduced |simplified |common )?fraction(?: in (?:lowest terms|simplest form))?(?: as a/b| in the form a/b)?)",
             r"(?: only| alone)?$"
         ))
         .unwrap()
@@ -241,6 +261,62 @@ fn production(facts: &str, query: &str) -> Option<(String, bool)> {
     Some((expression, true))
 }
 
+// A worker may finish the whole batch before help arrives. Bind products,
+// actions and their units, then account for the solo prefix exactly.
+fn staggered(facts: &str, query: &str) -> Option<String> {
+    let [actor, verb, n, product, ta, ua, other, m, item, tb, ub, who, lead, period, work] = fields!(
+        facts,
+        r"(?:one|a|an) ([a-z]+) (processes|prints|packs|scans|makes|fills|produces) ([a-z0-9-]+) ([a-z]+) in ([a-z0-9.-]+) ([a-z]+)",
+        r",? (?:and|while) another ([a-z]+) ([a-z0-9-]+)((?: [a-z]+)?) in ([a-z0-9.-]+) ([a-z]+)\. ",
+        r"the (first|second) (?:runs|works) alone for ([a-z0-9.-]+) ([a-z]+),? then both (?:run|work) together on (?:different|separate) ([a-z]+)"
+    )?;
+    let [unit, action, total, goal] = fields!(
+        query,
+        r"(?:at these constant rates, )?how many ([a-z]+) (?:in total )?will it take to ([a-z]+) ([a-z0-9-]+) ([a-z]+)(?: in total)?"
+    )?;
+    let activity = if verb == "processes" {
+        "process"
+    } else {
+        verb.strip_suffix('s')?
+    };
+    let actor_action = match actor {
+        "printer" => "print",
+        "scanner" => "scan",
+        "packer" => "pack",
+        "filler" => "fill",
+        _ => "process",
+    };
+    if verb != other
+        || !(activity == action || (activity == "process" && action == actor_action))
+        || (!item.is_empty() && !same(item.trim(), product))
+        || !same(work, product)
+        || !same(goal, product)
+        || seconds(product).is_some()
+    {
+        return None;
+    }
+    let rate = |n: &str, t: &str, u: &str| {
+        Some(format!(
+            "({} / {} / {})",
+            positive(n)?,
+            measure(t)?,
+            work_scale(u, ua)?
+        ))
+    };
+    let a = rate(n, ta, ua)?;
+    let b = rate(m, tb, ub)?;
+    let first = if who == "first" { &a } else { &b };
+    let lag = format!("({} * {})", measure(lead)?, work_scale(period, ua)?);
+    let quota = positive(total)?;
+    let left = format!("({quota} - {lag} * {first})");
+    let elapsed = if exact::solve(&left)?.starts_with('-') {
+        format!("({quota} / {first})")
+    } else {
+        format!("({lag} + {left} / ({a} + {b}))")
+    };
+    Some(format!("{elapsed} / {}", work_scale(unit, ua)?))
+}
+
 // Two independent workers can combine their individual job rates. Never
 // sum completion times or mix the durations of two different jobs.
 fn together(facts: &str, query: &str) -> Option<String> {
@@ -327,11 +403,17 @@ fn trip(facts: &str, query: &str) -> Option<String> {
     };
     let facts = normalize(facts);
     let query = normalize(query);
+    if query.contains("catch") || query.contains("overtake") {
+        return pursuit(&facts, &query);
+    }
     let [actor, action, legs] = fields!(
         &facts,
         r"(?:a |an |the )?([a-z]+) ",
         r"(goes|went|drives?|drove|travels?|traveled|travelled|rides?|rode|walks?|walked|runs?|ran|cycles?|cycled) (.+)"
     )?;
+    if query.contains("round trip") || query.contains("round-trip") {
+        return round_trip(legs, &query);
+    }
     let verb = match action {
         "goes" | "went" => "go",
         "drove" => "drive",
@@ -400,8 +482,126 @@ fn trip(facts: &str, query: &str) -> Option<String> {
     .then_some(distance)
 }
 
+fn distance_unit(speed: &str) -> &'static str {
+    if speed == "mph" {
+        "miles"
+    } else {
+        "km"
+    }
+}
+
+// Same origin, direction and constant speeds. Use the second traveller's
+// departure as the time origin. Negative/zero closing rates have no solution.
+fn pursuit(facts: &str, query: &str) -> Option<String> {
+    let [first, u, lag, period, second, v] = fields!(
+        facts,
+        r"two [a-z]+ (?:follow the same (?:road|route|path)|travel in the same direction) from the same (?:starting point|place|origin)\. ",
+        r"the first (?:travels|rides|runs|walks|drives|moves) at ([a-z0-9.-]+) (km/h|mph)(?:[.,;] (?:and )?| and )",
+        r"the second (?:starts|leaves|sets off|departs) ([a-z0-9.-]+) (seconds?|minutes?|hours?) later at ([a-z0-9.-]+) (km/h|mph)",
+        r"(?:\. (?:both keep their speeds constant|both travel at constant speeds))?"
+    )?;
+    let [unit] = fields!(
+        query,
+        r"how (far|many km|many miles) from the (?:start|origin|starting point) (?:does|will) the second ",
+        r"(?:catch(?: up (?:to|with))?|overtake) the first"
+    )?;
+    if u != v || (unit != "far" && unit.strip_prefix("many ")? != distance_unit(u)) {
+        return None;
+    }
+    let (a, b, dt) = (measure(first)?, measure(second)?, measure(lag)?);
+    Some(format!(
+        "{a} * {dt} * {} / 3600 / ({b} - {a}) * {b}",
+        seconds(period)?
+    ))
+}
+
+// A return along the same route doubles distance, but each leg contributes
+// its own time. Only include the stop if the question explicitly asks.
+fn round_trip(legs: &str, query: &str) -> Option<String> {
+    let [distance, unit, first, u, pause, period, second, v] = fields!(
+        legs,
+        r"([a-z0-9.-]+) (km|miles?)(?: to (?:a |the )?[a-z]+)? at ([a-z0-9.-]+) (mph|km/h), ",
+        r"(?:waits|stops|rests|pauses) (?:for )?([a-z0-9.-]+) (seconds?|minutes?|hours?), (?:and )?(?:then )?",
+        r"(?:returns|(?:travels|walks|rides|cycles|drives|runs|goes) back) (?:by|along|via) the same route at ([a-z0-9.-]+) (mph|km/h)"
+    )?;
+    let [speed, choice] = fields!(
+        query,
+        r"(?:what is|find|calculate) the (?:overall )?average speed((?: in (?:km/h|mph))?) ",
+        r"(?:for|over) the (?:whole |entire )?round[ -]trip,? (including|excluding) the (?:stop|wait|pause|break)"
+    )?;
+    if !same(unit, distance_unit(u))
+        || u != v
+        || (!speed.is_empty() && speed.strip_prefix(" in ")? != u)
+    {
+        return None;
+    }
+    let d = measure(distance)?;
+    let wait = measure(pause)?;
+    let scale = if choice == "including" {
+        seconds(period)?
+    } else {
+        0
+    };
+    Some(format!(
+        "2 * {d} / ({d} / {} + {d} / {} + {wait} * {scale} / 3600)",
+        measure(first)?,
+        measure(second)?
+    ))
+}
+
+// Signed perpendicular components on a plane. Restrict to integral roots
+// so this path never chooses a rounding policy for the caller.
+fn displacement(facts: &str, query: &str) -> Option<String> {
+    let [legs] = fields!(
+        facts,
+        r"(?:a |an |the )?[a-z]+ (?:travels?|moves?|walks?|runs?|goes|sails?|flies|drives?) (.+?)",
+        r"(?: (?:across|on) (?:a |the )?[a-z]+)?"
+    )?;
+    let [asked] = fields!(
+        query,
+        r"(?:(?:using|on) a flat map, )?how many ([a-z]+) (?:would|does|will) (?:it|they|she|he) ",
+        r"(?:have|need) to (?:travel|go|walk|move|sail|drive|fly) in a straight line to return to (?:the|its|their) (?:starting point|start|origin)"
+    ).or_else(|| fields!(
+        query,
+        r"(?:what is|find|calculate) (?:the|its|their) (?:straight-line distance (?:from|to) the (?:start|starting point|origin)|(?:net )?displacement magnitude|magnitude of (?:the |its )?(?:net )?displacement) in ([a-z]+)"
+    ))?;
+    let unit = |s: &str| match s {
+        "km" | "kilometers" | "kilometres" => Some((true, 1000)),
+        "m" | "meters" | "metres" => Some((true, 1)),
+        "mile" | "miles" => Some((false, 1)),
+        _ => None,
+    };
+    let (metric, output) = unit(asked)?;
+    let mut xy = [0i128; 2];
+    let legs = legs
+        .replace(", and ", ", ")
+        .replace(" and ", ", ")
+        .replace(", then ", ", ")
+        .replace(" then ", ", ");
+    for leg in legs.split(", ") {
+        let [d, u, direction] = fields!(
+            leg,
+            r"([a-z0-9-]+) ([a-z]+) (?:due )?(north|south|east|west)"
+        )?;
+        let (is_metric, scale) = unit(u)?;
+        if is_metric != metric {
+            return None;
+        }
+        let delta = i128::from(positive(d)?) * i128::from(scale);
+        let axis = usize::from(matches!(direction, "north" | "south"));
+        xy[axis] += if matches!(direction, "west" | "south") {
+            -delta
+        } else {
+            delta
+        };
+    }
+    let [x, y] = xy;
+    let square = x.checked_mul(x)?.checked_add(y.checked_mul(y)?)?;
+    let root = square.isqrt();
+    (root * root == square).then(|| format!("{root} / {output}"))
+}
+
 fn segment(leg: &str) -> Option<(&'static str, String, String)> {
-    let speed_unit = |s: &str| if s == "mph" { "miles" } else { "km" };
     let elapsed = |t: &str, u: &str| Some(format!("{} * {} / 3600", measure(t)?, seconds(u)?));
     if let Some([speed, unit, time, period]) = fields!(
         leg,
@@ -416,7 +616,7 @@ fn segment(leg: &str) -> Option<(&'static str, String, String)> {
     }) {
         let hours = elapsed(time, period)?;
         return Some((
-            speed_unit(unit),
+            distance_unit(unit),
             format!("{} * {hours}", measure(speed)?),
             hours,
         ));
@@ -429,12 +629,100 @@ fn segment(leg: &str) -> Option<(&'static str, String, String)> {
     let unit = if unit == "km" { "km" } else { "miles" };
     let hours = if relation == "in" {
         elapsed(quantity, units)?
-    } else if matches!(units, "mph" | "km/h") && speed_unit(units) == unit {
+    } else if matches!(units, "mph" | "km/h") && distance_unit(units) == unit {
         format!("{distance} / {}", measure(quantity)?)
     } else {
         return None;
     };
     Some((unit, distance, hours))
+}
+
+// A room becomes free after cleanup. Half-open intervals put departures
+// before arrivals at the same instant. Reject date changes and missing times.
+fn room_count(facts: &str, query: &str) -> Option<i32> {
+    if !matches!(
+        query,
+        "what is the fewest rooms needed"
+            | "what is the minimum number of rooms needed"
+            | "how many rooms are needed at minimum"
+            | "how many rooms are required at minimum"
+            | "how many rooms are needed"
+            | "how many rooms are required"
+    ) {
+        return None;
+    }
+    let [buffer, count, spans] = fields!(
+        facts,
+        r"each (?:workshop|class|meeting|session|event) (?:needs|requires) (?:its own|a separate|one) room ",
+        r"during the (?:session|event|meeting|class|workshop) and for ([a-z0-9-]+) minutes? of (?:cleanup|cleaning|turnaround) afterward\. ",
+        r"(?:the )?([a-z0-9-]+) (?:sessions|classes|workshops|meetings|events) (?:run|are|are scheduled for) (.+)"
+    )?;
+    let cleanup = number(buffer)?;
+    let count = positive(count)?;
+    let mut events = Vec::new();
+    let time = |s: &str| {
+        let [hour, minute] = fields!(s, r"([01]?[0-9]|2[0-3]):([0-5][0-9])")?;
+        Some(number(hour)? * 60 + number(minute)?)
+    };
+    for interval in spans
+        .replace(", and ", ", ")
+        .replace(" and ", ", ")
+        .split(", ")
+    {
+        let (start, end) = interval
+            .split_once('-')
+            .or_else(|| interval.split_once(" to "))?;
+        let (start, end) = (time(start)?, time(end)?);
+        if start >= end || cleanup > 1440 {
+            return None;
+        }
+        events.extend([(start, 1i32), (end + cleanup, -1)]);
+    }
+    if events.len() as u64 / 2 != count {
+        return None;
+    }
+    events.sort_unstable();
+    let (mut used, mut peak) = (0, 0);
+    for (_, delta) in events {
+        used += delta;
+        peak = peak.max(used);
+    }
+    Some(peak)
+}
+
+// Restrict the sample space *before* counting favorable ordered pairs.
+// Distinct means no replacement. The conditioning event and the target
+// must identify one of the two named classes unambiguously.
+fn conditional_pair(facts: &str, query: &str) -> Option<String> {
+    let [items, na, a, nb, b, item, given] = fields!(
+        facts,
+        r"(?:i|you|we) (?:select|choose|draw|pick|take) (?:two|2) distinct ([a-z]+) uniformly at random ",
+        r"from ([a-z0-9-]+) ([a-z]+) and ([a-z0-9-]+) ([a-z]+)[.;] ",
+        r"given that at least one (?:selected |chosen |drawn )?([a-z]+) is (?:an? )?([a-z]+)"
+    )?;
+    if !same(items, item) || same(a, b) {
+        return None;
+    }
+    let [event, category] = fields!(
+        query,
+        r"(?:what is|find|calculate) the probability (?:that )?(both are|exactly one is|neither is) (?:an? )?([a-z]+)"
+    )?;
+    let (yes, no) = match (same(given, a), same(given, b)) {
+        (true, false) => (positive(na)?, positive(nb)?),
+        (false, true) => (positive(nb)?, positive(na)?),
+        _ => return None,
+    };
+    if !same(category, given) {
+        return None;
+    }
+    let both = yes.checked_mul(yes - 1)?;
+    let one = yes.checked_mul(no)?.checked_mul(2)?;
+    let favorable = match event {
+        "both are" => both,
+        "exactly one is" => one,
+        _ => 0,
+    };
+    Some(format!("{favorable} / {}", both.checked_add(one)?))
 }
 
 // Count equally likely ordered draws. Two draws require an explicit sampling
@@ -590,6 +878,69 @@ fn probability(facts: &str, query: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::solve;
+
+    #[test]
+    fn compare_conditional_probability_with_enumeration() {
+        for marked in 1..=6 {
+            for plain in 1..=6 {
+                let prefix = format!(
+                    "I take two distinct tokens uniformly at random from {plain} squares and {marked} circles. Given that at least one token is a circle, what is the probability"
+                );
+                let mut counts = [0_u32; 3];
+                for i in 0..marked + plain {
+                    for j in i + 1..marked + plain {
+                        counts[usize::from(i < marked) + usize::from(j < marked)] += 1;
+                    }
+                }
+                let sample = counts[1] + counts[2];
+                for (event, hits) in [
+                    ("both are circles", counts[2]),
+                    ("exactly one is a circle", counts[1]),
+                    ("neither is a circle", 0),
+                ] {
+                    let task = format!("{prefix} {event}? Give a reduced fraction.");
+                    let value = solve(&task).unwrap();
+                    let (n, d) = value.split_once('/').unwrap();
+                    assert_eq!(
+                        n.parse::<u32>().unwrap() * sample,
+                        hits * d.parse::<u32>().unwrap(),
+                        "{task}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bind_totals_conditions_and_clock_boundaries() {
+        for (task, value) in [
+            ("Two vans travel in the same direction from the same origin. The first drives at 30 mph and the second leaves 30 minutes later at 40 mph. How many miles from the origin will the second catch up to the first?", "60"),
+            ("A bus goes 10 miles at 10 mph, stops for 30 minutes, then returns via the same route at 20 mph. Find the average speed for the round-trip including the stop.", "10"),
+            ("A bus goes 10 miles at 10 mph, stops for 30 minutes, then returns via the same route at 20 mph. Find the average speed for the round-trip excluding the stop. Fraction only.", "40/3"),
+            ("A drone flies 6 km north, then 4000 m east and 3 km south. Calculate the magnitude of the displacement in meters.", "5000"),
+            ("We choose two distinct cards uniformly at random from 4 aces and 2 kings. Given that at least one card is an ace, find the probability exactly one is an ace. Fraction only.", "4/7"),
+            ("Each class needs a separate room during the class and for 15 minutes of cleaning afterward. Three classes are 11:00-11:45, 11:30-12:00 and 12:00-13:00. How many rooms are needed?", "2"),
+            ("A printer prints 30 sheets in 1 minute while another prints 60 sheets in 3 minutes. The second works alone for 30 seconds then both work together on separate sheets. How many seconds will it take to print 60 sheets?", "90"),
+            ("A printer prints 30 sheets in 1 minute while another prints 60 sheets in 3 minutes. The first works alone for 30 seconds then both work together on separate sheets. How many seconds will it take to print 10 sheets?", "20"),
+        ] {
+            assert_eq!(solve(task).as_deref(), Some(value), "{task}");
+        }
+    }
+
+    #[test]
+    fn defer_unbound_or_irrational_queries() {
+        for task in [
+            "A drone flies 4 km south and 1 km west. Find the straight-line distance from the start in km.",
+            "A drone flies 4 km south and 3 miles east. Find the straight-line distance to the start in miles.",
+            "A bus goes 10 miles at 10 mph, stops for 30 minutes, then returns via the same route at 20 mph. Find the average speed for the round-trip.",
+            "Two vans travel in the same direction from the same origin. The first drives at 40 mph and the second leaves 30 minutes later at 30 mph. How many miles from the origin will the second overtake the first?",
+            "We choose two distinct cards uniformly at random from 4 aces and 2 kings. Given that at least one card is a queen, find the probability both are queens.",
+            "Each class needs a separate room during the class and for 15 minutes of cleaning afterward. Three classes are 11:00-11:45 and 12:00-13:00. How many rooms are needed?",
+            "A printer prints 30 sheets in 1 minute while another prints 60 labels in 3 minutes. The first works alone for 30 seconds then both work together on separate sheets. How many seconds will it take to print 10 sheets?",
+        ] {
+            assert_eq!(solve(task),None,"{task}");
+        }
+    }
 
     #[test]
     fn work_rates() {

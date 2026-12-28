@@ -42,12 +42,12 @@ third-party notices in its `licenses` directory.
 ## SwitchBlade
 
 The routing and exact calculation modules in src-tauri/src/super_harness are from
-[SwitchBlade core 0.3.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/bb3afd843df0dddab990263e8b449e06c1352800/src).
+[SwitchBlade core 0.3.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/2c0db379f55784261a79ccfd6777fdaee78d7666/src).
 Copyright (c) 2026 Local A.I. Super Harness contributors. [MIT license](src-tauri/src/super_harness/LICENSE).
 
 
 The SwitchBlade Python guest uses [Monty 1.7.0](https://github.com/pydantic/monty)
-inside Wasmi. The [guest source, dependency lock and rebuild instructions](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/bb3afd843df0dddab990263e8b449e06c1352800/python-vm)
+inside Wasmi. The [guest source, dependency lock and rebuild instructions](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/2c0db379f55784261a79ccfd6777fdaee78d7666/python-vm)
 accompany the reviewed release. See the [Monty license](public/licenses/switchblade/MONTY-LICENSE)
 and the [notice](public/licenses/switchblade/PYTHON-NOTICE) and [license](public/licenses/switchblade/PYTHON-LICENSE)
 for included CPython modules.

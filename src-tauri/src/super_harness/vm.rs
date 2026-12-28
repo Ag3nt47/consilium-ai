@@ -2,7 +2,10 @@
 //! shared. No WASI implementation is linked. A single permit bounds the
 //! aggregate memory of concurrent calls without queuing model requests.
 use std::sync::{LazyLock, Mutex};
-use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use std::time::{Duration, Instant};
+use wasmi::{
+    Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedResumableCall,
+};
 
 static MODULE: LazyLock<Option<Module>> = LazyLock::new(|| {
     let mut config = Config::default();
@@ -23,30 +26,8 @@ pub(super) fn evaluate(code: &str, mode: Output) -> Option<String> {
     if code.len() > 4352 || code.is_empty() || code.contains('\0') {
         return None;
     }
-    if code
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|word| {
-            matches!(
-                word,
-                "random"
-                    | "uuid"
-                    | "time"
-                    | "datetime"
-                    | "secrets"
-                    | "os"
-                    | "sys"
-                    | "hash"
-                    | "id"
-                    | "open"
-                    | "input"
-                    | "exec"
-                    | "eval"
-                    | "__import__"
-            )
-        })
-    {
-        return None;
-    }
+    // The bounded guest screens Python tokens, so data in quoted strings
+    // and comments cannot accidentally trigger the identifier guard.
     // Rust tests exercise several routes concurrently. Serialize those
     // calls for deterministic assertions. Live requests never queue here.
     #[cfg(test)]
@@ -63,7 +44,8 @@ pub(super) fn evaluate(code: &str, mode: Output) -> Option<String> {
         .build();
     let mut store = Store::new(engine, limits);
     store.limiter(|limits| limits);
-    store.set_fuel(25_000_000).ok()?;
+    const QUANTUM: u64 = 25_000_000;
+    store.set_fuel(QUANTUM).ok()?;
     let mut linker = Linker::<StoreLimits>::new(engine);
     for import in module.imports() {
         if import.module() != "wasi_snapshot_preview1" {
@@ -135,11 +117,32 @@ pub(super) fn evaluate(code: &str, mode: Output) -> Option<String> {
         .call(&mut store, ())
         .ok()? as usize;
     memory.write(&mut store, ptr, code.as_bytes()).ok()?;
-    let n = guest
+    // Fuel costs include copies and lazy translation, which can dwarf the
+    // cost of short loops. Preserve work between slices, without admitting
+    // any host trap. No new slice starts past the time or instruction cap.
+    let start = Instant::now();
+    let mut call = guest
         .get_typed_func::<(i32, i32), i32>(&store, "solve")
         .ok()?
-        .call(&mut store, (code.len() as i32, mode as i32))
-        .ok()? as usize;
+        .call_resumable(&mut store, (code.len() as i32, mode as i32))
+        .ok()?;
+    // Debug builds interpret every operation without compiler optimizations.
+    // Both profiles use the same hard fuel limit.
+    let deadline = Duration::from_millis(if cfg!(debug_assertions) { 2500 } else { 80 });
+    let mut remaining = 5;
+    let n = loop {
+        match call {
+            TypedResumableCall::Finished(n) => break n as usize,
+            TypedResumableCall::OutOfFuel(paused)
+                if remaining > 0 && start.elapsed() < deadline =>
+            {
+                remaining -= 1;
+                store.set_fuel(QUANTUM).ok()?;
+                call = paused.resume(&mut store).ok()?;
+            }
+            _ => return None,
+        }
+    };
     if !(1..=1024).contains(&n) {
         return None;
     }

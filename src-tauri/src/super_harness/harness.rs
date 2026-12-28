@@ -173,6 +173,30 @@ fn concise(t: &str) -> bool {
     {
         return false;
     }
+    // A specific output format near the end of a question can be easy
+    // to lose after code or several numeric constraints. Remind the model
+    // once at the end. Never shorten the caller's actual generation limit.
+    static SHORT_FORM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[.?!]\s+)(?:use|reply|answer|return|give|respond|provide|write)",
+            r"(?: with)?(?: only| just)?(?: with)? (?:a |the )?(?:",
+            r"(?:(?:one|two|three|four|five|six|[1-9]) )?digits?|total|",
+            r"(?:in )?(?:24-hour )?hh:mm(?::ss)?|",
+            r"(?:reduced |simplified )?fraction(?: in the form a/b)?|",
+            r"[a-z](?:, [a-z]){0,6},? or [a-z]|",
+            r"(?:one|two|three|[1-9]) decimal places? (?:and|with) no (?:units|currency symbol))",
+            r"(?: only| alone)?[.!]?$"
+        ))
+        .unwrap()
+    });
+    let spec = t.lines().next().unwrap_or("").trim();
+    if SHORT_FORM.is_match(spec)
+        && [" only", " just", " alone", "no units", "no currency symbol"]
+            .iter()
+            .any(|w| spec.contains(w))
+    {
+        return true;
+    }
     static SPEC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
           r"(?:^|[.?!]\s+)(?:(?:respond|answer|reply|return|provide|give|supply|output|write|print)(?: only)?(?: with)? )?",
@@ -182,7 +206,6 @@ fn concise(t: &str) -> bool {
           r"(?: as [a-z:/ ]+| in [a-z:/ ]+)?(?: alone| only)?(?:,? (?:no |without )[a-z ,]+)?[.!]?$"
         )).unwrap()
     });
-    let spec = t.lines().next().unwrap_or("").trim();
     [" only", "only ", " alone", "just ", "no explanation"]
         .iter()
         .any(|s| spec.contains(s))

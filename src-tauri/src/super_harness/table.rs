@@ -167,6 +167,20 @@ fn quoted(input: &mut &str) -> Option<String> {
     Some(s)
 }
 
+fn json_cell(input: &mut &str) -> Option<Cell> {
+    if input.starts_with('"') {
+        return Cell::text(quoted(input)?);
+    }
+    let end = input.find([',', '}'])?;
+    let raw = input[..end].trim_end();
+    *input = &input[end..];
+    match raw {
+        "true" => Some(Cell::Bool(true)),
+        "false" => Some(Cell::Bool(false)),
+        _ => Some(Cell::Number(decimal(raw)?)),
+    }
+}
+
 fn json(mut input: &str) -> Option<Table> {
     input = input.strip_prefix('[')?.trim_start();
     let mut names = Vec::new();
@@ -183,18 +197,7 @@ fn json(mut input: &str) -> Option<Table> {
             }
             let name = quoted(&mut input)?;
             input = input.strip_prefix(':')?.trim_start();
-            let value = if input.starts_with('"') {
-                Cell::text(quoted(&mut input)?)?
-            } else {
-                let end = input.find([',', '}'])?;
-                let raw = input[..end].trim_end();
-                input = &input[end..];
-                match raw {
-                    "true" => Cell::Bool(true),
-                    "false" => Cell::Bool(false),
-                    _ => Cell::Number(decimal(raw)?),
-                }
-            };
+            let value = json_cell(&mut input)?;
             if rows.is_empty() {
                 names.push(name.clone());
             }
@@ -1023,6 +1026,229 @@ fn input_parts(task: &str) -> Option<(&str, &str)> {
     task.split_once('\n')
 }
 
+// Flat, named JSON layers. Parse each key separately so duplicate keys and
+// decimal precision survive validation. A null needs a previous value.
+fn settings(query: &str, data: &str) -> Option<String> {
+    let mut layers = BTreeMap::new();
+    for line in data.lines() {
+        let (name, body) = line.split_once(':')?;
+        let name = name.trim().to_ascii_lowercase();
+        if layers.len() >= MAX_COLS || !valid_names(std::slice::from_ref(&name)) {
+            return None;
+        }
+        let mut input = body.trim().strip_prefix('{')?.trim_start();
+        let mut row = BTreeMap::new();
+        if input != "}" {
+            loop {
+                let key = quoted(&mut input)?;
+                if key.is_empty() || key.len() > 64 || row.len() == MAX_COLS {
+                    return None;
+                }
+                input = input.strip_prefix(':')?.trim_start();
+                let value = if let Some(rest) = input.strip_prefix("null") {
+                    input = rest.trim_start();
+                    None
+                } else {
+                    Some(json_cell(&mut input)?)
+                };
+                if row.insert(key, value).is_some() {
+                    return None;
+                }
+                if input == "}" {
+                    break;
+                }
+                input = input.strip_prefix(',')?.trim_start();
+            }
+        }
+        if layers.insert(name, row).is_some() {
+            return None;
+        }
+    }
+    if layers.len() < 2 {
+        return None;
+    }
+    let query = query.replace(';', ".");
+    let words = tokens(&query)?;
+    let mut q = Words(&words);
+    if q.eat("what settings will") {
+        q.any(&["the", "this", "a"]);
+        if !q.pop()?.bytes().all(|b| b.is_ascii_alphabetic()) || !q.eat("see ?") {
+            return None;
+        }
+    }
+    if !q.any(&["start with", "begin with", "merge", "apply", "combine"]) {
+        return None;
+    }
+    q.any(&[
+        "the following layers in order",
+        "the layers in order",
+        "in order",
+    ]);
+    let mut result = BTreeMap::new();
+    while !layers.is_empty() {
+        q.eat("the");
+        if q.0
+            .first()
+            .is_some_and(|s| !layers.contains_key(&s.to_ascii_lowercase()))
+        {
+            q.any(&["app", "application", "system", "global"]);
+        }
+        let row = layers.remove(&q.pop()?.to_ascii_lowercase())?;
+        q.any(&["settings", "values", "layer", "configuration"]);
+        for (key, value) in row {
+            if let Some(value) = value {
+                if result.get(&key).is_some_and(|old| {
+                    std::mem::discriminant(old) != std::mem::discriminant(&value)
+                }) {
+                    return None;
+                }
+                result.insert(key, value);
+                if result.len() > MAX_COLS {
+                    return None;
+                }
+            } else {
+                result.get(&key)?;
+            }
+        }
+        if !layers.is_empty() {
+            if !q.any(&[", then", ", and", ",", "then", "and then", "and"]) {
+                return None;
+            }
+            q.any(&["apply", "overlay", "merge"]);
+        }
+    }
+    q.any(&["in that order", "in this order"]);
+    if !q.any(&[".", ","]) {
+        return None;
+    }
+    if q.any(&["each supplied value", "each value", "each later value"]) {
+        if !q.any(&["replaces", "overrides"])
+            || !q.any(&["the earlier one", "the previous value", "the previous one"])
+        {
+            return None;
+        }
+    } else if !q.any(&[
+        "later values override earlier ones",
+        "later values replace earlier values",
+        "later values take precedence",
+        "later values win",
+        "later settings override earlier settings",
+        "last value wins",
+    ]) {
+        return None;
+    }
+    if !q.any(&[",", "."]) {
+        return None;
+    }
+    q.any(&["except", "but", "and"]);
+    if !q.any(&[
+        "null means inherit",
+        "null means keep the previous value",
+        "ignore null values",
+        "null inherits the previous value",
+        "skip nulls",
+    ]) {
+        return None;
+    }
+    if !q.eat(".") || !q.any(&["return", "give", "output", "respond with"]) {
+        return None;
+    }
+    q.any(&["only", "just"]);
+    q.eat("the");
+    q.any(&["final", "merged", "resulting"]);
+    if !q.eat("json") {
+        return None;
+    }
+    q.eat("object");
+    q.eat("only");
+    q.eat(".");
+    q.done()?;
+    let fields = result
+        .into_iter()
+        .map(|(k, v)| Some(format!("{}:{}", serde_json::to_string(&k).ok()?, v.json()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let answer = format!("{{{}}}", fields.join(","));
+    (answer.len() <= 4096).then_some(answer)
+}
+
+fn median(query: &str, mut table: Table) -> Option<String> {
+    static QUERY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?ix-u)^
+        (?:(?:for|in|using)\s+(?:(?:the|this)\s+)?(?:[a-z]+\s+){0,3}(?:report|csv|table),\s*)?
+        (?:what\s+(?:is|was)|compute|calculate|find|return|give)\s+(?:the\s+)?median\s+
+        (?:of\s+)?(?:(?:[a-z]+\s+){1,3}in\s+)?(?P<field>\w+)
+        (?:\s+(?:(?:for\s+rows\s+)?where\s+(?P<filter>[-\w\s<>=!]+)
+          |(?:for|among)\s+(?P<group>[-\w]+)\s+[a-z]+s))?
+        (?:[?.,]\s*|\s+|$)
+        (?:(?:ignore|ignoring|skip|omit|exclude)\s+(?:rows\s+with\s+)?(?P<missing>missing|blanks?|empty|NA|null)
+        (?:\s+[a-z]+s)?(?:\s*\((?P<marker>[-\w]+)\))?[.,]?\s*)?
+        (?:if\s+there\s+are\s+two\s+middle\s+[a-z]+s,\s+average\s+them\.\s*)?
+        (?:(?:return|give|output|reply\s+with)\s+(?:just\s+|only\s+)?(?:the\s+)?number(?:\s+only)?\.?)?$").unwrap()
+    });
+    let caps = QUERY.captures(query)?;
+    let i = table.noun(&caps["field"])?;
+    if let Some(group) = caps.name("group") {
+        // Infer categories only when unique across the original data.
+        let target = Cell::text(group.as_str().to_owned())?;
+        let mut candidates =
+            (0..table.names.len()).filter(|&j| j != i && table.rows.iter().any(|r| r[j] == target));
+        let j = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        table.rows.retain(|r| r[j] == target);
+    }
+    if let Some(missing) = caps.name("missing") {
+        let marker = match caps.name("marker") {
+            Some(m) if caps["missing"].eq_ignore_ascii_case("missing") => m.as_str(),
+            Some(_) => return None,
+            None if ["missing", "blank", "blanks", "empty"]
+                .iter()
+                .any(|s| missing.as_str().eq_ignore_ascii_case(s)) =>
+            {
+                ""
+            }
+            None => missing.as_str(),
+        };
+        if decimal(marker).is_some() {
+            return None;
+        }
+        table
+            .rows
+            .retain(|row| !matches!(&row[i],Cell::Text(s) if s==marker));
+    }
+    table.validate()?;
+    if let Some(filter) = caps.name("filter") {
+        let words = tokens(filter.as_str())?;
+        let mut q = Words(&words);
+        table.filter(&mut q, true)?;
+        q.done()?;
+    }
+    let mut values = table
+        .rows
+        .iter()
+        .map(|row| match row[i] {
+            Cell::Number(n) => Some(n),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    values.sort_unstable();
+    let n = values.len();
+    let sum = values[n.checked_sub(1)? / 2].checked_add(values[n / 2])?;
+    if sum % 2 == 0 {
+        Some(Cell::Number(sum / 2).plain())
+    } else {
+        // The exact midpoint may require one additional decimal place.
+        let sign = if sum < 0 { "-" } else { "" };
+        let scaled = sum.checked_abs()?.checked_mul(5)?;
+        Some(format!(
+            "{sign}{}.{:010}",
+            scaled / (10 * SCALE),
+            scaled % (10 * SCALE)
+        ))
+    }
+}
+
 pub(super) fn solve(task: &str) -> Option<String> {
     if task.len() > 32768 || !task.contains(['\n', '[']) {
         return None;
@@ -1032,6 +1258,36 @@ pub(super) fn solve(task: &str) -> Option<String> {
     let query = query.strip_suffix(':').unwrap_or(query);
     if query.len() > 2048 {
         return None;
+    }
+    let data_trimmed = data.trim();
+    if data_trimmed
+        .lines()
+        .next()?
+        .split_once(':')
+        .is_some_and(|(_, value)| value.trim_start().starts_with('{'))
+        && query
+            .split_ascii_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("null") || w.eq_ignore_ascii_case("nulls."))
+    {
+        return settings(query, data_trimmed);
+    }
+    if query
+        .split_ascii_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("median"))
+        && !query.starts_with("/table ")
+    {
+        let source = data_trimmed
+            .strip_prefix("CSV:")
+            .unwrap_or(data_trimmed)
+            .trim();
+        let source = if let Some(body) = source.strip_prefix("```csv\n") {
+            body.strip_suffix("\n```")?
+        } else {
+            source
+        };
+        if let Some(value) = csv(source).and_then(|t| median(query, t)) {
+            return Some(value);
+        }
     }
     let command = query.strip_prefix("/table ");
     let words = tokens(command.unwrap_or(query))?;
@@ -1079,6 +1335,53 @@ mod tests {
             Some(expected),
             "{query}"
         );
+    }
+
+    #[test]
+    fn medians_with_explicit_categories_and_missing_markers() {
+        let data = "tier,seconds\ngold,1.2\ngold,NA\nsilver,7\ngold,4.1";
+        check("Using this CSV, compute the median seconds where tier=gold, ignoring NA values. Return only the number.",data,"2.65");
+        check("For the usage report, what was the median duration in seconds for gold accounts? Skip rows with missing values (NA). If there are two middle values, average them. Output just the number.",data,"2.65");
+        check(
+            "Find the median of seconds where tier is gold. Ignore blanks.",
+            "tier,seconds\ngold,3\ngold,11\ngold,4",
+            "4",
+        );
+        check(
+            "Calculate median duration",
+            "k,duration\na,-0.000000001\nb,0",
+            "-0.0000000005",
+        );
+        for query in [
+            "Find the median seconds where tier=gold.",
+            "Find the median seconds where tier=other. Ignore NA.",
+            "Find median seconds. Skip missing values (7).",
+            "Find median seconds. Ignore NA. Round down.",
+        ] {
+            assert!(solve(&format!("{query}\n{data}")).is_none(), "{query}");
+        }
+        assert!(
+            solve("Find median score for blue groups.\na,b,score\nblue,red,4\nred,blue,1")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn named_layers_use_explicit_precedence() {
+        let query = "Merge base, then region, then local. Later values win, but null means inherit. Output the merged JSON.";
+        let layers = "Local: {\"port\":null,\"cache\":false}\nBase: {\"port\":4,\"cache\":true}\nRegion: {\"port\":7}";
+        check(query, layers, r#"{"cache":false,"port":7}"#);
+        check("Begin with region settings, apply base, then local. Each value overrides the previous one, except null means inherit. Give only the resulting JSON object.",layers,r#"{"cache":false,"port":4}"#);
+        for bad in [
+            layers.replace("Local:", "Base:"),
+            layers.replace("null", "\"off\""),
+            layers.replace("null", "null,\"port\":4"),
+            layers.replace("null", "{\"nested\":1}"),
+            layers.replace("null", "null,\"new\":null"),
+        ] {
+            assert!(solve(&format!("{query}\n{bad}")).is_none(), "{bad}");
+        }
+        assert!(solve(&format!("{}\n{layers}", query.replace("inherit", "delete"))).is_none());
     }
 
     #[test]

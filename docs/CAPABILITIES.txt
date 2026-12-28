@@ -126,7 +126,11 @@ print(sum(x*x for x in range(8)))
   filesystem, network, shell, environment, real clock or package installation.
   The guest has fresh memory per request and shares only its compiled module.
   One active guest per process. Source prompts up to 4096 bytes, 24 MiB
-  linear memory, 25 million units of interpreter fuel and 1024 output bytes.
+  linear memory, 1024 output bytes and up to six 25-million fuel slices.
+  Release builds stop refilling after 80 ms. A running slice can finish later.
+  Supported traces include JSON arrays and objects from named variables,
+  string translation, selected method callbacks, list and dictionary deletion,
+  and byte literals. Interpreter limits still apply to loops and codecs.
   These limits apply to the guest. The host and model use additional memory.
   The first eligible request loads the guest. Ordinary chat does not.
   Unsupported syntax, ambiguous targets and over-budget natural questions
@@ -213,6 +217,7 @@ Blue,pending,4
                           hint and optional diagnostic coordinates
   Benchmarks              lash bench, benchmark.py, holdout.py,
                           evals/compare.py, evals/crux.py, evals/viewer.py
+  Update checks           evals/scorecard.py, evals/advance.py, evals/UPDATES.md
   Tests                   cargo test --locked, cargo clippy --all-targets,
                           python3 -B -m unittest discover -s evals
   Delivery                GitHub Actions, native executables and SHA256SUMS
@@ -223,6 +228,11 @@ Blue,pending,4
 Windows x64, Intel and Apple Silicon Macs, and x64/ARM64 glibc Linux builds
 are targeted. Installers check SHA-256 and version. See INSTALL.md for
 system requirements, trust assumptions and opt-in automatic updates.
+
+An update aims for 50% more correct answers and 50% less total elapsed time.
+Near the ceiling, the accuracy target becomes half as many errors. A perfect
+score must stay perfect. The standalone tag workflow holds a new release until
+the complete current benchmark passes. Model fallbacks count toward the score.
 
 For reproducible measurements see evals/ in the repository. A replay of
 development questions, an unseen multi-step test and a public Python sample
