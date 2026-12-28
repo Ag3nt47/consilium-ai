@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub(crate) mod additions;
+use additions::Additions;
+
 /// Longest task title kept, in characters.
 const MAX_TITLE: usize = 140;
 /// Soft retained-history target and per-packet record limit. Unfinished work is never evicted.
@@ -1009,8 +1012,10 @@ fn new_key(stored: &StoredBoard, revision: &Revision) -> String {
     format!("{}:{:016x}", stored.replica, revision.counter)
 }
 
-/// Updates merge metadata after an ordinary local mutation of the materialized board.
-fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), String> {
+/// Return the immutable identities touched by this mutation, before history pruning
+/// or a display-number collision can hide which records actually changed.
+fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<BTreeSet<String>, String> {
+    let mut changed = BTreeSet::new();
     let old_keys: BTreeMap<u32, String> = stored
         .records
         .iter()
@@ -1029,6 +1034,7 @@ fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), 
         };
         let preferred_id = old.id;
         let revision = tick(stored)?;
+        changed.insert(key.clone());
         stored.records.remove(&key);
         stored.tombstones.insert(
             key.clone(),
@@ -1047,12 +1053,14 @@ fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), 
             }
             let revision = tick(stored)?;
             if let Some(record) = stored.records.get_mut(key) {
+                changed.insert(key.clone());
                 record.task = task;
                 record.revision = revision;
             }
         } else {
             let revision = tick(stored)?;
             let key = new_key(stored, &revision);
+            changed.insert(key.clone());
             stored.preferred_floor = stored.preferred_floor.max(task.id);
             stored.records.insert(
                 key.clone(),
@@ -1070,7 +1078,63 @@ fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), 
     // revision rather than being mistaken for a fresh, user-requested Drop above.
     trim_replica(stored)?;
     rebuild_board(stored);
-    Ok(())
+    Ok(changed)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceTasks {
+    version: u32,
+    conversation: String,
+    keys: Vec<String>,
+}
+
+/// Called under the board lock before publishing the board. A failed board write can
+/// leave an unresolved key, which must keep the chat workspace protected. Never infer
+/// completion from a missing, deleted or pruned record, or reset damaged evidence.
+fn record_workspace_tasks(conversations: &Path, conversation: &str, mut keys: BTreeSet<String>) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let Some(work) = crate::chat_workspace::existing(conversations, conversation) else { return Ok(()) };
+    let slot = work.parent().ok_or("Invalid chat workspace location")?;
+    let file = slot.join("tasks.json");
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {
+            crate::chat_workspace::plain(&file, false).map_err(|e| format!("Unsafe chat task evidence: {e}"))?;
+            let bytes = std::fs::read(&file).map_err(|e| format!("Could not read chat task evidence: {e}"))?;
+            let prior: WorkspaceTasks = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Invalid chat task evidence: {e}"))?;
+            if prior.version != 1 || prior.conversation != conversation || prior.keys.is_empty()
+                || prior.keys.iter().any(|key| !valid_record_key(key))
+                || prior.keys.iter().collect::<HashSet<_>>().len() != prior.keys.len()
+            {
+                return Err("Invalid chat task evidence, preserving the existing file".into());
+            }
+            keys.extend(prior.keys);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Could not inspect chat task evidence: {e}")),
+    }
+    let evidence = WorkspaceTasks { version: 1, conversation: conversation.to_owned(), keys: keys.into_iter().collect() };
+    let bytes = serde_json::to_vec(&evidence).map_err(|e| e.to_string())?;
+    // Unlike ordinary board saves, never fall back to overwriting an existing target in place.
+    let tmp = slot.join(format!(".tasks-{}.tmp", uuid::Uuid::new_v4()));
+    let mut output = std::fs::File::create_new(&tmp).map_err(|e| format!("Could not stage chat task evidence: {e}"))?;
+    let result = (|| {
+        use std::io::Write;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        drop(output);
+        if crate::chat_workspace::existing(conversations, conversation).as_ref() != Some(&work) {
+            return Err(std::io::Error::other("Chat workspace changed during task update"));
+        }
+        crate::store::rename_into_place(&tmp, &file)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result.map_err(|e| format!("Could not save chat task evidence: {e}"))
 }
 
 /// Assigns human-facing numbers from stable keys. Existing preferred numbers win by key order;
@@ -1451,20 +1515,55 @@ pub fn apply(
     who: &str,
     ops: &[Op],
 ) -> Result<Option<String>, String> {
-    apply_with_additions(conversations, conversation, who, ops, true).map(|(note, _)| note)
+    apply_with_additions(conversations, conversation, who, ops, Additions::Direct).map(|(note, _)| note)
 }
 
-/// A continuation can change its existing work; creating a new independent task requires a
-/// direct human assignment. Decide under the board lock, including implicit title-based adds.
+/// Keep refusal text bounded even when the model emits hundreds of TASK lines.
+#[derive(Default)]
+pub(crate) struct HeldAdditions {
+    pub count: usize,
+    pub reasons: Vec<String>,
+}
+
+impl HeldAdditions {
+    fn hold(&mut self, title: &str, reason: &str) {
+        self.count += 1;
+        if self.reasons.len() < 3 {
+            self.reasons.push(format!("“{title}” ({reason})"));
+        }
+    }
+}
+
+fn references(op: &Op) -> [Option<&str>; 2] {
+    match op {
+        Op::Add { .. } => [None, None],
+        Op::Merge { task, into } => [Some(task), Some(into)],
+        Op::Take { task } | Op::Done { task } | Op::Block { task, .. } | Op::Hand { task, .. }
+        | Op::Reopen { task } | Op::Drop { task } | Op::Priority { task, .. } | Op::Effort { task, .. } => [Some(task), None],
+    }
+}
+
+/// Require one unambiguous piece of work already being done by this author. A reply
+/// cannot invent its own parent by claiming a task and creating more work in one batch.
+fn follow_up_parent(board: &Board, who: &str, ops: &[Op]) -> Option<u32> {
+    let active = board.tasks.iter().filter(|t| t.status == Status::Doing && t.owner.as_deref() == Some(who))
+        .map(|t| t.id).collect::<HashSet<_>>();
+    if active.len() == 1 { return active.into_iter().next(); }
+    let referenced = ops.iter().flat_map(references).flatten().filter_map(exact_task_number)
+        .filter(|id| active.contains(id)).collect::<HashSet<_>>();
+    (referenced.len() == 1).then(|| *referenced.iter().next().unwrap())
+}
+
+/// All checks use the locked shared board, including changes earlier in this reply.
 pub(crate) fn apply_with_additions(
     conversations: &Path,
-    _conversation: &str,
+    conversation: &str,
     who: &str,
     ops: &[Op],
-    allow_new: bool,
-) -> Result<(Option<String>, usize), String> {
+    permission: Additions,
+) -> Result<(Option<String>, HeldAdditions), String> {
     if ops.is_empty() {
-        return Ok((None, 0));
+        return Ok((None, HeldAdditions::default()));
     }
     let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
@@ -1473,15 +1572,84 @@ pub(crate) fn apply_with_additions(
     let now = crate::store::now_ms();
     let mut said = Vec::new();
     let mut merges = Vec::new();
-    let mut held = 0;
+    let mut held = HeldAdditions::default();
+    let mut new_ids = HashSet::new();
+    let parent = (permission == Additions::FollowUp).then(|| follow_up_parent(&before, who, ops)).flatten();
     for op in ops {
-        let new_task = match op {
-            Op::Add { .. } => true,
-            Op::Take { task } | Op::Done { task } | Op::Block { task, .. } =>
-                clean(task).is_some_and(|reference| board.find(&reference).is_none()),
-            _ => false,
+        if permission == Additions::FollowUp && !new_ids.is_empty() {
+            let newly_added = references(op).into_iter().flatten().filter_map(clean)
+                .filter_map(|r| board.find(&r)).map(|i| &board.tasks[i]).find(|t| new_ids.contains(&t.id));
+            if let Some(row) = newly_added {
+                held.hold(&row.title, "new tasks can only be changed in a later reply");
+                continue;
+            }
+        }
+        let candidate = match op {
+            Op::Add { title, .. } => clean(title),
+            Op::Take { task } | Op::Done { task } | Op::Block { task, .. } => clean(task)
+                .filter(|reference| board.find(reference).is_none()),
+            _ => None,
         };
-        if !allow_new && who != "human" && new_task { held += 1; continue; }
+        if let Some(title) = candidate.filter(|_| who != "human") {
+            if permission == Additions::Hold {
+                held.hold(&title, "new tasks are not allowed by this assignment");
+                continue;
+            }
+            if !matches!(op, Op::Add { .. }) && title.trim_start_matches('#').trim_end_matches('.').parse::<u32>().is_ok() {
+                held.hold(&title, "unknown task number");
+                continue;
+            }
+            if permission == Additions::FollowUp {
+                if matches!(op, Op::Done { .. } | Op::Block { .. }) {
+                    held.hold(&title, "completion and blocker updates require an existing task");
+                    continue;
+                }
+                if parent.is_none() {
+                    held.hold(&title, "identify one current task you already own");
+                    continue;
+                }
+            }
+            if let Some(reason) = additions::limit(new_ids.len(), 0) {
+                held.hold(&title, reason);
+                continue;
+            }
+            let key = additions::title_key(&title);
+            if key.is_empty() {
+                held.hold(&title, "empty task title");
+                continue;
+            }
+            let mut possible = None;
+            let mut duplicate = None;
+            let mut unfinished = 0;
+            for row in &board.tasks {
+                if row.by == who && matches!(row.status, Status::Todo | Status::Doing) { unfinished += 1; }
+                let other = additions::title_key(&row.title);
+                if key == other { duplicate = Some(row.id); break; }
+                if possible.is_none() && row.status != Status::Done && additions::possible_duplicate(&key, &other) {
+                    possible = Some(row.id);
+                }
+            }
+            if let Some(id) = duplicate {
+                held.hold(&title, &format!("already on the board as #{id}"));
+                continue;
+            }
+            if let Some(reason) = additions::limit(new_ids.len(), unfinished) {
+                held.hold(&title, reason);
+                continue;
+            }
+            let follow_up = Op::Add { title, owner: None, priority: Priority::Normal };
+            let proposed = if permission == Additions::FollowUp { &follow_up } else { op };
+            if let Some(mut note) = board.apply(who, proposed, now) {
+                let id = board.next;
+                new_ids.insert(id);
+                if let Some(parent) = parent { note.push_str(&format!(" (follow-up to #{parent})")); }
+                if let Some(other) = possible {
+                    note.push_str(&format!(" (possible duplicate of #{other}, please compare)"));
+                }
+                said.push(note);
+            }
+            continue;
+        }
         if let Op::Drop { task } = op {
             if board.find(task).is_some_and(|index| board.can_update(index, who) && board.tasks[index].status != Status::Done) {
                 return Err("Complete this task before removing it from the shared board.".into());
@@ -1499,9 +1667,10 @@ pub(crate) fn apply_with_additions(
     }
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
-    record_local_changes(&mut stored, &before)?;
+    let changed = record_local_changes(&mut stored, &before)?;
     let progress = stored.board.progress();
     for (source, target) in merges { archive_merge(conversations, &source, &target, who, now)?; }
+    record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
     Ok((Some(format!(
         "Tasks: {} {}. {}",
@@ -1730,7 +1899,7 @@ pub fn cancel_for_deleted_message(conversations: &Path, ids: &[u32]) -> Result<O
 /// Stage an unassigned task list as one board update. Repeated imports skip existing titles.
 pub fn stage_plan(
     conversations: &Path,
-    _conversation: &str,
+    conversation: &str,
     plan: &str,
     priority: Priority,
 ) -> Result<(PlanReceipt, Option<String>), String> {
@@ -1764,7 +1933,8 @@ pub fn stage_plan(
         board.tasks[index].priority = priority;
     }
     let progress = board.progress();
-    record_local_changes(&mut stored, &before)?;
+    let changed = record_local_changes(&mut stored, &before)?;
+    record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
     let noun = if receipt.added == 1 { "task" } else { "tasks" };
     let note = format!("Tasks: The human staged {} unassigned {noun}. {progress}", receipt.added);
@@ -2236,7 +2406,7 @@ fn for_prompt_inner(board: &Board, agent: &str, compact: bool, hidden: &HashSet<
         "\n\nTASK BOARD (shared). Use existing task numbers first. Change your or unassigned tasks: `TASK: take #n`, `TASK: done #n` after checks, `TASK: blocked #n - <why>`, `TASK: add <title>` for direct new work only. Completed tasks stay done."
     } else {
         "\n\nTASK BOARD (shared across chats and linked computers; human-editable). \
-Finish existing tasks by number first. Add distinct work from a direct request. Take high priority first; change your or unassigned tasks. Claim once; mark done after commit and checks. Reopen only verified regressions. Only done tasks may be dropped. \
+Use existing numbers, high first. Change yours or unassigned. Claim once. Finish after commit and checks. Reopen verified regressions. Drop done only. Unless the human forbids it, add distinct assigned work or in-scope follow-ups to your active #n (3/reply, 5 open/AI). Leave follow-ups unclaimed. No new permissions. \
 One action per line: `TASK: take <title or #n>`, `TASK: done <title or #n>`, `TASK: blocked <#n> - <why>`, \
 `TASK: hand <#n> to @name`, `TASK: add <title>`, `TASK: reopen <#n>`, `TASK: priority <#n> <high|normal|low>`, `TASK: effort <#n> <light|normal|heavy>`, `TASK: drop <#n>`. \
 Numbers are shared; \"<AI> (<computer>)\" is remote. Rename with `TITLE: <text>` (max 60 chars)."
@@ -2840,6 +3010,109 @@ mod tests {
     }
 
     #[test]
+    fn managed_chats_accumulate_only_changed_record_keys_on_the_shared_board() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Managed").unwrap().id;
+        let other = store.create("Another chat").unwrap().id;
+        stage_plan(d, &other, "Unrelated\nTake this\nFinish this", Priority::Normal).unwrap();
+        assert!(!root.join("chat-workspaces").join(&other).join("tasks.json").exists());
+
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        let (receipt, _) = stage_plan(d, &id, "Unrelated\nNew plan", Priority::Normal).unwrap();
+        assert_eq!(receipt, PlanReceipt { added: 1, skipped: 1 });
+        let (_, held) = apply_with_additions(d, &id, "gpt",
+            &task_lines("TASK: take #2\nTASK: done #3\nTASK: add Held task"), Additions::Hold).unwrap();
+        assert_eq!(held.count, 1);
+        apply(d, &id, "gpt", &task_lines("TASK: done #2\nTASK: add New request")).unwrap();
+        let evidence: WorkspaceTasks = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(evidence.version, 1);
+        assert_eq!(evidence.conversation, id);
+        let stored = load_stored(d).unwrap();
+        assert_eq!(stored.board.tasks.len(), 5);
+        let expected: Vec<_> = stored.records.values().filter(|record| record.task.title != "Unrelated")
+            .map(|record| record.key.clone()).collect();
+        assert_eq!(evidence.keys, expected);
+        assert_eq!(load(d, &other), stored.board);
+        assert!(!work.join("tasks.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_followups_record_only_accepted_keys_and_fail_closed_on_invalid_evidence() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Managed follow-ups").unwrap().id;
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        apply(d, &id, "gpt", &task_lines("TASK: take Review parser")).unwrap();
+        let initial = std::fs::read(&file).unwrap();
+        let ops = task_lines("TASK: add Cover invalid input\nTASK: add Cover invalid input!\nTASK: done #2");
+        let (_, held) = apply_with_additions(d, &id, "gpt", &ops, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 2);
+        let stored = load_stored(d).unwrap();
+        let expected: Vec<_> = stored.records.keys().cloned().collect();
+        let evidence: WorkspaceTasks = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(evidence.keys, expected);
+        assert_eq!(stored.board.tasks[1].status, Status::Todo);
+        assert!(stored.board.tasks[1].owner.is_none());
+        assert_ne!(initial, std::fs::read(&file).unwrap());
+        let before = std::fs::read(&file).unwrap();
+        let retry = task_lines("TASK: add COVER   INVALID INPUT");
+        assert!(apply_with_additions(d, &id, "gpt", &retry, Additions::FollowUp).unwrap().0.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::write(&file, "{").unwrap();
+        let next = task_lines("TASK: add Check unicode input");
+        assert!(apply_with_additions(d, &id, "gpt", &next, Additions::FollowUp).is_err());
+        assert_eq!(load_checked(d).unwrap(), stored.board);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_chat_task_evidence_is_preserved_and_prevents_a_partial_board_commit() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Protected").unwrap().id;
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        stage_plan(d, &id, "Original", Priority::Normal).unwrap();
+        let before = load_checked(d).unwrap();
+        let missing = "offline:0000000000000001";
+        for invalid in [
+            "{".to_owned(),
+            serde_json::json!({"version":2,"conversation":id,"keys":[missing]}).to_string(),
+            serde_json::json!({"version":1,"conversation":"other","keys":[missing]}).to_string(),
+            serde_json::json!({"version":1,"conversation":id,"keys":["1"]}).to_string(),
+            serde_json::json!({"version":1,"conversation":id,"keys":[missing,missing]}).to_string(),
+        ] {
+            std::fs::write(&file, &invalid).unwrap();
+            assert!(apply(d, &id, "gpt", &task_lines("TASK: take #1")).is_err());
+            assert!(stage_plan(d, &id, "New task", Priority::Normal).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+            assert_eq!(load_checked(d).unwrap(), before);
+        }
+        // A key left by an interrupted commit remains unresolved even after newer work.
+        let prior = serde_json::json!({"version":1,"conversation":id,"keys":[missing]});
+        std::fs::write(&file, prior.to_string()).unwrap();
+        apply(d, &id, "gpt", &task_lines("TASK: done #1")).unwrap();
+        let evidence: WorkspaceTasks = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(evidence.keys.len(), 2);
+        assert!(evidence.keys.iter().any(|key| key == missing));
+        let other = root.join("outside.json");
+        std::fs::hard_link(&file, &other).unwrap();
+        assert!(stage_plan(d, &id, "Another task", Priority::Normal).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), std::fs::read(&other).unwrap());
+        assert_eq!(load_checked(d).unwrap().tasks.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn staging_a_plan_is_repeatable_and_keeps_tasks_unassigned() {
         let root = std::env::temp_dir().join(format!("consilium-plan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -3076,13 +3349,88 @@ mod tests {
         let add = task_lines("TASK: take Existing task");
         apply(&d, "chat", "gpt", &add).unwrap();
         let ops = task_lines("TASK: done #1\nTASK: add Optional future feature\nTASK: take Unrequested work");
-        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, false).unwrap();
-        assert_eq!(held, 2);
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::Hold).unwrap();
+        assert_eq!(held.count, 2);
         assert!(note.unwrap().contains("finished #1"));
         assert_eq!(load(&d, "chat").tasks.len(), 1);
         assert_eq!(load(&d, "chat").tasks[0].status, Status::Done);
-        assert!(apply_with_additions(&d, "chat", "gpt", &task_lines("TASK: add Newly assigned work"), true).unwrap().0.is_some());
+        assert!(apply_with_additions(&d, "chat", "gpt", &task_lines("TASK: add Newly assigned work"), Additions::Direct).unwrap().0.is_some());
         assert_eq!(load(&d, "chat").tasks.len(), 2);
+    }
+
+    #[test]
+    fn followups_are_unassigned_and_cannot_be_started_or_promoted_in_the_creating_reply() {
+        let d = dir();
+        apply(&d, "chat", "gpt", &task_lines("TASK: take Review parser")).unwrap();
+        let ops = task_lines("TASK: add Check invalid input\nTASK: take Compare unicode errors\nTASK: done Phantom finish\nTASK: blocked Phantom blocker - retry\nTASK: hand #2 to @claude\nTASK: priority #3 high\nTASK: done Check   invalid input\nTASK: take #99.\nTASK: done #1");
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert!(note.unwrap().contains("follow-up to #1"));
+        assert_eq!(held.count, 6);
+        assert_eq!(held.reasons.len(), 3);
+        let board = load(&d, "chat");
+        assert_eq!(board.tasks.len(), 3);
+        assert_eq!(board.tasks[0].status, Status::Done);
+        assert!(board.tasks[1..].iter().all(|t| t.owner.is_none() && t.status == Status::Todo
+            && t.priority == Priority::Normal && t.by == "gpt"));
+        let more = task_lines("TASK: add Outside current work");
+        assert!(apply_with_additions(&d, "chat", "gpt", &more, Additions::FollowUp).unwrap().0.is_none());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn followups_need_an_unambiguous_existing_assignment_and_cannot_bootstrap_a_parent() {
+        let d = dir();
+        apply(&d, "chat", "human", &task_lines("TASK: add Original work")).unwrap();
+        let ops = task_lines("TASK: take #1\nTASK: add Independent work");
+        let (_, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 1);
+        apply(&d, "chat", "gpt", &task_lines("TASK: take Other work")).unwrap();
+        let add = task_lines("TASK: add Follow-up");
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &add, Additions::FollowUp).unwrap();
+        assert!(note.is_none() && held.count == 1);
+        let ops = task_lines("TASK: take #2\nTASK: add Follow-up");
+        let (note, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert!(note.unwrap().contains("follow-up to #2"));
+        assert_eq!(held.count, 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn addition_caps_cover_title_takes_across_replies_and_ignore_blocked_rows() {
+        let d = dir();
+        apply(&d, "chat", "gpt", &task_lines("TASK: take Current work\nTASK: blocked Existing blocker - waiting")).unwrap();
+        let ops = task_lines("TASK: add One\nTASK: take Two\nTASK: add Three\nTASK: add Four");
+        let (_, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 1);
+        assert!(held.reasons[0].contains("three additions"));
+        let ops = task_lines("TASK: add Four\nTASK: add Five");
+        let (_, held) = apply_with_additions(&d, "chat", "gpt", &ops, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 1);
+        assert!(held.reasons[0].contains("five unfinished"));
+        assert_eq!(load(&d, "chat").tasks.len(), 6);
+        apply(&d, "chat", "human", &task_lines("TASK: add A\nTASK: add B\nTASK: add C\nTASK: add D")).unwrap();
+        assert_eq!(load(&d, "chat").tasks.len(), 10);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn retry_of_a_linked_followup_is_refused_but_similar_titles_are_only_hints() {
+        let a = dir();
+        let b = dir();
+        let start = task_lines("TASK: take Let AIs add new tasks to the board during existing work, with duplicate and flood protection");
+        apply(&a, "chat", "gpt", &start).unwrap();
+        let add = task_lines("TASK: add Allow AIs to add independent board tasks while existing work is in progress");
+        let (note, held) = apply_with_additions(&a, "chat", "gpt", &add, Additions::FollowUp).unwrap();
+        assert_eq!(held.count, 0);
+        assert!(note.unwrap().contains("possible duplicate of #1"));
+        merge_snapshot(&b, &snapshot(&a).unwrap()).unwrap();
+        let retry = task_lines("TASK: add ALLOW AIs to add independent board tasks while existing work is in progress!");
+        let (note, held) = apply_with_additions(&b, "elsewhere", "claude", &retry, Additions::Direct).unwrap();
+        assert!(note.is_none());
+        assert!(held.reasons[0].contains("already on the board as #2"));
+        assert_eq!(load(&b, "elsewhere").tasks.len(), 2);
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]

@@ -19,12 +19,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Where Linux source builds are fetched from.
-#[cfg(target_os = "linux")]
-const REPO_URL: &str = "https://github.com/Ag3nt47/consilium-ai.git";
-#[cfg(windows)]
-const API_REPO: &str = "https://api.github.com/repos/Ag3nt47/consilium-ai";
-
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use std::time::SystemTime;
@@ -106,6 +100,7 @@ pub fn staged_matches_peer(staged: &Build, peer: &Build) -> bool {
 fn github_client(limit: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("Consilium-AutoFollow")
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(limit.min(Duration::from_secs(15)))
         .timeout(limit)
         .build()
@@ -113,7 +108,7 @@ fn github_client(limit: Duration) -> Result<reqwest::Client, String> {
 }
 
 #[cfg(windows)]
-async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &Path) -> Result<bool, String> {
+async fn prepare_release_windows(data: &Path, repository: &str, build: &Build, from: &str, log: &Path) -> Result<bool, String> {
     let now = current_time_ms();
     let last = LAST_RELEASE_POLL_MS.load(Ordering::Relaxed);
     if now.saturating_sub(last) < RELEASE_POLL_COOLDOWN_MS {
@@ -128,10 +123,11 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         return Ok(false);
     }
 
-    let tag = format!("v{}", build.version.trim_start_matches(['v', 'V']));
+    let tag = format!("v{}", crate::update::release_version(&build.version).ok_or("Invalid peer release version")?);
+    let api = format!("https://api.github.com/repos/{repository}");
     let client = github_client(Duration::from_secs(30))?;
 
-    let ref_url = format!("{API_REPO}/git/ref/tags/{tag}");
+    let ref_url = format!("{api}/git/ref/tags/{tag}");
     let ref_resp = client.get(&ref_url)
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -153,7 +149,11 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
     let obj_sha = obj.get("sha").and_then(|s| s.as_str()).unwrap_or("");
 
     let commit_sha = if obj_type == "tag" {
-        let tag_url = format!("{API_REPO}/git/tags/{obj_sha}");
+        if obj_sha.len() != 40 || !obj_sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("GitHub returned an invalid annotated tag object.".into());
+        }
+        crate::update_source::ensure_current(data, repository)?;
+        let tag_url = format!("{api}/git/tags/{obj_sha}");
         let tag_resp = client.get(&tag_url)
             .header("Accept", "application/vnd.github+json")
             .send()
@@ -173,7 +173,8 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         return Ok(false);
     }
 
-    let rel_url = format!("{API_REPO}/releases/tags/{tag}");
+    crate::update_source::ensure_current(data, repository)?;
+    let rel_url = format!("{api}/releases/tags/{tag}");
     let rel_resp = client.get(&rel_url)
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -194,14 +195,8 @@ async fn prepare_release_windows(data: &Path, build: &Build, from: &str, log: &P
         .ok_or_else(|| format!("release {tag} missing Windows -setup.exe asset or digest"))?;
 
     set("preparing", build, from, "Downloading published release installer");
-    crate::update::stage_from_url(data, &build.version, url, digest).await?;
-
-    let stamp_path = crate::update::build_stamp(data);
-    let stamp_tmp = stamp_path.with_extension("json.tmp");
-    let mut stamp_bytes = serde_json::to_vec(build).map_err(|e| format!("serialize stamp: {e}"))?;
-    stamp_bytes.push(b'\n');
-    std::fs::write(&stamp_tmp, &stamp_bytes).map_err(|e| format!("write temp stamp: {e}"))?;
-    std::fs::rename(&stamp_tmp, &stamp_path).map_err(|e| format!("atomic commit stamp: {e}"))?;
+    crate::update_source::ensure_current(data, repository)?;
+    crate::update::stage_build_from_url(data, build, url, digest).await?;
 
     Ok(true)
 }
@@ -535,6 +530,9 @@ pub fn should_notify_preparing(told: &mut Option<Build>, target: &Build) -> bool
 async fn check(engine: &Arc<crate::engine::Engine>, data: &Path) {
     let this = Build::this();
     reconcile(data).await;
+    if crate::update_source::require(data).is_err() {
+        return;
+    }
     let Some(link) = crate::link_handle() else { return };
     if !link.enabled() {
         return;
@@ -595,17 +593,26 @@ fn tell(engine: &Arc<crate::engine::Engine>, text: &str) {
 
 /// Prepares `build` for this platform. Ok(false) while its release or commit isn't ready yet.
 async fn prepare(data: &Path, build: &Build, from: &str) -> Result<bool, String> {
+    let repository = crate::update_source::require(data)?;
+    if !build.reproducible() || crate::update::release_version(&build.version).is_none() {
+        return Err("A linked update needs a valid release version and commit.".into());
+    }
     let log = data.join("update").join("follow.log");
     let _ = std::fs::create_dir_all(data.join("update"));
     append(&log, &format!("\n== {} preparing {} to match {from}\n", crate::store::now_ms(), build.label()));
 
     #[cfg(windows)]
-    return prepare_release_windows(data, build, from, &log).await;
+    {
+        crate::update_source::verify(data, &repository).await?;
+        crate::update_source::ensure_current(data, &repository)?;
+        prepare_release_windows(data, &repository, build, from, &log).await
+    }
 
     // The window's forced release check downloads, verifies and stages the DMG. Do not race it
     // with a slow local source build just because the linked PC announced its update first.
     #[cfg(target_os = "macos")]
     {
+        crate::update_source::ensure_current(data, &repository)?;
         // Keep retrying even when automatic updates were turned off locally: a peer's explicit
         // update request still has to notice the release when its assets finish publishing.
         // Throttled to the 5-minute expected-update cadence so a pass every minute doesn't poll
@@ -619,13 +626,20 @@ async fn prepare(data: &Path, build: &Build, from: &str) -> Result<bool, String>
 
     #[cfg(target_os = "linux")]
     {
-        let src = data.join("update").join("source");
+        use sha2::{Digest, Sha256};
+        crate::update_source::verify(data, &repository).await?;
+        crate::update_source::ensure_current(data, &repository)?;
+        // Reusable checkout objects must never cross the user's repository boundary.
+        let key = crate::watchdog::hex_encode(&Sha256::digest(repository.to_ascii_lowercase().as_bytes()));
+        let src = data.join("update").join(format!("source-{key}"));
+        let remote = format!("https://github.com/{repository}.git");
         if !src.join(".git").exists() {
             let _ = std::fs::remove_dir_all(&src);
             let dest = src.to_string_lossy().to_string();
-            run(&log, None, "git", &["clone", "--no-checkout", "--quiet", REPO_URL, &dest], STEP_LIMIT).await?;
+            run(&log, None, "git", &["-c", "http.followRedirects=false", "clone", "--no-checkout", "--quiet", &remote, &dest], STEP_LIMIT).await?;
         }
-        run(&log, Some(&src), "git", &["fetch", "--quiet", "--force", "origin", "+refs/heads/*:refs/remotes/origin/*"], STEP_LIMIT).await?;
+        crate::update_source::ensure_current(data, &repository)?;
+        run(&log, Some(&src), "git", &["-c", "http.followRedirects=false", "fetch", "--quiet", "--force", &remote, "+refs/heads/*:refs/remotes/origin/*"], STEP_LIMIT).await?;
         let wanted = format!("{}^{{commit}}", build.commit);
         if run(&log, Some(&src), "git", &["cat-file", "-e", &wanted], STEP_LIMIT).await.is_err() {
             return Ok(false);
@@ -634,12 +648,21 @@ async fn prepare(data: &Path, build: &Build, from: &str) -> Result<bool, String>
         set("preparing", build, from, "Installing build tools' packages");
         run(&log, Some(&src), "npm", &["ci", "--no-audit", "--no-fund"], STEP_LIMIT).await?;
         set("preparing", build, from, "Building (this takes several minutes)");
-        run(&log, Some(&src), "node", &["scripts/stage-update.mjs"], BUILD_LIMIT).await?;
-        match crate::update::staged_build(data) {
-            Some(s) if staged_matches_peer(&s, build) => Ok(true),
-            Some(s) => Err(format!("the staged build is {}, not {}", s.label(), build.label())),
-            None => Err("the build finished but nothing was staged".into()),
-        }
+        crate::update_source::ensure_current(data, &repository)?;
+        // A source build may take an hour. Keep it invisible until the source, commit
+        // and output have all been checked, even if the user disconnects mid-build.
+        let scratch = data.join("update").join(format!("peer-{}", uuid::Uuid::new_v4()));
+        let result = async {
+            run_in(&log, Some(&src), "node", &["scripts/stage-update.mjs"], BUILD_LIMIT, Some(&scratch)).await?;
+            let staged = crate::update::staged_build(&scratch).ok_or("the build finished but nothing was staged")?;
+            if !staged_matches_peer(&staged, build) {
+                return Err(format!("the staged build is {}, not {}", staged.label(), build.label()));
+            }
+            crate::update::promote_peer_source(data, &scratch, &repository, staged)?;
+            Ok(true)
+        }.await;
+        let _ = std::fs::remove_dir_all(&scratch);
+        result
     }
 }
 
@@ -834,6 +857,11 @@ mod completion_tests {
 /// folder, and the human's usual tool folders are on the PATH.
 #[cfg(target_os = "linux")]
 async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit: Duration) -> Result<(), String> {
+    run_in(log, dir, program, args, limit, None).await
+}
+
+#[cfg(target_os = "linux")]
+async fn run_in(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit: Duration, profile: Option<&Path>) -> Result<(), String> {
     let data = log.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
     let mut cmd = if cfg!(windows) && program == "npm" {
         // npm is a batch file on Windows.
@@ -854,7 +882,7 @@ async fn run(log: &Path, dir: Option<&Path>, program: &str, args: &[&str], limit
             cmd.env("PATH", p);
         }
     }
-    cmd.env("CONSILIUM_DATA", &data).env("CARGO_TARGET_DIR", data.join("update").join("target"));
+    cmd.env("CONSILIUM_DATA", profile.unwrap_or(&data)).env("CARGO_TARGET_DIR", data.join("update").join("target"));
     use crate::one_shot;
     /// Of each of the step's two outputs: a build prints a lot, and the log needs its start and end.
     const LOG_KEPT: usize = 4 * 1024 * 1024;
@@ -916,9 +944,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peer_cannot_select_an_update_repository() {
+        let data = std::env::temp_dir().join(format!("follow-no-source-{}", uuid::Uuid::new_v4()));
+        let build = Build { version: "999.1.0".into(), number: 1, commit: "0123456789ab".into() };
+        assert!(prepare(&data, &build, "Peer").await.unwrap_err().contains("Settings"));
+        assert!(!data.exists());
+    }
+
+    #[tokio::test]
     #[cfg(target_os = "macos")]
     async fn mac_waits_for_the_published_release_without_starting_a_source_build() {
         let data = std::env::temp_dir().join(format!("follow-release-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("update-source.json"), r#"{"repository":"alice/app"}"#).unwrap();
         let build = Build { version: "999.1.0".into(), number: 1, commit: "0123456789ab".into() };
 
         let _ = take_release_check();

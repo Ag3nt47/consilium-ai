@@ -12,13 +12,8 @@ await mkdir(review,{recursive:true});
 const output = await mkdtemp(join(review, "browser-evidence-"));
 const profile = await mkdtemp(join(output, "profile-"));
 const { createServer } = await import(pathToFileURL(join(repo, "node_modules/vite/dist/node/index.js")));
-const mockReleaseRuns = `<script>
-const fetchPage = window.fetch.bind(window);
-window.fetch = (url, options) => typeof url === "string" &&
-  url.startsWith("https://api.github.com/repos/Ag3nt47/consilium-ai/actions/workflows/release.yml/runs?")
-    ? Promise.resolve(Response.json({workflow_runs:[]}))
-    : fetchPage(url, options);
-</script>`;
+// No source is configured in demo mode. Any release request is a privacy regression.
+const mockReleaseRuns = "";
 
 const fixturePath = "/__council050_review__.html";
 const fixture = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>
@@ -44,6 +39,13 @@ const agents = ids.map((id, index) => ({...sample, id, name:names[index], compan
   } : {remaining_percent:74, windows}
 }));
 window.fixture = {count, ids, settings:[], commands:[], on:false, failEnable:false, forecastCalls:0};
+if (new URLSearchParams(location.search).has("linked")) {
+  window.fixture.switches = [];
+  demoApi.linkedAiSwitches = async () => ids.map((agent, index) => ({
+    node:"demo-node-win", agent, on:true, applied:index === 1 ? null : true, needs_new_request:false,
+  }));
+  demoApi.setLinkedAiOn = async (_chat, node, agent, on) => window.fixture.switches.push({node, agent, on});
+}
 demoApi.agents = async () => agents;
 demoApi.listModels = async (id) => id === "gpt"
   ? [{id:"gpt-6.3-astra",name:"GPT-6.3 Astra"},{id:"gpt-6.2-sol",name:"GPT-6.2 Sol"}]
@@ -145,6 +147,7 @@ mockIPC(async (command, args) => {
     case "missions": return demoApi.missions(args.id);
     case "chat_stop_state": return demoApi.stopState(args.id);
     case "tasks_get": return {tasks:[], next:1};
+    case "archived_models":
     case "running_commands":
     case "project_versions":
     case "ci_status":
@@ -303,9 +306,9 @@ async function key(key, windowsVirtualKeyCode, text) {
   await page.call("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...event, text });
   await page.call("Input.dispatchKeyEvent", { type: "keyUp", ...event });
 }
-async function navigate(width,height,count,autoContinue=true) {
+async function navigate(width,height,count,autoContinue=true,linked=false) {
   await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
-  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}`});
+  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}${linked?"&linked":""}`});
   await until(`window.fixture?.forecastCalls > 0 && document.querySelectorAll('.agent-list .agent').length === ${count} && document.querySelector('.autorun-off') && document.querySelectorAll('.agent-gpt .usage-row').length === 4`);
   await evaluate("document.fonts.ready");
   await delay(180);
@@ -347,7 +350,7 @@ try {
 
   await check("low-memory approval stays inside Add AI and restores power-button focus", async () => {
     await page.call("Page.navigate", {url:origin + localPowerFixturePath});
-    const add = '[aria-label="Add an AI or device"]';
+    const add = '[aria-label="Add an AI, device or harness"]';
     const button = '[aria-label="Turn On Fixture model"]';
     const poweredOn = '[aria-label="Turn Off Fixture model"]';
     const warning = "[role=alertdialog]";
@@ -719,6 +722,103 @@ try {
     assert.equal(metrics.pressed,"true");assert.equal(metrics.on,true);assert.deepEqual(metrics.commands,[]);
     await capture("autorun-auto-approve-paused");return metrics;
   });
+  await check("fresh-profile-update-button-opens-an-empty-repository-dialog", async () => {
+    await navigate(1000,700,4);
+    await click(".update-control");
+    await until("document.querySelector('.update-repository[open] input')");
+    const dialog = await evaluate(`(() => {
+      const form = document.querySelector('.update-repository[open]');
+      return { value:form.querySelector('input').value, text:form.textContent,
+        disabled:form.querySelector('[type=submit]').disabled, links:form.querySelectorAll('a').length };
+    })()`);
+    assert.equal(dialog.value, "");
+    assert.equal(dialog.disabled, true);
+    assert.equal(dialog.links, 0);
+    assert.match(dialog.text, /repository you own/);
+    await capture("empty-update-repository");
+    await key("Escape", 27);
+    await until("!document.querySelector('.update-repository[open]')");
+  });
+  await check("council-keeps-manual-scroll-while-hovered", async () => {
+    await navigate(1000, 700, 6);
+    const top = "document.querySelector('.agent-list').scrollTop";
+    const over = "document.querySelector('.agents').matches(':hover')";
+    await until("document.querySelector('.agent-list').scrollHeight > document.querySelector('.agent-list').clientHeight + 80");
+    const point = await center(".agent-list");
+    await move(point);
+    await until(over);
+    await page.call("Input.dispatchMouseEvent", { type: "mouseWheel", ...point, deltaX: 0, deltaY: 160 });
+    await until(top + " > 40");
+    await delay(250);
+    const manual = await evaluate(top);
+    // Moving from the cards to the Council header is still inside the box.
+    await move(await center(".agents > .section-label"));
+    await until(over);
+    await delay(4300);
+    const held = await evaluate(top);
+    assert.ok(Math.abs(held - manual) <= 1, "the old idle timeout must not recenter under a stationary pointer");
+    await move({ x: 840, y: 200 });
+    await until("!" + over);
+    await until(top + " < 2");
+    return { manual, held, resumed: await evaluate(top) };
+  });
+  await check("linked-council-hover-pin-and-escape", async () => {
+    await navigate(1100, 760, 6, true, true);
+    const toggle = ".linked-council-toggle";
+    const expanded = "document.querySelector('.linked-council-toggle').getAttribute('aria-expanded')";
+    const shown = "document.querySelector('.linked-council-panel').checkVisibility()";
+    const away = { x: 880, y: 200 };
+    await until("document.querySelectorAll('.linked-council-row').length === 6");
+    assert.equal(await evaluate(shown), false);
+    const point = await center(toggle);
+    await move(point);
+    await until(shown);
+    assert.deepEqual(await center(toggle), point, "preview must not move the trigger");
+    await move(await center(".linked-council-row:first-child button"));
+    assert.equal(await evaluate(shown), true);
+    await move(away);
+    await until(expanded + " === 'false'");
+    await move(point);
+    await mouseClick(point);
+    await move(away);
+    await until("document.querySelector('.linked-council-toggle[aria-pressed=true]')");
+    assert.equal(await evaluate(shown), true);
+    await capture("linked-council-pinned");
+    await mouseClick(await center(toggle));
+    await until("!" + shown);
+    await key("Enter", 13, "\r");
+    await until(shown);
+    assert.deepEqual(await evaluate("window.fixture.switches"), []);
+    await click(".linked-council-row:nth-child(2) button");
+    await until("window.fixture.switches.length === 1");
+    assert.deepEqual(await evaluate("window.fixture.switches"), [{node:"demo-node-win", agent:"claude", on:true}]);
+    await evaluate("document.querySelector('.linked-council-row button').focus()");
+    await key("Escape", 27);
+    await until("!" + shown);
+    assert.equal(await evaluate("document.activeElement.matches('.linked-council-toggle')"), true);
+    return { agents:6, switches:1 };
+  });
+  for (const kind of ["red-team", "blue-team", "harness-list"]) {
+    await check(kind + "-hover-and-pin", async () => {
+      const toggle = "." + kind + "-toggle";
+      const shown = "document.querySelector('." + kind + "-panel').checkVisibility()";
+      const away = { x: 880, y: 200 };
+      await move(away);
+      await evaluate("document.querySelector('" + toggle + "').scrollIntoView({block:'nearest'})");
+      await until("!" + shown);
+      await move(await center(toggle));
+      await until(shown);
+      await move(away);
+      await until("!" + shown);
+      await mouseClick(await center(toggle));
+      await move(away);
+      await until("document.querySelector('" + toggle + "[aria-pressed=true]')");
+      assert.equal(await evaluate(shown), true);
+      await capture(kind + "-pinned");
+      await mouseClick(await center(toggle));
+      await until("!" + shown);
+    });
+  }
   assert.deepEqual(runtimeErrors,[],"no browser runtime exceptions");
   assert.deepEqual(externalRequests,[],"demo stays local; no external page requests");
 } catch(error) {

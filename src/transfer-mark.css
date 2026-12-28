@@ -1,0 +1,14 @@
+.transfer-mark {
+  display: inline-flex; width: 15px; height: 15px; margin-inline-start: 4px; vertical-align: -3px;
+  flex: none; color: var(--accent);
+}
+.transfer-mark svg { width: 100%; height: 100%; }
+.transfer-mark[data-transfer="downloading"] { color: #33f58a; filter: drop-shadow(0 0 3px #08d960b3); }
+.transfer-mark[data-transfer="failed"] { color: #ff475c; filter: drop-shadow(0 0 2px #ff334866); }
+.transfer-mark:is([data-transfer="ready"],[data-transfer="installed"]) { color: var(--green, #29c67c); }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-effects="off"]) .transfer-mark:is([data-transfer="checking"],[data-transfer="installing"]) svg {
+    animation: transfer-spin 1.4s linear infinite;
+  }
+}
+@keyframes transfer-spin { to { transform: rotate(360deg); } }

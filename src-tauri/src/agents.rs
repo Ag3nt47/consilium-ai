@@ -1181,10 +1181,10 @@ pub fn plan_with_files(
                 // Windows and macOS. Explicit allow rules (below) run them, so the flag isn't used.
                 Access::Unrestricted => {}
             }
-            // Print mode can't ask, so Antigravity denies any file outside the workspace that
-            // needs a permission ("denied_actions: ReadFile"). Grant reading (and, at Unrestricted,
-            // writing) for this run only; `--settings` is never saved to the user's settings.json.
-            if let Some(rules) = antigravity_allow_rules(access) {
+            // The allow rules also apply outside the working directory. Only an explicitly
+            // configured project gets them. An automatic folder uses plan/accept-edits with
+            // Antigravity's normal workspace boundary and the conversation's attachment dirs.
+            if let Some(rules) = antigravity_allow_rules(access).filter(|_| !files.automatic_workspace) {
                 push("--settings");
                 push(&serde_json::json!({ "permissions": { "allow": rules } }).to_string());
             }
@@ -1502,7 +1502,7 @@ pub async fn prewarm_antigravity(agent: &Agent, access: Access, workspace: &Path
         return;
     }
     let Some(path) = find(Kind::Antigravity) else { return };
-    let files = crate::attach::Files { dir: None, extra_dirs: Vec::new(), images: Vec::new() };
+    let files = crate::attach::Files::default();
     let plan = with_model(plan_with_files(Kind::Antigravity, access, workspace, &workspace.join("reply.txt"), "", "", &files), Kind::Antigravity, model);
     prepare_spare(&path, workspace, &plan.args);
 }
@@ -2009,7 +2009,7 @@ async fn execute(
         // word for word, so a usage limit is still recognised; otherwise say so in a line, never
         // the raw stream (its first line alone lists every tool and runs to kilobytes).
         if let Some(e) = claude_stream_error(&stdout) {
-            return Err(e);
+            return Err(claude_failure(e));
         }
         let code = status
             .as_ref()
@@ -2110,6 +2110,31 @@ const CODEX_POLICY_BLOCK: &str = "Codex policy block: ";
 
 pub(crate) fn is_codex_policy_block(error: &str) -> bool {
     error.starts_with(CODEX_POLICY_BLOCK)
+}
+
+const CLAUDE_POLICY_BLOCK: &str = "Claude declined this request under its cyber safety policy.";
+
+pub(crate) fn is_provider_policy_block(agent: &str, error: &str) -> bool {
+    is_codex_policy_block(error) || (agent == "claude" && error.starts_with(CLAUDE_POLICY_BLOCK))
+}
+
+/// Classify only a provider error with the complete diagnostic shape. A quoted
+/// category in a successful reply or in a tool failure is not a policy decision.
+fn claude_failure(error: String) -> String {
+    let mut lines = error.lines().map(str::trim).filter(|line| !line.is_empty());
+    let valid = |line: Option<&str>, prefix: &str| {
+        line.and_then(|s| s.strip_prefix(prefix)).is_some_and(|id| {
+            (8..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    };
+    if matches!(lines.next(), Some("Details: `[cyber]`" | "Details: [cyber]"))
+        && valid(lines.next(), "Request ID: req_")
+        && valid(lines.next(), "Message ID: msg_")
+        && lines.next().is_none()
+    {
+        return format!("{CLAUDE_POLICY_BLOCK} Consilium will not retry it or assign a replacement.\n{}", error.trim());
+    }
+    error
 }
 
 /// A message is safe to preserve from a timed-out Codex turn only after Codex marks the whole
@@ -3862,7 +3887,7 @@ fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> 
         return Err(note);
     }
     if result["is_error"].as_bool() == Some(true) {
-        return Err(tail(if text.is_empty() { stderr } else { &text }));
+        return Err(claude_failure(tail(if text.is_empty() { stderr } else { &text })));
     }
     if text.trim().is_empty() && succeeded {
         return Err(CLAUDE_EMPTY_REPLY_ERROR.to_string());
@@ -4016,6 +4041,20 @@ mod plan_tests {
     }
 
     const CLAUDE: &str = r#"{"type":"control_response","response":{"response":{"rate_limits_available":true,"rate_limits":{"limits":[{"kind":"session","percent":22,"scope":null},{"kind":"weekly_all","percent":59,"scope":null},{"kind":"weekly_scoped","percent":100,"is_active":ACTIVE_FABLE,"scope":{"model":{"display_name":"Fable"}}},{"kind":"weekly_scoped","percent":90,"is_active":false,"scope":{"model":{"display_name":"Sonnet"}}}]}}}}"#;
+
+    #[test]
+    fn claude_policy_requires_an_error_and_both_provider_ids() {
+        let detail = "Details: `[cyber]`\n\nRequest ID: req_example01\n\nMessage ID: msg_example02";
+        let result = |failed| serde_json::json!({"type":"result","is_error":failed,"result":detail}).to_string();
+        let blocked = claude_reply(&result(true), "", false, Access::Chat).unwrap_err();
+        assert!(is_provider_policy_block("claude", &blocked));
+        assert!(!is_provider_policy_block("gemini", &blocked));
+        assert!(blocked.ends_with(detail));
+        assert_eq!(claude_reply(&result(false), "", true, Access::Chat).unwrap(), detail);
+        for other in ["Details: [cyber]", "tool error [cyber]", "rate limit", "Claude Code denied a tool call."] {
+            assert_eq!(claude_failure(other.to_string()), other);
+        }
+    }
 
     #[test]
     fn claude_usage_follows_the_model_in_use() {
@@ -4590,7 +4629,7 @@ mod plan_tests {
             let files = crate::attach::Files {
                 dir,
                 extra_dirs: vec![PathBuf::from("recoverable")],
-                images: Vec::new(),
+                ..Default::default()
             };
             let plan = plan_with_files(
                 Kind::ClaudeCode,
@@ -4619,7 +4658,7 @@ mod plan_tests {
         let files = crate::attach::Files {
             dir: Some(PathBuf::from("attachments")),
             extra_dirs: vec![PathBuf::from("recoverable")],
-            images: Vec::new(),
+            ..Default::default()
         };
         let planned = |kind, access| {
             plan_with_files(kind, access, Path::new("workspace"), Path::new("reply"), "SYS", "P", &files)
@@ -4639,6 +4678,24 @@ mod plan_tests {
             let chat = planned(kind, Access::Chat);
             assert!(has(&chat, &[flag, "attachments"]));
             assert!(!has(&chat, &[flag, "recoverable"]));
+        }
+    }
+
+    #[test]
+    fn antigravity_automatic_folders_keep_workspace_modes_without_outside_path_grants() {
+        for (access, mode) in [(Access::Chat, "plan"), (Access::Read, "plan"), (Access::Edit, "accept-edits")] {
+            for attached in [false, true] {
+                let files = crate::attach::Files {
+                    automatic_workspace: true,
+                    dir: attached.then(|| PathBuf::from("attachments")),
+                    ..Default::default()
+                };
+                let plan = plan_with_files(Kind::Antigravity, access, Path::new("work"), Path::new("reply"), "SYS", "P", &files);
+                let args: Vec<String> = plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+                assert!(has(&args, &["--mode", mode]));
+                assert_eq!(has(&args, &["--add-dir", "attachments"]), attached);
+                assert!(!args.iter().any(|arg| arg == "--settings" || arg.contains("(*)") || arg.contains("skip-permissions")));
+            }
         }
     }
 

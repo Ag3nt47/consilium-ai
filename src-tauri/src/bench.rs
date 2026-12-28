@@ -208,9 +208,14 @@ impl Bench {
     }
 
     pub(crate) fn measured_exhausted(&self, agent: &str, now: u64) -> bool {
+        self.measured_below(agent, 0, now)
+    }
+
+    pub(crate) fn measured_below(&self, agent: &str, threshold: u8, now: u64) -> bool {
         if agent == "gemini" && self.gemini_retry_active(now) { return false; }
         self.data.as_ref().is_some_and(|data| {
-            crate::usage::capacity(&crate::usage::load(data), agent, now) == Some(0)
+            crate::usage::capacity(&crate::usage::load(data), agent, now)
+                .is_some_and(|remaining| remaining <= threshold)
         })
     }
 

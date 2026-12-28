@@ -2,6 +2,8 @@
 
 SwitchBlade is built into Consilium for Windows, macOS and Linux. Add or turn on a local model as you normally would. It can be a custom local model. No extra binary, key, subscription, model download or update scheduler is required.
 
+The version beside SwitchBlade comes from the running desktop engine. The **Check for updates** button in its settings checks for a Consilium release. With both automatic checks and automatic installation enabled, the app rechecks at launch, downloads a newer release and waits for active work to finish before restarting. A screen-only refresh leaves the engine version unchanged.
+
 ## Three ways to use it
 
 - Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use SwitchBlade automatically with local AIs**.

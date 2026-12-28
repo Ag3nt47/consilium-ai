@@ -14,10 +14,13 @@ test("Mini Scanner is a first-party Module with a read-only status workflow", ()
   assert.deepEqual(manifest.actions.map(({ id }) => id), ["inspect-status"]);
   assert.match(manifest.actions[0].prompt, /read-only/);
   const capability = JSON.parse(read("../src-tauri/capabilities/default.json"));
-  const release = "https://github.com/Ag3nt47/Angerona-Mini-Scanner/releases/latest";
-  assert.equal(builtinModuleReleaseUrl(manifest.id), release);
+  assert.doesNotMatch(manifest.actions[0].prompt, /github|official releases/i);
+  assert.equal(builtinModuleReleaseUrl(manifest.id, []), null);
+  assert.equal(builtinModuleReleaseUrl(manifest.id, ["Alice/Angerona-Mini-Scanner"]),
+    "https://github.com/Alice/Angerona-Mini-Scanner/releases/latest");
   assert.ok(capability.permissions.some((permission) =>
-    permission.allow?.some(({ url }) => url === release)));
+    permission.allow?.some(({ url }) => url === "https://github.com/*/*/releases*")));
+  assert.doesNotMatch(JSON.stringify(capability), /\/(?:Angerona-Mini-Scanner|Optimus)\/releases/i);
   assert.match(read("../src-tauri/src/module_connectors.rs"), /supported_controls: vec!\["inspect-status"\.into\(\)\]/);
 });
 
@@ -37,8 +40,7 @@ test("the built-in Optimus card uses the existing adapter for read-only status",
   assert.deepEqual(optimus.connector, { adapter: "optimus" });
   assert.deepEqual(optimus.actions.map(({ id }) => id), ["inspect-status"]);
   assert.match(optimus.actions[0].prompt, /read-only/);
-  const release = builtinModuleReleaseUrl(optimus.id);
-  const capability = JSON.parse(read("../src-tauri/capabilities/default.json"));
-  assert.ok(capability.permissions.some((permission) =>
-    permission.allow?.some(({ url }) => url === release)));
+  assert.doesNotMatch(optimus.actions[0].prompt, /github|official releases/i);
+  assert.equal(builtinModuleReleaseUrl(optimus.id, []), null);
+  assert.equal(builtinModuleReleaseUrl(optimus.id, ["Bob/Optimus"]), "https://github.com/Bob/Optimus/releases/latest");
 });

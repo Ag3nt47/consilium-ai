@@ -23,6 +23,8 @@ struct Request {
     previous: Build,
     incoming_digest: String,
     previous_digest: String,
+    #[serde(default)]
+    release: Option<crate::update::release_stage::Receipt>,
 }
 
 fn executable(bundle: &Path) -> PathBuf {
@@ -177,7 +179,7 @@ fn reserve_staged(
     staged: &Path,
     reserved: &Path,
     expected: &Build,
-) -> Result<(), String> {
+) -> Result<Option<crate::update::release_stage::Receipt>, String> {
     let _staging = crate::update::claim_macos_staging(data)?;
     if std::fs::canonicalize(staged).map_err(|e| e.to_string())? != crate::update::staged_app(data)
     {
@@ -191,7 +193,9 @@ fn reserve_staged(
     if reserved.parent() != Some(data.join("update").as_path()) || reserved.exists() {
         return Err("the reservation path is outside this profile or already exists".into());
     }
-    std::fs::rename(staged, reserved).map_err(|e| format!("reserve the staged update: {e}"))
+    let release = crate::update::release_stage::mac(data, expected)?;
+    std::fs::rename(staged, reserved).map_err(|e| format!("reserve the staged update: {e}"))?;
+    Ok(release)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -200,6 +204,7 @@ fn restore_reservation(
     staged: &Path,
     reserved: &Path,
     expected: &Build,
+    release: Option<&crate::update::release_stage::Receipt>,
 ) -> Result<(), String> {
     let _staging = crate::update::claim_macos_staging(data)?;
     if crate::update::macos_staging_incomplete(data) {
@@ -208,7 +213,10 @@ fn restore_reservation(
     if staged.exists() {
         return Ok(()); // A later publication owns its bundle and metadata; retain our snapshot.
     }
-    let stamp = serde_json::to_vec(expected).map_err(|e| e.to_string())?;
+    let stamp = match release {
+        Some(receipt) => receipt.mac_stamp()?,
+        None => serde_json::to_vec(expected).map_err(|e| e.to_string())?,
+    };
     crate::store::write_atomic(&crate::update::build_stamp(data), &stamp)
         .map_err(|e| format!("restore reserved build metadata: {e}"))?;
     std::fs::rename(reserved, staged).map_err(|e| format!("restore reserved staged app: {e}"))
@@ -239,7 +247,7 @@ pub(crate) fn spawn(
         &data,
         &format!("preparing native update {id} for {}", expected.label()),
     );
-    reserve_staged(&data, &staged, &reserved, &expected)?;
+    let release = reserve_staged(&data, &staged, &reserved, &expected)?;
     let prepared = (|| {
         if crate::update::bundle_version(&reserved).as_deref() != Some(expected.version.as_str()) {
             return Err("the staged version changed before its update handoff".to_string());
@@ -260,6 +268,10 @@ pub(crate) fn spawn(
         if !verified.success() {
             return Err("the prepared update did not pass signature verification".into());
         }
+        let incoming_digest = digest(&executable(&incoming))?;
+        if let Some(receipt) = &release {
+            receipt.verify(&data, &expected, "consilium", &incoming_digest)?;
+        }
         let request = Request {
             id,
             target: target.clone(),
@@ -268,7 +280,8 @@ pub(crate) fn spawn(
             backup,
             expected: expected.clone(),
             previous: Build::this(),
-            incoming_digest: digest(&executable(&incoming))?,
+            incoming_digest,
+            release: release.clone(),
             previous_digest: digest(&executable(&target))?,
         };
         crate::unix_handoff::spawn(
@@ -280,7 +293,7 @@ pub(crate) fn spawn(
     })();
     if prepared.is_err() {
         // The GUI remains open if no helper was armed. Preserve a concurrently published stage.
-        if let Err(error) = restore_reservation(&data, &staged, &reserved, &expected) {
+        if let Err(error) = restore_reservation(&data, &staged, &reserved, &expected, release.as_ref()) {
             diagnose(
                 &data,
                 &format!(
@@ -444,6 +457,9 @@ fn validate(data: &Path, request: &Request) -> Result<(), String> {
         || digest(&executable(&request.incoming))? != request.incoming_digest
     {
         return Err("an update executable changed after the handoff was prepared".into());
+    }
+    if let Some(receipt) = &request.release {
+        receipt.verify(data, &request.expected, "consilium", &request.incoming_digest)?;
     }
     if std::fs::canonicalize(&request.incoming).ok().as_ref() != Some(&request.incoming)
         || std::fs::canonicalize(&request.reserved).ok().as_ref() != Some(&request.reserved)
@@ -629,6 +645,7 @@ mod tests {
         let data = std::fs::canonicalize(data).unwrap();
         let request = Request {
             id: id.clone(),
+            release: None,
             target: std::fs::canonicalize(target).unwrap(),
             incoming: std::fs::canonicalize(incoming).unwrap(),
             reserved: std::fs::canonicalize(reserved).unwrap(),
@@ -1006,7 +1023,7 @@ mod tests {
         assert!(staged.exists());
         assert!(!reserved.exists());
         drop(producer);
-        reserve_staged(&data, &staged, &reserved, &expected).unwrap();
+        let _ = reserve_staged(&data, &staged, &reserved, &expected).unwrap();
         assert!(!staged.exists());
         assert_eq!(std::fs::read(executable(&reserved)).unwrap(), b"abc");
         std::fs::remove_dir_all(data).unwrap();
@@ -1022,7 +1039,7 @@ mod tests {
         };
         let staged = publish_fixture(&data, &expected);
         let reserved = data.join("update/owned-reservation.staged");
-        reserve_staged(&data, &staged, &reserved, &expected).unwrap();
+        let _ = reserve_staged(&data, &staged, &reserved, &expected).unwrap();
         // Simulate a separate failed publisher having left metadata while no bundle is offered.
         let later = Build {
             version: "2".into(),
@@ -1034,14 +1051,14 @@ mod tests {
             &serde_json::to_vec(&later).unwrap(),
         )
         .unwrap();
-        restore_reservation(&data, &staged, &reserved, &expected).unwrap();
+        restore_reservation(&data, &staged, &reserved, &expected, None).unwrap();
         assert_eq!(
             crate::update::macos_staged_build_unlocked(&data),
             Some(expected.clone())
         );
-        reserve_staged(&data, &staged, &reserved, &expected).unwrap();
+        let _ = reserve_staged(&data, &staged, &reserved, &expected).unwrap();
         publish_fixture(&data, &later);
-        restore_reservation(&data, &staged, &reserved, &expected).unwrap();
+        restore_reservation(&data, &staged, &reserved, &expected, None).unwrap();
         assert_eq!(
             crate::update::macos_staged_build_unlocked(&data),
             Some(later)

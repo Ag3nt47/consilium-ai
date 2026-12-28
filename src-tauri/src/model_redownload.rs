@@ -7,9 +7,9 @@ use std::time::Duration;
 
 fn eligible(model: &str, receipts: &[Receipt]) -> Result<(), String> {
     model_archive::manifest_path(model)?;
-    if !receipts.iter().any(|receipt| receipt.model == model) {
+    let Some(receipt) = receipts.iter().find(|receipt| receipt.model == model) else {
         return Err("Choose a model from the list of archived models.".into());
-    }
+    };
     // A component that looks like a host must never select a different registry.
     let (namespace, name) = model.split_once('/').unwrap_or(("library", model));
     let lower = name.to_ascii_lowercase();
@@ -19,9 +19,8 @@ fn eligible(model: &str, receipts: &[Receipt]) -> Result<(), String> {
         || base.ends_with("-cloud")
         || tag == "cloud"
         || tag.ends_with("-cloud")
-        || [model, namespace, base, tag]
-            .iter()
-            .any(|name| crate::red_team::catalog_id(name).is_some())
+        || receipt.red_team.is_some()
+        || crate::red_team::private_tag(model).is_some()
     {
         return Err("This tag can only be restored from its archive.".into());
     }
@@ -90,6 +89,7 @@ mod tests {
             model: model.into(),
             bytes: 123,
             folder: String::new(),
+            red_team: None,
         };
         assert!(eligible("demo:7b", &[]).is_err());
         assert!(eligible("demo:7b", &[receipt("demo:3b")]).is_err());
@@ -111,19 +111,19 @@ mod tests {
     }
 
     #[test]
-    fn catalog_entries_are_restore_only_even_under_a_namespace_or_different_tag() {
-        let cards: Vec<serde_json::Value> = serde_json::from_str(include_str!("red_team.json")).unwrap();
-        for card in cards {
-            let id = card["id"].as_str().unwrap();
-            for model in [id.to_owned(), format!("org/{id}:7b"), format!("{id}/demo:latest")] {
-                let receipt = Receipt {
-                    model: model.clone(),
-                    bytes: 123,
-                    folder: String::new(),
-                };
-                assert!(eligible(&model, &[receipt]).is_err());
-            }
+    fn private_models_are_restore_only_even_under_a_namespace_or_different_tag() {
+        let id = "fixture-private-reviewer";
+        for model in [id.to_owned(), format!("org/{id}:7b"), format!("{id}/demo:latest"), format!("demo:{id}")] {
+            let receipt = Receipt {
+                model: model.clone(),
+                bytes: 123,
+                folder: String::new(),
+                red_team: None,
+            };
+            assert!(eligible(&model, &[receipt]).is_err());
         }
+        let private = Receipt { model: "ordinary".into(), bytes: 123, folder: String::new(), red_team: Some("private") };
+        assert!(eligible("ordinary", &[private]).is_err());
     }
 
     #[test]

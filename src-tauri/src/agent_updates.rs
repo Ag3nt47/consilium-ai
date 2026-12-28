@@ -358,7 +358,7 @@ fn client() -> Result<&'static reqwest::Client, String> {
                 .connect_timeout(Duration::from_secs(4))
                 .timeout(Duration::from_secs(10))
                 .user_agent(format!(
-                    "Consilium/{} (+https://github.com/Ag3nt47/consilium-ai)",
+                    "Consilium/{}",
                     env!("CARGO_PKG_VERSION")
                 ))
                 .build()

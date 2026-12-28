@@ -7,6 +7,7 @@ mod app_harness;
 mod approvals;
 mod agent_roster;
 mod agent_updates;
+mod chat_workspace;
 mod cli_updates;
 mod api_stream;
 mod apiagent;
@@ -151,6 +152,7 @@ mod runbooks;
 mod toolbox;
 mod transcription;
 mod update;
+mod update_source;
 mod utf8_pieces;
 mod web_answer;
 #[cfg(unix)]
@@ -943,7 +945,7 @@ fn set_member(state: State<AppState>, agent: String, member: bool) -> Result<(),
     e.config.set_member(&agent, member)?;
     // A new AI: tell the council in the most recently used conversation, and, if no reset
     // forecast is known for it, ask one AI to look for one on the web.
-    if joined {
+    if joined && !red_team::specialist(&agent) {
         if let (Some(a), Some(c)) = (agents::by_id(&agent), e.store.list().into_iter().next()) {
             let text = usage::join_note(&agent, a.name);
             let _ = if usage::forecast_source(&agent).is_some() { e.note(&c.id, &text) } else { e.note_for_council(&c.id, &text) };
@@ -1008,8 +1010,17 @@ fn set_local_ai_preferences(
     state: State<AppState>,
     favorite: Option<String>,
     order: Vec<String>,
+    auto_backup: Option<bool>,
+    min_free_ram_mb: Option<u64>,
+    cloud_below_percent: Option<u8>,
 ) -> Result<config::Council, String> {
-    state.engine.config.set_local_ai_preferences(favorite, order)
+    state.engine.config.set_local_ai_backup_preferences(
+        favorite,
+        order,
+        auto_backup,
+        min_free_ram_mb,
+        cloud_below_percent,
+    )
 }
 
 #[tauri::command]
@@ -1564,6 +1575,18 @@ fn update_download_status() -> update::DownloadStatus {
     update::download_status()
 }
 
+#[tauri::command]
+async fn get_update_repository() -> Result<Option<String>, String> {
+    let data = data_dir().ok_or("can't find Consilium's data folder")?;
+    update_source::verified(&data).await
+}
+
+#[tauri::command]
+async fn set_update_repository(repository: Option<String>) -> Result<Option<String>, String> {
+    let data = data_dir().ok_or("can't find Consilium's data folder")?;
+    update_source::set(&data, repository).await
+}
+
 /// Downloads and stages this platform's release update from GitHub.
 #[tauri::command]
 async fn stage_release_update(version: String, url: String, digest: Option<String>) -> Result<(), String> {
@@ -1574,7 +1597,9 @@ async fn stage_release_update(version: String, url: String, digest: Option<Strin
 #[tauri::command]
 async fn request_draft_installers() -> Result<Option<String>, String> {
     let data = data_dir().ok_or("can't find Consilium's data folder")?;
-    tauri::async_runtime::spawn_blocking(move || ci::request_draft_installers(&data))
+    let repository = update_source::require(&data)?;
+    update_source::verify(&data, &repository).await?;
+    tauri::async_runtime::spawn_blocking(move || ci::request_draft_installers(&data, &repository))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -2036,7 +2061,7 @@ async fn local_power_on(
 /// The local models on this computer whose power Consilium controls.
 fn controlled_local_ais() -> Vec<String> {
     customai::local_power_entries().into_iter()
-        .filter(|entry| red_team::member_id(entry).is_none() && !model_archive::archived_entry(entry))
+        .filter(|entry| !red_team::specialist_entry(entry) && !model_archive::archived_entry(entry))
         .map(|entry| entry.id).filter(|id| localpower::controlled(id)).collect()
 }
 
@@ -2296,6 +2321,14 @@ fn import_ollama_model(model: ollama::OllamaTagModel, base_url: Option<String>) 
 async fn scout_local_models(state: State<'_, AppState>, base_url: Option<String>) -> Result<local_scout::Report, String> {
     let members = state.engine.config.get().members;
     local_scout::scan(base_url.as_deref(), &members).await
+}
+
+#[tauri::command]
+async fn pinned_local_models() -> Result<Vec<local_scout::Pin>, String> {
+    ui_request::blocking(move || {
+        let data = data_dir().ok_or("Local model settings are unavailable")?;
+        local_scout::pins(&data).map_err(|error| error.to_string())
+    }).await
 }
 
 #[tauri::command]
@@ -2671,17 +2704,29 @@ async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, 
     run_claimed_block(&engine, id, index, claim, &cwd, false).await
 }
 
+/// The second value distinguishes Consilium's temporary workspace from an
+/// explicitly selected project. Never replace an unavailable project with another cwd.
+fn working_folder(store: &store::Store, id: &str, default: Option<String>) -> Result<(std::path::PathBuf, bool), String> {
+    if let Some(selected) = store.saved_workspace(id)?.or(default) {
+        let folder = std::path::PathBuf::from(selected);
+        return if folder.is_dir() { Ok((folder, false)) } else { Err("The selected project folder is unavailable.".into()) };
+    }
+    chat_workspace::ensure(store.dir(), id).map(|folder| (folder, true))
+}
+
 fn command_workspace(engine: &Engine, id: &str) -> Result<std::path::PathBuf, String> {
-    engine
-        .store
-        .meta(id)
-        .ok()
-        .and_then(|m| m.workspace)
-        .or_else(|| engine.config.get().default_workspace)
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_dir())
-        .or_else(dirs::home_dir)
-        .ok_or_else(|| "no folder to run the command in".to_string())
+    working_folder(&engine.store, id, engine.config.get().default_workspace).map(|(folder, _)| folder)
+}
+
+/// Only the conversation ID comes from the window. No caller-supplied paths
+/// are eligible for automatic workspace creation or cleanup.
+#[tauri::command]
+async fn chat_work_folder(state: State<'_, AppState>, id: String) -> Result<Option<String>, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        let (folder, temporary) = working_folder(&engine.store, &id, engine.config.get().default_workspace)?;
+        Ok(temporary.then(|| folder.display().to_string()))
+    }).await
 }
 
 async fn run_claimed_block(
@@ -2757,10 +2802,7 @@ async fn project_workspace_preview(
         }
         project_workspace::preview_scoped(
             &engine.data, &id, expected_workspace.as_deref().map(std::path::Path::new), &path,
-            || engine.store.meta(&id)?.workspace
-                .or_else(|| engine.config.get().default_workspace)
-                .map(std::path::PathBuf::from)
-                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+            || command_workspace(&engine, &id),
         )
     })
     .await
@@ -2784,10 +2826,7 @@ async fn project_workspace_export(
         }
         project_workspace::export_scoped(
             &engine.data, &id, expected_workspace.as_deref().map(std::path::Path::new), &path, destination,
-            || engine.store.meta(&id)?.workspace
-                .or_else(|| engine.config.get().default_workspace)
-                .map(std::path::PathBuf::from)
-                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+            || command_workspace(&engine, &id),
         )
     })
     .await
@@ -2825,10 +2864,7 @@ async fn project_workspace_share(
     let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = project_workspace::lock_edits(&engine.data)?;
-        let root = match engine.store.saved_workspace(&id)? {
-            Some(folder) => Some(folder),
-            None => engine.config.saved_default_workspace()?,
-        }.ok_or_else(|| "Add a project folder to this conversation first.".to_string())?;
+        let root = project_workspace::saved_effective_workspace(&engine.store, &engine.config, &id)?;
         let expected = std::fs::canonicalize(&expected_workspace).map_err(|error| error.to_string())?;
         let current = std::fs::canonicalize(&root).map_err(|error| error.to_string())?;
         if expected != current {
@@ -2862,10 +2898,7 @@ async fn project_workspace_save(
             &path,
             &content,
             &base_revision,
-            || engine.store.meta(&id)?.workspace
-                .or_else(|| engine.config.get().default_workspace)
-                .map(std::path::PathBuf::from)
-                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+            || command_workspace(&engine, &id),
         )
     })
     .await
@@ -2886,10 +2919,7 @@ async fn project_workspace_stage_html_draft(
     tauri::async_runtime::spawn_blocking(move || {
         project_workspace::stage_html_draft(
             &engine.data, &id, std::path::Path::new(&expected_root), &preview_token, &path, content,
-            || engine.store.meta(&id)?.workspace
-                .or_else(|| engine.config.get().default_workspace)
-                .map(std::path::PathBuf::from)
-                .ok_or_else(|| "Add a project folder to this conversation first.".to_string()),
+            || command_workspace(&engine, &id),
         )
     }).await.map_err(|error| error.to_string())?
 }
@@ -3829,6 +3859,7 @@ pub fn run() {
             set_model,
             list_models,
             set_workspace,
+            chat_work_folder,
             set_default_workspace,
             get_default_workspace,
             set_default_access,
@@ -3923,6 +3954,7 @@ pub fn run() {
             import_ollama_model,
             scout_local_models,
             archived_models,
+            pinned_local_models,
             archive_model,
             redownload_model,
             adopt_local_model,
@@ -3980,6 +4012,8 @@ pub fn run() {
             update_download_status,
             update_now,
             stage_release_update,
+            get_update_repository,
+            set_update_repository,
             request_draft_installers,
             linux_package_kind,
             ui_update_available,

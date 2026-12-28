@@ -20,13 +20,21 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 const RETRY_AFTER_MS: u64 = 5 * 60_000;
 const COMMAND_LIMIT: Duration = Duration::from_secs(120);
 static CONVERSATION_LOADED: AtomicBool = AtomicBool::new(false);
-const REPO: &str = "Ag3nt47/consilium-ai";
-const TRUSTED_REMOTES: [&str; 4] = [
-    "https://github.com/Ag3nt47/consilium-ai",
-    "https://github.com/Ag3nt47/consilium-ai.git",
-    "git@github.com:Ag3nt47/consilium-ai.git", // consilium-allow-secret-scan (trusted GitHub SSH remote)
-    "ssh://git@github.com/Ag3nt47/consilium-ai.git", // consilium-allow-secret-scan (trusted GitHub SSH URL)
-];
+
+fn trusted_remote(remote: &str, repository: &str) -> bool {
+    crate::update_source::valid(repository) && [
+        format!("https://github.com/{repository}"),
+        format!("https://github.com/{repository}.git"),
+        format!("git@github.com:{repository}.git"), // consilium-allow-secret-scan (GitHub SSH remote)
+        format!("ssh://git@github.com/{repository}.git"), // consilium-allow-secret-scan (GitHub SSH URL)
+    ].iter().any(|allowed| remote.eq_ignore_ascii_case(allowed))
+}
+
+fn pull_url(url: &str, repository: &str) -> bool {
+    let prefix = format!("https://github.com/{repository}/pull/");
+    url.get(..prefix.len()).is_some_and(|value| value.eq_ignore_ascii_case(&prefix))
+        && url.get(prefix.len()..).is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Check {
@@ -141,10 +149,10 @@ fn valid_branch(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-/".contains(&byte))
 }
 
-fn valid(candidate: &Candidate) -> bool {
+fn valid(candidate: &Candidate, repository: &str) -> bool {
     candidate.schema == LEDGER_VERSION
         && candidate.repo.is_absolute()
-        && TRUSTED_REMOTES.contains(&candidate.remote.as_str())
+        && trusted_remote(&candidate.remote, repository)
         && valid_hex(&candidate.commit)
         && valid_hex(&candidate.base_commit)
         && valid_branch(&candidate.publish_branch)
@@ -265,7 +273,7 @@ fn lock(data: &Path) -> Option<QueueLock> {
     Some(QueueLock(path))
 }
 
-fn record_installed_build(ledger: &mut Ledger, running: &crate::build_id::Build, at: u64) -> bool {
+fn record_installed_build(ledger: &mut Ledger, running: &crate::build_id::Build, at: u64, repository: &str) -> bool {
     if !running.reproducible() || running.commit.len() < 7 {
         return false;
     }
@@ -273,7 +281,7 @@ fn record_installed_build(ledger: &mut Ledger, running: &crate::build_id::Build,
     for candidate in &mut ledger.candidates {
         if candidate.installed_at_ms.is_none()
             && candidate.state != "published"
-            && valid(candidate)
+            && valid(candidate, repository)
             && candidate.version == running.version
             && candidate.build_number == running.number
             && candidate
@@ -295,16 +303,18 @@ pub fn note_conversation_loaded(data: &Path) {
     if CONVERSATION_LOADED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let Ok(repository) = crate::update_source::require(data) else { return };
     let Some(_lock) = lock(data) else { return };
     let Ok(mut ledger) = read_ledger(data) else {
         return;
     };
-    if record_installed_build(&mut ledger, &crate::build_id::Build::this(), now_ms()) {
+    if record_installed_build(&mut ledger, &crate::build_id::Build::this(), now_ms(), &repository) {
         let _ = write_ledger(data, &ledger);
     }
 }
 
 pub fn status(data: &Path) -> Status {
+    let Ok(repository) = crate::update_source::require(data) else { return Status::default() };
     let ledger = match read_ledger(data) {
         Ok(ledger) => ledger,
         Err(error) => {
@@ -316,6 +326,9 @@ pub fn status(data: &Path) -> Status {
     };
     let mut status = Status::default();
     for candidate in ledger.candidates {
+        if !trusted_remote(&candidate.remote, &repository) {
+            continue;
+        }
         match candidate.state.as_str() {
             "pending" => status.pending += 1,
             "publishing" => status.publishing += 1,
@@ -333,7 +346,7 @@ pub fn status(data: &Path) -> Status {
             branch: candidate.publish_branch,
             state: candidate.state,
             detail,
-            pr_url: candidate.pr_url,
+            pr_url: candidate.pr_url.filter(|url| pull_url(url, &repository)),
         });
     }
     status
@@ -392,8 +405,8 @@ impl PublishError {
     }
 }
 
-async fn publish(candidate: &Candidate) -> Result<String, PublishError> {
-    if !valid(candidate) {
+async fn publish(data: &Path, candidate: &Candidate, repository: &str) -> Result<String, PublishError> {
+    if !valid(candidate, repository) {
         return Err(PublishError::failed("candidate metadata failed validation"));
     }
     let repo = std::fs::canonicalize(&candidate.repo)
@@ -404,7 +417,10 @@ async fn publish(candidate: &Candidate) -> Result<String, PublishError> {
     let actual_remote = git(&repo, &["remote", "get-url", "origin"])
         .await
         .map_err(PublishError::failed)?;
-    if actual_remote != candidate.remote || !TRUSTED_REMOTES.contains(&actual_remote.as_str()) {
+    let push_remote = git(&repo, &["remote", "get-url", "--push", "--all", "origin"])
+        .await
+        .map_err(PublishError::failed)?;
+    if actual_remote != candidate.remote || !trusted_remote(&actual_remote, repository) || !trusted_remote(&push_remote, repository) {
         return Err(PublishError::failed(
             "the source checkout's GitHub origin changed after the offline build",
         ));
@@ -424,10 +440,14 @@ async fn publish(candidate: &Candidate) -> Result<String, PublishError> {
     )
     .await
     .map_err(PublishError::failed)?;
-    // This is both the reconnect probe and a noninteractive authentication check.
+    // The offline queue survives disconnects and account switches. Recheck ownership
+    // only when there is a real candidate to publish, before any network write.
+    crate::update_source::ensure_current(data, repository).map_err(PublishError::Waiting)?;
+    crate::update_source::verify(data, repository).await.map_err(PublishError::Waiting)?;
+    crate::update_source::ensure_current(data, repository).map_err(PublishError::Waiting)?;
     git(
         &repo,
-        &["ls-remote", "--exit-code", "origin", "refs/heads/main"],
+        &["-c", "http.followRedirects=false", "ls-remote", "--exit-code", "origin", "refs/heads/main"],
     )
     .await
     .map_err(PublishError::Waiting)?;
@@ -435,7 +455,8 @@ async fn publish(candidate: &Candidate) -> Result<String, PublishError> {
         "{}:refs/heads/{}",
         candidate.commit, candidate.publish_branch
     );
-    git(&repo, &["push", "--porcelain", "origin", &refspec])
+    crate::update_source::ensure_current(data, repository).map_err(PublishError::Waiting)?;
+    git(&repo, &["-c", "http.followRedirects=false", "push", "--porcelain", "origin", &refspec])
         .await
         .map_err(PublishError::failed)?;
 
@@ -449,14 +470,14 @@ async fn publish(candidate: &Candidate) -> Result<String, PublishError> {
         "view".into(),
         candidate.publish_branch.clone(),
         "--repo".into(),
-        REPO.into(),
+        format!("github.com/{repository}"),
         "--json".into(),
         "url".into(),
         "--jq".into(),
         ".url".into(),
     ];
     if let Ok(url) = output(&gh, &repo, &view).await {
-        if url.starts_with("https://github.com/Ag3nt47/consilium-ai/pull/") {
+        if pull_url(&url, repository) {
             return Ok(url);
         }
     }
@@ -472,7 +493,7 @@ async fn publish(candidate: &Candidate) -> Result<String, PublishError> {
         "pr".into(),
         "create".into(),
         "--repo".into(),
-        REPO.into(),
+        format!("github.com/{repository}"),
         "--base".into(),
         "main".into(),
         "--head".into(),
@@ -482,12 +503,13 @@ async fn publish(candidate: &Candidate) -> Result<String, PublishError> {
         "--body".into(),
         body,
     ];
+    crate::update_source::ensure_current(data, repository).map_err(PublishError::Waiting)?;
     let url = output(&gh, &repo, &create)
         .await
         .map_err(PublishError::failed)?;
     let url = url
         .lines()
-        .find(|line| line.starts_with("https://github.com/Ag3nt47/consilium-ai/pull/"))
+        .find(|line| pull_url(line, repository))
         .ok_or_else(|| PublishError::failed("GitHub accepted the branch but returned no PR URL"))?;
     Ok(url.to_string())
 }
@@ -514,22 +536,22 @@ fn retry_due(candidate: &Candidate, now: u64) -> bool {
             .is_none_or(|at| now.saturating_sub(at) >= RETRY_AFTER_MS)
 }
 
-fn begin_publish(data: &Path) -> Option<Candidate> {
+fn begin_publish(data: &Path, repository: &str) -> Option<Candidate> {
     if !CONVERSATION_LOADED.load(Ordering::Acquire) {
         return None;
     }
     let _lock = lock(data)?;
     let mut ledger = read_ledger(data).ok()?;
     let now = now_ms();
-    let mut changed = record_installed_build(&mut ledger, &crate::build_id::Build::this(), now);
+    let mut changed = record_installed_build(&mut ledger, &crate::build_id::Build::this(), now, repository);
     let mut attempt = None;
     for candidate in &mut ledger.candidates {
-        if !retry_due(candidate, now) {
+        if !trusted_remote(&candidate.remote, repository) || !retry_due(candidate, now) {
             continue;
         }
         changed = true;
         candidate.last_attempt_ms = Some(now);
-        if !valid(candidate) {
+        if !valid(candidate, repository) {
             candidate.state = "failed".into();
             candidate.detail = "Candidate metadata failed validation; it was not pushed.".into();
             continue;
@@ -555,6 +577,7 @@ fn finish_publish(
     let mut ledger = read_ledger(data).ok()?;
     let candidate = ledger.candidates.iter_mut().find(|candidate| {
         candidate.commit == attempt.commit
+            && candidate.remote == attempt.remote
             && candidate.publish_branch == attempt.publish_branch
             && candidate.state == "publishing"
             && candidate.last_attempt_ms == attempt.last_attempt_ms
@@ -587,12 +610,13 @@ fn finish_publish(
 }
 
 async fn process(engine: &Arc<crate::engine::Engine>, data: &Path) {
-    let Some(attempt) = begin_publish(data) else {
+    let Ok(repository) = crate::update_source::require(data) else { return };
+    let Some(attempt) = begin_publish(data, &repository) else {
         return;
     };
     // Keep the crash-recoverable ledger unlocked across network calls. If GitHub creates
     // the PR before the process exits, the next attempt finds it by the same branch.
-    let result = publish(&attempt).await;
+    let result = publish(data, &attempt, &repository).await;
     if let Some(url) = finish_publish(data, &attempt, result) {
         tell(engine, &format!(
             "Offline update {} reconnected with PR {url}. Its exact commit was pushed to `{}`; GitHub CI and independent review still gate `main`.",
@@ -624,7 +648,7 @@ mod tests {
             } else {
                 "/work/consilium"
             }),
-            remote: TRUSTED_REMOTES[1].into(),
+            remote: "https://github.com/alice/app.git".into(),
             commit: "a".repeat(40),
             base_commit: "b".repeat(40),
             local_branch: "ai/local/work".into(),
@@ -651,6 +675,12 @@ mod tests {
 
     #[test]
     fn candidate_validation_fails_closed_before_any_git_or_github_command() {
+        assert!(!valid(&candidate(), "other/app"));
+        assert!(trusted_remote("git@github.com:ALICE/app.git", "alice/app")); // consilium-allow-secret-scan (test GitHub SSH remote)
+        assert!(!trusted_remote("https://github.com/alice/app.git\nhttps://github.com/other/app.git", "alice/app"));
+        assert!(!pull_url("https://github.com/other/app/pull/1", "alice/app"));
+        assert!(!pull_url("https://github.com/alice/app/pull/1/../../", "alice/app"));
+        let valid = |c: &Candidate| super::valid(c, "alice/app");
         assert!(valid(&candidate()));
         assert!(!valid(&Candidate {
             remote: "https://example.com/repo".into(),
@@ -689,7 +719,7 @@ mod tests {
         second.commit = "c".repeat(40);
         second.publish_branch = "ai/offline/laptop/20261213t120001-cccccccccccc".into();
         second.state = "published".into();
-        second.pr_url = Some("https://github.com/Ag3nt47/consilium-ai/pull/1".into());
+        second.pr_url = Some("https://github.com/alice/app/pull/1".into());
         write_ledger(
             &root,
             &Ledger {
@@ -698,12 +728,16 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(status(&root).items.is_empty());
+        std::fs::write(root.join("update-source.json"), r#"{"repository":"other/app"}"#).unwrap();
+        assert!(status(&root).items.is_empty());
+        std::fs::write(root.join("update-source.json"), r#"{"repository":"alice/app"}"#).unwrap();
         let found = status(&root);
         assert_eq!((found.pending, found.published, found.failed), (1, 1, 0));
         assert_eq!(found.items[0].commit, "aaaaaaaaaaaa");
         assert_eq!(
             found.items[1].pr_url.as_deref(),
-            Some("https://github.com/Ag3nt47/consilium-ai/pull/1")
+            Some("https://github.com/alice/app/pull/1")
         );
         first.state = "failed".into();
         std::fs::remove_dir_all(root).unwrap();
@@ -725,16 +759,17 @@ mod tests {
             commit: "bbbbbbbbbbbb".into(),
         };
         assert!(!retry_due(&ledger.candidates[0], 5));
-        assert!(!record_installed_build(&mut ledger, &running, 5));
+        assert!(!record_installed_build(&mut ledger, &running, 5, "alice/app"));
         running.commit = "aaaaaaaaaaaa+dirty".into();
-        assert!(!record_installed_build(&mut ledger, &running, 5));
+        assert!(!record_installed_build(&mut ledger, &running, 5, "alice/app"));
         running.commit = "aaaaaaaaaaaa".into();
-        assert!(record_installed_build(&mut ledger, &running, 5));
+        assert!(!record_installed_build(&mut ledger, &running, 5, "other/app"));
+        assert!(record_installed_build(&mut ledger, &running, 5, "alice/app"));
         write_ledger(&root, &ledger).unwrap();
 
         let mut loaded = read_ledger(&root).unwrap();
         running.number -= 1;
-        assert!(!record_installed_build(&mut loaded, &running, 10));
+        assert!(!record_installed_build(&mut loaded, &running, 10, "alice/app"));
         assert_eq!(loaded.candidates[0].installed_at_ms, Some(5));
         assert!(retry_due(&loaded.candidates[0], 10));
         std::fs::remove_dir_all(root).unwrap();

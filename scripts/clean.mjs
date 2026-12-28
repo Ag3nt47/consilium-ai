@@ -23,8 +23,9 @@ import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, 
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WORKTREE_MIN_IDLE_MS, inspectWorktrees, pruneWorktrees, removeWorktree, runGit } from "./clean-worktrees.mjs";
+import { WORKTREE_MIN_IDLE_MS, inspectWorktrees, isInside, pruneWorktrees, removeWorktree, runGit } from "./clean-worktrees.mjs";
 import { configuredTargets, inspectBuild } from "./clean-builds.mjs";
+import { applyChatWorkspace, chatWorkspaces } from "./clean-chat-workspaces.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
 const ID = "io.github.ag3nt47.consilium";
@@ -338,6 +339,10 @@ export function findCleanableTargets(opts = {}) {
   const rootDir = customRootDir || ROOT;
   const dataDir = customDataDir || DATA;
   const targets = [];
+  // Configured Cargo roots, registered worktrees and generic temp patterns
+  // must never bypass the ownership and inactivity checks for chat work.
+  const managed = join(dataDir, "chat-workspaces");
+  const outsideChats = item => item.chatWorkspace || (!isInside(item.path, managed) && !isInside(managed, item.path));
   const detected = activity(opts.customProcessList);
   const buildActive = opts.buildActive ?? (detected.buildActive || detected.testActive);
   const turnActive = opts.turnActive ?? detected.turnActive;
@@ -376,7 +381,7 @@ export function findCleanableTargets(opts = {}) {
     for (const [relative, category] of POST_UPDATE_OUTPUTS) {
       addGuardedCheckoutOutput(relative, category);
     }
-    return targets;
+    return targets.filter(outsideChats);
   }
 
   const add = (path, category, { aged = false, buildSensitive = false, turnSensitive = false, minAge = minAgeMs, extra = {} } = {}) => {
@@ -425,6 +430,12 @@ export function findCleanableTargets(opts = {}) {
     // not PIDs, and the engine already recovers abandoned file locks safely.
 
     if (data) {
+      if (!buildActive && !detected.buildActive && !detected.testActive) {
+        for (const item of chatWorkspaces(dataDir, nowMs)) {
+          if (item.chatWorkspace.action === "remove") targets.push(item);
+          else opts.onWorkspaceReview?.(item);
+        }
+      }
       // Session-safety snapshots: the newest few always stay, older ones go after a week.
       const safetyDir = join(dataDir, "safety");
       if (existsSync(safetyDir)) {
@@ -516,7 +527,7 @@ export function findCleanableTargets(opts = {}) {
     }
   }
 
-  return targets;
+  return targets.filter(outsideChats);
 }
 
 function conversationLines(file) {
@@ -618,7 +629,8 @@ export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, w
   const worktrees = result.removed.filter((item) => item.worktreeOf).length;
   const caches = result.removed.filter((item) => /build cache/.test(item.category)).length;
   const checkoutOutputs = result.removed.filter((item) => item.postUpdateOutput).length;
-  if (reason !== "low-disk" && worktrees === 0 && result.totalBytes < NOTIFY_MIN_BYTES) return null;
+  const chats = result.removed.filter((item) => item.chatWorkspace).length;
+  if (reason !== "low-disk" && worktrees === 0 && chats === 0 && result.totalBytes < NOTIFY_MIN_BYTES) return null;
   const why = reason === "low-disk" && freeBefore !== null
     ? `free disk space was down to ${formatBytes(freeBefore)}`
     : reason === "post-update" ? "Consilium was updated" : "the scheduled upkeep was due";
@@ -626,7 +638,8 @@ export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, w
   if (worktrees) parts.push(`${worktrees} finished worktree(s), branches kept`);
   if (caches) parts.push(`${caches} idle build cache(s)`);
   if (checkoutOutputs) parts.push(`${checkoutOutputs} idle generated output(s)`);
-  const other = result.count - worktrees - caches - checkoutOutputs;
+  if (chats) parts.push(`${chats} idle chat workspace(s)`);
+  const other = result.count - worktrees - caches - checkoutOutputs - chats;
   if (other > 0) parts.push(`${other} old snapshot(s) and temporary item(s)`);
   const did = result.count
     ? `Removed ${parts.join(", ")} and freed ${formatBytes(result.totalBytes)}.`
@@ -672,7 +685,23 @@ export function postNote(dataDir, text, opts = {}) {
 
 export function runClean(opts = {}) {
   const { dryRun = false } = opts;
-  const targets = findCleanableTargets(opts);
+  const reviews = [];
+  const targets = findCleanableTargets({ ...opts, onWorkspaceReview: item => reviews.push(item) });
+  const applyWorkspace = item => applyChatWorkspace(opts.customDataDir || DATA, item, opts.nowMs ?? Date.now(), () => {
+    const { buildActive, testActive } = activity(opts.customProcessList);
+    return buildActive || testActive;
+  });
+  for (const item of reviews) {
+    const { action } = item.chatWorkspace;
+    if (dryRun) {
+      const note = action === "mark" ? "Would mark for another check after 24 hours" :
+        action === "wait" ? "Still inside the 24-hour waiting period" : "Would clear eligibility";
+      console.log(`[dry-run] ${note}: ${item.path}`);
+    } else if (action !== "wait") {
+      try { applyWorkspace(item); }
+      catch (err) { console.warn(`Kept chat workspace ${item.path}: ${err.message}`); }
+    }
+  }
   const cleanableBytes = targets.reduce((sum, item) => sum + item.bytes, 0);
   let reclaimedBytes = 0;
   let cleanedCount = 0;
@@ -684,7 +713,9 @@ export function runClean(opts = {}) {
       console.log(`[dry-run] Would remove: ${item.path} (${item.category}, ${formatBytes(item.bytes)})`);
     } else {
       try {
-        if (item.worktreeOf) {
+        if (item.chatWorkspace) {
+          if (!applyWorkspace(item)) continue;
+        } else if (item.worktreeOf) {
           // Through git, never by deleting the folder: git refuses when a file would be lost.
           (opts.removeWorktree || removeWorktree)(item.worktreeOf, item.path, opts.git || runGit);
           prune = item.worktreeOf;
@@ -750,7 +781,9 @@ Options:
   --target    Clean src-tauri/target Rust build directory
   --repos     Clean cached shallow repo clones in Consilium data folder
   --worktrees Remove finished agent worktrees and idle worktree build caches
-  --data      App-data upkeep: old session-safety snapshots, interrupted saves
+  --data      App-data upkeep: old snapshots, interrupted saves and verified
+              chat workspaces idle for a week. Nonempty work needs a second
+              check at least a day later. --dry-run never marks or removes it.
   --long-run  Safe clean plus --worktrees and --data, for councils that run for days
   --post-update  Remove ignored build/test output idle for an hour and Cargo
                  profiles idle for a day (only combine with --dry-run)

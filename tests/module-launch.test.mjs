@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import vm from "node:vm";
+import * as launch from "../src/module-launch.mjs";
 import { builtinModuleReleaseUrl, moduleActionAllowed, moduleFileName, moduleLaunchPrompt, refreshedAngeronaAction, validateModuleFiles } from "../src/module-launch.mjs";
 
 test("module file rules cover required, single and extension-constrained inputs", () => {
@@ -97,8 +100,84 @@ test("Angerona source checkout permits only a read-only inspection prompt", () =
   assert.equal(moduleActionAllowed(other, open), true);
 });
 
-test("only the built-in Optimus status card has a first-party releases link", () => {
-  assert.equal(builtinModuleReleaseUrl("optimus-status"), "https://github.com/Ag3nt47/Optimus/releases/latest");
-  assert.equal(builtinModuleReleaseUrl("optimus"), null);
-  assert.equal(builtinModuleReleaseUrl("constructor"), null);
+test("module releases require exactly one matching project from the signed-in user's owned list", () => {
+  const projects = ["Alice/Optimus", "Alice/Angerona-Mini-Scanner", "Alice/Unrelated"];
+  assert.equal(builtinModuleReleaseUrl("optimus-status", projects), "https://github.com/Alice/Optimus/releases/latest");
+  assert.equal(builtinModuleReleaseUrl("angerona-mini-scanner", projects), "https://github.com/Alice/Angerona-Mini-Scanner/releases/latest");
+  assert.equal(builtinModuleReleaseUrl("optimus-status", ["bob/optimus"]), "https://github.com/bob/optimus/releases/latest");
+  for (const id of ["optimus", "constructor", "anything-else"]) assert.equal(builtinModuleReleaseUrl(id, projects), null);
+  for (const missing of [null, undefined, [], ["Alice/Optimus-extra"], ["Alice/../Optimus"], ["https://github.com/Alice/Optimus"],
+    ["Alice/Optimus.git"], ["Alice/Optimus?x"], ["Alice/Optimus", "Bob/Optimus"]]) {
+    assert.equal(builtinModuleReleaseUrl("optimus-status", missing), null);
+  }
+});
+
+test("the Modules panel rechecks ownership on click and closes stale links after an account switch", async t => {
+  let ts;
+  try { ts = (await import("typescript-ast")).default; }
+  catch (error) {
+    if (error.code !== "ERR_MODULE_NOT_FOUND") throw error;
+    return t.skip("UI checks run with frontend dependencies installed");
+  }
+  const code = ts.transpileModule(readFileSync(new URL("../src/ModulesPanel.tsx", import.meta.url), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const state = [], opened = [], effects = [], exports = {};
+  let cursor, owner = "Alice";
+  const jsx = (type, props) => ({ type, ...props });
+  const react = {
+    useEffect(fn) { effects.push(fn); }, useMemo: fn => fn(),
+    useRef(initial) { return state[cursor++] ??= { current: initial }; },
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in state)) state[i] = initial;
+      return [state[i], value => { state[i] = value; }];
+    },
+  };
+  const api = {
+    modulePublishers: async () => [],
+    modulesCatalog: async () => ({ issues: [], modules: [
+      { id: "optimus-status", builtin: true, renderers: [], actions: [] },
+      { id: "angerona-mini-scanner", builtin: false, renderers: [], actions: [] },
+    ] }),
+    githubAccountProjects: async () => {
+      if (!owner) throw new Error("signed out");
+      return [{ github: owner + "/Optimus" }, { github: owner + "/Angerona-Mini-Scanner" }];
+    },
+  };
+  const modules = { react, "./api": { api, IN_APP: true }, "./module-launch.mjs": launch,
+    "react/jsx-runtime": { jsx, jsxs: jsx }, "@tauri-apps/plugin-opener": { openUrl: async url => opened.push(url) } };
+  vm.runInNewContext(code, { exports, require: name => modules[name] });
+  function buttons() {
+    const found = [];
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (!node || typeof node !== "object") return;
+      if (node.type === "button" && node.title?.startsWith("https://github.com/")) found.push(node);
+      visit(node.children);
+    }
+    cursor = 0;
+    visit(exports.default({}));
+    return found;
+  }
+  assert.equal(buttons().length, 0);
+  t.after(effects[0]());
+  await new Promise(setImmediate);
+  const initial = buttons();
+  assert.equal(initial.length, 1);
+  assert.equal(initial[0].href, undefined);
+  assert.doesNotMatch(initial[0].children, /official/i);
+  assert.deepEqual(opened, []);
+  owner = "Bob";
+  initial[0].onClick();
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, []);
+  buttons()[0].onClick();
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, ["https://github.com/Bob/Optimus/releases/latest"]);
+  owner = null;
+  buttons()[0].onClick();
+  await new Promise(setImmediate);
+  assert.equal(buttons().length, 0);
+  assert.equal(opened.length, 1);
 });

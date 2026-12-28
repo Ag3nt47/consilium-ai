@@ -76,6 +76,10 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
+import { CouncilSection } from "./CouncilSection";
+import { BlueTeamContents } from "./BlueTeamContents";
+import { TransferMark, type TransferState } from "./TransferMark";
+import { bluePilots, blueReady } from "./blue-team.mjs";
 import { HARNESS_KEY, assignPilot, pilotsFor, readHarnesses, withBuiltIns, type Harness } from "./council-harnesses";
 import { HarnessIcon } from "./HarnessIcon";
 import { PILOT_ACTION, PilotOptions, pilotLabel } from "./PilotPicker";
@@ -107,7 +111,8 @@ import { azureSpeechRegion } from "./azure-speech";
 import { AgentVoiceMeter, usePlaybackSpectrum, VoiceVisualizer } from "./visualizer";
 import { FOLDER_HOVER_CLOSE_MS, FOLDER_HOVER_OPEN_MS, UpdateMenu, type Pick as ProjectPick } from "./UpdateMenu";
 import { folderContains, focusPrompt, focusScope, updateAllPrompt } from "./update-menu-prompts.mjs";
-import { checkForUpdate, nextUpdateCheckDelay, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
+import { checkForUpdate, nextUpdateCheckDelay, getUpdateRepository, setUpdateRepository, RELEASES_URL, type UpdateCheckHooks, type UpdateInfo } from "./updates";
+import { UpdateRepository } from "./UpdateRepository";
 import { UpdateEmblem, updateEmblemLabel, type UpdatePhase } from "./updateemblem";
 import { updateControl } from "./update-control.mjs";
 import { clearResume, mayReload, peekResume, readyToApply, saveResume } from "./auto-ui-apply.mjs";
@@ -1361,6 +1366,19 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   const inner = useRef<HTMLDivElement>(null);
   useEffect(() => () => window.clearTimeout(peekTimer.current), []);
   useEffect(() => {
+    const leaveWindow = () => {
+      over.current = false;
+      window.clearTimeout(peekTimer.current);
+      if (!inner.current?.contains(document.activeElement)) setPeek(false);
+    };
+    document.documentElement.addEventListener("mouseleave", leaveWindow);
+    window.addEventListener("blur", leaveWindow);
+    return () => {
+      document.documentElement.removeEventListener("mouseleave", leaveWindow);
+      window.removeEventListener("blur", leaveWindow);
+    };
+  }, []);
+  useEffect(() => {
     setArmed(false);
     if (!peek) return;
     const timer = window.setTimeout(() => setArmed(true), TRAY_ARM_MS);
@@ -1385,6 +1403,11 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
     setCollapsed((c) => !c);
   };
   const item = items[index];
+  // A focused action can disappear when its request is answered without dispatching blur. If the
+  // pointer has also left, reconcile the temporary opening with the real focus owner.
+  useEffect(() => {
+    if (!over.current && !inner.current?.contains(document.activeElement)) setPeek(false);
+  }, [item?.key]);
   if (!item) return null;
   const from = senderName(item.event.sender, agents);
   const many = items.length > 1;
@@ -1695,7 +1718,11 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
     const enter = (event: PointerEvent) => {
       if (event.pointerType === "touch") return;
       clearTimer();
-      if (!mode) timer.current = window.setTimeout(() => setMode("hover"), FOLDER_HOVER_OPEN_MS);
+      if (!mode) timer.current = window.setTimeout(() => {
+        // Expanding or scrolling a list can place another row under a stationary
+        // mouse. Never cover the menu a keyboard or click already opened.
+        if (!document.querySelector('.council-control-popover[data-active="true"]')) setMode("hover");
+      }, FOLDER_HOVER_OPEN_MS);
     };
     element.addEventListener("pointerenter", enter);
     element.addEventListener("pointerleave", leave);
@@ -1739,14 +1766,14 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
       if (restoreFocus) trigger.current?.focus();
     };
     window.addEventListener("pointerdown", dismissOutside);
-    if (mode === "active") window.addEventListener("focusin", dismissOutside);
+    if (mode === "active" || menuLabel) window.addEventListener("focusin", dismissOutside);
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("pointerdown", dismissOutside);
       window.removeEventListener("focusin", dismissOutside);
       window.removeEventListener("keydown", onKey);
     };
-  }, [mode, card, close, pickerOpen]);
+  }, [mode, card, close, pickerOpen, menuLabel]);
 
   return (
     <>
@@ -1780,6 +1807,7 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
         <div
           ref={panel}
           className="council-control-popover"
+          data-active={mode === "active"}
           data-side={position.side}
           style={{ left: position.left, top: position.top }}
           onPointerEnter={clearTimer}
@@ -1798,7 +1826,8 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
 }
 
 /** Harness rows share the Council's hover, keyboard, touch and flyout placement behavior. */
-function HarnessRow({ harness, agents: ready, open }: {
+function HarnessRow({ harness, agents: ready, open, versionMark }: {
+  versionMark?: React.ReactNode;
   harness: Harness;
   agents: AgentInfo[];
   open: (agent?: string) => void;
@@ -1811,7 +1840,7 @@ function HarnessRow({ harness, agents: ready, open }: {
       description={runner?.name ?? (harness.agent ? "AI unavailable" : "No pilot assigned")} label={<>
       <HarnessIcon id={harness.id} />
       <span className="council-control-text">
-        <b>{harness.name}</b>
+        <b>{harness.name}{harness.kind === "builtin" && versionMark}</b>
         <small><span className="pilot-action">{harness.kind === "builtin" ? "Free · Local AIs" : PILOT_ACTION}</span>
           {runner ? ` · ${runner.name}` : harness.agent ? " · AI unavailable" : ""}</small>
       </span>
@@ -1831,6 +1860,7 @@ function HarnessRow({ harness, agents: ready, open }: {
 
 function AgentDot({
   agent,
+  transfer,
   onSetup,
   onUpdate,
   onRetry,
@@ -1870,6 +1900,7 @@ function AgentDot({
   onControlsClose?: () => void;
   pickerOpen?: boolean;
   localPriority?: { position: number; favorite: boolean };
+  transfer?: TransferState;
 }) {
   const card = useRef<HTMLDivElement>(null);
   const state = agentState(agent);
@@ -1919,6 +1950,7 @@ function AgentDot({
           </span>
         )}
         {controls ? <CouncilControlTree name={agent.name} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
+        <TransferMark state={transfer} />
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
@@ -2930,6 +2962,40 @@ export default function App() {
   const [memoryDirty, setMemoryDirty] = useState(false);
   const knownMembers = useRef<string[] | null>(null);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [repository, setRepository] = useState<string | null>(null);
+  const [chooseRepository, setChooseRepository] = useState(false);
+  const sourceRevision = useRef(0);
+  useEffect(() => {
+    if (!IN_APP) return;
+    let active = true;
+    const revision = sourceRevision.current;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let pending = false;
+    const current = () => active && revision === sourceRevision.current;
+    const loadSource = () => {
+      if (pending || !current()) return;
+      clearTimeout(retry);
+      pending = true;
+      api.getUpdateRepository().then((repo) => {
+        if (!current()) return;
+        window.removeEventListener("online", loadSource);
+        setUpdateRepository(repo);
+        setRepository(getUpdateRepository());
+        if (retry) setUpdateNote("");
+      }).catch((e) => {
+        if (!current()) return;
+        setUpdateNote(String(e));
+        retry = setTimeout(loadSource, 5 * 60_000);
+      }).finally(() => { pending = false; });
+    };
+    window.addEventListener("online", loadSource);
+    loadSource();
+    return () => {
+      active = false;
+      clearTimeout(retry);
+      window.removeEventListener("online", loadSource);
+    };
+  }, []);
   const [updateNote, setUpdateNote] = useState<string>("");
   const [toast, setToast] = useState<string | null>(null);
   const [reconnectSync, setReconnectSync] = useState<Record<string, ReconnectSyncStatus>>({});
@@ -3089,10 +3155,10 @@ export default function App() {
     api.uiUpdateAvailable().then(setStagedUi).catch(() => undefined);
     if (IN_APP) api.offlineUpdateStatus().then(setOfflineUpdates).catch(() => undefined);
     // A linked computer is installing an update: look for the release now, so this one follows.
-    api.releaseCheckRequested()
+    if (repository) api.releaseCheckRequested()
       .then((now) => (now ? checkForUpdate(true, updateHooks).then(setUpdate) : undefined))
       .catch(() => undefined);
-  }, [updateHooks]);
+  }, [repository, updateHooks]);
   useEffect(() => {
     pollStaged();
     const t = setInterval(pollStaged, 4000);
@@ -3488,6 +3554,9 @@ export default function App() {
             ...nextCouncil,
             local_ai_favorite: current.local_ai_favorite,
             local_ai_fallback_order: current.local_ai_fallback_order,
+            auto_local_backup: current.auto_local_backup,
+            local_backup_min_free_ram_mb: current.local_backup_min_free_ram_mb,
+            local_backup_cloud_below_percent: current.local_backup_cloud_below_percent,
           };
         });
         // Usage probes take several seconds; they update the meters when done without holding up
@@ -3808,17 +3877,17 @@ export default function App() {
   // Checks GitHub at launch and every 30 minutes (5 while a pushed version awaits its release); a newer release is downloaded and staged, and
   // with automatic install on (Settings → Updates) Consilium installs it and restarts by itself.
   useEffect(() => {
-    if (!prefs.autoUpdate) return;
+    if (!prefs.autoUpdate || !repository) return;
     let lastCheck = 0;
     let checking = false;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const check = () => {
+    const check = (onStartup = false) => {
       if (checking || disposed) return;
       clearTimeout(timer);
       checking = true;
       lastCheck = Date.now();
-      void checkForUpdate(false, updateHooks)
+      void checkForUpdate(false, updateHooks, onStartup)
         .then((result) => { if (!disposed) setUpdate(result); })
         .catch(() => undefined)
         .finally(() => {
@@ -3829,7 +3898,7 @@ export default function App() {
     const onResume = () => {
       if (document.visibilityState === "visible" && Date.now() - lastCheck >= 30_000) check();
     };
-    check();
+    check(true);
     window.addEventListener("focus", onResume);
     window.addEventListener("online", onResume);
     document.addEventListener("visibilitychange", onResume);
@@ -3840,7 +3909,7 @@ export default function App() {
       window.removeEventListener("online", onResume);
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [prefs.autoUpdate, updateHooks]);
+  }, [prefs.autoUpdate, repository, updateHooks]);
 
   useEffect(() => {
     setPendingSnapshotWindow(null);
@@ -4137,7 +4206,19 @@ export default function App() {
 
   const meta = conversations.find((c) => c.id === current);
   const projectWorkspace = useProjectWorkspace(current, events);
-  const projectWorkspaceRoot = meta?.workspace ?? council?.default_workspace ?? null;
+  const chosenRoot = meta?.workspace ?? council?.default_workspace ?? null;
+  const [chatFolder, setChatFolder] = useState<{ id: string; path: string } | null>(null);
+  const needsFolder = Boolean(meta && council && !chosenRoot);
+  useEffect(() => {
+    setChatFolder(null);
+    if (!current || !needsFolder) return;
+    let active = true;
+    api.chatWorkFolder(current).then((path) => {
+      if (active && path) setChatFolder({ id: current, path });
+    }).catch((e) => { if (active) setError(String(e)); });
+    return () => { active = false; };
+  }, [current, needsFolder]);
+  const projectWorkspaceRoot = chosenRoot ?? (chatFolder?.id === current ? chatFolder.path : null);
   const projectWorkspaceScopeRef = useRef({ conversation: current, root: projectWorkspaceRoot });
   projectWorkspaceScopeRef.current = { conversation: current, root: projectWorkspaceRoot };
   // The workspace is also the box for web pages and maps, which need no project folder.
@@ -4214,27 +4295,52 @@ export default function App() {
     [events, thinkingKey],
   );
   const readyIds = useMemo(() => new Set(agents.filter((a) => a.available).map((a) => a.id)), [agents]);
-  const members = useMemo(() => agents.filter((a) => a.member), [agents]);
+  const configuredMembers = useMemo(() => agents.filter((a) => a.member), [agents]);
   const storage = useModelStorage(refreshAgentsAfterPower);
-  const councilList = councilGroups(members, storage.archives);
-  const archivedLocalCount = councilList.archived.filter((item) => !item.red_team).length;
-  const scrollCouncil = councilList.ordered.length + archivedLocalCount >= 5;
+  const [localPins, setLocalPins] = useState<{ name: string; model: string }[]>([]);
+  useEffect(() => {
+    let active = true;
+    api.pinnedLocalModels().then((pins) => {
+      if (active && Array.isArray(pins)) setLocalPins(pins);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, []);
+  const councilList = useMemo(() => councilGroups(configuredMembers, storage.archives), [configuredMembers, storage.archives]);
+  const members = councilList.ordered;
+  const regularArchives = councilList.archived.filter((item) => !item.blue_team && !item.red_team);
+  const archivedLocalCount = regularArchives.length;
+  const pinnedTag = (tag?: string) => tag?.toLowerCase().replace(/:latest$/, "");
+  const pendingPins = localPins.filter((pin) =>
+    !councilList.local.some((a) => pinnedTag(a.ollama_tag) === pinnedTag(pin.model))
+    && !regularArchives.some((item) => pinnedTag(item.model) === pinnedTag(pin.model)));
+  const scrollCouncil = councilList.ordered.length + archivedLocalCount + pendingPins.length >= 5;
   const localAiFavorite = council?.local_ai_favorite ?? null;
   const localAiOrder = council?.local_ai_fallback_order ?? [];
+  const autoLocalBackup = council?.auto_local_backup ?? true;
+  const localBackupMinFreeRamMb = council?.local_backup_min_free_ram_mb ?? 768;
+  const localBackupCloudBelowPercent = council?.local_backup_cloud_below_percent ?? 0;
   const orderedLocalAis = orderLocalAis(councilList.local, localAiFavorite, localAiOrder);
   const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
 
-  async function saveLocalAiPreferences(favorite: string | null, order: string[]) {
+  async function saveLocalAiPreferences(
+    favorite: string | null,
+    order: string[],
+    options?: { autoBackup?: boolean; minFreeRamMb?: number; cloudBelowPercent?: number },
+  ) {
     const knownLocalAis = new Set(agents.filter((agent) => agent.local_model).map((agent) => agent.id));
     const next = await api.setLocalAiPreferences(
       favorite && knownLocalAis.has(favorite) ? favorite : null,
       order.filter((id) => knownLocalAis.has(id)),
+      options,
     );
     localAiPreferencesRevision.current += 1;
     setCouncil((current) => current ? {
       ...current,
       local_ai_favorite: next.local_ai_favorite,
       local_ai_fallback_order: next.local_ai_fallback_order,
+      auto_local_backup: next.auto_local_backup,
+      local_backup_min_free_ram_mb: next.local_backup_min_free_ram_mb,
+      local_backup_cloud_below_percent: next.local_backup_cloud_below_percent,
     } : next);
   }
 
@@ -4613,6 +4719,7 @@ export default function App() {
   // Every linked computer is asked to update too, first, since installing here quits the app.
   async function requestUpdate() {
     if (updating || requestingUpdate) return;
+    if (!repository && !staged && !stagedUi) return setChooseRepository(true);
     setRequestingUpdate(true);
     setError(null);
     return deliver(async () => {
@@ -5538,10 +5645,16 @@ export default function App() {
   }
 
   async function checkNow(): Promise<string> {
+    if (!repository) {
+      setChooseRepository(true);
+      return "Choose your own GitHub repository to enable update checks.";
+    }
+    const revision = sourceRevision.current;
     setUpdateNote("Checking…");
     let note: string;
     try {
       const u = await checkForUpdate(true, updateHooks);
+      if (revision !== sourceRevision.current) return "";
       setUpdate(u);
       note = !u ? "You're up to date."
         : u.unreleased ? `Version ${u.latest} is on GitHub but has no installer yet (you have ${u.current}). Build it from source, or ask the AIs to publish a release.`
@@ -5549,7 +5662,7 @@ export default function App() {
     } catch (error) {
       note = `Couldn't check GitHub for updates: ${String(error)}`;
     }
-    setUpdateNote(note);
+    if (revision === sourceRevision.current) setUpdateNote(note);
     return note;
   }
 
@@ -5562,10 +5675,24 @@ export default function App() {
     downloading: downloadingVersion,
     available: update ? { version: update.latest, unreleased: Boolean(update.unreleased) } : null,
   });
+  async function openUpdateLink(url: string) {
+    const revision = sourceRevision.current;
+    try {
+      if (!repository || !url.startsWith(`https://github.com/${repository}/`) ||
+          await api.getUpdateRepository() !== repository || revision !== sourceRevision.current) {
+        throw new Error("Choose your current GitHub repository in Settings → Updates first.");
+      }
+      await openUrl(url);
+    } catch (e) {
+      if (revision === sourceRevision.current) setError(String(e));
+    }
+  }
+
   async function useOneUpdate() {
     if (oneUpdate.action === "install") return requestUpdate();
-    if (oneUpdate.action === "open" && update) return void openUrl(update.url);
+    if (oneUpdate.action === "open" && update) return void openUpdateLink(update.url);
     if (oneUpdate.action !== "check") return;
+    if (!repository) return setChooseRepository(true);
     // As Request App Update does: the linked computers look for the update too.
     void api.requestPeerUpdate().catch(() => 0);
     const note = await checkNow();
@@ -5892,7 +6019,24 @@ export default function App() {
     agents: harnessAgents, saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
   };
-  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} open={(agent) => {
+  const switchBladeState: TransferState | null = updating && staged ? "installing"
+    : downloadingUpdate ? "downloading" : checkingUpdate ? "checking"
+    : staged ? "ready" : downloadError ? "failed" : null;
+  const switchBladeMark = <>
+    {council?.super_harness_version && <span className="switchblade-version"> v{council.super_harness_version}</span>}
+    <TransferMark state={switchBladeState} detail={switchBladeState === "failed" ? downloadError :
+      switchBladeState === "downloading" ? "Downloading Consilium with SwitchBlade" : undefined} />
+  </>;
+  const switchBladeUpdates = <div className="switchblade-updates">
+    <button type="button" className="btn small-btn" disabled={!!updatePhase || updating}
+      title="Check for a Consilium release with the bundled SwitchBlade harness"
+      onClick={() => void checkNow()}>Check for updates</button>
+    <small role="status">{downloadingUpdate ? "Downloading Consilium with SwitchBlade…"
+      : checkingUpdate ? "Checking for updates…" : staged ? (updating ? "Installing…" : "Update ready to install.")
+      : downloadError || updateNote || (prefs.autoUpdate && (council?.auto_install_updates ?? true)
+        ? "Checks at startup and installs with Consilium when idle." : "Automatic updates are limited by your Consilium update settings.")}</small>
+  </div>;
+  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} versionMark={switchBladeMark} open={(agent) => {
     if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
     setHarnessPanel(h.id);
   }} />;
@@ -6027,6 +6171,7 @@ export default function App() {
               <div data-council-member={a.id} style={{ opacity: off ? 0.55 : 1, minWidth: 0 }}>
                 <AgentDot
                   agent={a}
+                  transfer={a.ollama_tag ? storage.transferFor(a.ollama_tag) : undefined}
                   onSetup={setupAgent}
                   onUpdate={(agent) => setupAgent(agent, "update")}
                   onRetry={retryAgent}
@@ -6041,7 +6186,7 @@ export default function App() {
                   load={agentLoad}
                   localPriority={localPosition === undefined ? undefined : {
                     position: localPosition,
-                    favorite: a.id === localAiFavorite,
+                    favorite: a.id === localAiFavorite || localPins.some((pin) => pinnedTag(pin.model) === pinnedTag(a.ollama_tag)),
                   }}
                   pickerOpen={openModelPicker === a.id || openAccessPicker === a.id}
                   onControlsClose={() => {
@@ -6266,13 +6411,39 @@ export default function App() {
               </Fragment>
             );
           })}
-          <ArchivedLocals items={councilList.archived} divider={!councilList.local.length} recover={storage.recover} />
+          <ArchivedLocals items={regularArchives} divider={!councilList.local.length} recover={storage.recover} transferFor={storage.transferFor} />
+          {pendingPins.length > 0 && !councilList.local.length && !archivedLocalCount &&
+            <div className="council-divider"><span className="council-divider-label">Local AIs</span></div>}
+          {pendingPins.map((pin) => <button type="button" key={pin.model} className="model-storage-card pinned-local-model"
+            title={pin.model + " · Check model fit and storage"} onClick={() => setShowLocalAiPreferences(true)}>
+            <strong><span className="agent-favorite-star" role="img" aria-label="Starred local model">★</span> {pin.name}
+              <TransferMark state={storage.transferFor(pin.model)} /></strong>
+            <small className="muted">Pending setup · Check fit</small>
+          </button>)}
           </div>
           <RedTeamSection agents={councilList.redTeam} archives={councilList.archived} recover={storage.recover} move={storage.move}
-            pilots={pilots}
-            conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} memoryMb={pressure?.total_memory_mb} />
-          {linkedCouncil.length > 0 && <div className="linked-council" aria-label="Linked council controls">
-            <div className="section-label">Linked council</div>
+            transferFor={storage.transferFor}
+            conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} />
+          <CouncilSection kind="blue-team" label="Blue Team AI"
+            count={bluePilots(councilList.blueTeam).filter(blueReady).length + " ready"}>
+            <BlueTeamContents agents={councilList.blueTeam} archives={councilList.archived} recover={storage.recover}
+              transferFor={storage.transferFor}
+              conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} busy={busy}
+              onRun={async (id, prompt) => {
+                const reviewer = councilList.blueTeam.find((a) => a.id === id);
+                if (!current || current !== currentRef.current || busy || !reviewer || !blueReady(reviewer) || !readyInChat(reviewer)) {
+                  throw new Error("Choose a ready Blue Team model enabled in this chat.");
+                }
+                ownSendRef.current = true;
+                try {
+                  showSentMessage(await api.send(current, prompt, [id], 1, false, [], false));
+                } catch (e) {
+                  ownSendRef.current = false;
+                  throw e;
+                }
+              }} />
+          </CouncilSection>
+          {linkedCouncil.length > 0 && <CouncilSection key={current} kind="linked-council" label="Linked Council" count={linkedCouncil.length}>
             {linkedCouncil.map(({ node, agent, computer }) => {
               const state = linkedSwitches.find((item) => item.node === node && item.agent === agent);
               const pending = state?.applied === null && !state.needs_new_request;
@@ -6292,20 +6463,14 @@ export default function App() {
                 </div>
               </div>;
             })}
-          </div>}
-          <section className="harness-list" aria-label="Council harnesses">
-            <div className="council-divider">
-              <span className="council-divider-label">Harnesses</span>
-              <span className="council-divider-status">{harnesses.length}</span>
-              <span className="council-divider-actions">
-                <button type="button" className="link" aria-haspopup="dialog" onClick={() => setHarnessPanel("")}>＋ Add</button>
-              </span>
-            </div>
+          </CouncilSection>}
+          <CouncilSection kind="harness-list" label="Harnesses" count={harnesses.length}
+            action={<button type="button" className="link" aria-haspopup="dialog" onClick={() => setHarnessPanel("")}>＋ Add</button>}>
             <div role="list" aria-label="Built-in harnesses">{harnessRow(harnesses[0])}</div>
             {harnesses.length > 1 && <div ref={harnessRows} className="harness-rows" role="list" aria-label="Saved harnesses">
               {harnesses.slice(1).map(harnessRow)}
             </div>}
-          </section>
+          </CouncilSection>
           <div className="council-links">
           {council && (
             <button
@@ -6377,7 +6542,7 @@ export default function App() {
                     <b>{folderName(meta.workspace)}</b>
                   </span>
                   <button title="Pick a different project folder for this conversation" className="link" onClick={chooseFolder}>change</button>
-                  <button title="Stop using a project folder; the AIs only chat" className="link" onClick={clearFolder}>remove</button>
+                  <button title="Return to the default folder or this chat’s own files" className="link" onClick={clearFolder}>remove</button>
                 </>
               ) : council?.default_workspace ? (
                 <>
@@ -6387,9 +6552,12 @@ export default function App() {
                   <button title="Pick a different project folder for this conversation" className="link" onClick={chooseFolder}>use another folder</button>
                 </>
               ) : (
-                <button className="link" onClick={chooseFolder} title="Let the AIs work in a folder, according to each one's access">
-                  + Add project folder
-                </button>
+                <>
+                  {projectWorkspaceRoot && <span className="folder" title={projectWorkspaceRoot}>Chat files</span>}
+                  <button className="link" onClick={chooseFolder} title="Let the AIs work in a folder, according to each one's access">
+                    + Add project folder
+                  </button>
+                </>
               )}
               <ProjectVersions workspace={council?.default_workspace ?? meta?.workspace ?? null} />
               <CiBadge workspace={meta?.workspace ?? council?.default_workspace ?? null} />
@@ -6408,7 +6576,8 @@ export default function App() {
                   <span>{status.peer}: {status.phase === "syncing" ? "Syncing…" : status.phase === "slow" ? "Still syncing…" : status.phase === "waiting" ? "Waiting to reconnect" : status.phase === "complete" ? "Sync complete" : "Sync failed"}</span>
                 </span>
               ))}
-              <ReleaseBuildBadge onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />
+              {repository && <ReleaseBuildBadge key={repository} repository={repository}
+                onFinished={() => void checkForUpdate(true, updateHooks).then(setUpdate).catch(() => undefined)} />}
               <MessagingIndicator />
               <LinkIndicator onConnectedCount={prefs.backdrop.enabled && prefs.backdrop.mode === "rain" ? setMeshPeers : undefined} onStatus={setLinkStatus} />
               {wallpaper && prefs.bingWallpaper && wallpaper.title && (
@@ -6809,7 +6978,7 @@ export default function App() {
               className={`btn small update-control update-control-${oneUpdate.tone}`}
               disabled={!oneUpdate.action || requestingUpdate}
               onClick={() => void useOneUpdate()}
-              title={oneUpdate.title}
+              title={!repository && oneUpdate.action === "check" ? "Choose your GitHub repository for updates" : oneUpdate.title}
             >
               <UpdateEmblem phase={oneUpdate.emblem} version={downloadingVersion} />
               <span>{oneUpdate.label}</span>
@@ -6996,6 +7165,7 @@ export default function App() {
       {(addPanel === "harness" || harnessPanel !== null) && (
         <Suspense fallback={null}>
           <CouncilHarnesses pilots={pilots} save={saveHarnesses}
+            versionMark={switchBladeMark} switchBladeUpdates={switchBladeUpdates}
             initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
             launch={launchHarness}
             back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
@@ -7144,6 +7314,9 @@ export default function App() {
           favorite={localAiFavorite}
           order={localAiOrder}
           customOrder={localAiOrder.length > 0}
+          autoBackup={autoLocalBackup}
+          minFreeRamMb={localBackupMinFreeRamMb}
+          cloudBelowPercent={localBackupCloudBelowPercent}
           onSave={saveLocalAiPreferences}
           onScout={() => api.scoutLocalModels()}
           onMove={storage.move}
@@ -7156,6 +7329,17 @@ export default function App() {
       )}
       {showRuleBooks && <RuleBooks conversation={current} onClose={() => setShowRuleBooks(false)} />}
       {demoTour && <DemoDirector />}
+      {chooseRepository && <UpdateRepository current={repository} close={() => setChooseRepository(false)}
+        saved={(repo) => {
+          sourceRevision.current++;
+          setUpdateRepository(repo);
+          setRepository(getUpdateRepository());
+          setUpdate(null);
+          setStaged(null);
+          setInstallerRequest(null);
+          setDownloadError("");
+          setUpdateNote(repo ? "Update repository verified." : "GitHub update checks disconnected.");
+        }} />}
       {showSettings && !showRuleBooks && (
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
@@ -7254,8 +7438,8 @@ export default function App() {
                 <h3 id="settings-access">AI permissions</h3>
                 <div className="section-label">AI access</div>
             <p className="muted small">
-              Applies in the conversation's project folder, or the default folder below. Without either, every AI is
-              chat-only.
+              Applies in the conversation's project folder or the default folder below. In automatic chat folders,
+              access is capped at Edit. Chat-only AIs stay chat-only.
             </p>
             <label className="access-row">
               <span className="agent-name">Every AI</span>
@@ -7339,12 +7523,13 @@ export default function App() {
                   api.setSuperHarness(on).then(() => setCouncil((c) => (c ? { ...c, super_harness: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
                 }}
               />
-              Use SwitchBlade automatically with local AIs
+              Use SwitchBlade{switchBladeMark} automatically with local AIs
             </label>
             <p className="muted small">
               Solve supported calculations locally and add short guidance for coding, reasoning and writing.
               You can still run SwitchBlade from Harnesses when this is off. See the Local AI work log for diagnostics when logging is on.
             </p>
+            {switchBladeUpdates}
             <label className="toggle">
               <input
                 type="checkbox"
@@ -7607,6 +7792,11 @@ export default function App() {
               ▶ Play the anime demo
             </button>
             <div className="section-label">Updates</div>
+            <div className="row wrap">
+              <span className="muted small">{repository ?? "No update repository connected"}</span>
+              <button className="btn ghost" disabled={updating || downloadingUpdate || requestingInstallers}
+                onClick={() => setChooseRepository(true)}>{repository ? "Change repository" : "Connect my repository"}</button>
+            </div>
             <label className="toggle">
               <input
                 type="checkbox"
@@ -7672,7 +7862,7 @@ export default function App() {
               >
                 {updating ? "Updating…" : staged ? `Update Now · ${staged.version}` : "Update Now"}
               </button>
-              <button title="Open the list of all Consilium releases on GitHub" className="link" onClick={() => openUrl(RELEASES_URL)}>
+              <button title="Open the releases in your GitHub repository" className="link" disabled={!repository} onClick={() => void openUpdateLink(RELEASES_URL)}>
                 All releases
               </button>
               <span className="muted update-status">
@@ -7682,10 +7872,10 @@ export default function App() {
             </div>
             {downloadError && <p className="error small" role="status">{downloadError}</p>}
             <div className="row wrap">
-              <button className="btn ghost" disabled={requestingInstallers} onClick={() => void buildInstallers()}>
+              <button className="btn ghost" disabled={requestingInstallers || !repository} onClick={() => void buildInstallers()}>
                 {requestingInstallers ? "Requesting installer builds…" : "Build draft installers"}
               </button>
-              <button className="link" onClick={() => openUrl("https://github.com/Ag3nt47/consilium-ai/actions/workflows/release.yml")}>
+              <button className="link" disabled={!repository} onClick={() => void openUpdateLink(`https://github.com/${repository}/actions/workflows/release.yml`)}>
                 Installer builds
               </button>
             </div>

@@ -24,7 +24,7 @@ use serde::Serialize;
 /// How long a model server may take to load its weights before Turn On gives up.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// Memory kept free for macOS/Windows and Consilium on top of the model's own needs.
-const HEADROOM_MB: u64 = 768;
+pub(crate) const HEADROOM_MB: u64 = 768;
 /// When the weights' size is unknown, assume a small (3B, 4-bit) model.
 const DEFAULT_NEED_MB: u64 = 3 * 1024;
 /// How long a server group whose launcher exited by itself gets to end after SIGTERM before the
@@ -108,7 +108,16 @@ pub(crate) fn test_power(id: &str, on: bool) {
             power.members.remove(id);
             power.servers.remove(&key);
         }
+        crate::auto_power::global().release(id);
     });
+}
+
+/// Marks a test's made-up model as on and owned by automatic fallback.
+#[cfg(test)]
+pub(crate) fn test_fallback_power(id: &str) {
+    let flag = AtomicBool::new(false);
+    let (published, _, _) = promote(id, &format!("test:{id}"), &flag, true);
+    assert!(published);
 }
 
 fn with_power_in<R>(lock: &Mutex<Option<Power>>, f: impl FnOnce(&mut Power) -> R) -> R {
@@ -200,6 +209,7 @@ fn prune(power: &mut Power) {
         if let Some(server) = power.servers.remove(&key) {
             for user in &server.users {
                 power.members.remove(user);
+                crate::auto_power::global().release(user);
             }
             lost(&server.users);
             // The launcher has exited; anything left in its group goes too. The group stays
@@ -328,8 +338,8 @@ pub fn is_powered_off(id: &str) -> bool {
 
 /// Keep manual-only and archived cards out of the standby queue, including saved old rankings.
 pub(crate) fn automatic_start_allowed(id: &str) -> bool {
-    crate::customai::entry(id).is_none_or(|entry| {
-        crate::red_team::member_id(&entry).is_none() && !crate::model_archive::archived_entry(&entry)
+    !crate::red_team::specialist(id) && crate::customai::entry(id).is_none_or(|entry| {
+        !crate::red_team::specialist_entry(&entry) && !crate::model_archive::archived_entry(&entry)
     })
 }
 
@@ -460,6 +470,10 @@ fn script_model(text: &str) -> Option<PathBuf> {
 
 /// Memory this model needs: its weights plus a quarter for the context cache, and headroom.
 fn need_mb(launcher: Option<&Launcher>) -> u64 {
+    need_mb_with_headroom(launcher, HEADROOM_MB)
+}
+
+fn need_mb_with_headroom(launcher: Option<&Launcher>, headroom_mb: u64) -> u64 {
     let weights = match launcher {
         Some(Launcher::Program(p)) => std::fs::read_to_string(p)
             .ok()
@@ -468,7 +482,7 @@ fn need_mb(launcher: Option<&Launcher>) -> u64 {
             .map(|m| m.len() / (1024 * 1024)),
         _ => None,
     };
-    weights.map(|w| w + w / 4).unwrap_or(DEFAULT_NEED_MB) + HEADROOM_MB
+    weights.map(|w| w + w / 4).unwrap_or(DEFAULT_NEED_MB).saturating_add(headroom_mb)
 }
 
 fn available_mb() -> u64 {
@@ -1203,8 +1217,15 @@ fn model_memory(
     (identity, additional)
 }
 
+#[cfg(test)]
 fn shared_memory_plan(
     model: &str, on_models: &[String], tags: &[crate::ollama::OllamaTagModel], loaded: &[crate::ollama::OllamaTagModel], default_need: u64,
+) -> (u64, u64) {
+    shared_memory_plan_with_headroom(model, on_models, tags, loaded, default_need, HEADROOM_MB)
+}
+
+fn shared_memory_plan_with_headroom(
+    model: &str, on_models: &[String], tags: &[crate::ollama::OllamaTagModel], loaded: &[crate::ollama::OllamaTagModel], default_need: u64, headroom_mb: u64,
 ) -> (u64, u64) {
     let (identity, additional) = model_memory(model, tags, loaded, default_need);
     let mut seen = HashSet::from([identity]);
@@ -1212,10 +1233,10 @@ fn shared_memory_plan(
         let (identity, additional) = model_memory(other, tags, loaded, default_need);
         if seen.insert(identity) { reserved.saturating_add(additional) } else { reserved }
     });
-    (additional.saturating_add(HEADROOM_MB), reserved)
+    (additional.saturating_add(headroom_mb), reserved)
 }
 
-async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, cancel: &AtomicBool, fallback: bool, force: bool, freed: Vec<String>) -> Result<PowerReport, String> {
+async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, cancel: &AtomicBool, fallback: bool, force: bool, freed: Vec<String>, headroom_mb: u64) -> Result<PowerReport, String> {
     let _admission = SHARED_ADMISSION.lock().await;
     let id = entry.id.as_str();
     let name = entry.name.as_str();
@@ -1223,7 +1244,6 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
     if cancel.load(Ordering::SeqCst) { return Err(cancelled()); }
     let is_ollama = reqwest::Url::parse(&entry.base_url).ok().and_then(|url| url.port_or_known_default()) == Some(11434);
     if !force && (is_ollama || fallback) {
-        let default_need = need_mb(launcher_for(id).as_ref());
         let (need, reserved) = if is_ollama {
             let url = entry.base_url.trim_end_matches('/').trim_end_matches("/v1").trim_end_matches('/');
             let (tags, loaded) = tokio::join!(crate::ollama::list_models(Some(url)), crate::ollama::loaded_models(Some(url)));
@@ -1233,15 +1253,21 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
             let users: Vec<String> = with_power(|power| power.members.iter().filter(|(_, address)| address.as_str() == key)
                 .map(|(id, _)| id.clone()).collect());
             let models: Vec<String> = users.iter().filter_map(|id| crate::customai::entry(id)).map(|model| model.model).collect();
-            shared_memory_plan(&entry.model, &models, &tags.unwrap_or_default(), &loaded.unwrap_or_default(), default_need)
+            let default_need = need_mb(launcher_for(id).as_ref());
+            shared_memory_plan_with_headroom(&entry.model, &models, &tags.unwrap_or_default(), &loaded.unwrap_or_default(), default_need, headroom_mb)
         } else {
-            (default_need, 0)
+            (need_mb_with_headroom(launcher_for(id).as_ref(), headroom_mb), 0)
         };
         if cancel.load(Ordering::SeqCst) { return Err(cancelled()); }
         let free = available_mb();
         let avail = free.saturating_sub(reserved);
         if avail < need {
-            let detail = format!("{} needs about {:.1} GB of additional free memory. {:.1} GB is free and {:.1} GB is reserved for other switched-on models whose weights are not resident; {:.1} GB remains for this start. Consilium left the shared server and other models running.",
+            let reserve_note = if headroom_mb != HEADROOM_MB {
+                format!(" (includes {:.1} GB backup RAM reserve)", headroom_mb as f64 / 1024.0)
+            } else {
+                String::new()
+            };
+            let detail = format!("{} needs about {:.1} GB of additional free memory{reserve_note}. {:.1} GB is free and {:.1} GB is reserved for other switched-on models whose weights are not resident; {:.1} GB remains for this start. Consilium left the shared server and other models running.",
                 entry.name, need as f64 / 1024.0, free as f64 / 1024.0, reserved as f64 / 1024.0, avail as f64 / 1024.0);
             let apps = if fallback { Vec::new() } else { top_apps(5) };
             return Ok(report(id, "off", freed, need, free, Some(need - avail), apps, detail));
@@ -1260,22 +1286,26 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
 /// Turns a local model on: frees room if needed, starts its server and waits for it to answer.
 /// With `force`, it starts even when memory still looks short after freeing what it safely can.
 pub async fn turn_on(id: &str, force: bool) -> Result<PowerReport, String> {
-    turn_on_inner(id, force, false, true).await
+    turn_on_inner(id, force, false, true, HEADROOM_MB).await
 }
 
 /// Turn On for one model of a Turn On All: a model that is already on is never stopped to make
 /// room for the next one, so each model that fits stays on.
 pub async fn turn_on_keeping_others(id: &str) -> Result<PowerReport, String> {
-    turn_on_inner(id, false, false, false).await
+    turn_on_inner(id, false, false, false, HEADROOM_MB).await
 }
 
 /// Automatic standby must never displace a model the user already switched on.
 /// Claim ownership only if this start actually changes the card from off to on.
 pub(crate) async fn turn_on_for_fallback(id: &str) -> Result<PowerReport, String> {
-    turn_on_inner(id, false, true, false).await
+    turn_on_for_fallback_with_reserve(id, HEADROOM_MB).await
 }
 
-async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -> Result<PowerReport, String> {
+pub(crate) async fn turn_on_for_fallback_with_reserve(id: &str, min_free_ram_mb: u64) -> Result<PowerReport, String> {
+    turn_on_inner(id, false, true, false, min_free_ram_mb).await
+}
+
+async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool, headroom_mb: u64) -> Result<PowerReport, String> {
     if !controlled(id) {
         return Err("Only local models on this computer have an on/off switch.".into());
     }
@@ -1285,6 +1315,9 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
         }
         if fallback && crate::red_team::member_id(&entry).is_some() {
             return Err("Red Team AI cards require an explicit start.".into());
+        }
+        if fallback && crate::red_team::specialist_entry(&entry) {
+            return Err("Blue Team AI cards require an explicit start.".into());
         }
     }
     let cancel = with_power(|power| {
@@ -1322,13 +1355,13 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
     let existing = existing_server(&base_url).await;
     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
     if existing? {
-        return share_existing_server(&entry, &key, &cancel, fallback, force, Vec::new()).await;
+        return share_existing_server(&entry, &key, &cancel, fallback, force, Vec::new(), headroom_mb).await;
     }
 
     let launcher = launcher_for(id).ok_or_else(|| {
         format!("Consilium couldn't find how to start {}. Save a launcher for it (a script in ~/.local/bin ending in -server that passes --port), or start its server yourself and press Turn On again.", entry.name)
     })?;
-    let need = need_mb(Some(&launcher));
+    let need = need_mb_with_headroom(Some(&launcher), headroom_mb);
 
     // Make room: stop the other local model servers Consilium started.
     let mut freed = Vec::new();
@@ -1362,8 +1395,13 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
     }
     if avail < need && !force {
         let short = need - avail;
+        let reserve_note = if headroom_mb != HEADROOM_MB {
+            format!(" (includes {:.1} GB backup RAM reserve)", headroom_mb as f64 / 1024.0)
+        } else {
+            String::new()
+        };
         return Ok(report(id, "off", freed, need, avail, Some(short), top_apps(5), format!(
-            "{} needs about {:.1} GB of free memory and {:.1} GB is free. Close an app you don't need, or choose Start anyway (the computer may slow down while it runs).",
+            "{} needs about {:.1} GB of free memory{reserve_note} and {:.1} GB is free. Close an app you don't need, or choose Start anyway (the computer may slow down while it runs).",
             entry.name, need as f64 / 1024.0, avail as f64 / 1024.0,
         )));
     }
@@ -1373,7 +1411,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
     let existing = existing_server(&base_url).await;
     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
     if existing? {
-        return share_existing_server(&entry, &key, &cancel, fallback, force, freed).await;
+        return share_existing_server(&entry, &key, &cancel, fallback, force, freed, headroom_mb).await;
     }
     let capture = StartupCapture::new();
     // From here the process lives in this start's entry, where Turn Off, deletion and quitting
@@ -1405,7 +1443,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -
                     let existing = existing_server(&base_url).await;
                     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
                     if matches!(existing, Ok(true)) {
-                        return share_existing_server(&entry, &key, &cancel, fallback, force, freed).await;
+                        return share_existing_server(&entry, &key, &cancel, fallback, force, freed, headroom_mb).await;
                     }
                 }
                 return Err(format!("{}'s server stopped while starting ({status}). {}", entry.name, cause.explanation()));
@@ -1685,6 +1723,15 @@ mod tests {
     fn unknown_weights_assume_a_small_model_plus_headroom() {
         assert_eq!(need_mb(None), DEFAULT_NEED_MB + HEADROOM_MB);
         assert_eq!(need_mb(Some(&Launcher::Ollama)), DEFAULT_NEED_MB + HEADROOM_MB);
+        assert_eq!(need_mb_with_headroom(None, 4096), DEFAULT_NEED_MB + 4096);
+        assert_eq!(
+            shared_memory_plan_with_headroom("unknown", &[], &[], &[], need_mb(None), 4096),
+            (DEFAULT_NEED_MB + 4096, 0)
+        );
+        assert_eq!(
+            shared_memory_plan_with_headroom("unknown:7b", &[], &[], &[], need_mb(None), 4096),
+            (7 * 1024 + (7 * 1024) / 4 + 4096, 0)
+        );
     }
 
     #[test]

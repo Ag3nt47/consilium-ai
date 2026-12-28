@@ -133,7 +133,7 @@ pub fn keep_warm(config: std::sync::Arc<crate::config::Config>) {
     tauri::async_runtime::spawn(async move {
         let Ok(client) = reqwest::Client::builder().user_agent("Consilium").timeout(Duration::from_secs(300)).build() else { return };
         loop {
-            let members = config.get().members;
+            let members = config.regular().members;
             let mut targets: Vec<(String, String)> = members
                 .iter()
                 .filter_map(|m| crate::agents::by_id(m))
