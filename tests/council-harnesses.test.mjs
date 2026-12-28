@@ -37,13 +37,13 @@ test("adding from any list and changing a pilot updates just that harness, inclu
   }
 });
 
-test("reference cards accept pilots but cannot become runnable by changing saved data", () => {
+test("reference cards accept pilots and run with their assigned AI without spoofing saved data", () => {
   assert.equal(references.length, 4);
   for (const card of references) {
     const [item] = restore([{ ...card, name: "renamed", instructions: "override", agent: "gpt" }]);
     assert.deepEqual(item, { ...card, agent: "gpt" });
-    assert.match(harnessBlocker(item, { id: "gpt", access: "edit" }, "/test", [adapter]), /Reference only/);
-    assert.throws(() => harnessPrompt(item, "Test"), /no runnable adapter/);
+    assert.equal(harnessBlocker(item, { id: "gpt", access: "edit" }, "/test", [adapter]), "");
+    assert.match(harnessPrompt(item, "Test"), new RegExp(`Run the ${card.name} harness\\.`));
     assert.deepEqual(restore([{ ...card, kind: "app" }]), []);
   }
 });

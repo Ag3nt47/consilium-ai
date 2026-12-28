@@ -31,8 +31,7 @@ export function RedTeamSection({ agents, archives, recover, move, conversation, 
               <span className="agent-favorite-star" aria-label="Starred priority" role="img" title="Starred priority">★</span>
               {card.name}
             </strong>
-            <small className="muted">Harness · Off</small>
-            <small>Reference only. No runnable adapter is connected.</small>
+            <small className="muted">Harness</small>
           </li>
         ))}
       </ol>
