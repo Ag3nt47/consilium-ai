@@ -31,6 +31,11 @@
         "maxChecks": 6,
         "task": "https://github.com/Ag3nt47/consilium-ai/pull/574",
         "reason": "Optional module renderers require a native subframe navigation guard. Windows has the WebView2 guard; macOS and Linux withhold renderer documents and file bytes pending equivalent isolation. Built-in previews remain available."
+      },
+      "src-tauri/src/wifi/ethernet.rs": {
+        "maxChecks": 17,
+        "task": "#5159",
+        "reason": "Windows and macOS have enable-only Ethernet recovery with administrative-state readback. Linux remains observation-only until a bounded NetworkManager/polkit authorization flow can avoid an unsolicited background privilege prompt."
       }
     }
   },
@@ -203,7 +208,7 @@
       "src-tauri/src/watchdog_sleep.rs": "OS sleep inhibition (caffeinate, SetThreadExecutionState, systemd-inhibit).",
       "src-tauri/src/wifi.rs": "OS Wi-Fi RSSI and enable-only radio recovery adapters for CoreWLAN macOS, Native WLAN Windows, and NetworkManager Linux (#4447).",
       "src-tauri/src/wifi/linux_radio.rs": "Linux NetworkManager adapter; pure radio-state policy tests compile on every platform (#4447).",
-      "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux.",
+      "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux; enable-only recovery on Windows and macOS while the Linux authorization port remains tracked in #5159.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
     }

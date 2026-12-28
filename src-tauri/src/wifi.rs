@@ -132,6 +132,20 @@ pub(crate) fn recover_radio_power(
     outcome
 }
 
+/// Enable one administratively disabled physical Ethernet service while a saved peer is offline.
+/// Platform adapters never request elevation themselves: Windows returns access denied and macOS
+/// reports the one-time administrator setup requirement unless Consilium is already authorized.
+/// A successful setter is always followed by an OS readback before the route dialler is woken.
+pub(crate) fn recover_ethernet_power(
+    authorized: tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let outcome = ethernet::recover(&authorized);
+    if !authorized.is_cancelled() && matches!(outcome, Ok(true)) {
+        *ETHERNET_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+    outcome
+}
+
 /// Turns on the default macOS Wi-Fi interface through Apple's public CoreWLAN
 /// API. The caller decides whether mesh recovery is warranted; this function
 /// never turns a radio off, never changes the joined network, and verifies the

@@ -24,13 +24,17 @@ impl Discovery {
             stopped: CancellationToken::new(),
         };
         discovery.daemon.disable_interface(IfKind::Predicate(IfPredicate::new(move |interface| {
-            !private_lan(interface.ip()) || (!ipv6 && interface.ip().is_ipv6())
+            !super::direct_lan_interface(interface)
+                || !private_lan(interface.ip())
+                || (!ipv6 && interface.ip().is_ipv6())
         })))?;
         let label = format!("consilium-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let mut service = ServiceInfo::new(SERVICE, &label, &format!("{label}.local."), "", port, None)?
             .enable_addr_auto();
         service.set_interfaces(vec![IfKind::Predicate(IfPredicate::new(move |interface| {
-            private_lan(interface.ip()) && (ipv6 || interface.ip().is_ipv4())
+            super::direct_lan_interface(interface)
+                && private_lan(interface.ip())
+                && (ipv6 || interface.ip().is_ipv4())
         }))]);
         discovery.daemon.register(service)?;
         Ok(discovery)
@@ -82,13 +86,17 @@ impl Discovery {
         }
         drop(browse);
         let candidates = hints.into_iter().flat_map(|(ip, scope)| {
-            interfaces.iter().filter_map(move |interface| match (ip, &interface.addr) {
-                (IpAddr::V4(ip), if_addrs::IfAddr::V4(address)) => on_link(address, ip).then(|| {
-                    (SocketAddrV4::new(address.ip, 0).into(), SocketAddrV4::new(ip, port).into())
-                }),
-                (IpAddr::V6(ip), if_addrs::IfAddr::V6(address)) => ipv6_candidate(address, interface.index, ip, scope, port),
-                _ => None,
-            })
+            interfaces.iter()
+                .filter(|interface| super::direct_lan_interface(interface))
+                .filter_map(move |interface| match (ip, &interface.addr) {
+                    (IpAddr::V4(ip), if_addrs::IfAddr::V4(address)) => on_link(address, ip).then(|| {
+                        (SocketAddrV4::new(address.ip, 0).into(), SocketAddrV4::new(ip, port).into())
+                    }),
+                    (IpAddr::V6(ip), if_addrs::IfAddr::V6(address)) => {
+                        ipv6_candidate(address, interface.index, ip, scope, port)
+                    },
+                    _ => None,
+                })
         }).collect();
         super::verify_discovery_candidates(candidates).await
     }

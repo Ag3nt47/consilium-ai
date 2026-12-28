@@ -3205,7 +3205,13 @@ impl Link {
         let attempt = authorized.child_token();
         let _cancel_on_exit = attempt.clone().drop_guard();
         let wifi_token = attempt.clone();
-        let wifi = tokio::task::spawn_blocking(move || crate::wifi::recover_radio_power(wifi_token));
+        let ethernet_token = attempt.clone();
+        let wifi = tokio::task::spawn_blocking(move || {
+            crate::wifi::recover_radio_power(wifi_token)
+        });
+        let ethernet = tokio::task::spawn_blocking(move || {
+            crate::wifi::recover_ethernet_power(ethernet_token)
+        });
         let bluetooth = async {
             if crate::bluetooth::is_enabled() {
                 crate::bluetooth::recover_radio_power(attempt.clone()).await
@@ -3213,16 +3219,22 @@ impl Link {
                 Ok(false)
             }
         };
-        let (wifi, bluetooth) = tokio::join!(wifi, bluetooth);
+        let (wifi, ethernet, bluetooth) = tokio::join!(wifi, ethernet, bluetooth);
         *last_attempt = Some(Instant::now());
         if authorized.is_cancelled() {
             return;
         }
         let wifi = wifi.unwrap_or_else(|error| Err(format!("Automatic Wi-Fi recovery worker failed: {error}")));
-        for error in [wifi.as_ref().err(), bluetooth.as_ref().err()].into_iter().flatten() {
-            eprintln!("peer link radio recovery: {error}");
+        let ethernet = ethernet.unwrap_or_else(|error| {
+            Err(format!("Automatic Ethernet recovery worker failed: {error}"))
+        });
+        for error in [wifi.as_ref().err(), ethernet.as_ref().err(), bluetooth.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            eprintln!("peer link interface recovery: {error}");
         }
-        if wifi.unwrap_or(false) || bluetooth.unwrap_or(false) {
+        if wifi.unwrap_or(false) || ethernet.unwrap_or(false) || bluetooth.unwrap_or(false) {
             // Radio state alone is not success. Wake the ordinary route dialler;
             // only its authenticated handshake is allowed to publish connected.
             self.0.wake_dial.notify_waiters();
@@ -4103,6 +4115,9 @@ async fn discover_lan(port: u16) -> Result<Vec<String>, String> {
     let own: std::collections::HashSet<_> = interfaces.iter().map(|interface| interface.ip()).collect();
     let mut candidates = Vec::new();
     for interface in interfaces {
+        if !direct_lan_interface(&interface) {
+            continue;
+        }
         let if_addrs::IfAddr::V4(address) = interface.addr else { continue };
         if !(address.ip.is_private() || address.ip.is_link_local()) {
             continue;
@@ -4277,7 +4292,11 @@ fn sample_local_ip_addrs(port: u16, ipv6_enabled: bool) -> Vec<String> {
 fn enumerate_local_ip_addrs(port: u16, ipv6_enabled: bool) -> Vec<String> {
     let mut ipv4 = Vec::new();
     let mut ipv6 = Vec::new();
-    for interface in if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter(|i| !i.is_loopback()) {
+    for interface in if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| !interface.is_loopback() && mesh_route_interface(interface))
+    {
         if let Some((is_ipv6, endpoint)) = local_ip_endpoint(interface.ip(), interface.index, port) {
             if !is_ipv6 {
                 ipv4.push(endpoint);
@@ -4381,6 +4400,51 @@ fn route_ip_allowed(ip: std::net::IpAddr) -> bool {
         }
         std::net::IpAddr::V6(v6) => v6.is_loopback() || ipv6_link_local(v6) || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
+}
+
+/// A VPN exit adapter can use an RFC1918 address too, so address ranges alone cannot tell a
+/// directly reachable mesh route from the Proton tunnel. Keep Tailscale and other intentional
+/// private meshes available, while refusing adapters which explicitly identify themselves as
+/// Proton/PVPN. Unnamed tunnels are filtered from LAN discovery below, not from authenticated
+/// route advertising, because an utun/tun address may itself be the person's chosen mesh.
+fn mesh_route_interface(interface: &if_addrs::Interface) -> bool {
+    mesh_route_interface_identity(&interface.name, interface.ip())
+}
+
+fn mesh_route_interface_identity(name: &str, ip: IpAddr) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.contains("proton") || name.contains("pvpn") {
+        return false;
+    }
+    // Do not infer an exit VPN from 10/8 or another private range: a physical home/office LAN or
+    // an explicit WireGuard mesh may legitimately use it. This CGNAT check documents and tests
+    // the Tailscale case without making it the only tunnel allowed here.
+    name.contains("tailscale") || is_cgnat(ip) || route_ip_allowed(ip)
+}
+
+/// mDNS and subnet scanning belong only on directly attached LAN interfaces. Tailscale remains a
+/// valid advertised/dialled route, but multicast discovery through a point-to-point tunnel is not
+/// local-LAN discovery and can be intercepted or suppressed by an exit VPN.
+fn direct_lan_interface(interface: &if_addrs::Interface) -> bool {
+    mesh_route_interface(interface)
+        && !interface.is_p2p
+        && direct_lan_interface_identity(&interface.name, interface.ip())
+}
+
+fn direct_lan_interface_identity(name: &str, ip: IpAddr) -> bool {
+    let name = name.to_ascii_lowercase();
+    mesh_route_interface_identity(&name, ip)
+        && !name.contains("tailscale")
+        && !["utun", "tun", "tap", "wg"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn is_cgnat(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if {
+        let octets = ip.octets();
+        octets[0] == 100 && octets[1] & 0xc0 == 64
+    })
 }
 
 fn ipv6_link_local(ip: Ipv6Addr) -> bool {
@@ -6094,6 +6158,34 @@ mod tests {
         }
         assert!(route_socket_allowed("[fe80::1%7]:8470".parse().unwrap()));
         assert!(!route_socket_allowed("[fe80::1]:8470".parse().unwrap()));
+    }
+
+    #[test]
+    fn vpn_exit_interfaces_are_not_mesh_routes_or_local_discovery() {
+        let lan: IpAddr = "10.20.30.4".parse().unwrap();
+        let tailscale: IpAddr = "100.87.1.4".parse().unwrap();
+        assert!(mesh_route_interface_identity("Ethernet", lan));
+        assert!(direct_lan_interface_identity("Ethernet", lan));
+        assert!(mesh_route_interface_identity("tailscale0", tailscale));
+        assert!(!direct_lan_interface_identity("tailscale0", tailscale));
+
+        for name in ["ProtonVPN", "pvpn-killswitch"] {
+            assert!(!mesh_route_interface_identity(name, lan), "{name}");
+            assert!(!direct_lan_interface_identity(name, lan), "{name}");
+        }
+        assert!(!mesh_route_interface_identity("ProtonVPN", tailscale));
+        for name in ["utun4", "tun0", "tap12"] {
+            assert!(mesh_route_interface_identity(name, lan), "{name}");
+            assert!(!direct_lan_interface_identity(name, lan), "{name}");
+        }
+        // A macOS Tailscale Network Extension may also be surfaced as utunN. Its CGNAT address
+        // remains a usable authenticated route, but is never used for multicast discovery.
+        assert!(mesh_route_interface_identity("utun7", tailscale));
+        assert!(!direct_lan_interface_identity("utun7", tailscale));
+        // Generic WireGuard can be an intentional mesh route even when it uses 10/8. Only its
+        // mDNS/subnet scan is suppressed; RFC1918 by itself is never treated as Proton VPN.
+        assert!(mesh_route_interface_identity("wg0", lan));
+        assert!(!direct_lan_interface_identity("wg0", lan));
     }
 
     #[test]
