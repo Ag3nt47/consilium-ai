@@ -4233,7 +4233,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     let now = crate::store::now_ms();
                     let ready: Vec<String> = engine
                         .config
-                        .get()
+                        .regular()
                         .members
                         .into_iter()
                         .filter(|m| crate::agents::by_id(m).is_some_and(crate::agents::installed) && engine.bench.until(m, now).is_none())

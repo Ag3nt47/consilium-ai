@@ -57,21 +57,30 @@ fn gh() -> Option<PathBuf> {
     crate::bridge::find_tool("gh")
 }
 
-pub fn request_draft_installers(data: &Path) -> Result<Option<String>, String> {
+pub fn request_draft_installers(data: &Path, repository: &str) -> Result<Option<String>, String> {
+    crate::update_source::ensure_current(data, repository)?;
     let program = gh().ok_or("Install and sign in to the GitHub CLI to build installers.")?;
     let output = run(&program, data, &[
-        "workflow", "run", "release.yml", "--repo", "Ag3nt47/consilium-ai",
+        "workflow", "run", "release.yml", "--repo", &format!("github.com/{repository}"),
         "--ref", "main", "--raw-field", "draft_only=true",
     ])?;
-    Ok(installer_run_url(&output))
+    Ok(installer_run_url(repository, &output))
 }
 
-fn installer_run_url(output: &str) -> Option<String> {
-    const PREFIX: &str = "https://github.com/Ag3nt47/consilium-ai/actions/runs/";
+fn installer_run_url(repository: &str, output: &str) -> Option<String> {
+    let prefix = format!("https://github.com/{repository}/actions/runs/");
     output.lines().map(str::trim).find_map(|line| {
-        let id = line.strip_prefix(PREFIX)?;
+        let id = line.strip_prefix(&prefix)?;
         (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then(|| line.to_string())
     })
+}
+
+#[test]
+fn draft_installer_links_are_scoped_to_the_selected_repository() {
+    let url = "https://github.com/alice/app/actions/runs/123";
+    assert_eq!(installer_run_url("alice/app", url).as_deref(), Some(url));
+    assert_eq!(installer_run_url("other/app", url), None);
+    assert_eq!(installer_run_url("alice/app", &format!("{url}/jobs")), None);
 }
 
 /// Runs a command in `dir` with a hard timeout, returning stdout when it succeeds.

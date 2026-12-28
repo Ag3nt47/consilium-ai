@@ -35,7 +35,7 @@ pub struct BankedReset {
 
 /// Reads the site's documented machine summary with the system's curl, like the Codex forecast.
 pub async fn fetch() -> Option<ClaudeResets> {
-    let ua = format!("Consilium/{} (+https://github.com/Ag3nt47/consilium-ai)", env!("CARGO_PKG_VERSION"));
+    let ua = format!("Consilium/{}", env!("CARGO_PKG_VERSION"));
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(["-fsS", "--max-time", "10", "-A", &ua, SUMMARY_URL]).stdin(std::process::Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]

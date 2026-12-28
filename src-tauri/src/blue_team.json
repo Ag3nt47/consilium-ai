@@ -1,0 +1,20 @@
+[
+  {
+    "id": "blueteam-gguf",
+    "name": "BlueTeam 1.5B",
+    "source": "joker4747/blueteam-gguf",
+    "description": "Experimental small model for log review, detection rules and hardening."
+  },
+  {
+    "id": "damiapoquet_nanbeige4.3-3b-secops-gguf",
+    "name": "Nanbeige SecOps 3B",
+    "source": "bartowski/DamiaPoquet_Nanbeige4.3-3B-SecOps-GGUF",
+    "description": "SOC alert triage and detection queries. The Q4_K_M file is 2.68 GB."
+  },
+  {
+    "id": "qwen4-35b-a3b-cyberdefence-gguf",
+    "name": "CyberDefence 35B",
+    "source": "Rumiii/Qwen4-35B-A3B-CyberDefence-GGUF",
+    "description": "Incident response and detection. Q4_K_M needs 36.1 GB for weights alone."
+  }
+]

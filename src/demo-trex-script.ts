@@ -128,7 +128,7 @@ export const TREX_OUTRO = {
   lines: [
     "Several AIs in one conversation. Cards they draw from data. A 3D model you can turn, animate and hear. Real files at the end.",
     "Free and open source, for Windows, macOS and Linux.",
-    "Download: github.com/Ag3nt47/consilium-ai",
+    "Download from your Consilium release page",
     "Play this demo yourself: Settings, App and updates, Play the demo.",
   ],
   say: "That was Consilium. Several A.I.s in one conversation, cards they draw from data, a 3D model you can turn, animate and hear, and real files at the end. Everything you saw is in the app today. It is free and open source, for Windows, Mac and Linux. The download link is on screen, and you can play this demo yourself from Settings.",

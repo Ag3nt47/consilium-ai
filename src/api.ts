@@ -214,6 +214,7 @@ export interface OllamaModel {
 
 /** The local receipt remains available with the drive disconnected. */
 export interface ArchivedModel {
+  red_team?: string;
   model: string;
   bytes: number;
   /** Parent of the Consilium-models folder on the selected drive. */
@@ -447,6 +448,8 @@ export interface Council {
   local_focus?: boolean;
   /** Run the built-in SwitchBlade on ordinary local turns by default. */
   super_harness?: boolean;
+  /** Version compiled into the running native app, independent of screen updates. */
+  super_harness_version?: string;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
   local_checks?: boolean;
   /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
@@ -1351,6 +1354,8 @@ const appApi = {
   /** Asks every council member for a one-word reply, in parallel. Uses a little of each AI's allowance. */
   selfCheck: () => invoke<CheckResult[]>("self_check"),
   getCouncil: () => invoke<Council>("get_council"),
+  getUpdateRepository: () => invoke<string | null>("get_update_repository"),
+  setUpdateRepository: (repository: string | null) => invoke<string | null>("set_update_repository", { repository }),
   setLocalAiPreferences: (
     favorite: string | null,
     order: string[],
@@ -1385,6 +1390,7 @@ const appApi = {
   setModel: (agent: string, model: string | null) => invoke<void>("set_model", { agent, model }),
   listModels: (agent: string) => invoke<ModelChoice[]>("list_models", { agent }),
   setWorkspace: (id: string, folder: string | null) => invoke<Conversation>("set_workspace", { id, folder }),
+  chatWorkFolder: (id: string) => invoke<string | null>("chat_work_folder", { id }),
   /** Shows the system folder picker; returns the chosen folder or null. */
   pickFolder: async (): Promise<string | null> => {
     const r = await openDialog({ directory: true, multiple: false, title: "Choose the project folder for this conversation" });
@@ -1421,6 +1427,7 @@ const appApi = {
   /** Ranks every model Ollama has installed for this computer, including those not in the council. */
   scoutLocalModels: (baseUrl?: string) => invoke<ScoutReport>("scout_local_models", { baseUrl }),
   archivedModels: () => invoke<ArchivedModel[]>("archived_models"),
+  pinnedLocalModels: () => invoke<{ name: string; model: string }[]>("pinned_local_models"),
   archiveModel: (model: string, folder: string, restore: boolean, apply: boolean) =>
     invoke<ModelTransferReport>("archive_model", { model, folder, restore, apply }),
   redownloadModel: (model: string) => invoke<string>("redownload_model", { model }),

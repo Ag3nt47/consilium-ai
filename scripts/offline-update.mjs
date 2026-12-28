@@ -8,6 +8,7 @@ import {
   closeSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -18,15 +19,10 @@ import {
 import { homedir, hostname, platform } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { validRepository } from "../src/update-repository.mjs";
 
 export const LEDGER_VERSION = 1;
 export const MAX_CANDIDATES = 32;
-export const TRUSTED_REMOTES = new Set([
-  "https://github.com/Ag3nt47/consilium-ai",
-  "https://github.com/Ag3nt47/consilium-ai.git",
-  "git@github.com:Ag3nt47/consilium-ai.git", // consilium-allow-secret-scan (trusted GitHub SSH remote)
-  "ssh://git@github.com/Ag3nt47/consilium-ai.git", // consilium-allow-secret-scan (trusted GitHub SSH URL)
-]);
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const APP_ID = "io.github.ag3nt47.consilium";
@@ -41,6 +37,46 @@ const DATA = process.env.CONSILIUM_DATA || (
 const QUEUE_DIR = join(DATA, "offline-updates");
 const LEDGER = join(QUEUE_DIR, "candidates.json");
 const LOCK = join(QUEUE_DIR, "candidates.lock");
+
+// Only the app's explicit, local selection is eligible. The online publisher verifies
+// ownership again when connected. Preparing a candidate must work entirely offline.
+export function readUpdateRepository(data = DATA) {
+  try {
+    const path = join(data, "update-source.json");
+    const metadata = lstatSync(path);
+    if (!metadata.isFile() || metadata.size > 1024) return null;
+    const text = readFileSync(path, "utf8");
+    const source = JSON.parse(text);
+    // This single-field schema cannot contain a second colon, even in a valid slug.
+    // Reject duplicate keys as the native serde reader does.
+    if (text.indexOf(":") !== text.lastIndexOf(":") || Object.keys(source).length !== 1) return null;
+    return validRepository(source.repository) ? source.repository : null;
+  } catch {
+    return null;
+  }
+}
+
+function remoteRepository(remote) {
+  if (typeof remote !== "string") return null;
+  const https = /^https:\/\/github\.com\/(.+)$/i.exec(remote);
+  const slug = https ? https[1].replace(/\.git$/i, "")
+    : /^(?:git@github\.com:|ssh:\/\/git@github\.com\/)(.+)\.git$/i.exec(remote)?.[1];
+  return validRepository(slug) ? slug.toLowerCase() : null;
+}
+
+export function matchesOrigin(repository, fetchUrl, pushUrl) {
+  return validRepository(repository) && remoteRepository(fetchUrl) === repository.toLowerCase()
+    && remoteRepository(pushUrl) === repository.toLowerCase();
+}
+
+function checkedOrigin(repository) {
+  const remote = git(["remote", "get-url", "--all", "origin"]);
+  const push = git(["remote", "get-url", "--push", "--all", "origin"]);
+  if (!matchesOrigin(repository, remote, push)) {
+    fail("The GitHub fetch and push URLs for origin must both match your selected update repository.");
+  }
+  return remote;
+}
 
 function fail(message) {
   throw new Error(message);
@@ -86,16 +122,19 @@ export function publishBranch(device, commit, queuedAtMs) {
   return `ai/offline/${safePart(device)}/${stamp}-${commit.slice(0, 12).toLowerCase()}`;
 }
 
-export function validCandidate(candidate) {
-  return Boolean(candidate &&
+function storedCandidate(candidate) {
+  const repository = remoteRepository(candidate?.remote);
+  const pr = candidate?.pr_url;
+  return Boolean(repository &&
     candidate.schema === LEDGER_VERSION &&
     typeof candidate.repo === "string" && candidate.repo.length > 0 &&
-    TRUSTED_REMOTES.has(candidate.remote) &&
+    (pr == null || (typeof pr === "string" && /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/[1-9]\d*$/i.exec(pr)?.[1].toLowerCase() === repository)) &&
     /^[0-9a-f]{40}$/i.test(candidate.commit) &&
     /^[0-9a-f]{40}$/i.test(candidate.base_commit) &&
     candidate.target_branch === "main" &&
     /^ai\/offline\/[a-z0-9._-]+\/[a-z0-9._-]+$/i.test(candidate.publish_branch) &&
     !candidate.publish_branch.includes("..") &&
+    !candidate.publish_branch.endsWith(".") &&
     !candidate.publish_branch.split("/").some((part) => part.toLowerCase().endsWith(".lock")) &&
     typeof candidate.title === "string" && candidate.title.length > 0 && candidate.title.length <= 120 &&
     !/[\r\n]/.test(candidate.title) &&
@@ -107,6 +146,11 @@ export function validCandidate(candidate) {
     candidate.checks.every((check) => check && typeof check.name === "string" && check.name.length <= 80 && check.ok === true));
 }
 
+export function validCandidate(candidate, repository) {
+  return validRepository(repository) && remoteRepository(candidate?.remote) === repository.toLowerCase()
+    && storedCandidate(candidate);
+}
+
 export function stagedMatches(stamp, version, commit, buildNumber) {
   const stagedCommit = typeof stamp?.commit === "string" ? stamp.commit : "";
   return stamp?.version === version &&
@@ -116,11 +160,14 @@ export function stagedMatches(stamp, version, commit, buildNumber) {
     commit.toLowerCase().startsWith(stagedCommit.toLowerCase());
 }
 
-export function upsertCandidate(ledger, candidate) {
+export function upsertCandidate(ledger, candidate, repository) {
+  if (!validCandidate(candidate, repository)) fail("The offline candidate does not match the selected update repository.");
+  // Preserve other repositories' records without reusing or publishing their PRs.
   const current = ledger && ledger.version === LEDGER_VERSION && Array.isArray(ledger.candidates)
-    ? ledger.candidates.filter(validCandidate)
+    ? ledger.candidates.filter(storedCandidate)
     : [];
-  const at = current.findIndex((item) => item.commit.toLowerCase() === candidate.commit.toLowerCase());
+  const at = current.findIndex((item) => validCandidate(item, repository)
+    && item.commit.toLowerCase() === candidate.commit.toLowerCase());
   if (at >= 0) {
     // The same commit is still the same PR, even after rebuilding it from another worktree.
     current[at] = {
@@ -189,6 +236,8 @@ function check(name, [program, args, options], timeout) {
 }
 
 function prepare() {
+  const repository = readUpdateRepository();
+  if (!repository) fail("Choose a GitHub repository you own in Settings → Updates first.");
   const top = git(["rev-parse", "--show-toplevel"]);
   if (resolve(top) !== ROOT) fail(`Run this command from the Consilium source worktree (${ROOT}).`);
   const branch = git(["branch", "--show-current"]);
@@ -200,8 +249,7 @@ function prepare() {
   const commit = git(["rev-parse", "HEAD"]);
   const base = git(["merge-base", "HEAD", "refs/remotes/origin/main"]);
   git(["merge-base", "--is-ancestor", base, commit]);
-  const remote = git(["remote", "get-url", "origin"]);
-  if (!TRUSTED_REMOTES.has(remote)) fail(`Refusing to publish an offline update from untrusted origin ${JSON.stringify(remote)}.`);
+  const remote = checkedOrigin(repository);
   const queuedAtMs = Date.now();
   const version = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
   const title = (argument("--title") || git(["show", "-s", "--format=%s", commit])).trim().slice(0, 120);
@@ -237,10 +285,13 @@ function prepare() {
     state: "pending",
     detail: "Built, tested, and staged locally; waiting for this build to start.",
   };
-  if (!validCandidate(candidate)) fail("The completed build did not produce a valid offline-update record.");
+  if (!validCandidate(candidate, repository)) fail("The completed build did not produce a valid offline-update record.");
   const unlock = acquireLock();
   try {
-    writeLedger(upsertCandidate(readLedger(), candidate));
+    if (readUpdateRepository() !== repository || checkedOrigin(repository) !== remote) {
+      fail("The update repository changed during validation. The build was not queued.");
+    }
+    writeLedger(upsertCandidate(readLedger(), candidate, repository));
   } finally {
     unlock();
   }
@@ -250,7 +301,12 @@ function prepare() {
 }
 
 function status() {
-  const candidates = readLedger().candidates?.filter(validCandidate) || [];
+  const repository = readUpdateRepository();
+  if (!repository) {
+    console.log("No GitHub update repository selected. Choose one in Settings → Updates.");
+    return;
+  }
+  const candidates = readLedger().candidates?.filter((item) => validCandidate(item, repository)) || [];
   if (!candidates.length) {
     console.log("No offline update candidates are queued.");
     return;

@@ -137,7 +137,7 @@ export const ANIME_OUTRO: TourCard = {
   lines: [
     "The film is one card's own export: drawn, animated, scored and saved inside the app. No video model, no stock files.",
     "Free and open source, for Windows, macOS and Linux.",
-    "Download: https://github.com/Ag3nt47/consilium-ai",
+    "Download from your Consilium release page",
     "Play this demo yourself: Settings, App and updates, Play the anime demo.",
   ],
   say: "That film came out of one card: drawn, animated, scored and saved inside Consilium, with no video model and no stock files. It is free and open source, for Windows, Mac and Linux. The link is on screen, and you can play this demo yourself, from Settings.",

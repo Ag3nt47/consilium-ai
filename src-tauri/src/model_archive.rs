@@ -26,6 +26,15 @@ pub(crate) struct Receipt {
     pub model: String,
     pub bytes: u64,
     pub folder: String,
+    /// Derived from the tag and local configuration, never trusted from the receipt.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub red_team: Option<&'static str>,
+}
+
+impl Receipt {
+    fn classify(&mut self, local: &[crate::customai::LocalModel]) {
+        self.red_team = crate::red_team::private_local_tag(&self.model, local);
+    }
 }
 
 fn local_store() -> Result<PathBuf, String> {
@@ -108,7 +117,12 @@ pub(crate) fn archived() -> Result<Vec<Receipt>, String> {
     if metadata(&local)?.is_none() {
         return Ok(vec![]);
     }
-    list_receipts(&directory(&local)?)
+    let mut receipts = list_receipts(&directory(&local)?)?;
+    let local_models = crate::customai::local_models();
+    for receipt in &mut receipts {
+        receipt.classify(&local_models);
+    }
+    Ok(receipts)
 }
 
 #[derive(Deserialize)]
@@ -342,6 +356,7 @@ impl Plan {
         fs::create_dir_all(self.source.join(RECEIPTS)).map_err(io_error)?;
         let receipt = Receipt {
             model: self.report.model.clone(),
+            red_team: None,
             bytes: self.report.bytes,
             folder: self
                 .target

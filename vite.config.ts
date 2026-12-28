@@ -11,6 +11,18 @@ export default defineConfig({
   plugins: [
     react(),
     {
+      name: "consilium-local-progress",
+      enforce: "pre",
+      // The desktop progress widget needs the ledger text, not the maintainers' issue URLs.
+      load(id) {
+        if (!id.replaceAll("\\", "/").endsWith("/docs/UPGRADE_STATUS.md?raw")) return;
+        const text = readFileSync(new URL("./docs/UPGRADE_STATUS.md", import.meta.url), "utf8")
+          .replace(/\[([^\]\n]+)\]\(https:\/\/github\.com\/[^)\n]+\)/g, "$1")
+          .replace(/https:\/\/github\.com\/[^\s)\]]+/g, "project reference");
+        return "export default " + JSON.stringify(text);
+      },
+    },
+    {
       name: "consilium-typescript-notices",
       apply: "build",
       generateBundle() {

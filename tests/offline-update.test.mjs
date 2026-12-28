@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   LEDGER_VERSION,
-  TRUSTED_REMOTES,
+  matchesOrigin,
+  readUpdateRepository,
   publishBranch,
   safePart,
   stagedMatches,
@@ -14,12 +17,13 @@ import {
 } from "../scripts/offline-update.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+const source = "Alice/My-App";
 
 const candidate = (overrides = {}) => ({
   schema: LEDGER_VERSION,
   id: "a".repeat(12),
   repo: "/work/consilium",
-  remote: "https://github.com/Ag3nt47/consilium-ai.git",
+  remote: "https://github.com/Alice/My-App.git",
   commit: "a".repeat(40),
   base_commit: "b".repeat(40),
   local_branch: "ai/local/work",
@@ -35,14 +39,66 @@ const candidate = (overrides = {}) => ({
   ...overrides,
 });
 
-test("offline candidates pin a trusted repository, immutable commits, checks, and main as the PR target", () => {
-  assert.equal(validCandidate(candidate()), true);
-  assert.equal(validCandidate(candidate({ remote: "https://example.com/other.git" })), false);
-  assert.equal(validCandidate(candidate({ commit: "a".repeat(12) })), false);
-  assert.equal(validCandidate(candidate({ target_branch: "release" })), false);
-  assert.equal(validCandidate(candidate({ publish_branch: "main" })), false);
-  assert.equal(validCandidate(candidate({ checks: [{ name: "tests", ok: false }] })), false);
-  assert.ok(TRUSTED_REMOTES.has("git@github.com:Ag3nt47/consilium-ai.git")); // consilium-allow-secret-scan (test GitHub SSH remote)
+test("offline candidates need an explicitly selected repository, immutable commits, checks, and a PR to main", () => {
+  assert.equal(validCandidate(candidate(), source), true);
+  assert.equal(validCandidate(candidate()), false);
+  assert.equal(validCandidate(candidate(), "bob/My-App"), false);
+  for (const override of [
+    { remote: "https://example.com/other.git" }, { commit: "a".repeat(12) },
+    { target_branch: "release" }, { publish_branch: "main" }, { publish_branch: "ai/offline/a/branch." },
+    { publish_branch: "ai/offline/a/branch.lock" }, { checks: [{ name: "tests", ok: false }] },
+    { pr_url: "https://github.com/bob/My-App/pull/2" },
+    { pr_url: "https://github.com/Alice/My-App/pull/7/../../other" },
+  ]) assert.equal(validCandidate(candidate(override), source), false, JSON.stringify(override));
+});
+
+test("both origin URLs must each name only the selected GitHub repository", () => {
+  const fetch = candidate().remote;
+  for (const remote of [
+    fetch, "https://github.com/alice/MY-app",
+    "git@github.com:Alice/My-App.git", // consilium-allow-secret-scan (test GitHub SSH remote)
+    "ssh://git@github.com/Alice/My-App.git", // consilium-allow-secret-scan (test GitHub SSH URL)
+  ]) assert.equal(matchesOrigin(source, remote, fetch), true);
+  for (const other of [
+    "https://github.com/bob/My-App", "https://github.com/Alice/other", "https://github.com/Alice/My-App.git.git",
+    "https://github.com/Alice/My-App?x", "https://github.com/Alice/My-App/../other",
+    "https://github.com.invalid/Alice/My-App", "https://github.com/Alice/My-App#fragment",
+    fetch + "\n" + fetch, "http://github.com/Alice/My-App", "file:///Alice/My-App",
+  ]) {
+    assert.equal(matchesOrigin(source, fetch, other), false, other);
+    assert.equal(matchesOrigin(source, other, fetch), false, other);
+  }
+  assert.equal(matchesOrigin(null, fetch, fetch), false);
+});
+
+test("the CLI reads only the explicit, valid local setting and status hides inactive queues", (t) => {
+  const data = mkdtempSync(join(tmpdir(), "consilium-offline-source-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const path = join(data, "update-source.json");
+  const cli = (mode) => spawnSync(process.execPath, [join(root, "scripts/offline-update.mjs"), mode], {
+    env: { ...process.env, CONSILIUM_DATA: data, PATH: "" }, encoding: "utf8",
+  });
+  assert.equal(readUpdateRepository(data), null);
+  const prepare = cli("prepare");
+  assert.equal(prepare.status, 1);
+  assert.match(prepare.stderr, /Choose a GitHub repository/);
+  for (const invalid of [
+    "invalid", "null", '{"repository":"a/b","unexpected":true}', '{"repository":"a/b","repository":"c/d"}',
+    '{"repository":"../example"}', '{"repository":"a/project.git"}', '{"repository":"a/b"}' + " ".repeat(1024),
+  ]) {
+    writeFileSync(path, invalid);
+    assert.equal(readUpdateRepository(data), null, invalid);
+  }
+  writeFileSync(path, JSON.stringify({ repository: source }));
+  assert.equal(readUpdateRepository(data), source);
+  mkdirSync(join(data, "offline-updates"));
+  writeFileSync(join(data, "offline-updates/candidates.json"), JSON.stringify({ version: 1, candidates: [
+    candidate({ detail: "selected queue" }), candidate({ remote: "https://github.com/Bob/My-App.git", detail: "inactive queue" }),
+  ] }));
+  const status = cli("status");
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /selected queue/);
+  assert.doesNotMatch(status.stdout, /inactive queue/);
 });
 
 test("publish branches are deterministic, bounded, and cannot inject ref syntax", () => {
@@ -65,7 +121,7 @@ test("queue writes are idempotent per source commit and discard malformed old en
   const first = candidate({
     state: "published",
     detail: "awaiting CI",
-    pr_url: "https://github.com/Ag3nt47/consilium-ai/pull/1",
+    pr_url: "https://github.com/Alice/My-App/pull/1",
     installed_at_ms: 8,
   });
   const second = candidate({
@@ -73,7 +129,7 @@ test("queue writes are idempotent per source commit and discard malformed old en
     publish_branch: "ai/offline/test/rebuilt",
     queued_at_ms: first.queued_at_ms + 1,
   });
-  const ledger = upsertCandidate({ version: 1, candidates: [{ nope: true }, first] }, second);
+  const ledger = upsertCandidate({ version: 1, candidates: [{ nope: true }, first] }, second, source);
   assert.equal(ledger.version, 1);
   assert.equal(ledger.candidates.length, 1);
   assert.equal(ledger.candidates[0].repo, second.repo);
@@ -82,6 +138,13 @@ test("queue writes are idempotent per source commit and discard malformed old en
   assert.equal(ledger.candidates[0].state, "published");
   assert.equal(ledger.candidates[0].pr_url, first.pr_url);
   assert.equal(ledger.candidates[0].installed_at_ms, first.installed_at_ms);
+  const fromBob = candidate({ remote: "https://github.com/Bob/My-App", repo: "/work/bob" });
+  assert.throws(() => upsertCandidate(ledger, fromBob, source), /selected update repository/);
+  assert.throws(() => upsertCandidate(ledger, second), /selected update repository/);
+  const both = upsertCandidate(ledger, fromBob, "Bob/My-App");
+  assert.equal(both.candidates.length, 2);
+  assert.equal(both.candidates[0].pr_url, first.pr_url);
+  assert.equal(both.candidates[1].pr_url, undefined);
 });
 
 test("the app retries after reconnect, exposes status, and keeps GitHub main behind a PR", () => {
