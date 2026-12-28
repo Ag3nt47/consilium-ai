@@ -46,9 +46,12 @@ same_subnet() {
     [ $((left & mask)) -eq $((right & mask)) ]
 }
 
+wired_devices_from_ports() {
+    awk -F': ' '/^Hardware Port:/{port=tolower($2)} /^Device:/{if ((port ~ /ethernet/ || port ~ /(^|[^[:alpha:]])lan([^[:alpha:]]|$)/ || port ~ /thunderbolt/) && $2 != "") print $2}'
+}
+
 ethernet_devices() {
-    /usr/sbin/networksetup -listallhardwareports 2>/dev/null |
-        awk -F': ' '/^Hardware Port:/{port=$2} /^Device:/{if (tolower(port) ~ /ethernet/ && $2 != "") print $2}'
+    /usr/sbin/networksetup -listallhardwareports 2>/dev/null | wired_devices_from_ports
 }
 
 direct_device() {
@@ -135,6 +138,12 @@ self_test() {
     ! private_peer 8.8.8.8
     same_subnet 192.168.4.2 192.168.4.90 0xffffff00
     ! same_subnet 192.168.4.2 192.168.5.90 0xffffff00
+    ports=$(printf '%s\n' \
+        'Hardware Port: USB 10/100/1000 LAN' 'Device: en4' \
+        'Hardware Port: Thunderbolt Bridge' 'Device: bridge0' \
+        'Hardware Port: USB WLAN' 'Device: en5' \
+        'Hardware Port: Wi-Fi' 'Device: en0' | wired_devices_from_ports)
+    [ "$ports" = "$(printf 'en4\nbridge0')" ]
     printf '%s\n' 'consilium-mesh-vpn.sh self-test passed'
 }
 
