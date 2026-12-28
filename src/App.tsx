@@ -1806,14 +1806,16 @@ function HarnessRow({ harness, agents: ready, open }: {
   const card = useRef<HTMLDivElement>(null);
   const agents = pilotsFor(harness, ready);
   const runner = agents.find((a) => a.id === harness.agent);
+  const runnerState = runner ? (runner.local_power === "off" ? "Off" : runner.local_power === "starting" ? "Starting…" : "") : "";
+  const runnerLabel = runner ? `${runner.name}${runnerState ? ` (${runnerState})` : ""}` : "";
   return <div ref={card} role="listitem" className="harness-row-trigger">
     <CouncilControlTree name={harness.name} card={card} menuLabel={pilotLabel(harness.name)}
-      description={runner?.name ?? (harness.agent ? "AI unavailable" : "No pilot assigned")} label={<>
+      description={runnerLabel || (harness.agent ? "AI unavailable" : "No pilot assigned")} label={<>
       <HarnessIcon id={harness.id} />
       <span className="council-control-text">
         <b>{harness.name}</b>
         <small><span className="pilot-action">{harness.kind === "builtin" ? "Free · Local AIs" : PILOT_ACTION}</span>
-          {runner ? ` · ${runner.name}` : harness.agent ? " · AI unavailable" : ""}</small>
+          {runner ? ` · ${runnerLabel}` : harness.agent ? " · AI unavailable" : ""}</small>
       </span>
       <span className="council-control-caret" aria-hidden="true">›</span>
     </>}>
@@ -1821,7 +1823,7 @@ function HarnessRow({ harness, agents: ready, open }: {
         <button type="button" role="menuitem" tabIndex={-1} className="council-control-action" onClick={() => open()}>
           <span className="council-control-icon update" aria-hidden="true">▶</span>
           <span className="council-control-text"><b>{harness.kind === "reference" ? "Manage harness…" : "Run or manage…"}</b>
-            <small>{runner?.name ?? "No ready pilot assigned"}</small></span>
+            <small>{runnerLabel || (harness.agent ? "AI unavailable" : "No ready pilot assigned")}</small></span>
         </button>
         <div className="harness-pilot-heading">{PILOT_ACTION}</div>
       </PilotOptions>
@@ -5848,7 +5850,8 @@ export default function App() {
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
   const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
-  const harnessAgents = [...councilList.ordered, ...councilList.redTeam].filter(readyInChat);
+  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && !offHere.includes(a.id) && (a.available || isLocalOffline(a));
+  const harnessAgents = [...councilList.ordered, ...councilList.redTeam].filter(harnessPilotReady);
   const pilots = {
     agents: harnessAgents, saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),

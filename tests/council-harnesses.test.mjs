@@ -98,7 +98,7 @@ test("Add and the Council hover tree open the harness runner without using the c
   const ui = read("App.tsx");
   assert.match(ui, /setAddPanel\("harness"\)[\s\S]{0,100}Add New Harnesses/);
   assert.match(ui, /<CouncilControlTree name=\{harness\.name\} card=\{card\}/);
-  assert.match(ui, /harnessAgents = \[\.\.\.councilList\.ordered, \.\.\.councilList\.redTeam\]\.filter\(readyInChat\)/);
+  assert.match(ui, /harnessAgents = \[\.\.\.councilList\.ordered, \.\.\.councilList\.redTeam\]\.filter\(harnessPilotReady\)/);
   assert.match(ui, /<HarnessRow [^>]*agents=\{harnessAgents\}/);
   assert.match(ui, /menuLabel=\{pilotLabel\(harness\.name\)\}/);
   assert.match(ui, /<PilotOptions agents=\{agents\} name=\{harness\.name\} value=\{harness\.agent\} choose=\{open\}/);
@@ -139,10 +139,20 @@ test("SwitchBlade ships with fresh and existing Councils and keeps a single opti
 test("SwitchBlade accepts only a ready local pilot, including restored choices", () => {
   const cloud = { id: "gpt" };
   const local = { id: "qwen", local_model: true };
+  const localOff = { id: "qwen", local_model: true, local_power: "off" };
+  const localStarting = { id: "qwen", local_model: true, local_power: "starting" };
+  const localOn = { id: "qwen", local_model: true, local_power: "on" };
   const agents = [cloud, local];
   assert.deepEqual(pilotsFor(SUPER_HARNESS, agents), [local]);
   assert.deepEqual(pilotsFor(game, agents), agents);
   assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, cloud, null), /local AI/);
   assert.match(harnessBlocker(SUPER_HARNESS, undefined, null), /local AI/);
+  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, localOff, null), /switched off/);
+  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, localStarting, null), /still starting/);
+  assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, localOn, null), "");
   assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, local, null), "");
+  const ref = references[0];
+  assert.match(harnessBlocker({ ...ref, agent: "qwen" }, localOff, null), /switched off/);
+  assert.match(harnessBlocker({ ...ref, agent: "qwen" }, localStarting, null), /still starting/);
+  assert.equal(harnessBlocker({ ...ref, agent: "qwen" }, localOn, null), "");
 });

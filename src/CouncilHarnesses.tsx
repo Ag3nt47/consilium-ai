@@ -155,11 +155,15 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     <div className={saved.length ? "harness-layout" : ""}>
       {saved.length > 0 && <nav aria-label="Harnesses in Council">
         <div className="section-label">In Council</div>
-        {saved.map((h) => <button type="button" key={h.id} disabled={pending} aria-current={active === h.id}
-          onClick={() => choose(h.id)}>
-          <strong>{h.name}</strong>
-          <small>{h.agent ? pilotsFor(h, pilots.agents).find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
-        </button>)}
+        {saved.map((h) => {
+          const pilot = h.agent ? pilotsFor(h, pilots.agents).find((a) => a.id === h.agent) : undefined;
+          const pilotState = pilot?.local_power === "off" ? " (Off)" : pilot?.local_power === "starting" ? " (Starting…)" : "";
+          return <button type="button" key={h.id} disabled={pending} aria-current={active === h.id}
+            onClick={() => choose(h.id)}>
+            <strong>{h.name}</strong>
+            <small>{h.agent ? (pilot ? `${pilot.name}${pilotState}` : "AI unavailable") : PILOT_ACTION}</small>
+          </button>;
+        })}
         <button type="button" disabled={pending} aria-current={!active} onClick={() => choose("")}>＋ Add harness</button>
       </nav>}
       <section className="harness-content">

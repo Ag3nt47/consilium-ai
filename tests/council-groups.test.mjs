@@ -37,7 +37,7 @@ test("Red Team AI starts with four numbered stars and has exactly eleven other c
 test("every catalogue harness and configured or local Red Team model works without reference-only blocks", () => {
   const section = readFileSync(new URL("../src/RedTeamSection.tsx", import.meta.url), "utf8");
   const picker = readFileSync(new URL("../src/PilotPicker.tsx", import.meta.url), "utf8");
-  assert.match(app, /harnessAgents = \[\.\.\.councilList\.ordered, \.\.\.councilList\.redTeam\]\.filter\(readyInChat\)/);
+  assert.match(app, /harnessAgents = \[\.\.\.councilList\.ordered, \.\.\.councilList\.redTeam\]\.filter\(harnessPilotReady\)/);
   assert.match(section, /Harness · Ready/);
   assert.match(section, /references\.map\([\s\S]*<CatalogPilot menu=\{pilots\} harness=\{card\}/);
   assert.doesNotMatch(section, /Reference only/);

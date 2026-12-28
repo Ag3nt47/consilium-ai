@@ -83,6 +83,7 @@ export function RedTeamSection({ agents, configured = [], pilots, archives, reco
           {references.map((card, index) => {
             const saved = pilots.saved.find((h) => h.id === card.id);
             const pilot = saved?.agent ? pilots.agents.find((a) => a.id === saved.agent) : undefined;
+            const pilotState = pilot?.local_power === "off" ? " · Off" : pilot?.local_power === "starting" ? " · Starting…" : "";
             return <li className="model-storage-card red-team-harness" key={card.id}>
               <strong className="red-team-name">
                 <span className="red-team-rank">{index + 1}.</span>
@@ -90,7 +91,7 @@ export function RedTeamSection({ agents, configured = [], pilots, archives, reco
                 {card.name}
               </strong>
               <small className="muted">
-                {pilot ? `Harness · ${pilot.name}` : saved?.agent ? `Harness · ${saved.agent} unavailable` : "Harness · Ready"}
+                {pilot ? `Harness · ${pilot.name}${pilotState}` : saved?.agent ? `Harness · ${saved.agent} unavailable` : "Harness · Ready"}
               </small>
               <CatalogPilot menu={pilots} harness={card} />
               {saved && openHarness && <button type="button" className="link" onClick={() => openHarness(card.id)}>Run…</button>}
