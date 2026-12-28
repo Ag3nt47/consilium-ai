@@ -93,7 +93,7 @@
       "src-tauri/src/ci.rs": 2,
       "src-tauri/src/claude_resets.rs": 1,
       "src-tauri/src/cli.rs": 16,
-      "src-tauri/src/ethernet_helper.rs": 35,
+      "src-tauri/src/ethernet_helper.rs": 29,
       "src-tauri/src/command_outcomes.rs": 1,
       "src-tauri/src/computer_control.rs": 3,
       "src-tauri/src/follow.rs": 28,
