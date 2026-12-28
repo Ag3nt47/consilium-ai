@@ -79,8 +79,13 @@ fn a_restart_that_fails_keeps_the_question_for_the_ais_that_are_still_off() {
 
 #[tokio::test]
 async fn a_closed_port_is_refused_and_a_silent_one_is_not() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Reserve the port without listening. A dropped listener leaves it open to reuse
+    // by another parallel test before the probe reaches the loopback interface.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap().port();
     assert_eq!(reach(&format!("http://127.0.0.1:{closed}/v1"), Duration::from_secs(5)).await, Reach::Refused);
+    drop(reserved);
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = silent.local_addr().unwrap().port();
     assert_eq!(reach(&format!("http://127.0.0.1:{port}/v1/"), Duration::from_millis(300)).await, Reach::Unsure);
