@@ -526,22 +526,27 @@ mod tests {
         ).unwrap();
 
         let catalog = with_builtin_modules(catalog_in(&directory).unwrap());
-        assert_eq!(catalog.modules.len(), 3);
-        assert_eq!(catalog.issues.iter().filter(|issue| issue.contains("reserved")).count(), 2);
+        assert_eq!(catalog.modules.len(), 4);
+        assert_eq!(catalog.issues.iter().filter(|issue| issue.contains("reserved")).count(), 3);
         let local = catalog.modules.iter().find(|module| module.id == "optimus").unwrap();
         assert!(!local.builtin);
         assert!(local.actions.iter().any(|action| action.id == "open"));
         for (id, _) in BUILTIN_MODULES {
             let module = catalog.modules.iter().find(|module| module.id == id).unwrap();
             assert!(module.builtin);
-            assert_eq!(module.actions.len(), 1);
-            assert_eq!(module.actions[0].id, "inspect-status");
-            let status = module.connector.as_ref().unwrap();
-            assert_eq!(status.supported_controls, ["inspect-status"]);
-            assert_eq!(status.adapter, if id == OPTIMUS_STATUS_ID { "optimus" } else { id });
+            if id == HARNESS_AI_ADAPTER_ID {
+                assert_eq!(module.actions.len(), 2);
+                assert!(module.connector.is_none());
+            } else {
+                assert_eq!(module.actions.len(), 1);
+                assert_eq!(module.actions[0].id, "inspect-status");
+                let status = module.connector.as_ref().unwrap();
+                assert_eq!(status.supported_controls, ["inspect-status"]);
+                assert_eq!(status.adapter, if id == OPTIMUS_STATUS_ID { "optimus" } else { id });
+            }
             assert!(directory.join(id).join(MANIFEST).is_file());
         }
-        assert_eq!(with_builtin_modules(catalog).modules.len(), 3);
+        assert_eq!(with_builtin_modules(catalog).modules.len(), 4);
         fs::remove_dir_all(directory).unwrap();
     }
 

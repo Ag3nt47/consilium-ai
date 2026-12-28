@@ -5415,7 +5415,10 @@ mod tests {
         assert_eq!(crate::super_harness::prepare(&event, "smalld", false, true).unwrap().answer.as_deref(), Some("5"));
         event.sender = "other".into();
         assert!(crate::super_harness::prepare(&event, "smalld", true, false).is_none());
-        assert!(Arc::new(engine).run_council_harness(&conv, "gpt", "/switchblade hello").is_ok());
+        let (app, _other, pair_dir) = pair(1);
+        let pair_conv = app.store.create("Cloud SwitchBlade").unwrap().id;
+        assert!(app.run_council_harness(&pair_conv, "gpt", "/switchblade hello").is_ok());
+        let _ = std::fs::remove_dir_all(pair_dir);
         let _ = std::fs::remove_dir_all(dir);
     }
 
