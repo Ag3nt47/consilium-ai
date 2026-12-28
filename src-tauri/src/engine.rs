@@ -2312,9 +2312,27 @@ impl Engine {
             .filter(|e| e.seq > seq && e.sender == "human" && e.kind == "message")
             .filter_map(|request| {
                 let mut remaining = request.clone();
+                // Ordinary messages waiting for the same AI collapse into the newest one, so its
+                // one reply names only that message although it answers the earlier ones too.
+                let exact = Dispatch::from(request).requires_exact_reply(&events);
                 remaining.to.retain(|agent| !events.iter().any(|reply| {
                     reply.seq > request.seq && reply.kind == "message" && !reply.text.trim().is_empty()
-                        && reply.sender == *agent && reply.trigger.as_deref() == Some(request.id.as_str())
+                        && reply.sender == *agent
+                        && reply.trigger.as_deref().is_some_and(|trigger| {
+                            trigger == request.id
+                                || !exact && events.iter().any(|later| {
+                                    later.id == trigger && later.seq > request.seq && later.seq < reply.seq
+                                        && later.sender == "human" && later.kind == "message"
+                                        // A request with its own exact reply (such as Signal) keeps
+                                        // the queue separate, so nothing collapsed across it.
+                                        && !events.iter().any(|between| {
+                                            between.seq > request.seq && between.seq <= later.seq
+                                                && between.sender == "human" && between.kind == "message"
+                                                && (between.id == later.id || between.to.contains(agent))
+                                                && Dispatch::from(between).requires_exact_reply(&events)
+                                        })
+                                })
+                        })
                 }));
                 (!remaining.to.is_empty()).then_some(remaining)
             })
@@ -9066,6 +9084,56 @@ mod tests {
         assert_eq!(recipients, ["claude", "gpt"]);
         assert!(said(&app, &conv).contains(&"claude: Claude heard: second".to_string()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_does_not_repeat_a_message_answered_through_a_later_one() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("superseded").unwrap().id;
+        let first = app.store.append(&conv, "human", "message", vec!["gpt".into()], "first").unwrap();
+        let second = app.store.append(&conv, "human", "message", vec!["gpt".into(), "claude".into()], "second").unwrap();
+        let third = app.store.append(&conv, "human", "message", vec!["gpt".into()], "third").unwrap();
+        app.store.retract(&conv, &first.id).unwrap();
+        // GPT's queue kept only "third", so this one reply covers "second" as well.
+        app.store.append_answer_with_trigger(&conv, "gpt", vec![], "both answered", None, vec![], Some(third.id)).unwrap();
+        app.restart_after_deletion(&conv, first.seq, 1);
+        until_idle(&[&app, &term], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        let replies = |who: &str| events.iter().filter(|e| e.kind == "message" && e.sender == who).collect::<Vec<_>>();
+        assert_eq!(replies("gpt").len(), 1, "GPT must not answer the same messages twice");
+        // Claude was asked only in "second", and nobody else's reply stands in for its own.
+        assert_eq!(replies("claude").len(), 1);
+        assert_eq!(replies("claude")[0].trigger.as_deref(), Some(second.id.as_str()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_keeps_an_ordinary_request_a_signal_reply_did_not_answer() {
+        // The reply names the Signal request itself, or an ordinary one queued behind it.
+        for ordinary_after_signal in [false, true] {
+            let (app, term, dir) = pair(1);
+            let conv = app.store.create("signal is separate").unwrap().id;
+            let first = app.store.append(&conv, "human", "message", vec!["gpt".into()], "first").unwrap();
+            let ordinary = app.store.append(&conv, "human", "message", vec!["gpt".into()], "ordinary").unwrap();
+            let signal = app.store.append_human_with_context(
+                &conv, vec!["gpt".into()], "from Signal", vec![], Some("Signal"), None,
+                DeliveryContext { trigger: None, signal_group: Some("B=".into()) },
+            ).unwrap();
+            app.store.append_answer_with_trigger(&conv, "gpt", vec![], "signal answer", None, vec![], Some(signal.id.clone())).unwrap();
+            if ordinary_after_signal {
+                let last = app.store.append(&conv, "human", "message", vec!["gpt".into()], "last").unwrap();
+                app.store.append_answer_with_trigger(&conv, "gpt", vec![], "last answer", None, vec![], Some(last.id)).unwrap();
+            }
+            app.store.retract(&conv, &first.id).unwrap();
+            app.restart_after_deletion(&conv, first.seq, 1);
+            until_idle(&[&app, &term], &conv).await;
+            let events = app.store.load(&conv).unwrap();
+            let replies_to = |id: &str| events.iter()
+                .filter(|e| e.kind == "message" && e.sender == "gpt" && e.trigger.as_deref() == Some(id)).count();
+            assert_eq!(replies_to(&ordinary.id), 1, "the ordinary request still needs its answer");
+            assert_eq!(replies_to(&signal.id), 1, "the Signal request was already answered");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
