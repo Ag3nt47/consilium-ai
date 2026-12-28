@@ -122,6 +122,11 @@ pub struct AgentInfo {
     pub gemini_lowest_retry: bool,
     /// The model chosen in its council box (#29), or None for the CLI's own default.
     pub model: Option<String>,
+    /// Stable local identity, even when no chat-specific model override was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_team: Option<String>,
     /// For a local model on this computer: "on", "off" or "starting" (see `localpower`).
     /// None for every other AI.
     #[serde(default)]
@@ -865,6 +870,8 @@ pub async fn status(agent: &Agent, member: bool, access: Access) -> AgentInfo {
         reset_known: false,
         gemini_lowest_retry: false,
         model: None,
+        ollama_tag: None,
+        red_team: None,
         local_power: None,
     };
     let Ok(_maintenance_lease) = crate::cli_updates::try_shared() else {
@@ -952,6 +959,8 @@ async fn api_status(
         reset_known: false,
         gemini_lowest_retry: false,
         model: None,
+        ollama_tag: None,
+        red_team: None,
         local_power: power.map(str::to_string),
     };
     if info.local_power.as_deref().is_some_and(|p| p != "on") {

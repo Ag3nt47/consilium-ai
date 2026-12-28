@@ -1,12 +1,65 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { councilGroups, localPowerSwitches } from "../src/council-groups.mjs";
+import { councilGroups, localPowerSwitches, redTeamCards, redTeamCard } from "../src/council-groups.mjs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const power = readFileSync(new URL("../src/localpower.tsx", import.meta.url), "utf8");
 const api = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
 const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+
+test("Red Team AI starts with four numbered stars and has exactly eleven other cards", () => {
+  assert.deepEqual(redTeamCards.map((card) => card.name), [
+    "Artex", "Strix", "Decepticon", "Pent-AGI",
+    "DeepHat V2 (WhiteRabbitNeo)", "DeepHat-V1-7B", "BugTraceAI-CORE-Apex (26B)",
+    "BugTraceAI-CORE-Ultra (27B)", "CYBER-FROST-3.8 (Blackfrost-AI)", "CyberPal 2.0 (20B)",
+    "Cyber-Prime 1.1 (2.6B)", "Huihui-Qwen3.5-27B-abliterated", "Huihui-Qwen3.5-27B-abliterated-CT-W4A16",
+    "gemma-4-26B-A4B-it-uncensored", "gemma-4-26B-A4B-it-ultra-uncensored-heretic",
+  ]);
+  assert.deepEqual(redTeamCards.filter((card) => card.priority).map((card) => card.priority), [1, 2, 3, 4]);
+  const harnesses = redTeamCards.filter((card) => card.kind === "harness");
+  assert.deepEqual(harnesses, redTeamCards.slice(0, 4));
+  assert.ok(harnesses.every((card) => !card.source && !card.sizeGiB));
+  const displayNames = redTeamCards.filter((card) => card.source).map((card) => card.shortName ?? card.name);
+  assert.ok(displayNames.every((name) => name.length <= 24));
+  assert.equal(new Set(displayNames.map((name) => name.toLowerCase().replace(/[^a-z0-9]/g, ""))).size, displayNames.length);
+  assert.equal(new Set(redTeamCards.map((card) => card.id)).size, 15);
+  assert.deepEqual(councilGroups([]).redTeam, []);
+  for (const card of redTeamCards) {
+    assert.equal(redTeamCard(`owner/${card.id}:latest`), card);
+    assert.equal(redTeamCard(`owner/${card.id}:q4`), card);
+    assert.equal(redTeamCard(card.name), card);
+    assert.equal(redTeamCard(`${card.id}-extra`), undefined);
+  }
+});
+
+test("the model preview lists only available Council members and leaves harnesses off", () => {
+  const section = readFileSync(new URL("../src/RedTeamSection.tsx", import.meta.url), "utf8");
+  assert.match(app, /available=\{councilList\.ordered\.filter\(readyInChat\)\}/);
+  assert.match(section, /Harness · Off/);
+  assert.match(section, /Needs another AI to run\./);
+  assert.match(section, /<AvailableAiPreview agents=\{available\}/);
+  assert.match(section, /No AIs available/);
+  assert.match(section, /Preview only\. No harness is connected\./);
+});
+
+test("archived models keep a card, separate from the live list and ordinary power buttons", () => {
+  const members = [
+    { id: "cloud" },
+    { id: "local", local_model: true, local_power: "off" },
+    { id: "special", local_model: true, red_team: "cyberpal2.0-20b", local_power: "off" },
+    { id: "moved", name: "Coder", local_model: true, ollama_tag: "registry.ollama.ai/library/coder", local_power: "off" },
+    { id: "remote", local_model: true, local_power: null },
+  ];
+  const saved = ["coder:latest", "cyber-prime-1.1-2.6b", "other:7b"].map((model) => ({ model, folder: "/external", bytes: 10 }));
+  const groups = councilGroups(members, saved);
+  assert.deepEqual(groups.ordered.map((m) => m.id), ["cloud", "local", "remote"]);
+  assert.deepEqual(groups.redTeam.map((m) => m.id), ["special"]);
+  assert.equal(localPowerSwitches(groups.local, null).total, 1);
+  assert.deepEqual(groups.archived.map((m) => m.name), ["Coder", "cyber-prime-1.1-2.6b", "other:7b"]);
+  assert.equal(groups.archived[1].red_team, "cyber-prime-1.1-2.6b");
+  assert.equal(councilGroups(members).local.some((m) => m.id === "moved"), true);
+});
 
 test("cloud AIs come first and local AIs follow, each keeping its own order", () => {
   const members = [
@@ -51,7 +104,7 @@ test("a local AI on another computer has no switch here", () => {
 });
 
 test("the council draws cards, focus and dividers from the grouped order", () => {
-  assert.match(app, /const councilList = councilGroups\(members\);/);
+  assert.match(app, /const councilList = councilGroups\(members, storage\.archives\);/);
   assert.match(app, /councilFocus\(councilList\.ordered\.map\(/);
   assert.match(app, /councilList\.ordered\.map\(\(a, index\) => \{/);
   assert.match(app, /<LocalPowerDivider\s+agents=\{councilList\.local\}/);

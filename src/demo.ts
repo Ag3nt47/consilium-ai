@@ -1573,6 +1573,8 @@ export const demoApi = {
   }),
   probeStrata: async () => [],
   importOllamaModel: async () => "llama",
+  archivedModels: async () => [],
+  pickModelDrive: async () => null,
   scoutLocalModels: async (): Promise<ScoutReport> => ({
     machine: { total_memory_mb: 16384, available_memory_mb: 9200, cores: 8 },
     budget_mb: 13108,

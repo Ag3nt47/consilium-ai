@@ -74,6 +74,8 @@ import {
 } from "./api";
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
 import { councilGroups } from "./council-groups.mjs";
+import { ArchivedLocals, useModelStorage } from "./ModelStorage";
+import { RedTeamSection } from "./RedTeamSection";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLogSwitch";
 import "./mission.css";
@@ -4101,9 +4103,13 @@ export default function App() {
   );
   const readyIds = useMemo(() => new Set(agents.filter((a) => a.available).map((a) => a.id)), [agents]);
   const members = useMemo(() => agents.filter((a) => a.member), [agents]);
+  const storage = useModelStorage(refreshAgentsAfterPower);
+  const councilList = councilGroups(members, storage.archives);
+  const archivedLocalCount = councilList.archived.filter((item) => !item.red_team).length;
+  const scrollCouncil = councilList.ordered.length + archivedLocalCount >= 5;
   const localAiFavorite = council?.local_ai_favorite ?? null;
   const localAiOrder = council?.local_ai_fallback_order ?? [];
-  const orderedLocalAis = orderLocalAis(members.filter((agent) => agent.local_model), localAiFavorite, localAiOrder);
+  const orderedLocalAis = orderLocalAis(councilList.local, localAiFavorite, localAiOrder);
   const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
 
   async function saveLocalAiPreferences(favorite: string | null, order: string[]) {
@@ -5756,12 +5762,11 @@ export default function App() {
   // The council list rests on the top-most AI that is working, or else on the top-most one that
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
-  // Cloud AIs are drawn first and local AIs after them, under their own divider.
-  const councilList = councilGroups(members);
+  const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
   const councilFocusId = councilFocus(councilList.ordered.map((a) => ({
     id: a.id,
     working: busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id)),
-    resting: !a.available || isExhausted(a) || isLocalOffline(a) || offHere.includes(a.id),
+    resting: !readyInChat(a),
   })));
   useCouncilFocus(councilListRef, councilFocusId, prefs.effects && !reducedMotion, councilList.ordered.map((a) => a.id).join(","));
 
@@ -5827,7 +5832,7 @@ export default function App() {
         >
           Delete all conversations…
         </button>
-        <div className={`agents${members.length >= 5 ? " many" : ""}`}>
+        <div className={`agents${scrollCouncil ? " many" : ""}`}>
           <div className="section-label">
             Council
             <span>
@@ -5856,7 +5861,7 @@ export default function App() {
               </button>
             </span>
           </div>
-          <div className={`agent-list${members.length >= 5 ? " scrolls" : ""}`} ref={councilListRef}>
+          <div className={`agent-list${scrollCouncil ? " scrolls" : ""}`} ref={councilListRef}>
           {councilList.ordered.map((a, index) => {
             const isWorking = busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id));
             const activity = activities[a.id];
@@ -5873,7 +5878,7 @@ export default function App() {
             const localPosition = localAiPositions.get(a.id);
             return (
               <Fragment key={a.id}>
-              {councilList.local.length > 0 && index === 0 && councilList.cloud.length > 0 && (
+              {(councilList.local.length > 0 || archivedLocalCount > 0) && index === 0 && councilList.cloud.length > 0 && (
                 <div className="council-divider" role="group" aria-label="Cloud AIs">
                   <span className="council-divider-label">Cloud AIs</span>
                 </div>
@@ -6128,7 +6133,11 @@ export default function App() {
               </Fragment>
             );
           })}
+          <ArchivedLocals items={councilList.archived} divider={!councilList.local.length} recover={storage.recover} />
           </div>
+          <RedTeamSection agents={councilList.redTeam} archives={councilList.archived} recover={storage.recover} move={storage.move}
+            available={councilList.ordered.filter(readyInChat)}
+            conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} memoryMb={pressure?.total_memory_mb} />
           {linkedCouncil.length > 0 && <div className="linked-council" aria-label="Linked council controls">
             <div className="section-label">Linked council</div>
             {linkedCouncil.map(({ node, agent, computer }) => {
@@ -6973,6 +6982,7 @@ export default function App() {
           </form>
         </div>
       )}
+      {storage.dialog}
       {showLocalAiPreferences && (
         <LocalAiPreferences
           agents={orderedLocalAis}
@@ -6981,6 +6991,8 @@ export default function App() {
           customOrder={localAiOrder.length > 0}
           onSave={saveLocalAiPreferences}
           onScout={() => api.scoutLocalModels()}
+          onMove={storage.move}
+          archiveError={storage.error}
           onAdopt={adoptLocalModel}
           onPractice={startPracticeRun}
           onPracticeReport={() => api.practiceReport()}

@@ -212,6 +212,18 @@ export interface OllamaModel {
   };
 }
 
+/** The local receipt remains available with the drive disconnected. */
+export interface ArchivedModel {
+  model: string;
+  bytes: number;
+  /** Parent of the Consilium-models folder on the selected drive. */
+  folder: string;
+}
+
+export interface ModelTransferReport extends ArchivedModel {
+  message: string;
+}
+
 /** One installed Ollama model as ranked for this computer by the local model scout. */
 export interface ScoutCandidate {
   model: string;
@@ -480,6 +492,8 @@ export interface AgentInfo {
   access: Access;
   transport: string;
   local_model?: boolean;
+  ollama_tag?: string;
+  red_team?: string;
   /** An AI the person added themselves (it can be deleted). */
   custom?: boolean;
   tool: string;
@@ -1384,6 +1398,14 @@ const appApi = {
     invoke<string>("import_ollama_model", { model, baseUrl }),
   /** Ranks every model Ollama has installed for this computer, including those not in the council. */
   scoutLocalModels: (baseUrl?: string) => invoke<ScoutReport>("scout_local_models", { baseUrl }),
+  archivedModels: () => invoke<ArchivedModel[]>("archived_models"),
+  archiveModel: (model: string, folder: string, restore: boolean, apply: boolean) =>
+    invoke<ModelTransferReport>("archive_model", { model, folder, restore, apply }),
+  redownloadModel: (model: string) => invoke<string>("redownload_model", { model }),
+  pickModelDrive: async () => {
+    const path = await openDialog({ directory: true, multiple: false, title: "Choose a drive or folder for the model archive" });
+    return typeof path === "string" ? path : null;
+  },
   /** Makes an installed model the favourite local AI, adding it to the council if needed. Returns its id. */
   adoptLocalModel: (model: string, baseUrl?: string) => invoke<string>("adopt_local_model", { model, baseUrl }),
   /** Every rule book, who gets them, and the favourite local AI. */

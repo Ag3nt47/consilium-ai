@@ -1537,6 +1537,7 @@ impl Engine {
                 || crate::switched::is_chat_off(self.store.dir(), conv, id)
                 || self.store.is_waiting(conv, id)
                 || !host.local_powered_off(id)
+                || !crate::localpower::automatic_start_allowed(id)
                 || !host.resolve_agent(id).is_some_and(|a| agents::is_local(a) && host.installed(a)) {
                 return false;
             }

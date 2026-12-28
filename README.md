@@ -86,6 +86,8 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **Checked before done.** When a local AI says it has finished, Consilium runs the project's own checks itself and holds `TASK: done` until they pass. The same command failing three times stops and goes to a cloud AI.
 - **Fitted to the model.** Consilium reads the context window Ollama really loaded and trims the prompt itself, so the instructions are never the part that gets dropped.
 - **The best model for each computer.** **Local AIs** ranks every installed Ollama model for that computer's memory, processor and graphics card, and marks the favourite with a gold star. **Practice run** gives it one small real task before you trust it.
+- **Red Team AI** has a separate, red-outlined Council section. The first four starred entries are harnesses. Each needs another AI to run. Stars here indicate priority only. Catalogue cards start off and are excluded from ordinary bulk power and automatic fallback.
+- **Move a model to another drive.** Open **Local AIs → Scan installed models → Move to drive…** to preview a verified archive. The Council keeps a card for restoring or re-downloading the model. See the [PowerShell and shell commands](docs/model-archive.md).
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 

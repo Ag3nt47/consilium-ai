@@ -326,6 +326,13 @@ pub fn is_powered_off(id: &str) -> bool {
     controlled(id) && !is_on(id)
 }
 
+/// Keep manual-only and archived cards out of the standby queue, including saved old rankings.
+pub(crate) fn automatic_start_allowed(id: &str) -> bool {
+    crate::customai::entry(id).is_none_or(|entry| {
+        crate::red_team::member_id(&entry).is_none() && !crate::model_archive::archived_entry(&entry)
+    })
+}
+
 /// "on", "off" or "starting" for a local model on this computer; None for every other AI.
 pub fn state(id: &str) -> Option<&'static str> {
     if !controlled(id) {
@@ -778,7 +785,10 @@ pub fn turn_all_off(active: &[String], all: &[String]) -> Vec<BatchOutcome> {
 fn stop_running_servers(ids: &[String]) -> Vec<(String, String)> {
     let ports: Vec<(&String, u16)> = ids.iter().filter_map(|id| Some((id, restartable_port(id)?))).collect();
     let mut results: std::collections::BTreeMap<u16, Option<String>> = std::collections::BTreeMap::new();
-    let in_use = |port: u16| ports.iter().any(|(id, p)| *p == port && state(id).is_some_and(|state| state != "off"));
+    // Another Council section may still own a card on the same server.
+    let in_use = |port: u16| snapshot_cards().iter().any(|(entry, power)| {
+        *power != "off" && loopback_port(&entry.base_url) == Some(port)
+    });
     for (_, port) in &ports {
         if !in_use(*port) {
             results.entry(*port).or_insert_with(|| stop_server_on(*port, || in_use(*port)));
@@ -792,7 +802,7 @@ fn restartable_port(id: &str) -> Option<u16> {
     loopback_port(&crate::customai::entry(id)?.base_url)
 }
 
-fn loopback_port(base_url: &str) -> Option<u16> {
+pub(crate) fn loopback_port(base_url: &str) -> Option<u16> {
     let url = reqwest::Url::parse(base_url).ok()?;
     let host = url.host_str()?.trim_matches(['[', ']']);
     let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
@@ -1268,6 +1278,14 @@ pub(crate) async fn turn_on_for_fallback(id: &str) -> Result<PowerReport, String
 async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool) -> Result<PowerReport, String> {
     if !controlled(id) {
         return Err("Only local models on this computer have an on/off switch.".into());
+    }
+    if let Some(entry) = crate::customai::entry(id) {
+        if crate::model_archive::archived_entry(&entry) {
+            return Err("This model is archived. Restore it from its Council card first.".into());
+        }
+        if fallback && crate::red_team::member_id(&entry).is_some() {
+            return Err("Red Team AI cards require an explicit start.".into());
+        }
     }
     let cancel = with_power(|power| {
         if power.closing {
