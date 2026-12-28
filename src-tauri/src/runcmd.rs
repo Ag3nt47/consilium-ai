@@ -407,11 +407,12 @@ pub struct Outcome {
 }
 
 /// Blocks currently running, so a double click can't start one twice.
-static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+pub(crate) type RunningKey = (String, String);
+static RUNNING: Mutex<Option<HashSet<RunningKey>>> = Mutex::new(None);
 
 #[derive(Debug)]
 pub struct RunGuard {
-    key: String,
+    key: RunningKey,
     _cli_lease: Option<crate::cli_updates::Lease>,
 }
 impl Drop for RunGuard {
@@ -422,25 +423,42 @@ impl Drop for RunGuard {
     }
 }
 
-/// Whether block `index` of message `event_id` is running right now on this computer.
-pub fn is_running(event_id: &str, index: usize) -> bool {
-    RUNNING.lock().unwrap().as_ref().is_some_and(|set| set.contains(&format!("{event_id}#{index}")))
+/// A command reference is unique only within its conversation.
+pub fn is_running(conversation: &str, event_id: &str, index: usize) -> bool {
+    let key = (conversation.to_owned(), format!("{event_id}#{index}"));
+    RUNNING.lock().unwrap().as_ref().is_some_and(|set| set.contains(&key))
 }
 
-/// Keys (`{event_id}#{index}`) of every block running right now on this computer, including
-/// ones auto-run started, so the request tray can leave them out of what's waiting.
-pub fn running_keys() -> Vec<String> {
-    RUNNING.lock().unwrap().as_ref().map(|set| set.iter().cloned().collect()).unwrap_or_default()
+/// The complete snapshot remains available for machine-wide maintenance and Signal.
+pub(crate) fn running_keys() -> HashSet<RunningKey> {
+    RUNNING.lock().unwrap().clone().unwrap_or_default()
 }
 
-fn claim(key: &str) -> Result<RunGuard, String> {
+/// Return command references belonging to the requested conversation only.
+pub fn running_keys_for(conversation: &str) -> Vec<String> {
+    let guard = RUNNING.lock().unwrap();
+    guard.as_ref().into_iter()
+        .flat_map(|set| set.iter())
+        .filter(|(owner, _)| owner == conversation)
+        .map(|(_, key)| key.clone())
+        .collect()
+}
+
+fn claim_block(events: &[Event], event_id: &str, index: usize) -> Result<RunGuard, String> {
+    let event = events.iter().find(|event| event.id == event_id)
+        .ok_or("command source message is missing")?;
+    claim(&event.conversation, &format!("{event_id}#{index}"))
+}
+
+fn claim(conversation: &str, key: &str) -> Result<RunGuard, String> {
     let lease = crate::cli_updates::try_shared().map_err(|_| "AI CLI maintenance is running; retry this command when it finishes")?;
     let mut guard = RUNNING.lock().unwrap();
     let set = guard.get_or_insert_with(HashSet::new);
-    if !set.insert(key.to_string()) {
+    let key = (conversation.to_owned(), key.to_owned());
+    if !set.insert(key.clone()) {
         return Err("this command is already running".into());
     }
-    Ok(RunGuard { key: key.to_string(), _cli_lease: lease })
+    Ok(RunGuard { key, _cli_lease: lease })
 }
 
 /// Everything that can refuse a block before anything starts.
@@ -806,7 +824,7 @@ pub fn take(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Bl
     let (event, block) = source_block(events, event_id, index)?;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}"))?;
+    let guard = claim_block(events, event_id, index)?;
     Ok((event.clone(), block, guard))
 }
 
@@ -815,7 +833,7 @@ pub(crate) fn take_for_review_denial(events: &[Event], event_id: &str, index: us
     let (_, block) = source_block(events, event_id, index)?;
     if !closed_shell_box(&block) { return Err("the pending shell box is not closed".into()); }
     check_pending(events, event_id, index)?;
-    claim(&format!("{event_id}#{index}"))
+    claim_block(events, event_id, index)
 }
 
 fn edited_source<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
@@ -839,7 +857,7 @@ pub(crate) fn take_edited_command(
     block.code = edited_code;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}"))?;
+    let guard = claim_block(events, event_id, index)?;
     Ok((event.clone(), block, guard))
 }
 
@@ -924,11 +942,11 @@ mod tests {
     #[test]
     fn running_keys_follow_the_claim_and_its_drop() {
         let key = "running-keys-test#3";
-        let guard = claim(key).expect("first claim");
-        assert!(running_keys().iter().any(|k| k == key));
-        assert!(claim(key).is_err(), "a running block can't be claimed twice");
+        let guard = claim("running-key-test", key).expect("first claim");
+        assert!(running_keys_for("running-key-test").iter().any(|k| k == key));
+        assert!(claim("running-key-test", key).is_err(), "a running block can't be claimed twice");
         drop(guard);
-        assert!(!running_keys().iter().any(|k| k == key));
+        assert!(!running_keys_for("running-key-test").iter().any(|k| k == key));
     }
 
     fn ev(id: &str, sender: &str, text: &str) -> Event {
@@ -1292,6 +1310,39 @@ mod tests {
         assert!(take(&[ai, done], "e1", 0).is_err());
         let cut = ev("e2", "claude", &format!("```{lang}\nrm -rf build\nmake"));
         assert!(take(&[cut], "e2", 0).unwrap_err().contains("never closed"), "a cut-off block can't run");
+    }
+
+    #[test]
+    fn live_command_claims_are_isolated_by_conversation() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let lang = if cfg!(windows) { "powershell" } else { "sh" };
+        let body = format!("\x60\x60\x60{lang}\necho ok\n\x60\x60\x60");
+        let mut first = ev("e1", "claude", &body);
+        first.id = id.clone();
+        first.conversation = uuid::Uuid::new_v4().to_string();
+        let mut second = first.clone();
+        second.conversation = uuid::Uuid::new_v4().to_string();
+        let a = [first];
+        let b = [second];
+
+        let (_, _, guard_a) = take(&a, &id, 0).unwrap();
+        assert!(is_running(&a[0].conversation, &id, 0));
+        assert!(!is_running(&b[0].conversation, &id, 0));
+        assert!(running_keys_for(&b[0].conversation).is_empty());
+        assert!(take(&a, &id, 0).unwrap_err().contains("already running"));
+        assert!(take_for_review_denial(&a, &id, 0).is_err());
+
+        let (_, _, guard_b) = take(&b, &id, 0)
+            .expect("another conversation must claim the same event and index");
+        drop(guard_a);
+        assert!(!is_running(&a[0].conversation, &id, 0));
+        assert!(is_running(&b[0].conversation, &id, 0));
+        assert_eq!(running_keys_for(&b[0].conversation), vec![format!("{id}#0")]);
+        let _reclaimed_a = take_for_review_denial(&a, &id, 0).unwrap();
+        assert!(take(&b, &id, 0).unwrap_err().contains("already running"));
+
+        drop(guard_b);
+        let _reclaimed_b = take(&b, &id, 0).unwrap();
     }
 
     #[test]

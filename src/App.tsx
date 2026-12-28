@@ -8,6 +8,7 @@ import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
 import { hiddenFromTray } from "./tray-filter.mjs";
+import { manualKeys, pollCommandKeys, runTracked, type ManualRun } from "./command-runs.mjs";
 import { peerCloudReviewProof, type PeerCloudReviewProof } from "./peer-review-proof.mjs";
 import { rememberCardHeights } from "./card-height-memory.mjs";
 import { createHoverExpand } from "./hover-expand.mjs";
@@ -605,6 +606,30 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
   const peerReviewOutcomes = new Map<string, PeerCloudReviewProof>();
   // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
   const asker = new Map<string, string>();
+  // Display order breaks equal timestamps by source ID. Replay local decisions in journal
+  // order so an earlier denial or withdrawal wins even if an approval was displayed first.
+  if (events.some((event, index) => index > 0 && event.seq < events[index - 1].seq)
+      && events.some((event) => event.sender === "consilium" && !event.via
+        && event.text.startsWith("Auto-continue: auto-approved") && event.text.includes("Auto-approval request refs: "))) {
+    events = events.slice().sort((a, b) => a.seq - b.seq);
+  }
+  // Exact local receipts can arrive before their referenced requests.
+  const localApprovals = new Map<string, ChatEvent[]>();
+  const resolveLocalApproval = (refKey: string) => {
+    const entry = waitingByRef.get(refKey);
+    const receipts = localApprovals.get(refKey);
+    if (!entry || !receipts) return;
+    localApprovals.delete(refKey);
+    if (out.has(entry.key) || requiresHumanApproval(entry.request)) return;
+    if (!receipts.some((receipt) =>
+      receipt.to.includes(entry.sender))) return;
+    const keys = waiting.get(entry.request);
+    const position = keys?.indexOf(entry.key) ?? -1;
+    if (!keys || position < 0) return;
+    keys.splice(position, 1);
+    if (!keys.length) waiting.delete(entry.request);
+    out.set(entry.key, "approved");
+  };
   const resolvePeerApproval = (sourceKey: string) => {
     const entry = waitingBySource.get(sourceKey);
     if (!entry || requiresHumanApproval(entry.request) || out.has(entry.key)) return;
@@ -669,29 +694,34 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
     // Explicit human-only, install, and elevation requests still require a real human approval.
     if (e.sender === "consilium" && !e.via && e.text.startsWith("Auto-continue")) {
       const prefix = "Auto-approval request refs: ";
-      const refsLine = e.text.split(/\r?\n/).find((line) => line.startsWith(prefix));
-      if (refsLine !== undefined) {
+      const receiptLines = e.text.split(/\r?\n/);
+      // Both exact and legacy receipts must be local and addressed.
+      if (e.kind !== "system" || e.source_event != null || e.via != null
+          || !Array.isArray(e.to) || e.to.length === 0
+          || !/^Auto-continue: auto-approved(?: because Auto-run this chat is on)?:$/.test(receiptLines[0])) continue;
+      // A damaged reference marker must never fall back to text matching.
+      const markers = receiptLines.filter((line) =>
+        /^\s*Auto(?:-|\s+)approval\b/i.test(line));
+      if (markers.length > 0) {
+        if (markers.length !== 1 || !markers[0].startsWith(prefix)) continue;
         let refs: unknown;
         try {
-          refs = JSON.parse(refsLine.slice(prefix.length));
+          refs = JSON.parse(markers[0].slice(prefix.length));
         } catch {
           continue;
         }
-        if (!Array.isArray(refs)) continue;
+        // Validate every reference before resolving any request.
+        if (!Array.isArray(refs) || refs.length === 0 || !refs.every((ref) =>
+          Array.isArray(ref) && ref.length === 2
+          && typeof ref[0] === "string" && ref[0].trim().length > 0
+          && Number.isSafeInteger(ref[1]) && ref[1] >= 0)) continue;
         for (const ref of refs) {
-          if (!Array.isArray(ref) || ref.length !== 2) continue;
           const [eventId, index] = ref;
-          if (typeof eventId !== "string" || !Number.isSafeInteger(index) || index < 0) continue;
-          const entry = waitingByRef.get(requestKey(eventId, index));
-          if (!entry || requiresHumanApproval(entry.request)) continue;
-          if (e.to.length && !e.to.includes(entry.sender)) continue;
-          const keys = waiting.get(entry.request);
-          if (!keys) continue;
-          const position = keys.indexOf(entry.key);
-          if (position < 0) continue;
-          keys.splice(position, 1);
-          if (!keys.length) waiting.delete(entry.request);
-          out.set(entry.key, "approved");
+          const refKey = requestKey(eventId, index);
+          const receipts = localApprovals.get(refKey) ?? [];
+          receipts.push(e);
+          localApprovals.set(refKey, receipts);
+          resolveLocalApproval(refKey);
         }
         continue;
       }
@@ -699,7 +729,10 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
         const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
         if (!request || requiresHumanApproval(request)) continue;
         const keys = waiting.get(request);
-        const position = keys?.findIndex((key) => asker.get(key)?.endsWith("|")) ?? -1;
+        const position = keys?.findIndex((key) => {
+          const owner = asker.get(key);
+          return owner?.endsWith("|") && e.to.includes(owner.slice(0, -1));
+        }) ?? -1;
         if (!keys || position < 0) continue;
         const [key] = keys.splice(position, 1);
         out.set(key, "approved");
@@ -729,11 +762,15 @@ function answeredRequests(events: ChatEvent[]): Map<string, RequestResolution> {
         const key = requestKey(e.id, line);
         const entry = { key, request, sender: e.sender };
         // A local auto-approval ref can never settle a same-worded request from another device.
-        if (!e.via) waitingByRef.set(requestKey(e.id, requestIndex), entry);
+        const localKey = e.via || e.source_event ? null : requestKey(e.id, requestIndex);
         const sourceKey = e.via && e.source_event ? requestKey(e.source_event, requestIndex) : null;
         requestIndex++;
         asker.set(key, me);
         waiting.set(request, [...(waiting.get(request) ?? []), key]);
+        if (localKey !== null) {
+          waitingByRef.set(localKey, entry);
+          resolveLocalApproval(localKey);
+        }
         if (sourceKey) {
           waitingBySource.set(sourceKey, entry);
           if (peerApprovals.has(sourceKey) || peerReviewOutcomes.has(sourceKey)) resolvePeerApproval(sourceKey);
@@ -4971,27 +5008,35 @@ export default function App() {
       .then((on) => setChatAutoRunState(on))
       .catch((err) => setError(`Couldn't turn off auto-run: ${err}`));
   };
-  const [runningCommands, setRunningCommands] = useState<Set<string>>(() => new Set());
-  // Boxes the backend is running right now, including ones auto-run started without a Run click
-  // (runcmd::running_keys). Poll during auto-run or a manual invocation; the latter can then
-  // distinguish a submitted command from a confirmed running command.
-  const [backendRunning, setBackendRunning] = useState<Set<string>>(() => new Set());
-  useCommandProgress(events);
+  const [manualCommandRuns, setManualCommandRuns] = useState<ManualRun[]>([]);
+  const runningCommands = useMemo(
+    () => manualKeys(manualCommandRuns, current),
+    [manualCommandRuns, current],
+  );
+  const [backendSnapshot, setBackendSnapshot] = useState<{
+    conversation: string;
+    keys: Set<string>;
+  } | null>(null);
+  useCommandProgress(current, events);
   useMessageProgress(current, events, (sender) => senderName(sender, agents));
   const autoRunOn = !!council?.auto_run_commands || chatAutoRun;
   const monitorCommands = autoRunOn || runningCommands.size > 0;
+  const backendRunning = useMemo(
+    () => monitorCommands && backendSnapshot?.conversation === current && backendSnapshot
+      ? backendSnapshot.keys : new Set<string>(),
+    [current, monitorCommands, backendSnapshot],
+  );
   useEffect(() => {
-    setBackendRunning(new Set());
-    if (!current || !monitorCommands) return;
-    let live = true;
-    const poll = () => api.runningCommands()
-      .then((keys) => {
-        if (live) setBackendRunning((prev) => (prev.size === keys.length && keys.every((k) => prev.has(k)) ? prev : new Set(keys)));
-      })
-      .catch(() => {});
-    poll();
-    const timer = window.setInterval(poll, 2000);
-    return () => { live = false; window.clearInterval(timer); };
+    setBackendSnapshot(null);
+    const conversation = current;
+    if (!conversation || !monitorCommands) return;
+    return pollCommandKeys(conversation, api.runningCommands, (keys) => {
+      setBackendSnapshot((previous) =>
+        previous?.conversation === conversation &&
+        previous.keys.size === keys.length &&
+        keys.every((key) => previous.keys.has(key))
+          ? previous : { conversation, keys: new Set(keys) });
+    }, 2000);
   }, [current, monitorCommands]);
   const busyCommands = useMemo(
     () => (backendRunning.size ? new Set([...runningCommands, ...backendRunning]) : runningCommands),
@@ -5109,14 +5154,9 @@ export default function App() {
       if (!current) return;
       const key = `${eventId}#${index}`;
       setError(null);
-      setRunningCommands((r) => new Set(r).add(key));
-      api.runCommand(current, eventId, index)
-        .catch((e) => setError(String(e)))
-        .finally(() => setRunningCommands((r) => {
-          const next = new Set(r);
-          next.delete(key);
-          return next;
-        }));
+      runTracked(setManualCommandRuns, current, key,
+        () => api.runCommand(current, eventId, index))
+        .catch((e) => setError(String(e)));
     },
     deny: (eventId: string, index: number, sender: string) => {
       if (!current) return;

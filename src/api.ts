@@ -1058,8 +1058,8 @@ const appApi = {
   agents: () => invoke<AgentInfo[]>("agents_status"),
   /** null while the startup inbox replay runs; afterwards the conversations it added to. */
   inboxReplayResult: () => invoke<string[] | null>("inbox_replay_result"),
-  /** Keys (`eventId#index`) of command boxes running on this computer, including auto-run ones. */
-  runningCommands: () => invoke<string[]>("running_commands"),
+  /** Keys (`eventId#index`) of command boxes running in this conversation, including auto-run ones. */
+  runningCommands: (conversation: string) => invoke<string[]>("running_commands", { conversation }),
   /** Remaining plan usage per council member id; members that don't report it are absent. */
   usage: () => invoke<Record<string, UsageStatus>>("agents_usage"),
   list: () => invoke<Conversation[]>("list_conversations"),

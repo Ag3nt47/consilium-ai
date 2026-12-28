@@ -581,6 +581,21 @@ impl Council {
                     changed = true;
                 }
             }
+            // Rechecking an approval already queued for every recipient
+            // must preserve the active workers and their reply budgets.
+            if !changed
+                && !targets.is_empty()
+                && !dispatch.is_peer_receipt()
+                && crate::autocontinue::is_deferred_auto_run_approval(message)
+                && !crate::cloud_review::invitation_for_dispatch(&events, &dispatch.id)
+                && targets.iter().all(|target| {
+                    dispatches.get(target).is_some_and(|queue| {
+                        queue.iter().any(|waiting| waiting.id == dispatch.id)
+                    })
+                })
+            {
+                return JoinResult::Joined;
+            }
             if let Some(proposed) = proposed {
                 if changed {
                     if let Err(error) = admit(&proposed) {
@@ -970,7 +985,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         let mut events = s.store.load(&s.turn.conversation).unwrap_or_default();
         last_seen = Some(events.last().map_or(0, |e| e.seq));
         if let Some(dispatch) = &dispatch {
-            if dispatch.requires_exact_reply(&events) {
+            if dispatch.requires_history_cutoff(&events) {
                 events.retain(|event| event.seq <= dispatch.seq);
             }
         }

@@ -65,6 +65,30 @@ export function plainRequestScan({ STALE_AFTER_MS, Date, peerCloudReviewProof })
     const peerReviewOutcomes = new Map();
     // Who asked each waiting request (sender and computer), so an AI only withdraws its own.
     const asker = new Map();
+    // Display order breaks equal timestamps by source ID. Replay local decisions in journal
+    // order so an earlier denial or withdrawal wins even if an approval was displayed first.
+    if (events.some((event, index) => index > 0 && event.seq < events[index - 1].seq)
+        && events.some((event) => event.sender === "consilium" && !event.via
+          && event.text.startsWith("Auto-continue: auto-approved") && event.text.includes("Auto-approval request refs: "))) {
+      events = events.slice().sort((a, b) => a.seq - b.seq);
+    }
+    // Exact local receipts can arrive before their referenced requests.
+    const localApprovals = new Map();
+    const resolveLocalApproval = (refKey) => {
+      const entry = waitingByRef.get(refKey);
+      const receipts = localApprovals.get(refKey);
+      if (!entry || !receipts) return;
+      localApprovals.delete(refKey);
+      if (out.has(entry.key) || requiresHumanApproval(entry.request)) return;
+      if (!receipts.some((receipt) =>
+        receipt.to.includes(entry.sender))) return;
+      const keys = waiting.get(entry.request);
+      const position = keys?.indexOf(entry.key) ?? -1;
+      if (!keys || position < 0) return;
+      keys.splice(position, 1);
+      if (!keys.length) waiting.delete(entry.request);
+      out.set(entry.key, "approved");
+    };
     const resolvePeerApproval = (sourceKey) => {
       const entry = waitingBySource.get(sourceKey);
       if (!entry || requiresHumanApproval(entry.request) || out.has(entry.key)) return;
@@ -129,29 +153,34 @@ export function plainRequestScan({ STALE_AFTER_MS, Date, peerCloudReviewProof })
       // Explicit human-only, install, and elevation requests still require a real human approval.
       if (e.sender === "consilium" && !e.via && e.text.startsWith("Auto-continue")) {
         const prefix = "Auto-approval request refs: ";
-        const refsLine = e.text.split(/\r?\n/).find((line) => line.startsWith(prefix));
-        if (refsLine !== undefined) {
+        const receiptLines = e.text.split(/\r?\n/);
+        // Both exact and legacy receipts must be local and addressed.
+        if (e.kind !== "system" || e.source_event != null || e.via != null
+            || !Array.isArray(e.to) || e.to.length === 0
+            || !/^Auto-continue: auto-approved(?: because Auto-run this chat is on)?:$/.test(receiptLines[0])) continue;
+        // A damaged reference marker must never fall back to text matching.
+        const markers = receiptLines.filter((line) =>
+          /^\s*Auto(?:-|\s+)approval\b/i.test(line));
+        if (markers.length > 0) {
+          if (markers.length !== 1 || !markers[0].startsWith(prefix)) continue;
           let refs;
           try {
-            refs = JSON.parse(refsLine.slice(prefix.length));
+            refs = JSON.parse(markers[0].slice(prefix.length));
           } catch {
             continue;
           }
-          if (!Array.isArray(refs)) continue;
+          // Validate every reference before resolving any request.
+          if (!Array.isArray(refs) || refs.length === 0 || !refs.every((ref) =>
+            Array.isArray(ref) && ref.length === 2
+            && typeof ref[0] === "string" && ref[0].trim().length > 0
+            && Number.isSafeInteger(ref[1]) && ref[1] >= 0)) continue;
           for (const ref of refs) {
-            if (!Array.isArray(ref) || ref.length !== 2) continue;
             const [eventId, index] = ref;
-            if (typeof eventId !== "string" || !Number.isSafeInteger(index) || index < 0) continue;
-            const entry = waitingByRef.get(requestKey(eventId, index));
-            if (!entry || requiresHumanApproval(entry.request)) continue;
-            if (e.to.length && !e.to.includes(entry.sender)) continue;
-            const keys = waiting.get(entry.request);
-            if (!keys) continue;
-            const position = keys.indexOf(entry.key);
-            if (position < 0) continue;
-            keys.splice(position, 1);
-            if (!keys.length) waiting.delete(entry.request);
-            out.set(entry.key, "approved");
+            const refKey = requestKey(eventId, index);
+            const receipts = localApprovals.get(refKey) ?? [];
+            receipts.push(e);
+            localApprovals.set(refKey, receipts);
+            resolveLocalApproval(refKey);
           }
           continue;
         }
@@ -159,7 +188,11 @@ export function plainRequestScan({ STALE_AFTER_MS, Date, peerCloudReviewProof })
           const request = /^Approved:\s*(.+)$/.exec(line.trim())?.[1].trim();
           if (!request || requiresHumanApproval(request)) continue;
           const keys = waiting.get(request);
-          const position = keys?.findIndex((key) => asker.get(key)?.endsWith("|")) ?? -1;
+          const position = keys?.findIndex((key) => {
+            const origin = asker.get(key);
+            if (!origin?.endsWith("|")) return false;
+            return e.to.includes(origin.slice(0, -1));
+          }) ?? -1;
           if (!keys || position < 0) continue;
           const [key] = keys.splice(position, 1);
           out.set(key, "approved");
@@ -191,11 +224,15 @@ export function plainRequestScan({ STALE_AFTER_MS, Date, peerCloudReviewProof })
           const key = requestKey(e.id, line);
           const entry = { key, request, sender: e.sender };
           // A local auto-approval ref can never settle a same-worded request from another device.
-          if (!e.via) waitingByRef.set(requestKey(e.id, requestIndex), entry);
+          const localKey = e.via || e.source_event ? null : requestKey(e.id, requestIndex);
           const sourceKey = e.via && e.source_event ? requestKey(e.source_event, requestIndex) : null;
           requestIndex++;
           asker.set(key, me);
           waiting.set(request, [...(waiting.get(request) ?? []), key]);
+          if (localKey !== null) {
+            waitingByRef.set(localKey, entry);
+            resolveLocalApproval(localKey);
+          }
           if (sourceKey) {
             waitingBySource.set(sourceKey, entry);
             if (peerApprovals.has(sourceKey) || peerReviewOutcomes.has(sourceKey)) resolvePeerApproval(sourceKey);

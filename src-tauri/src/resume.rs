@@ -48,6 +48,25 @@ impl Dispatch {
     }
 
     pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
+        self.has_scoped_history(events) || self.is_deferred_approval(events)
+    }
+
+    fn is_deferred_approval(&self, events: &[crate::store::Event]) -> bool {
+        !self.is_peer_receipt()
+            && events.iter().rev().any(|event| {
+                event.seq == self.seq
+                    && event.id == self.id
+                    && crate::autocontinue::is_deferred_auto_run_approval(event)
+            })
+    }
+
+    // Recovery can mark a deferred dispatch as recovered. Its exact
+    // identity must survive without hiding newer human instructions.
+    pub(crate) fn requires_history_cutoff(&self, events: &[crate::store::Event]) -> bool {
+        self.has_scoped_history(events) && !self.is_deferred_approval(events)
+    }
+
+    fn has_scoped_history(&self, events: &[crate::store::Event]) -> bool {
         self.recovered || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
     }
 
@@ -146,13 +165,20 @@ impl Pending {
     /// A Stop can be durable even when retiring the pending turn failed. A target still
     /// needed by another queued request keeps its place in the turn.
     pub(crate) fn prune_peer_receipts(&mut self, stopped: &HashSet<String>, events: &[crate::store::Event]) {
+        // Older builds queued the owner's reports on a mirror as well.
+        self.retain_dispatches(|dispatch| !dispatch.is_peer_receipt() || (!stopped.contains(&dispatch.id)
+            && dispatch.signal_origin(events).is_none_or(|root| root.source_event.is_none())));
+    }
+
+    pub(crate) fn prune_stopped_approvals(&mut self, cutoff: u64, events: &[crate::store::Event]) {
+        self.retain_dispatches(|dispatch| dispatch.seq > cutoff || !dispatch.is_deferred_approval(events));
+    }
+
+    fn retain_dispatches(&mut self, mut keep: impl FnMut(&Dispatch) -> bool) {
         let mut emptied = HashSet::new();
         self.dispatches.retain(|agent, queue| {
             let before = queue.len();
-            // Older builds queued the owner's reports on a mirror as well. Retire
-            // those replies without discarding any other work waiting for this AI.
-            queue.retain(|dispatch| !dispatch.is_peer_receipt() || (!stopped.contains(&dispatch.id)
-                && dispatch.signal_origin(events).is_none_or(|root| root.source_event.is_none())));
+            queue.retain(&mut keep);
             if before != 0 && queue.is_empty() {
                 emptied.insert(agent.clone());
                 return false;

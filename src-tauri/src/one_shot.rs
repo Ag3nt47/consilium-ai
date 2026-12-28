@@ -172,7 +172,18 @@ impl Pipe {
 
 /// Runs `cmd`, giving it `input` when there is any. An error only when it could not be started or
 /// followed; how it ended is in the answer. Its three streams and its process group are set here.
-pub(crate) async fn run(mut cmd: Command, input: Option<Vec<u8>>, limits: Limits<'_>) -> io::Result<Finished> {
+pub(crate) async fn run(cmd: Command, input: Option<Vec<u8>>, limits: Limits<'_>) -> io::Result<Finished> {
+    run_with_permit(cmd, input, limits, || Ok(())).await
+}
+
+/// Acquire the launch permit after preparation and hold it through
+/// synchronous process creation. Release it before awaiting the child.
+pub(crate) async fn run_with_permit<P>(
+    mut cmd: Command,
+    input: Option<Vec<u8>>,
+    limits: Limits<'_>,
+    permit: impl FnOnce() -> io::Result<P>,
+) -> io::Result<Finished> {
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -181,7 +192,10 @@ pub(crate) async fn run(mut cmd: Command, input: Option<Vec<u8>>, limits: Limits
     cmd.process_group(0);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = cmd.spawn()?;
+    let mut child = {
+        let _permit = permit()?;
+        cmd.spawn()?
+    };
     let pid = child.id();
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         // Beside the rest: a program that never reads must not hold up its own time limit.
@@ -251,3 +265,25 @@ pub(crate) fn run_blocking(cmd: std::process::Command, limits: Limits<'_>) -> io
 #[cfg(test)]
 #[path = "one_shot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn refused_launch_permit_returns_before_spawn() {
+    let unavailable = std::env::current_exe().unwrap().join("never-run");
+    let result = run_with_permit(
+        Command::new(unavailable),
+        None,
+        Limits {
+            time: std::time::Duration::from_secs(1),
+            keep: Keep::Ends(64),
+            stop: None,
+        },
+        || Err::<(), _>(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "launch refused by conversation stop",
+        )),
+    ).await;
+    let error = result.err().expect("refused launch must fail");
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(error.to_string(), "launch refused by conversation stop");
+}

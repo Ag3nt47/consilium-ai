@@ -293,3 +293,164 @@ test("the cost on a large sample", { skip: process.env.CONSILIUM_MEASURE ? false
       `${openedBefore.toFixed(1)} ms before, ${openedAfter.toFixed(1)} ms after`);
   }
 });
+
+for (const [label, scan] of [["cached", kept()], ["uncached", plain]]) {
+  test(label + " rejects damaged local approval markers", () => {
+    const ask = {
+      id: "asked", seq: 1, ts: NOW, sender: "gpt",
+      kind: "message", to: [], via: null,
+      text: "REQUEST: continue?", requests: ["continue?"],
+    };
+    const header = "Auto-continue: auto-approved because Auto-run this chat is on:\nApproved: continue?";
+    const proof = {
+      id: "proof", seq: 2, ts: NOW, sender: "consilium",
+      kind: "system", to: ["gpt"], via: null, text: header,
+    };
+    const marker = '\nAuto-approval request refs: [["asked",0]]';
+    for (const suffix of [
+      '\nAuto approval request refs: [["other",0]]',
+      '\nAuto-approval request refs:[["other",0]]',
+      '\nAuto-approval request refs: [["asked",0],["other","bad"]]',
+      '\nAuto-approval request refs: [["asked",0],["",1]]',
+      '\nAuto-approval request refs: [["asked",0],["   ",1]]',
+      '\n  Auto-approval request refs: [["asked",0]]',
+      marker + marker,
+      marker + '\nAuto approval request refs: [["other",0]]',
+    ]) {
+      const invalid = { ...proof, text: header + suffix };
+      assert.equal(scan.answeredRequests([ask, invalid]).size, 0, suffix);
+      assert.equal(scan.answeredRequests([invalid, ask]).size, 0, suffix);
+    }
+    for (const invalid of [
+      { to: [] }, { kind: "message" },
+      { source_event: "ev:remote/1" }, { via: "remote" },
+    ]) {
+      assert.equal(scan.answeredRequests([ask, { ...proof, ...invalid }]).size, 0);
+    }
+    assert.equal(scan.answeredRequests([ask, proof]).get("asked:0"), "approved");
+    const exact = { ...proof, text: header + marker };
+    assert.equal(scan.answeredRequests([ask, exact]).get("asked:0"), "approved");
+    assert.equal(scan.answeredRequests([exact, ask]).get("asked:0"), "approved");
+  });
+
+  test(label + " legacy approvals respect the addressed requester", () => {
+    const requests = ["claude", "gpt"].map((sender, index) => ({
+      id: "ask-" + sender,
+      seq: index + 1,
+      ts: NOW,
+      sender,
+      kind: "message",
+      via: null,
+      to: [],
+      text: "REQUEST: continue?",
+      requests: ["continue?"],
+    }));
+
+    for (const [to, expected] of [
+      [["gpt"], { "ask-gpt:0": "approved" }],
+      [["claude"], { "ask-claude:0": "approved" }],
+      [["gemini"], {}],
+      [[], {}],
+    ]) {
+      const receipt = {
+        id: "receipt",
+        seq: 3,
+        ts: NOW,
+        sender: "consilium",
+        kind: "system",
+        via: null,
+        to,
+        text: "Auto-continue: auto-approved:\nApproved: continue?\nGo ahead with what you asked.",
+      };
+      const actual = Object.fromEntries(
+        scan.answeredRequests([...requests, receipt])
+      );
+      assert.deepEqual(actual, expected, "recipient " + JSON.stringify(to));
+    }
+  });
+}
+
+
+
+
+
+for (const [label, scan] of [["cached", kept()], ["uncached", plain]]) {
+  test(label + " exact approvals survive reversed delivery", () => {
+    const base = {
+      ts: 9999900, via: null, to: [], kind: "message",
+      sender: "gpt", requests: ["continue?"],
+      text: "REQUEST: continue?",
+    };
+    const first = { ...base, id: "early-first", seq: 1 };
+    const second = { ...base, id: "early-second", seq: 2 };
+    const protectedAsk = {
+      ...base, id: "early-manual", seq: 3,
+      requests: ["[HUMAN_ONLY] Publish?"],
+      text: "REQUEST: [HUMAN_ONLY] Publish?",
+    };
+    const receipt = (id, to = ["gpt"], index = 0) => ({
+      id: "receipt-" + id, seq: 4, ts: 9999950,
+      sender: "consilium", kind: "system", via: null, to,
+      text: "Auto-continue: auto-approved:\nApproved: continue?\n" +
+        "Auto-approval request refs: " + JSON.stringify([[id, index]]),
+    });
+    const check = (events, expected, reason) => {
+      assert.deepEqual(
+        Object.fromEntries(scan.answeredRequests(events)),
+        expected, reason
+      );
+    };
+
+    const exact = receipt(second.id);
+    const expected = { "early-second:0": "approved" };
+    check([first, second, exact], expected, "normal delivery");
+    check([exact, first, second], expected, "receipt delivered first");
+    check([exact, first, second, exact], expected, "duplicate receipt");
+    check([receipt(second.id, ["claude"]), second], {}, "wrong recipient");
+    check([receipt(second.id, ["gpt"], 1), second], {}, "wrong index");
+    check([receipt(protectedAsk.id), protectedAsk], {}, "human only");
+    check([exact, first], {}, "same wording with a different ID");
+    check([{ ...exact, via: "Mac" }, second], {}, "untrusted linked note");
+  });
+}
+
+test("exact local approvals survive reversed delivery without approving unrelated requests", () => {
+  const scan = kept();
+
+  function ask(id, sender, text, seq) {
+    return {
+      id, sender, seq, ts: NOW, via: null, to: [],
+      kind: "message", text: "REQUEST: " + text, requests: [text],
+    };
+  }
+
+  function receipt(id, to, index = 0) {
+    return {
+      id: "approval-" + id, seq: 10, ts: NOW,
+      sender: "consilium", kind: "system", via: null, to,
+      text: "Auto-continue: auto-approved:\nApproved: continue?\n" +
+        "Auto-approval request refs: " + JSON.stringify([[id, index]]),
+    };
+  }
+
+  const first = ask("first", "claude", "continue?", 1);
+  const second = ask("second", "gpt", "continue?", 2);
+  const protectedAsk = ask("manual", "gpt", "[HUMAN_ONLY] continue?", 3);
+  const approval = receipt("second", ["gpt"]);
+  const resolved = (events) => Object.fromEntries(scan.answeredRequests(events));
+
+  assert.deepEqual(resolved([first, second, approval]), {
+    "second:0": "approved",
+  });
+  assert.deepEqual(resolved([approval, first, second]), {
+    "second:0": "approved",
+  });
+  assert.deepEqual(resolved([approval, approval, first, second]), {
+    "second:0": "approved",
+  });
+  assert.deepEqual(resolved([receipt("second", ["claude"]), second]), {});
+  assert.deepEqual(resolved([receipt("second", ["gpt"], 1), second]), {});
+  assert.deepEqual(resolved([receipt("manual", ["gpt"]), protectedAsk]), {});
+  assert.deepEqual(resolved([approval, first]), {});
+  assert.deepEqual(resolved([approval, { ...second, via: "Mac" }]), {});
+});
