@@ -1402,6 +1402,9 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                 let policy_blocked = st.policy_blocked.clone();
                 let local_priority = s.host.local_ai_priority();
                 let available = |a: &'static agents::Agent| {
+                    if agents::is_local(a) && !crate::localpower::automatic_start_allowed(a.id) {
+                        return false;
+                    }
                     let ready_for_fallback = local_priority.is_empty() || if agents::is_local(a) {
                         !s.host.local_powered_off(a.id) && s.bench.local_unavailable_until(a.id, now).is_none()
                     } else {
@@ -1492,6 +1495,7 @@ fn power_on_candidates(
         .filter(|&a| {
             agents::is_local(a)
                 && s.host.local_powered_off(a.id)
+                && crate::localpower::automatic_start_allowed(a.id)
                 && s.bench.local_unavailable_until(a.id, now).is_none()
                 && s.bench.until(a.id, now).is_none()
                 && !policy_blocked.contains(a.id)

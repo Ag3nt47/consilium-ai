@@ -9,6 +9,7 @@ import "./local-work-log.css";
 
 /** What one opened row shows under it: the figures, the steps in order, and the thinking. */
 function TurnDetail({ turn, detailed }: { turn: LocalWorkTurn; detailed: boolean }) {
+  const run = turn.super_harness;
   const size = [
     `${turn.request_chars.toLocaleString()} characters`,
     turn.prompt_tokens !== null ? `${turn.prompt_tokens.toLocaleString()} prompt tokens` : "prompt tokens not reported",
@@ -27,12 +28,19 @@ function TurnDetail({ turn, detailed }: { turn: LocalWorkTurn; detailed: boolean
       <dl>
         <dt>Asked</dt>
         <dd>{turn.asked || "Nothing was recorded."}</dd>
+        {run && <>
+          <dt>SwitchBlade</dt>
+          <dd>
+            {run.route} · {run.routing_us.toLocaleString()} µs routing · {run.direct ? "Solved locally, no model call" : `${run.added_chars} characters added`}
+            {run.location && ` · Line ${run.location[0]}${run.location[1] ? `, column ${run.location[1]}` : ""}`}
+          </dd>
+        </>}
         <dt>Model</dt>
         <dd>{turn.model} as {turn.agent}, on {turn.computer}{turn.mode ? `, ${turn.mode} mode` : ""}</dd>
         <dt>Request</dt>
-        <dd>{size}</dd>
+        <dd>{run?.direct ? "No request sent" : size}</dd>
         <dt>Reply</dt>
-        <dd>{reply}</dd>
+        <dd>{run?.direct ? "No tokens generated" : reply}</dd>
         <dt>Commands</dt>
         <dd>
           {turn.command_boxes === 0
@@ -206,7 +214,7 @@ export function LocalWorkLog({ onClose }: { onClose: () => void }) {
               ))}
             </div>
             <p className="muted small">
-              Over {turns.length === view.kept ? `all ${view.kept}` : `the newest ${turns.length} of ${view.kept}`} turns kept. Clean means it answered
+              Over {turns.length === view.kept ? `all ${view.kept}` : `the newest ${turns.length} of ${view.kept}`} turns kept. Exact SwitchBlade results are excluded from model summaries. Clean means it answered
               with nothing sent back, held or handed over. Speed is the reply's tokens over the wait unless the model's server measures it.
             </p>
             <div className="row local-work-filters">
@@ -233,6 +241,7 @@ export function LocalWorkLog({ onClose }: { onClose: () => void }) {
                 {shown.map((turn) => {
                   const isOpen = open === turn.id;
                   const marks = [
+                    turn.super_harness ? `SwitchBlade · ${turn.super_harness.route}` : "",
                     turn.corrections.length ? `${turn.corrections.length} corrected` : "",
                     turn.thinking_chars > 0 ? "thinking" : "",
                   ].filter(Boolean).join(", ");
@@ -247,7 +256,7 @@ export function LocalWorkLog({ onClose }: { onClose: () => void }) {
                         <span className="local-work-when">{stamp(turn.ts).slice(5)}</span>
                         <span className="local-work-model">{turn.model}</span>
                         <span className="local-work-asked">{turn.asked || "(nothing recorded)"}</span>
-                        <span className="local-work-took">{durationWords(turn.duration_ms)}</span>
+                        <span className="local-work-took">{turn.super_harness?.direct ? `${turn.super_harness.routing_us} µs` : durationWords(turn.duration_ms)}</span>
                         <span className="local-work-speed">{speedWords(turn.tokens_per_second)}</span>
                         <span className="local-work-ended">{outcomeLabel(turn.outcome)}{marks && <small className="muted"> {marks}</small>}</span>
                       </button>

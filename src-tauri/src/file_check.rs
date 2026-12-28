@@ -178,7 +178,7 @@ fn braces(text: &str) -> Option<Fault> {
                 }
             },
             '{' => open.push(line),
-            '}' => if open.pop().is_none() { return Some(Fault { line, about: "a } closes nothing".into() }); },
+            '}' if open.pop().is_none() => { return Some(Fault { line, about: "a } closes nothing".into() }); },
             _ => {}
         }
     }

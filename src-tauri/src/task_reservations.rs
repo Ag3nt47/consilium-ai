@@ -17,12 +17,42 @@ pub struct Claim {
     pub effort: u64,
 }
 
-/// Dropping the last owner releases the OS lock, including on cancellation,
-/// failed launches and process termination. The next admission removes stale files.
+/// An inherited or duplicated descriptor must not prolong an owned lock.
+#[derive(Debug)]
+struct OwnedLock {
+    file: File,
+    creator_pid: u32,
+}
+
+impl OwnedLock {
+    fn acquire(file: File) -> io::Result<Self> {
+        if !locked(&file)? {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        Ok(Self { file, creator_pid: std::process::id() })
+    }
+
+    fn admission(dir: &Path) -> io::Result<Self> {
+        Self::acquire(open(&dir.join("admission.lock"))?)
+    }
+}
+
+impl Drop for OwnedLock {
+    fn drop(&mut self) {
+        // A forked child must leave its parent's shared lock intact.
+        // The owned file still closes if explicit unlock fails.
+        if self.creator_pid == std::process::id() {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+/// Cancellation and failed launches release the reservation on drop.
+/// The next admission removes stale records after process termination.
 #[derive(Debug)]
 pub struct Lease {
     claims: Vec<Claim>,
-    _file: File,
+    _lock: OwnedLock,
 }
 
 impl Lease {
@@ -93,10 +123,7 @@ pub fn reserve(
     choose: impl FnOnce(&[Claim]) -> io::Result<Vec<Claim>>,
 ) -> io::Result<Option<Lease>> {
     fs::create_dir_all(dir)?;
-    let gate = open(&dir.join("admission.lock"))?;
-    if !locked(&gate)? {
-        return Err(io::Error::from(io::ErrorKind::WouldBlock));
-    }
+    let _gate = OwnedLock::admission(dir)?;
 
     let mut active = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -148,9 +175,8 @@ pub fn reserve(
     let lock_path = dir.join(format!("{name}.lock"));
     let file = OpenOptions::new().create_new(true)
         .read(true).write(true).open(&lock_path)?;
-    if !locked(&file)? {
-        return Err(io::Error::from(io::ErrorKind::WouldBlock));
-    }
+    let lock = OwnedLock::acquire(file)?;
+
     let mut record = OpenOptions::new().create_new(true)
         .write(true).open(dir.join(format!("{name}.record")))?;
     record.write_all(b"reservation-v1\n")?;
@@ -159,7 +185,7 @@ pub fn reserve(
             claim.provider, claim.effort)?;
     }
     record.flush()?;
-    Ok(Some(Lease { claims, _file: file }))
+    Ok(Some(Lease { claims, _lock: lock }))
 }
 
 #[cfg(test)]
@@ -267,7 +293,7 @@ mod tests {
             let _lease = take(&dir.0, "task")?.expect("cancelled lease released");
             Err(io::Error::other("simulated launch failure"))
         })();
-        assert!(failed.is_err());
+        assert_eq!(failed.unwrap_err().to_string(), "simulated launch failure");
         assert!(take(&dir.0, "task").unwrap().is_some());
     }
 
@@ -278,5 +304,58 @@ mod tests {
         let error = reserve(&dir.0, |_| Ok(vec![claim(Some("task"), 1)]))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn retained_descriptor_does_not_extend_a_cancelled_task_lease() {
+        let dir = Temp::new();
+        let first = take(&dir.0, "task").unwrap().unwrap();
+        let inherited = first._lock.file.try_clone().unwrap();
+
+        assert!(take(&dir.0, "task").unwrap().is_none());
+        drop(first);
+
+        let next = take(&dir.0, "task")
+            .expect("admission failed after dropping original lease")
+            .expect("retained descriptor extended original task lease");
+
+        drop(inherited);
+        assert!(take(&dir.0, "task").unwrap().is_none());
+        drop(next);
+        assert!(take(&dir.0, "task").unwrap().is_some());
+    }
+
+    #[test]
+    fn retained_admission_descriptor_does_not_block_the_next_planner() {
+        let dir = Temp::new();
+        let lease = take(&dir.0, "task").unwrap().unwrap();
+        let gate = OwnedLock::admission(&dir.0).unwrap();
+        let inherited = gate.file.try_clone().unwrap();
+
+        let error = reserve(&dir.0, |_| panic!("busy gate admitted a planner"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+        drop(gate);
+        assert!(take(&dir.0, "task").unwrap().is_none());
+        drop(inherited);
+        assert!(take(&dir.0, "task").unwrap().is_none());
+        drop(lease);
+        assert!(take(&dir.0, "task").unwrap().is_some());
+    }
+
+    #[test]
+    fn non_creator_guard_cannot_unlock_the_owner() {
+        let dir = Temp::new();
+        let gate = OwnedLock::admission(&dir.0).unwrap();
+        let inherited = OwnedLock {
+            file: gate.file.try_clone().unwrap(),
+            creator_pid: 0,
+        };
+        drop(inherited);
+        let error = OwnedLock::admission(&dir.0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        drop(gate);
+        assert!(OwnedLock::admission(&dir.0).is_ok());
     }
 }

@@ -29,7 +29,8 @@
 .menu-pair { display: flex; gap: 6px; flex-shrink: 0; }
 .sidebar .menu-pair .btn.wide { width: auto; min-width: 0; flex: 1 1 auto; padding-inline: 8px; }
 .sidebar .menu-pair .search-conversations { flex: 0 0 auto; }
-.council-links { display: flex; justify-content: space-between; gap: 8px; flex-shrink: 0; }
+.council-links { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 5px 8px; flex-shrink: 0; }
+.council-links .link { font-size: 12px; padding-inline: 0; white-space: nowrap; }
 .linked-council-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
 .linked-council-row > div:first-child { flex: 1 1 90px; min-width: 0; }
 .linked-council-row .linked-council-actions { flex: 0 1 auto; }

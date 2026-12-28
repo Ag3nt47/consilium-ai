@@ -74,6 +74,12 @@ import {
 } from "./api";
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
 import { councilGroups } from "./council-groups.mjs";
+import { ArchivedLocals, useModelStorage } from "./ModelStorage";
+import { RedTeamSection } from "./RedTeamSection";
+import { HARNESS_KEY, assignPilot, pilotsFor, readHarnesses, withBuiltIns, type Harness } from "./council-harnesses";
+import { HarnessIcon } from "./HarnessIcon";
+import { PILOT_ACTION, PilotOptions, pilotLabel } from "./PilotPicker";
+import "./council-harnesses.css";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLogSwitch";
 import "./mission.css";
@@ -182,6 +188,7 @@ const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
 const AppHarness = lazy(() => import("./AppHarness"));
+const CouncilHarnesses = lazy(() => import("./CouncilHarnesses"));
 const McpServers = lazy(() => import("./McpServers"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 const AgentRoster = lazy(() => import("./AgentRoster"));
@@ -1316,6 +1323,11 @@ function TrayControl({ item, controls }: {
   );
 }
 
+/** How long the mouse rests on the folded request tray before it opens, so passing over it does nothing. */
+const TRAY_PEEK_MS = 180;
+/** The tray grows upwards, which puts its buttons under a still mouse. They take no clicks until it has settled. */
+const TRAY_ARM_MS = 450;
+
 /** The waiting requests and commands, one at a time, pinned above the message box. */
 function RequestTray({ items, index, agents, answered, deciding, decide, respond, commands, controls, onFocus, onShow, autoRun, autoApprovalKeys, autoApproves, arrivals, reveal, writing, netrunner }: {
   items: PendingItem[];
@@ -1341,12 +1353,43 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
   const [collapsed, setCollapsed] = useState(autoRun);
   // Follow auto-run when it is switched on or off; the ▴/▾ button still overrides it until then.
   useEffect(() => setCollapsed(autoRun), [autoRun]);
+  // While folded, resting the mouse on the tray opens it until the mouse leaves; ▴ keeps it open.
+  const [peek, setPeek] = useState(false);
+  const [armed, setArmed] = useState(false);
+  const over = useRef(false);
+  const peekTimer = useRef(0);
+  const inner = useRef<HTMLDivElement>(null);
+  useEffect(() => () => window.clearTimeout(peekTimer.current), []);
+  useEffect(() => {
+    setArmed(false);
+    if (!peek) return;
+    const timer = window.setTimeout(() => setArmed(true), TRAY_ARM_MS);
+    return () => window.clearTimeout(timer);
+  }, [peek]);
+  const open = !collapsed || peek;
+  const enter = (event: React.PointerEvent) => {
+    if (event.pointerType === "touch") return;
+    over.current = true;
+    window.clearTimeout(peekTimer.current);
+    if (collapsed) peekTimer.current = window.setTimeout(() => setPeek(true), TRAY_PEEK_MS);
+  };
+  const leave = () => {
+    over.current = false;
+    window.clearTimeout(peekTimer.current);
+    // Someone typing an answer keeps the tray open until they click elsewhere.
+    if (!inner.current?.contains(document.activeElement)) setPeek(false);
+  };
+  const toggle = () => {
+    window.clearTimeout(peekTimer.current);
+    setPeek(false);
+    setCollapsed((c) => !c);
+  };
   const item = items[index];
   if (!item) return null;
   const from = senderName(item.event.sender, agents);
   const many = items.length > 1;
   return (
-    <div className={`request-tray${collapsed ? " collapsed" : ""}`} role="region" aria-label="Waiting requests">
+    <div className={`request-tray${open ? "" : " collapsed"}`} role="region" aria-label="Waiting requests" onPointerEnter={enter} onPointerLeave={leave}>
       <div className="request-tray-head">
         <span className="request-tray-count" aria-live="polite">
           {items.length} waiting
@@ -1358,12 +1401,13 @@ function RequestTray({ items, index, agents, answered, deciding, decide, respond
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index - 1)} title="Previous waiting request" aria-label="Previous request">‹</button>
         <button type="button" className="btn small-btn" disabled={!many} onClick={() => onFocus(index + 1)} title="Next waiting request" aria-label="Next request">›</button>
         <button type="button" className="btn small-btn" onClick={() => onShow(item)} title="Scroll the chat to this request so you can read the message around it">Show in chat</button>
-        <button type="button" className="btn small-btn" onClick={() => setCollapsed((c) => !c)} title={collapsed ? "Show the request" : "Hide the request; the count stays"} aria-expanded={!collapsed}>
+        <button type="button" className="btn small-btn" onClick={toggle} title={collapsed ? "Keep the request open" : "Hide the request; the count stays"} aria-expanded={open}>
           {collapsed ? "▴" : "▾"}
         </button>
       </div>
-      <div className="request-tray-expansion" data-open={!collapsed ? "true" : "false"} aria-hidden={collapsed}>
-        <div className="request-tray-expansion-inner" inert={collapsed ? true : undefined}>
+      <div className="request-tray-expansion" data-open={open ? "true" : "false"} aria-hidden={!open}>
+        <div ref={inner} className="request-tray-expansion-inner" inert={!collapsed || (peek && armed) ? undefined : true}
+          onBlur={(event) => { if (!over.current && !event.currentTarget.contains(event.relatedTarget)) setPeek(false); }}>
           {item.kind === "request" && (
             <div className="request request-tray-body">
               <div className="request-tray-text"><span className="request-label">REQUEST:</span> <Inline text={item.text} agents={agents} /></div>
@@ -1591,8 +1635,11 @@ function resetTime(ts: number): string {
 }
 
 /** Hovering the card previews its settings. Activating the member name opens them for interaction. */
-function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
-  agent: AgentInfo;
+function CouncilControlTree({ name, label, menuLabel, description, card, children, onClose, pickerOpen }: {
+  name: string;
+  label?: React.ReactNode;
+  menuLabel?: string;
+  description?: string;
   card: React.RefObject<HTMLDivElement | null>;
   children: React.ReactNode;
   onClose?: () => void;
@@ -1620,6 +1667,9 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
   const place = useCallback(() => {
     const rect = card.current?.getBoundingClientRect();
     if (!rect || !trigger.current) return;
+    // A preview for a scrolled-away harness must not capture the next row’s Run action.
+    const list = menuLabel && card.current?.closest(".harness-rows")?.getBoundingClientRect();
+    if (list && (rect.bottom <= list.top || rect.top >= list.bottom)) return close();
     const width = Math.min(244, window.innerWidth - 24);
     const height = panel.current?.getBoundingClientRect().height ?? 170;
     const side = rect.right + 8 + width <= window.innerWidth - 12 ? "right" : "left";
@@ -1627,7 +1677,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
     const top = Math.max(12, Math.min(rect.top, window.innerHeight - height - 12));
     setPosition((previous) => previous?.left === left && previous.top === top && previous.side === side
       ? previous : { left, top, side });
-  }, [card]);
+  }, [card, close, menuLabel]);
 
   const leave = useCallback((event: { pointerType: string; relatedTarget: EventTarget | null }) => {
     if (event.pointerType === "touch") return;
@@ -1635,6 +1685,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
     if (mode !== "hover") return;
     const next = event.relatedTarget;
     if (next instanceof Node && (card.current?.contains(next) || panel.current?.contains(next))) return;
+    if (next instanceof Element && next.closest(".harness-row-trigger")) return close();
     timer.current = window.setTimeout(close, FOLDER_HOVER_CLOSE_MS);
   }, [card, clearTimer, close, mode]);
 
@@ -1703,9 +1754,17 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
         ref={trigger}
         type="button"
         className="council-name-trigger"
-        aria-label={`${agent.name} settings`}
+        aria-label={menuLabel ?? `${name} settings`}
+        aria-description={description}
+        aria-haspopup={menuLabel ? "menu" : undefined}
         aria-expanded={!!mode}
         aria-controls={position ? panelId : undefined}
+        onKeyDown={(event) => {
+          if (menuLabel && event.key === "ArrowDown") {
+            event.preventDefault();
+            event.currentTarget.click();
+          }
+        }}
         onClick={() => {
           clearTimer();
           if (mode === "active") close();
@@ -1715,7 +1774,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
           }
         }}
       >
-        {agent.name}
+        {label ?? name}
       </button>
       {mode && position && createPortal(
         <div
@@ -1727,8 +1786,8 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
           onPointerLeave={leave}
           onPointerDown={() => { if (mode === "hover") setMode("active"); }}
         >
-          <div id={panelId} className="council-control-panel folder-panel" role="group" aria-label={`${agent.name} settings`}>
-            <div className="folder-panel-head"><CardWriting text={`${agent.name} settings`} enabled={document.documentElement.dataset.effects !== "off"} delay={150} /></div>
+          <div id={panelId} className="council-control-panel folder-panel" role="group" aria-label={`${name} settings`}>
+            <div className="folder-panel-head"><CardWriting text={`${name} settings`} enabled={document.documentElement.dataset.effects !== "off"} delay={150} /></div>
             <div className="council-control-list">{children}</div>
           </div>
         </div>,
@@ -1736,6 +1795,38 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
       )}
     </>
   );
+}
+
+/** Harness rows share the Council's hover, keyboard, touch and flyout placement behavior. */
+function HarnessRow({ harness, agents: ready, open }: {
+  harness: Harness;
+  agents: AgentInfo[];
+  open: (agent?: string) => void;
+}) {
+  const card = useRef<HTMLDivElement>(null);
+  const agents = pilotsFor(harness, ready);
+  const runner = agents.find((a) => a.id === harness.agent);
+  return <div ref={card} role="listitem" className="harness-row-trigger">
+    <CouncilControlTree name={harness.name} card={card} menuLabel={pilotLabel(harness.name)}
+      description={runner?.name ?? (harness.agent ? "AI unavailable" : "No pilot assigned")} label={<>
+      <HarnessIcon id={harness.id} />
+      <span className="council-control-text">
+        <b>{harness.name}</b>
+        <small><span className="pilot-action">{harness.kind === "builtin" ? "Free · Local AIs" : PILOT_ACTION}</span>
+          {runner ? ` · ${runner.name}` : harness.agent ? " · AI unavailable" : ""}</small>
+      </span>
+      <span className="council-control-caret" aria-hidden="true">›</span>
+    </>}>
+      <PilotOptions agents={agents} name={harness.name} value={harness.agent} choose={open}>
+        <button type="button" role="menuitem" tabIndex={-1} className="council-control-action" onClick={() => open()}>
+          <span className="council-control-icon update" aria-hidden="true">▶</span>
+          <span className="council-control-text"><b>{harness.kind === "reference" ? "Manage harness…" : "Run or manage…"}</b>
+            <small>{runner?.name ?? "No ready pilot assigned"}</small></span>
+        </button>
+        <div className="harness-pilot-heading">{PILOT_ACTION}</div>
+      </PilotOptions>
+    </CouncilControlTree>
+  </div>;
 }
 
 function AgentDot({
@@ -1827,7 +1918,7 @@ function AgentDot({
             <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
           </span>
         )}
-        {controls ? <CouncilControlTree agent={agent} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
+        {controls ? <CouncilControlTree name={agent.name} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
@@ -2711,6 +2802,25 @@ export default function App() {
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showAgentRoster, setShowAgentRoster] = useState(false);
+  const [harnesses, setHarnesses] = useState(() => withBuiltIns(readHarnesses()));
+  const harnessRows = useRef<HTMLDivElement>(null);
+  const previousHarnessCount = useRef(harnesses.length);
+  useLayoutEffect(() => {
+    const rows = harnessRows.current;
+    if (rows && harnesses.length > previousHarnessCount.current) rows.scrollTop = rows.scrollHeight;
+    previousHarnessCount.current = harnesses.length;
+  }, [harnesses.length]);
+  const [harnessPanel, setHarnessPanel] = useState<string | null>(null);
+  const [harnessSaveError, setHarnessSaveError] = useState("");
+  function saveHarnesses(next: Harness[]) {
+    setHarnesses(next);
+    try {
+      localStorage.setItem(HARNESS_KEY, JSON.stringify(next.filter((h) => h.kind !== "builtin" || h.agent)));
+      setHarnessSaveError("");
+    } catch {
+      setHarnessSaveError("Couldn’t save changes on this computer. They will last until this window reloads.");
+    }
+  }
   const [showFeatureRequest, setShowFeatureRequest] = useState(false);
   const [featureName, setFeatureName] = useState("");
   const [featureDescription, setFeatureDescription] = useState("");
@@ -2718,7 +2828,7 @@ export default function App() {
   const [featureRequestBusy, setFeatureRequestBusy] = useState(false);
   const featureRequestTrigger = useRef<HTMLButtonElement>(null);
   const [quickSummonAvailable, setQuickSummonAvailable] = useState(false);
-  const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | null>(!IN_APP && demoAddAi ? "ai" : null);
+  const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | "harness" | null>(!IN_APP && demoAddAi ? "ai" : null);
   const addTrigger = useRef<HTMLButtonElement>(null);
   const focusAddHeading = useCallback((heading: HTMLHeadingElement | null) => {
     heading?.focus({ preventScroll: true });
@@ -4067,12 +4177,16 @@ export default function App() {
   );
   const readyIds = useMemo(() => new Set(agents.filter((a) => a.available).map((a) => a.id)), [agents]);
   const members = useMemo(() => agents.filter((a) => a.member), [agents]);
+  const storage = useModelStorage(refreshAgentsAfterPower);
+  const councilList = councilGroups(members, storage.archives);
+  const archivedLocalCount = councilList.archived.filter((item) => !item.red_team).length;
+  const scrollCouncil = councilList.ordered.length + archivedLocalCount >= 5;
   const localAiFavorite = council?.local_ai_favorite ?? null;
   const localAiOrder = council?.local_ai_fallback_order ?? [];
   const autoLocalBackup = council?.auto_local_backup ?? true;
   const localBackupMinFreeRamMb = council?.local_backup_min_free_ram_mb ?? 768;
   const localBackupCloudBelowPercent = council?.local_backup_cloud_below_percent ?? 0;
-  const orderedLocalAis = orderLocalAis(members.filter((agent) => agent.local_model), localAiFavorite, localAiOrder);
+  const orderedLocalAis = orderLocalAis(councilList.local, localAiFavorite, localAiOrder);
   const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
 
   async function saveLocalAiPreferences(
@@ -4434,6 +4548,18 @@ export default function App() {
     ownSendRef.current = true;
     try {
       await api.send(current, prompt, to, composerRounds(), false, attachments, useLocalFallback);
+    } catch (error) {
+      ownSendRef.current = false;
+      throw error;
+    }
+  }
+
+  async function launchHarness(agent: string, prompt: string) {
+    if (!current || current !== currentRef.current || busy) throw new Error("Open an idle conversation first.");
+    ownSendRef.current = true;
+    try {
+      const message = await api.runCouncilHarness(current, agent, prompt);
+      showSentMessage(message);
     } catch (error) {
       ownSendRef.current = false;
       throw error;
@@ -5733,12 +5859,20 @@ export default function App() {
   // The council list rests on the top-most AI that is working, or else on the top-most one that
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
-  // Cloud AIs are drawn first and local AIs after them, under their own divider.
-  const councilList = councilGroups(members);
+  const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
+  const harnessAgents = councilList.ordered.filter(readyInChat);
+  const pilots = {
+    agents: harnessAgents, saved: harnesses, error: harnessSaveError,
+    assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
+  };
+  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} open={(agent) => {
+    if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
+    setHarnessPanel(h.id);
+  }} />;
   const councilFocusId = councilFocus(councilList.ordered.map((a) => ({
     id: a.id,
     working: busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id)),
-    resting: !a.available || isExhausted(a) || isLocalOffline(a) || offHere.includes(a.id),
+    resting: !readyInChat(a),
   })));
   useCouncilFocus(councilListRef, councilFocusId, prefs.effects && !reducedMotion, councilList.ordered.map((a) => a.id).join(","));
 
@@ -5804,7 +5938,7 @@ export default function App() {
         >
           Delete all conversations…
         </button>
-        <div className={`agents${members.length >= 5 ? " many" : ""}`}>
+        <div className={`agents${scrollCouncil ? " many" : ""}`}>
           <div className="section-label">
             Council
             <span>
@@ -5833,7 +5967,7 @@ export default function App() {
               </button>
             </span>
           </div>
-          <div className={`agent-list${members.length >= 5 ? " scrolls" : ""}`} ref={councilListRef}>
+          <div className={`agent-list${scrollCouncil ? " scrolls" : ""}`} ref={councilListRef}>
           {councilList.ordered.map((a, index) => {
             const isWorking = busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id));
             const activity = activities[a.id];
@@ -5850,7 +5984,7 @@ export default function App() {
             const localPosition = localAiPositions.get(a.id);
             return (
               <Fragment key={a.id}>
-              {councilList.local.length > 0 && index === 0 && councilList.cloud.length > 0 && (
+              {(councilList.local.length > 0 || archivedLocalCount > 0) && index === 0 && councilList.cloud.length > 0 && (
                 <div className="council-divider" role="group" aria-label="Cloud AIs">
                   <span className="council-divider-label">Cloud AIs</span>
                 </div>
@@ -6105,7 +6239,11 @@ export default function App() {
               </Fragment>
             );
           })}
+          <ArchivedLocals items={councilList.archived} divider={!councilList.local.length} recover={storage.recover} />
           </div>
+          <RedTeamSection agents={councilList.redTeam} archives={councilList.archived} recover={storage.recover} move={storage.move}
+            pilots={pilots}
+            conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} memoryMb={pressure?.total_memory_mb} />
           {linkedCouncil.length > 0 && <div className="linked-council" aria-label="Linked council controls">
             <div className="section-label">Linked council</div>
             {linkedCouncil.map(({ node, agent, computer }) => {
@@ -6128,6 +6266,19 @@ export default function App() {
               </div>;
             })}
           </div>}
+          <section className="harness-list" aria-label="Council harnesses">
+            <div className="council-divider">
+              <span className="council-divider-label">Harnesses</span>
+              <span className="council-divider-status">{harnesses.length}</span>
+              <span className="council-divider-actions">
+                <button type="button" className="link" aria-haspopup="dialog" onClick={() => setHarnessPanel("")}>＋ Add</button>
+              </span>
+            </div>
+            <div role="list" aria-label="Built-in harnesses">{harnessRow(harnesses[0])}</div>
+            {harnesses.length > 1 && <div ref={harnessRows} className="harness-rows" role="list" aria-label="Saved harnesses">
+              {harnesses.slice(1).map(harnessRow)}
+            </div>}
+          </section>
           <div className="council-links">
           {council && (
             <button
@@ -6153,7 +6304,7 @@ export default function App() {
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
         )}
         <div className="sidebar-actions">
-          <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI or device">
+          <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI, device or harness">
             Add
           </button>
           <button
@@ -6815,6 +6966,15 @@ export default function App() {
           <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)} />
         </Suspense>
       )}
+      {(addPanel === "harness" || harnessPanel !== null) && (
+        <Suspense fallback={null}>
+          <CouncilHarnesses pilots={pilots} save={saveHarnesses}
+            initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
+            launch={launchHarness}
+            back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
+            close={addPanel === "harness" ? closeAddPanel : () => setHarnessPanel(null)} />
+        </Suspense>
+      )}
       {showAgentRoster && (
         <Suspense fallback={null}>
           <AgentRoster conversation={current} workspace={projectWorkspaceRoot} agents={members} close={() => setShowAgentRoster(false)} />
@@ -6950,6 +7110,7 @@ export default function App() {
           </form>
         </div>
       )}
+      {storage.dialog}
       {showLocalAiPreferences && (
         <LocalAiPreferences
           agents={orderedLocalAis}
@@ -6961,6 +7122,8 @@ export default function App() {
           cloudBelowPercent={localBackupCloudBelowPercent}
           onSave={saveLocalAiPreferences}
           onScout={() => api.scoutLocalModels()}
+          onMove={storage.move}
+          archiveError={storage.error}
           onAdopt={adoptLocalModel}
           onPractice={startPracticeRun}
           onPracticeReport={() => api.practiceReport()}
@@ -7142,6 +7305,21 @@ export default function App() {
             <p className="muted small">
               {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
               Risky, administrator and install commands still wait for review. Local AI Git pushes wait too.
+            </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.super_harness ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api.setSuperHarness(on).then(() => setCouncil((c) => (c ? { ...c, super_harness: on } : c))).catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Use SwitchBlade automatically with local AIs
+            </label>
+            <p className="muted small">
+              Solve supported calculations locally and add short guidance for coding, reasoning and writing.
+              You can still run SwitchBlade from Harnesses when this is off. See the Local AI work log for diagnostics when logging is on.
             </p>
             <label className="toggle">
               <input
@@ -7346,7 +7524,7 @@ export default function App() {
               <EnvironmentAudit key={current ?? ""} conversation={current ?? undefined} />
               <McpServers />
               <NetworkDisplays />
-              <AppHarness />
+              <AppHarness pilots={pilots} />
             </Suspense>
             <ToolsSettings
               ais={members.map((a) => ({ id: a.id, name: a.name }))}
@@ -7551,6 +7729,10 @@ export default function App() {
             <button className="btn ghost add-choice" onClick={() => setAddPanel("device")}>
               <span aria-hidden="true">💻</span> Connect a device
               <small>Pair a Windows or Mac computer and test the connection.</small>
+            </button>
+            <button className="btn ghost add-choice" onClick={() => setAddPanel("harness")}>
+              <span aria-hidden="true">🧰</span> Add New Harnesses
+              <small>Add a workflow or app to the Council and choose a cloud or local AI to run it.</small>
             </button>
             <div className="row end"><button className="btn ghost" onClick={closeAddPanel}>Cancel</button></div>
           </div>

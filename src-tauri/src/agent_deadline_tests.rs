@@ -43,6 +43,94 @@ fn native_fixture() -> &'static Path {
         .as_path()
 }
 
+fn deadline_codex_fixture() -> &'static Path {
+    static PROGRAM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            let directory = std::env::temp_dir().join(format!(
+                "consilium-deadline-codex-fixture-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&directory).unwrap();
+            let program = directory.join(if cfg!(windows) {
+                "deadline-codex.exe"
+            } else {
+                "deadline-codex"
+            });
+            let source = directory.join("deadline_codex.rs");
+            std::fs::write(
+                &source,
+                r###"
+use std::io::{Read, Write};
+use std::time::Duration;
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap();
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input).unwrap();
+    if mode != "no-message" {
+        println!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"Status before timeout.\nTASK: done #7\nREQUEST: Approve unsafe action?\n```bash\necho unsafe\n```"}}}}"#);
+        std::io::stdout().flush().unwrap();
+    }
+    loop {
+        println!(r#"{{"type":"item.started","item":{{"type":"reasoning","text":"private"}}}}"#);
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+"###,
+            )
+            .unwrap();
+            let mut compiler = std::process::Command::new(
+                std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()),
+            );
+            compiler
+                .args(["--edition=2021", "-o"])
+                .arg(&program)
+                .arg(source);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                compiler.creation_flags(0x0800_0000);
+            }
+            let output = compiler
+                .output()
+                .expect("The existing Rust toolchain must compile the Codex deadline fixture");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            program
+        })
+        .as_path()
+}
+
+async fn deadline_codex(
+    mode: &str,
+    cancel: &CancellationToken,
+    activity: Option<ActivitySink>,
+) -> Result<AgentReply, String> {
+    let program = deadline_codex_fixture();
+    let directory = program.parent().unwrap();
+    execute(
+        program,
+        Kind::Codex,
+        Access::Chat,
+        directory,
+        &directory.join("unused-reply"),
+        Plan {
+            args: vec![mode.into()],
+            input: "synthetic Codex turn".into(),
+        },
+        cancel,
+        Duration::from_secs(2),
+        activity,
+        vec![],
+    )
+    .await
+}
+
 async fn fixture(
     mode: &str,
     idle: Duration,
@@ -203,6 +291,53 @@ async fn stop_still_ends_an_active_turn() {
     let on_progress = cancel.clone();
     let sink: ActivitySink = Arc::new(move |_| on_progress.cancel());
     let error = fixture("continuous", FIXTURE_IDLE, &cancel, Some(sink))
+        .await
+        .unwrap_err();
+    assert_eq!(error, "stopped");
+}
+
+#[tokio::test]
+async fn total_limit_preserves_a_completed_codex_message_as_inert_unfinished_text() {
+    let reply = deadline_codex("message", &CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert!(
+        reply.text.starts_with(
+            "[Unfinished Codex message preserved after the turn timed out: no answer within 8 seconds total runtime"
+        ),
+        "{}",
+        reply.text
+    );
+    assert!(reply.text.contains("> Status before timeout."));
+    assert!(reply.text.contains("> TASK: done #7"));
+    assert!(reply.text.contains("> REQUEST: Approve unsafe action?"));
+    assert!(reply.text.contains("> ```bash\n> echo unsafe\n> ```"));
+    assert!(crate::tasks::task_lines(&reply.text).is_empty());
+    assert!(crate::store::requests_in(&reply.text).is_empty());
+    assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty());
+}
+
+#[tokio::test]
+async fn total_limit_without_a_completed_codex_message_keeps_the_error() {
+    let error = deadline_codex("no-message", &CancellationToken::new(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "no answer within 8 seconds total runtime; last activity: Reasoning"
+    );
+}
+
+#[tokio::test]
+async fn stop_discards_a_completed_codex_message() {
+    let cancel = CancellationToken::new();
+    let cancel_on_message = cancel.clone();
+    let sink: ActivitySink = Arc::new(move |activity| {
+        if activity.label == "Writing report" {
+            cancel_on_message.cancel();
+        }
+    });
+    let error = deadline_codex("stop", &cancel, Some(sink))
         .await
         .unwrap_err();
     assert_eq!(error, "stopped");

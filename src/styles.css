@@ -3549,10 +3549,8 @@ pre {
   border-color: #f2b90f;
 }
 
-.local-ai-scout-row.fit-too_big,
-.local-ai-scout-row.fit-not_for_chat {
-  opacity: .6;
-}
+.local-ai-scout-row.fit-too_big .local-ai-scout-fit { color: var(--danger); }
+.local-ai-split { grid-column: 1 / -1; color: var(--accent); }
 
 .local-ai-scout-name {
   display: flex;
@@ -3571,11 +3569,44 @@ pre {
   grid-column: 1;
 }
 
-.local-ai-scout-row > .btn,
-.local-ai-scout-current {
+.local-ai-scout-actions {
+  display: grid;
+  justify-items: end;
+  gap: 6px;
   grid-column: 2;
   grid-row: 1 / span 2;
   white-space: nowrap;
+}
+.local-ai-scout-actions .link { font-size: 12px; }
+
+.model-transfer { color: var(--text); overflow-wrap: anywhere; }
+.model-transfer::backdrop { background: #03070dba; backdrop-filter: blur(6px); }
+.model-transfer:not([open]) { display: none; }
+.model-storage-card {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.model-storage-card .link { font-size: 11.5px; }
+.model-card-actions { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.archived-models, .red-team-list {
+  display: grid;
+  flex: none;
+  gap: 5px;
+  max-height: min(26vh, 240px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  list-style: none;
+  margin: 0;
+  padding: 2px;
 }
 
 .local-ai-preferences button[aria-disabled="true"] {
@@ -6134,8 +6165,47 @@ button.attachment {
    means a long council never squeezes the conversation list below its own share. */
 .sidebar .agents.many { flex: 1 1 0; }
 .agent-list.scrolls { max-height: none; }
-/* The council's two groups. Each divider is a labelled rule; the local one carries the switch
-   for every local AI at once. */
+/* Red Team AI stays visible when the ordinary Council scrolls. */
+.red-team {
+  flex: none;
+  min-width: 0;
+  margin: 3px 1px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #ef4444bd;
+  background: color-mix(in srgb, #e31b35 7%, var(--panel));
+  box-shadow: 0 0 9px #ef233c42, inset 0 0 11px #ef233c16;
+}
+.red-team .red-team-toggle {
+  width: 100%;
+  cursor: pointer;
+  padding: 7px 9px;
+  margin: 0;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+  font-family: inherit;
+}
+.red-team-toggle:hover { background: #ef233c12; }
+.red-team-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.red-team .council-divider-label, .red-team-chevron { color: color-mix(in srgb, #ff374f 64%, var(--text)); }
+.red-team-chevron { order: 2; font-size: 13px; }
+.red-team .council-divider::after { background: #ef444469; }
+.red-team-list { padding: 3px 5px 6px; flex: 1 1 auto; min-height: 0; }
+.red-team-list > :is(ol, ul) { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.red-team-list .model-storage-card { border-color: #ef44444a; }
+.red-team-name { display: flex; align-items: baseline; gap: 5px; line-height: 1.3; min-width: 0; }
+.red-team-rank { color: var(--muted); font-variant-numeric: tabular-nums; }
+.red-team-harness { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; }
+.red-team-harness .red-team-name { margin-right: auto; }
+.red-team-harness small:last-child { flex-basis: 100%; }
+.red-team .red-team-scan { margin: 3px 8px 7px; font-size: 11.5px; }
+.red-team:has([aria-expanded="true"]) { display: flex; flex-direction: column; min-height: 0; flex: 0 1 auto; }
+.red-team > div:not([hidden]) { display: flex; flex-direction: column; min-height: 0; align-items: stretch; }
+.sidebar .agents:has(.red-team-toggle[aria-expanded="true"]) { min-height: 0; flex: 1 1 0; }
+.sidebar .agents:has(.red-team-toggle[aria-expanded="true"]) .agent-list { flex: 1 1 72px; overflow-y: auto; }
+@media (max-height: 780px) {
+  .red-team-list { max-height: 18vh; }
+}
 .council-divider { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; margin-top: 2px; font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .council-divider::after { content: ""; flex: 1 1 12px; order: 1; height: 1px; background: var(--border); }
 .council-divider-label { font-weight: 600; white-space: nowrap; }

@@ -212,6 +212,18 @@ export interface OllamaModel {
   };
 }
 
+/** The local receipt remains available with the drive disconnected. */
+export interface ArchivedModel {
+  model: string;
+  bytes: number;
+  /** Parent of the Consilium-models folder on the selected drive. */
+  folder: string;
+}
+
+export interface ModelTransferReport extends ArchivedModel {
+  message: string;
+}
+
 /** One installed Ollama model as ranked for this computer by the local model scout. */
 export interface ScoutCandidate {
   model: string;
@@ -433,6 +445,8 @@ export interface Council {
   auto_update_agent_clis?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
+  /** Run the built-in SwitchBlade on ordinary local turns by default. */
+  super_harness?: boolean;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
   local_checks?: boolean;
   /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
@@ -483,6 +497,8 @@ export interface AgentInfo {
   access: Access;
   transport: string;
   local_model?: boolean;
+  ollama_tag?: string;
+  red_team?: string;
   /** An AI the person added themselves (it can be deleted). */
   custom?: boolean;
   tool: string;
@@ -1173,6 +1189,7 @@ const appApi = {
   setAutoContinue: (on: boolean) => invoke<void>("set_auto_continue", { on }),
   setIsolateAgents: (on: boolean) => invoke<void>("set_isolate_agents", { on }),
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
+  setSuperHarness: (on: boolean) => invoke<void>("set_super_harness", { on }),
   setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
   setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
   setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
@@ -1276,6 +1293,8 @@ const appApi = {
   toolCatalog: () => invoke<CatalogTool[]>("tool_catalog"),
   /** Settings → Tools → App harness: every app adapter with what was last found on this computer. */
   appHarness: () => invoke<HarnessView>("app_harness_list"),
+  runCouncilHarness: (id: string, agent: string, prompt: string) =>
+    invoke<ChatEvent>("run_council_harness", { id, agent, prompt }),
   /** Reads the adapters folder and looks for every app again. */
   refreshAppHarness: () => invoke<HarnessView>("app_harness_refresh"),
   /** Opens the folder the person's own adapters go in, in the system's file manager. */
@@ -1401,6 +1420,14 @@ const appApi = {
     invoke<string>("import_ollama_model", { model, baseUrl }),
   /** Ranks every model Ollama has installed for this computer, including those not in the council. */
   scoutLocalModels: (baseUrl?: string) => invoke<ScoutReport>("scout_local_models", { baseUrl }),
+  archivedModels: () => invoke<ArchivedModel[]>("archived_models"),
+  archiveModel: (model: string, folder: string, restore: boolean, apply: boolean) =>
+    invoke<ModelTransferReport>("archive_model", { model, folder, restore, apply }),
+  redownloadModel: (model: string) => invoke<string>("redownload_model", { model }),
+  pickModelDrive: async () => {
+    const path = await openDialog({ directory: true, multiple: false, title: "Choose a drive or folder for the model archive" });
+    return typeof path === "string" ? path : null;
+  },
   /** Makes an installed model the favourite local AI, adding it to the council if needed. Returns its id. */
   adoptLocalModel: (model: string, baseUrl?: string) => invoke<string>("adopt_local_model", { model, baseUrl }),
   /** Every rule book, who gets them, and the favourite local AI. */

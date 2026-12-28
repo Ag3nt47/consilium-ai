@@ -94,6 +94,8 @@ pub struct Entry {
     pub reply_tokens: Option<u64>,
     /// How many times the model was asked in this turn.
     pub requests: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub super_harness: Option<crate::super_harness::Run>,
     /// Time spent waiting for the model, over all those requests.
     pub duration_ms: u64,
     /// Always None today: replies are not streamed, so nothing marks the first token.
@@ -221,6 +223,8 @@ pub fn read(data: &Path, on: bool) -> View {
 /// and what was corrected. The request, the reply and the thinking are never read into it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Brief {
+    #[serde(default)]
+    pub requests: Option<u32>,
     pub ts: u64,
     pub conversation: String,
     /// The local AI's name in the council.
@@ -244,7 +248,7 @@ pub fn since(data: &Path, from: u64) -> Vec<Brief> {
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Brief>(line).ok())
-                .filter(|turn| turn.ts >= from)
+                .filter(|turn| turn.ts >= from && turn.requests != Some(0))
                 .collect::<Vec<Brief>>()
         })
         .collect()
@@ -432,6 +436,7 @@ impl Recorder {
                 prompt_tokens: None,
                 reply_tokens: None,
                 requests: 0,
+                super_harness: None,
                 duration_ms: 0,
                 first_token_ms: None,
                 tokens_per_second: None,
@@ -459,6 +464,12 @@ impl Recorder {
             rate_milli: None,
             timed_out: false,
         }))
+    }
+
+    pub fn super_harness(&mut self, run: crate::super_harness::Run) {
+        if let Some(turn) = &mut self.0 {
+            turn.entry.super_harness = Some(run);
+        }
     }
 
     fn step(&mut self, text: &str) {
@@ -577,11 +588,11 @@ impl Recorder {
     }
 
     /// Writes the turn's line, given how it ended. Nothing is written for a turn that never
-    /// reached the model, and a line that cannot be written is dropped: the log is a
+    /// reached the model or an exact local result. A line that cannot be written is dropped: the log is a
     /// convenience, and the turn's answer matters more than a record of it.
     pub fn finish(self, reply: &Result<AgentReply, String>) {
         let Some(mut turn) = self.0 else { return };
-        if turn.entry.requests == 0 {
+        if turn.entry.requests == 0 && !turn.entry.super_harness.as_ref().is_some_and(|run| run.direct) {
             return;
         }
         let entry = &mut turn.entry;
@@ -834,7 +845,7 @@ mod tests {
         drop(log);
         assert_eq!(since(&data, 0).len(), 2);
         assert_eq!(since(&data, 200), [Brief {
-            ts: 200, conversation: "conv".into(), agent: "Qwen".into(), model: "m".into(), duration_ms: 4_200, tokens_per_second: Some(17.5),
+            requests: Some(1), ts: 200, conversation: "conv".into(), agent: "Qwen".into(), model: "m".into(), duration_ms: 4_200, tokens_per_second: Some(17.5),
             corrections: vec!["survey".into(), "held".into()], outcome: Outcome::HandedOver,
         }]);
         assert!(since(&data, 201).is_empty());
@@ -902,7 +913,7 @@ mod tests {
         Entry {
             id: "id".into(), ts: 1, conversation: "conv".into(), agent: "Qwen".into(), model: "m".into(), computer: "here".into(),
             mode: None, asked: String::new(), request_chars: 0, request_cut: false, window_tokens: None, prompt_tokens: None,
-            reply_tokens: None, requests: 1, duration_ms: 0, first_token_ms: None, tokens_per_second: None, speed_from: None,
+            reply_tokens: None, requests: 1, super_harness: None, duration_ms: 0, first_token_ms: None, tokens_per_second: None, speed_from: None,
             thinking: None, thinking_chars: 0, command_boxes: 0, boxes_posted: 0, corrections: vec![], retries: 0, steps: vec![],
             handover: None, replied: String::new(), outcome: Outcome::Answered, error: None,
         }

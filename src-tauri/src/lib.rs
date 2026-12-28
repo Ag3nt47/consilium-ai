@@ -43,8 +43,12 @@ mod lan_notes;
 mod live_turns;
 mod listening;
 mod local_focus;
+mod super_harness;
 mod local_health;
 mod local_scout;
+mod model_archive;
+mod model_redownload;
+mod red_team;
 mod localpower;
 mod local_power_status;
 mod liveui;
@@ -331,6 +335,7 @@ const TASK_BOARD_CHANGED: &str = "consilium://task-board-changed";
 #[tauri::command]
 async fn agents_status(state: State<'_, AppState>) -> Result<Vec<agents::AgentInfo>, String> {
     let config = state.engine.config.clone();
+    let locals = customai::local_power_entries();
     // Every AI is checked at the same time, so a slow CLI doesn't hold up the others.
     let mut tasks = tokio::task::JoinSet::new();
     for agent in agents::all().into_iter() {
@@ -346,6 +351,12 @@ async fn agents_status(state: State<'_, AppState>) -> Result<Vec<agents::AgentIn
         info.reset_known = info.benched_until.is_some() && state.engine.bench.reset_known(&info.id);
         info.gemini_lowest_retry = info.id == "gemini" && state.engine.bench.gemini_retry_active(now);
         info.model = config.model(&info.id);
+        if let Some(entry) = locals.iter().find(|entry| entry.id == info.id) {
+            info.red_team = red_team::member_id(entry).map(str::to_owned);
+            if info.local_power.is_some() && model_archive::local_ollama(entry) {
+                info.ollama_tag = Some(entry.model.clone());
+            }
+        }
         out.push(info);
     }
     sort_agents(&mut out, &config.get().members, |a| a.id.as_str());
@@ -712,6 +723,11 @@ fn switched_off(state: State<AppState>, conversation: String) -> Vec<String> {
 #[tauri::command]
 fn set_auto_run_commands(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_auto_run_commands(on).map(|_| ())
+}
+
+#[tauri::command]
+fn set_super_harness(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_super_harness(on).map(|_| ())
 }
 
 #[tauri::command]
@@ -1389,6 +1405,18 @@ async fn send_message(
     )
 }
 
+/// Recheck the selected provider, including sign-in, before reserving a harness turn.
+#[tauri::command]
+async fn run_council_harness(state: State<'_, AppState>, id: String, agent: String, prompt: String) -> Result<Event, String> {
+    let engine = &state.engine;
+    let runner = agents::by_id(&agent).filter(|_| engine.config.is_member(&agent))
+        .ok_or("Choose an AI on the Council.")?;
+    if !agents::status(runner, true, engine.config.access(&agent)).await.available {
+        return Err(format!("{} is unavailable. Check its Council status and try again.", runner.name));
+    }
+    engine.run_council_harness(&id, &agent, &prompt)
+}
+
 /// Saves files (chosen, or dropped on the window) for the next message in `id`.
 #[tauri::command]
 async fn attach_files(state: State<'_, AppState>, id: String, paths: Vec<String>) -> Result<Vec<attach::Attachment>, String> {
@@ -2015,7 +2043,9 @@ async fn local_power_on(
 
 /// The local models on this computer whose power Consilium controls.
 fn controlled_local_ais() -> Vec<String> {
-    customai::local_power_entries().into_iter().map(|entry| entry.id).filter(|id| localpower::controlled(id)).collect()
+    customai::local_power_entries().into_iter()
+        .filter(|entry| red_team::member_id(entry).is_none() && !model_archive::archived_entry(entry))
+        .map(|entry| entry.id).filter(|id| localpower::controlled(id)).collect()
 }
 
 /// Turns on every local AI in the council on this computer, the favourite first and then down
@@ -2274,6 +2304,27 @@ fn import_ollama_model(model: ollama::OllamaTagModel, base_url: Option<String>) 
 async fn scout_local_models(state: State<'_, AppState>, base_url: Option<String>) -> Result<local_scout::Report, String> {
     let members = state.engine.config.get().members;
     local_scout::scan(base_url.as_deref(), &members).await
+}
+
+#[tauri::command]
+async fn archived_models() -> Result<Vec<model_archive::Receipt>, String> {
+    tokio::task::spawn_blocking(model_archive::archived).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn archive_model(model: String, folder: std::path::PathBuf, restore: bool, apply: bool) -> Result<model_archive::Report, String> {
+    if !restore && localpower::snapshot_cards().iter().any(|(entry, power)| {
+        *power != "off" && model_archive::local_ollama(entry)
+            && model_archive::identity(&entry.model) == model_archive::identity(&model)
+    }) {
+        return Err("Turn off every Council card using this model before moving it.".into());
+    }
+    model_archive::transfer(model, folder, restore, apply).await
+}
+
+#[tauri::command]
+async fn redownload_model(model: String) -> Result<String, String> {
+    model_redownload::redownload(model).await
 }
 
 /// Makes an installed Ollama model the favourite local AI, adding it to the council if needed.
@@ -3842,6 +3893,7 @@ pub fn run() {
             materials::staged_export::export_discard,
             set_voice,
             send_message,
+            run_council_harness,
             stop,
             stop_chat,
             chat_stop_state,
@@ -3855,6 +3907,9 @@ pub fn run() {
             probe_strata,
             import_ollama_model,
             scout_local_models,
+            archived_models,
+            archive_model,
+            redownload_model,
             adopt_local_model,
             list_rule_books,
             read_rule_book,
@@ -3931,6 +3986,7 @@ pub fn run() {
             set_isolate_agents,
             set_auto_run_commands,
             set_local_focus,
+            set_super_harness,
             set_local_checks,
             set_project_memory,
             set_local_mode,

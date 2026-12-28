@@ -42,7 +42,7 @@ test("paths with XML characters are escaped in the launchd agent", () => {
   assert.doesNotMatch(plist, /a & b/);
 });
 
-test("Windows catches up missed nightly cleanup and checks at the current user's logon", () => {
+test("Windows checks hourly, catches up missed checks and also checks at the current user's logon", () => {
   const p = plan({ os: "win32", home: "C:\\Users\\example", node: "C:\\Program Files\\nodejs\\node.exe", root: "D:\\src\\app", days: 2, env: { USERDOMAIN: "EXAMPLE-PC", USERNAME: "example" } });
   assert.equal(p.kind, "Task Scheduler task");
   assert.equal(p.files.length, 1);
@@ -53,6 +53,8 @@ test("Windows catches up missed nightly cleanup and checks at the current user's
   const task = p.files[0].content;
   assert.match(task, /^<\?xml version="1\.0" encoding="UTF-16"\?>/);
   assert.equal(p.files[0].encoding, "utf16le");
+  assert.match(task, /<CalendarTrigger>\s*<Repetition>\s*<Interval>PT1H<\/Interval>\s*<Duration>P1D<\/Duration>\s*<StopAtDurationEnd>false<\/StopAtDurationEnd>\s*<\/Repetition>/);
+  assert.equal(task.match(/<Repetition>/g)?.length, 1, "logon should not add another hourly timer");
   assert.match(task, /<StartBoundary>[^<]*T03:30:00<\/StartBoundary>/);
   assert.match(task, /<ScheduleByDay><DaysInterval>1<\/DaysInterval><\/ScheduleByDay>/);
   assert.match(task, /<LogonTrigger>\s*<Enabled>true<\/Enabled>\s*<UserId>EXAMPLE-PC\\example<\/UserId>\s*<\/LogonTrigger>/);
@@ -110,6 +112,9 @@ $definition = $service.NewTask(0)
 $definition.XmlText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))
 [pscustomobject]@{
   Triggers = @($definition.Triggers.Item(1).Type, $definition.Triggers.Item(2).Type)
+  Interval = $definition.Triggers.Item(1).Repetition.Interval
+  Duration = $definition.Triggers.Item(1).Repetition.Duration
+  StopAtEnd = $definition.Triggers.Item(1).Repetition.StopAtDurationEnd
   Command = $definition.Actions.Item(1).Path
   Arguments = $definition.Actions.Item(1).Arguments
   Directory = $definition.Actions.Item(1).WorkingDirectory
@@ -120,6 +125,9 @@ $definition.XmlText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64Strin
 `], { encoding: "utf8", timeout: 20_000, windowsHide: true });
   assert.deepEqual(JSON.parse(readBack), {
     Triggers: [2, 9], // daily calendar and logon
+    Interval: "PT1H",
+    Duration: "P1D",
+    StopAtEnd: false,
     Command: process.execPath,
     Arguments: `"${p.script}" --long-run --if-due 2 --notify`,
     Directory: root,
@@ -155,6 +163,8 @@ test("Windows registers the encoded XML file as a disabled harmless temporary ta
     assert.match(registered, /<Settings>[\s\S]*?<Enabled>false<\/Enabled>[\s\S]*?<\/Settings>/);
     assert.match(registered, /<StartWhenAvailable>true<\/StartWhenAvailable>/);
     assert.match(registered, /<LogonTrigger[\s>]/);
+    assert.match(registered, /<CalendarTrigger[\s>][\s\S]*?<Interval>PT1H<\/Interval>[\s\S]*?<Duration>P1D<\/Duration>/);
+    assert.match(registered, /<MultipleInstancesPolicy>IgnoreNew<\/MultipleInstancesPolicy>/);
     assert.match(registered, /Scheduler encoding test/);
     assert.doesNotMatch(registered, /--long-run|clean\.mjs/);
   } finally {

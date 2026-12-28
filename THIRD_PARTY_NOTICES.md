@@ -38,3 +38,9 @@ React, Vite, Tauri and the Rust crates listed in `package.json` and `src-tauri/C
 The offline JavaScript and TypeScript outline worker includes Microsoft's TypeScript compiler,
 licensed under Apache 2.0. The distributed frontend includes the compiler's license and
 third-party notices in its `licenses` directory.
+
+## SwitchBlade
+
+The routing and exact calculation modules in src-tauri/src/super_harness are from
+[SwitchBlade core 0.2.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/e991b7c5c7fe7c59d9372f0d27866e1eb55672b0/src).
+Copyright (c) 2026 Local A.I. Super Harness contributors. [MIT license](src-tauri/src/super_harness/LICENSE).

@@ -514,15 +514,15 @@ const liveSaid: ChatEvent[] = [];
 const demoLive = {
   conversation: ACTIVE_CONV,
   /** Deliver one invented message (or note) as if it had just arrived. */
-  say(sender: string, text: string, kind: ChatEvent["kind"] = "message"): ChatEvent {
+  say(sender: string, text: string, kind: ChatEvent["kind"] = "message", to: string[] = [], conversation = ACTIVE_CONV): ChatEvent {
     const event: ChatEvent = {
       id: `demo-live-${++liveCount}`,
       seq: 1_000_000 + liveCount,
       ts: Date.now(),
-      conversation: ACTIVE_CONV,
+      conversation,
       sender,
       kind,
-      to: [],
+      to,
       text,
       requests: [],
       add_ai: [],
@@ -1332,6 +1332,7 @@ export const demoApi = {
   setAutoContinue: async () => undefined,
   setIsolateAgents: async () => undefined,
   setAutoRunCommands: async () => undefined,
+  setSuperHarness: async () => undefined,
   setLocalFocus: async () => undefined,
   setLocalChecks: async () => undefined,
   setProjectMemory: async () => undefined,
@@ -1398,6 +1399,8 @@ export const demoApi = {
   saveApproval: async () => ({ ...demoCouncilForApprovals }),
   forgetApproval: async () => ({ ...demoCouncilForApprovals }),
   appHarness: async (): Promise<HarnessView> => demoHarness(),
+  runCouncilHarness: async (id: string, agent: string, prompt: string) =>
+    demoLive.say("human", `@${agent} ${prompt}`, "message", [agent], id),
   refreshAppHarness: async (): Promise<HarnessView> => demoHarness(),
   openAppHarnessFolder: async () => { throw new Error("The adapters folder opens in the app, not the demo"); },
   mcpServers: async (): Promise<McpView> => demoMcp(),
@@ -1590,6 +1593,8 @@ export const demoApi = {
   }),
   probeStrata: async () => [],
   importOllamaModel: async () => "llama",
+  archivedModels: async () => [],
+  pickModelDrive: async () => null,
   scoutLocalModels: async (): Promise<ScoutReport> => ({
     machine: { total_memory_mb: 16384, available_memory_mb: 9200, cores: 8 },
     budget_mb: 13108,

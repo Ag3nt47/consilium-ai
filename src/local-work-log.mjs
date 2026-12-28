@@ -35,6 +35,7 @@ const CORRECTIONS = {
   empty_reply: "answered with nothing to post",
   check_failed: "reported work finished that failed a check",
   command_batch: "posted several command boxes at once",
+  missing_checkout: "tried to pull updates outside a Git checkout",
   bare_request: "asked a question that named no task or command",
   decided_request: "asked something already answered",
   protocol_box: "put a Consilium directive in a command box",
@@ -86,7 +87,8 @@ export function median(values) {
  * the same every time.
  */
 export function summarize(turns) {
-  const all = list(turns);
+  // Exact results are in the activity list but have no inference to measure.
+  const all = list(turns).filter((turn) => !turn.super_harness?.direct);
   return modelsOf(all).map((model) => {
     const mine = all.filter((turn) => String(turn.model ?? "") === model);
     const count = (outcome) => mine.filter((turn) => turn.outcome === outcome).length;
