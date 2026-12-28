@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ACCESS_LEVELS, type AgentInfo } from "./api";
 import type { Harness } from "./council-harnesses";
+import { isLocalOffline } from "./localpower";
 
 export interface PilotMenu {
   agents: AgentInfo[];
@@ -46,7 +47,15 @@ export function PilotOptions({ agents, name, value, choose, children }: PilotPro
       const label = local ? "Local AIs" : "Cloud AIs";
       return group.length > 0 && <div key={label} role="group" aria-label={label}>
         <div className="harness-group-label">{label}</div>
-        {group.map((a) => option(a.id, a.name, ACCESS_LEVELS.find((level) => level.id === a.access)?.name))}
+        {group.map((a) => {
+          const access = ACCESS_LEVELS.find((level) => level.id === a.access)?.name;
+          const detail = a.local_power === "starting"
+            ? "Starting…"
+            : isLocalOffline(a)
+              ? (access ? `${access} · Off` : "Off")
+              : access;
+          return option(a.id, a.name, detail);
+        })}
       </div>;
     })}
     {option("", "No pilot assigned")}
@@ -59,8 +68,14 @@ export function PilotPicker({ agents, name, value, choose, disabled }: PilotProp
   const popup = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const pilot = agents.find((a) => a.id === value);
-  const status = pilot ? pilot.name : value ? `${value} · Unavailable in this chat`
-    : agents.length ? "No pilot assigned" : "No AIs available";
+  const status = pilot
+    ? (pilot.local_power === "starting"
+      ? `${pilot.name} · Starting…`
+      : isLocalOffline(pilot)
+        ? `${pilot.name} · Off`
+        : pilot.name)
+    : value ? `${value} · Unavailable in this chat`
+      : agents.length ? "No pilot assigned" : "No AIs available";
 
   function dismiss() {
     setOpen(false);

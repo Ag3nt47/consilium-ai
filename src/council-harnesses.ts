@@ -101,6 +101,11 @@ export function nameTaken(name: string, saved: Harness[], editing: string, adapt
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
   adapters: HarnessAdapter[] | undefined): string {
   if (harness.kind === "builtin" && !runner?.local_model) return "Choose a ready local AI to run SwitchBlade.";
+  if (runner && (runner.local_power === "off" || runner.local_power === "starting")) {
+    return runner.local_power === "starting"
+      ? "The assigned local AI is still starting."
+      : "The assigned local AI is switched off. Turn it on in the Council before running.";
+  }
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
     const match = adapters.find((a) => appHarness(a).id === harness.id && a.name === harness.name);

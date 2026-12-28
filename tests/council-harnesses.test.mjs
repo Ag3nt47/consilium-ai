@@ -98,7 +98,7 @@ test("Add and the Council hover tree open the harness runner without using the c
   const ui = read("App.tsx");
   assert.match(ui, /setAddPanel\("harness"\)[\s\S]{0,100}Add New Harnesses/);
   assert.match(ui, /<CouncilControlTree name=\{harness\.name\} card=\{card\}/);
-  assert.match(ui, /harnessAgents = \[\.\.\.councilList\.ordered, \.\.\.councilList\.redTeam\]\.filter\(readyInChat\)/);
+  assert.match(ui, /harnessAgents = \[\.\.\.councilList\.ordered, \.\.\.councilList\.redTeam\]\.filter\(harnessPilotReady\)/);
   assert.match(ui, /<HarnessRow [^>]*agents=\{harnessAgents\}/);
   assert.match(ui, /menuLabel=\{pilotLabel\(harness\.name\)\}/);
   assert.match(ui, /<PilotOptions agents=\{agents\} name=\{harness\.name\} value=\{harness\.agent\} choose=\{open\}/);
@@ -144,5 +144,9 @@ test("SwitchBlade accepts only a ready local pilot, including restored choices",
   assert.deepEqual(pilotsFor(game, agents), agents);
   assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, cloud, null), /local AI/);
   assert.match(harnessBlocker(SUPER_HARNESS, undefined, null), /local AI/);
+  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, { ...local, local_power: "off" }, null), /switched off/);
+  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, { ...local, local_power: "starting" }, null), /still starting/);
+  assert.match(harnessBlocker({ ...references[0], agent: "qwen" }, { ...local, local_power: "off" }, null, []), /switched off/);
+  assert.equal(harnessBlocker({ ...references[0], agent: "qwen" }, { ...local, local_power: "on" }, null, []), "");
   assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, local, null), "");
 });

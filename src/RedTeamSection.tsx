@@ -3,7 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, IN_APP, type AgentInfo, type ScoutCandidate } from "./api";
 import { redTeamCard, redTeamCards, type ArchiveCard, type RedTeamCard } from "./council-groups.mjs";
 import { hiveCapacity } from "./hive-fit.mjs";
-import { LocalPowerButton } from "./localpower";
+import { LocalPowerButton, isLocalOffline } from "./localpower";
 import { ArchiveActions, type Recovery } from "./ModelStorage";
 import { references } from "./council-harnesses";
 import { CatalogPilot, type PilotMenu } from "./PilotPicker";
@@ -90,7 +90,7 @@ export function RedTeamSection({ agents, configured = [], pilots, archives, reco
                 {card.name}
               </strong>
               <small className="muted">
-                {pilot ? `Harness · ${pilot.name}` : saved?.agent ? `Harness · ${saved.agent} unavailable` : "Harness · Ready"}
+                {pilot ? `Harness · ${pilot.name}${isLocalOffline(pilot) ? " (Off)" : ""}` : saved?.agent ? `Harness · ${saved.agent} unavailable` : "Harness · Ready"}
               </small>
               <CatalogPilot menu={pilots} harness={card} />
               {saved && openHarness && <button type="button" className="link" onClick={() => openHarness(card.id)}>Run…</button>}
