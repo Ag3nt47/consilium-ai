@@ -3281,6 +3281,20 @@ async fn refresh_git_summary(path: PathBuf) {
     }
 }
 
+fn task_addition_permission(events: &[Event], reply: &Event, local: bool) -> crate::tasks::additions::Additions {
+    use crate::tasks::additions::{permission, Additions};
+    let Some(latest) = events.iter().rfind(|e| crate::completion_audit::is_human_request(e)) else {
+        return Additions::Hold;
+    };
+    let trigger = reply.trigger.as_deref().and_then(|id| events.iter().find(|e| e.id == id || e.source_event.as_deref() == Some(id)));
+    // A late reply cannot borrow a newer human request's authority. Command output,
+    // peer chatter and approval receipts do not cancel the latest genuine opt-out.
+    if latest.seq >= reply.seq || (reply.trigger.is_some() && trigger.is_none()) || trigger.is_some_and(|event| event.seq < latest.seq) {
+        return Additions::Hold;
+    }
+    permission(Some(&latest.text), trigger.is_some_and(|event| event.id == latest.id), local)
+}
+
 fn access_name(access: Access) -> &'static str {
     match access {
         Access::Chat => "Chat",
@@ -4349,18 +4363,15 @@ checking what it would remove (list the folder first), so everything else still 
                     }
                 }
             }
-            let direct = event.trigger.as_ref().and_then(|trigger| events.iter().find(|e| &e.id == trigger || e.source_event.as_ref() == Some(trigger)));
-            let allow_new = direct.is_some_and(|request| crate::completion_audit::is_human_request(request)
-                && !request.text.to_ascii_lowercase().contains("no new task")
-                && !request.text.to_ascii_lowercase().contains("do not add new task"));
-            if let Ok((note, held)) = crate::tasks::apply_with_additions(self.store.dir(), &self.conversation, agent.id, &ops, allow_new) {
+            let permission = task_addition_permission(&events, event, agents::is_local(agent));
+            if let Ok((note, held)) = crate::tasks::apply_with_additions(self.store.dir(), &self.conversation, agent.id, &ops, permission) {
                 if let Some(note) = note {
                     notes.push(note);
                     self.ui.task_board_changed();
                     crate::peer_sync::share_board(&self.conversation);
                 }
-                if held > 0 {
-                    let note = format!("{} suggested {held} new task(s) during existing work. The board kept its current tasks; new independent work can be assigned by the human.", agent.name);
+                if held.count > 0 {
+                    let note = format!("Held {} task update(s) from {}. {}", held.count, agent.name, held.reasons.join(". "));
                     if !events.iter().rev().take(12).any(|e| e.sender == council::CONSILIUM && e.text.contains(&note)) {
                         notes.push(note);
                     }
@@ -4514,6 +4525,36 @@ mod tests {
 
     use super::*;
     use crate::agents::AgentReply;
+
+    #[test]
+    fn followup_uses_the_latest_real_request_even_after_peer_messages_and_approvals() {
+        use crate::tasks::additions::Additions;
+        let dir = std::env::temp_dir().join(format!("task-authority-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(dir.clone()).unwrap();
+        let conv = store.create("Task authority").unwrap().id;
+        let append = |who: &str, text: &str| store.append(&conv, who, "message", vec![], text).unwrap();
+        let first = append("human", "Fix the parser. NO NEW TASKS.");
+        append("human", "Approved: run the tests");
+        let peer = append("claude", "Add a follow-up");
+        let mut reply = append("gpt", "TASK: add Test long input");
+        reply.trigger = Some(peer.id);
+        assert_eq!(task_addition_permission(&store.load(&conv).unwrap(), &reply, false), Additions::Hold);
+        let next = append("human", "Continue the parser work");
+        let peer = append("claude", "Check long input");
+        let mut reply = append("gpt", "TASK: add Test long input");
+        let events = store.load(&conv).unwrap();
+        reply.trigger = Some(peer.id);
+        assert_eq!(task_addition_permission(&events, &reply, false), Additions::FollowUp);
+        assert_eq!(task_addition_permission(&events, &reply, true), Additions::Hold);
+        reply.trigger = Some("unknown-event".into());
+        assert_eq!(task_addition_permission(&events, &reply, false), Additions::Hold);
+        reply.trigger = Some(first.id);
+        assert_eq!(task_addition_permission(&events, &reply, false), Additions::Hold);
+        reply.trigger = Some(next.id);
+        assert_eq!(task_addition_permission(&events, &reply, false), Additions::Direct);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn local_ai_slots_are_shared_and_released_on_drop() {
