@@ -764,6 +764,7 @@ export interface EthernetRecoveryStatus {
   installed: boolean;
   needs_cleanup: boolean;
   detail: string;
+  adapters?: { id: string; label: string }[];
 }
 
 /** Authenticated capacity report from one linked computer. */
@@ -1480,7 +1481,7 @@ const appApi = {
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
   ethernetRecoveryStatus: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_status"),
-  ethernetRecoveryInstall: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_install"),
+  ethernetRecoveryInstall: (adapterId: string) => invoke<EthernetRecoveryStatus>("ethernet_recovery_install", { adapterId }),
   ethernetRecoveryRemove: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_remove"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),

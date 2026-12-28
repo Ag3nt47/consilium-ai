@@ -102,6 +102,8 @@ mod process_policy;
 mod pressure;
 mod wifi;
 #[cfg(windows)]
+mod windows_job;
+#[cfg(windows)]
 mod profile_instance;
 #[cfg(not(windows))]
 #[path = "profile_instance_unix.rs"]
@@ -3110,11 +3112,11 @@ async fn ethernet_recovery_status() -> Result<ethernet_helper::Status, String> {
 
 /// Opens Windows' visible UAC prompt only after the person presses the Ethernet permission button.
 #[tauri::command]
-async fn ethernet_recovery_install(window: tauri::WebviewWindow) -> Result<ethernet_helper::Status, String> {
+async fn ethernet_recovery_install(window: tauri::WebviewWindow, adapter_id: String) -> Result<ethernet_helper::Status, String> {
     if window.label() != "main" {
         return Err("Open Ethernet recovery permission in the main Consilium window.".into());
     }
-    tokio::task::spawn_blocking(ethernet_helper::install).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || ethernet_helper::install(&adapter_id)).await.map_err(|e| e.to_string())?
 }
 
 /// Removes the fixed helper task and protected helper copy through the same visible UAC path.

@@ -192,13 +192,14 @@ pub(crate) fn recover_ethernet_power(
     outcome
 }
 
-/// Private worker entry: perform only the native enable-and-readback operation, never invoke the
-/// scheduled helper recursively and never read a caller-controlled command or adapter name.
 #[cfg(windows)]
-pub(crate) fn recover_ethernet_privileged(
-    authorized: tokio_util::sync::CancellationToken,
-) -> Result<bool, String> {
-    ethernet::recover_privileged(&authorized)
+pub(crate) fn windows_ethernet_adapters() -> Result<Vec<crate::ethernet_helper::Adapter>, String> {
+    ethernet::windows_adapters()
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_failback_adapters(enrolled: uuid::Uuid) -> Option<Vec<uuid::Uuid>> {
+    ethernet::windows_failback_adapters(enrolled)
 }
 
 /// Turns on the default macOS Wi-Fi interface through Apple's public CoreWLAN

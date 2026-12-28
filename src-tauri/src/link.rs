@@ -48,6 +48,10 @@ mod probe_status;
 #[path = "link_compute_routes.rs"]
 mod compute_routes;
 
+#[cfg(windows)]
+#[path = "link_wired_failback.rs"]
+mod wired_failback;
+
 pub const PORT: u16 = 8470;
 const HEARTBEAT: Duration = Duration::from_millis(1500);
 const DEAD_AFTER_MS: u64 = 4_000;
@@ -742,6 +746,23 @@ struct Pending {
     expires_ms: u64,
     failures: u32,
     busy: bool,
+}
+
+enum SessionAdmission {
+    Reconnect { generation: u64, _pending: oneshot::Sender<()> },
+    #[cfg(any(windows, test))]
+    WiredFailback { generation: u64 },
+}
+
+impl SessionAdmission {
+    fn allows(&self, state: Option<&PeerState>) -> bool {
+        let Some(state) = state else { return false };
+        match self {
+            Self::Reconnect { generation, .. } => state.generation == *generation && state.tx.is_none(),
+            #[cfg(any(windows, test))]
+            Self::WiredFailback { generation } => state.generation == *generation && state.tx.is_some(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3099,6 +3120,8 @@ impl Link {
         let mut backoff: HashMap<String, (Duration, u64)> = HashMap::new();
         let mut pending_dials: HashMap<String, oneshot::Receiver<()>> = HashMap::new();
         let mut next_radio_recovery = Instant::now();
+        #[cfg(windows)]
+        let mut next_wired_failback = Instant::now();
         let mut route_offsets = HashMap::new();
         let mut discovered = Vec::new();
         let mut discovery_generation = 0_u64;
@@ -3125,6 +3148,13 @@ impl Link {
                 let recovering = self.clone();
                 let recovery_token = token.clone();
                 tokio::spawn(async move { recovering.recover_radios(recovery_token).await });
+            }
+            #[cfg(windows)]
+            if !cfg!(test) && !peers.is_empty() && Instant::now() >= next_wired_failback {
+                next_wired_failback = Instant::now() + RADIO_RECOVERY_COOLDOWN;
+                let link = self.clone();
+                let running = token.clone();
+                tokio::spawn(async move { link.try_wired_failback(running).await });
             }
             pending_dials.retain(|_, dial| {
                 matches!(dial.try_recv(), Err(oneshot::error::TryRecvError::Empty))
@@ -3394,7 +3424,8 @@ impl Link {
             match reply {
                 Ok(reply) => {
                     self.learn_addrs(&peer, &reply, route.parse().ok(), true);
-                    self.session(peer, key, r, w, route, evidence, Some(rtt), token, pending).await;
+                    let admission = pending.map(|(generation, _pending)| SessionAdmission::Reconnect { generation, _pending });
+                    self.session(peer, key, r, w, route, evidence, Some(rtt), token, admission).await;
                     return Ok(());
                 }
                 Err(error) => {
@@ -3497,7 +3528,7 @@ impl Link {
         evidence: RouteEvidence,
         rtt_ms: Option<u64>,
         token: CancellationToken,
-        pending: Option<(u64, oneshot::Sender<()>)>,
+        admission: Option<SessionAdmission>,
     ) {
         let (me, _) = self.me();
         let local_addr = evidence.local_addr();
@@ -3516,9 +3547,7 @@ impl Link {
             if token.is_cancelled() || !cfg.peers.iter().any(|p| p.node_id == peer.node_id && p.key == peer.key) {
                 return;
             }
-            if pending.as_ref().is_some_and(|(expected, _)| {
-                states.get(&peer.node_id).is_none_or(|s| s.tx.is_some() || s.generation != *expected)
-            }) {
+            if admission.as_ref().is_some_and(|admission| !admission.allows(states.get(&peer.node_id))) {
                 return;
             }
             let s = states.entry(peer.node_id.clone()).or_default();
@@ -3555,7 +3584,7 @@ impl Link {
             s.in_flight.clear();
             s.window_moved_ms = now_ms();
             s.fill_window(&me, &key, &tx);
-            drop(pending);
+            drop(admission);
             s.generation
         };
         let current = |link: &Link| {
@@ -4672,12 +4701,26 @@ mod tests {
             let (pending, _done) = oneshot::channel();
             tokio::time::timeout(Duration::from_secs(2), host.session(
                 peer.clone(), peer_key(&peer).unwrap(), BufReader::new(read), write, evidence.remote_endpoint(),
-                evidence, None, CancellationToken::new(), Some((1, pending)),
+                evidence, None, CancellationToken::new(), Some(SessionAdmission::Reconnect { generation: 1, _pending: pending }),
             )).await.unwrap();
             assert_eq!(host.session_generation(&peer.node_id), (!removed).then_some(2));
             assert_eq!(live.is_cancelled(), removed);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wired_failback_can_replace_only_the_wifi_session_it_checked() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut state = PeerState { generation: 1, tx: Some(tx), ..PeerState::default() };
+        let admission = SessionAdmission::WiredFailback { generation: 1 };
+        assert!(admission.allows(Some(&state)));
+        state.generation += 1;
+        assert!(!admission.allows(Some(&state)));
+        state.generation = 1;
+        state.tx = None;
+        assert!(!admission.allows(Some(&state)));
+        assert!(!admission.allows(None));
     }
 
     #[test]

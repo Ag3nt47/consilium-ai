@@ -24,19 +24,21 @@ Official references:
 
 ## Automatic Ethernet recovery on Windows
 
-The normal desktop process is not an administrator and cannot enable an administratively disabled
-network adapter. In **System Status → Ethernet**, choose **Allow automatic recovery once** to open
-Windows' ordinary UAC prompt. Consilium then copies the exact running build into a protected
-Program Files folder and registers one fixed, on-demand Scheduled Task for the current Windows
-account. The task accepts no command, path, adapter name, or network target; it can only enable one
-physical Ethernet adapter that Windows reports as administratively disabled, then verify the state.
+In **System Status → Ethernet**, select a physical Ethernet adapter and choose
+**Allow automatic recovery once** to open Windows' administrator prompt. Consilium copies the
+running build and the selected adapter's GUID into a protected Program Files folder. It registers
+one on-demand Scheduled Task for the current Windows account. The task can enable only that
+adapter when Windows reports it as administratively disabled. Consilium verifies the result
+against the same GUID, including when Windows assigns a new interface index.
 
-Consilium invokes that task only while a saved computer is offline. Pilot assignment, Wi-Fi and
-Bluetooth recovery, route dialing, and the authenticated PeerLink handshake remain in the ordinary
-desktop process. An adapter becoming enabled is not treated as a successful recovery until the
-normal encrypted peer handshake completes. **Remove automatic recovery** deletes the task and the
-protected helper copy through the same visible UAC path. Stopping Consilium's recovery cancels its
-wait and ends an in-flight helper task.
+To change adapters, remove the current permission and enroll the other adapter. If System Status
+reports an older or incomplete setup, choose **Clean up incomplete recovery** before enrolling.
+
+Consilium invokes the task only while a saved computer is offline. When a peer is connected over
+Wi-Fi, Consilium can test the enrolled Ethernet interface against the saved peer. It leaves the
+Wi-Fi session active until the Ethernet probe and session handshake authenticate the peer.
+**Remove automatic recovery** deletes the task and protected files through the same visible
+administrator prompt. Stopping PeerLink cancels its wait and ends an in-flight helper task.
 
 If the helper has not been allowed, or Windows removes or refuses it, recovery fails closed and
 System Status shows the reason. Automatic recovery never changes Proton VPN settings, firewall

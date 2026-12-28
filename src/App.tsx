@@ -2230,6 +2230,7 @@ function EthernetRecoveryControl() {
   const [status, setStatus] = useState<Awaited<ReturnType<typeof api.ethernetRecoveryStatus>> | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [adapterId, setAdapterId] = useState("");
 
   useEffect(() => {
     let mounted = true;
@@ -2240,13 +2241,17 @@ function EthernetRecoveryControl() {
   }, []);
 
   if (!status?.supported) return null;
+  const adapters = status.adapters ?? [];
+  const canRemove = status.installed || status.needs_cleanup;
+  const canInstall = adapters.some((adapter) => adapter.id === adapterId);
   const change = async () => {
+    if (!canRemove && !canInstall) return;
     setBusy(true);
     setError("");
     try {
-      setStatus(status.installed || status.needs_cleanup
+      setStatus(canRemove
         ? await api.ethernetRecoveryRemove()
-        : await api.ethernetRecoveryInstall());
+        : await api.ethernetRecoveryInstall(adapterId));
     } catch (reason) {
       setError(String(reason));
       await api.ethernetRecoveryStatus().then(setStatus, () => {});
@@ -2257,16 +2262,25 @@ function EthernetRecoveryControl() {
   return (
     <div className="pc-detail-action">
       <p className="muted small" role="status">{error || status.detail}</p>
-      <button type="button" className="secondary" disabled={busy} onClick={() => void change()}>
+      {!canRemove && adapters.length > 0 && (
+        <label>
+          Ethernet adapter
+          <select value={adapterId} onChange={(event) => setAdapterId(event.currentTarget.value)} disabled={busy}>
+            <option value="">Choose an adapter</option>
+            {adapters.map((adapter) => <option key={adapter.id} value={adapter.id}>{adapter.label}</option>)}
+          </select>
+        </label>
+      )}
+      <button type="button" className="secondary" disabled={busy || (!canRemove && !canInstall)} onClick={() => void change()}>
         {busy ? "Waiting for Windows…" : status.installed ? "Remove automatic recovery" : status.needs_cleanup ? "Clean up incomplete recovery" : "Allow automatic recovery once"}
       </button>
-      {!status.installed && !status.needs_cleanup && <p className="muted small">Windows shows its normal administrator prompt. The permission can only turn on a disabled physical Ethernet adapter.</p>}
+      {!canRemove && canInstall && <p className="muted small">Windows asks for administrator permission to enable the selected adapter automatically.</p>}
     </div>
   );
 }
 
 function EthernetDetail({ ethernet, recoveryDetail }: { ethernet: WifiStatus["ethernet"]; recoveryDetail?: string }) {
-  if (!ethernet) return <p className="muted small">Ethernet status isn’t available on this computer.</p>;
+  if (!ethernet) return <><p className="muted small">Ethernet status isn’t available on this computer.</p><EthernetRecoveryControl /></>;
   if (!ethernet.connected) return <><p className="muted small">{recoveryDetail || "Ethernet isn’t connected."}</p><EthernetRecoveryControl /></>;
   const rate = ethernet.link_mbps;
   return (

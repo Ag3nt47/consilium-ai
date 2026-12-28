@@ -3,14 +3,16 @@
 //! The desktop process stays unelevated. A person may explicitly install one Scheduled Task
 //! through the ordinary UAC prompt. That task runs a protected copy of this exact Consilium build
 //! with one private worker argument; the worker accepts no paths, commands, adapter names, or
-//! other caller-controlled input. Starting it can therefore only enable one physical Ethernet
-//! adapter that Windows reports as administratively disabled.
+//! other caller-controlled input. The same authorization stores the selected physical Ethernet
+//! adapter's GUID in the protected folder.
 
 use serde::Serialize;
 #[cfg(any(windows, test))]
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
+#[cfg(any(windows, test))]
+use uuid::Uuid;
 
 pub(crate) const WORKER_ARG: &str = "--ethernet-recovery-worker";
 
@@ -20,6 +22,13 @@ pub(crate) struct Status {
     installed: bool,
     needs_cleanup: bool,
     detail: String,
+    adapters: Vec<Adapter>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Adapter {
+    pub id: String,
+    pub label: String,
 }
 
 #[cfg(windows)]
@@ -28,6 +37,8 @@ const TASK: &str = r"\Consilium Ethernet Recovery";
 const HELPER_DIR: &str = "Consilium Network Recovery";
 #[cfg(any(windows, test))]
 const HELPER_EXE: &str = "ConsiliumNetworkHelper.exe";
+#[cfg(any(windows, test))]
+const ADAPTER_FILE: &str = "ethernet-adapter.txt";
 
 #[cfg(windows)]
 fn hidden(command: &mut std::process::Command) {
@@ -88,6 +99,22 @@ fn program_files() -> Result<PathBuf, String> {
 #[cfg(windows)]
 fn helper_dir() -> Result<PathBuf, String> {
     Ok(program_files()?.join(HELPER_DIR))
+}
+
+#[cfg(any(windows, test))]
+fn adapter_id(value: &str) -> Option<Uuid> {
+    Uuid::try_parse(value).ok().filter(|id| !id.is_nil())
+}
+
+#[cfg(windows)]
+pub(crate) fn enrolled_adapter() -> Result<Option<Uuid>, String> {
+    match std::fs::read_to_string(helper_dir()?.join(ADAPTER_FILE)) {
+        Ok(value) => adapter_id(&value).map(Some).ok_or_else(|| {
+            "The enrolled Ethernet adapter is invalid. Clean up the helper and enroll again.".into()
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Read the enrolled Ethernet adapter: {error}")),
+    }
 }
 
 #[cfg(windows)]
@@ -209,38 +236,53 @@ fn installation() -> Result<Installation, String> {
     Ok(classify_installation(
         task_exists,
         helper_dir.exists(),
-        helper.is_file(),
+        helper.is_file() && matches!(enrolled_adapter(), Ok(Some(_))),
         task_is_secure,
     ))
 }
 
 #[cfg(windows)]
 pub(crate) fn status() -> Status {
-    match installation() {
-        Ok(Installation::Installed) => Status {
-            supported: true,
-            installed: true,
-            needs_cleanup: false,
-            detail: "Automatic Ethernet recovery is allowed for this Windows account.".into(),
+    let (installed, needs_cleanup, detail, adapters) = match installation() {
+        Ok(Installation::Installed) => {
+            let enrolled = enrolled_adapter().ok().flatten().map(|id| id.to_string());
+            let label = crate::wifi::windows_ethernet_adapters()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|adapter| Some(&adapter.id) == enrolled.as_ref())
+                .map(|adapter| adapter.label);
+            let detail = label.map_or_else(
+                || "The enrolled Ethernet adapter is unavailable.".into(),
+                |label| format!("Automatic Ethernet recovery is allowed for {label}."),
+            );
+            (true, false, detail, Vec::new())
+        }
+        Ok(Installation::Partial) => (
+            false,
+            true,
+            "Clean up the incomplete or older Ethernet recovery setup before enrolling an adapter."
+                .into(),
+            Vec::new(),
+        ),
+        Ok(Installation::Absent) => match crate::wifi::windows_ethernet_adapters() {
+            Ok(adapters) => {
+                let detail = if adapters.is_empty() {
+                    "Windows did not find a physical Ethernet adapter to enroll."
+                } else {
+                    "Choose the Ethernet adapter Consilium may enable while a saved computer is offline."
+                };
+                (false, false, detail.into(), adapters)
+            }
+            Err(error) => (false, false, error, Vec::new()),
         },
-        Ok(Installation::Partial) => Status {
-            supported: true,
-            installed: false,
-            needs_cleanup: true,
-            detail: "An incomplete Ethernet recovery setup was preserved. Clean it up before allowing recovery again.".into(),
-        },
-        Ok(Installation::Absent) => Status {
-            supported: true,
-            installed: false,
-            needs_cleanup: false,
-            detail: "Allow once so Consilium can turn on a disabled physical Ethernet adapter when a saved computer is offline.".into(),
-        },
-        Err(error) => Status {
-            supported: true,
-            installed: false,
-            needs_cleanup: false,
-            detail: error,
-        },
+        Err(error) => (false, false, error, Vec::new()),
+    };
+    Status {
+        supported: true,
+        installed,
+        needs_cleanup,
+        detail,
+        adapters,
     }
 }
 
@@ -251,20 +293,20 @@ pub(crate) fn status() -> Status {
         installed: false,
         needs_cleanup: false,
         detail: "The one-time Ethernet recovery helper is available on Windows.".into(),
+        adapters: Vec::new(),
     }
 }
 
 #[cfg(windows)]
-pub(crate) fn request() -> Result<(), String> {
-    match installation()? {
-        Installation::Installed => {}
-        Installation::Partial => {
-            return Err("Automatic Ethernet recovery has an incomplete setup. Clean it up in System Status > Ethernet before trying again.".into());
-        }
-        Installation::Absent => return Err(
-            "Automatic Ethernet recovery needs one-time permission in System Status > Ethernet."
-                .into(),
-        ),
+pub(crate) fn request(
+    id: Uuid,
+    authorized: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    if installation()? != Installation::Installed || enrolled_adapter()? != Some(id) {
+        return Err("Automatic Ethernet recovery needs a verified adapter enrollment in System Status > Ethernet.".into());
+    }
+    if authorized.is_cancelled() {
+        return Err("Automatic Ethernet recovery was cancelled before starting the helper.".into());
     }
     let mut command = std::process::Command::new(schtasks()?);
     command.args(["/Run", "/TN", TASK]);
@@ -329,24 +371,11 @@ fn current_user_sid() -> Result<String, String> {
 }
 
 #[cfg(any(windows, test))]
-fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String {
+fn setup_script(source: &Path, digest: &str, sid: &str, enrollment: Option<Uuid>) -> String {
     let source = crate::update::ps_quote(source);
     let digest = digest.replace('\'', "''");
     let sid = sid.replace('\'', "''");
-    let operation = if remove {
-        "$task = Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue\n\
-         if ($task) {\n\
-           Stop-ScheduledTask -InputObject $task -ErrorAction SilentlyContinue\n\
-           $wait = [Diagnostics.Stopwatch]::StartNew()\n\
-           while ((Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery').State -eq 'Running') {\n\
-             if ($wait.Elapsed.TotalSeconds -ge 10) { throw 'The Ethernet helper did not stop; nothing was removed.' }\n\
-             Start-Sleep -Milliseconds 100\n\
-           }\n\
-           Unregister-ScheduledTask -InputObject $task -Confirm:$false\n\
-         }\n\
-         if (Test-Path -LiteralPath $helperDir) { Remove-Item -LiteralPath $helperDir -Recurse -Force }"
-            .to_owned()
-    } else {
+    let operation = if let Some(id) = enrollment {
         let task_sddl = task_sddl(&sid).replace('\'', "''");
         let verify_task = task_verification_script_with_helper("$helper", &sid);
         format!(
@@ -359,6 +388,7 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
                $staged = Join-Path $helperDir ('helper-' + [Guid]::NewGuid().ToString('N') + '.tmp')\n\
                Copy-Item -LiteralPath $source -Destination $staged -Force\n\
                if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne '{digest}') {{ throw 'The protected Ethernet helper copy did not verify.' }}\n\
+               [IO.File]::WriteAllText((Join-Path $helperDir '{ADAPTER_FILE}'), '{id}')\n\
                Move-Item -LiteralPath $staged -Destination $helper -Force\n\
                $service = New-Object -ComObject 'Schedule.Service'\n\
                $service.Connect()\n\
@@ -392,6 +422,19 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
                throw ('Ethernet helper installation failed and was rolled back: ' + $installError)\n\
              }}"
         )
+    } else {
+        "$task = Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery' -ErrorAction SilentlyContinue\n\
+         if ($task) {\n\
+           Stop-ScheduledTask -InputObject $task -ErrorAction SilentlyContinue\n\
+           $wait = [Diagnostics.Stopwatch]::StartNew()\n\
+           while ((Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery').State -eq 'Running') {\n\
+             if ($wait.Elapsed.TotalSeconds -ge 10) { throw 'The Ethernet helper did not stop; nothing was removed.' }\n\
+             Start-Sleep -Milliseconds 100\n\
+           }\n\
+           Unregister-ScheduledTask -InputObject $task -Confirm:$false\n\
+         }\n\
+         if (Test-Path -LiteralPath $helperDir) { Remove-Item -LiteralPath $helperDir -Recurse -Force }"
+            .to_owned()
     };
     format!(
         "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')\n\
@@ -452,7 +495,7 @@ fn fingerprint(path: &Path) -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn authorize(remove: bool) -> Result<Status, String> {
+fn authorize(enrollment: Option<Uuid>) -> Result<Status, String> {
     use base64::Engine;
 
     let source = std::fs::canonicalize(std::env::current_exe().map_err(|error| error.to_string())?)
@@ -460,7 +503,7 @@ fn authorize(remove: bool) -> Result<Status, String> {
     let source = crate::profile_instance::windows_path(&source);
     let digest = fingerprint(&source)?;
     let sid = current_user_sid()?;
-    let script = setup_script(&source, &digest, &sid, remove);
+    let script = setup_script(&source, &digest, &sid, enrollment);
     let utf16 = script
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -483,8 +526,9 @@ fn authorize(remove: bool) -> Result<Status, String> {
     }
     let state = installation()?;
     let result = status();
-    match (remove, state) {
-        (false, Installation::Installed) | (true, Installation::Absent) => Ok(result),
+    match (enrollment, state) {
+        (Some(id), Installation::Installed) if enrolled_adapter()? == Some(id) => Ok(result),
+        (None, Installation::Absent) => Ok(result),
         (_, Installation::Partial) => Err(format!(
             "Windows finished authorization but preserved an incomplete Ethernet helper state. {}",
             result.detail
@@ -496,18 +540,25 @@ fn authorize(remove: bool) -> Result<Status, String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn install() -> Result<Status, String> {
-    authorize(false)
+pub(crate) fn install(selected: &str) -> Result<Status, String> {
+    let id = adapter_id(selected).ok_or("Choose a valid physical Ethernet adapter.")?;
+    if !crate::wifi::windows_ethernet_adapters()?
+        .iter()
+        .any(|adapter| adapter.id == id.to_string())
+    {
+        return Err("The selected physical Ethernet adapter is no longer available.".into());
+    }
+    authorize(Some(id))
 }
 
 #[cfg(not(windows))]
-pub(crate) fn install() -> Result<Status, String> {
+pub(crate) fn install(_selected: &str) -> Result<Status, String> {
     Err("The one-time Ethernet recovery helper is available on Windows.".into())
 }
 
 #[cfg(windows)]
 pub(crate) fn remove() -> Result<Status, String> {
-    authorize(true)
+    authorize(None)
 }
 
 #[cfg(not(windows))]
@@ -515,11 +566,70 @@ pub(crate) fn remove() -> Result<Status, String> {
     Err("The one-time Ethernet recovery helper is available on Windows.".into())
 }
 
+#[cfg(any(windows, test))]
+fn enable_adapter_script(id: Uuid) -> String {
+    format!(
+        "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $id = [Guid]'{id}'\n\
+         $adapters = @(Get-NetAdapter -Name '*' -Physical -IncludeHidden | Where-Object {{\n\
+           $_.InterfaceGuid -and ([Guid]$_.InterfaceGuid -eq $id) -and\n\
+           $_.HardwareInterface -and (-not $_.Virtual) -and (-not $_.EndPointInterface) -and (-not $_.IMFilter) -and\n\
+           $_.ConnectorPresent -and $_.InterfaceType -eq 6 -and $_.NdisPhysicalMedium -in @(0, 14)\n\
+         }})\n\
+         if ($adapters.Count -eq 1 -and ($adapters[0].InterfaceAdminStatus -eq 2 -or $adapters[0].ConfigManagerErrorCode -eq 22)) {{\n\
+           Enable-NetAdapter -InputObject $adapters[0] -Confirm:$false\n\
+         }}"
+    )
+}
+
+#[cfg(windows)]
+fn enable_adapter(id: Uuid) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(powershell()?);
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))",
+        ])
+        .stdin(Stdio::piped());
+    hidden(&mut command);
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    // Do not supply the script until ending the task will also close the child job.
+    let _job = crate::windows_job::Job::assign(&child).map_err(|error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        error.to_string()
+    })?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or("The Ethernet helper script input is unavailable.")?;
+    input
+        .write_all(enable_adapter_script(id).as_bytes())
+        .map_err(|error| error.to_string())?;
+    drop(input);
+    let result = child.wait().map_err(|error| error.to_string())?;
+    if result.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Windows refused to enable the selected Ethernet adapter ({result})."
+        ))
+    }
+}
+
 pub(crate) fn worker() -> i32 {
     #[cfg(windows)]
     {
-        let token = tokio_util::sync::CancellationToken::new();
-        match crate::wifi::recover_ethernet_privileged(token) {
+        match enrolled_adapter().and_then(|id| {
+            let id = id.ok_or("No Ethernet adapter was enrolled for automatic recovery.")?;
+            enable_adapter(id)
+        }) {
             Ok(_) => 0,
             Err(error) => {
                 eprintln!("{error}");
@@ -535,17 +645,39 @@ pub(crate) fn worker() -> i32 {
 mod tests {
     use super::*;
 
+    const TEST_ADAPTER: Uuid = Uuid::from_u128(0x01900000000040008000000000000001);
+
+    #[test]
+    fn enable_worker_uses_only_the_enrolled_cim_instance() {
+        let script = enable_adapter_script(TEST_ADAPTER);
+        assert!(script.contains(&format!("$id = [Guid]'{TEST_ADAPTER}'")));
+        assert!(script.contains("[Guid]$_.InterfaceGuid -eq $id"));
+        assert!(script.contains("$adapters.Count -eq 1"));
+        assert!(script.contains("Enable-NetAdapter -InputObject $adapters[0]"));
+        assert!(!script.contains("Enable-NetAdapter -Name"));
+    }
+
+    #[test]
+    fn adapter_enrollment_only_accepts_nonzero_guids() {
+        assert_eq!(adapter_id(&TEST_ADAPTER.to_string()), Some(TEST_ADAPTER));
+        assert_eq!(adapter_id("00000000-0000-0000-0000-000000000000"), None);
+        assert_eq!(adapter_id("Ethernet*"), None);
+    }
+
     #[test]
     fn authorization_script_binds_one_verified_build_to_one_fixed_worker() {
         let script = setup_script(
             Path::new(r"C:\ProgramData\Consilium\consilium.exe"),
             &"a".repeat(64),
             "S-1-5-21-1234",
-            false,
+            Some(TEST_ADAPTER),
         );
         assert!(script.contains("Get-FileHash") && script.contains(&"a".repeat(64)));
         assert!(script.contains("$action.Arguments = '--ethernet-recovery-worker'"));
         assert!(script.contains("RegisterTaskDefinition"));
+        assert!(script.contains(&format!(
+            "(Join-Path $helperDir '{ADAPTER_FILE}'), '{TEST_ADAPTER}'"
+        )));
         assert!(script.contains("$definition.Principal.LogonType = 3"));
         assert!(script.contains("$definition.Principal.RunLevel = 1"));
         assert!(script.contains(", 18,"));
@@ -591,7 +723,7 @@ mod tests {
 
     #[test]
     fn removal_script_deletes_only_the_fixed_task_and_helper_folder() {
-        let script = setup_script(Path::new("unused"), "unused", "S-1-5-21-1234", true);
+        let script = setup_script(Path::new("unused"), "unused", "S-1-5-21-1234", None);
         assert!(script.starts_with("$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')\n"));
         assert!(script
             .contains("Get-ScheduledTask -TaskPath '\\' -TaskName 'Consilium Ethernet Recovery'"));
@@ -641,8 +773,9 @@ mod tests {
         let sid = "S-1-5-21-1234";
         let shell = powershell().unwrap();
         for script in [
-            setup_script(source, &digest, sid, false),
-            setup_script(source, &digest, sid, true),
+            setup_script(source, &digest, sid, Some(TEST_ADAPTER)),
+            setup_script(source, &digest, sid, None),
+            enable_adapter_script(TEST_ADAPTER),
             elevation_script(&shell, "YWJj"),
         ] {
             let output = run_powershell_test(

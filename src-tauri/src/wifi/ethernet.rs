@@ -29,7 +29,10 @@ fn summarize(links: impl IntoIterator<Item = Option<EthernetStatus>>) -> Option<
 }
 
 #[cfg(windows)]
-pub(super) fn probe() -> Option<EthernetStatus> {
+use windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2;
+
+#[cfg(windows)]
+fn with_windows_rows<T>(inspect: impl FnOnce(&[MIB_IF_ROW2]) -> T) -> Result<T, String> {
     use std::{ptr, slice};
     use windows_sys::Win32::Foundation::NO_ERROR;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -48,23 +51,93 @@ pub(super) fn probe() -> Option<EthernetStatus> {
     let mut raw = ptr::null_mut();
     // SAFETY: raw points to valid storage for the table pointer returned by GetIfTable2.
     if unsafe { GetIfTable2(&mut raw) } != NO_ERROR || raw.is_null() {
-        return None;
+        return Err("Windows could not enumerate Ethernet adapters.".into());
     }
     let table = IfTable(raw);
-    // SAFETY: The API returns a count followed by that many aligned MIB_IF_ROW2 records.
-    // Use the Table field address to account for padding without borrowing its one-entry stub.
+    // SAFETY: The count describes the aligned rows that follow the header.
     let rows = unsafe {
         let count = (*table.0).NumEntries as usize;
         if count == 0 {
-            return Some(DISCONNECTED);
+            return Ok(inspect(&[]));
         }
         slice::from_raw_parts(ptr::addr_of!((*table.0).Table).cast(), count)
     };
-    summarize(
+    Ok(inspect(rows))
+}
+
+#[cfg(windows)]
+pub(super) fn probe() -> Option<EthernetStatus> {
+    with_windows_rows(|rows| {
+        summarize(
+            rows.iter()
+                .filter(|row| windows_is_ethernet(row))
+                .map(windows_link),
+        )
+    })
+    .ok()
+    .flatten()
+}
+
+#[cfg(windows)]
+fn windows_adapter_id(row: &MIB_IF_ROW2) -> uuid::Uuid {
+    let guid = row.InterfaceGuid;
+    uuid::Uuid::from_fields(guid.data1, guid.data2, guid.data3, &guid.data4)
+}
+
+#[cfg(windows)]
+pub(super) fn windows_adapters() -> Result<Vec<crate::ethernet_helper::Adapter>, String> {
+    with_windows_rows(|rows| {
         rows.iter()
             .filter(|row| windows_is_ethernet(row))
-            .map(windows_link),
-    )
+            .filter_map(|row| {
+                let id = windows_adapter_id(row);
+                if id.is_nil() {
+                    return None;
+                }
+                let label = String::from_utf16_lossy(
+                    row.Alias
+                        .split(|&unit| unit == 0)
+                        .next()
+                        .unwrap_or_default(),
+                );
+                Some(crate::ethernet_helper::Adapter {
+                    id: id.to_string(),
+                    label,
+                })
+            })
+            .collect()
+    })
+}
+
+#[cfg(windows)]
+fn windows_adapter(id: uuid::Uuid) -> Result<Option<MIB_IF_ROW2>, String> {
+    with_windows_rows(|rows| physical_adapter(rows, id).copied())
+}
+
+#[cfg(windows)]
+fn physical_adapter(rows: &[MIB_IF_ROW2], id: uuid::Uuid) -> Option<&MIB_IF_ROW2> {
+    rows.iter()
+        .find(|row| windows_is_ethernet(row) && windows_adapter_id(row) == id)
+}
+
+#[cfg(windows)]
+pub(super) fn windows_failback_adapters(enrolled: uuid::Uuid) -> Option<Vec<uuid::Uuid>> {
+    const IF_TYPE_IEEE80211: u32 = 71;
+    with_windows_rows(|rows| {
+        let wired = physical_adapter(rows, enrolled).and_then(windows_link)?;
+        if !wired.connected {
+            return None;
+        }
+        Some(
+            rows.iter()
+                .filter(|row| row.Type == IF_TYPE_IEEE80211)
+                .map(windows_adapter_id)
+                .filter(|id| !id.is_nil())
+                .collect(),
+        )
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(windows)]
@@ -124,112 +197,74 @@ fn windows_link(
 
 #[cfg(windows)]
 pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
-    recover_windows(authorized, true)
-}
-
-#[cfg(windows)]
-pub(super) fn recover_privileged(authorized: &CancellationToken) -> Result<bool, String> {
-    recover_windows(authorized, false)
-}
-
-#[cfg(windows)]
-fn recover_windows(
-    authorized: &CancellationToken,
-    allow_scheduled_helper: bool,
-) -> Result<bool, String> {
-    use std::{mem::MaybeUninit, ptr, thread, time::Duration};
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, NO_ERROR};
-    use windows_sys::Win32::NetworkManagement::{
-        IpHelper::{
-            FreeMibTable, GetIfEntry, GetIfTable2, SetIfEntry, MIB_IFROW, MIB_IF_ADMIN_STATUS_UP,
-            MIB_IF_TABLE2,
-        },
-        Ndis::NET_IF_ADMIN_STATUS_DOWN,
+    use std::{thread, time::Duration};
+    use windows_sys::Win32::NetworkManagement::Ndis::{
+        NET_IF_ADMIN_STATUS_DOWN, NET_IF_ADMIN_STATUS_UP,
     };
 
-    if authorized.is_cancelled() {
-        return Err("Automatic Ethernet recovery was cancelled.".into());
-    }
-    let mut raw = ptr::null_mut();
-    // SAFETY: raw points to valid storage for the table pointer returned by GetIfTable2.
-    if unsafe { GetIfTable2(&mut raw) } != NO_ERROR || raw.is_null() {
-        return Err("Windows could not enumerate Ethernet interfaces for recovery.".into());
-    }
-    struct Table(*mut MIB_IF_TABLE2);
-    impl Drop for Table {
-        fn drop(&mut self) {
-            // SAFETY: GetIfTable2 returned this allocation and it is released once.
-            unsafe { FreeMibTable(self.0.cast()) };
-        }
-    }
-    let table = Table(raw);
-    // SAFETY: the API returns a bounded count followed by that many aligned rows.
-    let rows = unsafe {
-        let count = (*table.0).NumEntries as usize;
-        std::slice::from_raw_parts(ptr::addr_of!((*table.0).Table).cast(), count)
-    };
-    let Some(index) = rows
-        .iter()
-        .find(|row| windows_is_ethernet(row) && row.AdminStatus == NET_IF_ADMIN_STATUS_DOWN)
-        .map(|row| row.InterfaceIndex)
-    else {
+    let Some(id) = crate::ethernet_helper::enrolled_adapter()? else {
         return Ok(false);
     };
-    if authorized.is_cancelled() {
-        return Err(
-            "Automatic Ethernet recovery was cancelled before changing the adapter.".into(),
-        );
+    if windows_adapter(id)?.is_some_and(|adapter| adapter.AdminStatus != NET_IF_ADMIN_STATUS_DOWN)
+        || authorized.is_cancelled()
+    {
+        return Ok(false);
     }
-    let mut row = MaybeUninit::<MIB_IFROW>::zeroed();
-    // SAFETY: zeroed MIB_IFROW is valid and dwIndex selects the interface to query.
-    let row = unsafe {
-        (*row.as_mut_ptr()).dwIndex = index;
-        let code = GetIfEntry(row.as_mut_ptr());
-        if code != NO_ERROR {
-            return Err(format!(
-                "Read the Windows Ethernet adapter before recovery: {}",
-                std::io::Error::from_raw_os_error(code as i32)
-            ));
-        }
-        row.assume_init()
-    };
-    let mut requested = row;
-    requested.dwAdminStatus = MIB_IF_ADMIN_STATUS_UP;
-    // SAFETY: requested is a fully initialized MIB_IFROW obtained from GetIfEntry. SetIfEntry
-    // changes only the administrative state selected by dwIndex.
-    let code = unsafe { SetIfEntry(&requested) };
-    if code == ERROR_ACCESS_DENIED && allow_scheduled_helper {
-        crate::ethernet_helper::request()?;
-    } else if code != NO_ERROR {
-        return Err(format!(
-            "Windows could not enable the disabled Ethernet adapter: {}",
-            std::io::Error::from_raw_os_error(code as i32)
-        ));
-    }
-    // Task Scheduler startup can take longer than the native call in an already elevated worker.
-    let attempts = if code == ERROR_ACCESS_DENIED { 24 } else { 8 };
-    for _ in 0..attempts {
+    crate::ethernet_helper::request(id, authorized)?;
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(250));
         if authorized.is_cancelled() {
-            if code == ERROR_ACCESS_DENIED {
-                let _ = crate::ethernet_helper::cancel();
-            }
+            let _ = crate::ethernet_helper::cancel();
             return Err(
                 "Automatic Ethernet recovery was cancelled while verifying the adapter.".into(),
             );
         }
-        thread::sleep(Duration::from_millis(250));
-        let mut readback = MaybeUninit::<MIB_IFROW>::zeroed();
-        // SAFETY: the initialized index selects the same interface and success initializes the row.
-        let enabled = unsafe {
-            (*readback.as_mut_ptr()).dwIndex = index;
-            GetIfEntry(readback.as_mut_ptr()) == NO_ERROR
-                && readback.assume_init().dwAdminStatus == MIB_IF_ADMIN_STATUS_UP
-        };
-        if enabled {
+        if windows_adapter(id)
+            .is_ok_and(|row| row.is_some_and(|row| row.AdminStatus == NET_IF_ADMIN_STATUS_UP))
+        {
             return Ok(true);
         }
     }
-    Err("Windows did not verify that the Ethernet adapter was enabled.".into())
+    let _ = crate::ethernet_helper::cancel();
+    Err("Windows did not verify that the selected Ethernet adapter was enabled.".into())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn enabled_readback_and_selection_follow_guid_instead_of_first_adapter_or_index() {
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_IF_ADMIN_STATUS_DOWN;
+
+    let physical = |id, index| {
+        let mut row = MIB_IF_ROW2 {
+            InterfaceIndex: index,
+            InterfaceGuid: GUID::from_u128(id),
+            AdminStatus: NET_IF_ADMIN_STATUS_DOWN,
+            Type: 6,
+            ..Default::default()
+        };
+        row.InterfaceAndOperStatusFlags._bitfield = 0b101;
+        row
+    };
+    let chosen = uuid::Uuid::from_u128(2);
+    let first = physical(1, 3);
+    let mut second = physical(2, 7);
+    assert_eq!(
+        physical_adapter(&[first, second], chosen)
+            .unwrap()
+            .InterfaceIndex,
+        7
+    );
+    second.InterfaceIndex = 9;
+    assert_eq!(
+        physical_adapter(&[first, second], chosen)
+            .unwrap()
+            .InterfaceIndex,
+        9
+    );
+    assert!(physical_adapter(&[first], chosen).is_none());
+    second.InterfaceAndOperStatusFlags._bitfield = 0;
+    assert!(physical_adapter(&[first, second], chosen).is_none());
 }
 
 #[cfg(target_os = "macos")]

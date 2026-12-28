@@ -76,11 +76,13 @@ test("Ethernet status distinguishes missing telemetry from a measured disconnect
 test("Windows Ethernet recovery is explicit, removable and does not expose a command", () => {
   const control = app.slice(app.indexOf("function EthernetRecoveryControl"), app.indexOf("function EthernetDetail"));
   assert.match(control, /api\.ethernetRecoveryStatus\(\)/);
-  assert.match(control, /status\.installed \|\| status\.needs_cleanup[\s\S]*api\.ethernetRecoveryRemove\(\)[\s\S]*api\.ethernetRecoveryInstall\(\)/);
+  assert.match(control, /canRemove = status\.installed \|\| status\.needs_cleanup[\s\S]*api\.ethernetRecoveryRemove\(\)[\s\S]*api\.ethernetRecoveryInstall\(adapterId\)/);
   assert.match(control, /catch \(reason\) \{[^}]*api\.ethernetRecoveryStatus\(\)\.then\(setStatus/);
   assert.match(control, /Allow automatic recovery once/);
   assert.match(control, /Remove automatic recovery/);
   assert.match(control, /Clean up incomplete recovery/);
-  assert.match(control, /only turn on a disabled physical Ethernet adapter/);
+  assert.match(control, /Choose an adapter/);
+  assert.match(control, /disabled=\{busy \|\| \(!canRemove && !canInstall\)\}/);
+  assert.match(control, /administrator permission to enable the selected adapter/);
   assert.doesNotMatch(control, /command|adapterName|target/);
 });

@@ -28,19 +28,19 @@
     },
     "backend": {
       "src-tauri/src/lib.rs": {
-        "maxChecks": 44,
+        "maxChecks": 45,
         "task": "#5083",
-        "reason": "The local backup Wi-Fi profile command can write settings on Windows, where explicit WLAN profile selection is supported."
+        "reason": "Windows exposes saved WLAN profile selection and uses a native job to stop Ethernet recovery workers."
       },
       "src-tauri/src/link.rs": {
-        "maxChecks": 14,
+        "maxChecks": 19,
         "task": "#5083",
-        "reason": "Windows runs saved WLAN profile recovery after sustained physical Ethernet loss. macOS and Linux keep their native Wi-Fi auto-join."
+        "reason": "Windows supervises saved WLAN fallback and authenticated failback to an enrolled Ethernet adapter. Other platforms keep their native link management."
       },
       "src-tauri/src/wifi.rs": {
-        "maxChecks": 18,
+        "maxChecks": 19,
         "task": "#5083",
-        "reason": "Windows exposes its saved WLAN profiles and targeted connection through the native WLAN service."
+        "reason": "Windows exposes saved WLAN profiles and reads physical interface identities for enrolled Ethernet failback."
       },
       "src-tauri/src/computer_control.rs": {
         "maxChecks": 10,
@@ -53,14 +53,14 @@
         "reason": "Optional module renderers require a native subframe navigation guard. Windows has the WebView2 guard; macOS and Linux withhold renderer documents and file bytes pending equivalent isolation. Built-in previews remain available."
       },
       "src-tauri/src/ethernet_helper.rs": {
-        "maxChecks": 38,
+        "maxChecks": 44,
         "task": "#5159",
-        "reason": "Windows checks the helper directory and verifies the scheduled task action, principal and permissions before recovery. macOS uses native service authorization. Linux stays observation-only pending a bounded NetworkManager and polkit implementation."
+        "reason": "Windows protects the enrolled adapter identity and the enable-only Scheduled Task through one-time authorization."
       },
       "src-tauri/src/wifi/ethernet.rs": {
-        "maxChecks": 19,
+        "maxChecks": 25,
         "task": "#5159",
-        "reason": "Windows and macOS have enable-only Ethernet recovery with administrative-state readback. Linux remains observation-only until a bounded NetworkManager/polkit authorization flow can avoid an unsolicited background privilege prompt."
+        "reason": "Windows ties recovery and failback to one physical adapter GUID. macOS uses native service authorization. Linux reports carrier pending a bounded NetworkManager and polkit implementation."
       }
     }
   },
