@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.6
+
+- **SwitchBlade 0.2.0** can answer some short Python and JavaScript output questions, repair simple Python expressions and solve common quantity, clock and ordering problems directly on the CPU. It never runs the code in a question.
+- Local models get shorter guidance on requests for a specific answer format. You can include up to four `[[calc: …]]` expressions in a longer question. Check the local work log to see the route and whether a model call was needed.
+
 ## 0.5.5
 
 - **SwitchBlade** is a free, built-in Council harness for local AIs on Windows, macOS and Linux. It handles exact calculations, validates JSON and solves ordering constraints locally. For model requests it can select a short coding, reasoning or writing hint within the existing context budget.
