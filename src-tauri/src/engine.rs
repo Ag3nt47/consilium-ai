@@ -3975,10 +3975,25 @@ checking what it would remove (list the folder first), so everything else still 
             // This applies even when focus is disabled or a request was not inferred.
             if let Ok(ref mut answer) = reply {
                 let mut held = Vec::new();
+                // Do this before any filter removes a rejected box. Neither a proposal nor
+                // a rejected command is a receipt, even if the project was clean beforehand.
+                if local && crate::local_focus::proposes_action(&answer.text) {
+                    answer.text = crate::work_check::hold_done_for_command(&answer.text);
+                }
                 if let Some((text, count)) = crate::local_focus::hold_local_command_batch(local, &answer.text) {
                     answer.text = text;
                     held.push(format!("Consilium held all {count} shell command boxes from {}. Retry the assigned task with exactly one verified command box, then wait for its receipt.", agent.name));
                     work_log.held("command_batch", held.last().map_or("", String::as_str));
+                }
+                if let Some(text) = crate::local_focus::hold_unscoped_local_pull(local, &answer.text, || {
+                    // Match command_workspace, including the home folder for an unbound chat.
+                    // A nested folder and a worktree (.git file) are both valid checkouts.
+                    workload_host.workspace().map(PathBuf::from).or_else(dirs::home_dir)
+                        .is_some_and(|cwd| cwd.ancestors().any(|dir| dir.join(".git").exists()))
+                }) {
+                    answer.text = text;
+                    held.push(format!("Consilium held `git pull` from {} because the command folder is outside a Git checkout. Identify the correct project first, then use its verified path with `git -C` or hand off the task.", agent.name));
+                    work_log.held("missing_checkout", held.last().map_or("", String::as_str));
                 }
                 if let Some((text, count)) = crate::local_focus::hold_bare_local_requests(local, &answer.text) {
                     answer.text = text;
@@ -5293,6 +5308,39 @@ mod tests {
         tick();
         let report = format!("Ran command from {name}'s message (exit 0, succeeded, 0.1 s):\n```text\n(no output)\n```\n{}", crate::runcmd::reference(&said.id, index));
         engine.store.append(conv, "human", "message", vec![who.to_string()], &report).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_command_receipts_precede_completion_even_without_focus() {
+        let dir = std::env::temp_dir().join(format!("consilium-local-receipts-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        engine.config.set_local_focus(false).unwrap();
+        let conv = engine.store.create("Local command receipts").unwrap().id;
+        let project = dir.join("project");
+        let nested = project.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        engine.store.set_workspace(&conv, Some(nested.to_str().unwrap())).unwrap();
+        let pull = "```bash\ngit pull\n```\nTASK: done #4";
+        let (reply, _) = ask_local_model(&engine, &conv, "PullGuard", vec![pull]).await;
+        assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty(), "{}", reply.text);
+        assert!(crate::tasks::task_lines(&reply.text).is_empty(), "{}", reply.text);
+        assert!(engine.store.load(&conv).unwrap().iter().any(|e| e.sender == council::CONSILIUM && e.text.contains("outside a Git checkout")));
+
+        // A .git file denotes a linked worktree. The pull remains available for review, but
+        // the model cannot close the task in the same message, including by a completion alias.
+        std::fs::write(project.join(".git"), "gitdir: ../worktrees/test").unwrap();
+        let (reply, _) = ask_local_model(&engine, &conv, "PullGuard", vec![pull]).await;
+        assert_eq!(crate::runcmd::fenced_blocks(&reply.text)[0].code.trim(), "git pull");
+        assert!(crate::tasks::task_lines(&reply.text).is_empty(), "{}", reply.text);
+        let batch = "TASK: finished #4\n```bash\ngit status\n```\n```bash\ngit diff\n```";
+        let (reply, _) = ask_local_model(&engine, &conv, "PullGuard", vec![batch]).await;
+        assert!(crate::runcmd::fenced_blocks(&reply.text).is_empty());
+        assert!(crate::tasks::task_lines(&reply.text).is_empty());
+        let report = "The requested review is complete.\nTASK: done #4";
+        let (reply, _) = ask_local_model(&engine, &conv, "PullGuard", vec![report]).await;
+        assert_eq!(reply.text, report);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

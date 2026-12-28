@@ -518,14 +518,13 @@ impl Focus {
     }
 
     /// Whether `reply` reports work finished that Consilium has not checked yet: this AI has
-    /// changed, built or tested something since the checks last passed, and now marks a task
-    /// done or writes a report with no command in it.
+    /// changed, built or tested something since the checks last passed, and now writes a report
+    /// with no pending command. A check now would test the state before the command runs.
     pub fn reports_finished(&self, reply: &str) -> bool {
         if !self.can_act || !self.acted || self.checked_clean || self.mode == Mode::Plan || says_beyond(reply) {
             return false;
         }
-        let done = crate::tasks::task_lines(reply).iter().any(|op| matches!(op, crate::tasks::Op::Done { .. }));
-        done || !runcmd::fenced_blocks(reply).iter().any(|block| step_of(block).is_some())
+        !proposes_action(reply)
     }
 
     /// This focus in the mode the human chose in Settings, unless the request names its own.
@@ -857,10 +856,9 @@ be run until something has been seen to fail.",
             Err(error) if error == "stopped" => return Err(error),
             Err(_) => first,
         };
-        if let Some(handed) = self.give_up(&reply.text) {
-            reply.text = handed;
-        } else if let Some(held) = self.hold(&reply.text) {
-            reply.text = held;
+        if let Some(held) = self.give_up(&reply.text).or_else(|| self.hold(&reply.text)) {
+            // These paths retag commands as text before the final command filter sees them.
+            reply.text = crate::work_check::hold_done_for_command(&held);
         }
         Ok(reply)
     }
@@ -972,6 +970,10 @@ be run until something has been seen to fail.",
     }
 }
 
+pub(crate) fn proposes_action(reply: &str) -> bool {
+    runcmd::fenced_blocks(reply).iter().any(|block| runcmd::closed_shell_box(block) || crate::mcp::is_call(block))
+}
+
 /// A local model sometimes emits an entire batch of shell command boxes without waiting for a receipt.
 /// A multi-box reply is invalid: remove every closed shell block, including its contents, so no
 /// command from that batch is stored or offered for execution. Preserve all other text verbatim.
@@ -983,6 +985,28 @@ pub(crate) fn hold_local_command_batch(local: bool, reply: &str) -> Option<(Stri
         return None;
     }
     Some((remove_held_fences(reply, &blocks, runcmd::closed_shell_box), count))
+}
+
+/// A bare pull needs a checkout in the command's working directory. Only inspect a leading
+/// Git invocation: an earlier `cd`, an explicit checkout or a script may set its own context.
+/// Resolve the working folder only for a matching command, never for ordinary conversation.
+pub(crate) fn hold_unscoped_local_pull(local: bool, reply: &str, in_checkout: impl FnOnce() -> bool) -> Option<String> {
+    if !local { return None; }
+    let blocks = runcmd::fenced_blocks(reply);
+    let unscoped = |block: &runcmd::Block| {
+        if !runcmd::closed_shell_box(block) { return false; }
+        let parsed = parse(&block.code);
+        let Some(words) = parsed.pipelines.first().and_then(|p| p.first()) else { return false };
+        let (name, args) = program(words);
+        if name != "git" || words.iter().any(|word| {
+            word.starts_with("-C") || word.starts_with("--git-dir") || word.starts_with("--work-tree")
+                || word.starts_with("GIT_DIR=") || word.starts_with("GIT_WORK_TREE=")
+        }) { return false; }
+        let (sub, after) = git_command(&args);
+        sub == Some("pull") && !after.iter().any(|arg| matches!(*arg, "--help" | "-h"))
+    };
+    if !blocks.iter().any(unscoped) || in_checkout() { return None; }
+    Some(remove_held_fences(reply, &blocks, unscoped))
 }
 
 /// A small model may wrap a Consilium directive in a shell fence, for example
@@ -1878,6 +1902,26 @@ mod tests {
     }
 
     #[test]
+    fn local_pull_only_needs_a_checkout_when_it_relies_on_the_current_folder() {
+        for command in ["git pull", "git.exe pull --ff-only origin main", "git -c pull.rebase=false pull", "git pull && git status"] {
+            let reply = format!("Before.\n{}\nAfter.", boxed(command));
+            assert_eq!(hold_unscoped_local_pull(true, &reply, || false).as_deref(), Some("Before.\nAfter."), "{command}");
+            assert!(hold_unscoped_local_pull(true, &reply, || true).is_none());
+            assert!(hold_unscoped_local_pull(false, &reply, || panic!("cloud")).is_none());
+        }
+        for command in [
+            "git -C '/work/tree one' pull", "git --git-dir=/repo/.git --work-tree=/repo pull",
+            "GIT_DIR=/repo/.git git pull", "cd /repo && git pull", "git status", "git clone origin",
+            "git pull --help", "echo 'git pull'", "git log --grep=pull",
+        ] {
+            assert!(hold_unscoped_local_pull(true, &boxed(command), || panic!("{command}")).is_none());
+        }
+        for reply in ["```text\ngit pull\n```", "```bash\ngit pull"] {
+            assert!(hold_unscoped_local_pull(true, reply, || panic!("{reply}")).is_none());
+        }
+    }
+
+    #[test]
     fn local_command_batch_holds_all_102_closed_shell_boxes() {
         let spam = (0..102).map(|index| format!("```bash\ngit push origin branch-{index}\n```"))
             .collect::<Vec<_>>().join("\n");
@@ -2605,6 +2649,24 @@ Shall I proceed with these changes?",
             ));
         }
         events
+    }
+
+    #[test]
+    fn local_command_receipts_prevent_early_checks_even_after_an_earlier_edit() {
+        let events = tried(TASK, &[("touch fixed", None)]);
+        let active = focus(&events, "qwen", true).unwrap();
+        let done = "TASK: done #4";
+        assert!(active.reports_finished(done));
+        let pending = format!("{done}\n{}", boxed("cargo test"));
+        assert!(!active.reports_finished(&pending));
+        assert!(!active.reports_finished(&format!("{done}\n```mcp\n{{}}\n```")));
+        assert!(active.reports_finished(&format!("{done}\n```text\ncargo test\n```")));
+
+        let plan = active.in_mode(Mode::Plan);
+        let proposal = AgentReply { text: pending, usage: None, model: None };
+        let held = plan.settle(proposal.clone(), Ok(proposal)).unwrap();
+        assert!(held.text.contains("not run: this request is in plan mode"), "{}", held.text);
+        assert!(crate::tasks::task_lines(&held.text).is_empty(), "{}", held.text);
     }
 
     #[test]
