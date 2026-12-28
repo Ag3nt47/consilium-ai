@@ -20,6 +20,10 @@ test("VPN repair scripts are bounded, reversible and preserve Proton policy", ()
     assert.doesNotMatch(source, /(?:New-NetRoute|route[^\n]*)[^\n]*0\.0\.0\.0\/0|Set-DnsClientServerAddress|setdnsservers|kill switch (?:off|disable)/i);
   }
   assert.match(powershell, /DestinationPrefix \$destination/);
+  assert.match(powershell, /\[uint64\]4294967295/);
+  assert.match(powershell, /New-NetFirewallRule -Name \$RuleId[\s\S]*-RemoteAddress \$Address/);
+  assert.match(powershell, /Get-NetFirewallRule -Name \$state\.ruleId/);
+  assert.match(powershell, /catch \{[\s\S]*Remove-NetFirewallRule[\s\S]*Remove-NetRoute/);
   assert.match(powershell, /Remove-NetRoute/);
   assert.match(powershell, /Remove-NetFirewallRule/);
   assert.match(shell, /add -host "\$peer" -interface "\$device"/);

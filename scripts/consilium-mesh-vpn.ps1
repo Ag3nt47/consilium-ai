@@ -11,6 +11,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PeerLinkPort = 8470
+$RuleId = 'Consilium-PeerLink-TCP-8470-Temporary-VPN-Repair'
 $RuleName = 'Consilium PeerLink TCP 8470 (temporary VPN repair)'
 $StateFile = Join-Path $env:APPDATA 'io.github.ag3nt47.consilium\mesh-vpn-repair.json'
 
@@ -37,7 +38,9 @@ function Test-PrivatePeer([string]$Address) {
 
 function Test-SameSubnet([string]$Left, [string]$Right, [int]$PrefixLength) {
     if ($PrefixLength -lt 1 -or $PrefixLength -gt 32) { return $false }
-    $mask = (([uint64]0xffffffff -shl (32 - $PrefixLength)) -band [uint64]0xffffffff)
+    # Windows PowerShell 5.1 parses 0xffffffff as signed -1 before the cast.
+    $allIPv4Bits = [uint64]4294967295
+    $mask = (($allIPv4Bits -shl (32 - $PrefixLength)) -band $allIPv4Bits)
     return ((ConvertTo-IPv4Number $Left) -band $mask) -eq
         ((ConvertTo-IPv4Number $Right) -band $mask)
 }
@@ -133,30 +136,68 @@ function Invoke-Fix([string]$Address) {
     }
     $destination = "$Address/32"
     $existing = @(Get-NetRoute -DestinationPrefix $destination -InterfaceIndex $physical.InterfaceIndex -ErrorAction SilentlyContinue)
-    $createdRoute = $existing.Count -eq 0
-    if ($createdRoute) {
-        New-NetRoute -DestinationPrefix $destination -InterfaceIndex $physical.InterfaceIndex `
-            -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore -Confirm:$false | Out-Null
+    $needsRoute = $existing.Count -eq 0
+    $createdRoute = $false
+    $createdRule = $false
+    try {
+        if ($needsRoute) {
+            New-NetRoute -DestinationPrefix $destination -InterfaceIndex $physical.InterfaceIndex `
+                -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore -Confirm:$false | Out-Null
+            $createdRoute = $true
+        }
+        $existingRule = Get-NetFirewallRule -Name $RuleId -ErrorAction SilentlyContinue
+        if ($null -ne $existingRule) {
+            throw "A firewall rule already uses the repair identity $RuleId, but no repair state exists. Nothing was changed."
+        }
+        New-NetFirewallRule -Name $RuleId -DisplayName $RuleName -Direction Inbound -Action Allow `
+            -Protocol TCP -LocalPort $PeerLinkPort -RemoteAddress $Address -Profile Private `
+            -InterfaceAlias $physical.Name | Out-Null
+        $createdRule = $true
+        $state = [ordered]@{
+            schema = 2
+            peer = $Address
+            destination = $destination
+            interfaceIndex = [int]$physical.InterfaceIndex
+            interfaceName = [string]$physical.Name
+            createdRoute = $createdRoute
+            createdRule = $createdRule
+            ruleId = $RuleId
+            ruleName = $RuleName
+        }
+        $folder = Split-Path -Parent $StateFile
+        New-Item -ItemType Directory -Path $folder -Force | Out-Null
+        [IO.File]::WriteAllText($StateFile, ($state | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+    } catch {
+        $failure = $_
+        $rollbackFailures = [Collections.Generic.List[string]]::new()
+        if ($createdRule) {
+            try {
+                Get-NetFirewallRule -Name $RuleId -ErrorAction SilentlyContinue |
+                    Remove-NetFirewallRule -ErrorAction Stop
+            } catch {
+                $rollbackFailures.Add("firewall rule: $($_.Exception.Message)")
+            }
+        }
+        if ($createdRoute) {
+            try {
+                Get-NetRoute -DestinationPrefix $destination -InterfaceIndex $physical.InterfaceIndex `
+                    -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+                    Where-Object { $_.NextHop -eq '0.0.0.0' } |
+                    Remove-NetRoute -Confirm:$false -ErrorAction Stop
+            } catch {
+                $rollbackFailures.Add("host route: $($_.Exception.Message)")
+            }
+        }
+        if (Test-Path -LiteralPath $StateFile) {
+            try { Remove-Item -LiteralPath $StateFile -Force } catch {
+                $rollbackFailures.Add("state file: $($_.Exception.Message)")
+            }
+        }
+        if ($rollbackFailures.Count -gt 0) {
+            throw "$($failure.Exception.Message) Rollback incomplete: $($rollbackFailures -join '; ')"
+        }
+        throw $failure
     }
-    $existingRule = Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue
-    $createdRule = $null -eq $existingRule
-    if ($createdRule) {
-        New-NetFirewallRule -DisplayName $RuleName -Direction Inbound -Action Allow -Protocol TCP `
-            -LocalPort $PeerLinkPort -Profile Private -InterfaceAlias $physical.Name | Out-Null
-    }
-    $state = [ordered]@{
-        schema = 1
-        peer = $Address
-        destination = $destination
-        interfaceIndex = [int]$physical.InterfaceIndex
-        interfaceName = [string]$physical.Name
-        createdRoute = $createdRoute
-        createdRule = $createdRule
-        ruleName = $RuleName
-    }
-    $folder = Split-Path -Parent $StateFile
-    New-Item -ItemType Directory -Path $folder -Force | Out-Null
-    $state | ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding UTF8
     Show-Check $Address
 }
 
@@ -168,9 +209,10 @@ function Invoke-Undo {
         throw "No repair state exists at $StateFile."
     }
     $state = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
-    if ($state.schema -ne 1 -or -not (Test-PrivatePeer ([string]$state.peer)) -or
+    if ($state.schema -ne 2 -or -not (Test-PrivatePeer ([string]$state.peer)) -or
         [string]$state.destination -ne (([string]$state.peer) + '/32') -or
-        [int]$state.interfaceIndex -le 0 -or [string]$state.ruleName -ne $RuleName) {
+        [int]$state.interfaceIndex -le 0 -or [string]$state.ruleId -ne $RuleId -or
+        [string]$state.ruleName -ne $RuleName) {
         throw 'The saved repair state is invalid; nothing was removed.'
     }
     if ([bool]$state.createdRoute) {
@@ -180,7 +222,7 @@ function Invoke-Undo {
             Remove-NetRoute -Confirm:$false -ErrorAction Stop
     }
     if ([bool]$state.createdRule) {
-        Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue |
+        Get-NetFirewallRule -Name $state.ruleId -ErrorAction SilentlyContinue |
             Remove-NetFirewallRule -ErrorAction Stop
     }
     Remove-Item -LiteralPath $StateFile -Force
@@ -190,7 +232,12 @@ function Invoke-Undo {
 function Invoke-SelfTest {
     if (-not (Test-PrivatePeer '10.1.2.3') -or -not (Test-PrivatePeer '100.64.1.2') -or
         (Test-PrivatePeer '8.8.8.8') -or -not (Test-SameSubnet '192.168.4.2' '192.168.4.90' 24) -or
-        (Test-SameSubnet '192.168.4.2' '192.168.5.90' 24) -or -not (Test-TunnelName 'ProtonVPN Tunnel')) {
+        (Test-SameSubnet '192.168.4.2' '192.168.5.90' 24) -or
+        -not (Test-SameSubnet '192.168.4.2' '192.168.4.3' 31) -or
+        (Test-SameSubnet '192.168.4.2' '192.168.4.4' 31) -or
+        -not (Test-SameSubnet '192.168.4.2' '192.168.4.2' 32) -or
+        (Test-SameSubnet '192.168.4.2' '192.168.4.3' 32) -or
+        -not (Test-TunnelName 'ProtonVPN Tunnel')) {
         throw 'Self-test failed.'
     }
     'consilium-mesh-vpn.ps1 self-test passed'
