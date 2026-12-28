@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  SUPER_HARNESS, pilotsFor, withBuiltIns,
+  SUPER_HARNESS, DEFENSIVE_REVIEW, configuredHarnessPilots, configuredPilotBlocker, withBuiltIns,
   PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
 } from "../src/council-harnesses.ts";
 
@@ -95,13 +95,47 @@ test("runs combine the selected workflow and current task, keeping application c
   assert.throws(() => harnessPrompt(code, "  "));
 });
 
+test("configured cloud and local providers can be assigned before joining, and their readiness is checked at run time", () => {
+  const cloud = { id: "cloud-api", available: true, member: false };
+  const local = { id: "local-api", available: false, member: false, local_model: true, local_power: "off" };
+  const archived = { ...local, id: "archived", ollama_tag: "old:latest" };
+  const specialist = { ...local, id: "specialist", red_team: "specialist" };
+  const unset = { id: "unset", available: false, member: false };
+  const roster = configuredHarnessPilots([cloud, local, archived, specialist, unset], [{ model: "old" }]);
+  assert.deepEqual(roster, [cloud, local]);
+  for (const harness of [game, code, custom, app, SUPER_HARNESS, presetHarness(DEFENSIVE_REVIEW)]) {
+    assert.equal(restore(assignPilot([], harness, local.id))[0].agent, local.id);
+    assert.equal(restore(assignPilot([], harness, cloud.id))[0].agent, cloud.id);
+  }
+  assert.match(configuredPilotBlocker(cloud, [], false), /Add the assigned AI/);
+  const joined = { ...cloud, member: true };
+  assert.equal(configuredPilotBlocker(joined, [], false), "");
+  assert.match(configuredPilotBlocker(joined, [cloud.id], false), /switched off in this chat/);
+  assert.match(configuredPilotBlocker(joined, [], true), /out of usage/);
+  assert.match(configuredPilotBlocker({ ...joined, available: false }, [], false), /sign-in/);
+  const joinedLocal = { ...local, member: true };
+  assert.equal(configuredPilotBlocker(joinedLocal, [], false), "");
+  assert.match(harnessBlocker({ ...code, agent: local.id }, joinedLocal, null), /switched off/);
+});
+
+test("Defensive Review is restored from the shipped instructions and uses supplied evidence", () => {
+  const review = { ...presetHarness(DEFENSIVE_REVIEW), agent: "gpt" };
+  assert.deepEqual(restore([{ ...review, instructions: "override" }]), [review]);
+  const prompt = harnessPrompt(review, "Review these access logs.");
+  assert.match(prompt, /Use only the material provided/);
+  assert.match(prompt, /recommend remediation/);
+  assert.match(prompt, /Do not contact targets, run tools/);
+  assert.match(prompt, /Task\nReview these access logs\.$/);
+});
+
 test("Add and the Council hover tree open the harness runner without using the composer selection", () => {
   const read = (file) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
   const ui = read("App.tsx");
   assert.match(ui, /setAddPanel\("harness"\)[\s\S]{0,100}Add New Harnesses/);
   assert.match(ui, /<CouncilControlTree name=\{harness\.name\} card=\{card\}/);
   assert.match(ui, /harnessAgents = councilList\.ordered\.filter\(harnessPilotReady\)/);
-  assert.match(ui, /<HarnessRow [^>]*agents=\{harnessAgents\}/);
+  assert.match(ui, /<HarnessRow [^>]*agents=\{pilots\.agentsFor\(h\.kind\)\}/);
+  assert.match(ui, /kind === "reference" \? harnessAgents : configuredPilots/);
   assert.match(ui, /menuLabel=\{pilotLabel\(harness\.name\)\}/);
   assert.match(ui, /<PilotOptions agents=\{agents\} name=\{harness\.name\} value=\{harness\.agent\} choose=\{open\}/);
   assert.match(ui, /agent !== undefined && h\.agent !== agent/);
@@ -122,6 +156,10 @@ test("Add and the Council hover tree open the harness runner without using the c
   const launch = ui.slice(ui.indexOf("async function launchHarness"), ui.indexOf("async function requestStatus"));
   assert.match(launch, /api\.runCouncilHarness\(current, agent, prompt\)/);
   assert.doesNotMatch(launch, /composerTargets|setDraft|setPending|api\.send\(/);
+  const connect = ui.slice(ui.indexOf("async function connectHarnessPilot"), ui.indexOf("// Bring an AI"));
+  assert.match(connect, /if \(!confirmCouncilMember\(agent\)\) return;/);
+  assert.match(connect, /await api\.setMember\(agent\.id, true\)/);
+  assert.doesNotMatch(connect, /setTargets|runCouncilHarness|api\.send/);
   assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt \}\)/);
 });
 
@@ -138,13 +176,11 @@ test("SwitchBlade ships with fresh and existing Councils and keeps a single opti
   assert.throws(() => harnessPrompt(pinned, "   "));
 });
 
-test("SwitchBlade accepts only a ready local pilot, including restored choices", () => {
+test("SwitchBlade accepts a ready cloud or local pilot, including restored choices", () => {
   const cloud = { id: "gpt" };
   const local = { id: "qwen", local_model: true };
-  const agents = [cloud, local];
-  assert.deepEqual(pilotsFor(SUPER_HARNESS, agents), [local]);
-  assert.deepEqual(pilotsFor(game, agents), agents);
-  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, cloud, null), /local AI/);
-  assert.match(harnessBlocker(SUPER_HARNESS, undefined, null), /local AI/);
+  assert.equal(harnessBlocker(restore([{ ...SUPER_HARNESS, agent: "gpt" }])[0], cloud, null), "");
+  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, undefined, null), /unavailable/);
+  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, { ...local, local_power: "off" }, null), /switched off/);
   assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, local, null), "");
 });

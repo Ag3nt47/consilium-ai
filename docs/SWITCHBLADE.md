@@ -7,7 +7,7 @@ The version beside SwitchBlade comes from the running desktop engine. The **Chec
 ## Three ways to use it
 
 - Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use SwitchBlade automatically with local AIs**.
-- Pick **Council → Harnesses → SwitchBlade**, choose an available local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer.
+- Pick **Council → Harnesses → SwitchBlade**, choose an available cloud or local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer.
 - Start a message to a local AI with **/switchblade** for one explicit request.
 
 | Try this | What happens |
@@ -25,7 +25,7 @@ The version beside SwitchBlade comes from the running desktop engine. The **Chec
 
 The router can supply a short programming reference for a recognized concept. The local tools recognize limited forms of code traces, expression repairs, sorting, simple records, role lookup, precedence, comparisons, quantities and clocks. For a trace, include the language and request only the output. A miss falls through to the normal model path. Code never runs inside these tools. Use up to four `[[calc: …]]` markers to give the model checked intermediate values.
 
-The router runs in the desktop process on fresh local requests. It skips attachments, review turns and other harnesses. It fits hints into the existing context budget. Normal chat may pass through unchanged. Hints can increase prompt processing time. There is no extra inference pass for routing. Consilium's own retries, handovers, project checks and approved command flows still use their existing settings. This feature neither grants access nor guarantees an offline conversation if you also use cloud services.
+The router runs in the desktop process for fresh requests from the local-model chat flow or an explicit SwitchBlade harness run. It skips attachments, review turns and other harnesses. It fits hints into the existing context budget. Normal chat may pass through unchanged. Hints can increase prompt processing time. There is no extra inference pass for routing. Consilium's own retries, handovers, project checks and approved command flows still use their existing settings. This feature neither grants access nor guarantees an offline conversation if you also use cloud services.
 
 ## Diagnose a slow or incorrect answer
 

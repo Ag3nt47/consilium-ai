@@ -3,7 +3,7 @@ import { ACCESS_LEVELS, type AgentInfo } from "./api";
 import type { Harness } from "./council-harnesses";
 
 export interface PilotMenu {
-  agents: AgentInfo[];
+  agentsFor: (kind: Harness["kind"]) => AgentInfo[];
   saved: Harness[];
   assign: (harness: Harness, agent: string) => void;
   error: string;
@@ -49,7 +49,8 @@ export function PilotOptions({ agents, name, value, choose, children }: PilotPro
         {group.map((a) => {
           const access = ACCESS_LEVELS.find((level) => level.id === a.access)?.name;
           const power = a.local_power === "off" ? "Off" : a.local_power === "starting" ? "Starting…" : "";
-          const detail = [access, power].filter(Boolean).join(" · ") || undefined;
+          const state = !a.member ? "Add to Council to run" : !a.available && !power ? "Unavailable" : "";
+          const detail = [access, power, state].filter(Boolean).join(" · ") || undefined;
           return option(a.id, a.name, detail);
         })}
       </div>;
@@ -139,7 +140,7 @@ export function PilotPicker({ agents, name, value, choose, disabled }: PilotProp
 export function CatalogPilot({ menu, harness }: { menu: PilotMenu; harness: Harness }) {
   const saved = menu.saved.find((h) => h.id === harness.id);
   return <div className="catalog-pilot">
-    <PilotPicker agents={menu.agents} value={saved?.agent ?? ""} name={harness.name}
+    <PilotPicker agents={menu.agentsFor(harness.kind)} value={saved?.agent ?? ""} name={harness.name}
       choose={(agent) => menu.assign(harness, agent)} />
     {saved ? <small role="status">In Council</small> :
       <button type="button" className="link" onClick={() => menu.assign(harness, "")}>Add to Council</button>}

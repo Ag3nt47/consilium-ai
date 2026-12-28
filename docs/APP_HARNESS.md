@@ -11,8 +11,9 @@ unassigned and choose one later.
 Every app under **Settings → Tools and terminal → App harness** has the same picker. Selecting
 a pilot there adds the harness to the Council or updates its existing row. You can save a pilot
 before installing an app. Use **Refresh apps** after installing software or adding an adapter.
-An app needs a detected installation and a command adapter to run. The four reference cards
-under **Red Team AI** can save a pilot and join the Council, but have no runnable adapters.
+An app needs a detected installation and a command adapter to run. **Red Team AI → Defensive
+Review** opens a harness for reviewing supplied code, configuration, logs or existing findings
+and suggesting remediation.
 
 In **Council → Harnesses**, hover over the harness or activate **Choose Pilot Ai** with a click or
 Enter. The menu groups ready AIs by cloud and local and shows their current access. Select an AI
@@ -21,8 +22,11 @@ clears the choice for just that harness. Escape closes the menu without changing
 Enter a task and select **Run harness**. Only that button submits work. The task and instructions
 appear in the shared chat. The regular message draft, attachments and AI selections stay in place.
 
-Start a run in an idle chat on the computer that owns it. The picker lists ready Council members
-that are on in that chat. If the selected AI becomes unavailable, choose another or turn it back on.
+Start a run in an idle chat on the computer that owns it. General-purpose harnesses and
+**Defensive Review** can save a configured cloud or local AI as a pilot before it joins the
+Council. If the pilot has not joined, use **Add [AI] to Council** in the harness and confirm.
+The pilot must be on and available before **Run harness** sends the task. **SwitchBlade** can use a
+cloud or local pilot for an explicit run.
 App adapters require a project folder and at least **Edit project** access. Normal command approvals
 and access settings still apply. Without a project, the other workflows can use the text in the chat.
 

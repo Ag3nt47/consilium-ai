@@ -1065,7 +1065,7 @@ export const demoApi = {
     },
   }),
   requestPeerResources: async () => "demo-memory-scan",
-  agents: async () => activeAgents,
+  agents: async () => activeAgents.map((agent) => ({ ...agent })),
   localPowerAllOn: async () => {
     const local = activeAgents.filter((agent) => agent.local_power);
     await new Promise((resolve) => window.setTimeout(resolve, 600));
@@ -1286,7 +1286,10 @@ export const demoApi = {
     connected: true, percent: 68, rssi_dbm: -66, link_mbps: 400,
     ethernet: { connected: true, link_mbps: 1000 },
   }),
-  setMember: async () => undefined,
+  setMember: async (id: string, member: boolean) => {
+    const agent = activeAgents.find((candidate) => candidate.id === id);
+    if (agent) agent.member = member;
+  },
   setAccess: async () => undefined,
   setWorkspace: async () => conversations[0],
   chatWorkFolder: async () => null,

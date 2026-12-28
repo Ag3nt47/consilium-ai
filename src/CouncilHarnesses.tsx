@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, type AgentInfo } from "./api";
 import { PILOT_ACTION, PilotPicker, type PilotMenu } from "./PilotPicker";
 import { sortAdapters, triedMark, type HarnessAdapter } from "./app-harness.mjs";
 import { HarnessIcon } from "./HarnessIcon";
-import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, pilotsFor, presetHarness, references, type Harness } from "./council-harnesses";
+import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, presetHarness, references, type Harness } from "./council-harnesses";
 
 interface Props {
   versionMark?: React.ReactNode;
@@ -15,16 +15,18 @@ interface Props {
   conversation: string | null;
   workspace: string | null;
   busy: boolean;
+  pilotBlocker: (agent: AgentInfo) => string;
+  connect: (agent: AgentInfo) => Promise<void>;
   launch: (agent: string, prompt: string) => Promise<void>;
   close: () => void;
 }
 
-export default function CouncilHarnesses({ pilots, save, initial, back, conversation, workspace, busy, launch, close, versionMark, switchBladeUpdates }: Props) {
+export default function CouncilHarnesses({ pilots, save, initial, back, conversation, workspace, busy, pilotBlocker, connect, launch, close, versionMark, switchBladeUpdates }: Props) {
   const { saved } = pilots;
   const dialog = useRef<HTMLDialogElement>(null);
   const openedIn = useRef(conversation);
   const sending = useRef(false);
-  const [pending, setPending] = useState(false);
+  const [action, setAction] = useState<"run" | "connect" | null>(null);
   const [error, setError] = useState("");
   const [active, setActive] = useState(initial);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -39,7 +41,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const [appError, setAppError] = useState("");
   const [scan, setScan] = useState(0);
   const selected = saved.find((h) => h.id === active);
-  const agents = selected ? pilotsFor(selected, pilots.agents) : pilots.agents;
+  const agents = selected ? pilots.agentsFor(selected.kind) : [];
   const runner = agents.find((a) => a.id === selected?.agent);
   const preset = PRESETS.find((p) => p.id === active);
   const task = drafts[active] ?? "";
@@ -50,12 +52,14 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     : undefined;
   const app = apps.find((a) => appHarness(a).id === catalogId);
   const catalogItem = app ? appHarness(app) : cards.find((card) => card.id === catalogId);
-  const blocker = !conversation ? "Open a conversation before running a harness."
+  const chatBlocker = !conversation ? "Open a conversation before running a harness."
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
-    : busy ? "Wait for the current turn to finish before running a harness."
-    : !agents.length && selected?.kind === "builtin" ? "Add a local model to the Council or turn one on in this chat."
-    : !agents.length ? "No Council AI is ready. Check sign-in, usage and the power switches in this chat."
-    : selected ? harnessBlocker(selected, runner, workspace, adapters) : "";
+    : busy ? "Wait for the current turn to finish before running a harness." : "";
+  const needsConnection = selected?.kind !== "reference" && !!runner && !runner.member;
+  const providerBlocker = runner && selected?.kind !== "reference" ? pilotBlocker(runner) : "";
+  const blocker = chatBlocker || providerBlocker || (selected
+    ? harnessBlocker(selected, runner, workspace, adapters) : "");
+  const working = action !== null;
 
   useLayoutEffect(() => {
     const element = dialog.current!;
@@ -97,7 +101,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   }
 
   function draftPicker(item: Harness) {
-    return <PilotPicker key={item.id} agents={agents} name={item.name} value={pilotDrafts[item.id] ?? ""}
+    return <PilotPicker key={item.id} agents={pilots.agentsFor(item.kind)} name={item.name} value={pilotDrafts[item.id] ?? ""}
       choose={(agent) => setPilotDrafts({ ...pilotDrafts, [item.id]: agent })} />;
   }
 
@@ -135,7 +139,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   async function run() {
     if (sending.current || !selected || !runner || blocker || !task.trim()) return;
     sending.current = true;
-    setPending(true);
+    setAction("run");
     setError("");
     try {
       await launch(runner.id, harnessPrompt(selected, task, referenceAdapter));
@@ -144,28 +148,43 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
       setError(`Couldn’t start the harness. ${reason}`);
     } finally {
       sending.current = false;
-      setPending(false);
+      setAction(null);
     }
   }
 
-  const refresh = <button type="button" className="link" disabled={!adapters || pending}
+  async function connectPilot() {
+    if (sending.current || !runner || !needsConnection || chatBlocker) return;
+    sending.current = true;
+    setAction("connect");
+    setError("");
+    try {
+      await connect(runner);
+    } catch (reason) {
+      setError(`Couldn’t add the AI to the Council. ${reason}`);
+    } finally {
+      sending.current = false;
+      setAction(null);
+    }
+  }
+
+  const refresh = <button type="button" className="link" disabled={!adapters || working}
     onClick={() => setScan((n) => n + 1)}>{adapters ? "Refresh apps" : "Checking apps…"}</button>;
 
   return <dialog ref={dialog} className="modal council-harnesses" aria-modal="true" aria-labelledby="harness-title"
     onCancel={(event) => { event.preventDefault(); if (!sending.current) close(); }}>
     <header className="harness-row">
       <h2 id="harness-title">Harnesses</h2>
-      <button type="button" className="link harness-close" aria-label="Close harnesses" disabled={pending} onClick={close}>×</button>
+      <button type="button" className="link harness-close" aria-label="Close harnesses" disabled={working} onClick={close}>×</button>
     </header>
     <div className={saved.length ? "harness-layout" : ""}>
       {saved.length > 0 && <nav aria-label="Harnesses in Council">
         <div className="section-label">In Council</div>
-        {saved.map((h) => <button type="button" key={h.id} disabled={pending} aria-current={active === h.id}
+        {saved.map((h) => <button type="button" key={h.id} disabled={working} aria-current={active === h.id}
           onClick={() => choose(h.id)}>
           <strong>{h.name}{h.kind === "builtin" && versionMark}</strong>
-          <small>{h.agent ? pilotsFor(h, pilots.agents).find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
+          <small>{h.agent ? pilots.agentsFor(h.kind).find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
         </button>)}
-        <button type="button" disabled={pending} aria-current={!active} onClick={() => choose("")}>＋ Add harness</button>
+        <button type="button" disabled={working} aria-current={!active} onClick={() => choose("")}>＋ Add harness</button>
       </nav>}
       <section className="harness-content">
         {editing ? <>
@@ -177,7 +196,8 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             <textarea rows={6} maxLength={8000} value={instructions} onChange={(e) => setInstructions(e.target.value)}
               placeholder="Review the level layout for pacing, landmarks and difficulty spikes. Suggest three changes and a playtest for each." />
           </label>
-          <PilotPicker agents={agents} name={selected?.name} value={newPilot} choose={setNewPilot} />
+          <PilotPicker agents={pilots.agentsFor("custom")}
+            name={selected?.name} value={newPilot} choose={setNewPilot} />
           <small>Saved on this computer. Each run includes these instructions in the chat.</small>
           <div className="harness-row">
             <button type="button" className="btn ghost" onClick={() => choose(active)}>Cancel</button>
@@ -196,7 +216,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
                 <HarnessIcon id={p.id} />
                 <strong>{p.name}</strong>
                 <small>{p.description}</small>
-                {added ? <PilotPicker agents={agents} name={added.name} value={added.agent}
+                {added ? <PilotPicker agents={pilots.agentsFor(added.kind)} name={added.name} value={added.agent}
                   choose={(agent) => pilots.assign(added, agent)} /> : draftPicker(item)}
                 {added ? <button type="button" className="link" aria-label={`Manage ${p.name} in Council`}
                   onClick={() => choose(p.id)}>✓ In Council</button> :
@@ -233,9 +253,9 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
         </> : <>
           <div className="harness-row">
             <h3>{selected.name}{selected.kind === "builtin" && versionMark}</h3>
-            {selected.kind === "custom" && <button type="button" className="link" disabled={pending} onClick={editCustom}>Edit</button>}
+            {selected.kind === "custom" && <button type="button" className="link" disabled={working} onClick={editCustom}>Edit</button>}
             {selected.kind === "builtin" ? <span className="harness-included">Free · Built in</span> :
-              <button type="button" className="link" disabled={pending} onClick={() => setRemoving(true)}>Remove</button>}
+              <button type="button" className="link" disabled={working} onClick={() => setRemoving(true)}>Remove</button>}
           </div>
           {selected.kind === "builtin" && switchBladeUpdates}
           {removing ? <>
@@ -246,7 +266,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div>
           </> : <>
             {selected.kind === "builtin" ? <p>
-              Give a local AI short coding, reasoning or writing guidance. Supported calculations run directly.
+              Give the selected AI short coding, reasoning or writing guidance. Supported calculations run directly.
               SwitchBlade installs and updates with Consilium. This run works even when automatic use is off.
             </p> : selected.kind === "custom" ? <details>
               <summary>Saved instructions</summary><p>{selected.instructions}</p>
@@ -255,10 +275,12 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div> : selected.kind === "reference" ? <p>
               Run the {selected.name} Red Team AI workflow with your chosen pilot within this chat’s permissions.
             </p> : preset && <p>{preset.description}</p>}
-            <PilotPicker agents={agents} name={selected.name} disabled={pending} value={selected.agent}
+            <PilotPicker agents={agents} name={selected.name} disabled={working} value={selected.agent}
               choose={(agent) => { pilots.assign(selected, agent); setError(""); }} />
+            {needsConnection && <button type="button" className="btn ghost" disabled={working || !!chatBlocker}
+              onClick={() => void connectPilot()}>{action === "connect" ? "Adding…" : `Add ${runner.name} to Council`}</button>}
             <label>Task
-              <textarea rows={4} maxLength={12000} disabled={pending} value={task}
+              <textarea rows={4} maxLength={12000} disabled={working} value={task}
                 placeholder={selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}
                 onChange={(e) => { setDrafts({ ...drafts, [active]: e.target.value }); setError(""); }} />
             </label>
@@ -267,8 +289,8 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
                 "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.</small>}
             <div className="harness-row">
               <small>{runner && `Assigned to ${runner.name}`}</small>
-              <button type="button" className="btn primary" disabled={pending || !runner || !task.trim() || !!blocker}
-                onClick={() => void run()}>{pending ? "Starting…" : "Run harness"}</button>
+              <button type="button" className="btn primary" disabled={working || !runner || !task.trim() || !!blocker}
+                onClick={() => void run()}>{action === "run" ? "Starting…" : "Run harness"}</button>
             </div>
           </>}
         </>}

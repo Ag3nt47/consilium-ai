@@ -9,13 +9,14 @@ import { references } from "./council-harnesses";
 import { CatalogPilot, type PilotMenu } from "./PilotPicker";
 
 /** Red Team AI harnesses can connect to configured local models and Council pilots. */
-export function RedTeamSection({ agents, archives, recover, move, pilots, openHarness, conversation, onChanged, onError, transferFor }: {
+export function RedTeamSection({ agents, archives, recover, move, pilots, openHarness, openDefensiveReview, conversation, onChanged, onError, transferFor }: {
   agents: AgentInfo[];
   archives: ArchiveCard[];
   recover: Recovery;
   move: (model: string, after: () => void) => Promise<void>;
   pilots?: PilotMenu;
   openHarness?: (id: string) => void;
+  openDefensiveReview: () => void;
   conversation: string | null;
   onChanged: () => Promise<void>;
   onError: (error: string) => void;
@@ -45,16 +46,17 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
   return <CouncilSection kind="red-team" label="Red Team AI" count={live.length + readyLocals}>
     {!live.length && !stored.length && !locals.length &&
       <p className="muted small">No private Red Team models or local AIs configured on this computer.</p>}
-    {locals.length > 0 && <div className="red-team-actions">
-      <button type="button" className="link" onClick={() => localHeading.current?.scrollIntoView({ block: "start" })}>
+    <div className="red-team-actions">
+      <button type="button" className="link" aria-haspopup="dialog" onClick={openDefensiveReview}>Defensive Review</button>
+      {locals.length > 0 && <button type="button" className="link" onClick={() => localHeading.current?.scrollIntoView({ block: "start" })}>
         Local AIs ({locals.length})
-      </button>
-    </div>}
+      </button>}
+    </div>
     <div className="red-team-list">
       <ol aria-label="Harnesses">
         {references.map((card, index) => {
           const saved = pilots?.saved.find((h) => h.id === card.id);
-          const pilot = saved?.agent ? pilots?.agents.find((a) => a.id === saved.agent) : undefined;
+          const pilot = saved?.agent ? pilots?.agentsFor(card.kind).find((a) => a.id === saved.agent) : undefined;
           const pilotState = pilot?.local_power === "off" ? " · Off" : pilot?.local_power === "starting" ? " · Starting…" : "";
           return <li className="model-storage-card red-team-harness" key={card.id}>
             <strong className="red-team-name">

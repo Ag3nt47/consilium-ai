@@ -530,9 +530,6 @@ impl Engine {
     /// another turn or wake a standby AI, neither of which honours the selected runner.
     pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
         let prompt = prompt.trim();
-        if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
-            return Err("Choose a local AI for SwitchBlade.".into());
-        }
         if prompt.is_empty() {
             return Err("Give the harness a task to run.".into());
         }
@@ -4268,7 +4265,9 @@ checking what it would remove (list the folder first), so everything else still 
             // An exact answer uses the same admission and durable commit leases as a
             // model response. No project scan, server probe or extra inference is needed.
             let mut super_hint = String::new();
-            if local && !reviewing && answer == 1 && !cancel.is_cancelled() {
+            // Cloud pilots can request the router explicitly in a harness turn.
+            // The router ignores implicit requests during harness turns.
+            if (local || workload_host.harness_turn) && !reviewing && answer == 1 && !cancel.is_cancelled() {
                 if let Some(assist) = events.last().and_then(|e| {
                     crate::super_harness::prepare(e, agent.id, settings.super_harness, workload_host.harness_turn)
                 }) {
@@ -5418,7 +5417,32 @@ mod tests {
         assert_eq!(crate::super_harness::prepare(&event, "smalld", false, true).unwrap().answer.as_deref(), Some("5"));
         event.sender = "other".into();
         assert!(crate::super_harness::prepare(&event, "smalld", true, false).is_none());
-        assert!(Arc::new(engine).run_council_harness(&conv, "gpt", "/switchblade hello").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_cloud_switchblade_can_answer_without_calling_the_provider() {
+        let dir = std::env::temp_dir().join(format!("consilium-cloud-switchblade-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Explicit SwitchBlade").unwrap().id;
+        engine.config.set_super_harness(false).unwrap();
+        let (base_url, sent) = scripted_local_model(vec![]).await;
+        let agent = crate::customai::test_agent(crate::customai::CustomAi {
+            id: "cloud-switchblade-test".into(), name: "Cloud test".into(), base_url, model: "test".into(),
+            local: false, host: None, launcher: None,
+        });
+        assert!(!agents::is_local(agent));
+        let targets = vec![agent.id.to_owned()];
+        let event = engine.store.append(&conv, "human", "message", targets.clone(),
+            &format!("@{} /switchblade 2 + 3", agent.id)).unwrap();
+        let mut pending = Pending::new(&conv, targets, 1);
+        pending.harness_agent = Some(agent.id.to_owned());
+        let host = RealHost::new(&engine, &pending);
+        let reply = tokio::time::timeout(Duration::from_secs(30),
+            council::Host::ask(&host, agent, 1, 1, vec![event], CancellationToken::new()))
+            .await.expect("the router answers").unwrap().reply.unwrap();
+        assert_eq!(reply.text, "5");
+        assert!(sent.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

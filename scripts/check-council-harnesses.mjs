@@ -61,6 +61,10 @@ try {
   assert.equal(await source.locator("input").inputValue(), "");
   assert.deepEqual(releaseChecks, []);
   await button("Cancel", source).click();
+  await choose(pilot("SwitchBlade"), "gpt");
+  await dialog.getByLabel("Task", { exact: true }).fill("2 + 3");
+  assert.ok(await button("Run harness", dialog).isEnabled());
+  await choose(pilot("SwitchBlade"), "");
   await button("Close harnesses", dialog).click();
   await page.locator(".harness-list-toggle").click();
   await button("Add an AI, device or harness").click();
@@ -201,6 +205,41 @@ try {
   await checkPilot(pilot("Game Development"), "qwen", true);
   await dialog.getByLabel("Task", { exact: true }).fill("Check the landing.");
   assert.ok(await button("Run harness", dialog).isDisabled());
+
+  await open("local");
+  await button("Add an AI, device or harness").click();
+  await button(/^Add an AI /).click();
+  const roster = page.getByRole("dialog", { name: "Add an AI" });
+  const claude = roster.locator(".member-row").filter({ has: page.getByText("Claude", { exact: true }) });
+  page.once("dialog", (confirm) => confirm.accept());
+  await button("remove", claude).click();
+  await claude.waitFor({ state: "hidden" });
+  await button("Done", roster).click();
+  await page.locator(".red-team-toggle").click();
+  await button("Defensive Review", redTeam).click();
+  await choose(pilot("Defensive Review"), "claude");
+  const task = "Review the supplied access-control report.";
+  await dialog.getByLabel("Task", { exact: true }).fill(task);
+  const connect = button("Add Claude to Council", dialog);
+  const run = button("Run harness", dialog);
+  assert.ok(await run.isDisabled());
+  let consent;
+  page.once("dialog", async (confirm) => {
+    consent = confirm.message();
+    await confirm.dismiss();
+  });
+  await connect.click();
+  assert.match(consent, /conversation so far.*Anthropic/);
+  assert.ok(await connect.isVisible());
+  assert.ok(await run.isDisabled());
+  page.once("dialog", (confirm) => confirm.accept());
+  await connect.click();
+  await connect.waitFor({ state: "hidden" });
+  assert.ok(await run.isEnabled());
+  assert.equal(await page.locator(".main").getByText(task, { exact: true }).count(), 0);
+  await run.click();
+  await page.getByText(/Run the Defensive Review harness/).first().waitFor();
+  assert.match(await page.locator(".main").innerText(), /@claude Run the Defensive Review harness/);
   assert.deepEqual(errors, []);
   console.log("Council harness browser checks passed.");
 } finally {
