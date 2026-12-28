@@ -757,6 +757,15 @@ export interface WifiStatus {
   link_mbps?: number | null;
   ethernet?: { connected: boolean; link_mbps?: number | null } | null;
   recovery_detail?: string;
+  ethernet_recovery_detail?: string;
+}
+
+export interface EthernetRecoveryStatus {
+  supported: boolean;
+  installed: boolean;
+  needs_cleanup: boolean;
+  detail: string;
+  adapters?: { id: string; label: string }[];
 }
 
 /** Authenticated capacity report from one linked computer. */
@@ -964,6 +973,9 @@ export type PeerTestReport = {
   summary: string;
 };
 
+export type BackupWifiProfile = { interface_id: string; name: string };
+export type BackupWifiOption = { profile: BackupWifiProfile; adapter: string };
+
 export type LinkStatus = {
   enabled: boolean;
   node_id: string;
@@ -1116,6 +1128,9 @@ const appApi = {
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */
   linkDiscoverLan: (includeLegacy = true) => invoke<string[]>("link_discover_lan", { includeLegacy }),
   linkStatus: () => invoke<LinkStatus>("link_status"),
+  linkBackupWifi: () => invoke<BackupWifiProfile | null>("link_backup_wifi"),
+  linkBackupWifiProfiles: () => invoke<BackupWifiOption[]>("link_backup_wifi_profiles"),
+  linkSetBackupWifi: (profile: BackupWifiProfile | null) => invoke<void>("link_set_backup_wifi", { profile }),
   conversationSyncStatus: () => invoke<Record<string, ConversationSyncStatus>>("get_conversation_sync_status"),
   bluetoothStatus: () => invoke<BluetoothStatus>("bluetooth_status"),
   bluetoothSetEnabled: (enabled: boolean) => invoke<BluetoothStatus>("bluetooth_set_enabled", { enabled }),
@@ -1466,6 +1481,9 @@ const appApi = {
   requestProcessPolicy: (nodeId: string | null, action: PolicyAction, subject: PolicySubject) => invoke<ProcessPolicyResult>("request_process_policy", { nodeId, action, subject }),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
+  ethernetRecoveryStatus: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_status"),
+  ethernetRecoveryInstall: (adapterId: string) => invoke<EthernetRecoveryStatus>("ethernet_recovery_install", { adapterId }),
+  ethernetRecoveryRemove: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_remove"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),

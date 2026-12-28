@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "model-archive", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "model-archive", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, crate::ethernet_helper::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -459,6 +459,9 @@ pub fn main(args: Vec<String>) -> i32 {
     }
     if args.first().is_some_and(|a| a == crate::watchdog_sleep::WORKER_ARG) {
         return if args.len() == 1 { crate::watchdog_sleep::run() } else { 2 };
+    }
+    if args.first().is_some_and(|a| a == crate::ethernet_helper::WORKER_ARG) {
+        return if args.len() == 1 { crate::ethernet_helper::worker() } else { 2 };
     }
     #[cfg(windows)]
     attach_console();

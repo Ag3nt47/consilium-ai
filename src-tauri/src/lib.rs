@@ -39,6 +39,7 @@ mod crash_guardian;
 mod draft;
 mod engine;
 mod environment_audit;
+mod ethernet_helper;
 mod follow;
 mod link;
 mod lan_notes;
@@ -101,6 +102,8 @@ mod process_control_native;
 mod process_policy;
 mod pressure;
 mod wifi;
+#[cfg(windows)]
+mod windows_job;
 #[cfg(windows)]
 mod profile_instance;
 #[cfg(not(windows))]
@@ -3109,6 +3112,29 @@ async fn wifi_status() -> Result<wifi::WifiStatus, String> {
     tokio::task::spawn_blocking(wifi::sample).await.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn ethernet_recovery_status() -> Result<ethernet_helper::Status, String> {
+    tokio::task::spawn_blocking(ethernet_helper::status).await.map_err(|e| e.to_string())
+}
+
+/// Opens Windows' visible UAC prompt only after the person presses the Ethernet permission button.
+#[tauri::command]
+async fn ethernet_recovery_install(window: tauri::WebviewWindow, adapter_id: String) -> Result<ethernet_helper::Status, String> {
+    if window.label() != "main" {
+        return Err("Open Ethernet recovery permission in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(move || ethernet_helper::install(&adapter_id)).await.map_err(|e| e.to_string())?
+}
+
+/// Removes the fixed helper task and protected helper copy through the same visible UAC path.
+#[tauri::command]
+async fn ethernet_recovery_remove(window: tauri::WebviewWindow) -> Result<ethernet_helper::Status, String> {
+    if window.label() != "main" {
+        return Err("Remove Ethernet recovery permission in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(ethernet_helper::remove).await.map_err(|e| e.to_string())?
+}
+
 /// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
 /// returning a base64 data URL. Offline, today's request falls back to the newest cached image;
 /// older days have no reliable offline match, so they report nothing instead of a wrong picture.
@@ -3163,6 +3189,44 @@ fn the_link() -> Result<&'static link::Link, String> {
 #[tauri::command]
 async fn link_status() -> Result<link::LinkStatus, String> {
     Ok(the_link()?.status())
+}
+
+#[tauri::command]
+async fn link_backup_wifi(
+    window: tauri::WebviewWindow,
+) -> Result<Option<wifi::BackupWifiProfile>, String> {
+    if window.label() != "main" {
+        return Err("Open the backup Wi-Fi settings in the main Consilium window.".into());
+    }
+    Ok(the_link()?.backup_wifi())
+}
+
+#[tauri::command]
+async fn link_backup_wifi_profiles(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<wifi::BackupWifiOption>, String> {
+    if window.label() != "main" {
+        return Err("Open the backup Wi-Fi settings in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(wifi::backup_wifi_profiles).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn link_set_backup_wifi(
+    window: tauri::WebviewWindow,
+    profile: Option<wifi::BackupWifiProfile>,
+) -> Result<(), String> {
+    if window.label() != "main" || !cfg!(windows) {
+        return Err("Set the backup Wi-Fi profile in the main Consilium window on Windows.".into());
+    }
+    if let Some(candidate) = &profile {
+        let options = tokio::task::spawn_blocking(wifi::backup_wifi_profiles)
+            .await.map_err(|error| error.to_string())??;
+        if !options.into_iter().any(|option| option.profile == *candidate) {
+            return Err("This backup Wi-Fi profile is no longer saved on the selected adapter.".into());
+        }
+    }
+    the_link()?.set_backup_wifi(profile)
 }
 
 #[tauri::command]
@@ -3960,6 +4024,9 @@ pub fn run() {
             request_process_stop,
             request_process_policy,
             wifi_status,
+            ethernet_recovery_status,
+            ethernet_recovery_install,
+            ethernet_recovery_remove,
             messaging_status,
             signal_relay_status,
             messaging_config,
@@ -4092,6 +4159,9 @@ pub fn run() {
             open_app,
             get_daily_wallpaper,
             link_status,
+            link_backup_wifi,
+            link_backup_wifi_profiles,
+            link_set_backup_wifi,
             get_conversation_sync_status,
             bluetooth_status,
             bluetooth_set_enabled,

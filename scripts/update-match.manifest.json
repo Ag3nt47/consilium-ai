@@ -15,6 +15,11 @@
   },
   "pendingPorts": {
     "frontend": {
+      "src/link.tsx": {
+        "maxMatches": 2,
+        "task": "#5083",
+        "reason": "Windows needs an explicit saved WLAN profile picker. Other platforms use their native auto-join policy."
+      },
       "src/App.tsx": {
         "maxMatches": 3,
         "task": "#2469",
@@ -22,6 +27,21 @@
       }
     },
     "backend": {
+      "src-tauri/src/lib.rs": {
+        "maxChecks": 45,
+        "task": "#5083",
+        "reason": "Windows exposes saved WLAN profile selection and uses a native job to stop Ethernet recovery workers."
+      },
+      "src-tauri/src/link.rs": {
+        "maxChecks": 19,
+        "task": "#5083",
+        "reason": "Windows supervises saved WLAN fallback and authenticated failback to an enrolled Ethernet adapter. Other platforms keep their native link management."
+      },
+      "src-tauri/src/wifi.rs": {
+        "maxChecks": 19,
+        "task": "#5083",
+        "reason": "Windows exposes saved WLAN profiles and reads physical interface identities for enrolled Ethernet failback."
+      },
       "src-tauri/src/computer_control.rs": {
         "maxChecks": 10,
         "task": "#2469",
@@ -31,6 +51,16 @@
         "maxChecks": 6,
         "task": "https://github.com/Ag3nt47/consilium-ai/pull/574",
         "reason": "Optional module renderers require a native subframe navigation guard. Windows has the WebView2 guard; macOS and Linux withhold renderer documents and file bytes pending equivalent isolation. Built-in previews remain available."
+      },
+      "src-tauri/src/ethernet_helper.rs": {
+        "maxChecks": 44,
+        "task": "#5159",
+        "reason": "Windows protects the enrolled adapter identity and the enable-only Scheduled Task through one-time authorization."
+      },
+      "src-tauri/src/wifi/ethernet.rs": {
+        "maxChecks": 25,
+        "task": "#5159",
+        "reason": "Windows ties recovery and failback to one physical adapter GUID. macOS uses native service authorization. Linux reports carrier pending a bounded NetworkManager and polkit implementation."
       }
     }
   },
@@ -84,6 +114,7 @@
       "src-tauri/src/claude_resets.rs": 1,
       "src-tauri/src/cleanup_report.rs": 4,
       "src-tauri/src/cli.rs": 16,
+      "src-tauri/src/ethernet_helper.rs": 29,
       "src-tauri/src/command_outcomes.rs": 1,
       "src-tauri/src/computer_control.rs": 3,
       "src-tauri/src/follow.rs": 28,
@@ -156,6 +187,7 @@
       "src-tauri/src/claude_resets.rs": "Platform subprocess handling.",
       "src-tauri/src/cleanup_report.rs": "All platforms read the same cleanup report. Windows checks reparse points and accepts drive letters. Unix opens without following links or blocking on special files.",
       "src-tauri/src/cli.rs": "OS shell quoting, terminal path handling, and native update-helper dispatch.",
+      "src-tauri/src/ethernet_helper.rs": "Windows one-time UAC authorization installs a fixed, enable-only Scheduled Task; macOS keeps its native network-service authorization boundary and Linux activation remains tracked in #5159.",
       "src-tauri/src/command_outcomes.rs": "Command outcome tests select a harmless command for the local shell.",
       "src-tauri/src/computer_control.rs": "Human-approved window control via macOS Accessibility and Windows UI Automation; Linux returns an unavailable result while #2469 remains pending.",
       "src-tauri/src/follow.rs": "Peer build matching: macOS release check, Windows installer download, Linux source build.",
@@ -209,7 +241,7 @@
       "src-tauri/src/watchdog_sleep.rs": "OS sleep inhibition (caffeinate, SetThreadExecutionState, systemd-inhibit).",
       "src-tauri/src/wifi.rs": "OS Wi-Fi RSSI and enable-only radio recovery adapters for CoreWLAN macOS, Native WLAN Windows, and NetworkManager Linux (#4447).",
       "src-tauri/src/wifi/linux_radio.rs": "Linux NetworkManager adapter; pure radio-state policy tests compile on every platform (#4447).",
-      "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux.",
+      "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux; enable-only recovery on Windows and macOS while the Linux authorization port remains tracked in #5159.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
     }

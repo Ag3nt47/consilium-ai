@@ -12,7 +12,7 @@
 //! probe of each kind runs at a time, and results are cached by
 //! cost: a few seconds for cheap probes, a minute for `system_profiler`, which takes seconds.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,45 @@ mod ethernet;
 mod windows_radio;
 #[cfg(any(target_os = "linux", test))]
 mod linux_radio;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct BackupWifiProfile {
+    pub interface_id: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BackupWifiOption {
+    pub profile: BackupWifiProfile,
+    pub adapter: String,
+}
+
+pub(crate) fn backup_wifi_profiles() -> Result<Vec<BackupWifiOption>, String> {
+    #[cfg(windows)]
+    return windows_radio::profiles();
+    #[cfg(not(windows))]
+    Err("The saved Wi-Fi profile picker is available on Windows.".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn wired_connected() -> Option<bool> {
+    ethernet::probe().map(|status| status.connected)
+}
+
+#[cfg(windows)]
+pub(crate) fn join_backup_wifi(
+    profile: &BackupWifiProfile,
+    authorized: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let outcome = windows_radio::join(profile, authorized);
+    if !authorized.is_cancelled() {
+        *RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()) = outcome.as_ref().err().cloned();
+        if matches!(outcome, Ok(true)) {
+            *WIFI_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    outcome
+}
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 pub struct EthernetStatus {
@@ -43,14 +82,16 @@ pub struct WifiStatus {
     pub ethernet: Option<EthernetStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ethernet_recovery_detail: Option<String>,
 }
 
 impl WifiStatus {
     fn off() -> Self {
-        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None, recovery_detail: None }
+        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None }
     }
     fn from_dbm(dbm: i32, link_mbps: Option<f64>) -> Self {
-        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None, recovery_detail: None }
+        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None }
     }
 }
 
@@ -85,6 +126,7 @@ type Cached<T> = Option<(Instant, Duration, T)>;
 static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
 static WIFI_PROBING: Mutex<()> = Mutex::new(());
 static RECOVERY_DETAIL: Mutex<Option<String>> = Mutex::new(None);
+static ETHERNET_RECOVERY_DETAIL: Mutex<Option<String>> = Mutex::new(None);
 static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
 static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
 
@@ -105,6 +147,7 @@ pub fn sample() -> WifiStatus {
     if !status.connected {
         status.recovery_detail = RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()).clone();
     }
+    status.ethernet_recovery_detail = ETHERNET_RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()).clone();
     status
 }
 
@@ -130,6 +173,33 @@ pub(crate) fn recover_radio_power(
         }
     }
     outcome
+}
+
+/// Enable one administratively disabled physical Ethernet service while a saved peer is offline.
+/// Platform adapters never request elevation themselves: Windows returns access denied and macOS
+/// reports the one-time administrator setup requirement unless Consilium is already authorized.
+/// A successful setter is always followed by an OS readback before the route dialler is woken.
+pub(crate) fn recover_ethernet_power(
+    authorized: tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let outcome = ethernet::recover(&authorized);
+    if !authorized.is_cancelled() {
+        *ETHERNET_RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()) = outcome.as_ref().err().cloned();
+        if matches!(outcome, Ok(true)) {
+            *ETHERNET_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+    outcome
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_ethernet_adapters() -> Result<Vec<crate::ethernet_helper::Adapter>, String> {
+    ethernet::windows_adapters()
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_failback_adapters(enrolled: uuid::Uuid) -> Option<Vec<uuid::Uuid>> {
+    ethernet::windows_failback_adapters(enrolled)
 }
 
 /// Turns on the default macOS Wi-Fi interface through Apple's public CoreWLAN
@@ -337,7 +407,7 @@ fn parse_netsh(text: &str) -> Option<WifiStatus> {
     let percent = percent.min(100);
     // Inverse of the quality mapping, so the tooltip can still show an approximate dBm.
     let dbm = i32::from(percent) / 2 - 100;
-    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None, recovery_detail: None })
+    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None })
 }
 
 /// `/proc/net/wireless`: `wlan0: 0000   54.  -56.  -256 ...` (level in dBm on modern drivers).
@@ -506,6 +576,7 @@ mod tests {
         let wifi_only = serde_json::to_value(&status).unwrap();
         assert_eq!(wifi_only["ethernet"], serde_json::Value::Null);
         status.ethernet = Some(EthernetStatus { connected: false, link_mbps: None });
+        status.ethernet_recovery_detail = Some("one-time permission required".into());
         let disconnected = serde_json::to_value(&status).unwrap();
         assert_eq!(
             disconnected["ethernet"],
@@ -513,6 +584,7 @@ mod tests {
         );
         assert_eq!(disconnected["connected"], wifi_only["connected"]);
         assert_eq!(disconnected["percent"], wifi_only["percent"]);
+        assert_eq!(disconnected["ethernet_recovery_detail"], "one-time permission required");
     }
 
     #[cfg(unix)]

@@ -2264,15 +2264,71 @@ function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   );
 }
 
-function EthernetDetail({ ethernet }: { ethernet: WifiStatus["ethernet"] }) {
-  if (!ethernet) return <p className="muted small">Ethernet status isn’t available on this computer.</p>;
-  if (!ethernet.connected) return <p className="muted small">Ethernet isn’t connected.</p>;
+function EthernetRecoveryControl() {
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.ethernetRecoveryStatus>> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [adapterId, setAdapterId] = useState("");
+
+  useEffect(() => {
+    let mounted = true;
+    void api.ethernetRecoveryStatus()
+      .then((next) => { if (mounted) setStatus(next); })
+      .catch(() => { /* Older backends do not expose the helper. */ });
+    return () => { mounted = false; };
+  }, []);
+
+  if (!status?.supported) return null;
+  const adapters = status.adapters ?? [];
+  const canRemove = status.installed || status.needs_cleanup;
+  const canInstall = adapters.some((adapter) => adapter.id === adapterId);
+  const change = async () => {
+    if (!canRemove && !canInstall) return;
+    setBusy(true);
+    setError("");
+    try {
+      setStatus(canRemove
+        ? await api.ethernetRecoveryRemove()
+        : await api.ethernetRecoveryInstall(adapterId));
+    } catch (reason) {
+      setError(String(reason));
+      await api.ethernetRecoveryStatus().then(setStatus, () => {});
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="pc-detail-action">
+      <p className="muted small" role="status">{error || status.detail}</p>
+      {!canRemove && adapters.length > 0 && (
+        <label>
+          Ethernet adapter
+          <select value={adapterId} onChange={(event) => setAdapterId(event.currentTarget.value)} disabled={busy}>
+            <option value="">Choose an adapter</option>
+            {adapters.map((adapter) => <option key={adapter.id} value={adapter.id}>{adapter.label}</option>)}
+          </select>
+        </label>
+      )}
+      <button type="button" className="secondary" disabled={busy || (!canRemove && !canInstall)} onClick={() => void change()}>
+        {busy ? "Waiting for Windows…" : status.installed ? "Remove automatic recovery" : status.needs_cleanup ? "Clean up incomplete recovery" : "Allow automatic recovery once"}
+      </button>
+      {!canRemove && canInstall && <p className="muted small">Windows asks for administrator permission to enable the selected adapter automatically.</p>}
+    </div>
+  );
+}
+
+function EthernetDetail({ ethernet, recoveryDetail }: { ethernet: WifiStatus["ethernet"]; recoveryDetail?: string }) {
+  if (!ethernet) return <><p className="muted small">Ethernet status isn’t available on this computer.</p><EthernetRecoveryControl /></>;
+  if (!ethernet.connected) return <><p className="muted small">{recoveryDetail || "Ethernet isn’t connected."}</p><EthernetRecoveryControl /></>;
   const rate = ethernet.link_mbps;
   return (
-    <dl className="pc-detail-grid">
-      <dt>Status</dt><dd>Connected</dd>
-      <dt>Link rate</dt><dd>{typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? `${Math.round(rate)} Mbps` : "not reported"}</dd>
-    </dl>
+    <>
+      <dl className="pc-detail-grid">
+        <dt>Status</dt><dd>Connected</dd>
+        <dt>Link rate</dt><dd>{typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? `${Math.round(rate)} Mbps` : "not reported"}</dd>
+      </dl>
+      <EthernetRecoveryControl />
+    </>
   );
 }
 
@@ -2419,7 +2475,7 @@ function SystemStatusBox({ pressure, wifi, names, linkStatus }: { pressure: Syst
       <div className="section-label">Wi-Fi</div>
       <WifiDetail wifi={wifi} />
       <div className="section-label">Ethernet</div>
-      <EthernetDetail ethernet={wifi?.ethernet} />
+      <EthernetDetail ethernet={wifi?.ethernet} recoveryDetail={wifi?.ethernet_recovery_detail} />
       {pressure && (
         <>
           <div className="section-label">How Consilium is adapting</div>

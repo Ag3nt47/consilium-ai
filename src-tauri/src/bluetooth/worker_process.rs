@@ -1,52 +1,8 @@
 //! Hidden workers receive their first request only after joining an owned job.
+use crate::windows_job::Job;
 use std::io;
-use std::mem::size_of;
-use std::os::windows::{io::AsRawHandle, process::CommandExt};
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
-
-pub(super) struct Job(usize);
-impl Job {
-    pub(super) fn assign(child: &Child) -> io::Result<Self> {
-        // SAFETY: the unnamed job is private and uses the SDK type layouts.
-        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = Self(raw as usize);
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: limits is the structure selected by this information class.
-        if unsafe {
-            SetInformationJobObject(
-                raw,
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both handles remain owned for this call.
-        if unsafe { AssignProcessToJobObject(raw, child.as_raw_handle() as HANDLE) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(job)
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        // SAFETY: this is the only owner of the job handle.
-        unsafe { CloseHandle(self.0 as HANDLE); }
-    }
-}
 
 pub(super) struct OwnedChild {
     pub(super) child: Child,

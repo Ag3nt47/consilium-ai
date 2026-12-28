@@ -1,5 +1,5 @@
-//! Windows WLAN API power recovery. Interface/PHY state and setters are native Win32
-//! calls, so the localized netsh signal probe is never used to decide radio power.
+//! Windows WLAN radio recovery and association with an opted-in saved profile.
+use super::{BackupWifiOption, BackupWifiProfile};
 use std::{
     ffi::c_void,
     mem::{offset_of, size_of, MaybeUninit},
@@ -10,10 +10,16 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WiFi::{
-    dot11_radio_state_off, dot11_radio_state_on, wlan_intf_opcode_radio_state, WlanCloseHandle,
-    WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WlanSetInterface,
-    WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WLAN_PHY_RADIO_STATE, WLAN_RADIO_STATE,
+    dot11_BSS_type_infrastructure, dot11_radio_state_off, dot11_radio_state_on,
+    wlan_connection_mode_profile, wlan_interface_state_connected,
+    wlan_interface_state_disconnected, wlan_intf_opcode_radio_state, WlanCloseHandle, WlanConnect,
+    WlanEnumInterfaces, WlanFreeMemory, WlanGetProfileList, WlanOpenHandle, WlanQueryInterface,
+    WlanSetInterface, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST,
+    WLAN_INTERFACE_STATE, WLAN_PHY_RADIO_STATE, WLAN_PROFILE_INFO, WLAN_PROFILE_INFO_LIST,
+    WLAN_RADIO_STATE,
 };
+
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 struct Handle(HANDLE);
 
@@ -62,7 +68,7 @@ impl Handle {
         Ok(Self(handle))
     }
 
-    fn interfaces(&self) -> Result<Vec<GUID>, String> {
+    fn interfaces(&self) -> Result<Vec<WLAN_INTERFACE_INFO>, String> {
         let mut output = MaybeUninit::<*mut WLAN_INTERFACE_INFO_LIST>::uninit();
         // SAFETY: the valid output storage receives the uniquely owned list on success.
         result(
@@ -93,7 +99,56 @@ impl Handle {
                 .cast::<WLAN_INTERFACE_INFO>()
         };
         let records = unsafe { std::slice::from_raw_parts(first, count) };
-        Ok(records.iter().map(|record| record.InterfaceGuid).collect())
+        Ok(records.to_vec())
+    }
+
+    fn profiles(&self, interface: &GUID) -> Result<Vec<String>, String> {
+        let mut output = ptr::null_mut::<WLAN_PROFILE_INFO_LIST>();
+        // SAFETY: the handle is live and output receives an owned list on success.
+        result(
+            unsafe { WlanGetProfileList(self.0, interface, ptr::null(), &mut output) },
+            "List saved Wi-Fi profiles",
+        )?;
+        let list = Buffer(NonNull::new(output).ok_or("Windows returned no Wi-Fi profile list.")?);
+        // SAFETY: the count is the documented first field of this variable-length structure.
+        let count = unsafe { list.0.cast::<u32>().as_ptr().read() } as usize;
+        if count > 2_048 {
+            return Err("Windows reported an invalid Wi-Fi profile count.".into());
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: WlanGetProfileList returned count initialized records after the header.
+        let records = unsafe {
+            let first = list
+                .0
+                .cast::<u8>()
+                .as_ptr()
+                .add(offset_of!(WLAN_PROFILE_INFO_LIST, ProfileInfo))
+                .cast::<WLAN_PROFILE_INFO>();
+            std::slice::from_raw_parts(first, count)
+        };
+        Ok(records
+            .iter()
+            .filter_map(|record| wide_name(&record.strProfileName))
+            .collect())
+    }
+
+    fn connect_profile(&self, interface: &GUID, profile: &str) -> Result<(), String> {
+        let name: Vec<u16> = profile.encode_utf16().chain(std::iter::once(0)).collect();
+        let request = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_profile,
+            strProfile: name.as_ptr(),
+            pDot11Ssid: ptr::null_mut(),
+            pDesiredBssidList: ptr::null_mut(),
+            dot11BssType: dot11_BSS_type_infrastructure,
+            dwFlags: 0,
+        };
+        // SAFETY: request and its terminated profile name remain live for the call.
+        result(
+            unsafe { WlanConnect(self.0, interface, &request, ptr::null()) },
+            "Join the saved Wi-Fi profile",
+        )
     }
 
     fn states(&self, interface: &GUID) -> Result<Vec<WLAN_PHY_RADIO_STATE>, String> {
@@ -227,7 +282,7 @@ fn recover_with(
         if authorized.is_cancelled() {
             return Err(cancelled());
         }
-        pause(Duration::from_millis(250));
+        pause(POLL_INTERVAL);
         if authorized.is_cancelled() {
             return Err(cancelled());
         }
@@ -247,10 +302,11 @@ pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
     }
     let handle = Handle::open()?;
     let mut states = Vec::new();
-    for interface in handle.interfaces()? {
+    for info in handle.interfaces()? {
         if authorized.is_cancelled() {
             return Err("Automatic Wi-Fi recovery was cancelled.".into());
         }
+        let interface = info.InterfaceGuid;
         states.extend(
             handle
                 .states(&interface)?
@@ -264,6 +320,129 @@ pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
         |interface| handle.states(interface),
         |interface, state| handle.enable(interface, state),
         std::thread::sleep,
+    )
+}
+
+fn interface_id(guid: &GUID) -> String {
+    format!(
+        "{:08x}{:04x}{:04x}{:016x}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        u64::from_be_bytes(guid.data4)
+    )
+}
+
+fn wide_name(value: &[u16]) -> Option<String> {
+    let end = value.iter().position(|unit| *unit == 0)?;
+    String::from_utf16(&value[..end])
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
+pub(super) fn profiles() -> Result<Vec<BackupWifiOption>, String> {
+    let handle = Handle::open()?;
+    let mut options = Vec::new();
+    for info in handle.interfaces()? {
+        let interface = interface_id(&info.InterfaceGuid);
+        let adapter = wide_name(&info.strInterfaceDescription).unwrap_or_else(|| interface.clone());
+        for name in handle.profiles(&info.InterfaceGuid)? {
+            options.push(BackupWifiOption {
+                profile: BackupWifiProfile {
+                    interface_id: interface.clone(),
+                    name,
+                },
+                adapter: adapter.clone(),
+            });
+        }
+    }
+    Ok(options)
+}
+
+/// Use WLAN's association state to decide when to redial. PeerLink still authenticates
+/// the remote computer before publishing any working route.
+pub(super) fn join(
+    profile: &BackupWifiProfile,
+    authorized: &CancellationToken,
+) -> Result<bool, String> {
+    check_authorized(authorized)?;
+    let handle = Handle::open()?;
+    let interfaces = handle.interfaces()?;
+    if interfaces
+        .iter()
+        .any(|info| info.isState == wlan_interface_state_connected)
+    {
+        return Ok(false);
+    }
+    let selected = interfaces
+        .iter()
+        .find(|info| interface_id(&info.InterfaceGuid) == profile.interface_id)
+        .ok_or("The selected backup Wi-Fi adapter is unavailable.")?;
+    let interface = selected.InterfaceGuid;
+    if !handle.profiles(&interface)?.contains(&profile.name) {
+        return Err("Choose a backup Wi-Fi profile that is still saved in Windows.".into());
+    }
+    let initial = handle
+        .states(&interface)?
+        .into_iter()
+        .map(|state| (interface, state))
+        .collect();
+    recover_with(
+        authorized,
+        initial,
+        |id| handle.states(id),
+        |id, state| handle.enable(id, state),
+        std::thread::sleep,
+    )?;
+    connect_if_disconnected(
+        authorized,
+        || {
+            let interfaces = handle.interfaces()?;
+            let selected = interfaces
+                .iter()
+                .find(|info| interface_id(&info.InterfaceGuid) == profile.interface_id)
+                .ok_or("The selected backup Wi-Fi adapter disappeared.")?;
+            let any_connected = interfaces
+                .iter()
+                .any(|info| info.isState == wlan_interface_state_connected);
+            Ok((selected.isState, any_connected))
+        },
+        || handle.connect_profile(&interface, &profile.name),
+        std::thread::sleep,
+    )
+}
+
+fn check_authorized(authorized: &CancellationToken) -> Result<(), String> {
+    if authorized.is_cancelled() {
+        return Err("Automatic Wi-Fi recovery was cancelled.".into());
+    }
+    Ok(())
+}
+
+fn connect_if_disconnected(
+    authorized: &CancellationToken,
+    mut state: impl FnMut() -> Result<(WLAN_INTERFACE_STATE, bool), String>,
+    connect: impl FnOnce() -> Result<(), String>,
+    pause: impl Fn(Duration),
+) -> Result<bool, String> {
+    check_authorized(authorized)?;
+    // Avoid interrupting any existing or in-progress association.
+    if state()? != (wlan_interface_state_disconnected, false) {
+        return Ok(false);
+    }
+    check_authorized(authorized)?;
+    connect()?;
+    for _ in 0..40 {
+        check_authorized(authorized)?;
+        pause(POLL_INTERVAL);
+        check_authorized(authorized)?;
+        if state()?.0 == wlan_interface_state_connected {
+            return Ok(true);
+        }
+    }
+    Err(
+        "Windows did not confirm a Wi-Fi connection. Check that the saved network is in range."
+            .into(),
     )
 }
 
@@ -365,6 +544,52 @@ mod tests {
             |_| Ok(vec![off]),
             |_, _| Ok(()),
             |_| {}
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_powered_disconnected_adapter_still_requests_the_profile_and_waits_for_association() {
+        let calls = Cell::new(0);
+        let result = connect_if_disconnected(
+            &CancellationToken::new(),
+            || {
+                Ok(if calls.get() == 0 {
+                    (wlan_interface_state_disconnected, false)
+                } else {
+                    (wlan_interface_state_connected, true)
+                })
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(result, Ok(true));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            connect_if_disconnected(
+                &CancellationToken::new(),
+                || Ok((wlan_interface_state_disconnected, true)),
+                || panic!("a connected adapter must be left alone"),
+                |_| {},
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn cancelling_a_profile_join_prevents_the_pending_native_request() {
+        let token = CancellationToken::new();
+        assert!(connect_if_disconnected(
+            &token,
+            || {
+                token.cancel();
+                Ok((wlan_interface_state_disconnected, false))
+            },
+            || panic!("Stop must precede the connection request"),
+            |_| {},
         )
         .is_err());
     }
