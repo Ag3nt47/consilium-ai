@@ -142,6 +142,55 @@ fn turn_answers(events: &[Event], start: u64, seq: u64) -> bool {
     seq > start || !events.iter().any(|e| e.seq > seq && e.seq <= start && e.sender == "human" && e.kind == "message")
 }
 
+/// Rebuild each recipient's unanswered queue from the journal after a deletion.
+/// Walk backwards so a reply can only cover a request that preceded it.
+fn unanswered_after_deletion(events: &[Event], seq: u64) -> Vec<Event> {
+    let mut answered = HashSet::new();
+    let mut failed = HashSet::new();
+    let mut covered = HashSet::new();
+    let mut pending = Vec::new();
+    for event in events.iter().rev().filter(|e| e.seq > seq) {
+        if event.sender != "human" {
+            if let Some(trigger) = event.trigger.as_deref() {
+                let key = (event.sender.as_str(), trigger);
+                if event.kind == "message" && !event.text.trim().is_empty() {
+                    answered.insert(key);
+                } else if event.kind == "error" {
+                    failed.insert(key);
+                }
+            }
+            continue;
+        }
+        if event.kind != "message" || event.to.is_empty() {
+            continue;
+        }
+        let exact = Dispatch::from(event).requires_exact_reply(events);
+        let mut remaining = event.clone();
+        remaining.to.retain(|agent| {
+            let key = (agent.as_str(), event.id.as_str());
+            let direct = answered.contains(&key);
+            // An exact request separates queues. An error proves this dispatch was
+            // tried separately, even if the same AI answered a newer message.
+            if exact || (!direct && failed.contains(&key)) {
+                covered.remove(agent);
+                return !direct;
+            }
+            if direct {
+                // Only recipients of this request shared the ordinary queue. A
+                // stand-in's answer cannot cover an unrelated earlier request.
+                covered.insert(agent.clone());
+                return false;
+            }
+            !covered.contains(agent)
+        });
+        if !remaining.to.is_empty() {
+            pending.push(remaining);
+        }
+    }
+    pending.reverse();
+    pending
+}
+
 /// One machine-wide local-AI slot. OS file locks are shared by the desktop app and terminal
 /// client and are released automatically after a crash, unlike an in-memory semaphore.
 pub(crate) struct AgentSlot {
@@ -2305,20 +2354,7 @@ impl Engine {
     /// After a deletion stopped a turn: start one for newer human messages nobody has answered.
     fn restart_after_deletion(self: &Arc<Self>, conv: &str, seq: u64, rounds: u32) {
         let events = self.store.load(conv).unwrap_or_default();
-        // The old worker can finish writing after a new message arrives. Only a reply
-        // to that particular message covers its recipient, even for a shared request.
-        let newer: Vec<Event> = events
-            .iter()
-            .filter(|e| e.seq > seq && e.sender == "human" && e.kind == "message")
-            .filter_map(|request| {
-                let mut remaining = request.clone();
-                remaining.to.retain(|agent| !events.iter().any(|reply| {
-                    reply.seq > request.seq && reply.kind == "message" && !reply.text.trim().is_empty()
-                        && reply.sender == *agent && reply.trigger.as_deref() == Some(request.id.as_str())
-                }));
-                (!remaining.to.is_empty()).then_some(remaining)
-            })
-            .collect();
+        let newer = unanswered_after_deletion(&events, seq);
         let pending = self.pending_for_messages(conv, &newer, rounds);
         if pending.targets.is_empty() {
             return;
@@ -9066,6 +9102,94 @@ mod tests {
         assert_eq!(recipients, ["claude", "gpt"]);
         assert!(said(&app, &conv).contains(&"claude: Claude heard: second".to_string()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_does_not_repeat_a_message_answered_through_a_later_one() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("superseded").unwrap().id;
+        let first = app.store.append(&conv, "human", "message", vec!["gpt".into()], "first").unwrap();
+        let second = app.store.append(&conv, "human", "message", vec!["gpt".into(), "claude".into()], "second").unwrap();
+        let third = app.store.append(&conv, "human", "message", vec!["gpt".into()], "third").unwrap();
+        app.store.retract(&conv, &first.id).unwrap();
+        // GPT's queue kept only "third", so this one reply covers "second" as well.
+        app.store.append_answer_with_trigger(&conv, "gpt", vec![], "both answered", None, vec![], Some(third.id)).unwrap();
+        app.restart_after_deletion(&conv, first.seq, 1);
+        until_idle(&[&app, &term], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        let replies = |who: &str| events.iter().filter(|e| e.kind == "message" && e.sender == who).collect::<Vec<_>>();
+        assert_eq!(replies("gpt").len(), 1, "GPT must not answer the same messages twice");
+        // Claude was asked only in "second", and nobody else's reply stands in for its own.
+        assert_eq!(replies("claude").len(), 1);
+        assert_eq!(replies("claude")[0].trigger.as_deref(), Some(second.id.as_str()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_keeps_an_earlier_dispatch_that_failed_separately() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("distinct attempts").unwrap().id;
+        let first = app.store.append(&conv, "human", "message", vec!["gpt".into()], "first").unwrap();
+        let second = app.store.append(&conv, "human", "message", vec!["gpt".into()], "second").unwrap();
+        app.store.append_error_with_trigger(&conv, "gpt", "No project folder", None, vec![], Some(second.id.clone())).unwrap();
+        let third = app.store.append(&conv, "human", "message", vec!["gpt".into()], "third").unwrap();
+        app.store.append_answer_with_trigger(&conv, "gpt", vec![], "third answered", None, vec![], Some(third.id.clone())).unwrap();
+        app.store.retract(&conv, &first.id).unwrap();
+        app.restart_after_deletion(&conv, first.seq, 1);
+        until_idle(&[&app, &term], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        let replies = |id: &str| events.iter()
+            .filter(|e| e.kind == "message" && e.sender == "gpt" && e.trigger.as_deref() == Some(id)).count();
+        assert_eq!(replies(&second.id), 1, "the error records a distinct attempt, not a collapsed request");
+        assert_eq!(replies(&third.id), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_does_not_merge_a_stand_in_reply_for_a_different_recipient() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("stand-in").unwrap().id;
+        let first = app.store.append(&conv, "human", "message", vec!["gpt".into()], "first").unwrap();
+        let second = app.store.append(&conv, "human", "message", vec!["gpt".into()], "second").unwrap();
+        let third = app.store.append(&conv, "human", "message", vec!["claude".into()], "third").unwrap();
+        app.store.retract(&conv, &first.id).unwrap();
+        app.store.append_answer_with_trigger(&conv, "gpt", vec![], "stand-in", None, vec![], Some(third.id.clone())).unwrap();
+        app.store.append_answer_with_trigger(&conv, "claude", vec![], "also answered", None, vec![], Some(third.id)).unwrap();
+        app.restart_after_deletion(&conv, first.seq, 1);
+        until_idle(&[&app, &term], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        assert_eq!(events.iter().filter(|e| e.kind == "message" && e.sender == "gpt"
+            && e.trigger.as_deref() == Some(second.id.as_str())).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_restart_keeps_an_ordinary_request_a_signal_reply_did_not_answer() {
+        // The reply names the Signal request itself, or an ordinary one queued behind it.
+        for ordinary_after_signal in [false, true] {
+            let (app, term, dir) = pair(1);
+            let conv = app.store.create("signal is separate").unwrap().id;
+            let first = app.store.append(&conv, "human", "message", vec!["gpt".into()], "first").unwrap();
+            let ordinary = app.store.append(&conv, "human", "message", vec!["gpt".into()], "ordinary").unwrap();
+            let signal = app.store.append_human_with_context(
+                &conv, vec!["gpt".into()], "from Signal", vec![], Some("Signal"), None,
+                DeliveryContext { trigger: None, signal_group: Some("B=".into()) },
+            ).unwrap();
+            app.store.append_answer_with_trigger(&conv, "gpt", vec![], "signal answer", None, vec![], Some(signal.id.clone())).unwrap();
+            if ordinary_after_signal {
+                let last = app.store.append(&conv, "human", "message", vec!["gpt".into()], "last").unwrap();
+                app.store.append_answer_with_trigger(&conv, "gpt", vec![], "last answer", None, vec![], Some(last.id)).unwrap();
+            }
+            app.store.retract(&conv, &first.id).unwrap();
+            app.restart_after_deletion(&conv, first.seq, 1);
+            until_idle(&[&app, &term], &conv).await;
+            let events = app.store.load(&conv).unwrap();
+            let replies_to = |id: &str| events.iter()
+                .filter(|e| e.kind == "message" && e.sender == "gpt" && e.trigger.as_deref() == Some(id)).count();
+            assert_eq!(replies_to(&ordinary.id), 1, "the ordinary request still needs its answer");
+            assert_eq!(replies_to(&signal.id), 1, "the Signal request was already answered");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
