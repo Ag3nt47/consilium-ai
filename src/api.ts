@@ -750,6 +750,13 @@ export interface WifiStatus {
   link_mbps?: number | null;
   ethernet?: { connected: boolean; link_mbps?: number | null } | null;
   recovery_detail?: string;
+  ethernet_recovery_detail?: string;
+}
+
+export interface EthernetRecoveryStatus {
+  supported: boolean;
+  installed: boolean;
+  detail: string;
 }
 
 /** Authenticated capacity report from one linked computer. */
@@ -1441,6 +1448,9 @@ const appApi = {
   requestProcessPolicy: (nodeId: string | null, action: PolicyAction, subject: PolicySubject) => invoke<ProcessPolicyResult>("request_process_policy", { nodeId, action, subject }),
   /** Samples Wi-Fi link quality (0-100%). */
   wifiStatus: () => invoke<WifiStatus>("wifi_status"),
+  ethernetRecoveryStatus: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_status"),
+  ethernetRecoveryInstall: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_install"),
+  ethernetRecoveryRemove: () => invoke<EthernetRecoveryStatus>("ethernet_recovery_remove"),
   requestPeerResources: () => invoke<string>("request_peer_resources"),
   peerResources: () => invoke<Record<string, PeerResourceReport>>("get_peer_resources"),
   messagingStatus: () => invoke<ConnectorStatus[]>("messaging_status"),

@@ -33,7 +33,7 @@
         "reason": "Optional module renderers require a native subframe navigation guard. Windows has the WebView2 guard; macOS and Linux withhold renderer documents and file bytes pending equivalent isolation. Built-in previews remain available."
       },
       "src-tauri/src/wifi/ethernet.rs": {
-        "maxChecks": 17,
+        "maxChecks": 19,
         "task": "#5159",
         "reason": "Windows and macOS have enable-only Ethernet recovery with administrative-state readback. Linux remains observation-only until a bounded NetworkManager/polkit authorization flow can avoid an unsolicited background privilege prompt."
       }
@@ -87,6 +87,7 @@
       "src-tauri/src/ci.rs": 2,
       "src-tauri/src/claude_resets.rs": 1,
       "src-tauri/src/cli.rs": 16,
+      "src-tauri/src/ethernet_helper.rs": 25,
       "src-tauri/src/command_outcomes.rs": 1,
       "src-tauri/src/computer_control.rs": 3,
       "src-tauri/src/follow.rs": 28,
@@ -156,6 +157,7 @@
       "src-tauri/src/ci.rs": "Platform git/gh subprocess handling.",
       "src-tauri/src/claude_resets.rs": "Platform subprocess handling.",
       "src-tauri/src/cli.rs": "OS shell quoting, terminal path handling, and native update-helper dispatch.",
+      "src-tauri/src/ethernet_helper.rs": "Windows one-time UAC authorization installs a fixed, enable-only Scheduled Task; macOS keeps its native network-service authorization boundary and Linux activation remains tracked in #5159.",
       "src-tauri/src/command_outcomes.rs": "Command outcome tests select a harmless command for the local shell.",
       "src-tauri/src/computer_control.rs": "Human-approved window control via macOS Accessibility and Windows UI Automation; Linux returns an unavailable result while #2469 remains pending.",
       "src-tauri/src/follow.rs": "Peer build matching: macOS release check, Windows installer download, Linux source build.",

@@ -37,6 +37,7 @@ mod crash_guardian;
 mod draft;
 mod engine;
 mod environment_audit;
+mod ethernet_helper;
 mod follow;
 mod link;
 mod lan_notes;
@@ -3072,6 +3073,29 @@ async fn wifi_status() -> Result<wifi::WifiStatus, String> {
     tokio::task::spawn_blocking(wifi::sample).await.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn ethernet_recovery_status() -> Result<ethernet_helper::Status, String> {
+    tokio::task::spawn_blocking(ethernet_helper::status).await.map_err(|e| e.to_string())
+}
+
+/// Opens Windows' visible UAC prompt only after the person presses the Ethernet permission button.
+#[tauri::command]
+async fn ethernet_recovery_install(window: tauri::WebviewWindow) -> Result<ethernet_helper::Status, String> {
+    if window.label() != "main" {
+        return Err("Open Ethernet recovery permission in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(ethernet_helper::install).await.map_err(|e| e.to_string())?
+}
+
+/// Removes the fixed helper task and protected helper copy through the same visible UAC path.
+#[tauri::command]
+async fn ethernet_recovery_remove(window: tauri::WebviewWindow) -> Result<ethernet_helper::Status, String> {
+    if window.label() != "main" {
+        return Err("Remove Ethernet recovery permission in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(ethernet_helper::remove).await.map_err(|e| e.to_string())?
+}
+
 /// Fetches the Bing wallpaper from `index` days ago (0 or omitted = today) and caches it locally,
 /// returning a base64 data URL. Offline, today's request falls back to the newest cached image;
 /// older days have no reliable offline match, so they report nothing instead of a wrong picture.
@@ -3921,6 +3945,9 @@ pub fn run() {
             request_process_stop,
             request_process_policy,
             wifi_status,
+            ethernet_recovery_status,
+            ethernet_recovery_install,
+            ethernet_recovery_remove,
             messaging_status,
             signal_relay_status,
             messaging_config,

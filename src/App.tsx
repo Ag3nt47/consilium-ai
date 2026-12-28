@@ -2194,15 +2194,56 @@ function WifiDetail({ wifi }: { wifi: WifiStatus | null }) {
   );
 }
 
-function EthernetDetail({ ethernet }: { ethernet: WifiStatus["ethernet"] }) {
+function EthernetRecoveryControl() {
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.ethernetRecoveryStatus>> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let mounted = true;
+    void api.ethernetRecoveryStatus()
+      .then((next) => { if (mounted) setStatus(next); })
+      .catch(() => { /* Older backends do not expose the helper. */ });
+    return () => { mounted = false; };
+  }, []);
+
+  if (!status?.supported) return null;
+  const change = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      setStatus(status.installed
+        ? await api.ethernetRecoveryRemove()
+        : await api.ethernetRecoveryInstall());
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="pc-detail-action">
+      <p className="muted small" role="status">{error || status.detail}</p>
+      <button type="button" className="secondary" disabled={busy} onClick={() => void change()}>
+        {busy ? "Waiting for Windows…" : status.installed ? "Remove automatic recovery" : "Allow automatic recovery once"}
+      </button>
+      {!status.installed && <p className="muted small">Windows shows its normal administrator prompt. The permission can only turn on a disabled physical Ethernet adapter.</p>}
+    </div>
+  );
+}
+
+function EthernetDetail({ ethernet, recoveryDetail }: { ethernet: WifiStatus["ethernet"]; recoveryDetail?: string }) {
   if (!ethernet) return <p className="muted small">Ethernet status isn’t available on this computer.</p>;
-  if (!ethernet.connected) return <p className="muted small">Ethernet isn’t connected.</p>;
+  if (!ethernet.connected) return <><p className="muted small">{recoveryDetail || "Ethernet isn’t connected."}</p><EthernetRecoveryControl /></>;
   const rate = ethernet.link_mbps;
   return (
-    <dl className="pc-detail-grid">
-      <dt>Status</dt><dd>Connected</dd>
-      <dt>Link rate</dt><dd>{typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? `${Math.round(rate)} Mbps` : "not reported"}</dd>
-    </dl>
+    <>
+      <dl className="pc-detail-grid">
+        <dt>Status</dt><dd>Connected</dd>
+        <dt>Link rate</dt><dd>{typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? `${Math.round(rate)} Mbps` : "not reported"}</dd>
+      </dl>
+      <EthernetRecoveryControl />
+    </>
   );
 }
 
@@ -2349,7 +2390,7 @@ function SystemStatusBox({ pressure, wifi, names, linkStatus }: { pressure: Syst
       <div className="section-label">Wi-Fi</div>
       <WifiDetail wifi={wifi} />
       <div className="section-label">Ethernet</div>
-      <EthernetDetail ethernet={wifi?.ethernet} />
+      <EthernetDetail ethernet={wifi?.ethernet} recoveryDetail={wifi?.ethernet_recovery_detail} />
       {pressure && (
         <>
           <div className="section-label">How Consilium is adapting</div>

@@ -124,8 +124,21 @@ fn windows_link(
 
 #[cfg(windows)]
 pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
+    recover_windows(authorized, true)
+}
+
+#[cfg(windows)]
+pub(super) fn recover_privileged(authorized: &CancellationToken) -> Result<bool, String> {
+    recover_windows(authorized, false)
+}
+
+#[cfg(windows)]
+fn recover_windows(
+    authorized: &CancellationToken,
+    allow_scheduled_helper: bool,
+) -> Result<bool, String> {
     use std::{mem::MaybeUninit, ptr, thread, time::Duration};
-    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::{
         IpHelper::{
             FreeMibTable, GetIfEntry, GetIfTable2, SetIfEntry, MIB_IFROW,
@@ -183,14 +196,21 @@ pub(super) fn recover(authorized: &CancellationToken) -> Result<bool, String> {
     // SAFETY: requested is a fully initialized MIB_IFROW obtained from GetIfEntry. SetIfEntry
     // changes only the administrative state selected by dwIndex.
     let code = unsafe { SetIfEntry(&requested) };
-    if code != NO_ERROR {
+    if code == ERROR_ACCESS_DENIED && allow_scheduled_helper {
+        crate::ethernet_helper::request()?;
+    } else if code != NO_ERROR {
         return Err(format!(
-            "Automatic Ethernet recovery needs one-time Windows administrator authorization: {}",
+            "Windows could not enable the disabled Ethernet adapter: {}",
             std::io::Error::from_raw_os_error(code as i32)
         ));
     }
-    for _ in 0..8 {
+    // Task Scheduler startup can take longer than the native call in an already elevated worker.
+    let attempts = if code == ERROR_ACCESS_DENIED { 24 } else { 8 };
+    for _ in 0..attempts {
         if authorized.is_cancelled() {
+            if code == ERROR_ACCESS_DENIED {
+                let _ = crate::ethernet_helper::cancel();
+            }
             return Err("Automatic Ethernet recovery was cancelled while verifying the adapter.".into());
         }
         thread::sleep(Duration::from_millis(250));

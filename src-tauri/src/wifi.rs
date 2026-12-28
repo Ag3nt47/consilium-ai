@@ -43,14 +43,16 @@ pub struct WifiStatus {
     pub ethernet: Option<EthernetStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ethernet_recovery_detail: Option<String>,
 }
 
 impl WifiStatus {
     fn off() -> Self {
-        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None, recovery_detail: None }
+        Self { connected: false, percent: 0, rssi_dbm: None, link_mbps: None, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None }
     }
     fn from_dbm(dbm: i32, link_mbps: Option<f64>) -> Self {
-        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None, recovery_detail: None }
+        Self { connected: true, percent: quality_from_dbm(dbm), rssi_dbm: Some(dbm), link_mbps, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None }
     }
 }
 
@@ -85,6 +87,7 @@ type Cached<T> = Option<(Instant, Duration, T)>;
 static WIFI_CACHE: Mutex<Cached<WifiStatus>> = Mutex::new(None);
 static WIFI_PROBING: Mutex<()> = Mutex::new(());
 static RECOVERY_DETAIL: Mutex<Option<String>> = Mutex::new(None);
+static ETHERNET_RECOVERY_DETAIL: Mutex<Option<String>> = Mutex::new(None);
 static ETHERNET_CACHE: Mutex<Cached<Option<EthernetStatus>>> = Mutex::new(None);
 static ETHERNET_PROBING: Mutex<()> = Mutex::new(());
 
@@ -105,6 +108,7 @@ pub fn sample() -> WifiStatus {
     if !status.connected {
         status.recovery_detail = RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()).clone();
     }
+    status.ethernet_recovery_detail = ETHERNET_RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()).clone();
     status
 }
 
@@ -140,10 +144,22 @@ pub(crate) fn recover_ethernet_power(
     authorized: tokio_util::sync::CancellationToken,
 ) -> Result<bool, String> {
     let outcome = ethernet::recover(&authorized);
-    if !authorized.is_cancelled() && matches!(outcome, Ok(true)) {
-        *ETHERNET_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    if !authorized.is_cancelled() {
+        *ETHERNET_RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()) = outcome.as_ref().err().cloned();
+        if matches!(outcome, Ok(true)) {
+            *ETHERNET_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
     }
     outcome
+}
+
+/// Private worker entry: perform only the native enable-and-readback operation, never invoke the
+/// scheduled helper recursively and never read a caller-controlled command or adapter name.
+#[cfg(windows)]
+pub(crate) fn recover_ethernet_privileged(
+    authorized: tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    ethernet::recover_privileged(&authorized)
 }
 
 /// Turns on the default macOS Wi-Fi interface through Apple's public CoreWLAN
@@ -351,7 +367,7 @@ fn parse_netsh(text: &str) -> Option<WifiStatus> {
     let percent = percent.min(100);
     // Inverse of the quality mapping, so the tooltip can still show an approximate dBm.
     let dbm = i32::from(percent) / 2 - 100;
-    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None, recovery_detail: None })
+    Some(WifiStatus { connected: true, percent, rssi_dbm: Some(dbm), link_mbps: rate, ethernet: None, recovery_detail: None, ethernet_recovery_detail: None })
 }
 
 /// `/proc/net/wireless`: `wlan0: 0000   54.  -56.  -256 ...` (level in dBm on modern drivers).
@@ -520,6 +536,7 @@ mod tests {
         let wifi_only = serde_json::to_value(&status).unwrap();
         assert_eq!(wifi_only["ethernet"], serde_json::Value::Null);
         status.ethernet = Some(EthernetStatus { connected: false, link_mbps: None });
+        status.ethernet_recovery_detail = Some("one-time permission required".into());
         let disconnected = serde_json::to_value(&status).unwrap();
         assert_eq!(
             disconnected["ethernet"],
@@ -527,6 +544,7 @@ mod tests {
         );
         assert_eq!(disconnected["connected"], wifi_only["connected"]);
         assert_eq!(disconnected["percent"], wifi_only["percent"]);
+        assert_eq!(disconnected["ethernet_recovery_detail"], "one-time permission required");
     }
 
     #[cfg(unix)]

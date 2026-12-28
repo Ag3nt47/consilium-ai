@@ -58,7 +58,7 @@ test("closing the System Status dialog restores focus to its trigger", () => {
 });
 
 test("System Status shows PC pressure, Wi-Fi and Ethernet together in both views", () => {
-  assert.match(box, /meter\("CPU"[\s\S]*meter\("Memory"[\s\S]*>Wi-Fi<\/div>\s*<WifiDetail wifi=\{wifi\} \/>\s*<div className="section-label">Ethernet<\/div>\s*<EthernetDetail ethernet=\{wifi\?\.ethernet\} \/>/);
+  assert.match(box, /meter\("CPU"[\s\S]*meter\("Memory"[\s\S]*>Wi-Fi<\/div>\s*<WifiDetail wifi=\{wifi\} \/>\s*<div className="section-label">Ethernet<\/div>\s*<EthernetDetail ethernet=\{wifi\?\.ethernet\} recoveryDetail=\{wifi\?\.ethernet_recovery_detail\} \/>/);
   assert.equal(box.match(/\{details\}/g)?.length, 2);
   const wifi = app.slice(app.indexOf("function WifiDetail"), app.indexOf("function EthernetDetail"));
   for (const field of ["Link quality", "Status", "Signal", "Link rate"]) assert.match(wifi, new RegExp(field));
@@ -68,7 +68,17 @@ test("System Status shows PC pressure, Wi-Fi and Ethernet together in both views
 test("Ethernet status distinguishes missing telemetry from a measured disconnect", () => {
   const ethernet = app.slice(app.indexOf("function EthernetDetail"), app.indexOf("function SystemStatusBox"));
   assert.match(ethernet, /if \(!ethernet\) return.*isn’t available/);
-  assert.match(ethernet, /if \(!ethernet\.connected\) return.*isn’t connected/);
+  assert.match(ethernet, /if \(!ethernet\.connected\) return.*recoveryDetail.*Ethernet isn’t connected/);
   assert.match(ethernet, /<dt>Status<\/dt><dd>Connected<\/dd>/);
   assert.match(ethernet, /<dt>Link rate<\/dt>.*Number\.isFinite\(rate\).*"not reported"/);
+});
+
+test("Windows Ethernet recovery is explicit, removable and does not expose a command", () => {
+  const control = app.slice(app.indexOf("function EthernetRecoveryControl"), app.indexOf("function EthernetDetail"));
+  assert.match(control, /api\.ethernetRecoveryStatus\(\)/);
+  assert.match(control, /api\.ethernetRecoveryRemove\(\)[\s\S]*api\.ethernetRecoveryInstall\(\)/);
+  assert.match(control, /Allow automatic recovery once/);
+  assert.match(control, /Remove automatic recovery/);
+  assert.match(control, /only turn on a disabled physical Ethernet adapter/);
+  assert.doesNotMatch(control, /command|adapterName|target/);
 });
