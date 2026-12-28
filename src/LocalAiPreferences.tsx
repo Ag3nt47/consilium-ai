@@ -32,12 +32,55 @@ const FIT_LABEL: Record<ScoutCandidate["fit"], string> = {
 
 const gigabytes = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
 
-export function LocalAiPreferences({ agents, favorite, order, customOrder, onSave, onScout, onMove, archiveError, onAdopt, onPractice, onPracticeReport, onClose }: {
+const RAM_RESERVE_OPTIONS = [
+  { mb: 768, label: "0.8 GB (default)" },
+  { mb: 1536, label: "1.5 GB" },
+  { mb: 2048, label: "2.0 GB" },
+  { mb: 3072, label: "3.0 GB" },
+  { mb: 4096, label: "4.0 GB" },
+  { mb: 6144, label: "6.0 GB" },
+  { mb: 8192, label: "8.0 GB" },
+];
+
+const CLOUD_THRESHOLD_OPTIONS = [
+  { percent: 0, label: "Only when all cloud AIs are out" },
+  { percent: 10, label: "When cloud usage is at or below 10%" },
+  { percent: 20, label: "When cloud usage is at or below 20%" },
+  { percent: 30, label: "When cloud usage is at or below 30%" },
+  { percent: 50, label: "When cloud usage is at or below 50%" },
+];
+
+export interface LocalAiBackupOptions {
+  autoBackup?: boolean;
+  minFreeRamMb?: number;
+  cloudBelowPercent?: number;
+}
+
+export function LocalAiPreferences({
+  agents,
+  favorite,
+  order,
+  customOrder,
+  autoBackup,
+  minFreeRamMb,
+  cloudBelowPercent,
+  onSave,
+  onScout,
+  onMove,
+  archiveError,
+  onAdopt,
+  onPractice,
+  onPracticeReport,
+  onClose,
+}: {
   agents: AgentInfo[];
   favorite: string | null;
   order: string[];
   customOrder: boolean;
-  onSave: (favorite: string | null, order: string[]) => Promise<void>;
+  autoBackup: boolean;
+  minFreeRamMb: number;
+  cloudBelowPercent: number;
+  onSave: (favorite: string | null, order: string[], options?: LocalAiBackupOptions) => Promise<void>;
   /** Ranks the models installed on this computer, including those not in the council. */
   onScout: () => Promise<ScoutReport>;
   onMove: (model: string, after: () => void) => Promise<void>;
@@ -133,19 +176,19 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
     }
   }
 
-  async function save(nextFavorite: string | null, nextOrder: string[]) {
+  async function save(nextFavorite: string | null, nextOrder: string[], options?: LocalAiBackupOptions) {
     if (saving) return;
     const focused = document.activeElement;
     setSaving(true);
     setError("");
     try {
-      await onSave(nextFavorite, nextOrder);
+      await onSave(nextFavorite, nextOrder, options);
     } catch (error) {
       setError(`Couldn't save local AI preferences: ${error}`);
     } finally {
       setSaving(false);
       // Moving a keyed row can blur its focused button. Keep keyboard navigation in the dialog.
-      if (focused instanceof HTMLButtonElement) {
+      if (focused instanceof HTMLElement) {
         requestAnimationFrame(() => {
           if (document.activeElement === document.body && dialog.current?.contains(focused)) {
             focused.focus();
@@ -186,11 +229,13 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
             close();
           }
           if (event.key !== "Tab") return;
-          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
-          const next = wrappedFocusIndex(buttons.indexOf(document.activeElement as HTMLButtonElement), buttons.length, event.shiftKey);
+          const focusable = Array.from(
+            event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled)"),
+          );
+          const next = wrappedFocusIndex(focusable.indexOf(document.activeElement as HTMLElement), focusable.length, event.shiftKey);
           if (next >= 0) {
             event.preventDefault();
-            buttons[next].focus();
+            focusable[next].focus();
           }
         }}
       >
@@ -249,6 +294,57 @@ export function LocalAiPreferences({ agents, favorite, order, customOrder, onSav
         ) : (
           <p className="muted small">Add a local AI to the Council to set its backup position.</p>
         )}
+        <div className="local-ai-scout">
+          <div className="local-ai-scout-head">
+            <strong>Automatic backup</strong>
+          </div>
+          <label className="local-ai-backup-toggle">
+            <input
+              type="checkbox"
+              checked={autoBackup}
+              disabled={saving}
+              onChange={(event) => void save(favorite, order, { autoBackup: event.target.checked })}
+            />
+            <span>Start ranked local AIs automatically when cloud AIs cannot answer</span>
+          </label>
+          <div className="local-ai-backup-fields">
+            <label className="local-ai-backup-field">
+              <span>Minimum free RAM to keep</span>
+              <select
+                value={minFreeRamMb}
+                disabled={saving || !autoBackup}
+                onChange={(event) => void save(favorite, order, { minFreeRamMb: Number(event.target.value) })}
+              >
+                {!RAM_RESERVE_OPTIONS.some((option) => option.mb === minFreeRamMb) && (
+                  <option value={minFreeRamMb}>{gigabytes(minFreeRamMb)} (custom)</option>
+                )}
+                {RAM_RESERVE_OPTIONS.map((option) => (
+                  <option key={option.mb} value={option.mb}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="local-ai-backup-field">
+              <span>Cloud availability trigger</span>
+              <select
+                value={cloudBelowPercent}
+                disabled={saving || !autoBackup}
+                onChange={(event) => void save(favorite, order, { cloudBelowPercent: Number(event.target.value) })}
+              >
+                {!CLOUD_THRESHOLD_OPTIONS.some((option) => option.percent === cloudBelowPercent) && (
+                  <option value={cloudBelowPercent}>When cloud usage is at or below {cloudBelowPercent}%</option>
+                )}
+                {CLOUD_THRESHOLD_OPTIONS.map((option) => (
+                  <option key={option.percent} value={option.percent}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p className="muted small">
+            {autoBackup
+              ? "A backup model only starts automatically if the computer still keeps at least this much free memory on top of its weights."
+              : "Automatic backup is off. Manual Turn On, Turn On All, and Practice Run still use your favorite and order above."}
+          </p>
+        </div>
         <div className="local-ai-scout">
           <div className="local-ai-scout-head">
             <strong>Model fit and storage</strong>

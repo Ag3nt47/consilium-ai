@@ -633,8 +633,14 @@ let demoLocalModels = [
 ];
 
 // In the stepped scenes the local model is the favourite, so its gold star shows.
-let demoLocalAiPreferences: Pick<Council, "local_ai_favorite" | "local_ai_fallback_order"> =
-  isLocalScene ? { local_ai_favorite: "qwen" } : demoScene === "build" ? { local_ai_favorite: "llama" } : {};
+let demoLocalAiPreferences: Pick<
+  Council,
+  "local_ai_favorite" | "local_ai_fallback_order" | "auto_local_backup" | "local_backup_min_free_ram_mb" | "local_backup_cloud_below_percent"
+> = isLocalScene
+  ? { local_ai_favorite: "qwen", auto_local_backup: true, local_backup_min_free_ram_mb: 768, local_backup_cloud_below_percent: 0 }
+  : demoScene === "build"
+    ? { local_ai_favorite: "llama", auto_local_backup: true, local_backup_min_free_ram_mb: 768, local_backup_cloud_below_percent: 0 }
+    : { auto_local_backup: true, local_backup_min_free_ram_mb: 768, local_backup_cloud_below_percent: 0 };
 
 // The rule books themselves, loaded only when the Rule books menu is opened in the browser demo.
 // Vite turns the call into a table of loaders; anywhere else (a Node test) there is none.
@@ -1288,8 +1294,19 @@ export const demoApi = {
   getUpdateRepository: async () => null,
   pinnedLocalModels: async () => [],
   setUpdateRepository: async () => null,
-  setLocalAiPreferences: async (favorite: string | null, order: string[]) => {
-    demoLocalAiPreferences = { local_ai_favorite: favorite, local_ai_fallback_order: order };
+  setLocalAiPreferences: async (
+    favorite: string | null,
+    order: string[],
+    options?: { autoBackup?: boolean; minFreeRamMb?: number; cloudBelowPercent?: number },
+  ) => {
+    demoLocalAiPreferences = {
+      ...demoLocalAiPreferences,
+      local_ai_favorite: favorite,
+      local_ai_fallback_order: order,
+      ...(options?.autoBackup !== undefined ? { auto_local_backup: options.autoBackup } : {}),
+      ...(options?.minFreeRamMb !== undefined ? { local_backup_min_free_ram_mb: options.minFreeRamMb } : {}),
+      ...(options?.cloudBelowPercent !== undefined ? { local_backup_cloud_below_percent: options.cloudBelowPercent } : {}),
+    };
     return demoCouncil();
   },
   setDefaultAccess: async () => undefined,
