@@ -104,6 +104,11 @@ library on every start, so it is replaced on update. Add new findings to
   `TOOLS`, `tool_command`.
 
 ## Turns and auto-run
+- **An AI's read-only search is stopped with "install approval required".** The guard read each `|`
+  inside a quoted search pattern as a pipe, so a pattern that named an installer looked like one.
+  `install_command_in` in `toolbox.rs` now ignores those only for plain patterns given to a search
+  tool, when nothing in the command could run quoted text. Command boxes stay strict. An AI writing
+  installer text into a file should use its edit tool, not a shell heredoc.
 - **The chat stops: no AI answers, the human's messages are not even saved, the turn stays open
   with no AI process running.** An internal lock stayed taken (a freeze). Since 0.3.49 the freeze
   guard (`stall.rs`) restarts the app after about a minute and the turn resumes; see
