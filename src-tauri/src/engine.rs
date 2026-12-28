@@ -991,11 +991,15 @@ impl Engine {
         let addressed: Vec<String> = if event.sender == "human" {
             vec![]
         } else {
-            prompt::mentioned_here(&event.text)
+            prompt::linked_mentions(event)
                 .into_iter()
                 .filter(|m| members.contains(m) && !crate::switched::is_off(self.store.dir(), id, m))
                 .collect()
         };
+        // A held handoff is not a passive invitation to pick up arbitrary board work.
+        if addressed.is_empty() && event.sender != "human" && prompt::checked_proposal(&event.text) {
+            return;
+        }
         if !addressed.is_empty() {
             let _ = crate::waiting::clear_agents(self.store.dir(), id, &addressed);
         }
@@ -3156,6 +3160,69 @@ struct RealHost {
     harness_turn: bool,
 }
 
+/// Keep the reservation's original assignment identities alongside the text sent to the model.
+struct TaskNote {
+    text: String,
+    // Unowned work can be granted alongside an assignment without a checkpoint binding.
+    sole_grant: Option<u32>,
+    bindings: HashMap<u32, String>,
+}
+
+impl TaskNote {
+    /// Resolve the report before its completion lines are held. Never substitute a different
+    /// task if the report is ambiguous, the number moved, or the assignment changed mid-turn.
+    fn failed_check_task(&self, focus: &crate::local_focus::Focus, reply: &str, conversations: &Path) -> Option<u32> {
+        let named = focus.explicit_task_numbers();
+        let mut reported = None;
+        let ops = crate::tasks::task_lines(reply);
+        for op in &ops {
+            if let crate::tasks::Op::Done { task } = op {
+                let id = crate::tasks::exact_task_number(task)?;
+                if reported.is_some_and(|previous| previous != id) { return None; }
+                reported = Some(id);
+            }
+        }
+        let id = match reported {
+            Some(id) if named.is_empty() || named.contains(&id) => id,
+            Some(_) => return None,
+            None if named.len() == 1 => *named.iter().next()?,
+            None if focus.continuing() && ops.is_empty() => self.sole_grant?,
+            None => return None,
+        };
+        let issued = self.bindings.get(&id)?;
+        let current = crate::tasks::handoff::load_dispatch(conversations).ok()?;
+        if !current.board.tasks.iter().any(|task| task.id == id && task.status == crate::tasks::Status::Doing) {
+            return None;
+        }
+        let assignment = current.bindings.get(&id)?;
+        (crate::tasks::handoff::issued_binding(assignment, id) == *issued).then_some(id)
+    }
+
+    fn check_handoff(&self, focus: &crate::local_focus::Focus, report: &str, conversations: &Path) -> crate::tasks::CheckHandoff {
+        use crate::tasks::CheckHandoff;
+        match self.failed_check_task(focus, report, conversations) {
+            Some(id) => CheckHandoff::Reserved { id, binding: self.bindings[&id].clone() },
+            None => CheckHandoff::Unresolved,
+        }
+    }
+
+    fn correction_handoff(&self, focus: &crate::local_focus::Focus, report: &str, correction: &str, conversations: &Path)
+        -> Option<crate::tasks::CheckHandoff> {
+        use crate::tasks::{self, CheckHandoff};
+        let beyond = crate::local_focus::beyond_in(correction);
+        // All board commands in a correction go through the assignment check. Otherwise
+        // an unrelated priority change or reopen would reach the ordinary write path.
+        if beyond.is_none() && tasks::task_lines(correction).is_empty() {
+            return None;
+        }
+        let handoff = self.check_handoff(focus, report, conversations);
+        match beyond {
+            Some((Some(number), _)) if Some(number) != handoff.number() => Some(CheckHandoff::Unresolved),
+            _ => Some(handoff),
+        }
+    }
+}
+
 /// What asks `agent` in a trial with a real model (`local_trial_tests`).
 #[cfg(test)]
 pub(crate) fn trial_host(engine: &Engine, conv: &str, agent: &'static agents::Agent) -> impl council::Host {
@@ -3188,7 +3255,7 @@ impl RealHost {
 
     /// Admission reloads the universal board while holding the shared workload gate.
     fn reserve_work(&self, agent: &'static Agent, events: &[Event])
-        -> std::io::Result<(Option<crate::task_reservations::Lease>, String)> {
+        -> std::io::Result<(Option<crate::task_reservations::Lease>, TaskNote)> {
         let mut note = String::new();
         let mut numbers = HashMap::new();
         let mut handoffs = HashMap::new();
@@ -3292,10 +3359,12 @@ impl RealHost {
             numbers = keys.into_iter().map(|(id, key)| (key, id)).collect();
             Ok(claims)
         })?;
+        let mut sole_grant = None;
         if let Some(lease) = &lease {
             let granted: Vec<u32> = lease.claims().iter()
                 .filter_map(|claim| claim.task.as_ref().and_then(|key| numbers.get(key)).copied())
                 .collect();
+            if let [id] = granted.as_slice() { sole_grant = Some(*id); }
             if !granted.is_empty() {
                 let labels = granted.iter().map(|id| format!("#{id}")).collect::<Vec<_>>();
                 note.push_str(&format!("\nTasks reserved for this request: {}. Existing ownership remains authoritative; claim unowned work with TASK: take.",
@@ -3310,7 +3379,7 @@ impl RealHost {
                 note.push_str(handoff_guidance);
             }
         }
-        Ok((lease, note))
+        Ok((lease, TaskNote { text: note, sole_grant, bindings: handoff_bindings }))
     }
 
     /// The cloud AI a local model's out-of-reach task goes to: one of this council that is set
@@ -3329,7 +3398,7 @@ impl RealHost {
     }
 
     async fn wait_for_work(&self, agent: &'static Agent, events: &[Event], cancel: &CancellationToken)
-        -> Result<(Option<crate::task_reservations::Lease>, String), String> {
+        -> Result<(Option<crate::task_reservations::Lease>, TaskNote), String> {
         loop {
             if cancel.is_cancelled() { return Err("stopped".into()); }
             match self.reserve_work(agent, events) {
@@ -3793,7 +3862,7 @@ checking what it would remove (list the folder first), so everything else still 
             let _working = crate::link::working(&label);
             let (workload, task_note) = workload_host.wait_for_work(agent, &events, &cancel).await?;
             let workload = workload.ok_or_else(|| "Task workload admission returned no lease".to_string())?;
-            live.push_str(&task_note);
+            live.push_str(&task_note.text);
             // Every request reserves workload before acquiring PC capacity.
             if cancel.is_cancelled() { return Err("stopped".into()); }
             let initial_slot = local_process.then(|| try_agent_slot(&agent_slot_dir, agent_slot_limit));
@@ -3831,7 +3900,7 @@ checking what it would remove (list the folder first), so everything else still 
                     if let Some(text) = assist.answer {
                         let reply = Ok(agents::AgentReply { text, usage: None, model: None });
                         work_log.finish(&reply);
-                        return Ok(council::CompletedReply { reply, needs_project_folder: false, workload: Some(workload), maintenance });
+                        return Ok(council::CompletedReply { reply, needs_project_folder: false, workload: Some(workload), check_handoff: None, maintenance });
                     }
                     super_hint = assist.hint;
                 }
@@ -4050,6 +4119,7 @@ checking what it would remove (list the folder first), so everything else still 
             // A local model that reports its work finished has the project's checks run on it.
             // A failure goes back to it once in this turn with only the lines that say what
             // failed; "done" is held until the checks pass, and a check at its cap hands over.
+            let mut check_handoff = None;
             let reply = match (focus.as_ref(), checked_project.as_deref(), reply) {
                 (Some(focus), Some(project), Ok(first)) if focus.reports_finished(&first.text) => {
                     let checks = crate::work_check::plan(project, std::env::consts::OS, &crate::skills::library_dir(&data));
@@ -4080,10 +4150,13 @@ checking what it would remove (list the folder first), so everything else still 
                             work_log.checked(Some((&check, times)));
                             if times >= crate::local_focus::RETRY_CAP {
                                 let mut first = first;
+                                let handoff = task_note.check_handoff(focus, &first.text, workload_host.store.dir());
+                                let task = handoff.number();
+                                check_handoff = Some(handoff);
                                 first.text = format!(
                                     "{}\n\n{note}\n\n{}",
                                     crate::work_check::hold_done(first.text.trim_end()),
-                                    crate::local_focus::check_gave_up(&check, times, &evidence)
+                                    crate::local_focus::check_gave_up(&check, times, &evidence, task)
                                 );
                                 Ok(first)
                             } else {
@@ -4116,6 +4189,9 @@ checking what it would remove (list the folder first), so everything else still 
                                 // The fix the model answers with is posted under the note; with
                                 // no second answer, its report stands with "done" held back.
                                 settled.map(|mut fixed| {
+                                    check_handoff = task_note.correction_handoff(
+                                        focus, &first.text, &fixed.text, workload_host.store.dir(),
+                                    );
                                     let fixed_text = if fixed.text == first.text { String::new() } else { fixed.text.trim().to_string() };
                                     fixed.text = if fixed_text.is_empty() {
                                         format!("{}\n\n{note}", crate::work_check::hold_done(first.text.trim_end()))
@@ -4136,7 +4212,9 @@ checking what it would remove (list the folder first), so everything else still 
                 if let Some(members) = council_members.as_ref().filter(|_| crate::local_focus::says_beyond(&reply.text)) {
                     let board = crate::tasks::load(workload_host.store.dir(), &workload_host.conversation);
                     let cloud = workload_host.cloud_helper(members, &|a| agents::installed(a));
-                    if let Some(text) = crate::local_focus::hand_over(&reply.text, agent.id, &board, cloud.as_deref(), continuing) {
+                    if let Some(text) = crate::local_focus::hand_over(
+                        &reply.text, agent.id, &board, cloud.as_deref(), continuing, check_handoff.as_ref(),
+                    ) {
                         work_log.handed_over(cloud.as_deref(), &crate::local_focus::beyond_reason(&reply.text).unwrap_or_default());
                         if let Some(request) = handover_request.as_deref() {
                             crate::handover_log::record(&data, &crate::handover_log::Handover {
@@ -4177,6 +4255,10 @@ checking what it would remove (list the folder first), so everything else still 
                 // a rejected command is a receipt, even if the project was clean beforehand.
                 if local && crate::local_focus::proposes_action(&answer.text) {
                     answer.text = crate::work_check::hold_done_for_command(&answer.text);
+                } else if local {
+                    if let Some(text) = crate::work_check::hold_done_for_handoff(&answer.text, workload_host.store.dir()) {
+                        answer.text = text;
+                    }
                 }
                 if let Some((text, count)) = crate::local_focus::hold_local_command_batch(local, &answer.text) {
                     answer.text = text;
@@ -4254,6 +4336,7 @@ checking what it would remove (list the folder first), so everything else still 
                 reply,
                 needs_project_folder,
                 workload: Some(workload),
+                check_handoff,
                 maintenance,
             })
         })
@@ -4416,8 +4499,9 @@ checking what it would remove (list the folder first), so everything else still 
         Some(Box::pin(async move { crate::local_health::trouble(&conversation, &id, &data).await }))
     }
 
-    fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event) -> Option<String> {
+    fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event, check: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
         let mut ops = crate::tasks::task_lines(reply);
+        let mut checked_recipient = None;
         let mut notes = Vec::new();
         if !ops.is_empty() {
             let events = self.store.load(&self.conversation).unwrap_or_default();
@@ -4425,6 +4509,7 @@ checking what it would remove (list the folder first), so everything else still 
                 let named = crate::local_focus::focus(&events, agent.id, false)
                     .map(|focus| focus.explicit_task_numbers()).unwrap_or_default();
                 let board = crate::tasks::load(self.store.dir(), &self.conversation);
+                if let Some(check) = check { check.normalize(&board, &mut ops); }
                 let held = crate::tasks::retain_light_ops(&mut ops, &board, agent.id, &named);
                 if held > 0 {
                     let note = format!("Consilium held {held} task update(s) from {}. Local AIs can take only light tasks, their own tasks, or tasks the human names by number, and cannot change the effort of an unnamed task.", agent.name);
@@ -4443,8 +4528,9 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
             let permission = task_addition_permission(&events, event, agents::is_local(agent));
-            if let Ok((note, held)) = crate::tasks::apply_with_additions(self.store.dir(), &self.conversation, agent.id, &ops, permission) {
-                if let Some(note) = note {
+            if let Ok((update, held)) = crate::tasks::apply_reply(self.store.dir(), &self.conversation, agent.id, &ops, permission, check) {
+                checked_recipient = update.checked_recipient;
+                if let Some(note) = update.note {
                     notes.push(note);
                     self.ui.task_board_changed();
                     crate::peer_sync::share_board(&self.conversation);
@@ -4465,7 +4551,7 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
         }
-        (!notes.is_empty()).then(|| notes.join("\n"))
+        crate::tasks::TaskUpdate { note: (!notes.is_empty()).then(|| notes.join("\n")), checked_recipient }
     }
 }
 
@@ -4698,7 +4784,7 @@ mod tests {
             .await.expect("first workload gate becomes available").unwrap();
         let first = first.unwrap();
         assert!(first.claims().iter().any(|claim| claim.task.is_some()));
-        let (second, note) = tokio::time::timeout(Duration::from_secs(2),
+        let (second, TaskNote { text: note, .. }) = tokio::time::timeout(Duration::from_secs(2),
             host_b.wait_for_work(agent, &[], &cancel))
             .await.expect("second workload gate becomes available").unwrap();
         let second = second.unwrap();
@@ -4754,7 +4840,7 @@ mod tests {
         assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         assert!(ui.0.lock().unwrap().iter().any(|activity| activity.detail == "Waiting for PC capacity"));
 
-        let (competing, note) = host_b.reserve_work(agent, &[]).unwrap();
+        let (competing, TaskNote { text: note, .. }) = host_b.reserve_work(agent, &[]).unwrap();
         let competing = competing.unwrap();
         assert!(competing.claims().iter().all(|claim| claim.task.is_none()));
         assert!(note.contains("Tasks running in other requests: #1"));
@@ -4891,6 +4977,12 @@ mod tests {
 
     async fn ask_named_local_model(engine: &Engine, conv: &str, name: &str, model: &str, replies: Vec<&'static str>)
         -> (AgentReply, Vec<(String, String)>) {
+        let (done, prompts) = ask_local_turn(engine, conv, name, model, replies).await;
+        (done.reply.expect("the local model produces a reply"), prompts)
+    }
+
+    async fn ask_local_turn(engine: &Engine, conv: &str, name: &str, model: &str, replies: Vec<&'static str>)
+        -> (council::CompletedReply, Vec<(String, String)>) {
         let (base_url, sent) = scripted_local_model(replies).await;
         let agent = crate::customai::test_agent(crate::customai::CustomAi {
             id: name.to_lowercase(), name: name.into(), base_url, model: model.into(),
@@ -4905,7 +4997,7 @@ mod tests {
             .await.expect("the local model answers").unwrap();
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
-        (done.reply.expect("the local model produces a reply"), prompts)
+        (done, prompts)
     }
 
     #[tokio::test]
@@ -5754,8 +5846,205 @@ mod tests {
         let (reply, prompts) = ask_local_model(&engine, &conv, "CheckB", vec!["It should pass now.", fix]).await;
         assert_eq!(prompts.len(), 1, "no third try: {}", prompts.last().map(|(_, prompt)| &prompt[prompt.len().saturating_sub(900)..]).unwrap_or_default());
         assert!(prompts[0].1.contains(&format!("`{FAILS}` has failed 2 times")), "the brief warned that this was the last try");
-        assert!(reply.text.contains(&format!("The check `{FAILS}` has failed 3 times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: `{FAILS}` fails 3 times: {WHY}")), "{}", reply.text);
+        assert!(reply.text.contains(&format!("The check `{FAILS}` has failed 3 times for this request, which is the limit for a local AI.\nBEYOND: `{FAILS}` fails 3 times: {WHY}")), "{}", reply.text);
+        assert!(crate::prompt::mentioned_agents(&reply.text).is_empty(), "{}", reply.text);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_checks_require_one_current_reserved_assignment() {
+        use crate::tasks::{self, Op};
+        let dir = std::env::temp_dir().join(format!("consilium-check-target-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Check target").unwrap().id;
+        let root = engine.store.dir();
+        let who = "gpt";
+        tasks::apply(root, &conv, who, &[
+            Op::Take { task: "First active task".into() },
+            Op::Take { task: "Second active task".into() },
+        ]).unwrap();
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec![who.into()], 1));
+        let (lease, mut note) = host.reserve_work(agents::by_id(who).unwrap(), &[]).unwrap();
+        assert_eq!(note.bindings.len(), 2);
+        let ask = engine.store.append(&conv, "human", "message", vec![who.into()], "Work through your open tasks").unwrap();
+        let auto = engine.store.append(&conv, council::CONSILIUM, "system", vec![], "Auto-continue (round 1)").unwrap();
+        let focus = crate::local_focus::focus(&[ask, auto], who, true).unwrap();
+        assert!(focus.continuing());
+        let report = "```text\nTASK: done #1\n```\nTASK: completed #2";
+        assert_eq!(note.failed_check_task(&focus, report, root), Some(2));
+        for unclear in ["Done.", "TASK: done #1\nTASK: done #2", "TASK: done Second active task", "TASK: done #99"] {
+            assert_eq!(note.failed_check_task(&focus, unclear, root), None, "{unclear}");
+        }
+        note.bindings.remove(&1);
+        // A granted but unowned task has no binding. That does not make the other grant unique.
+        assert_eq!(note.failed_check_task(&focus, "Done.", root), None);
+        assert_eq!(note.failed_check_task(&focus, "TASK: take #1\nDone.", root), None);
+        assert_eq!(note.failed_check_task(&focus, report, root), Some(2));
+        assert_eq!(note.failed_check_task(&focus, "TASK: done #1", root), None);
+        let ask = engine.store.append(&conv, "human", "message", vec![who.into()], "Fix task #2 and check it").unwrap();
+        let named = crate::local_focus::focus(&[ask], who, true).unwrap();
+        assert_eq!(note.failed_check_task(&named, "Done.", root), Some(2));
+        let guard = note.check_handoff(&named, report, root);
+        for action in ["TASK: blocked #1 - failed", "TASK: hand #1 to @claude", "TASK: priority #1 high",
+            "TASK: reopen #1", "TASK: drop #1", "TASK: take #1", "TASK: add unrelated task"] {
+            let handoff = note.correction_handoff(&focus, report, action, root).unwrap();
+            let (change, held) = tasks::apply_reply(root, &conv, who, &tasks::task_lines(action),
+                tasks::additions::Additions::Hold, Some(&handoff)).unwrap();
+            assert!(change.note.is_none() && change.checked_recipient.is_none() && held.count == 1, "{action}");
+        }
+        assert!(note.correction_handoff(&focus, report, "Checking again.", root).is_none());
+        let mut ops = tasks::task_lines("TASK: blocked Second active task - check failed");
+        guard.normalize(&tasks::load(root, &conv), &mut ops);
+        assert_eq!(tasks::retain_numbered_ops(&mut ops, &named.explicit_task_numbers()), 0);
+        assert!(matches!(ops.as_slice(), [Op::Block { task, .. }] if task == "#2"));
+        let apply = |moves: &[Op], check: &tasks::CheckHandoff| {
+            tasks::apply_reply(root, &conv, who, moves, tasks::additions::Additions::Hold, Some(check)).unwrap()
+        };
+        assert!(apply(&ops, &tasks::CheckHandoff::Unresolved).0.note.is_none());
+        assert!(apply(&tasks::task_lines("TASK: blocked #1 - wrong row"), &guard).0.note.is_none());
+        assert!(apply(&tasks::task_lines("TASK: blocked #2 - waiting\nTASK: hand #2 to @claude"), &guard).0.note.is_none());
+        // Same visible owner and number, but the original assignment is no longer valid.
+        for to in ["claude", who] {
+            tasks::apply(root, &conv, "human", &[Op::Hand { task: "#2".into(), to: to.into() }]).unwrap();
+            assert_eq!(note.failed_check_task(&named, report, root), None);
+            let (changed, held) = apply(&ops, &guard);
+            assert!(changed.note.is_none() && held.count == 1);
+            let (stale, _) = apply(&tasks::task_lines("TASK: hand #2 to @gemini"), &guard);
+            assert!(stale.note.is_none() && stale.checked_recipient.is_none());
+        }
+        drop(lease);
+        let (_lease, fresh) = host.reserve_work(agents::by_id(who).unwrap(), &[]).unwrap();
+        let fresh = fresh.check_handoff(&named, report, root);
+        let (saved, _) = apply(&tasks::task_lines("TASK: hand #1 to @gemini\nTASK: hand #2 to @claude"), &fresh);
+        assert!(saved.note.is_some());
+        assert_eq!(saved.checked_recipient.as_deref(), Some("claude"));
+        drop(_lease);
+        let (last_lease, last) = host.reserve_work(agents::by_id(who).unwrap(), &[]).unwrap();
+        assert_eq!(last.failed_check_task(&focus, "Done.", root), Some(1));
+        assert_eq!(last.failed_check_task(&focus, "TASK: take #2\nDone.", root), None);
+        drop(last_lease);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_check_correction_cannot_reprioritize_another_task() {
+        use crate::tasks::{self, Op, Priority};
+        let dir = std::env::temp_dir().join(format!("consilium-check-priority-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".consilium")).unwrap();
+        let check = "git no-such-command-consilium";
+        std::fs::write(project.join(".consilium/checks.txt"), format!("{check}\n")).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Check priority").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+        let who = "localpriority";
+        tasks::apply(engine.store.dir(), &conv, who, &[
+            Op::Take { task: "Keep the pager working".into() },
+            Op::Take { task: "Change the width type".into() },
+        ]).unwrap();
+        engine.store.append(&conv, "human", "message", vec![who.into()],
+            "Fix the width type and make the width check pass").unwrap();
+        ran_ok(&engine, &conv, who, "LocalPriority", "```bash\ntouch width\n```", 0);
+        let (done, prompts) = ask_local_turn(&engine, &conv, "LocalPriority", "qwen-test",
+            vec!["Changed the width.\nTASK: done #2", "Width still fails.\nTASK: priority #1 high"]).await;
+        let reply = done.reply.unwrap();
+        assert_eq!(prompts.len(), 2, "{}", reply.text);
+        let ops = tasks::task_lines(&reply.text);
+        assert!(matches!(ops.as_slice(), [Op::Priority { .. }]), "{}", reply.text);
+        let (changed, held) = tasks::apply_reply(engine.store.dir(), &conv, who, &ops,
+            tasks::additions::Additions::Hold, done.check_handoff.as_ref()).unwrap();
+        assert!(changed.note.is_none() && held.count == 1, "{:?}", changed.note);
+        assert_eq!(tasks::load(engine.store.dir(), &conv).tasks[0].priority, Priority::Normal);
+        drop(done.workload);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_local_handoffs_hold_only_the_matching_completion_in_either_order() {
+        use crate::tasks::{self, Op, Status};
+        for text in [
+            "TASK: done #2\nTASK: hand #2 to @gpt\nTASK: done #1",
+            "TASK: handoff #2 to @ChatGPT\nTASK: finished #2\nTASK: did #1",
+            "TASK: COMPLETE: Second task\nTASK: give #2 to @gpt\nTASK: finish #1",
+            "TASK: give Second task to @gpt\nTASK: completed 2.\nTASK: done #1",
+        ] {
+            let dir = std::env::temp_dir().join(format!("consilium-explicit-hand-{}", uuid::Uuid::new_v4()));
+            let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+            let conv = engine.store.create("Explicit handoff").unwrap().id;
+            let root = engine.store.dir();
+            let who = "localexplicit";
+            tasks::apply(root, &conv, who, &tasks::task_lines("TASK: take First task\nTASK: take Second task\nTASK: take Third task")).unwrap();
+            let before = tasks::load(root, &conv);
+            engine.store.append(&conv, "human", "message", vec![who.into()], "Report progress on your tasks").unwrap();
+            let (reply, _) = ask_local_model(&engine, &conv, "LocalExplicit", vec![text]).await;
+            let ops = tasks::task_lines(&reply.text);
+            assert!(matches!(ops.as_slice(), [Op::Hand { .. }, Op::Done { task }] if task == "#1"), "{}", reply.text);
+            tasks::apply(root, &conv, who, &ops).unwrap();
+            let after = tasks::load(root, &conv);
+            assert_eq!(after.tasks[0].status, Status::Done);
+            assert_eq!(after.tasks[1].status, Status::Doing);
+            assert_eq!(after.tasks[1].owner.as_deref(), Some("gpt"));
+            assert_eq!(after.tasks[2], before.tasks[2]);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_handoff_keeps_the_failed_task_open_and_leaves_other_work_alone() {
+        use crate::tasks::{self, Op, Status};
+        let dir = std::env::temp_dir().join(format!("consilium-check-handoff-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".consilium")).unwrap();
+        let check = "git no-such-command-consilium";
+        std::fs::write(project.join(".consilium/checks.txt"), format!("{check}\n")).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Check handoff").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+        let who = "localhandoff";
+        tasks::apply(engine.store.dir(), &conv, who, &[
+            Op::Take { task: "Keep the pager working".into() },
+            Op::Take { task: "Change the width type".into() },
+        ]).unwrap();
+        engine.store.append(&conv, "human", "message", vec![who.into()],
+            "Fix task #2 and make the width check pass").unwrap();
+        let failed = crate::work_check::failed_note(check, "width error");
+        let attempt = format!("{failed}\n\n```bash\ntouch width\n```");
+        ran_ok(&engine, &conv, who, "LocalHandoff", &attempt, 1);
+        let (corrected, prompts) = ask_local_model(&engine, &conv, "LocalHandoff",
+            vec!["Changed the width.\nTASK: done #2", "BEYOND: width check still fails"]).await;
+        assert_eq!(prompts.len(), 2, "{}", corrected.text);
+        assert!(matches!(tasks::task_lines(&corrected.text).as_slice(),
+            [Op::Hand { task, .. } | Op::Block { task, .. }] if task == "#2"), "{}", corrected.text);
+        let (conflict, _) = ask_local_model(&engine, &conv, "LocalHandoff",
+            vec!["Changed the width.\nTASK: done #2", "BEYOND: #1 width check still fails"]).await;
+        assert!(tasks::task_lines(&conflict.text).is_empty(), "{}", conflict.text);
+        assert!(crate::prompt::mentioned_agents(&conflict.text).is_empty(), "{}", conflict.text);
+        ran_ok(&engine, &conv, who, "LocalHandoff", &attempt, 1);
+        let (mixed, _) = ask_local_model(&engine, &conv, "LocalHandoff",
+            vec!["TASK: complete #2\nBEYOND: #2 needs a dependency"]).await;
+        assert!(matches!(tasks::task_lines(&mixed.text).as_slice(),
+            [Op::Hand { task, .. } | Op::Block { task, .. }] if task == "#2"), "{}", mixed.text);
+
+        let (done, prompts) = ask_local_turn(&engine, &conv, "LocalHandoff", "qwen-test",
+            vec!["Changed the width.\nTASK: finished #2"]).await;
+        let reply = done.reply.unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(reply.text.contains("BEYOND: #2 "), "{}", reply.text);
+        let ops = tasks::task_lines(&reply.text);
+        assert!(matches!(ops.as_slice(), [Op::Hand { task, .. } | Op::Block { task, .. }] if task == "#2"), "{ops:?}");
+        let guard = done.check_handoff.as_ref().expect("the check must reach the board write");
+        assert_eq!(guard.number(), Some(2));
+        let (changed, held) = tasks::apply_reply(engine.store.dir(), &conv, who, &ops,
+            tasks::additions::Additions::Hold, Some(guard)).unwrap();
+        assert!(changed.note.is_some() && held.count == 0);
+        drop(done.workload);
+        let board = tasks::load(engine.store.dir(), &conv);
+        let row = |id| board.tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!((row(1).owner.as_deref(), row(1).status), (Some(who), Status::Doing));
+        assert!(row(2).status == Status::Blocked || (row(2).status == Status::Doing && row(2).owner.as_deref() != Some(who)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -7752,6 +8041,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn linked_checked_handoff_keeps_waits_until_confirmation_and_allows_other_questions() {
+        prompt::set_here("Windows PC");
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("linked checked handoff").unwrap().id;
+        let root = app.store.dir();
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        crate::waiting::set_ci(root, &conv, "gpt", "abc1234").unwrap();
+        let deliver = |text: &str, to: Vec<String>| {
+            let event = app.store.append_imported(&conv, "peerlocal", "message", to, text, Some("MacBook".into()), None).unwrap();
+            app.from_linked(&conv, &event, &|| true);
+        };
+        let pending = format!("{}TASK: give #2 to @ChatGPT-windows-pc\n@gpt-windows-pc please take it", prompt::HANDOFF_PROPOSAL);
+        deliver(&pending, vec![]);
+        deliver(&pending, vec!["gpt-other-host".into()]);
+        deliver(&format!("{}\nTASK: hand #2 to @ChatGPT-windows-pc", crate::work_check::failed_note("cargo test", "error")), vec![]);
+        assert!(app.store.is_waiting(&conv, "gpt"));
+        assert!(!app.busy(&conv), "a rejected proposal cannot start a passive turn");
+        deliver(&format!("{pending}\n@claude-windows-pc check the log"), vec![]);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(app.store.is_waiting(&conv, "gpt"));
+        deliver(&pending, vec!["gpt-windows-pc".into()]);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(!app.store.is_waiting(&conv, "gpt"));
+        let replies: Vec<_> = app.store.load(&conv).unwrap().into_iter()
+            .filter(|e| e.kind == "message" && e.via.is_none()).map(|e| e.sender).collect();
+        assert_eq!(replies, ["claude", "gpt"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_fresh_linked_mention_answers_after_previous_local_and_remote_answers() {
         prompt::set_here("Windows PC");
         let (app, term, dir) = pair(10);
@@ -8258,7 +8577,7 @@ mod tests {
         let task_key = restored.keys.get(&1).unwrap();
 
         let acquire = |host: &RealHost| {
-            let (lease, note) = host.reserve_work(agent, &events).unwrap();
+            let (lease, TaskNote { text: note, .. }) = host.reserve_work(agent, &events).unwrap();
             let lease = lease.expect("reservation must return a lease");
             assert!(lease.claims().iter().any(|claim|
                 claim.task.as_deref() == Some(task_key.as_str())));
@@ -8269,7 +8588,7 @@ mod tests {
         };
 
         let granted = acquire(&owner);
-        let (blocked, note) = competitor.reserve_work(agent, &events).unwrap();
+        let (blocked, TaskNote { text: note, .. }) = competitor.reserve_work(agent, &events).unwrap();
         let blocked = blocked.expect("competing request must retain its request lease");
         assert!(blocked.claims().iter().all(|claim| claim.task.is_none()));
         assert!(note.contains("Tasks running in other requests: #1"));

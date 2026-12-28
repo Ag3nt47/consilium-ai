@@ -2023,7 +2023,46 @@ fn follow_up_parent(board: &Board, who: &str, ops: &[Op]) -> Option<u32> {
     (referenced.len() == 1).then(|| *referenced.iter().next().unwrap())
 }
 
-/// All checks use the locked shared board, including changes earlier in this reply.
+/// A check can fail without identifying one current assignment. Keep that distinct from
+/// an ordinary reply, which may legitimately update several tasks.
+#[derive(Debug)]
+pub enum CheckHandoff {
+    Unresolved,
+    Reserved { id: u32, binding: String },
+}
+
+impl CheckHandoff {
+    pub(crate) fn number(&self) -> Option<u32> {
+        match self {
+            Self::Reserved { id, .. } => Some(*id),
+            Self::Unresolved => None,
+        }
+    }
+
+    /// The model can give a title for a blocker it already supplied. Use the same lookup
+    /// as hand_over before the numbered-assignment filter, only for the reserved task.
+    pub(crate) fn normalize(&self, board: &Board, ops: &mut [Op]) {
+        let Some(id) = self.number() else { return };
+        for op in ops {
+            if let Op::Block { task, .. } | Op::Hand { task, .. } = op {
+                if board.reference_matches(task, id) {
+                    *task = format!("#{id}");
+                }
+            }
+        }
+    }
+
+    fn current(&self, stored: &StoredBoard, who: &str) -> Result<Option<u32>, String> {
+        let Self::Reserved { id, binding } = self else { return Ok(None) };
+        if !stored.board.tasks.iter().any(|row| row.id == *id && row.status == Status::Doing
+            && row.owner.as_deref() == Some(who)) {
+            return Ok(None);
+        }
+        let assignments = handoff::assignment_bindings(stored, &dispatch_keys(stored)?)?;
+        Ok(assignments.get(id).filter(|assignment| handoff::issued_binding(assignment, *id) == *binding).map(|_| *id))
+    }
+}
+
 pub(crate) fn apply_with_additions(
     conversations: &Path,
     conversation: &str,
@@ -2031,18 +2070,52 @@ pub(crate) fn apply_with_additions(
     ops: &[Op],
     permission: Additions,
 ) -> Result<(Option<String>, HeldAdditions), String> {
+    apply_reply(conversations, conversation, who, ops, permission, None)
+        .map(|(update, held)| (update.note, held))
+}
+
+/// The recipient is known only after the checked transfer has been saved under the board lock.
+#[derive(Default)]
+pub struct TaskUpdate {
+    pub note: Option<String>,
+    pub checked_recipient: Option<String>,
+}
+
+/// Validate the original assignment under the same lock as the write. A correction to a
+/// failed check may transfer or block that task once, never change another task.
+pub(crate) fn apply_reply(
+    conversations: &Path,
+    conversation: &str,
+    who: &str,
+    ops: &[Op],
+    permission: Additions,
+    check: Option<&CheckHandoff>,
+) -> Result<(TaskUpdate, HeldAdditions), String> {
     if ops.is_empty() {
-        return Ok((None, HeldAdditions::default()));
+        return Ok(Default::default());
     }
     let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
+    let mut held = HeldAdditions::default();
+    let ops = if let Some(check) = check {
+        let current = check.current(&stored, who)?;
+        let mut eligible = ops.iter().filter(|op| matches!(op,
+            Op::Hand { task, .. } | Op::Block { task, .. }
+                if current.is_some_and(|id| exact_task_number(task) == Some(id))));
+        let (Some(selected), None) = (eligible.next(), eligible.next()) else {
+            held.hold("failed check", "task assignment changed or handoff is ambiguous");
+            return Ok((TaskUpdate::default(), held));
+        };
+        std::slice::from_ref(selected)
+    } else {
+        ops
+    };
     let before = stored.board.clone();
     let board = &mut stored.board;
     let now = crate::store::now_ms();
     let mut said = Vec::new();
     let mut merges = Vec::new();
     let mut transferred = HashSet::new();
-    let mut held = HeldAdditions::default();
     let mut new_ids = HashSet::new();
     let parent = (permission == Additions::FollowUp).then(|| follow_up_parent(&before, who, ops)).flatten();
     for op in ops {
@@ -2135,7 +2208,7 @@ pub(crate) fn apply_with_additions(
         }
     }
     if said.is_empty() {
-        return Ok((None, held));
+        return Ok((TaskUpdate::default(), held));
     }
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
@@ -2144,12 +2217,13 @@ pub(crate) fn apply_with_additions(
     for (source, target) in merges { archive_merge(conversations, &source, &target, who, now)?; }
     record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
-    Ok((Some(format!(
-        "Tasks: {} {}. {}",
-        name(who),
-        said.join("; "),
-        progress
-    )), held))
+    let checked_recipient = check.and_then(CheckHandoff::number)
+        .filter(|id| transferred.contains(id))
+        .and_then(|id| stored.board.tasks.iter().find(|row| row.id == id)?.owner.clone());
+    Ok((TaskUpdate {
+        note: Some(format!("Tasks: {} {}. {}", name(who), said.join("; "), progress)),
+        checked_recipient,
+    }, held))
 }
 
 /// One change named in the note `apply` posts, as the scorecard counts it.
@@ -2241,7 +2315,7 @@ fn duplicate_reference(note: Option<&str>) -> Option<u32> {
     note.strip_prefix("duplicate of #")?.trim_end_matches('.').parse().ok()
 }
 
-fn exact_task_number(reference: &str) -> Option<u32> {
+pub(crate) fn exact_task_number(reference: &str) -> Option<u32> {
     reference.trim().strip_prefix('#')?.parse().ok()
 }
 
@@ -2424,6 +2498,24 @@ fn plan_title(line: &str) -> Option<String> {
 }
 
 impl Board {
+    pub(crate) fn reference_matches(&self, reference: &str, id: u32) -> bool {
+        self.find(reference).is_some_and(|index| self.tasks[index].id == id)
+    }
+
+    /// Resolve completion references as find_or_add does, and transfers as Op::Hand does.
+    /// Compare the whole reply before either operation can change the task.
+    pub(crate) fn handed_off_in(&self, completion: &str, ops: &[Op]) -> bool {
+        let Some(completion) = clean(completion) else { return false };
+        let row = self.find(&completion);
+        ops.iter().any(|op| match op {
+            Op::Hand { task, .. } => match row {
+                Some(index) => self.find(task) == Some(index),
+                None => task.eq_ignore_ascii_case(&completion),
+            },
+            _ => false,
+        })
+    }
+
     fn find(&self, reference: &str) -> Option<usize> {
         let r = reference.trim().trim_end_matches('.');
         let digits = r.strip_prefix('#').unwrap_or(r);
@@ -2767,6 +2859,19 @@ fn name(id: &str) -> String {
 /// `TASK: hand <#n> to @name` · `TASK: add <title>` · `TASK: reopen <#n>` · `TASK: drop <#n>`.
 /// Lines inside fenced code blocks are ignored, so examples don't change the board.
 pub fn task_lines(text: &str) -> Vec<Op> {
+    parse_task_lines(text, crate::prompt::handoff_target)
+}
+
+/// Defer the handles as written. Looking up an already resolved id as a
+/// display name again can select a different member and clear the wrong wait.
+pub(crate) fn handoff_targets(text: &str) -> impl Iterator<Item = String> {
+    parse_task_lines(text, str::to_owned).into_iter().filter_map(|op| match op {
+        Op::Hand { to, .. } => Some(to),
+        _ => None,
+    })
+}
+
+fn parse_task_lines(text: &str, resolve: fn(&str) -> String) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut fenced = false;
     for line in text.lines() {
@@ -2797,7 +2902,7 @@ pub fn task_lines(text: &str) -> Vec<Op> {
             "hand" | "handoff" | "give" => match arg.rsplit_once(" to ") {
                 Some((task, to)) => Op::Hand {
                     task: task.trim().into(),
-                    to: to.trim().into(),
+                    to: resolve(to.trim()),
                 },
                 None => continue,
             },
@@ -2860,12 +2965,15 @@ pub fn title_line(text: &str) -> Option<String> {
 }
 
 fn split_reason(arg: &str) -> (String, Option<String>) {
-    for sep in [" — ", " -- ", " - ", ": ", " because "] {
-        if let Some((task, why)) = arg.split_once(sep) {
-            return (task.trim().into(), Some(why.trim().into()));
-        }
+    // Prefer an explicit #n over separators in the evidence (e.g. cargo test -- ...).
+    // For titles, keep the first match in the existing delimiter order.
+    let parts = [" — ", " -- ", " - ", ": ", " because "].into_iter()
+        .filter_map(|sep| arg.split_once(sep))
+        .min_by_key(|(task, _)| exact_task_number(task).is_none());
+    match parts {
+        Some((task, why)) => (task.trim().into(), Some(why.trim().into())),
+        None => (arg.into(), None),
     }
-    (arg.into(), None)
 }
 
 /// The board and how to change it, for an AI's instructions.
@@ -5025,6 +5133,85 @@ mod tests {
         assert_eq!(owners, vec!["gpt", "gemini"]);
         assert_eq!(copy.tasks[0].by, "claude-msi-agent47");
         assert_eq!(name("gemini-lukes-mbp"), "Gemini (lukes-mbp)");
+    }
+
+    #[test]
+    fn numbered_blockers_keep_separators_inside_the_reason() {
+        for sep in [" - ", " -- ", " — ", ": ", " because "] {
+            let reason = "cargo test -- --nocapture — failed: check #1 - missing file";
+            let arg = format!("#2{sep}{reason}");
+            assert_eq!(split_reason(&arg), ("#2".into(), Some(reason.into())), "{arg}");
+        }
+        // A title can itself contain a colon or a hyphen.
+        assert_eq!(split_reason("UI: editor - selection — needs review"),
+            ("UI: editor - selection".into(), Some("needs review".into())));
+    }
+
+    #[test]
+    fn checked_handoff_saves_the_same_recipient_as_the_mention() {
+        let d = dir();
+        let who = "qwen";
+        apply(&d, "chat", who, &task_lines("TASK: take Review docs\nTASK: take Repair parser")).unwrap();
+        let snapshot = handoff::load_dispatch(&d).unwrap();
+        let guard = CheckHandoff::Reserved {
+            id: 2, binding: handoff::issued_binding(&snapshot.bindings[&2], 2),
+        };
+        let ops = task_lines("TASK: hand #1 to @claude\nTASK: hand #2 to @ChatGPT");
+        let (change, held) = apply_reply(&d, "chat", who, &ops, Additions::Hold, Some(&guard)).unwrap();
+        let board = load(&d, "chat");
+        assert_eq!(held.count, 0);
+        assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+        let mentioned = crate::prompt::mentioned_agents("@ChatGPT");
+        assert_eq!(mentioned, ["gpt"]);
+        assert_eq!(change.checked_recipient.as_ref(), mentioned.first());
+        assert_eq!(board.tasks[1].owner, change.checked_recipient);
+        let (retry, held) = apply_reply(&d, "chat", who, &ops, Additions::Hold, Some(&guard)).unwrap();
+        assert!(retry.checked_recipient.is_none() && held.count == 1);
+        assert_eq!(load(&d, "chat").tasks, board.tasks);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn handoff_mentions_use_original_handles_even_when_owner_ids_differ() {
+        let text = "TASK: hand #1 to @ChatGPT\n```text\nTASK: give #2 to @claude\n```\nTASK: handoff #3 to @ChatGPT-Desk";
+        assert_eq!(handoff_targets(text).collect::<Vec<_>>(), ["@ChatGPT", "@ChatGPT-Desk"]);
+        assert_eq!(task_lines(text), task_lines("TASK: hand #1 to @gpt\nTASK: hand #3 to @gpt-desk"));
+    }
+
+    #[test]
+    fn handoff_aliases_keep_the_linked_computer_and_leave_unknown_handles_alone() {
+        let mut b = Board::default();
+        b.apply("claude", &Op::Take { task: "Check linked build".into() }, 1);
+        let hand = |to: &str| task_lines(&format!("TASK: hand #1 to {to}")).remove(0);
+        b.apply("claude", &hand("@ChatGPT-other-host"), 2).unwrap();
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("gpt-other-host"));
+        localize(&mut b, "other-host", Some("here"));
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("gpt"));
+        b.apply("gpt", &hand("@externalmodel-other-host"), 3).unwrap();
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("externalmodel-other-host"));
+    }
+
+    #[test]
+    fn failed_check_without_cloud_blocks_only_the_reserved_row_with_the_full_reason() {
+        let d = dir();
+        let who = "qwen";
+        apply(&d, "chat", who, &task_lines("TASK: take Review docs\nTASK: take Repair parser")).unwrap();
+        let snapshot = handoff::load_dispatch(&d).unwrap();
+        let guard = CheckHandoff::Reserved {
+            id: 2, binding: handoff::issued_binding(&snapshot.bindings[&2], 2),
+        };
+        let failed = crate::local_focus::check_gave_up("cargo test -- --nocapture", 3, "missing file", Some(2));
+        let reply = crate::local_focus::hand_over(&failed, who, &snapshot.board, None, true, Some(&guard)).unwrap();
+        let (change, held) = apply_reply(&d, "chat", who, &task_lines(&reply), Additions::Hold, Some(&guard)).unwrap();
+        assert!(change.note.is_some() && held.count == 0, "{reply}");
+        assert!(change.checked_recipient.is_none());
+        let board = load(&d, "chat");
+        assert_eq!(board.tasks.len(), 2);
+        assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+        assert_eq!(board.tasks[1].status, Status::Blocked);
+        assert_eq!(board.tasks[1].note.as_deref(),
+            Some("beyond a local model: `cargo test -- --nocapture` fails 3 times: missing file"));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

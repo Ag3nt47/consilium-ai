@@ -1175,6 +1175,18 @@ impl Store {
         )
     }
 
+    /// The usual task-board note doubles as a durable routing receipt. A
+    /// checked proposal without this exact local receipt grants no peer wake.
+    pub(crate) fn append_handoff_note(
+        &self, answer: &Event, note: &str, about: Vec<String>, owner: Option<String>,
+    ) -> Result<Event, String> {
+        self.append_full(
+            &answer.conversation, crate::council::CONSILIUM, "system", owner.into_iter().collect(),
+            &format!("{note}{}", crate::prompt::HANDOFF_RECORDED), None, vec![], about, None, false, None, None,
+            DeliveryContext { trigger: Some(answer.id.clone()), signal_group: None },
+        )
+    }
+
     pub fn append_with_usage(
         &self,
         id: &str,

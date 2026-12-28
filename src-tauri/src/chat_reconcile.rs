@@ -976,9 +976,10 @@ fn retry_conversation(
         }
         let (prepared, omitted) = sync.prepared_attachments(event);
         let chunks = sync.attachment_packets(event, &prepared);
-        let payload = serde_json::to_value(Shared {
+        let Some((kind, to)) = chat_targets(event, || crate::prompt::handoff_receipt(event, &events)) else { continue };
+        let payload = contribution_payload(Shared {
             conversation: conversation.to_string(), title: String::new(), id: event.id.clone(),
-            sender: event.sender.clone(), kind: "message".into(), to: event.to.clone(), text: event.text.clone(),
+            sender: event.sender.clone(), kind, to, text: event.text.clone(),
             via: None, owner: Some(node.to_string()), history: vec![],
             routing: ChatRouting::outgoing(event, |trigger| {
                 events.iter().find(|candidate| candidate.id == trigger)
@@ -2479,6 +2480,38 @@ mod tests {
         assert_eq!(reconnect_conversations(&mirror, "another-node"), 1);
         mirror.reconciliation.listed.store(420, Ordering::Relaxed);
         assert_eq!(reconnect_conversations(&mirror, "another-node"), 420);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn linked_checked_handoff_retry_recovers_only_the_matching_local_receipt() {
+        let (root, owner, mirror, conversation) = setup();
+        owner.store.append(&conversation, "human", "message", vec![], "Begin").unwrap();
+        repair(&owner, &mirror, &conversation);
+        let local = mirror.mirrors.lock().unwrap().map.values().next().unwrap().clone();
+        let text = format!("{}TASK: hand #2 to @ChatGPT-windows-pc", crate::prompt::HANDOFF_PROPOSAL);
+        let first = mirror.store.append(&local, "claude", "message", vec![], &text).unwrap();
+        mirror.store.append_handoff_note(&first, "Tasks: held", vec![], None).unwrap();
+        let second = mirror.store.append(&local, "claude", "message", vec![], &text).unwrap();
+        mirror.store.append_handoff_note(&second, "Tasks: assigned", vec![], Some("gpt-windows-pc".into())).unwrap();
+        let ids = HashSet::from([first.id, second.id]);
+        drop(mirror);
+        let restored = Sync::new(Arc::new(Store::new(root.join("mirror/conversations")).unwrap()), &root.join("mirror"));
+        *restored.me.lock().unwrap() = "mirror-node".into();
+        let mut packets = Vec::new();
+        retry_conversation(&restored, &local, "owner-node", &conversation, &ids, |payload| { packets.push(payload); true });
+        assert_eq!(packets.len(), 2);
+        assert!(packets.iter().all(|item| item["kind"] == CHECKED_HANDOFF && item["text"] == text));
+        assert!(packets.iter().all(|item| item["owner"].is_null() && item["handoff_owner"] == "owner-node"));
+        assert_eq!(packets[0]["to"], serde_json::json!([]));
+        assert_eq!(packets[1]["to"], serde_json::json!(["gpt-windows-pc"]));
+        for (i, payload) in packets.into_iter().enumerate() {
+            let received = owner.file(&packet("mirror-node", payload.clone()), "MacBook").unwrap().unwrap();
+            assert_eq!(received.conversation, conversation);
+            assert_eq!(received.text, text);
+            assert_eq!(crate::prompt::mentioned_on(&text, "windows-pc", &received.to).len(), i);
+            assert!(owner.file(&packet("mirror-node", payload), "MacBook").unwrap().is_none());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
