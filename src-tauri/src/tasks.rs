@@ -2845,6 +2845,19 @@ fn name(id: &str) -> String {
 /// `TASK: hand <#n> to @name` · `TASK: add <title>` · `TASK: reopen <#n>` · `TASK: drop <#n>`.
 /// Lines inside fenced code blocks are ignored, so examples don't change the board.
 pub fn task_lines(text: &str) -> Vec<Op> {
+    parse_task_lines(text, crate::prompt::handoff_target)
+}
+
+/// Defer the handles as written. Looking up an already resolved id as a
+/// display name again can select a different member and clear the wrong wait.
+pub(crate) fn handoff_targets(text: &str) -> impl Iterator<Item = String> {
+    parse_task_lines(text, str::to_owned).into_iter().filter_map(|op| match op {
+        Op::Hand { to, .. } => Some(to),
+        _ => None,
+    })
+}
+
+fn parse_task_lines(text: &str, resolve: fn(&str) -> String) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut fenced = false;
     for line in text.lines() {
@@ -2875,7 +2888,7 @@ pub fn task_lines(text: &str) -> Vec<Op> {
             "hand" | "handoff" | "give" => match arg.rsplit_once(" to ") {
                 Some((task, to)) => Op::Hand {
                     task: task.trim().into(),
-                    to: to.trim().into(),
+                    to: resolve(to.trim()),
                 },
                 None => continue,
             },
@@ -5118,6 +5131,50 @@ mod tests {
         // A title can itself contain a colon or a hyphen.
         assert_eq!(split_reason("UI: editor - selection — needs review"),
             ("UI: editor - selection".into(), Some("needs review".into())));
+    }
+
+    #[test]
+    fn checked_handoff_saves_the_same_recipient_as_the_mention() {
+        let d = dir();
+        let who = "qwen";
+        apply(&d, "chat", who, &task_lines("TASK: take Review docs\nTASK: take Repair parser")).unwrap();
+        let snapshot = handoff::load_dispatch(&d).unwrap();
+        let guard = CheckHandoff::Reserved {
+            id: 2, binding: handoff::issued_binding(&snapshot.bindings[&2], 2),
+        };
+        let ops = task_lines("TASK: hand #1 to @claude\nTASK: hand #2 to @ChatGPT");
+        let (change, held) = apply_reply(&d, "chat", who, &ops, Additions::Hold, Some(&guard)).unwrap();
+        let board = load(&d, "chat");
+        assert_eq!(held.count, 0);
+        assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+        let mentioned = crate::prompt::mentioned_agents("@ChatGPT");
+        assert_eq!(mentioned, ["gpt"]);
+        assert_eq!(change.checked_recipient.as_ref(), mentioned.first());
+        assert_eq!(board.tasks[1].owner, change.checked_recipient);
+        let (retry, held) = apply_reply(&d, "chat", who, &ops, Additions::Hold, Some(&guard)).unwrap();
+        assert!(retry.checked_recipient.is_none() && held.count == 1);
+        assert_eq!(load(&d, "chat").tasks, board.tasks);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn handoff_mentions_use_original_handles_even_when_owner_ids_differ() {
+        let text = "TASK: hand #1 to @ChatGPT\n```text\nTASK: give #2 to @claude\n```\nTASK: handoff #3 to @ChatGPT-Desk";
+        assert_eq!(handoff_targets(text).collect::<Vec<_>>(), ["@ChatGPT", "@ChatGPT-Desk"]);
+        assert_eq!(task_lines(text), task_lines("TASK: hand #1 to @gpt\nTASK: hand #3 to @gpt-desk"));
+    }
+
+    #[test]
+    fn handoff_aliases_keep_the_linked_computer_and_leave_unknown_handles_alone() {
+        let mut b = Board::default();
+        b.apply("claude", &Op::Take { task: "Check linked build".into() }, 1);
+        let hand = |to: &str| task_lines(&format!("TASK: hand #1 to {to}")).remove(0);
+        b.apply("claude", &hand("@ChatGPT-other-host"), 2).unwrap();
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("gpt-other-host"));
+        localize(&mut b, "other-host", Some("here"));
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("gpt"));
+        b.apply("gpt", &hand("@externalmodel-other-host"), 3).unwrap();
+        assert_eq!(b.tasks[0].owner.as_deref(), Some("externalmodel-other-host"));
     }
 
     #[test]

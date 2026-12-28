@@ -1882,6 +1882,24 @@ pub(crate) fn harness_message(agent: &str, body: &str, peers: &[(String, String)
     message
 }
 
+fn handle_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Resolve a single @handle before task ownership and effort checks. Use the
+/// same id as the mention that wakes the recipient, keeping any computer suffix.
+/// Unknown handles can belong to a model known only on the other computer.
+pub(crate) fn handoff_target(target: &str) -> String {
+    if target.strip_prefix('@').is_some_and(|token| token.chars().all(handle_char)) {
+        match mentions(target).as_slice() {
+            [(id, None)] => return format!("@{id}"),
+            [(id, Some(computer))] if !slug(computer).is_empty() => return handle(id, computer),
+            _ => {}
+        }
+    }
+    target.to_string()
+}
+
 /// Every @mention in `text`, in order: (agent id, the computer it names, if any). "@claude" is
 /// (claude, None); "@claude-lukes-mbp" is (claude, Some("lukes-mbp")); "@all" names every AI.
 fn mentions(text: &str) -> Vec<(String, Option<String>)> {
@@ -1893,8 +1911,12 @@ fn mentions(text: &str) -> Vec<(String, Option<String>)> {
             i += 1;
             continue;
         }
-        let token: String = chars[i + 1..].iter().take_while(|c| c.is_alphanumeric() || **c == '_' || **c == '-').collect();
-        i += 1 + token.len();
+        let start = i + 1;
+        i = start;
+        while i < chars.len() && handle_char(chars[i]) {
+            i += 1;
+        }
+        let token: String = chars[start..i].iter().collect();
         let token = token.trim_end_matches('-');
         let all = agents::all();
         // The whole token as a name first, so an AI whose id has a "-" in it is still found.
@@ -2880,9 +2902,18 @@ mod tests {
     fn mentions_resolve_names_ids_and_all() {
         assert_eq!(mentioned_agents("@claude and @GPT"), vec!["claude", "gpt"]);
         assert_eq!(mentioned_agents("@ChatGPT please"), vec!["gpt"]);
+        assert_eq!(mentioned_agents("@東京 @ChatGPT"), vec!["gpt"]);
         assert_eq!(mentioned_agents("@all"), vec!["gpt", "claude", "gemini", "grok", "deepseek"]);
         assert!(mentioned_agents("ping me at team@claude").is_empty());
         assert!(mentioned_agents("Claude said so").is_empty());
+    }
+
+    #[test]
+    fn only_a_single_known_handoff_handle_is_normalized() {
+        assert_eq!(handoff_target("@ChatGPT-Other_Host"), "@gpt-other-host");
+        for other in ["@everyone", "@all", "@ChatGPT and @claude", "ChatGPT", "@external-other-host"] {
+            assert_eq!(handoff_target(other), other);
+        }
     }
 
     #[test]

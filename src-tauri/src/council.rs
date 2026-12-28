@@ -894,12 +894,10 @@ enum AnswerOutcome {
 /// ordinary mentions separate until the board confirms who actually received the task.
 fn defer_handoff_mentions(text: &str, to: &mut Vec<String>) -> Vec<String> {
     let mut deferred = Vec::new();
-    for op in crate::tasks::task_lines(text) {
-        if let crate::tasks::Op::Hand { to: target, .. } = op {
-            for id in prompt::mentioned_agents(&target) {
-                if let Some(index) = to.iter().position(|agent| agent == &id) {
-                    deferred.push(to.remove(index));
-                }
+    for target in crate::tasks::handoff_targets(text) {
+        for id in prompt::mentioned_agents(&target) {
+            if let Some(index) = to.iter().position(|agent| agent == &id) {
+                deferred.push(to.remove(index));
             }
         }
     }
@@ -1952,6 +1950,78 @@ mod tests {
         let c = store.create("t").unwrap().id;
         store.append(&c, "human", "message", vec![], "hello").unwrap();
         (store, c)
+    }
+
+    #[tokio::test]
+    async fn checked_handoff_wakes_only_the_saved_local_recipient() {
+        use crate::tasks::{self, handoff, CheckHandoff};
+        struct Trial {
+            inner: Fake,
+            store: Arc<Store>,
+            binding: String,
+        }
+
+        impl Host for Trial {
+            fn resolve_agent(&self, id: &str) -> Option<&'static Agent> { self.inner.resolve_agent(id) }
+            fn ask(&self, agent: &'static Agent, n: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+                let reply = self.inner.ask(agent, n, rounds, events, cancel);
+                let guard = agents::is_local(agent).then(|| CheckHandoff::Reserved {
+                    id: 2, binding: self.binding.clone(),
+                });
+                Box::pin(async move {
+                    let mut done = reply.await?;
+                    done.check_handoff = guard;
+                    Ok(done)
+                })
+            }
+            fn tasks(&self, agent: &'static Agent, text: &str, event: &Event, check: Option<&CheckHandoff>) -> tasks::TaskUpdate {
+                tasks::apply_reply(self.store.dir(), &event.conversation, agent.id, &tasks::task_lines(text),
+                    tasks::additions::Additions::Hold, check).unwrap().0
+            }
+            fn event(&self, _: &Event) {}
+            fn thinking(&self, _: Vec<String>, _: u32) {}
+            fn installed(&self, agent: &'static Agent) -> bool { self.inner.installed(agent) }
+            fn remember(&self, _: &'static Agent, _: &str) -> Option<String> { None }
+        }
+
+        let local = power_fixture("hostlocal");
+        for (recipient, stale, expected) in [
+            ("@ChatGPT", false, Some("gpt")),
+            ("@gpt", false, Some("gpt")),
+            ("@ChatGPT", true, None),
+            ("@ChatGPT-other-host", false, Some("gpt-other-host")),
+            ("@ChatGPT-other-host", true, None),
+        ] {
+            let (store, c) = setup();
+            tasks::apply(store.dir(), &c, local.id, &tasks::task_lines("TASK: take First\nTASK: take Second")).unwrap();
+            let snapshot = handoff::load_dispatch(store.dir()).unwrap();
+            let binding = handoff::issued_binding(&snapshot.bindings[&2], 2);
+            if stale {
+                for owner in ["gemini", local.id] {
+                    tasks::apply(store.dir(), &c, "human", &tasks::task_lines(&format!("TASK: hand #2 to @{owner}"))).unwrap();
+                }
+            }
+            for waiter in ["gpt", "claude"] {
+                crate::waiting::set_ci(store.dir(), &c, waiter, "abc1234").unwrap();
+            }
+            let inner = powered_fake(move |id, _, _| Ok(if id == local.id {
+                format!("TASK: hand #1 to @claude\nTASK: hand #2 to {recipient}")
+            } else { "acknowledged".into() }), &[local], &[]);
+            let host = Arc::new(Trial { inner, store: store.clone(), binding });
+            let turn = Turn { conversation: c.clone(), targets: ids(&[local.id]), rounds: 1,
+                members: ids(&[local.id, "gpt", "claude"]) };
+            tokio::time::timeout(HANG_LIMIT, run(turn, store.clone(), Arc::new(Bench::new()), host.clone(),
+                CancellationToken::new())).await.unwrap();
+            let board = tasks::load(store.dir(), &c);
+            assert_eq!(board.tasks[0], snapshot.board.tasks[0]);
+            assert_eq!(board.tasks[1].owner.as_deref(), Some(expected.unwrap_or(local.id)));
+            let wake = expected == Some("gpt");
+            assert!(store.is_waiting(&c, "claude"));
+            assert_eq!(store.is_waiting(&c, "gpt"), !wake);
+            let calls = host.inner.asked.lock().unwrap().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            assert_eq!(calls, if wake { ids(&[local.id, "gpt"]) } else { ids(&[local.id]) });
+            std::fs::remove_dir_all(store.dir()).unwrap();
+        }
     }
 
     #[test]
