@@ -343,6 +343,36 @@ pub(crate) fn quoted_words(segment: &str) -> Vec<String> {
         .collect()
 }
 
+/// Split a shell command at operators outside quoted text. Installer checks still recurse into
+/// shell command arguments; this keeps documentation and search patterns such as
+/// `'pip install|brew install'` from becoming executable-looking segments.
+fn unquoted_segments<'a>(command: &'a str, operators: &[char]) -> Vec<&'a str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in command.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(mark) if ch == mark => quote = None,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(_) => {}
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            None if ch == '\\' => escaped = true,
+            None if operators.contains(&ch) => {
+                segments.push(&command[start..index]);
+                start = index + ch.len_utf8();
+            }
+            None => {}
+        }
+    }
+    segments.push(&command[start..]);
+    segments
+}
+
 /// Whether `arg` selects a PowerShell command string: `-Command` or any unambiguous prefix of it
 /// (`-c`, `-co`, `-com`, …), with `-` or `/`, optionally followed by `:`.
 pub(crate) fn powershell_command_flag(arg: &str) -> bool {
@@ -527,11 +557,11 @@ fn install_words(words: Vec<String>, workspace: Option<&Path>) -> bool {
         "powershell" | "pwsh" => args
             .iter()
             .position(|a| powershell_command_flag(a))
-            .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
+            .is_some_and(|i| install_command_with_workspace(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
         "sh" | "bash" | "zsh" | "cmd" => args
             .iter()
             .position(|a| matches!(a.as_str(), "-c" | "/c" | "-command" | "-lc"))
-            .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
+            .is_some_and(|i| install_command_with_workspace(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
         _ => false,
     }
 }
@@ -573,7 +603,7 @@ fn changes_directory(segment: &str) -> bool {
 
 fn install_command_inner_in(command: &str, workspace: Option<&Path>) -> bool {
     let mut workspace = workspace;
-    for segment in command.split(['&', ';', '\n', '|']) {
+    for segment in unquoted_segments(command, &['&', ';', '\n', '|']) {
         if install_segment_in(segment, workspace) {
             return true;
         }
@@ -726,11 +756,11 @@ fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bo
     // Match complete tool names, including executable paths and Windows suffixes.
     // Match only command positions: substring or argument matching treats ordinary
     // text such as "CONFIRMED" or `Write-Output 'curl'` as a downloader.
-    let has_downloader = lower
-        .split(['&', ';', '\n', '|', '(', ')', '{', '}'])
+    let has_downloader = unquoted_segments(&lower, &['&', ';', '\n', '|', '(', ')', '{', '}'])
+        .into_iter()
         .any(starts_downloader);
     let piped_installer = has_downloader
-        && lower.split('|').skip(1).any(|part| {
+        && unquoted_segments(&lower, &['|']).into_iter().skip(1).any(|part| {
             let w = words(part);
             piped_interpreter(part)
                 || w.iter().take(3).any(|p| p == "sudo") && w.iter().any(|p| matches!(p.as_str(), "sh" | "bash"))
@@ -917,6 +947,19 @@ mod tests {
             r#"Get-Content curl-output.txt | sh"#,
         ] {
             assert!(!install_command(command), "maintenance is not an install: {command}");
+        }
+    }
+
+    #[test]
+    fn quoted_search_patterns_are_not_install_commands() {
+        for command in [
+            r#"export PATH=$PATH:/opt/local/bin; D=$(mktemp -d); cd /tmp
+g(){ grep -niE "$2" "$D/$1.md" | cut -c1-330 | head -${3:-14}; }
+g SkillSpector 'no.llm|offline|static|sarif|python 3|pip install|osv|network' 16
+for f in shift FreeHand; do grep -niE 'npm install|cargo install|brew install' "$D/$f.md"; done"#,
+            r#"rg -n "curl|sh|pip install|brew install" docs"#,
+        ] {
+            assert!(!install_command(command), "quoted search text is not executable: {command}");
         }
     }
 
