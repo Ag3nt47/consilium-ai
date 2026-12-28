@@ -14,9 +14,216 @@ enum Goal<'a> {
     Call(&'a str, &'a str),
 }
 
-// Recognize the question and answer contract independently of the program.
-// Entire headers must match. In particular, don't strip arbitrary prose
-// around a runnable-looking expression.
+// Language labels may occur in a heading, question, or fence. Conflicting
+// labels must not silently change the language of an otherwise valid snippet.
+#[derive(Default)]
+struct Language(Option<bool>);
+
+impl Language {
+    fn declare(&mut self, label: &str) -> Option<()> {
+        let js = match label.trim().to_ascii_lowercase().as_str() {
+            "python" | "python3" | "python 3" | "py" => false,
+            "javascript" | "js" => true,
+            _ => return None,
+        };
+        if self.0.replace(js).is_some_and(|prev| prev != js) {
+            return None;
+        }
+        Some(())
+    }
+
+    fn heading<'a>(&mut self, text: &'a str) -> Option<&'a str> {
+        static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?ix-u)^(?:(?:in|using)\s+)?(python(?:\x20?3)?|javascript|py|js)\b
+            (?:\x20+(?:code|question|snippet|program|trace|exercise))?
+            (?:\s*[:,]|[.\-]\s+|[\x20\t]*\r?\n)\s*",
+            )
+            .unwrap()
+        });
+        if let Some(m) = HEADING.captures(text) {
+            self.declare(&m[1])?;
+            Some(&text[m.get(0)?.end()..])
+        } else {
+            Some(text)
+        }
+    }
+}
+
+// A reference to the entire program can qualify a final value. A reference
+// to a particular operation or iteration cannot (even if the code parses).
+fn whole_program(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["code" | "program" | "snippet" | "script" | "statements" | "lines"]
+            | [
+                "code" | "program" | "snippet" | "script",
+                "runs" | "executes" | "finishes"
+            ]
+            | ["execution"]
+            | ["end"]
+            | ["end", "of", "program" | "code" | "snippet"]
+    )
+}
+
+fn question<'a>(text: &'a str, language: &mut Language) -> Option<Goal<'a>> {
+    let text = text.trim_end_matches(['?', '.', ':']).trim();
+    let lower = text.to_ascii_lowercase();
+    let mut words = Vec::new();
+    for word in lower.split_ascii_whitespace() {
+        match word.trim_end_matches(',') {
+            "python" | "javascript" | "js" | "py" | "python3" => {
+                language.declare(word.trim_end_matches(','))?
+            }
+            "3" if lower.contains("python 3") => (),
+            "this" | "that" | "the" | "following" | "these" | "a" | "an" | "exact" | "single" => (),
+            w => words.push(w),
+        }
+    }
+    let mut words = words.as_slice();
+    let mut text = text;
+    if lower.starts_with("after ") {
+        let (_, query) = text.split_once(',')?;
+        let at = words.iter().position(|w| matches!(*w, "what" | "which"))?;
+        let scope = &words[1..at];
+        if !whole_program(scope)
+            && !(language.0.is_some() && matches!(scope, ["runs" | "executes"]))
+        {
+            return None;
+        }
+        words = &words[at..];
+        text = query.trim_start();
+    }
+
+    // Preserve case in identifiers and literals, even in an all-caps question.
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix-u)^what\s+(?:does|will)\s+
+        (?:(?:(?:this|the|following|python3?|javascript|js)\s+)*function\s+return\s+for\s+)?
+        `?([a-z_]\w*)\s*\(([\x20-\x7e\t]*)\)`?(?:\s+return)?$",
+        )
+        .unwrap()
+    });
+    if let Some(c) = CALL.captures(text) {
+        if !lower.ends_with(" return") && !lower.contains(" return for ") {
+            return None;
+        }
+        return Some(Goal::Call(c.get(1)?.as_str(), c.get(2)?.as_str()));
+    }
+    static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix-u)^(?:what\s+(?:is|will\s+be)|determine|find|predict|give|report)\s+
+        (?:the\s+)?(?:(?:javascript|js|python3?)\s+)?(?:final\s+)?
+        (?:(?:value|contents?)\s+of\s+(?:the\s+)?(?:variable\s+)?)?
+        `?([a-z_]\w*)`?(?:\s+(after|in|at)\s+([\x20-\x7e\t]+))?$",
+        )
+        .unwrap()
+    });
+    if let Some(c) = VARIABLE.captures(text) {
+        let name = c.get(1)?.as_str();
+        if !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "output" | "printed" | "logged" | "result" | "value"
+        ) || lower.contains(" of ")
+        {
+            if let Some(prep) = c.get(2) {
+                let tail = &words[words
+                    .iter()
+                    .position(|w| w.eq_ignore_ascii_case(prep.as_str()))?
+                    + 1..];
+                if !whole_program(tail)
+                    && !(prep.as_str().eq_ignore_ascii_case("in")
+                        && (tail.is_empty() || tail == ["loop"]))
+                {
+                    return None;
+                }
+            }
+            return Some(Goal::Variable(name));
+        }
+    }
+    match words {
+        ["evaluate" | "trace" | "compute", "expression" | "call"] => return Some(Goal::Expression),
+        ["what", "does" | "will", "expression" | "call", "evaluate", "to"] => {
+            return Some(Goal::Expression)
+        }
+        _ => (),
+    }
+
+    // Match the action and subject separately, so a type, language or
+    // descriptive noun can vary without admitting unrelated instructions.
+    let subject = |s: &[&str]| {
+        matches!(
+            s,
+            [] | ["code"
+                | "snippet"
+                | "program"
+                | "function"
+                | "script"
+                | "loop"
+                | "expression"
+                | "slice"
+                | "statement"
+                | "line"
+                | "comprehension"
+                | "console"]
+                | ["last" | "final", "line" | "statement"]
+                | ["code", "snippet" | "block"]
+                | [
+                    "list" | "array" | "string",
+                    "slice" | "comprehension" | "operation"
+                ]
+        )
+    };
+    let words = match words {
+        ["what" | "which", "integer" | "number" | "value" | "word" | "text" | "string" | "letters" | "name"
+        | "output", rest @ ..]
+            if !rest.is_empty() =>
+        {
+            rest
+        }
+        ["what" | "which", rest @ ..] => rest,
+        _ => words,
+    };
+    let (action, context) = match words {
+        ["does" | "will", context @ .., action @ ("print" | "log" | "output" | "display")] => {
+            (*action, context)
+        }
+        ["is" | "gets" | "predict" | "give" | "find" | "determine" | "trace" | "provide", rest @ ..]
+        | ["will", "be", rest @ ..] => {
+            let rest = rest.strip_prefix(&["final"]).unwrap_or(rest);
+            let [action @ ("printed" | "logged" | "output" | "result" | "displayed"), tail @ ..] =
+                rest
+            else {
+                return None;
+            };
+            let tail = match tail {
+                ["integer" | "number" | "text" | "string" | "value" | "output", rest @ ..]
+                    if *action == "printed" =>
+                {
+                    rest
+                }
+                _ => tail,
+            };
+            let context = match tail {
+                [] => tail,
+                ["by" | "of" | "from" | "in" | "for" | "to", rest @ ..] => rest,
+                _ => return None,
+            };
+            (*action, context)
+        }
+        ["appears", "in", "console"] => ("logged", &words[2..]),
+        _ => return None,
+    };
+    if !subject(context) {
+        return None;
+    }
+    if matches!(action, "log" | "logged") {
+        language.declare("js")?;
+    }
+    Some(Goal::Printed)
+}
+
+// Recognize an explicit answer contract independently of the program.
 pub(super) fn solve(task: &str) -> Option<String> {
     if task.len() > 4096
         || !task.is_ascii()
@@ -29,19 +236,21 @@ pub(super) fn solve(task: &str) -> Option<String> {
     }
     static ONLY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?ix-u)(?:^|\s+)(?:(?:reply|answer|respond|return|give|provide|supply|output)(?:\s+with)?\s+)?
+        r"(?ix-u)(?:^|\s+)(?:(?:reply|answer|respond|return|give|provide|supply|write|report|output)(?:\s+with)?\s+)?
         (?:
           (?:(just|only)\s+(?:with\s+)?)?(?:(?:the|a|an|that|its)\s+)?
-          (?:(?:exact|single|final|printed|resulting|numeric|json)\s+)*
-          (output|result|answer|value|number|integer|word|string|text|boolean|list|array)
-          (?:\s+(?:printed|as\s+json))?(?:\s+(only|alone))?
-          (?:,?\s+(without\s+(?:explanation|(?:quotation\s+marks|quotes))))?
-          |no\s+quotes\s+or\s+commentary
+          (?:(?:exact|single|final|printed|resulting|numeric|decimal|json|console)\s+)*
+          (output|result|answer|value|number|integer|word|string|text|boolean|list|array|letters|name|count|digits|stdout)
+          (?:\s+of\s+`?([a-z_]\w*)`?)?
+          (?:\s+(?:printed|as\s+(?:(?:a|an)\s+)?(?:json(?:\s+array)?|integer|number|string)))?
+          (?:\s+(only|alone))?
+          (?:,?\s+((?:without|no)\s+(?:explanation|commentary|quotation\s+marks|quotes)))?
+          |(?:no|omit)\s+(?:quotes|explanation|commentary)(?:\s+(?:or|and)\s+(?:quotes|commentary|explanation))?
         )(?:[.!:](?:\s+|$)|\r?\n|$)"
     ).unwrap()
     });
     let instruction = ONLY.captures_iter(task).find(|c| {
-        c.get(2).is_none() || c.get(1).is_some() || c.get(3).is_some() || c.get(4).is_some()
+        c.get(2).is_none() || c.get(1).is_some() || c.get(4).is_some() || c.get(5).is_some()
     })?;
     let full = instruction.get(0)?;
     let format = full.as_str().to_ascii_lowercase();
@@ -54,122 +263,80 @@ pub(super) fn solve(task: &str) -> Option<String> {
         _ if head.ends_with(" and") => format!("{}.\n{tail}", head.strip_suffix(" and")?),
         _ => return None,
     };
-    static QUESTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?ix-u)^
-        (?:(?:in\s+)?(python(?:\s?3)?|py|javascript|js)(?:\s+question)?[,:.]\s*)?
-        (?:
-          what\s+(?:(?:single\s+)?(?:integer|word|string|number|value|text)\s+)?(?:does|will)\s+
-            (?:this|the(?:\s+following)?)\s+
-            (?:(python(?:\s?3)?|javascript|js)\b\s*)?
-            (?:(?:code|snippet|program|function|loop|expression)\b\s*)?
-            (?:(print|log|output)|return\s+for\s+([a-z_]\w*)\s*\(([-0-9,\x20]*)\))
-          |(?:what\s+is|determine|find|predict|give)\s+(?:the\s+)?(?:(?:javascript|js|python)\s+)?(?:final\s+)?value\s+of\s+`?([a-z_]\w*)`?
-            (?:\s+(?:after\s+(?:the\s+)?(?:code|snippet|program)|in\s+this\s+(?:python|js|javascript)\s+(?:code|snippet|program|loop)))?
-          |(?:evaluate|trace|compute)\s+(?:this|the(?:\s+following)?)\s+(?:python(?:\s?3)?|javascript|js)\s+(expression|call)
-          |(?:what\s+(?:is|gets|will\s+be)|predict|give|determine|find|trace)\s+(?:the\s+)?(?:exact\s+)?(?:printed\s+(?:integer|text|number|string|value)|output|printed|logged|result)
-            (?:\s+(?:of|in|by|from|for)\s+(?:this|the(?:\s+following)?)\s+
-                (?:(?:python(?:\s?3)?|javascript|js)\b\s*)?(?:code|snippet|program|function|loop|expression)?)?
-          |(?:what|which)\s+(?:integer|number|string|value|word|text)\s+(?:is|will\s+be)\s+(?:printed|logged)(?:\s+by\s+this\s+(?:javascript|js|python)\s+(?:code|snippet|program|loop))?
-        )[?.:]$"
-    ).unwrap()
-    });
+    let mut language = Language::default();
+    let mut code = language.heading(request.trim())?;
+    let mut header = "";
+    let mut goal = None;
+    let first = code.lines().next()?;
+    // Questions can follow a fenced program or precede it on the same line.
+    // Only peel off complete, recognized clauses. Leave code punctuation
+    // (including ternaries, slices and method calls) intact.
+    let before = first
+        .find('?')
+        .or_else(|| first.find(':'))
+        .map(|i| code.split_at(i + 1))
+        .or_else(|| code.split_once('\n'));
+    let after = code.rsplit_once('\n').map(|(program, q)| (q, program));
+    for (q, body) in [before, after].into_iter().flatten() {
+        if body.trim().is_empty() {
+            continue;
+        }
+        let mut candidate = Language(language.0);
+        if let Some(g) = question(q.trim(), &mut candidate) {
+            language = candidate;
+            goal = Some(g);
+            header = q;
+            code = body.trim();
+            break;
+        }
+    }
     static INLINE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?is)^what\s+(?:does|will|is\s+the\s+output\s+of)\s+(`?(?:print\s*\(|console\.log\s*\().*\);?`?)(?:\s+(print|output|log))?\?$"
+        r"(?ix-u)^what\s+(?:(?:does|will)\s+([\x20-\x7e\t]+)\s+(print|output|log|evaluate\s+to)|is\s+(?:the\s+output\s+of\s+([\x20-\x7e\t]+)|(`[\x20-\x5f\x61-\x7e\t]+`)))\?$"
     ).unwrap()
     });
-    let mut goal = Goal::Printed;
-    let mut declared = None;
-    let mut log = false;
-    let mut code = request.trim();
-    let mut header = "";
-    if let Some((q, rest)) = code.split_once(['?', ':', '\n']).and_then(|(q, _)| {
-        // Keep punctuation in the header, including a language prefix.
-        let end = code
-            .find('?')
-            .filter(|i| !code[..*i].contains('\n'))
-            .unwrap_or(q.len());
-        let (q, rest) = code.split_at(end + 1);
-        Some((QUESTION.captures(q.trim())?, rest))
-    }) {
-        header = q.get(0)?.as_str();
-        if let Some(name) = q.get(6) {
-            goal = Goal::Variable(name.as_str());
-        } else if let Some(name) = q.get(4) {
-            goal = Goal::Call(name.as_str(), q.get(5)?.as_str());
-        } else if q.get(7).is_some() {
-            goal = Goal::Expression;
+    if goal.is_none() {
+        if let Some(q) = INLINE.captures(code) {
+            let action = q.get(2).map(|m| m.as_str().to_ascii_lowercase());
+            if action.as_deref() == Some("log") {
+                language.declare("js")?;
+            }
+            goal = Some(
+                if q.get(4).is_some()
+                    || action.as_deref().is_some_and(|s| s.starts_with("evaluate"))
+                {
+                    Goal::Expression
+                } else {
+                    Goal::Printed
+                },
+            );
+            code = q.get(1).or_else(|| q.get(3)).or_else(|| q.get(4))?.as_str();
         }
-        log = q
-            .get(3)
-            .is_some_and(|m| m.as_str().eq_ignore_ascii_case("log"));
-        code = rest.trim();
-    } else if let Some(q) = INLINE.captures(code) {
-        if q.get(2).is_none()
-            && !code
-                .to_ascii_lowercase()
-                .starts_with("what is the output of ")
+    }
+    if let Some(target) = instruction.get(3) {
+        if !instruction[2].eq_ignore_ascii_case("value")
+            || goal.is_some() && !matches!(goal, Some(Goal::Variable(v)) if v == target.as_str())
         {
             return None;
         }
-        log = q
-            .get(2)
-            .is_some_and(|m| m.as_str().eq_ignore_ascii_case("log"));
-        code = q.get(1)?.as_str();
+        goal = Some(Goal::Variable(target.as_str()));
     }
-    let mut language = |s: &str| -> Option<()> {
-        let js = match s.trim().to_ascii_lowercase().as_str() {
-            "python" | "python3" | "python 3" | "py" => false,
-            "javascript" | "js" => true,
-            _ => return None,
-        };
-        if declared.replace(js).is_some_and(|prev| prev != js) {
-            return None;
-        }
-        Some(())
-    };
-    for word in header.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if matches!(
-            word.to_ascii_lowercase().as_str(),
-            "javascript" | "python" | "python3" | "js" | "py"
-        ) {
-            language(word)?;
-        }
-    }
-    if let Some((prefix, rest)) = code.split_once([':', '\n']) {
-        if matches!(
-            prefix.trim().to_ascii_lowercase().as_str(),
-            "python"
-                | "python3"
-                | "python 3"
-                | "py"
-                | "javascript"
-                | "js"
-                | "javascript question."
-                | "python question."
-        ) {
-            language(prefix.split_whitespace().next()?)?;
-            code = rest.trim();
-        }
-    }
+    let goal = goal.unwrap_or(Goal::Printed);
+    code = language.heading(code)?;
     if let Some(fence) = code.strip_prefix("```") {
         let (label, body) = fence.split_once('\n')?;
         if !label.trim().is_empty() {
-            language(label)?;
+            language.declare(label)?;
         }
         code = body.strip_suffix("```")?.trim();
     } else if let Some(inline) = code.strip_prefix('`') {
         code = inline.strip_suffix('`')?;
     }
-    let js = declared.unwrap_or_else(|| {
+    let js = language.0.unwrap_or_else(|| {
         ["function ", "console.", "const ", "let ", "var "]
             .iter()
             .any(|p| code.starts_with(p))
     });
-    if log && !js {
-        return None;
-    }
     let value = match goal {
         Goal::Call(name, args) => function(code, js, name, args)?,
         _ => program(code, js, goal)?,
@@ -177,16 +344,25 @@ pub(super) fn solve(task: &str) -> Option<String> {
     let requested = instruction.get(2).map(|m| m.as_str().to_ascii_lowercase());
     let description = header.to_ascii_lowercase();
     if ((format.contains("numeric")
-        || matches!(requested.as_deref(), Some("number" | "integer"))
+        || matches!(
+            requested.as_deref(),
+            Some("integer" | "number" | "count" | "digits")
+        )
+        || format.contains("as an integer")
+        || format.contains("as a number")
         || description.contains(" integer ")
         || description.contains(" number "))
         && !matches!(value, Value::Int(_)))
-        || ((matches!(requested.as_deref(), Some("word" | "string" | "text"))
+        || ((matches!(
+            requested.as_deref(),
+            Some("word" | "string" | "text" | "letters" | "name")
+        ) || format.contains("as a string")
             || description.contains(" word ")
             || description.contains(" string "))
             && !matches!(value, Value::Text(_)))
         || (requested.as_deref() == Some("boolean") && !matches!(value, Value::Bool(_)))
-        || (matches!(requested.as_deref(), Some("list" | "array"))
+        || ((matches!(requested.as_deref(), Some("list" | "array"))
+            || format.contains("json array"))
             && !matches!(value, Value::Seq(Kind::List, _)))
     {
         return None;
@@ -197,7 +373,9 @@ pub(super) fn solve(task: &str) -> Option<String> {
         Value::Bool(b) if js || json => b.to_string(),
         Value::Bool(b) => if b { "True" } else { "False" }.into(),
         Value::Text(s) if s.len() <= 64 && !s.is_empty() && s.trim() == s => {
-            if (format.contains("word") || description.contains(" word "))
+            if (format.contains("word")
+                || description.contains(" word ")
+                || format.contains("letters"))
                 && !s.chars().all(|c| c.is_ascii_alphabetic())
             {
                 return None;
@@ -242,13 +420,23 @@ fn function(code: &str, js: bool, name: &str, args: &str) -> Option<Value> {
         return None;
     }
     let mut env = Env::new(js);
-    let mut args = args.split(',');
-    for param in def[2].split(',').map(str::trim) {
+    // Evaluate all actual arguments in the caller's scope before binding
+    // any parameters. Nested calls, lists and commas in literals stay intact.
+    let input = format!("{args})");
+    let tokens = tokenize(&input)?;
+    let mut parser = Parser {
+        tokens: &tokens,
+        env: &env,
+    };
+    let mut args = parser.arguments(")", MAX_DEPTH)?.into_iter();
+    if !parser.tokens.is_empty() {
+        return None;
+    }
+    for param in def[2].trim().split_terminator(',').map(str::trim) {
         if !identifier(param, js) || env.vars.len() >= 8 || env.get(param).is_some() {
             return None;
         }
-        let value = env.eval(&tokenize(args.next()?)?, MAX_DEPTH)?;
-        env.bind(param, value, false)?;
+        env.bind(param, args.next()?, false)?;
     }
     if args.next().is_some() {
         return None;
@@ -258,7 +446,7 @@ fn function(code: &str, js: bool, name: &str, args: &str) -> Option<Value> {
 
 // Avoid language keywords and shadowed builtins.
 pub(super) fn identifier(name: &str, js: bool) -> bool {
-    const PY: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield __debug__ print len sum sorted set min max range list abs";
+    const PY: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield __debug__ print len sum sorted set min max range list abs int str";
     const JS: &str = "console arguments eval await break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield";
     name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -458,11 +646,41 @@ impl Env {
         self.replace_list(&old, items)?;
         Some(result)
     }
+    // Only plain Python names can be targets, with at most one starred
+    // capture. Evaluate the entire source before writing any target.
+    fn unpack(&mut self, lhs: &[&str], rhs: &[&str]) -> Option<()> {
+        let targets = lhs.split(|t| *t == ",").collect::<Vec<_>>();
+        let rest = targets.iter().position(|t| t.first() == Some(&"*"));
+        let values = self.eval(rhs, MAX_DEPTH)?.items()?;
+        let count = values
+            .len()
+            .checked_sub(targets.len() - usize::from(rest.is_some()))?;
+        if rest.is_none() && count != 0 {
+            return None;
+        }
+        let mut source = values.into_iter();
+        for (i, target) in targets.into_iter().enumerate() {
+            let (name, value) = match target {
+                [name] => (*name, source.next()?),
+                ["*", name] if rest == Some(i) => (
+                    *name,
+                    Value::seq(Kind::List, source.by_ref().take(count).collect())?,
+                ),
+                _ => return None,
+            };
+            self.assign(name, value)?;
+        }
+        Some(())
+    }
     fn statement(&mut self, tokens: &[&str]) -> Option<()> {
         self.tick()?;
         if let [name, ".", method, "(", args @ ..] = tokens {
             self.mutate(name, method, args)?;
             return Some(());
+        }
+        if !self.js && matches!(tokens, [_, ",", ..] | ["*", _, ",", ..]) {
+            let (lhs, rhs) = split_top(tokens, &["="])?;
+            return self.unpack(lhs, rhs);
         }
         let (decl, tokens) = match tokens {
             [d @ ("const" | "let" | "var"), rest @ ..] if self.js => (Some(*d), rest),
@@ -762,10 +980,11 @@ impl<'a> Parser<'a> {
                         self.expect("len")?;
                     }
                     self.expect(")")?;
-                    let Value::Seq(_, xs) = value else {
-                        return None;
+                    let mut xs = match value {
+                        Value::Seq(_, xs) => xs.as_ref().clone(),
+                        s @ Value::Text(_) => s.items()?,
+                        _ => return None,
                     };
-                    let mut xs = xs.as_ref().clone();
                     sort_values(&mut xs, by_len)?;
                     Value::seq(Kind::List, xs)?
                 } else {
@@ -896,7 +1115,27 @@ impl<'a> Parser<'a> {
             (false, Value::Text(s), "count", [Value::Text(sub)]) => {
                 Some(Value::Int(s.matches(sub).count() as i64))
             }
-            (false, Value::Text(s), "split", [Value::Text(sep)]) if !sep.is_empty() => Value::seq(
+            (false, Value::Text(s), "strip", []) | (true, Value::Text(s), "trim", []) => {
+                Some(Value::Text(s.trim().to_owned()))
+            }
+            (false, Value::Text(s), "find", [Value::Text(sub)])
+            | (true, Value::Text(s), "indexOf", [Value::Text(sub)]) => {
+                Some(Value::Int(s.find(sub).map_or(-1, |i| i as i64)))
+            }
+            (false, Value::Text(s), "replace", [Value::Text(from), Value::Text(to)]) => {
+                let replaced = s.replace(from, to);
+                (replaced.len() <= MAX_ITEMS).then_some(Value::Text(replaced))
+            }
+            (false, Value::Text(s), "split", []) => Value::seq(
+                Kind::List,
+                s.split_ascii_whitespace()
+                    .map(|v| Value::Text(v.into()))
+                    .collect(),
+            ),
+            (true, v @ Value::Text(_), "split", [Value::Text(sep)]) if sep.is_empty() => {
+                Value::seq(Kind::List, v.items()?)
+            }
+            (_, Value::Text(s), "split", [Value::Text(sep)]) if !sep.is_empty() => Value::seq(
                 Kind::List,
                 s.split(sep).map(|v| Value::Text(v.into())).collect(),
             ),
@@ -1131,6 +1370,8 @@ fn builtin(name: &str, mut args: Vec<Value>) -> Option<Value> {
     let arg = args.pop()?;
     match (name, arg) {
         ("abs", Value::Int(n)) => Some(Value::Int(n.checked_abs()?)),
+        ("str", Value::Int(n)) => Some(Value::Text(n.to_string())),
+        ("int", Value::Text(s)) => Some(Value::Int(s.trim().parse().ok()?)),
         ("len", Value::Text(s)) => Some(Value::Int(s.len() as i64)),
         ("len", Value::Seq(_, xs)) => Some(Value::Int(xs.len() as i64)),
         ("list", v) => Value::seq(Kind::List, v.items()?),
@@ -1238,6 +1479,87 @@ mod tests {
             "Python: print('abc') Reply with just the number.",
             "Output only. print(sum('abc'))",
             "Python: print('abc')",
+        ] {
+            assert_eq!(solve(prompt), None, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn question_placement_and_exact_targets() {
+        for (prompt, expected) in [
+            (
+                "Python trace: Which letters does the last line print? Give the letters alone.
+s=' autumn '; print(s.strip()[::2])",
+                "atm",
+            ),
+            (
+                "JS snippet:
+```js
+const Values = [4,7]; Values.push(2);
+```
+What is the final value of `Values`? Just the JSON array.",
+                "[4, 7, 2]",
+            ),
+            (
+                "In Python, what does `''.join(sorted('cba'))` evaluate to? Only the string.",
+                "abc",
+            ),
+            (
+                "What does `maxOf([8, 3, 2])` return? Integer only.
+def maxOf(items): return max(items)",
+                "8",
+            ),
+            (
+                "Python: a=3; A=9; b=1
+Report only the final value of A as an integer.",
+                "9",
+            ),
+            (
+                "What string appears in the JavaScript console? Omit quotes and explanation.
+console.log('MiXeD'.split('').map(c=>c.toLowerCase()).join('.'));",
+                "m.i.x.e.d",
+            ),
+            (
+                "Which number is printed by this Python script? Number only.
+a, *xs, z = range(7)
+print(sum(xs) + z)",
+                "21",
+            ),
+            (
+                "Python: what is the value of `head` at the end of the code? Just the text.
+head, tail = '  foo bar  '.split()",
+                "foo",
+            ),
+            (
+                "What is the value of middle in JavaScript? Return only the integer.
+const middle='hello'.indexOf('ll');",
+                "2",
+            ),
+        ] {
+            assert_eq!(solve(prompt).as_deref(), Some(expected), "{prompt}");
+        }
+        for prompt in [
+            "After this JavaScript loop, what is the value of x? Number only.\nlet x=7; x+=1;",
+            "What is the final value of x? Reply with only the value of y.
+x=1; y=2",
+            "What is the value of x after the first line? Answer only.
+x=1
+x=3",
+            "After this loop, what is the value of x? Number only.
+x=1; x+=1",
+            "What does f(2, x) return? Integer only.
+def f(x,y): return x+y",
+            "Python: what is the value of t in JavaScript? Integer only.
+t=3",
+            "What is logged? Answer only.
+```python
+print(9)
+```",
+            "What is `3+7`? Give only the word.",
+            "Python: a, *b, *c = [1,2,3]; print(a) Output only.",
+            "Python: a, b = [1,2,3]; print(a) Output only.",
+            "What is printed? Output only.
+print(('x'*200).replace('x','yy')[0])",
         ] {
             assert_eq!(solve(prompt), None, "{prompt}");
         }

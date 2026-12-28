@@ -5,6 +5,12 @@ mod constraints;
 mod discrete;
 #[path = "exact.rs"]
 mod exact;
+#[path = "inference.rs"]
+mod inference;
+#[path = "quantities.rs"]
+mod quantities;
+#[path = "reference.rs"]
+mod reference;
 #[path = "trace.rs"]
 mod trace;
 #[path = "transform.rs"]
@@ -413,6 +419,12 @@ pub fn plan(task: &str) -> Plan {
         if let Some((route, result)) = transform::solve(task) {
             return direct(route, result);
         }
+        if let Some(result) = quantities::solve(task) {
+            return direct("quantity", result);
+        }
+        if let Some(result) = inference::solve(task) {
+            return direct("logic", result);
+        }
     }
     if task.len() <= 65536 {
         if let Some(input) = task.strip_prefix("/json ") {
@@ -442,6 +454,35 @@ pub fn plan(task: &str) -> Plan {
     }
     let (mut route, guide) = skill(&lower);
     let mut hint = guide.to_owned();
+    if task.len() <= 2048 && location.is_none() && !matches!(route, "review" | "test") {
+        if let Some(fact) = reference::solve(&lower) {
+            let format = lower.lines().next().unwrap_or("");
+            if (route == "concise"
+                || [" only ", " alone", " just ", " only.", "no explanation"]
+                    .iter()
+                    .any(|s| format.contains(s)))
+                && !format.contains("explain ")
+                && !format.contains("json")
+                && ![
+                    "header",
+                    "statement",
+                    "declaration",
+                    "write a ",
+                    "write one ",
+                    "query returning",
+                    "return only sql",
+                ]
+                .iter()
+                .any(|s| format.contains(s))
+            {
+                route = "recall";
+                hint = format!("{fact}\nAnswer only. No explanation.");
+            } else {
+                route = "reference";
+                hint = fact;
+            }
+        }
+    }
     if let Some((row, col)) = location {
         let advice = if route == "debug" {
             guide
