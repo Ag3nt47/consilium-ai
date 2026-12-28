@@ -1063,10 +1063,10 @@ fn deliver(engine: &Arc<Engine>, cfg: &BridgeConfig, out: &mut Outbox, msg: Inco
             match bridge::resolve_incoming_message(&msg.text, &reqs, auto) {
                 ResolvedSignalAction::Decision { request, formatted_message, .. } => {
                     let by = pending.iter().find(|(r, _)| *r == request).map(|(_, b)| b.clone());
-                    let to = by.filter(|b| members.contains(b)).map_or(members.clone(), |b| vec![b]);
+                    let to = by.filter(|b| members.contains(b)).map_or_else(|| engine.config.regular().members, |b| vec![b]);
                     (formatted_message, to, true)
                 }
-                _ => (msg.text.clone(), members.clone(), false),
+                _ => (msg.text.clone(), engine.config.regular().members, false),
             }
         }
     };

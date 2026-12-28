@@ -13,6 +13,10 @@ try {
   browser = await playwright.chromium.launch({ executablePath: process.env.CONSILIUM_CHROMIUM });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
   const errors = [];
+  const releaseChecks = [];
+  page.on("request", (request) => {
+    if (/^https:\/\/api\.github\.com\/repos\/[^/]+\/[^/]+\/(releases|actions)/.test(request.url())) releaseChecks.push(request.url());
+  });
   page.on("pageerror", (error) => errors.push(error.message));
   const saved = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key)) ?? [], HARNESS_KEY);
   const assignments = async () => Object.fromEntries((await saved()).map((item) => [item.name, item.agent]));
@@ -44,6 +48,21 @@ try {
   };
 
   await open("local");
+  await page.locator(".harness-list-toggle").click();
+  const switchBlade = page.getByRole("list", { name: "Built-in harnesses" });
+  assert.equal(await switchBlade.locator(".switchblade-version").innerText().then((s) => s.trim()), "v0.2.0");
+  await pilot("SwitchBlade", switchBlade).press("Enter");
+  await menu.getByRole("menuitem", { name: /Run or manage/ }).click();
+  await dialog.getByRole("heading", { name: /SwitchBlade v0\.2\.0/ }).waitFor();
+  assert.ok(await button("Check for updates", dialog).isEnabled());
+  await button("Check for updates", dialog).click();
+  const source = page.getByRole("dialog", { name: "Consilium updates" });
+  await source.waitFor();
+  assert.equal(await source.locator("input").inputValue(), "");
+  assert.deepEqual(releaseChecks, []);
+  await button("Cancel", source).click();
+  await button("Close harnesses", dialog).click();
+  await page.locator(".harness-list-toggle").click();
   await button("Add an AI, device or harness").click();
   await button(/Add New Harnesses/).click();
   await pilot("Game Development").press("ArrowDown");
@@ -109,9 +128,8 @@ try {
   await page.locator(".red-team-toggle").click();
   const cards = page.locator(".red-team-harness");
   assert.equal(await cards.count(), references.length);
-  for (const card of references) assert.equal(await pilot(card.name, cards).count(), 1);
-  await choose(pilot(references[0].name, cards), "claude");
-  expected[references[0].name] = "claude";
+  for (const card of references) assert.equal(await pilot(card.name, cards).count(), 0);
+  assert.deepEqual(await assignments(), expected);
   await page.locator(".red-team-toggle").click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const apps = page.locator(".app-harness");
@@ -128,6 +146,7 @@ try {
   await choose(godot, "qwen");
   expected.Godot = "qwen";
   await page.reload();
+  await page.locator(".harness-list-toggle").click();
   const list = page.getByRole("list", { name: "Saved harnesses" });
   const game = pilot("Game Development", list);
   await game.waitFor();
@@ -160,6 +179,7 @@ try {
   assert.ok(!JSON.stringify(await saved()).includes("Test jumping"));
 
   await open("build");
+  await page.locator(".harness-list-toggle").click();
   await game.focus();
   await page.keyboard.press("Enter");
   await manage.click();

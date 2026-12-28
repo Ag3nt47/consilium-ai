@@ -80,7 +80,8 @@ test("each beat of the tour delivers a line that exists and presses buttons the 
 test("the opening and closing cards say what is scripted and where to get the app", options, () => {
   assert.match(TREX_INTRO.lines.join(" "), /real/);
   assert.match(TREX_INTRO.lines.join(" "), /scripted/);
-  assert.match(TREX_OUTRO.lines.join(" "), /github\.com\/Ag3nt47\/consilium-ai/);
+  assert.match(TREX_OUTRO.lines.join(" "), /your Consilium release page/);
+  assert.doesNotMatch(TREX_OUTRO.lines.join(" "), /github\.com\//i);
   assert.match(TREX_INTRO.say, /scripted/);
 });
 
@@ -169,7 +170,8 @@ test("the anime demo's opening and closing cards say what is scripted, what is t
   assert.match(ANIME_DEMO.intro.lines.join(" "), /conversation is scripted/);
   assert.match(ANIME_DEMO.intro.lines.join(" "), /cards, the buttons and the video export are the app's own/);
   assert.match(opening, /The conversation is scripted, so it plays/);
-  assert.match(ANIME_DEMO.outro.lines.join(" "), /https:\/\/github\.com\/Ag3nt47\/consilium-ai/);
+  assert.match(ANIME_DEMO.outro.lines.join(" "), /your Consilium release page/);
+  assert.doesNotMatch(ANIME_DEMO.outro.lines.join(" "), /github\.com\//i);
   const script = ANIME_DEMO.script();
   for (const [title, owner, take, done] of ANIME_DEMO.tasks) {
     assert.ok(take < done && done <= script.length, title);

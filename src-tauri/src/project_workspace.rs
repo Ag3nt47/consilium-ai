@@ -1755,12 +1755,14 @@ fn response(status: u16, content_type: &str, body: Vec<u8>) -> tauri::http::Resp
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
-fn saved_effective_workspace(store: &crate::store::Store, config: &crate::config::Config, conversation: &str) -> Result<PathBuf, String> {
+pub(crate) fn saved_effective_workspace(store: &crate::store::Store, config: &crate::config::Config, conversation: &str) -> Result<PathBuf, String> {
     let saved = match store.saved_workspace(conversation)? {
         Some(folder) => Some(folder),
         None => config.saved_default_workspace()?,
     };
-    saved.map(PathBuf::from).ok_or_else(|| "This workspace preview has expired.".into())
+    saved.map(PathBuf::from)
+        .or_else(|| crate::chat_workspace::existing(store.dir(), conversation))
+        .ok_or_else(|| "This workspace preview has expired.".into())
 }
 
 fn live_binding_root(store: &crate::store::Store, config: &crate::config::Config, binding: &TokenBinding) -> Result<PathBuf, String> {

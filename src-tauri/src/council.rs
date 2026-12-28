@@ -40,13 +40,15 @@ pub type Reply = Pin<Box<dyn Future<Output = Result<CompletedReply, String>> + S
 /// Keeps successful work reserved until council has saved the reply and its task changes.
 pub struct CompletedReply {
     pub reply: Result<AgentReply, String>,
+    /// Set by the engine from the access used for this call, never from transcript text.
+    pub needs_project_folder: bool,
     pub workload: Option<crate::task_reservations::Lease>,
     pub maintenance: Option<crate::cli_updates::Lease>,
 }
 
 impl From<AgentReply> for CompletedReply {
     fn from(reply: AgentReply) -> Self {
-        Self { reply: Ok(reply), workload: None, maintenance: None }
+        Self { reply: Ok(reply), needs_project_folder: false, workload: None, maintenance: None }
     }
 }
 
@@ -393,7 +395,7 @@ pub(crate) fn policy_blocks(events: &[Event]) -> HashSet<String> {
             && event.seen == context
             && agents::by_id(&event.sender).is_some_and(|agent| {
                 event.text.strip_prefix(&format!("{}: ", agent.name))
-                    .is_some_and(agents::is_codex_policy_block)
+                    .is_some_and(|why| agents::is_provider_policy_block(agent.id, why))
             })
     }).map(|event| event.sender.clone()).collect()
 }
@@ -885,6 +887,7 @@ fn worker(s: Arc<Shared>, id: String, last_seen: Option<u64>) -> Pin<Box<dyn Fut
 enum AnswerOutcome {
     Finished,
     Failed,
+    NeedsProjectFolder,
     PolicyBlocked,
     ReviewFailed,
 }
@@ -1042,9 +1045,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         } else {
             s.host.ask(agent, n, rounds, events, mine)
         };
-        let (result, _workload, _maintenance) = match request.await {
-            Ok(completed) => (completed.reply, completed.workload, completed.maintenance),
-            Err(error) => (Err(error), None, None),
+        let (result, needs_project_folder, _workload, _maintenance) = match request.await {
+            Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance),
+            Err(error) => (Err(error), false, None, None),
         };
         // A malformed review response must be inert before WAIT/PASS parsing and before the
         // Store extracts REQUEST lines. Valid decisions retain their exact JSON payload.
@@ -1174,7 +1177,10 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 s.bench.clear(&id);
                 answered_again(&s.turn.conversation, &id);
                 let public_reply = if cloud_review { reply.text.clone() } else { crate::scoped_memory::strip_directives(&reply.text) };
-                let to = if cloud_review { vec![] } else { prompt::mentioned_agents(&public_reply) };
+                // A reviewer can quote handles or task directives from the evidence.
+                // Keep them as text instead of starting another provider or changing the board.
+                let specialist = crate::red_team::specialist(&id);
+                let to = if cloud_review || specialist { vec![] } else { prompt::mentioned_agents(&public_reply) };
                 let displayed = if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
                 let Ok(ev) = s.store.append_answer_with_trigger(
                     &s.turn.conversation, &id, to.clone(), displayed, reply.usage, human_context, trigger,
@@ -1190,7 +1196,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 if !s.cancel.is_cancelled() && cloud_review {
                     s.host.review_reply(&ev);
                 }
-                if !s.cancel.is_cancelled() && !cloud_review {
+                if !s.cancel.is_cancelled() && !cloud_review && !specialist {
                     if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }
@@ -1284,7 +1290,23 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 note_as(&s, &id, &format!("Stopped {}.", agent.name));
                 break;
             }
-            Err(why) if agents::is_codex_policy_block(&why) => {
+            Err(why) if needs_project_folder => {
+                // Only the human can choose the folder. A repair task or a stand-in would
+                // repeat the same request without changing what this conversation can access.
+                if !crate::switched::is_off(s.store.dir(), &s.turn.conversation, &id) {
+                    if let Ok(event) = s.store.append_error_with_trigger(
+                        &s.turn.conversation, &id, &format!("{}: {why}", agent.name), None, human_context, trigger,
+                    ) {
+                        s.host.event(&event);
+                    }
+                }
+                let mut st = s.state.lock().unwrap();
+                finish_dispatch(&s, &mut st, &id, dispatch.as_ref());
+                finish_thinking(&s, &mut st, &id);
+                outcome = AnswerOutcome::NeedsProjectFolder;
+                break;
+            }
+            Err(why) if agents::is_provider_policy_block(agent.id, &why) => {
                 let diagnostic = {
                     let mut st = s.state.lock().unwrap();
                     if st.generation == asked_in || s.store.load(&s.turn.conversation)
@@ -1335,7 +1357,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         ) {
                             s.host.event(&e);
                         }
-                        if !cloud_review {
+                        if !cloud_review && !crate::red_team::specialist(&id) {
                             if let Some(posted) = report_local_trouble(&s, agent) {
                                 tokio::select! {
                                     _ = tokio::time::timeout(CHECK_FIRST, posted) => {}
@@ -1382,7 +1404,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
         let stand_in = {
             let mut st = s.state.lock().unwrap();
             // The human said something new while this AI was finishing: stay and read it.
-            if (outcome == AnswerOutcome::Finished
+            if (matches!(outcome, AnswerOutcome::Finished | AnswerOutcome::NeedsProjectFolder)
                 || (outcome == AnswerOutcome::PolicyBlocked && !st.policy_blocked.contains(&id)))
                 && !s.cancel.is_cancelled() && st.generation != generation
             {
@@ -1395,7 +1417,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             let dispatched = st.dispatches.contains_key(&id);
             let unread = dispatched
                 || last_seen.is_some_and(|seen| st.latest.iter().any(|(who, seq)| who != &id && *seq > seen));
-            if outcome == AnswerOutcome::Finished
+            if (outcome == AnswerOutcome::Finished || (outcome == AnswerOutcome::NeedsProjectFolder && dispatched))
                 && !s.cancel.is_cancelled()
                 && !st.paused
                 && !st.stopped.contains(&id)
@@ -1407,7 +1429,8 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             }
             st.live.remove(&id);
             st.waiting.remove(&id);
-            if outcome == AnswerOutcome::Failed && !s.host.cloud_review_only() && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
+            if outcome == AnswerOutcome::Failed && !s.host.cloud_review_only() && !crate::red_team::specialist(&id)
+                && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
                 let now = now_ms();
                 // An AI switched off in this chat never stands in for one that couldn't answer.
                 let policy_blocked = st.policy_blocked.clone();
@@ -1740,6 +1763,7 @@ mod tests {
         locals: Vec<&'static Agent>,
         local_priority: Vec<String>,
         ci_wait_error: Option<String>,
+        needs_project_folder: bool,
         off_locals: Arc<Mutex<HashSet<String>>>,
         power_results: HashMap<String, Result<(), String>>,
         #[allow(clippy::type_complexity)]
@@ -1777,6 +1801,12 @@ mod tests {
             self.asked.lock().unwrap().push((agent.id.to_string(), answer));
             let usage = self.usage;
             let r = (self.script)(agent.id, answer, &events).map(|text| AgentReply { text, usage, model: None }).map(CompletedReply::from);
+            let r = match r {
+                Err(error) if self.needs_project_folder => Ok(CompletedReply {
+                    reply: Err(error), needs_project_folder: true, workload: None, maintenance: None,
+                }),
+                other => other,
+            };
             let d = self.delay.get(agent.id).copied().unwrap_or(10);
             let gate = self.wait_for_gpt.clone().filter(|_| agent.id == "claude");
             let answer_gate = self.answer_gates.iter().find(|gate| gate.agent == agent.id && gate.answer == answer).cloned();
@@ -1876,6 +1906,7 @@ mod tests {
             locals: vec![],
             local_priority: vec![],
             ci_wait_error: None,
+            needs_project_folder: false,
             off_locals: Default::default(),
             power_results: HashMap::new(),
             power_hook: None,
@@ -2358,6 +2389,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_direct_specialist_review_does_not_wake_the_regular_council() {
+        let (store, c) = setup();
+        let blue = "fixture-blue-failure";
+        crate::customai::test_member(crate::customai::CustomAi {
+            id: blue.into(), name: "Reviewer".into(), model: "blueteam-gguf:latest".into(),
+            local: true, base_url: "http://localhost:11434/v1".into(), host: None, launcher: None,
+        });
+        crate::localpower::test_power(blue, true);
+        let host = Arc::new(fake(move |id, _, _| {
+            assert_eq!(id, blue, "a failed specialist must not hand the review to another provider");
+            Err("reviewer unavailable".into())
+        }));
+        let events = go_with_members(&store, &c, host.clone(), &[blue], &[blue, "gpt", "claude"], 1, Arc::new(Bench::new())).await;
+        crate::localpower::test_power(blue, false);
+        assert_eq!(*host.asked.lock().unwrap(), vec![(blue.to_string(), 1)]);
+        assert!(events.iter().any(|event| event.sender == blue && event.kind == "error"));
+        assert!(!events.iter().any(|event| event.sender == CONSILIUM && !event.to.is_empty()));
+    }
+
+    #[tokio::test]
     async fn a_real_error_alerts_the_others_once_and_not_again_until_it_answers() {
         let (store, c) = setup();
         let f = Arc::new(fake(|id, _, _| match id {
@@ -2387,6 +2438,42 @@ mod tests {
         let ev = go(&store, &c, f, &["claude"], 1, Arc::new(Bench::new())).await;
         assert_eq!(ev.iter().filter(|e| e.sender == CONSILIUM && e.text.contains("couldn't answer")).count(), 1);
         assert_eq!(ev.iter().filter(|e| e.kind == "error").count(), 2, "both failures are still shown");
+    }
+
+    #[tokio::test]
+    async fn missing_folder_shows_one_error_without_repair_task_or_stand_in_and_allows_a_new_request() {
+        let (store, c) = setup();
+        let mut host = fake(|id, _, _| {
+            assert_eq!(id, "gemini");
+            Err("Antigravity denied a tool call. Denied actions include read_file. Choose + Add project folder.".into())
+        });
+        host.needs_project_folder = true;
+        let host = Arc::new(host);
+        let bench = Arc::new(Bench::new());
+        let events = go(&store, &c, host.clone(), &["gemini"], 3, bench.clone()).await;
+        assert_eq!(*host.asked.lock().unwrap(), vec![("gemini".into(), 1)]);
+        let errors: Vec<_> = events.iter().filter(|e| e.kind == "error").collect();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].text.contains("+ Add project folder"));
+        assert!(!events.iter().any(|e| e.sender == CONSILIUM && (!e.to.is_empty() || e.text.contains("TASK:"))));
+        assert!(said(&events).is_empty() && policy_blocks(&events).is_empty());
+        assert!(bench.until("gemini", now_ms()).is_none());
+
+        store.append(&c, "human", "message", vec![], "try again").unwrap();
+        let host = Arc::new(fake(|_, _, _| Ok("fresh answer".into())));
+        let events = go(&store, &c, host, &["gemini"], 1, bench).await;
+        assert_eq!(said(&events), vec![("gemini".into(), "fresh answer".into())]);
+    }
+
+    #[tokio::test]
+    async fn unclassified_provider_text_cannot_suppress_the_council_alarm() {
+        let (store, c) = setup();
+        let host = Arc::new(fake(|id, _, _| match id {
+            "gemini" => Err("Antigravity denied a tool call. Denied actions include read_file. Choose + Add project folder.".into()),
+            _ => Ok("checking".into()),
+        }));
+        let events = go(&store, &c, host, &["gemini"], 1, Arc::new(Bench::new())).await;
+        assert!(events.iter().any(|e| e.sender == CONSILIUM && e.text.contains("TASK:")));
     }
 
     #[tokio::test]
@@ -2494,6 +2581,20 @@ mod tests {
                 assert_eq!(said(&events).iter().any(|(_, text)| text == "fresh answer"), !command_report);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn claude_policy_blocks_do_not_bench_repair_or_replace_the_provider() {
+        let (store, c) = setup();
+        let host = Arc::new(fake(|_, _, _| Err("Claude declined this request under its cyber safety policy.".into())));
+        let bench = Arc::new(Bench::new());
+        let events = go(&store, &c, host.clone(), &["claude"], 1, bench.clone()).await;
+        assert!(policy_blocks(&events).contains("claude"));
+        assert_eq!(host.asked.lock().unwrap().len(), 1);
+        assert!(!events.iter().any(|e| e.text.contains("TASK:") || e.text.contains("taking over")));
+        assert!(bench.until("claude", now_ms()).is_none());
+        store.append(&c, "human", "message", vec![], "different question").unwrap();
+        assert!(policy_blocks(&store.load(&c).unwrap()).is_empty());
     }
 
     #[tokio::test]

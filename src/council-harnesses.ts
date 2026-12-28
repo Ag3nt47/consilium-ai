@@ -1,6 +1,5 @@
 import type { AgentInfo } from "./api";
 import type { HarnessAdapter } from "./app-harness.mjs";
-import { redTeamCards } from "./council-groups.mjs";
 
 export const HARNESS_KEY = "consilium.council-harnesses.v1";
 export const PRESETS = [
@@ -48,8 +47,12 @@ export function appHarness(adapter: HarnessAdapter): Harness {
 }
 
 // A catalogue entry can remember a pilot without having an executable adapter.
-export const references: Harness[] = redTeamCards.filter((card) => card.kind === "harness")
-  .map((card) => ({ kind: "reference", id: `reference:${card.id}`, name: card.name, agent: "" }));
+export const references: Harness[] = [
+  { kind: "reference", id: "reference:artex", name: "Artex", agent: "" },
+  { kind: "reference", id: "reference:strix", name: "Strix", agent: "" },
+  { kind: "reference", id: "reference:decepticon", name: "Decepticon", agent: "" },
+  { kind: "reference", id: "reference:pent-agi", name: "Pent-AGI", agent: "" },
+];
 
 /** One stable row per harness across Add, Settings and the Council flyout. */
 export function assignPilot(saved: Harness[], harness: Harness, agent: string): Harness[] {
