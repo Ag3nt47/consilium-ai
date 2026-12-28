@@ -632,6 +632,8 @@ impl Engine {
         request_key: Option<&str>,
         enrolled_peers: &[(String, String)],
     ) -> Result<Event, String> {
+        // A whole-council request can carry a stale selection, even a single remaining chip.
+        let targets = regular_broadcast_targets(targets, use_local_fallback);
         if crate::peer_sync::is_mirror(id) {
             // Another computer owns this conversation: it records the message and answers.
             if context.signal_group.is_some() {
@@ -689,7 +691,7 @@ impl Engine {
                 return Err("No council AI is available to answer. Select an available AI and try again.".into());
             }
         }
-        let config = self.config.get();
+        let config = self.config.regular();
         let all_members = targets.len() == config.members.len() && targets.iter().all(|id| config.members.contains(id));
         let mixed_tiers = targets.iter().any(|id| agents::is_local_id(id))
             && targets.iter().any(|id| !agents::is_local_id(id));
@@ -905,7 +907,9 @@ impl Engine {
             .get()
             .members
             .into_iter()
-            .filter(|m| !crate::switched::is_off(self.store.dir(), id, m))
+            .filter(|m| !crate::switched::is_off(self.store.dir(), id, m)
+                && (!crate::red_team::specialist(m)
+                    || (event.sender == "human" && event.to.len() == 1 && event.to.contains(m))))
             .collect();
         let human_targets = if event.sender == "human" {
             let targets = if event.trigger.is_some() && is_command_report(event) {
@@ -1037,6 +1041,11 @@ impl Engine {
     /// The council members a message is for. A message that @mentions council members goes to
     /// those only, whoever is ticked in the box; otherwise it goes to the ticked ones.
     fn addressed(&self, targets: Vec<String>, text: &str) -> Vec<String> {
+        // A selected specialist may be reviewing evidence that quotes other handles.
+        // Quoted names must not redirect that private request to the ordinary council.
+        if targets.len() == 1 && crate::red_team::specialist(&targets[0]) {
+            return targets.into_iter().filter(|id| self.config.is_member(id)).collect();
+        }
         route(targets, prompt::mentioned_agents(text), |a| self.config.is_member(a))
     }
 
@@ -1057,7 +1066,7 @@ impl Engine {
         let blocked = council::policy_blocks(&self.store.load(conversation).unwrap_or_default());
         let ranked = !self.config.get().local_ai_priority().is_empty();
         candidates.iter().filter(|id| {
-            (!ranked || ranked_provider_ready(&self.bench, id, now))
+            !crate::red_team::specialist(id) && (!ranked || ranked_provider_ready(&self.bench, id, now))
                 && !blocked.contains(*id) && agents::by_id(id).is_some_and(|agent| host.installed(agent))
                 && self.bench.until(id, now).is_none()
                 && !crate::switched::is_off(self.store.dir(), conversation, id)
@@ -1139,7 +1148,8 @@ impl Engine {
     /// Tiered candidate selection: flagship paid models take work first; local offline models act
     /// as silent standby fallback when all active flagship models exhaust their quota or rate limits.
     pub fn tier_targets(&self, candidates: &[String]) -> Vec<String> {
-        self.tier_targets_with(candidates, &self.config.get().local_ai_priority())
+        let regular = regular_broadcast_targets(candidates.to_vec(), true);
+        self.tier_targets_with(&regular, &self.config.get().local_ai_priority())
     }
 
     fn tier_targets_with(&self, candidates: &[String], local_priority: &[String]) -> Vec<String> {
@@ -1240,7 +1250,7 @@ impl Engine {
             targets: pending.targets.clone(),
             rounds: pending.rounds,
             // Stand-ins, failure alarms and AI mentions all draw from this turn's members.
-            members: pending.harness_agent.as_ref().map_or_else(|| self.config.get().members, |id| vec![id.clone()]),
+            members: pending.harness_agent.as_ref().map_or_else(|| self.config.regular().members, |id| vec![id.clone()]),
         };
         let token = CancellationToken::new();
         let council = Council::new_with_allowance(
@@ -1524,7 +1534,7 @@ impl Engine {
     /// Select a ranked dormant card only when the normal automatic task dispatch has no
     /// ready owner. Keep the activation in the same durable turn journal as normal answers.
     fn prepare_idle_fallback(self: &Arc<Self>, conv: &str, events: &[Event], board: &crate::tasks::Board) -> Result<bool, String> {
-        let config = self.config.get();
+        let config = self.config.regular();
         let priority = config.local_ai_priority();
         if priority.is_empty() {
             return Ok(false);
@@ -1570,7 +1580,7 @@ impl Engine {
     /// in `conv`. True when one is starting, or was tried a moment ago. A night shift the person
     /// started asks for it whatever Auto-continue is set to.
     pub(crate) fn wake_ranked_local(self: &Arc<Self>, conv: &str, events: &[Event], for_the_night: bool) -> Result<bool, String> {
-        let config = self.config.get();
+        let config = self.config.regular();
         let priority = config.local_ai_priority();
         let now = store::now_ms();
         let probe = Pending::new(conv, vec![], 1);
@@ -1632,7 +1642,7 @@ impl Engine {
         if self.review_mission(conv) {
             return;
         }
-        let config = self.config.get();
+        let config = self.config.regular();
         // An exact owner-authorized review can finish in a mirror with its own Auto-run off.
         // This path never enables the mirror's general automatic rounds or command boxes.
         if !self.can_recheck_auto_run(conv) && !crate::peer_sync::owner_review_permits(conv).is_empty() {
@@ -1837,8 +1847,7 @@ impl Engine {
             .or_else(|| members.iter().find(|id| self.cloud_reviewer_permitted(conv, id)));
         let reviewer_can_execute =
             reviewer.is_some_and(|id| self.cloud_reviewer_can_execute(conv, id));
-        let workspace = self.store.meta(conv).ok().and_then(|m| m.workspace).or_else(|| self.config.get().default_workspace)
-            .map(PathBuf::from).filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
+        let workspace = crate::command_workspace(self, conv).ok().and_then(|p| p.canonicalize().ok())
             .map(|p| p.to_string_lossy().into_owned());
         let Some((invite, proposal)) = crate::cloud_review::next_invitation_where(events, store::now_ms(), reviewer.map(String::as_str).unwrap_or(""), workspace,
             local_auto_run && !crate::peer_sync::is_mirror(conv),
@@ -2655,7 +2664,7 @@ don't repeat changes that are already made.",
         let mut targets = if announce && ask_council {
             let members: Vec<String> = self
                 .config
-                .get()
+                .regular()
                 .members
                 .into_iter()
                 .filter(|m| !crate::switched::is_off(self.store.dir(), conversation, m))
@@ -2664,7 +2673,7 @@ don't repeat changes that are already made.",
         } else {
             vec![]
         };
-        let members = self.config.get().members;
+        let members = self.config.regular().members;
         let wake_waiters: Vec<String> = waiters
             .iter()
             .filter(|waiter| {
@@ -2723,7 +2732,7 @@ don't repeat changes that are already made.",
         if waiters.is_empty() {
             return Ok(None);
         }
-        let members = self.config.get().members;
+        let members = self.config.regular().members;
         let targets: Vec<String> = waiters
             .into_iter()
             .filter(|waiter| {
@@ -2763,7 +2772,7 @@ don't repeat changes that are already made.",
         // Auto-continue and failed-check rounds skip AIs switched off in this chat.
         let members: Vec<String> = self
             .config
-            .get()
+            .regular()
             .members
             .into_iter()
             .filter(|m| !crate::switched::is_off(self.store.dir(), conversation, m))
@@ -3103,7 +3112,7 @@ impl RealHost {
             let mut bindings = dispatch.bindings;
             let now = store::now_ms();
             let blocked = council::policy_blocks(events);
-            let config = self.config.get();
+            let config = self.config.regular();
             let named = agents::is_local(agent)
                 .then(|| crate::local_focus::focus(events, agent.id, true))
                 .flatten()
@@ -3240,12 +3249,8 @@ impl RealHost {
     }
 
     fn workspace(&self) -> Option<String> {
-        self.store
-            .meta(&self.conversation)
-            .ok()
-            .and_then(|m| m.workspace)
-            .or_else(|| self.config.get().default_workspace)
-            .filter(|workspace| std::path::Path::new(workspace).is_dir())
+        crate::working_folder(&self.store, &self.conversation, self.config.get().default_workspace)
+            .ok().map(|(folder, _)| folder.display().to_string())
     }
 }
 
@@ -3273,10 +3278,17 @@ fn access_name(access: Access) -> &'static str {
 fn no_folder_note(configured: Access) -> String {
     format!(
         "This conversation has no project folder, so you are running with Chat access even though the human \
-set you to {}. You can't read project files with your own tools here. If you need files, use a command box, \
-or ask the human to choose a project folder for this conversation.",
+set you to {}. Do not try to read project files here. Answer from the conversation and attachments if possible. \
+If you need project files, ask the human to choose a project folder for this conversation.",
         access_name(configured)
     )
+}
+
+/// Only a read denied by Antigravity during an actual downgrade needs the folder picker.
+/// Do not classify arbitrary provider prose, mixed tool failures or intentional Chat access.
+fn gemini_needs_folder(id: &str, lowered_from: Option<Access>, error: &str) -> bool {
+    id == "gemini" && lowered_from.is_some_and(|access| access != Access::Chat)
+        && error == "Antigravity denied a tool call. Denied actions include read_file."
 }
 
 /// Adds the reason to a tool denial that only happened because access was lowered to Chat.
@@ -3284,7 +3296,8 @@ fn explain_lowered_access(error: String, lowered_from: Option<Access>) -> String
     match lowered_from {
         Some(configured) if error.contains("denied a tool call") => format!(
             "{error} This conversation has no project folder, so it ran with Chat access instead of {}. \
-Choose a project folder for this conversation to use {} access.",
+Choose + Add project folder at the top of this conversation (or change an unavailable folder), \
+then resend your request to use {} access.",
             access_name(configured),
             access_name(configured)
         ),
@@ -3337,20 +3350,20 @@ impl council::Host for RealHost {
         let conv = self.conversation.as_str();
         // One settings read per answer keeps UI/terminal changes fresh without reparsing
         // council.json separately for access, model, members, grants and isolation.
-        let settings = self.config.get();
-        let workspace = self.store
-            .meta(&self.conversation)
-            .ok()
-            .and_then(|m| m.workspace)
-            .or_else(|| settings.default_workspace.clone())
-            .filter(|workspace| std::path::Path::new(workspace).is_dir());
+        let settings = self.config.regular();
+        let folder = crate::working_folder(&self.store, conv, settings.default_workspace.clone()).ok();
+        let temporary = folder.as_ref().is_some_and(|(_, automatic)| *automatic);
+        let workspace = folder.map(|(path, _)| path.display().to_string());
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
         let access = agents::effective_access(
             agent.id,
             if workspace.is_none() { Access::Chat } else if reviewing {
                 if configured_access == Access::Unrestricted { Access::Read } else { Access::Chat }
+            } else if temporary && matches!(configured_access, Access::Unrestricted | Access::Own) {
+                // An automatic directory is not a human grant of unrestricted tool access.
+                Access::Edit
             } else { configured_access },
-            workspace.is_some(),
+            workspace.is_some() && !temporary,
         );
         // Without a project folder every AI runs at Chat, whatever access it is set to. Say so,
         // to the AI and in any denial, rather than letting a higher setting fail silently.
@@ -3365,6 +3378,7 @@ impl council::Host for RealHost {
         let prompt_access = agents::prompt_access(agents::effective_kind(agent), access);
         let conversation_files = self.store.files_dir(conv);
         let mut files = crate::attach::files_for(&events, &conversation_files);
+        files.automatic_workspace = temporary;
         let read_attachments = if access == Access::Chat
             && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode)
         {
@@ -3428,6 +3442,9 @@ impl council::Host for RealHost {
         if let Some(configured) = lowered_from {
             system.push_str("\n\n");
             system.push_str(&no_folder_note(configured));
+        }
+        if temporary {
+            system.push_str("\n\nThis chat has a temporary work folder. Keep its work here. No source project was selected. Do not assume a Git checkout exists. Ask the human to select the project if you need an existing repository. Save lasting results outside temporary build caches.");
         }
         if let Some(configured) = review_lowered_from {
             system.push_str("\n\n");
@@ -3704,7 +3721,7 @@ checking what it would remove (list the folder first), so everything else still 
                     if let Some(text) = assist.answer {
                         let reply = Ok(agents::AgentReply { text, usage: None, model: None });
                         work_log.finish(&reply);
-                        return Ok(council::CompletedReply { reply, workload: Some(workload), maintenance });
+                        return Ok(council::CompletedReply { reply, needs_project_folder: false, workload: Some(workload), maintenance });
                     }
                     super_hint = assist.hint;
                 }
@@ -3788,7 +3805,7 @@ checking what it would remove (list the folder first), so everything else still 
                 let Err(error) = &result else { break result };
                 if attempts >= 3 || cancel.is_cancelled()
                     || local
-                    || agents::is_codex_policy_block(error) {
+                    || agents::is_provider_policy_block(agent.id, error) {
                     break result;
                 }
                 let now = store::now_ms();
@@ -3829,7 +3846,7 @@ checking what it would remove (list the folder first), so everything else still 
                 // Native CLI tools may have completed work before the rate-limit response.
                 // Carry that fact into the replacement model instead of blindly replaying actions.
                 retry_context.push_str("\n\n[Consilium] The previous model ran out of model-specific usage partway through this turn. Continue the original request from the current state. Inspect existing work before acting; do not repeat completed edits, commands, or other side effects.");
-            }.map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
+            };
             // An AI that asked how a feature works, or to read older messages again, is answered,
             // and writes its message now. If that fails, what it said besides asking stands.
             let without_asking = |text: &str| crate::recall::without_asking(&crate::guides::without_asking(text));
@@ -3867,7 +3884,8 @@ checking what it would remove (list the folder first), so everything else still 
                                 second.text = without_asking(&second.text);
                                 Ok(second)
                             }
-                            Err(error) if error == "stopped" || said.is_empty() => Err(error),
+                            Err(error) if error == "stopped" || said.is_empty()
+                                || gemini_needs_folder(agent.id, lowered_from, &error) => Err(error),
                             Err(_) => {
                                 first.text = said;
                                 Ok(first)
@@ -3878,6 +3896,9 @@ checking what it would remove (list the folder first), so everything else still 
                 },
                 failed => failed,
             };
+            // Classify before adding display text, including a denial on a guide/recall follow-up.
+            let needs_project_folder = reply.as_ref().is_err_and(|error| gemini_needs_folder(agent.id, lowered_from, error));
+            let reply = reply.map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
             // Stopped here, so what Consilium does with the reply afterwards is not counted as
             // the AI's time.
             let cloud_turn = cloud_turn.map(crate::cloud_turn_log::Clock::stop);
@@ -4053,9 +4074,9 @@ checking what it would remove (list the folder first), so everything else still 
                     work_log.held("command_batch", held.last().map_or("", String::as_str));
                 }
                 if let Some(text) = crate::local_focus::hold_unscoped_local_pull(local, &answer.text, || {
-                    // Match command_workspace, including the home folder for an unbound chat.
+                    // Match command_workspace, including the per-chat temporary folder.
                     // A nested folder and a worktree (.git file) are both valid checkouts.
-                    workload_host.workspace().map(PathBuf::from).or_else(dirs::home_dir)
+                    workload_host.workspace().map(PathBuf::from)
                         .is_some_and(|cwd| cwd.ancestors().any(|dir| dir.join(".git").exists()))
                 }) {
                     answer.text = text;
@@ -4121,6 +4142,7 @@ checking what it would remove (list the folder first), so everything else still 
             }
             Ok(council::CompletedReply {
                 reply,
+                needs_project_folder,
                 workload: Some(workload),
                 maintenance,
             })
@@ -4379,7 +4401,7 @@ pub struct CheckResult {
 /// empty folder. Each check costs about one short message of that AI's allowance.
 pub async fn self_check(engine: &Engine) -> Vec<CheckResult> {
     let mut tasks = tokio::task::JoinSet::new();
-    for id in engine.config.get().members {
+    for id in engine.config.regular().members {
         let Some(agent) = agents::by_id(&id) else { continue };
         if crate::localpower::is_powered_off(&id) {
             continue; // a switched-off local model is never started by a check
@@ -4739,6 +4761,17 @@ mod tests {
         assert_eq!(log.entries[0].requests, 0);
         assert!(log.entries[0].super_harness.as_ref().unwrap().direct);
         assert!(crate::local_work_log::since(&engine.data, 0).is_empty());
+
+        let event = post("What does this Python code print? Output only.\nprint(sum(range(5)))");
+        let assist = crate::super_harness::prepare(&event, "smalla", true, false).unwrap();
+        assert_eq!(assist.log.route, "trace");
+        assert!(assist.log.direct);
+        assert_eq!(assist.answer.as_deref(), Some("10"));
+        assert_eq!(assist.log.added_chars, 0);
+        let event = post("What time is 35 minutes before 00:15?");
+        let assist = crate::super_harness::prepare(&event, "smalla", true, false).unwrap();
+        assert_eq!(assist.answer.as_deref(), Some("23:40"));
+        assert!(crate::super_harness::prepare(&event, "smalla", false, false).is_none());
 
         post("Debug src/cache.rs:43:11");
         let (_, sent) = ask_local_model(&engine, &conv, "SmallB", vec!["The issue is a missing value."]).await;
@@ -5792,6 +5825,41 @@ mod tests {
             e
         };
         (make(), make(), dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn specialist_reviewers_require_a_direct_request_even_when_the_whole_council_is_selected() {
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("Specialist routing").unwrap().id;
+        let blue = "fixture-blue-request";
+        let red = "fixture-red-request";
+        for (id, model) in [(blue, "hf.co/joker4747/blueteam-gguf:q4_k_m"), (red, "fixture-private-reviewer:latest")] {
+            crate::customai::test_member(crate::customai::CustomAi {
+                id: id.into(), name: id.into(), model: model.into(), local: true,
+                base_url: "http://localhost:11434/v1".into(), host: None, launcher: None,
+            });
+            app.config.set_member(id, true).unwrap();
+            assert!(!crate::localpower::automatic_start_allowed(id));
+            // Exercise the routing rules independently of the local power gate.
+            crate::localpower::test_power(id, true);
+            assert!(!crate::switched::is_off(app.store.dir(), &conv, id));
+        }
+        let all = vec![red.to_string(), blue.to_string(), "gpt".to_string()];
+        assert_eq!(app.automatic_members(&conv, &all), ["gpt"]);
+        assert!(app.tier_targets(&all[..2]).is_empty());
+        let broadcast = app.send_from_composer(&conv, "ordinary message", vec![], all, 1, true, None).unwrap();
+        assert_eq!(broadcast.to, ["gpt"]);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(app.send_from_composer(&conv, "whole council", vec![], vec![blue.into()], 1, true, None).is_err());
+        let direct = app.send_from_composer(&conv, "explicit review of a log quoting @gpt", vec![], vec![blue.into()], 1, false, None).unwrap();
+        assert_eq!(direct.to, [blue]);
+        until_idle(&[&app, &term], &conv).await;
+        for id in [blue, red] { crate::localpower::test_power(id, false); }
+        let events = app.store.load(&conv).unwrap();
+        assert!(events.iter().any(|event| event.sender == blue && event.kind == "message" && event.text.contains("explicit review")));
+        assert!(!events.iter().any(|event| event.seq > direct.seq && event.kind == "message" && event.sender != blue));
+        assert!(!events.iter().any(|event| event.sender == red));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn until_idle(engines: &[&Arc<Engine>], conv: &str) {
@@ -8255,6 +8323,23 @@ mod tests {
     }
 
     #[test]
+    fn only_an_exact_gemini_read_denial_after_a_real_downgrade_needs_the_folder_picker() {
+        let denial = "Antigravity denied a tool call. Denied actions include read_file.";
+        for access in [Access::Read, Access::Edit, Access::Unrestricted, Access::Own] {
+            assert!(gemini_needs_folder("gemini", Some(access), denial));
+            let text = explain_lowered_access(denial.into(), Some(access));
+            assert!(text.contains("+ Add project folder") && text.contains("resend your request"));
+        }
+        assert!(!gemini_needs_folder("gemini", None, denial));
+        assert!(!gemini_needs_folder("gemini", Some(Access::Chat), denial));
+        assert!(!gemini_needs_folder("claude", Some(Access::Read), denial));
+        for other in ["Not logged in", "Antigravity denied a tool call. Denied actions include command, read_file.",
+                      "Antigravity denied a tool call. Denied actions include read_file. Additional error"] {
+            assert!(!gemini_needs_folder("gemini", Some(Access::Edit), other));
+        }
+    }
+
+    #[test]
     fn a_denial_says_when_a_missing_folder_lowered_access() {
         let denial = "Claude Code denied a tool call. Access mode is Chat. Denied tools include Read.".to_string();
         let explained = explain_lowered_access(denial.clone(), Some(Access::Unrestricted));
@@ -9203,7 +9288,7 @@ pub async fn local_fallback_loop(engine: Arc<Engine>) {
         auto_on.retain(|id| crate::localpower::is_on(id));
         let now = store::now_ms();
         failed.retain(|_, until| *until > now);
-        let config = engine.config.get();
+        let config = engine.config.regular();
         let priority = config.local_ai_priority();
         let bench = &engine.bench;
         let installed = |id: &str| agents::by_id(id).is_some_and(agents::installed);
@@ -9293,6 +9378,14 @@ fn select_tier_targets(
             .cloned().into_iter().collect()
     };
     if local.is_empty() { candidates.to_vec() } else { local }
+}
+
+/// A selected specialist is a direct recipient, never an implicit broadcast target.
+fn regular_broadcast_targets(mut targets: Vec<String>, whole_council: bool) -> Vec<String> {
+    if whole_council || targets.len() > 1 {
+        targets.retain(|id| !crate::red_team::specialist(id));
+    }
+    targets
 }
 
 /// Who a message goes to: the council members it @mentions if it names any, else the ticked ones.

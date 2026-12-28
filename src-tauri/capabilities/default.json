@@ -11,7 +11,10 @@
       "identifier": "opener:allow-open-url",
       "allow": [
         {
-          "url": "https://github.com/Ag3nt47/consilium-ai/*"
+          "url": "https://github.com/*/*/releases*"
+        },
+        {
+          "url": "https://github.com/*/*/actions/*"
         },
         {
           "url": "https://codex-reset.com/"
@@ -45,12 +48,6 @@
         },
         {
           "url": "https://anonrouter.ai"
-        },
-        {
-          "url": "https://github.com/Ag3nt47/Angerona-Mini-Scanner/releases/latest"
-        },
-        {
-          "url": "https://github.com/Ag3nt47/Optimus/releases/latest"
         },
         {
           "url": "https://github.com/morluto/rea"

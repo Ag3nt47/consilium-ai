@@ -43,6 +43,8 @@ struct Request {
     previous: Build,
     staged_digest: String,
     previous_digest: String,
+    #[serde(default)]
+    release: Option<crate::update::release_stage::Receipt>,
 }
 
 fn digest(path: &Path) -> Result<String, String> {
@@ -121,12 +123,19 @@ pub(crate) fn spawn(
             .ok_or("the staged Linux executable has no file name")?,
     );
     let request = (|| -> Result<Request, String> {
+        let release = crate::update::release_stage::read(&data, &reserved, &expected.version)?;
+        let staged_digest = digest(&staged)?;
+        if let Some(receipt) = &release {
+            let name = staged.file_name().and_then(|name| name.to_str()).ok_or("Missing update asset")?;
+            receipt.verify(&data, &expected, name, &staged_digest)?;
+        }
         Ok(Request {
             id: id.clone(),
             mode,
             target: target.clone(),
             reserved: reserved.clone(),
-            staged_digest: digest(&staged)?,
+            staged_digest,
+            release,
             previous_digest: digest(&target)?,
             staged,
             backup: sibling(&target, "backup", &id)?,
@@ -167,6 +176,10 @@ fn validate(data: &Path, value: &serde_json::Value) -> Result<Request, String> {
         || digest(&request.staged)? != request.staged_digest
     {
         return Err("the installed or staged Linux executable changed before handoff".into());
+    }
+    if let Some(receipt) = &request.release {
+        let name = request.staged.file_name().and_then(|name| name.to_str()).ok_or("Missing update asset")?;
+        receipt.verify(data, &request.expected, name, &request.staged_digest)?;
     }
     Ok(request)
 }
@@ -659,6 +672,7 @@ mod tests {
         std::fs::write(&staged, b"new").unwrap();
         let request = Request {
             id: "0123456789abcdef0123456789abcdef".into(),
+            release: None,
             mode: Mode::AppImage,
             backup: sibling(&target, "backup", "0123456789abcdef0123456789abcdef").unwrap(),
             failed: sibling(&target, "failed", "0123456789abcdef0123456789abcdef").unwrap(),

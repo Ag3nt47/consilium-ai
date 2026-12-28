@@ -1,26 +1,23 @@
-import catalogue from "../src-tauri/src/red_team.json" with { type: "json" };
-
-export const redTeamCards = catalogue;
-
-export function redTeamCard(model) {
-  const key = model.trim().split("/").pop().split(":")[0].toLowerCase();
-  return catalogue.find((card) => key === card.id || key === card.name.toLowerCase());
-}
+import { blueModel } from "./blue-models.mjs";
 
 const tag = (model) => model.trim().toLowerCase().replace(/^registry\.ollama\.ai\//, "").replace(/^library\//, "").replace(/:latest$/, "");
 
 /** Only live, ordinary Council members belong in the automatic scroll and power group. */
 export function councilGroups(members, archives = []) {
-  const cloud = members.filter((member) => !member.local_model);
+  const cloud = members.filter((member) => !member.local_model && !member.red_team);
   const redTeam = members.filter((member) => member.local_model && member.red_team);
   const archived = archives.map((item) => {
     const member = members.find((a) => a.ollama_tag && tag(a.ollama_tag) === tag(item.model));
-    return { ...item, name: member?.name ?? item.model, red_team: member?.red_team ?? redTeamCard(item.model)?.id };
+    const red_team = member?.red_team ?? item.red_team;
+    return { ...item, name: member?.name ?? item.model, red_team,
+      blue_team: red_team ? undefined : blueModel(item.model)?.id };
   });
   const moved = new Set(archives.map((item) => tag(item.model)));
-  const local = members.filter((member) => member.local_model && !member.red_team
+  const live = members.filter((member) => member.local_model && !member.red_team
     && !(member.ollama_tag && moved.has(tag(member.ollama_tag))));
-  return { cloud, local, redTeam, archived, ordered: [...cloud, ...local] };
+  const blueTeam = live.filter((member) => blueModel(member.ollama_tag));
+  const local = live.filter((member) => !blueModel(member.ollama_tag));
+  return { cloud, local, redTeam, blueTeam, archived, ordered: [...cloud, ...local] };
 }
 
 /**

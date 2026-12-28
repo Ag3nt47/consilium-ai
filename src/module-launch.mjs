@@ -1,3 +1,5 @@
+import { validRepository } from "./update-repository.mjs";
+
 /** The basename of a path selected on macOS, Linux or Windows. */
 export function moduleFileName(path) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
@@ -21,16 +23,12 @@ export function validateModuleFiles(paths, rule) {
     : null;
 }
 
-/** Return the official release page for a built-in status card. */
-export function builtinModuleReleaseUrl(id) {
-  switch (id) {
-    case "angerona-mini-scanner":
-      return "https://github.com/Ag3nt47/Angerona-Mini-Scanner/releases/latest";
-    case "optimus-status":
-      return "https://github.com/Ag3nt47/Optimus/releases/latest";
-    default:
-      return null;
-  }
+/** The signed-in user's matching repository, if the owned-project list identifies exactly one. */
+export function builtinModuleReleaseUrl(id, ownedRepositories) {
+  const name = id === "angerona-mini-scanner" ? "angerona-mini-scanner" : id === "optimus-status" ? "optimus" : null;
+  if (!name || !Array.isArray(ownedRepositories)) return null;
+  const matches = ownedRepositories.filter(repo => validRepository(repo) && repo.split("/")[1].toLowerCase() === name);
+  return matches.length === 1 ? `https://github.com/${matches[0]}/releases/latest` : null;
 }
 
 function angeronaSourceOnly(connector) {

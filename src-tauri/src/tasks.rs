@@ -1295,8 +1295,9 @@ fn new_key(stored: &StoredBoard, revision: &Revision) -> String {
     format!("{}:{:016x}", stored.replica, revision.counter)
 }
 
-/// Updates merge metadata after an ordinary local mutation of the materialized board.
-fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<(), String> {
+/// Return the immutable identities touched by this mutation, before history pruning
+/// or a display-number collision can hide which records actually changed.
+fn record_local_changes(stored: &mut StoredBoard, before: &Board) -> Result<BTreeSet<String>, String> {
     record_changes_with_transfers(stored, before, &HashSet::new())
 }
 
@@ -1304,7 +1305,8 @@ fn record_changes_with_transfers(
     stored: &mut StoredBoard,
     before: &Board,
     transferred: &HashSet<u32>,
-) -> Result<(), String> {
+) -> Result<BTreeSet<String>, String> {
+    let mut changed = BTreeSet::new();
     let old_keys: BTreeMap<u32, String> = stored
         .records
         .iter()
@@ -1323,6 +1325,7 @@ fn record_changes_with_transfers(
         };
         let preferred_id = old.id;
         let revision = tick(stored)?;
+        changed.insert(key.clone());
         stored.records.remove(&key);
         stored.tombstones.insert(
             key.clone(),
@@ -1351,12 +1354,14 @@ fn record_changes_with_transfers(
                 } else {
                     Some(record.assignment_revision().clone())
                 };
+                changed.insert(key.clone());
                 record.task = task;
                 record.revision = revision;
             }
         } else {
             let revision = tick(stored)?;
             let key = new_key(stored, &revision);
+            changed.insert(key.clone());
             stored.preferred_floor = stored.preferred_floor.max(task.id);
             stored.records.insert(
                 key.clone(),
@@ -1376,7 +1381,63 @@ fn record_changes_with_transfers(
     // revision rather than being mistaken for a fresh, user-requested Drop above.
     trim_replica(stored)?;
     rebuild_board(stored);
-    Ok(())
+    Ok(changed)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceTasks {
+    version: u32,
+    conversation: String,
+    keys: Vec<String>,
+}
+
+/// Called under the board lock before publishing the board. A failed board write can
+/// leave an unresolved key, which must keep the chat workspace protected. Never infer
+/// completion from a missing, deleted or pruned record, or reset damaged evidence.
+fn record_workspace_tasks(conversations: &Path, conversation: &str, mut keys: BTreeSet<String>) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let Some(work) = crate::chat_workspace::existing(conversations, conversation) else { return Ok(()) };
+    let slot = work.parent().ok_or("Invalid chat workspace location")?;
+    let file = slot.join("tasks.json");
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {
+            crate::chat_workspace::plain(&file, false).map_err(|e| format!("Unsafe chat task evidence: {e}"))?;
+            let bytes = std::fs::read(&file).map_err(|e| format!("Could not read chat task evidence: {e}"))?;
+            let prior: WorkspaceTasks = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Invalid chat task evidence: {e}"))?;
+            if prior.version != 1 || prior.conversation != conversation || prior.keys.is_empty()
+                || prior.keys.iter().any(|key| !valid_record_key(key))
+                || prior.keys.iter().collect::<HashSet<_>>().len() != prior.keys.len()
+            {
+                return Err("Invalid chat task evidence, preserving the existing file".into());
+            }
+            keys.extend(prior.keys);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Could not inspect chat task evidence: {e}")),
+    }
+    let evidence = WorkspaceTasks { version: 1, conversation: conversation.to_owned(), keys: keys.into_iter().collect() };
+    let bytes = serde_json::to_vec(&evidence).map_err(|e| e.to_string())?;
+    // Unlike ordinary board saves, never fall back to overwriting an existing target in place.
+    let tmp = slot.join(format!(".tasks-{}.tmp", uuid::Uuid::new_v4()));
+    let mut output = std::fs::File::create_new(&tmp).map_err(|e| format!("Could not stage chat task evidence: {e}"))?;
+    let result = (|| {
+        use std::io::Write;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        drop(output);
+        if crate::chat_workspace::existing(conversations, conversation).as_ref() != Some(&work) {
+            return Err(std::io::Error::other("Chat workspace changed during task update"));
+        }
+        crate::store::rename_into_place(&tmp, &file)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result.map_err(|e| format!("Could not save chat task evidence: {e}"))
 }
 
 /// Assigns human-facing numbers from stable keys. Existing preferred numbers win by key order;
@@ -1883,7 +1944,7 @@ pub fn apply(
 /// direct human assignment. Decide under the board lock, including implicit title-based adds.
 pub(crate) fn apply_with_additions(
     conversations: &Path,
-    _conversation: &str,
+    conversation: &str,
     who: &str,
     ops: &[Op],
     allow_new: bool,
@@ -1927,9 +1988,10 @@ pub(crate) fn apply_with_additions(
     }
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
-    record_changes_with_transfers(&mut stored, &before, &transferred)?;
+    let changed = record_changes_with_transfers(&mut stored, &before, &transferred)?;
     let progress = stored.board.progress();
     for (source, target) in merges { archive_merge(conversations, &source, &target, who, now)?; }
+    record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
     Ok((Some(format!(
         "Tasks: {} {}. {}",
@@ -2158,7 +2220,7 @@ pub fn cancel_for_deleted_message(conversations: &Path, ids: &[u32]) -> Result<O
 /// Stage an unassigned task list as one board update. Repeated imports skip existing titles.
 pub fn stage_plan(
     conversations: &Path,
-    _conversation: &str,
+    conversation: &str,
     plan: &str,
     priority: Priority,
 ) -> Result<(PlanReceipt, Option<String>), String> {
@@ -2192,7 +2254,8 @@ pub fn stage_plan(
         board.tasks[index].priority = priority;
     }
     let progress = board.progress();
-    record_local_changes(&mut stored, &before)?;
+    let changed = record_local_changes(&mut stored, &before)?;
+    record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
     let noun = if receipt.added == 1 { "task" } else { "tasks" };
     let note = format!("Tasks: The human staged {} unassigned {noun}. {progress}", receipt.added);
@@ -3952,6 +4015,76 @@ mod tests {
             assert!(prompt.find("#3 [").unwrap() < prompt.find("#2 [").unwrap());
             assert!(prompt.find("#2 [").unwrap() < prompt.find("#1 [").unwrap());
         }
+    }
+
+    #[test]
+    fn managed_chats_accumulate_only_changed_record_keys_on_the_shared_board() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Managed").unwrap().id;
+        let other = store.create("Another chat").unwrap().id;
+        stage_plan(d, &other, "Unrelated\nTake this\nFinish this", Priority::Normal).unwrap();
+        assert!(!root.join("chat-workspaces").join(&other).join("tasks.json").exists());
+
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        let (receipt, _) = stage_plan(d, &id, "Unrelated\nNew plan", Priority::Normal).unwrap();
+        assert_eq!(receipt, PlanReceipt { added: 1, skipped: 1 });
+        let (_, held) = apply_with_additions(d, &id, "gpt",
+            &task_lines("TASK: take #2\nTASK: done #3\nTASK: add Held task"), false).unwrap();
+        assert_eq!(held, 1);
+        apply(d, &id, "gpt", &task_lines("TASK: done #2\nTASK: add New request")).unwrap();
+        let evidence: WorkspaceTasks = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(evidence.version, 1);
+        assert_eq!(evidence.conversation, id);
+        let stored = load_stored(d).unwrap();
+        assert_eq!(stored.board.tasks.len(), 5);
+        let expected: Vec<_> = stored.records.values().filter(|record| record.task.title != "Unrelated")
+            .map(|record| record.key.clone()).collect();
+        assert_eq!(evidence.keys, expected);
+        assert_eq!(load(d, &other), stored.board);
+        assert!(!work.join("tasks.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_chat_task_evidence_is_preserved_and_prevents_a_partial_board_commit() {
+        let root = dir();
+        let store = crate::store::Store::new(root.join("conversations")).unwrap();
+        let d = store.dir();
+        let id = store.create("Protected").unwrap().id;
+        let work = crate::chat_workspace::ensure(d, &id).unwrap();
+        let file = work.parent().unwrap().join("tasks.json");
+        stage_plan(d, &id, "Original", Priority::Normal).unwrap();
+        let before = load_checked(d).unwrap();
+        let missing = "offline:0000000000000001";
+        for invalid in [
+            "{".to_owned(),
+            serde_json::json!({"version":2,"conversation":id,"keys":[missing]}).to_string(),
+            serde_json::json!({"version":1,"conversation":"other","keys":[missing]}).to_string(),
+            serde_json::json!({"version":1,"conversation":id,"keys":["1"]}).to_string(),
+            serde_json::json!({"version":1,"conversation":id,"keys":[missing,missing]}).to_string(),
+        ] {
+            std::fs::write(&file, &invalid).unwrap();
+            assert!(apply(d, &id, "gpt", &task_lines("TASK: take #1")).is_err());
+            assert!(stage_plan(d, &id, "New task", Priority::Normal).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+            assert_eq!(load_checked(d).unwrap(), before);
+        }
+        // A key left by an interrupted commit remains unresolved even after newer work.
+        let prior = serde_json::json!({"version":1,"conversation":id,"keys":[missing]});
+        std::fs::write(&file, prior.to_string()).unwrap();
+        apply(d, &id, "gpt", &task_lines("TASK: done #1")).unwrap();
+        let evidence: WorkspaceTasks = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(evidence.keys.len(), 2);
+        assert!(evidence.keys.iter().any(|key| key == missing));
+        let other = root.join("outside.json");
+        std::fs::hard_link(&file, &other).unwrap();
+        assert!(stage_plan(d, &id, "Another task", Priority::Normal).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), std::fs::read(&other).unwrap());
+        assert_eq!(load_checked(d).unwrap().tasks.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

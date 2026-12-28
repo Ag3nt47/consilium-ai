@@ -344,7 +344,7 @@ pub fn refresh_if_stale(engine: &std::sync::Arc<Engine>) {
 /// Asks codex-reset.com's documented forecast API, with the User-Agent its terms ask for (the
 /// project and where to reach it). Uses the system's curl, so Consilium needs no HTTP library.
 async fn fetch_forecast() -> Option<Forecast> {
-    let ua = format!("Consilium/{} (+https://github.com/Ag3nt47/consilium-ai)", env!("CARGO_PKG_VERSION"));
+    let ua = format!("Consilium/{}", env!("CARGO_PKG_VERSION"));
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(["-fsS", "--max-time", "10", "-A", &ua, FORECAST_URL]).stdin(std::process::Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
