@@ -53,6 +53,16 @@ test("the same editor handles pending local shell boxes in chat and the tray", (
   assert.match(app, /api\.runEditedCommand\(\s*activeCommandEdit\.conversation, activeCommandEdit\.eventId, activeCommandEdit\.index, code,/);
 });
 
+test("a linked AI's box runs here only through the native review", () => {
+  assert.match(app, /!!event\.via && fence\.closed && runsOn\(fence\.lang, OS\)/);
+  assert.match(app, /canRunLinked\(event, fence\) \? \([\s\S]*?actions\.runLinked\(event\.id, index\)/);
+  assert.match(app, /api\.runLinkedCommand\(current, eventId, index\)/);
+  const linked = backend.match(/async fn run_linked_command\([\s\S]*?\n}/)?.[0] ?? "";
+  const review = linked.indexOf("confirm_pages(");
+  assert.ok(review > 0 && review < linked.indexOf("recheck_linked_command(") && review < linked.indexOf("run_claimed_block("));
+  assert.equal(backend.match(/take_linked_command\(/g)?.length, 1, "nothing else may claim a linked box");
+});
+
 test("auto-continue notes never mark human-only, install, or elevation requests as approved in the UI", () => {
   assert.match(app, /function requiresHumanApproval\(request: string\): boolean/);
   assert.match(app, /\^\\s\*\\\[HUMAN_ONLY\\\]/);

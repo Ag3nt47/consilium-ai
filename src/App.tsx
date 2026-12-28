@@ -1002,6 +1002,8 @@ type CommandActions = {
   running: Set<string>;
   outcomes: Map<string, "success" | "failed">;
   run: (eventId: string, index: number) => void;
+  /** Opens the native review for a linked computer's AI's box, then runs it here. */
+  runLinked: (eventId: string, index: number) => void;
   edit: (eventId: string, index: number, fence: Fence, opener: HTMLButtonElement) => void;
   deny: (eventId: string, index: number, sender: string) => void;
   /** Whether "Always run" can be offered for this AI's boxes (it has Full capacity). */
@@ -1072,6 +1074,11 @@ function canEditCommand(event: ChatEvent, fence: Fence): boolean {
   return event.sender !== "human" && event.sender !== "consilium" && !event.via && fence.closed && runsOn(fence.lang, OS);
 }
 
+/** A linked computer's AI's box that this system can run, after a native review. */
+function canRunLinked(event: ChatEvent, fence: Fence): boolean {
+  return event.sender !== "human" && event.sender !== "consilium" && !!event.via && fence.closed && runsOn(fence.lang, OS);
+}
+
 /** A fenced code block. Shell blocks from an AI get Run and Deny; every block gets Copy. */
 /** A small â†“ in the corner of a box whose content scrolls; jumps to its end, hides once there. */
 function ScrollEndButton({ target }: { target: { current: HTMLElement | null } }) {
@@ -1114,8 +1121,8 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
   const [copied, setCopied] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
   const shell = shellName(fence.lang);
-  // Only a box written for this computer, by an AI on this computer, can run here; any other box
-  // says where it belongs and keeps Copy.
+  // A box from an AI on this computer gets Run. One from a linked computer's AI says where it came
+  // from, and offers Run here (reviewed natively every time) when this system can run it.
   const elsewhere = shell ? (event.via && event.sender !== "human" ? event.via : !runsOn(fence.lang, OS) ? shellSystem(fence.lang) : null) : null;
   const key = `${event.id}#${index}`;
   const state = actions?.handled.get(key);
@@ -1174,6 +1181,11 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
                 Deny
               </button>
             </>
+          ) : canRunLinked(event, fence) ? (
+            <button type="button" className="btn small-btn approve" disabled={running} onClick={() => actions.runLinked(event.id, index)}
+              data-chat-hint={`Review this command from ${event.via}, then run it on this computer.`}>
+              {running ? "Reviewing or running…" : "Run here…"}
+            </button>
           ) : null)}
           <button type="button" className="btn small-btn copy" onClick={copy}
             data-chat-hint={output ? "Copy this command output." : shell ? "Copy the command to paste into your own terminal" : "Copy this code block."}>
@@ -5212,6 +5224,19 @@ export default function App() {
       if (current && event && shell && canEditCommand(event, fence) && !ranCommands.has(key) && !busyCommands.has(key)) {
         setCommandEdit({ conversation: current, eventId, index, code: fence.code, shell, opener });
       }
+    },
+    runLinked: (eventId: string, index: number) => {
+      if (!current) return;
+      const key = `${eventId}#${index}`;
+      setError(null);
+      setRunningCommands((r) => new Set(r).add(key));
+      api.runLinkedCommand(current, eventId, index)
+        .catch((e) => setError(String(e)))
+        .finally(() => setRunningCommands((r) => {
+          const next = new Set(r);
+          next.delete(key);
+          return next;
+        }));
     },
     run: (eventId: string, index: number) => {
       if (!current) return;

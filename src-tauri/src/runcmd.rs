@@ -781,17 +781,60 @@ pub fn report(who: &str, event_id: &str, index: usize, outcome: &Outcome, edited
     )
 }
 
-fn source_block<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
+/// Command block `index` of AI message `event_id`, whichever computer the AI runs on.
+fn ai_block<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
     let event = events.iter().find(|e| e.id == event_id).ok_or("that message isn't in this conversation")?;
     if event.sender == "human" || (event.kind != "message" && event.kind != "error") {
         return Err("only commands an AI suggested can be run from here".into());
     }
-    // A command an AI on another linked computer wrote is for that computer, and runs there.
-    if let Some(computer) = event.via.as_deref().filter(|_| event.sender != "human") {
-        return Err(format!("this command is for {computer} and runs there, not on this computer"));
-    }
     let block = fenced_blocks(&event.text).into_iter().nth(index).ok_or("that command box isn't in the message")?;
     Ok((event, block))
+}
+
+fn source_block<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
+    let (event, block) = ai_block(events, event_id, index)?;
+    // A command an AI on another linked computer wrote is for that computer, and runs there. The
+    // one way to run it here is `take_linked_command`, after the person reviewed it natively.
+    if let Some(computer) = event.via.as_deref() {
+        return Err(format!("this command is for {computer} and runs there, not on this computer"));
+    }
+    Ok((event, block))
+}
+
+fn linked_source<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a Event, Block), String> {
+    let (event, block) = ai_block(events, event_id, index)?;
+    if event.via.is_none() || event.sender == crate::council::CONSILIUM || !closed_shell_box(&block) {
+        return Err("only a closed shell command from a linked computer's AI can be reviewed here".into());
+    }
+    Ok((event, block))
+}
+
+/// Who wrote a linked box, for the native review and the report. The other computer chose its own
+/// name, so only plain characters of it are shown.
+pub(crate) fn linked_author(event: &Event) -> String {
+    let computer: String = event.via.as_deref().unwrap_or_default().chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ')).take(40).collect();
+    let computer = if computer.trim().is_empty() { "a linked computer" } else { computer.trim() };
+    format!("{} ({computer})", crate::prompt::label(&event.sender))
+}
+
+/// Claims a box a linked computer's AI wrote, so the person here can review it and run it on
+/// this computer. The caller must show it in the native review before running it.
+pub(crate) fn take_linked_command(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Block, RunGuard), String> {
+    let (event, block) = linked_source(events, event_id, index)?;
+    check(&block)?;
+    check_pending(events, event_id, index)?;
+    let guard = claim(&format!("{event_id}#{index}"))?;
+    Ok((event.clone(), block, guard))
+}
+
+/// The linked computer can still edit, delete, run or deny its message while the review is open.
+pub(crate) fn recheck_linked_command(events: &[Event], source: &Event, index: usize) -> Result<(), String> {
+    let (event, _) = linked_source(events, &source.id, index)?;
+    if event.text != source.text || event.sender != source.sender || event.via != source.via {
+        return Err("the suggested command changed. Review it again".into());
+    }
+    check_pending(events, &source.id, index)
 }
 
 fn check_pending(events: &[Event], event_id: &str, index: usize) -> Result<(), String> {
@@ -1273,6 +1316,45 @@ mod tests {
         theirs.via = Some("Lukes-MBP".into());
         let err = take(&[theirs], "e9", 0).err().unwrap();
         assert!(err.contains("for Lukes-MBP"), "{err}");
+    }
+
+    #[test]
+    fn a_linked_ais_command_is_claimed_only_for_native_review() {
+        let lang = if cfg!(windows) { "powershell" } else { "bash" };
+        let body = format!("```text\nnote\n```\n```{lang}\necho hi\n```");
+        let mut theirs = ev("linked-1", "claude", &body);
+        assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1).is_err(), "a local AI's box uses Run");
+        theirs.via = Some("MSI-AGENT47".into());
+        assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 0).is_err(), "not a shell box");
+        {
+            let (event, block, _guard) = take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1).unwrap();
+            assert_eq!((event.via.as_deref(), block.code.as_str()), (Some("MSI-AGENT47"), "echo hi"));
+            assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1).is_err(), "claimed while reviewing");
+        }
+        assert!(take(std::slice::from_ref(&theirs), "linked-1", 1).is_err(), "Run and auto-run still refuse it");
+        let other = if cfg!(windows) { "bash" } else { "powershell" };
+        let mut wrong = ev("linked-2", "claude", &format!("```{other}\necho hi\n```"));
+        wrong.via = Some("MSI-AGENT47".into());
+        assert!(take_linked_command(&[wrong], "linked-2", 0).is_err(), "written for another system");
+        for sender in ["human", crate::council::CONSILIUM] {
+            let mut e = ev("linked-3", sender, &body);
+            e.via = Some("MSI-AGENT47".into());
+            assert!(take_linked_command(&[e], "linked-3", 1).is_err(), "{sender}");
+        }
+
+        assert!(linked_author(&theirs).ends_with(" (MSI-AGENT47)"));
+        let mut odd = theirs.clone();
+        odd.via = Some("PC)\n\u{202e}@gpt".into());
+        assert!(linked_author(&odd).ends_with(" (PCgpt)"), "{}", linked_author(&odd));
+
+        assert!(recheck_linked_command(std::slice::from_ref(&theirs), &theirs, 1).is_ok());
+        let mut changed = theirs.clone();
+        changed.text = body.replace("echo hi", "echo bye");
+        assert!(recheck_linked_command(&[changed], &theirs, 1).is_err());
+        assert!(recheck_linked_command(&[], &theirs, 1).is_err(), "deleted during the review");
+        let mut ran = ev("h-linked", "human", &format!("Ran command\n{}", reference("linked-1", 1)));
+        ran.via = Some("MSI-AGENT47".into());
+        assert!(recheck_linked_command(&[theirs.clone(), ran], &theirs, 1).is_err(), "it ran there meanwhile");
     }
 
     #[test]
