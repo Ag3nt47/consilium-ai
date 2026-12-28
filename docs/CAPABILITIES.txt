@@ -35,7 +35,7 @@ Consilium
   Open Council, then Harnesses, then SwitchBlade. Pick a local AI.
   Normal local turns have automatic assistance enabled by default.
   Toggle it in Settings or start a local request with /switchblade.
-  The desktop app embeds the router, solvers and isolated Python guest.
+  The desktop app embeds the router, solvers and isolated code interpreters.
   It supplies its own model connection, work log, project permissions,
   context, approved edits and checks. It needs no standalone proxy.
   Standalone CLI commands and options do not become desktop commands.
@@ -139,6 +139,31 @@ print(sum(x*x for x in range(8)))
   can go to the model. An explicit /python failure stays local. Python support
   is partial and results can differ from your project's actual interpreter.
 
+  For supported output-only questions, put the language and requested
+  format on the first line, with the code below it. Additional routes cover
+  JavaScript expressions and scalar console logs, Promise microtasks and
+  single-column, read-only SQLite queries over inline data. Each uses a
+  fresh Wasmi instance with the same limits. No Node APIs, timers, external
+  database connections, file opens or loadable extensions. The JavaScript
+  guest drains up to 256 pending jobs. See code-vm/ and lash licenses.
+
+  The repair checker tests supported answer choices against small examples
+  for sorting, callbacks, intervals, shared state, joins and related cases.
+  These checks are finite and cannot establish that a repair is correct.
+  Additional interpreters handle a small subset of integer pseudocode and C,
+  union-find operations, binary search trees and selected array algorithms.
+
+  Structured reasoning tools can search finite assignments, check logical
+  constraints, find paths, count selections, invert prices, combine rates
+  and mixtures, and calculate conditional probabilities. Scheduling tools
+  handle clock drift, explicit UTC offsets, departure times and parallel work.
+
+  Record tools support date and business-day arithmetic, clipped intervals,
+  page ranges, tiered billing, grouped totals, ordered text transformations
+  and constrained allocation. These tools parse limited English forms.
+  Different wording, conflicting rules or inputs outside their bounds may
+  go to the model. Verify important answers independently.
+
   lash patch validates up to eight exact search/replace edits and prints a
   preview for NUL-free UTF-8 files up to 64 KiB. Missing, repeated or overlapping
   targets and unchanged replacements fail. --retry allows one correction.
@@ -216,6 +241,7 @@ Blue,pending,4
   Main implementation     Rust, Cargo, Clap, Tokio, Axum, Reqwest, Futures,
                           regex and serde_json
   Python guest            Monty, Ruff parser, Wasmi, WebAssembly
+  Other code guests       QuickJS, SQLite, Wasmi, WebAssembly
   Guest development       python-vm/Cargo.toml and python-vm/build.sh
   Desktop host            Consilium, Tauri 2, Rust, React and TypeScript
   Library API             lash::harness::plan(task) returns route, answer,
@@ -237,7 +263,8 @@ system requirements, trust assumptions and opt-in automatic updates.
 An update aims for 50% more correct answers and 50% less total elapsed time.
 Near the ceiling, the accuracy target becomes half as many errors. A perfect
 score must stay perfect. The standalone tag workflow holds a new release until
-the complete current benchmark passes. Model fallbacks count toward the score.
+all current tasks pass and paired mixed processing time falls by at least
+50%. Model fallbacks count toward the score. See llms.txt for the rules.
 
 For reproducible measurements see evals/ in the repository. A replay of
 development questions, an unseen multi-step test and a public Python sample

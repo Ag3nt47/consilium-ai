@@ -11,10 +11,18 @@ mod inference;
 mod multistep;
 #[path = "network.rs"]
 mod network;
+#[path = "programs.rs"]
+mod programs;
+#[path = "quantitative.rs"]
+mod quantitative;
 #[path = "quantities.rs"]
 mod quantities;
+#[path = "records.rs"]
+mod records;
 #[path = "reference.rs"]
 mod reference;
+#[path = "symbolic.rs"]
+mod symbolic;
 #[path = "table.rs"]
 mod table;
 #[path = "trace.rs"]
@@ -442,9 +450,10 @@ pub fn python_command(task: &str) -> bool {
 
 pub fn may_run_guest(task: &str) -> bool {
     task.len() <= 4096
-        && (task.contains("def ")
-            || task.contains("print(")
-            || task.to_ascii_lowercase().contains("python"))
+        && (task.contains("def ") || task.contains("print(") || {
+            let lower = task.to_ascii_lowercase();
+            lower.contains("python") || lower.contains("javascript") || lower.contains("sqlite")
+        })
 }
 
 /// Callers with history, tool protocols or output constraints may skip
@@ -503,6 +512,20 @@ pub fn plan_with_guest(task: &str, guest: bool) -> Plan {
         }
         if let Some(answer) = multistep::solve(task) {
             return direct("multistep", answer);
+        }
+        if let Some(answer) = records::solve(task) {
+            return direct("records", answer);
+        }
+        if let Some(answer) = quantitative::solve(task) {
+            return direct("quantitative", answer);
+        }
+        if let Some(answer) = symbolic::solve(task) {
+            return direct("symbolic", answer);
+        }
+        if guest {
+            if let Some((route, answer)) = programs::solve(task) {
+                return direct(route, answer);
+            }
         }
         if let Some(result) = inference::solve(task) {
             return direct("logic", result);

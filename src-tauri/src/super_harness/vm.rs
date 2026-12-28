@@ -7,12 +7,15 @@ use wasmi::{
     Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedResumableCall,
 };
 
-static MODULE: LazyLock<Option<Module>> = LazyLock::new(|| {
+fn compile(bytes: &[u8]) -> Option<Module> {
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
-    Module::new(&engine, include_bytes!("python.wasm").as_slice()).ok()
-});
+    Module::new(&engine, bytes).ok()
+}
+static MODULE: LazyLock<Option<Module>> = LazyLock::new(|| compile(include_bytes!("python.wasm")));
+static JS: LazyLock<Option<Module>> = LazyLock::new(|| compile(include_bytes!("js.wasm")));
+static SQL: LazyLock<Option<Module>> = LazyLock::new(|| compile(include_bytes!("sql.wasm")));
 static ACTIVE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
@@ -23,6 +26,17 @@ pub(super) enum Output {
 }
 
 pub(super) fn evaluate(code: &str, mode: Output) -> Option<String> {
+    execute(&MODULE, code, mode as i32)
+}
+
+pub(super) fn javascript(code: &str, mode: i32) -> Option<String> {
+    execute(&JS, code, mode)
+}
+pub(super) fn sqlite(code: &str) -> Option<String> {
+    execute(&SQL, code, 0)
+}
+
+fn execute(module: &Option<Module>, code: &str, mode: i32) -> Option<String> {
     if code.len() > 4352 || code.is_empty() || code.contains('\0') {
         return None;
     }
@@ -34,7 +48,7 @@ pub(super) fn evaluate(code: &str, mode: Output) -> Option<String> {
     let _permit = ACTIVE.lock().ok()?;
     #[cfg(not(test))]
     let _permit = ACTIVE.try_lock().ok()?;
-    let module = MODULE.as_ref()?;
+    let module = module.as_ref()?;
     let engine = module.engine();
     let limits = StoreLimitsBuilder::new()
         .memory_size(24 * 1024 * 1024)
@@ -110,6 +124,12 @@ pub(super) fn evaluate(code: &str, mode: Output) -> Option<String> {
         }
     }
     let guest = linker.instantiate_and_start(&mut store, module).ok()?;
+    if let Some(init) = guest.get_func(&store, "_initialize") {
+        init.typed::<(), ()>(&store)
+            .ok()?
+            .call(&mut store, ())
+            .ok()?;
+    }
     let memory = guest.get_memory(&store, "memory")?;
     let ptr = guest
         .get_typed_func::<(), i32>(&store, "buffer")
@@ -124,7 +144,7 @@ pub(super) fn evaluate(code: &str, mode: Output) -> Option<String> {
     let mut call = guest
         .get_typed_func::<(i32, i32), i32>(&store, "solve")
         .ok()?
-        .call_resumable(&mut store, (code.len() as i32, mode as i32))
+        .call_resumable(&mut store, (code.len() as i32, mode))
         .ok()?;
     // Debug builds interpret every operation without compiler optimizations.
     // Both profiles use the same hard fuel limit.
@@ -158,6 +178,43 @@ pub(super) fn evaluate(code: &str, mode: Output) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolated_code_tools() {
+        assert_eq!(javascript("[1,2].map(x=>x*3)", 0).as_deref(), Some("[3,6]"));
+        assert_eq!(
+            javascript(
+                "queueMicrotask(()=>console.log('one'));console.log('two');",
+                1
+            )
+            .as_deref(),
+            Some("two\none")
+        );
+        assert_eq!(
+            sqlite("WITH t(x) AS (VALUES (5),(8)) SELECT sum(x) FROM t;").as_deref(),
+            Some("[13]")
+        );
+        assert_eq!(
+            sqlite("SELECT 'abc' UNION ALL SELECT NULL").as_deref(),
+            Some(r#"["abc",null]"#)
+        );
+        for s in [
+            "SELECT random()",
+            "ATTACH DATABASE 'file' AS x",
+            "SELECT 3; SELECT 5",
+            "CREATE TABLE a(x)",
+            "PRAGMA database_list",
+        ] {
+            assert_eq!(sqlite(s), None);
+        }
+        for s in [
+            "fetch('https://example.invalid')",
+            "new Date()",
+            "throw Error()",
+            "while(true) {}",
+        ] {
+            assert!(javascript(s, 0).is_none());
+        }
+    }
     #[test]
     fn isolated() {
         let run = |code, mode| evaluate(code, mode);

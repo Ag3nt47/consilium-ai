@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- **SwitchBlade 0.3.0** can trace more Python questions in a bounded WebAssembly interpreter. It has no access to the host filesystem, network or shell. Python support is partial. The first use loads the interpreter.
-- Local tools can now calculate weighted paths, parallel schedules, travel and work rates, and query small CSV and JSON tables. See [the plain text capability guide](docs/CAPABILITIES.txt) for commands and limits.
+- **SwitchBlade 0.3.0** answers supported Python, JavaScript and SQLite output questions in isolated WebAssembly interpreters. Each loads on first use and has no access to the host filesystem, network or shell.
+- Local tools can now calculate weighted paths, parallel schedules, travel and work rates, solve logic and calendar problems, and query small CSV and JSON tables. See [the plain text capability guide](docs/CAPABILITIES.txt) for commands and limits.
 - The work log shows which local route handled each request. Explicit Python commands handled by SwitchBlade report a local error if they cannot run.
 
 ## 0.5.7

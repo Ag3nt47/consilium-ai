@@ -368,7 +368,7 @@ fn convert(query: &str) -> Option<String> {
     Some(format!("{} {label}", value.render()))
 }
 
-fn ordinal(date: &str) -> Option<i32> {
+pub(super) fn ordinal(date: &str) -> Option<i32> {
     let mut parts = date.split('-');
     let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some()

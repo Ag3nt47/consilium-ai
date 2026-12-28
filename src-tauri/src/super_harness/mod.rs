@@ -1,4 +1,4 @@
-//! In-process SwitchBlade. The router, solvers and Python guest
+//! In-process SwitchBlade. The router, solvers and isolated code interpreters
 //! are vendored from Ag3nt47/Local-A.I.-Super-Harness (see THIRD_PARTY_NOTICES.md).
 //! Consilium supplies context, tools, permissions, verification and model transport.
 mod harness;

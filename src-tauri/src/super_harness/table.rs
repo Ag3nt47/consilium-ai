@@ -94,7 +94,7 @@ fn valid_names(names: &[String]) -> bool {
 }
 
 // One physical line per CSV record. Only doubled quotes escape a literal quote.
-fn fields(mut line: &str) -> Option<Vec<String>> {
+pub(super) fn fields(mut line: &str) -> Option<Vec<String>> {
     let mut row = Vec::new();
     loop {
         if row.len() == MAX_COLS {

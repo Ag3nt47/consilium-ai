@@ -4722,6 +4722,8 @@ mod tests {
             ("/distance A D A-B:7,B-D:2,A-D:11", "graph", "9"),
             ("/table sum price\nprice\n4\n7", "table", "11"),
             ("/python literal\nsum(n*n for n in range(8))", "python", "140"),
+            ("What does this JavaScript log? Only the number.\nPromise.resolve(8).then(x=>console.log(x*5))", "javascript", "40"),
+            ("What number does this SQLite query return? Give only the integer.\nSELECT sum(pts) FROM (SELECT 13 AS pts UNION ALL SELECT -3)", "sqlite", "10"),
         ] {
             let request = post(question);
             let result = crate::super_harness::prepare(&request, "smalla", true, false).unwrap();
