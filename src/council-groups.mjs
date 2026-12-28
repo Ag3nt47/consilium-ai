@@ -21,6 +21,28 @@ export function councilGroups(members, archives = []) {
 }
 
 /**
+ * Configured local AIs shown in Red Team AI even when switched off or not yet in the Council.
+ * Council members take priority over non-member aliases for the same Ollama tag, and archived
+ * tags stay in recovery.
+ */
+export function redTeamLocalModels(agents, archives = []) {
+  const moved = new Set(archives.map((item) => tag(item.model)));
+  const seenTags = new Set();
+  const ordered = [
+    ...agents.filter((agent) => agent.local_model && !agent.red_team && agent.member),
+    ...agents.filter((agent) => agent.local_model && !agent.red_team && !agent.member),
+  ];
+  const locals = [];
+  for (const agent of ordered) {
+    const canonical = agent.ollama_tag ? tag(agent.ollama_tag) : "";
+    if (canonical && (moved.has(canonical) || seenTags.has(canonical))) continue;
+    if (canonical) seenTags.add(canonical);
+    locals.push(agent);
+  }
+  return locals;
+}
+
+/**
  * What the Local AIs divider's two buttons can do. Only a model with `local_power` is one this
  * computer switches; a model on another computer has no switch here.
  */

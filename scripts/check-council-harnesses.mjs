@@ -120,7 +120,7 @@ try {
     await button("Add to Council", dialog).click();
     await dialog.getByRole("heading", { name, exact: true }).waitFor();
     expected[name] = agent;
-    if (reference) assert.equal(await button("Run harness", dialog).count(), 0);
+    if (reference) assert.equal(await button("Run harness", dialog).count(), 1);
     await button(/Add harness/, dialog).click();
   }
   await button("Close harnesses", dialog).click();
@@ -128,7 +128,22 @@ try {
   await page.locator(".red-team-toggle").click();
   const cards = page.locator(".red-team-harness");
   assert.equal(await cards.count(), references.length);
-  for (const card of references) assert.equal(await pilot(card.name, cards).count(), 0);
+  for (const card of references) assert.equal(await pilot(card.name, cards).count(), 1);
+  await choose(pilot(references[0].name, cards), "claude");
+  expected[references[0].name] = "claude";
+  const redTeam = page.getByRole("region", { name: "Red Team AI" });
+  const locals = redTeam.getByRole("list", { name: "Local AIs", exact: true });
+  await page.setViewportSize({ width: 760, height: 520 });
+  await button("Local AIs (1)", redTeam).click();
+  assert.deepEqual(await locals.locator("strong").allTextContents(), ["Qwen Coder"]);
+  await button("Turn Off Qwen Coder", locals).click({ trial: true });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await button("Turn off all local AIs").click();
+  await button("Turn On Qwen Coder", locals).waitFor();
+  assert.equal(await locals.locator("small").innerText(), "Off");
+  assert.deepEqual(await assignments(), expected);
+  await button("Turn on all local AIs").click();
+  await button("Turn Off Qwen Coder", locals).waitFor();
   assert.deepEqual(await assignments(), expected);
   await page.locator(".red-team-toggle").click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();

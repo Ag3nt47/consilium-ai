@@ -46,7 +46,7 @@ export function appHarness(adapter: HarnessAdapter): Harness {
   return { kind: "app", id: `app:${adapter.source}:${adapter.id}`, name: adapter.name, agent: "" };
 }
 
-// A catalogue entry can remember a pilot without having an executable adapter.
+// Red Team AI catalogue harnesses run through their assigned pilot just like other harnesses.
 export const references: Harness[] = [
   { kind: "reference", id: "reference:artex", name: "Artex", agent: "" },
   { kind: "reference", id: "reference:strix", name: "Strix", agent: "" },
@@ -104,7 +104,8 @@ export function nameTaken(name: string, saved: Harness[], editing: string, adapt
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
   adapters: HarnessAdapter[] | undefined): string {
   if (harness.kind === "builtin" && !runner?.local_model) return "Choose a ready local AI to run SwitchBlade.";
-  if (harness.kind === "reference") return "Reference only. No runnable adapter is connected to this entry.";
+  if (runner?.local_power === "off") return "The assigned local AI is switched off. Turn it on in the Council before running.";
+  if (runner?.local_power === "starting") return "The assigned local AI is still starting.";
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
     const match = adapters.find((a) => appHarness(a).id === harness.id && a.name === harness.name);
@@ -119,12 +120,15 @@ export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, 
   return harness.agent && runner?.id !== harness.agent ? "The assigned AI is unavailable in this chat. Choose another AI or turn it back on." : "";
 }
 
-export function harnessPrompt(harness: Harness, task: string): string {
-  if (harness.kind === "reference") throw new Error("This reference has no runnable adapter.");
+export function harnessPrompt(harness: Harness, task: string, adapter?: HarnessAdapter): string {
   if (!task.trim()) throw new Error("Provide a task to run.");
   if (harness.kind === "builtin") return `/switchblade ${task.trim()}`;
+  const referenceNote = adapter?.found && adapter.command
+    ? `Connected runnable adapter: ${adapter.command}${adapter.script ? ` (${adapter.script})` : ""}.${adapter.cautions?.length ? ` Cautions: ${adapter.cautions.join(" ")}` : ""} Run it in a command box if appropriate and verify the findings.`
+    : `Use the ${harness.name} Red Team AI harness workflow for this task within the current project permissions and approval rules. If a matching local tool, CLI, or adapter is installed, drive it via a command box or report what is missing; otherwise carry out the workflow directly with your available tools and verify the findings.`;
   const instructions = harness.kind === "custom" ? harness.instructions : harness.kind === "app"
     ? `Use the ${harness.name} app harness in this project. Follow its adapter guidance and cautions. Show any script and expected output location, use a command box for the app, and verify the result. If the app or guidance is unavailable, report what is missing.`
+    : harness.kind === "reference" ? referenceNote
     : PRESETS.find((preset) => preset.id === harness.id)?.instructions;
   if (!instructions) throw new Error("Provide a harness and a task to run.");
   return [`Run the ${harness.name} harness.`, instructions, `Task\n${task.trim()}`].join("\n\n");
