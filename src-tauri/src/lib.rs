@@ -3183,6 +3183,44 @@ async fn link_status() -> Result<link::LinkStatus, String> {
 }
 
 #[tauri::command]
+async fn link_backup_wifi(
+    window: tauri::WebviewWindow,
+) -> Result<Option<wifi::BackupWifiProfile>, String> {
+    if window.label() != "main" {
+        return Err("Open the backup Wi-Fi settings in the main Consilium window.".into());
+    }
+    Ok(the_link()?.backup_wifi())
+}
+
+#[tauri::command]
+async fn link_backup_wifi_profiles(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<wifi::BackupWifiOption>, String> {
+    if window.label() != "main" {
+        return Err("Open the backup Wi-Fi settings in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(wifi::backup_wifi_profiles).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn link_set_backup_wifi(
+    window: tauri::WebviewWindow,
+    profile: Option<wifi::BackupWifiProfile>,
+) -> Result<(), String> {
+    if window.label() != "main" || !cfg!(windows) {
+        return Err("Set the backup Wi-Fi profile in the main Consilium window on Windows.".into());
+    }
+    if let Some(candidate) = &profile {
+        let options = tokio::task::spawn_blocking(wifi::backup_wifi_profiles)
+            .await.map_err(|error| error.to_string())??;
+        if !options.into_iter().any(|option| option.profile == *candidate) {
+            return Err("This backup Wi-Fi profile is no longer saved on the selected adapter.".into());
+        }
+    }
+    the_link()?.set_backup_wifi(profile)
+}
+
+#[tauri::command]
 async fn get_conversation_sync_status() -> HashMap<String, peer_sync::ConversationSyncStatus> {
     peer_sync::conversation_sync_status()
 }
@@ -4111,6 +4149,9 @@ pub fn run() {
             open_app,
             get_daily_wallpaper,
             link_status,
+            link_backup_wifi,
+            link_backup_wifi_profiles,
+            link_set_backup_wifi,
             get_conversation_sync_status,
             bluetooth_status,
             bluetooth_set_enabled,

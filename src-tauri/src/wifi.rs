@@ -12,7 +12,7 @@
 //! probe of each kind runs at a time, and results are cached by
 //! cost: a few seconds for cheap probes, a minute for `system_profiler`, which takes seconds.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,45 @@ mod ethernet;
 mod windows_radio;
 #[cfg(any(target_os = "linux", test))]
 mod linux_radio;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct BackupWifiProfile {
+    pub interface_id: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BackupWifiOption {
+    pub profile: BackupWifiProfile,
+    pub adapter: String,
+}
+
+pub(crate) fn backup_wifi_profiles() -> Result<Vec<BackupWifiOption>, String> {
+    #[cfg(windows)]
+    return windows_radio::profiles();
+    #[cfg(not(windows))]
+    Err("The saved Wi-Fi profile picker is available on Windows.".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn wired_connected() -> Option<bool> {
+    ethernet::probe().map(|status| status.connected)
+}
+
+#[cfg(windows)]
+pub(crate) fn join_backup_wifi(
+    profile: &BackupWifiProfile,
+    authorized: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let outcome = windows_radio::join(profile, authorized);
+    if !authorized.is_cancelled() {
+        *RECOVERY_DETAIL.lock().unwrap_or_else(|p| p.into_inner()) = outcome.as_ref().err().cloned();
+        if matches!(outcome, Ok(true)) {
+            *WIFI_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    outcome
+}
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 pub struct EthernetStatus {

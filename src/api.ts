@@ -971,6 +971,9 @@ export type PeerTestReport = {
   summary: string;
 };
 
+export type BackupWifiProfile = { interface_id: string; name: string };
+export type BackupWifiOption = { profile: BackupWifiProfile; adapter: string };
+
 export type LinkStatus = {
   enabled: boolean;
   node_id: string;
@@ -1123,6 +1126,9 @@ const appApi = {
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */
   linkDiscoverLan: (includeLegacy = true) => invoke<string[]>("link_discover_lan", { includeLegacy }),
   linkStatus: () => invoke<LinkStatus>("link_status"),
+  linkBackupWifi: () => invoke<BackupWifiProfile | null>("link_backup_wifi"),
+  linkBackupWifiProfiles: () => invoke<BackupWifiOption[]>("link_backup_wifi_profiles"),
+  linkSetBackupWifi: (profile: BackupWifiProfile | null) => invoke<void>("link_set_backup_wifi", { profile }),
   conversationSyncStatus: () => invoke<Record<string, ConversationSyncStatus>>("get_conversation_sync_status"),
   bluetoothStatus: () => invoke<BluetoothStatus>("bluetooth_status"),
   bluetoothSetEnabled: (enabled: boolean) => invoke<BluetoothStatus>("bluetooth_set_enabled", { enabled }),

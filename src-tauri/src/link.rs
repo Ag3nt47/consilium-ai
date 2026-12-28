@@ -79,6 +79,32 @@ const AI_STATUS_FRAME_LIMIT: u64 = 16 * 1024;
 /// gets a bounded enable attempt while ordinary PeerLink authentication keeps
 /// retrying; flapping hardware never creates a hot loop.
 const RADIO_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
+#[cfg(any(windows, test))]
+const WIRED_LOSS_DEBOUNCE: Duration = Duration::from_secs(5);
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WiredLoss {
+    saw_carrier: bool,
+    down_since: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WiredLoss {
+    fn observe(&mut self, connected: Option<bool>, now: Instant) -> bool {
+        match connected {
+            Some(true) => {
+                self.saw_carrier = true;
+                self.down_since = None;
+            }
+            Some(false) if self.saw_carrier => {
+                return now.duration_since(*self.down_since.get_or_insert(now)) >= WIRED_LOSS_DEBOUNCE;
+            }
+            _ => self.down_since = None,
+        }
+        false
+    }
+}
 
 /// The authenticated protocol consumes bytes independently of the physical transport.
 pub trait LinkIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -566,6 +592,8 @@ pub struct LinkConfig {
     pub node_id: String,
     pub name: String,
     pub peers: Vec<Peer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_wifi: Option<crate::wifi::BackupWifiProfile>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1017,6 +1045,10 @@ struct Inner {
     running: Mutex<Option<CancellationToken>>,
     // Single-flight across startup, reconnect retries and overlapping service generations.
     radio_recovery: tokio::sync::Mutex<Option<Instant>>,
+    #[cfg(windows)]
+    backup_wifi: tokio::sync::watch::Sender<Option<crate::wifi::BackupWifiProfile>>,
+    #[cfg(windows)]
+    wifi_fallback: Arc<tokio::sync::Mutex<()>>,
     /// Counts link starts; changed under the `running` lock so readers see it with the token.
     run: AtomicU64,
     error: Mutex<Option<String>>,
@@ -1181,6 +1213,8 @@ impl Link {
             inbox_write: Mutex::new(()),
             receive_order: Mutex::new(()),
             cfg_path,
+            #[cfg(windows)]
+            backup_wifi: tokio::sync::watch::channel(cfg.backup_wifi.clone()).0,
             cfg: Mutex::new(cfg),
             pending: Mutex::new(None),
             peers: Mutex::new(peers),
@@ -1190,6 +1224,8 @@ impl Link {
             seq: AtomicU64::new(now_ms()),
             running: Mutex::new(None),
             radio_recovery: tokio::sync::Mutex::new(None),
+            #[cfg(windows)]
+            wifi_fallback: Arc::new(tokio::sync::Mutex::new(())),
             run: AtomicU64::new(0),
             error: Mutex::new(None),
             wake_dial: Notify::new(),
@@ -1203,6 +1239,27 @@ impl Link {
 
     pub fn enabled(&self) -> bool {
         self.0.cfg.lock().unwrap().enabled
+    }
+
+    pub(crate) fn backup_wifi(&self) -> Option<crate::wifi::BackupWifiProfile> {
+        self.0.cfg.lock().unwrap().backup_wifi.clone()
+    }
+
+    pub(crate) fn set_backup_wifi(
+        &self,
+        profile: Option<crate::wifi::BackupWifiProfile>,
+    ) -> Result<(), String> {
+        let mut cfg = self.0.cfg.lock().unwrap();
+        if cfg.backup_wifi == profile {
+            return Ok(());
+        }
+        let mut updated = cfg.clone();
+        updated.backup_wifi = profile;
+        self.save(&updated)?;
+        *cfg = updated;
+        #[cfg(windows)]
+        let _ = self.0.backup_wifi.send_replace(cfg.backup_wifi.clone());
+        Ok(())
     }
 
     /// The watchdog can still check the atomic delivery counters while a link lock is busy.
@@ -1327,6 +1384,10 @@ impl Link {
                     tokio::spawn(async move { let _ = me.accept_connection(connection, token).await; });
                 }
             });
+        }
+        #[cfg(windows)]
+        if !cfg!(test) {
+            tokio::spawn(self.clone().supervise_wifi_fallback(token.clone()));
         }
         let me = self.clone();
         tokio::spawn(async move { me.supervise(token).await });
@@ -3191,6 +3252,68 @@ impl Link {
         }
     }
 
+    #[cfg(windows)]
+    async fn supervise_wifi_fallback(self, token: CancellationToken) {
+        let mut profiles = self.0.backup_wifi.subscribe();
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wired = WiredLoss::default();
+        let mut next_attempt = Instant::now();
+        let mut worker = None::<(CancellationToken, tokio::task::JoinHandle<Result<bool, String>>)>;
+        loop {
+            let selected = profiles.borrow().clone();
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return,
+                changed = profiles.changed() => {
+                    if changed.is_err() { return; }
+                    if let Some((attempt, _)) = &worker { attempt.cancel(); }
+                    wired = WiredLoss::default();
+                    next_attempt = Instant::now();
+                    continue;
+                }
+                _ = interval.tick(), if selected.is_some() => {}
+            }
+            let Some(profile) = selected else { continue; };
+            let carrier = tokio::task::spawn_blocking(crate::wifi::wired_connected).await.ok().flatten();
+            // Cancellation may have arrived during the native read.
+            if token.is_cancelled() { return; }
+            if profiles.has_changed().unwrap_or(true) { continue; }
+            let now = Instant::now();
+            let sustained = wired.observe(carrier, now);
+            if carrier == Some(true) {
+                next_attempt = now;
+            }
+            if let Some((attempt, handle)) = &worker {
+                if !sustained { attempt.cancel(); }
+                if !handle.is_finished() { continue; }
+            }
+            if let Some((attempt, handle)) = worker.take() {
+                if !attempt.is_cancelled() {
+                    match handle.await {
+                        Ok(Ok(true)) => self.0.wake_dial.notify_one(),
+                        Ok(Ok(false)) => {}
+                        Ok(Err(error)) => eprintln!("peer link Wi-Fi fallback: {error}"),
+                        Err(error) => eprintln!("peer link Wi-Fi fallback worker: {error}"),
+                    }
+                }
+            }
+            if !sustained || now < next_attempt { continue; }
+            let Ok(guard) = Arc::clone(&self.0.wifi_fallback).try_lock_owned() else { continue; };
+            next_attempt = now + RADIO_RECOVERY_COOLDOWN;
+            let attempt = token.child_token();
+            let cancel = attempt.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                if cancel.is_cancelled() || crate::wifi::wired_connected() != Some(false) {
+                    return Ok(false);
+                }
+                crate::wifi::join_backup_wifi(&profile, &cancel)
+            });
+            worker = Some((attempt, handle));
+        }
+    }
+
     async fn recover_radios(&self, authorized: CancellationToken) {
         let Ok(mut last_attempt) = self.0.radio_recovery.try_lock() else { return; };
         if authorized.is_cancelled() || !self.enabled() || !self.has_peers() {
@@ -3206,8 +3329,10 @@ impl Link {
         let _cancel_on_exit = attempt.clone().drop_guard();
         let wifi_token = attempt.clone();
         let ethernet_token = attempt.clone();
+        // A selected backup profile has its own wired-loss trigger and interface.
+        let fallback_selected = cfg!(windows) && self.backup_wifi().is_some();
         let wifi = tokio::task::spawn_blocking(move || {
-            crate::wifi::recover_radio_power(wifi_token)
+            if fallback_selected { Ok(false) } else { crate::wifi::recover_radio_power(wifi_token) }
         });
         let ethernet = tokio::task::spawn_blocking(move || {
             crate::wifi::recover_ethernet_power(ethernet_token)
@@ -4583,6 +4708,47 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn wifi_fallback_requires_sustained_loss_of_a_previously_active_wired_link() {
+        let mut wired = WiredLoss::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(!wired.observe(Some(false), at(0)));
+        assert!(!wired.observe(Some(false), at(6)));
+        assert!(!wired.observe(Some(true), at(7)));
+        assert!(!wired.observe(Some(false), at(8)));
+        assert!(!wired.observe(Some(true), at(12)));
+        assert!(!wired.observe(Some(false), at(13)));
+        assert!(!wired.observe(None, at(17)));
+        assert!(!wired.observe(Some(false), at(18)));
+        assert!(!wired.observe(Some(false), at(22)));
+        assert!(wired.observe(Some(false), at(23)));
+        assert!(!wired.observe(Some(true), at(24)));
+        assert!(!wired.observe(Some(false), at(25)));
+    }
+
+    #[test]
+    fn backup_wifi_can_be_cleared_and_reloaded_without_changing_legacy_config() {
+        let dir = std::env::temp_dir().join(format!("link-backup-wifi-{}", uuid::Uuid::new_v4()));
+        let (link, _) = node(&dir, "host");
+        let legacy = link.0.cfg.lock().unwrap().clone();
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("backup_wifi"));
+        assert!(link.backup_wifi().is_none());
+        let profile = crate::wifi::BackupWifiProfile {
+            interface_id: "00000000000000000000000000000001".to_owned(),
+            name: "Fixture wireless profile".to_owned(),
+        };
+        link.set_backup_wifi(Some(profile.clone())).unwrap();
+        let saved: LinkConfig = serde_json::from_slice(&std::fs::read(&link.0.cfg_path).unwrap()).unwrap();
+        assert_eq!(saved.backup_wifi, Some(profile));
+        assert_eq!(saved.node_id, legacy.node_id);
+        assert_eq!(saved.peers, legacy.peers);
+        link.set_backup_wifi(None).unwrap();
+        let saved: LinkConfig = serde_json::from_slice(&std::fs::read(&link.0.cfg_path).unwrap()).unwrap();
+        assert!(saved.backup_wifi.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn radio_recovery_requires_a_saved_peer_without_an_authenticated_session() {

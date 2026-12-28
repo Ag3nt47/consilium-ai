@@ -15,6 +15,11 @@
   },
   "pendingPorts": {
     "frontend": {
+      "src/link.tsx": {
+        "maxMatches": 2,
+        "task": "#5083",
+        "reason": "Windows needs an explicit saved WLAN profile picker. Other platforms use their native auto-join policy."
+      },
       "src/App.tsx": {
         "maxMatches": 3,
         "task": "#2469",
@@ -22,6 +27,21 @@
       }
     },
     "backend": {
+      "src-tauri/src/lib.rs": {
+        "maxChecks": 44,
+        "task": "#5083",
+        "reason": "The local backup Wi-Fi profile command can write settings on Windows, where explicit WLAN profile selection is supported."
+      },
+      "src-tauri/src/link.rs": {
+        "maxChecks": 14,
+        "task": "#5083",
+        "reason": "Windows runs saved WLAN profile recovery after sustained physical Ethernet loss. macOS and Linux keep their native Wi-Fi auto-join."
+      },
+      "src-tauri/src/wifi.rs": {
+        "maxChecks": 18,
+        "task": "#5083",
+        "reason": "Windows exposes its saved WLAN profiles and targeted connection through the native WLAN service."
+      },
       "src-tauri/src/computer_control.rs": {
         "maxChecks": 10,
         "task": "#2469",
