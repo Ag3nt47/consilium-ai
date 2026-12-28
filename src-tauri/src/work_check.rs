@@ -551,6 +551,10 @@ pub(crate) fn hold_done_for_command(reply: &str) -> String {
     hold_done_until(reply, "the command has run and its result is verified")
 }
 
+pub(crate) fn hold_done_for_handoff(reply: &str) -> String {
+    hold_done_until(reply, "the handoff is resolved and the work is verified")
+}
+
 fn hold_done_until(reply: &str, condition: &str) -> String {
     let mut fenced = false;
     let mut out = String::with_capacity(reply.len());

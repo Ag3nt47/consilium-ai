@@ -1231,10 +1231,11 @@ fn beyond_in(reply: &str) -> Option<(Option<u32>, String)> {
 
 /// What is added to a reply when one of Consilium's checks has failed `times` times for the
 /// request, which is the cap: the request is handed over, with a `BEYOND:` line for `hand_over`.
-pub fn check_gave_up(check: &str, times: usize, evidence: &str) -> String {
+pub fn check_gave_up(check: &str, times: usize, evidence: &str, task: Option<u32>) -> String {
+    let target = task.map(|id| format!("#{id} ")).unwrap_or_default();
     let first = evidence.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no output");
     format!(
-        "[Consilium focus] The check `{check}` has failed {times} times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: `{check}` fails {times} times: {}",
+        "[Consilium focus] The check `{check}` has failed {times} times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: {target}`{check}` fails {times} times: {}",
         clipped(first, EVIDENCE_CHARS)
     )
 }
@@ -1251,8 +1252,8 @@ pub fn says_beyond(reply: &str) -> bool {
 
 /// Acts on a local model's `BEYOND:` line. The task it names is handed to `cloud` (a cloud AI of
 /// this council) with the reason; with no cloud AI in the council it is marked blocked, so the
-/// board shows why and the next task can start. A line that names no task hands over the task
-/// this model is doing only when it is working the board (`continuing`): after a request of the
+/// board shows why and the next task can start. A line that names no task hands over a single
+/// active task only when the model is working the board (`continuing`): after a request of the
 /// human's own, the thing beyond it is that request, whatever the board says. A task that is
 /// someone else's is never moved. Returns the reply with those lines added, or None when it has
 /// no `BEYOND:` line.
@@ -1262,12 +1263,21 @@ pub fn hand_over(reply: &str, me: &str, board: &crate::tasks::Board, cloud: Opti
     let mine = |t: &&crate::tasks::Task| t.owner.as_deref().is_none_or(|owner| owner == me);
     let task = match number {
         Some(n) => board.tasks.iter().filter(mine).find(|t| t.id == n && t.status != Status::Done),
-        None if continuing => board.tasks.iter().find(|t| t.owner.as_deref() == Some(me) && t.status == Status::Doing),
+        None if continuing => {
+            let mut active = board.tasks.iter().filter(|t| t.owner.as_deref() == Some(me) && t.status == Status::Doing);
+            let first = active.next();
+            first.filter(|_| active.next().is_none())
+        }
         None => None,
     };
     // The model may have moved the task itself; never do it twice, and never tell one AI a task
     // is its own that the model gave to another.
-    let moved = crate::tasks::task_lines(reply).iter().any(|op| matches!(op, Op::Hand { .. } | Op::Block { .. }));
+    let moved = crate::tasks::task_lines(reply).iter().any(|op| match op {
+        Op::Hand { task: reference, .. } | Op::Block { task: reference, .. } => {
+            task.is_none_or(|target| board.reference_matches(reference, target.id))
+        }
+        _ => false,
+    });
     let mut out = reply.trim_end().to_string();
     match (task, cloud) {
         _ if moved => {}
@@ -2537,6 +2547,20 @@ Shall I proceed with these changes?",
         let ops = crate::tasks::task_lines(&handed);
         assert!(ops.contains(&crate::tasks::Op::Hand { task: "#4".into(), to: "@claude".into() }), "{ops:?}");
         assert!(ops.contains(&crate::tasks::Op::Take { task: "#5".into() }), "and the next task is taken in the same reply");
+        let mut multiple = board.clone();
+        multiple.tasks.push(task(6, Some("qwen"), Status::Doing));
+        for cloud in [None, Some("claude")] {
+            let ambiguous = hand_over(reply, "qwen", &multiple, cloud, true).unwrap();
+            assert_eq!(crate::tasks::task_lines(&ambiguous), crate::tasks::task_lines(reply));
+            let capped = check_gave_up("cargo check", RETRY_CAP, "type error", Some(6));
+            let mixed = format!("TASK: blocked #4 - waiting for review\n{capped}");
+            let resolved = hand_over(&mixed, "qwen", &multiple, cloud, true).unwrap();
+            assert!(matches!(crate::tasks::task_lines(&resolved).as_slice(),
+                [crate::tasks::Op::Block { task: first, .. }, crate::tasks::Op::Hand { task, .. } | crate::tasks::Op::Block { task, .. }]
+                    if first == "#4" && task == "#6"));
+            let already = format!("TASK: blocked Task 6 - waiting for review\n{capped}");
+            assert_eq!(hand_over(&already, "qwen", &multiple, cloud, true), Some(already));
+        }
         // After a request of the human's own, the thing beyond it is that request: the task this
         // AI happens to be doing stays where it is.
         let asked = hand_over(reply, "qwen", &board, Some("claude"), false).unwrap();

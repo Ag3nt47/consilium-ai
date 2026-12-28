@@ -2241,7 +2241,7 @@ fn duplicate_reference(note: Option<&str>) -> Option<u32> {
     note.strip_prefix("duplicate of #")?.trim_end_matches('.').parse().ok()
 }
 
-fn exact_task_number(reference: &str) -> Option<u32> {
+pub(crate) fn exact_task_number(reference: &str) -> Option<u32> {
     reference.trim().strip_prefix('#')?.parse().ok()
 }
 
@@ -2424,6 +2424,10 @@ fn plan_title(line: &str) -> Option<String> {
 }
 
 impl Board {
+    pub(crate) fn reference_matches(&self, reference: &str, id: u32) -> bool {
+        self.find(reference).is_some_and(|index| self.tasks[index].id == id)
+    }
+
     fn find(&self, reference: &str) -> Option<usize> {
         let r = reference.trim().trim_end_matches('.');
         let digits = r.strip_prefix('#').unwrap_or(r);

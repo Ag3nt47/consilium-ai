@@ -3120,6 +3120,42 @@ struct RealHost {
     harness_turn: bool,
 }
 
+/// Keep the reservation's original assignment identities alongside the text sent to the model.
+struct TaskNote {
+    text: String,
+    bindings: HashMap<u32, String>,
+}
+
+impl TaskNote {
+    /// Resolve the report before its completion lines are held. Never substitute a different
+    /// task if the report is ambiguous, the number moved, or the assignment changed mid-turn.
+    fn failed_check_task(&self, focus: &crate::local_focus::Focus, reply: &str, conversations: &Path) -> Option<u32> {
+        let named = focus.explicit_task_numbers();
+        let mut reported = None;
+        for op in crate::tasks::task_lines(reply) {
+            if let crate::tasks::Op::Done { task } = op {
+                let id = crate::tasks::exact_task_number(&task)?;
+                if reported.is_some_and(|previous| previous != id) { return None; }
+                reported = Some(id);
+            }
+        }
+        let id = match reported {
+            Some(id) if named.is_empty() || named.contains(&id) => id,
+            Some(_) => return None,
+            None if named.len() == 1 => *named.iter().next()?,
+            None if focus.continuing() && self.bindings.len() == 1 => *self.bindings.keys().next()?,
+            None => return None,
+        };
+        let issued = self.bindings.get(&id)?;
+        let current = crate::tasks::handoff::load_dispatch(conversations).ok()?;
+        if !current.board.tasks.iter().any(|task| task.id == id && task.status == crate::tasks::Status::Doing) {
+            return None;
+        }
+        let assignment = current.bindings.get(&id)?;
+        (crate::tasks::handoff::issued_binding(assignment, id) == *issued).then_some(id)
+    }
+}
+
 /// What asks `agent` in a trial with a real model (`local_trial_tests`).
 #[cfg(test)]
 pub(crate) fn trial_host(engine: &Engine, conv: &str, agent: &'static agents::Agent) -> impl council::Host {
@@ -3152,7 +3188,7 @@ impl RealHost {
 
     /// Admission reloads the universal board while holding the shared workload gate.
     fn reserve_work(&self, agent: &'static Agent, events: &[Event])
-        -> std::io::Result<(Option<crate::task_reservations::Lease>, String)> {
+        -> std::io::Result<(Option<crate::task_reservations::Lease>, TaskNote)> {
         let mut note = String::new();
         let mut numbers = HashMap::new();
         let mut handoffs = HashMap::new();
@@ -3274,7 +3310,7 @@ impl RealHost {
                 note.push_str(handoff_guidance);
             }
         }
-        Ok((lease, note))
+        Ok((lease, TaskNote { text: note, bindings: handoff_bindings }))
     }
 
     /// The cloud AI a local model's out-of-reach task goes to: one of this council that is set
@@ -3293,7 +3329,7 @@ impl RealHost {
     }
 
     async fn wait_for_work(&self, agent: &'static Agent, events: &[Event], cancel: &CancellationToken)
-        -> Result<(Option<crate::task_reservations::Lease>, String), String> {
+        -> Result<(Option<crate::task_reservations::Lease>, TaskNote), String> {
         loop {
             if cancel.is_cancelled() { return Err("stopped".into()); }
             match self.reserve_work(agent, events) {
@@ -3476,7 +3512,7 @@ impl council::Host for RealHost {
             .then(|| crate::local_focus::focus(&events, agent.id, workspace.is_some()))
             .flatten()
             .map(|focus| focus.in_mode(settings.local_mode));
-        let continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
+        let mut continuing = focus.as_ref().is_some_and(crate::local_focus::Focus::continuing);
         // What a hand-over is logged with, when the person turned the log on.
         let handover_request = focus.as_ref().filter(|_| settings.handover_log).map(|focus| focus.task.clone());
         let handover_model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
@@ -3757,7 +3793,7 @@ checking what it would remove (list the folder first), so everything else still 
             let _working = crate::link::working(&label);
             let (workload, task_note) = workload_host.wait_for_work(agent, &events, &cancel).await?;
             let workload = workload.ok_or_else(|| "Task workload admission returned no lease".to_string())?;
-            live.push_str(&task_note);
+            live.push_str(&task_note.text);
             // Every request reserves workload before acquiring PC capacity.
             if cancel.is_cancelled() { return Err("stopped".into()); }
             let initial_slot = local_process.then(|| try_agent_slot(&agent_slot_dir, agent_slot_limit));
@@ -4044,10 +4080,13 @@ checking what it would remove (list the folder first), so everything else still 
                             work_log.checked(Some((&check, times)));
                             if times >= crate::local_focus::RETRY_CAP {
                                 let mut first = first;
+                                let task = task_note.failed_check_task(focus, &first.text, workload_host.store.dir());
+                                // An unresolved check belongs to the request, never the first row on the board.
+                                continuing = false;
                                 first.text = format!(
                                     "{}\n\n{note}\n\n{}",
                                     crate::work_check::hold_done(first.text.trim_end()),
-                                    crate::local_focus::check_gave_up(&check, times, &evidence)
+                                    crate::local_focus::check_gave_up(&check, times, &evidence, task)
                                 );
                                 Ok(first)
                             } else {
@@ -4141,6 +4180,10 @@ checking what it would remove (list the folder first), so everything else still 
                 // a rejected command is a receipt, even if the project was clean beforehand.
                 if local && crate::local_focus::proposes_action(&answer.text) {
                     answer.text = crate::work_check::hold_done_for_command(&answer.text);
+                } else if local && crate::local_focus::says_beyond(&answer.text) {
+                    // A handoff skips verification. A competing completion would close the
+                    // task before the board can apply the handoff or blocker.
+                    answer.text = crate::work_check::hold_done_for_handoff(&answer.text);
                 }
                 if let Some((text, count)) = crate::local_focus::hold_local_command_batch(local, &answer.text) {
                     answer.text = text;
@@ -4662,7 +4705,7 @@ mod tests {
             .await.expect("first workload gate becomes available").unwrap();
         let first = first.unwrap();
         assert!(first.claims().iter().any(|claim| claim.task.is_some()));
-        let (second, note) = tokio::time::timeout(Duration::from_secs(2),
+        let (second, TaskNote { text: note, .. }) = tokio::time::timeout(Duration::from_secs(2),
             host_b.wait_for_work(agent, &[], &cancel))
             .await.expect("second workload gate becomes available").unwrap();
         let second = second.unwrap();
@@ -4718,7 +4761,7 @@ mod tests {
         assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         assert!(ui.0.lock().unwrap().iter().any(|activity| activity.detail == "Waiting for PC capacity"));
 
-        let (competing, note) = host_b.reserve_work(agent, &[]).unwrap();
+        let (competing, TaskNote { text: note, .. }) = host_b.reserve_work(agent, &[]).unwrap();
         let competing = competing.unwrap();
         assert!(competing.claims().iter().all(|claim| claim.task.is_none()));
         assert!(note.contains("Tasks running in other requests: #1"));
@@ -5720,6 +5763,87 @@ mod tests {
         assert!(prompts[0].1.contains(&format!("`{FAILS}` has failed 2 times")), "the brief warned that this was the last try");
         assert!(reply.text.contains(&format!("The check `{FAILS}` has failed 3 times for this request, which is the limit for a local AI, so the request is handed over.\nBEYOND: `{FAILS}` fails 3 times: {WHY}")), "{}", reply.text);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_checks_require_one_current_reserved_assignment() {
+        use crate::tasks::{self, Op};
+        let dir = std::env::temp_dir().join(format!("consilium-check-target-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Check target").unwrap().id;
+        let root = engine.store.dir();
+        let who = "gpt";
+        tasks::apply(root, &conv, who, &[
+            Op::Take { task: "First active task".into() },
+            Op::Take { task: "Second active task".into() },
+        ]).unwrap();
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec![who.into()], 1));
+        let (lease, mut note) = host.reserve_work(agents::by_id(who).unwrap(), &[]).unwrap();
+        assert_eq!(note.bindings.len(), 2);
+        let ask = engine.store.append(&conv, "human", "message", vec![who.into()], "Work through your open tasks").unwrap();
+        let auto = engine.store.append(&conv, council::CONSILIUM, "system", vec![], "Auto-continue (round 1)").unwrap();
+        let focus = crate::local_focus::focus(&[ask, auto], who, true).unwrap();
+        assert!(focus.continuing());
+        let report = "```text\nTASK: done #1\n```\nTASK: completed #2";
+        assert_eq!(note.failed_check_task(&focus, report, root), Some(2));
+        for unclear in ["Done.", "TASK: done #1\nTASK: done #2", "TASK: done Second active task", "TASK: done #99"] {
+            assert_eq!(note.failed_check_task(&focus, unclear, root), None, "{unclear}");
+        }
+        note.bindings.remove(&1);
+        assert_eq!(note.failed_check_task(&focus, "Done.", root), Some(2));
+        assert_eq!(note.failed_check_task(&focus, "TASK: done #1", root), None);
+        let ask = engine.store.append(&conv, "human", "message", vec![who.into()], "Fix task #2 and check it").unwrap();
+        let named = crate::local_focus::focus(&[ask], who, true).unwrap();
+        assert_eq!(note.failed_check_task(&named, "Done.", root), Some(2));
+        // Same visible owner and number, but the original assignment is no longer valid.
+        for to in ["claude", who] {
+            tasks::apply(root, &conv, "human", &[Op::Hand { task: "#2".into(), to: to.into() }]).unwrap();
+            assert_eq!(note.failed_check_task(&named, report, root), None);
+        }
+        drop(lease);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_handoff_keeps_the_failed_task_open_and_leaves_other_work_alone() {
+        use crate::tasks::{self, Op, Status};
+        let dir = std::env::temp_dir().join(format!("consilium-check-handoff-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".consilium")).unwrap();
+        let check = "git no-such-command-consilium";
+        std::fs::write(project.join(".consilium/checks.txt"), format!("{check}\n")).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Check handoff").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+        let who = "localhandoff";
+        tasks::apply(engine.store.dir(), &conv, who, &[
+            Op::Take { task: "Keep the pager working".into() },
+            Op::Take { task: "Change the width type".into() },
+        ]).unwrap();
+        engine.store.append(&conv, "human", "message", vec![who.into()],
+            "Fix task #2 and make the width check pass").unwrap();
+        let failed = crate::work_check::failed_note(check, "width error");
+        for _ in 0..2 {
+            ran_ok(&engine, &conv, who, "LocalHandoff", &format!("{failed}\n\n```bash\ntouch width\n```"), 1);
+        }
+        let (mixed, _) = ask_local_model(&engine, &conv, "LocalHandoff",
+            vec!["TASK: complete #2\nBEYOND: #2 needs a dependency"]).await;
+        assert!(matches!(tasks::task_lines(&mixed.text).as_slice(),
+            [Op::Hand { task, .. } | Op::Block { task, .. }] if task == "#2"), "{}", mixed.text);
+
+        let (reply, prompts) = ask_local_model(&engine, &conv, "LocalHandoff",
+            vec!["Changed the width.\nTASK: finished #2"]).await;
+        assert_eq!(prompts.len(), 1);
+        assert!(reply.text.contains("BEYOND: #2 "), "{}", reply.text);
+        let ops = tasks::task_lines(&reply.text);
+        assert!(matches!(ops.as_slice(), [Op::Hand { task, .. } | Op::Block { task, .. }] if task == "#2"), "{ops:?}");
+        tasks::apply(engine.store.dir(), &conv, who, &ops).unwrap();
+        let board = tasks::load(engine.store.dir(), &conv);
+        let row = |id| board.tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!((row(1).owner.as_deref(), row(1).status), (Some(who), Status::Doing));
+        assert!(row(2).status == Status::Blocked || (row(2).status == Status::Doing && row(2).owner.as_deref() != Some(who)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -8222,7 +8346,7 @@ mod tests {
         let task_key = restored.keys.get(&1).unwrap();
 
         let acquire = |host: &RealHost| {
-            let (lease, note) = host.reserve_work(agent, &events).unwrap();
+            let (lease, TaskNote { text: note, .. }) = host.reserve_work(agent, &events).unwrap();
             let lease = lease.expect("reservation must return a lease");
             assert!(lease.claims().iter().any(|claim|
                 claim.task.as_deref() == Some(task_key.as_str())));
@@ -8233,7 +8357,7 @@ mod tests {
         };
 
         let granted = acquire(&owner);
-        let (blocked, note) = competitor.reserve_work(agent, &events).unwrap();
+        let (blocked, TaskNote { text: note, .. }) = competitor.reserve_work(agent, &events).unwrap();
         let blocked = blocked.expect("competing request must retain its request lease");
         assert!(blocked.claims().iter().all(|claim| claim.task.is_none()));
         assert!(note.contains("Tasks running in other requests: #1"));
