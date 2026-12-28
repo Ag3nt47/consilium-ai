@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -46,9 +46,11 @@ test("one running snapshot covers both scheduled passes and keeps paths out of a
   mkdirSync(join(f.root, "dist"));
   writeFileSync(join(f.root, "dist", "private.txt"), "abc");
   writeFileSync(join(f.scratch, "stage-private.log"), "defg");
+  // A checkout scan counts the directory entry itself. Its size varies by filesystem.
+  const expectedBytes = statSync(join(f.root, "dist")).size + 7;
   const outcome = runCleanup({ ...f.opts, longRun: true, days: 2 });
   assert.equal(outcome.result.count, 2);
-  assert.equal(outcome.result.totalBytes, 7);
+  assert.equal(outcome.result.totalBytes, expectedBytes);
   assert.equal(f.starts.length, 1);
   const [start] = f.starts;
   assert.match(start.runId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -64,7 +66,7 @@ test("one running snapshot covers both scheduled passes and keeps paths out of a
   assert.ok(Number.isSafeInteger(end.finishedAt) && end.finishedAt >= start.startedAt);
   assert.deepEqual(end, {
     ...start, state: "finished", finishedAt: end.finishedAt,
-    freeAfter: 34 * GiB, reclaimedBytes: 7, removedCount: 2,
+    freeAfter: 34 * GiB, reclaimedBytes: expectedBytes, removedCount: 2,
   });
   assert.deepEqual(readdirSync(f.data).filter(name => name.startsWith("cleanup-status")), ["cleanup-status.json"]);
 });
