@@ -3858,13 +3858,40 @@ fn claude_denial_message(access: Access, denials: &[serde_json::Value]) -> Strin
     format!("{CLAUDE_TOOL_DENIED} Access mode is {mode}. Denied tools include {tools}.")
 }
 
+/// Why Claude Code denied the calls listed in its result, from the `permission_denied` events in the
+/// same stream. Those events quote the command, so they only choose between fixed sentences.
+fn claude_denial_reason(stdout: &str, denials: &[serde_json::Value]) -> Option<&'static str> {
+    let kinds: std::collections::BTreeSet<&'static str> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "system" && event["subtype"] == "permission_denied")
+        .filter(|event| {
+            event["tool_use_id"].as_str().is_some_and(|id| denials.iter().any(|denial| denial["tool_use_id"] == id))
+        })
+        .filter_map(|event| match event["decision_reason_type"].as_str()? {
+            "safetyCheck" if event["decision_reason"].as_str().is_some_and(|r| r.starts_with("Dangerous rm")) => Some(
+                "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode.",
+            ),
+            "safetyCheck" => Some("Claude Code's own safety check stopped it. It applies in every access mode."),
+            "hook" => Some("A Claude Code hook on this computer stopped it."),
+            "rule" => Some("A permission rule in Claude Code's settings stopped it."),
+            _ => None,
+        })
+        .collect();
+    // Several different reasons would need a sentence each to stay accurate, so none is given.
+    if kinds.len() == 1 { kinds.into_iter().next() } else { None }
+}
+
 fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> Result<String, String> {
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
     let text = result["result"].as_str().unwrap_or_default().to_string();
     if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
-        let note = claude_denial_message(access, denials);
+        let mut note = claude_denial_message(access, denials);
+        if let Some(reason) = claude_denial_reason(stdout, denials) {
+            note = format!("{note} {reason}");
+        }
         // A blocked file read doesn't make the rest of the answer unsafe, so keep that answer
         // with a note. Any other denied tool, an error, or a reply with command boxes (which could
         // retry the denied action through the human's terminal) still discards the reply.
@@ -4751,6 +4778,40 @@ mod plan_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn claude_denials_say_which_check_stopped_the_call_without_quoting_it() {
+        // The event shape Claude Code 2.1.358 writes with --dangerously-skip-permissions.
+        let event = |id: &str, kind: &str, reason: &str| {
+            serde_json::json!({
+                "type": "system", "subtype": "permission_denied", "tool_name": "Bash", "tool_use_id": id,
+                "decision_reason_type": kind, "decision_reason": reason, "message": "private command",
+            })
+            .to_string()
+        };
+        let result = serde_json::json!({
+            "type": "result", "is_error": false, "result": "DONE",
+            "permission_denials": [{"tool_name": "Bash", "tool_use_id": "a"}, {"tool_name": "Bash", "tool_use_id": "b"}],
+        })
+        .to_string();
+        let reply = |events: &[String]| {
+            claude_reply(&format!("{}\n{result}", events.join("\n")), "", true, Access::Unrestricted).unwrap_err()
+        };
+        let plain = format!("{CLAUDE_TOOL_DENIED} Access mode is Unrestricted. Denied tools include Bash.");
+        let removal = event("a", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        assert_eq!(
+            reply(std::slice::from_ref(&removal)),
+            format!("{plain} Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode.")
+        );
+        assert_eq!(
+            reply(&[event("a", "safetyCheck", "private reason")]),
+            format!("{plain} Claude Code's own safety check stopped it. It applies in every access mode.")
+        );
+        // Unknown kinds, other calls and mixed reasons add nothing.
+        assert_eq!(reply(&[event("a", "private kind", "private reason")]), plain);
+        assert_eq!(reply(&[event("other", "safetyCheck", "Dangerous rm")]), plain);
+        assert_eq!(reply(&[removal, event("b", "hook", "private reason")]), plain);
     }
 
     #[test]

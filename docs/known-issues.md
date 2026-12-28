@@ -28,6 +28,15 @@ library on every start, so it is replaced on update. Add new findings to
   `cmd /c "agy --input-format stream-json --output-format stream-json --print-timeout 0s --settings {...} --add-dir <dir> -p "" < msg.json"`
   with `msg.json` = `{"event":"user","message":{"content":"..."}}` written without a BOM.
 
+## Claude Code
+- **"Claude Code denied a tool call. Access mode is Unrestricted. Denied tools include Bash."**
+  Claude Code checks delete commands even with `--dangerously-skip-permissions`, and a council turn
+  has nobody to answer its prompt, so the call is denied and the whole reply is dropped. Reproduced
+  on 2.1.358 with `rm -rf "${d}"/*`: an empty variable would make that `/*`. Delete a literal
+  absolute path, or write `"${d:?}"/*`, which stops when the variable is empty. Don't switch the
+  check off. The message names the check when Claude Code reports one. Code: `agents.rs`
+  `claude_denial_reason`, `claude_reply`.
+
 ## Local models (Ollama: Qwen, Llama, Phi, DeepSeek)
 - **HTTP 500 “Context size has been exceeded” in a long council chat.** Some llama.cpp versions
   omit the numeric context limit from this refusal. Since the next release, Consilium recognizes
