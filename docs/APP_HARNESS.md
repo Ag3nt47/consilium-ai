@@ -110,6 +110,10 @@ stand for paths the AI fills in.
 | LibreOffice | command line | `soffice --headless --convert-to pdf --outdir {output} {input}` | not known | Run: a document, a sheet and a drawing to PDF, DOCX, XLSX and PNG (24.2.7 on Linux). |
 | After Effects | command line | `aerender -project {input}` | from the folder name (`2025`) | Not run. Windows and macOS only. |
 | AutoCAD | scripting | `accoreconsole /i {input} /s {script}` | from the folder name (`2025`) | Not run, and **unverified**: see below. Windows only. |
+| Artex | command line | `artex run --target {input} --output {output}` | not known | Not run, and **unverified**: see below. |
+| Strix | command line | `strix -n -t {input}` | not known | Not run, and **unverified**: see below. |
+| Decepticon | command line | `decepticon --target {input} --output {output}` | not known | Not run, and **unverified**: see below. |
+| Pent-AGI | command line | `pentagi run --target {input} --output {output}` | not known | Not run, and **unverified**: see below. |
 
 Notes on each:
 
@@ -173,6 +177,10 @@ Notes on each:
 - **AutoCAD**: `accoreconsole` is AutoCAD's own program with no window, on Windows only. `{script}` is
   a `.scr` file of commands. Its arguments are written from memory and were not checked against an
   AutoCAD install, so this adapter is marked `unverified` too.
+- **Artex, Strix, Decepticon and Pent-AGI**: Red Team AI harness adapters. When a local CLI is
+  detected, Consilium surfaces its command form through App harness; if not installed locally, the
+  assigned Council pilot still runs the Red Team AI workflow directly using its available tools.
+  Their CLI flags are marked `unverified` until checked against a live install.
 
 The apps marked as run were run on Linux, and FreeCAD, OpenSCAD, ImageMagick 6, Inkscape, GIMP, MLT,
 Krita and LibreOffice were watched on a display while they ran: none showed a window. The install

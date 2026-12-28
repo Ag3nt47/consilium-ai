@@ -44,7 +44,15 @@ export function presetHarness(preset: Preset): Harness {
 }
 
 export function appHarness(adapter: HarnessAdapter): Harness {
+  if (adapter.source === "built-in") {
+    const redTeam = references.find((ref) => ref.id === `reference:${adapter.id}`);
+    if (redTeam) return redTeam;
+  }
   return { kind: "app", id: `app:${adapter.source}:${adapter.id}`, name: adapter.name, agent: "" };
+}
+
+export function harnessAdapter(harness: Harness, adapters: HarnessAdapter[] | undefined): HarnessAdapter | undefined {
+  return adapters?.find((a) => appHarness(a).id === harness.id && a.name === harness.name);
 }
 
 // Red Team AI catalogue harnesses run through their assigned pilot just like other harnesses.
@@ -108,7 +116,7 @@ export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, 
   }
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
-    const match = adapters.find((a) => appHarness(a).id === harness.id && a.name === harness.name);
+    const match = harnessAdapter(harness, adapters);
     if (!match) return "This adapter is no longer available. Check it in Settings and refresh the app list.";
     if (!match.command) return "This adapter describes the app but has no command to run.";
     if (!match.found) return "App not found on this computer. Refresh apps after installing it.";
@@ -120,14 +128,17 @@ export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, 
   return harness.agent && runner?.id !== harness.agent ? "The assigned AI is unavailable in this chat. Choose another AI or turn it back on." : "";
 }
 
-export function harnessPrompt(harness: Harness, task: string): string {
+export function harnessPrompt(harness: Harness, task: string, adapters?: HarnessAdapter[]): string {
   if (!task.trim()) throw new Error("Provide a task to run.");
   if (harness.kind === "builtin") return `/switchblade ${task.trim()}`;
+  const refAdapter = harness.kind === "reference" ? harnessAdapter(harness, adapters) : undefined;
   const instructions = harness.kind === "custom" ? harness.instructions
     : harness.kind === "app"
       ? `Use the ${harness.name} app harness in this project. Follow its adapter guidance and cautions. Show any script and expected output location, use a command box for the app, and verify the result. If the app or guidance is unavailable, report what is missing.`
       : harness.kind === "reference"
-        ? `Use the ${harness.name} Red Team AI harness workflow for this task within the current project permissions and approval rules. If a matching local tool, CLI, or adapter is installed, drive it via a command box or report what is missing; otherwise carry out the workflow directly with your available tools and verify the findings.`
+        ? refAdapter?.found && refAdapter.command
+          ? `Use the ${harness.name} Red Team AI adapter in this project. Follow its adapter guidance and cautions, run it via a command box, and verify the findings.`
+          : `Use the ${harness.name} Red Team AI harness workflow for this task within the current project permissions and approval rules. If a matching local tool, CLI, or adapter is installed, drive it via a command box or report what is missing; otherwise carry out the workflow directly with your available tools and verify the findings.`
         : PRESETS.find((preset) => preset.id === harness.id)?.instructions;
   if (!instructions) throw new Error("Provide a harness and a task to run.");
   return [`Run the ${harness.name} harness.`, instructions, `Task\n${task.trim()}`].join("\n\n");

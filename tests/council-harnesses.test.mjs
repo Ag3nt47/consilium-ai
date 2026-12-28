@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   SUPER_HARNESS, pilotsFor, withBuiltIns,
-  PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
+  PRESETS, appHarness, assignPilot, harnessAdapter, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
 } from "../src/council-harnesses.ts";
 
 const [game, code] = PRESETS.map(presetHarness);
@@ -37,12 +37,26 @@ test("adding from any list and changing a pilot updates just that harness, inclu
   }
 });
 
-test("Red Team AI harnesses accept pilots and run workflows without a reference-only block", () => {
+test("Red Team AI harnesses accept pilots, link to built-in adapters, and run without a reference-only block", () => {
   assert.equal(references.length, 4);
   for (const card of references) {
+    const redAdapter = {
+      id: card.id.replace("reference:", ""),
+      name: card.name,
+      source: "built-in",
+      found: null,
+      command: `${card.id.replace("reference:", "")} --target {input}`,
+    };
+    assert.deepEqual(appHarness(redAdapter), card);
+    assert.equal(harnessAdapter(card, [redAdapter]), redAdapter);
     const [item] = restore([{ ...card, name: "renamed", instructions: "override", agent: "gpt" }]);
     assert.deepEqual(item, { ...card, agent: "gpt" });
-    assert.equal(harnessBlocker(item, { id: "gpt", access: "edit" }, "/test", [adapter]), "");
+    assert.equal(harnessBlocker(item, { id: "gpt", access: "chat" }, null, [redAdapter]), "");
+    assert.match(harnessPrompt(item, "Audit endpoints", [redAdapter]), /available tools/);
+    const foundAdapter = { ...redAdapter, found: `/usr/local/bin/${redAdapter.id}` };
+    const foundPrompt = harnessPrompt(item, "Audit endpoints", [foundAdapter]);
+    assert.match(foundPrompt, /Red Team AI adapter/);
+    assert.ok(!foundPrompt.includes(foundAdapter.found) && !foundPrompt.includes(foundAdapter.command));
     assert.match(harnessPrompt(item, "Audit endpoints"), new RegExp(`Run the ${card.name} harness\\.`));
     assert.match(harnessPrompt(item, "Audit endpoints"), /Task\nAudit endpoints$/);
     assert.throws(() => harnessPrompt(item, "   "));

@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "id": "pent-agi",
+  "name": "Pent-AGI",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["pentagi", "pent-agi", "ftester"],
+      "locations": [
+        "%LocalAppData%\\Programs\\pentagi\\pentagi.exe",
+        "%LocalAppData%\\Microsoft\\WinGet\\Links\\pentagi.exe"
+      ]
+    },
+    "macos": {
+      "names": ["pentagi", "pent-agi", "ftester"],
+      "locations": [
+        "/opt/homebrew/bin/pentagi",
+        "/usr/local/bin/pentagi",
+        "~/pentagi/pentagi",
+        "~/.local/bin/pentagi"
+      ]
+    },
+    "linux": {
+      "names": ["pentagi", "pent-agi", "ftester"],
+      "locations": [
+        "/usr/local/bin/pentagi",
+        "/usr/bin/pentagi",
+        "~/pentagi/pentagi",
+        "~/.local/bin/pentagi"
+      ]
+    }
+  },
+  "version": { "args": [] },
+  "can": [
+    "break security goals into researcher, developer and executor subtasks",
+    "run automated security tools inside Docker sandboxes",
+    "record findings and execution logs"
+  ],
+  "hand_over": {
+    "args": ["run", "--target", "{input}", "--output", "{output}"],
+    "script": "{input} is the target scope or task file and {output} the report path"
+  },
+  "result": "Structured task logs and findings at {output}, or backend terminal output when using ftester.",
+  "cautions": [
+    "Only run against authorized targets or isolated lab environments.",
+    "Pent-AGI relies on its Docker Compose backend stack; verify container health and API configuration before starting a flow."
+  ],
+  "unverified": "The Pent-AGI CLI arguments (run --target --output) were written from documentation and not checked against a live install. Check --help or use PentAGI's Docker stack / backend ftester CLI."
+}

@@ -265,6 +265,10 @@ const BUILT_IN: &[(&str, &str, Tried)] = &[
     ("libreoffice", include_str!("../builtin-adapters/libreoffice.json"), Tried::Ran),
     ("after-effects", include_str!("../builtin-adapters/after-effects.json"), Tried::NotRun),
     ("autocad", include_str!("../builtin-adapters/autocad.json"), Tried::NotRun),
+    ("artex", include_str!("../builtin-adapters/artex.json"), Tried::NotRun),
+    ("strix", include_str!("../builtin-adapters/strix.json"), Tried::NotRun),
+    ("decepticon", include_str!("../builtin-adapters/decepticon.json"), Tried::NotRun),
+    ("pent-agi", include_str!("../builtin-adapters/pent-agi.json"), Tried::NotRun),
 ];
 
 struct Known {

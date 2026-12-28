@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "id": "decepticon",
+  "name": "Decepticon",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["decepticon"],
+      "locations": [
+        "%LocalAppData%\\Programs\\decepticon\\decepticon.exe",
+        "%LocalAppData%\\Microsoft\\WinGet\\Links\\decepticon.exe"
+      ]
+    },
+    "macos": {
+      "names": ["decepticon"],
+      "locations": [
+        "/opt/homebrew/bin/decepticon",
+        "/usr/local/bin/decepticon",
+        "~/.local/bin/decepticon"
+      ]
+    },
+    "linux": {
+      "names": ["decepticon"],
+      "locations": [
+        "/usr/local/bin/decepticon",
+        "/usr/bin/decepticon",
+        "~/.local/bin/decepticon"
+      ]
+    }
+  },
+  "version": { "args": [] },
+  "can": [
+    "orchestrate multi-stage red-team kill-chain assessments",
+    "manage isolated Kali/containerized execution stacks",
+    "inspect engagement status and logs"
+  ],
+  "hand_over": {
+    "args": ["--target", "{input}", "--output", "{output}"],
+    "script": "{input} is the target scope or workspace and {output} the report path"
+  },
+  "result": "Engagement output and findings at {output}, plus service logs in command output.",
+  "cautions": [
+    "Only run against isolated labs or targets with explicit written authorization.",
+    "Decepticon manages a local Docker stack (decepticon status/stop); ensure Docker is running and shut down containers afterward."
+  ],
+  "unverified": "The Decepticon headless flags (--target --output) were written from documentation and not checked against a live install. Check decepticon --help or run decepticon status first."
+}

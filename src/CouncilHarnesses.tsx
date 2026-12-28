@@ -3,7 +3,8 @@ import { api } from "./api";
 import { PILOT_ACTION, PilotPicker, type PilotMenu } from "./PilotPicker";
 import { sortAdapters, triedMark, type HarnessAdapter } from "./app-harness.mjs";
 import { HarnessIcon } from "./HarnessIcon";
-import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, pilotsFor, presetHarness, references, type Harness } from "./council-harnesses";
+import { isLocalOffline } from "./localpower";
+import { PRESETS, appHarness, harnessAdapter, harnessBlocker, harnessPrompt, nameTaken, pilotsFor, presetHarness, references, type Harness } from "./council-harnesses";
 
 interface Props {
   pilots: PilotMenu;
@@ -41,10 +42,11 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const runner = agents.find((a) => a.id === selected?.agent);
   const preset = PRESETS.find((p) => p.id === active);
   const task = drafts[active] ?? "";
-  const apps = adapters?.filter((a) => !saved.some((h) => h.id === appHarness(a).id)) ?? [];
+  const apps = adapters?.filter((a) => !saved.some((h) => h.id === appHarness(a).id) && appHarness(a).kind === "app") ?? [];
   const cards = references.filter((card) => !saved.some((h) => h.id === card.id));
   const app = apps.find((a) => appHarness(a).id === catalogId);
   const catalogItem = app ? appHarness(app) : cards.find((card) => card.id === catalogId);
+  const refAdapter = selected?.kind === "reference" ? harnessAdapter(selected, adapters) : undefined;
   const blocker = !conversation ? "Open a conversation before running a harness."
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
     : busy ? "Wait for the current turn to finish before running a harness."
@@ -133,7 +135,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     setPending(true);
     setError("");
     try {
-      await launch(runner.id, harnessPrompt(selected, task));
+      await launch(runner.id, harnessPrompt(selected, task, adapters));
       close();
     } catch (reason) {
       setError(`Couldn’t start the harness. ${reason}`);
@@ -155,11 +157,14 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     <div className={saved.length ? "harness-layout" : ""}>
       {saved.length > 0 && <nav aria-label="Harnesses in Council">
         <div className="section-label">In Council</div>
-        {saved.map((h) => <button type="button" key={h.id} disabled={pending} aria-current={active === h.id}
-          onClick={() => choose(h.id)}>
-          <strong>{h.name}</strong>
-          <small>{h.agent ? pilotsFor(h, pilots.agents).find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
-        </button>)}
+        {saved.map((h) => {
+          const assigned = h.agent ? pilotsFor(h, pilots.agents).find((a) => a.id === h.agent) : undefined;
+          return <button type="button" key={h.id} disabled={pending} aria-current={active === h.id}
+            onClick={() => choose(h.id)}>
+            <strong>{h.name}</strong>
+            <small>{assigned ? `${assigned.name}${isLocalOffline(assigned) ? (assigned.local_power === "starting" ? " (Starting…)" : " (Off)") : ""}` : h.agent ? "AI unavailable" : PILOT_ACTION}</small>
+          </button>;
+        })}
         <button type="button" disabled={pending} aria-current={!active} onClick={() => choose("")}>＋ Add harness</button>
       </nav>}
       <section className="harness-content">
@@ -221,7 +226,12 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div>
             {catalogItem && draftPicker(catalogItem)}
             {app && <small>{app.can.join(" · ")} {triedMark(app)}</small>}
-            {catalogItem?.kind === "reference" && <small>Red Team AI harness. Choose a pilot now or later and run tasks in this chat.</small>}
+            {catalogItem?.kind === "reference" && (() => {
+              const itemAdapter = harnessAdapter(catalogItem, adapters);
+              return <small>{itemAdapter
+                ? `${itemAdapter.can.join(" · ")}${itemAdapter.found ? " · CLI found" : " · AI workflow ready"}${triedMark(itemAdapter) ? ` · ${triedMark(itemAdapter)}` : ""}`
+                : "Red Team AI harness. Choose a pilot now or later and run tasks in this chat."}</small>;
+            })()}
           </> : adapters && !appError && <small>No more apps to add. Manage adapters in Settings → Tools → App harness.</small>}
           <button type="button" className="btn ghost" onClick={editCustom}>＋ Create custom harness</button>
           {back && <button type="button" className="link harness-back" onClick={back}>Back</button>}
@@ -246,9 +256,15 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
               <summary>Saved instructions</summary><p>{selected.instructions}</p>
             </details> : selected.kind === "app" ? <div className="harness-row">
               <small>App harness</small>{refresh}
-            </div> : selected.kind === "reference" ? <p>
-              Run the {selected.name} Red Team AI workflow with your chosen pilot within this chat’s permissions.
-            </p> : preset && <p>{preset.description}</p>}
+            </div> : selected.kind === "reference" ? <>
+              <div className="harness-row">
+                <small>Red Team AI harness{refAdapter ? (refAdapter.found ? " · Adapter found" : " · AI workflow ready") : ""}</small>{refresh}
+              </div>
+              <p>
+                Run the {selected.name} Red Team AI workflow with your chosen pilot within this chat’s permissions.
+                {refAdapter && ` ${refAdapter.found ? `Adapter ready (${triedMark(refAdapter) || "CLI detected"}).` : "No local CLI detected — runs directly through your chosen AI pilot."}`}
+              </p>
+            </> : preset && <p>{preset.description}</p>}
             <PilotPicker agents={agents} name={selected.name} disabled={pending} value={selected.agent}
               choose={(agent) => { pilots.assign(selected, agent); setError(""); }} />
             <label>Task
@@ -266,7 +282,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div>
           </>}
         </>}
-        {appError && !editing && (!selected || selected.kind === "app") && <small role="alert">{appError}</small>}
+        {appError && !editing && (!selected || selected.kind === "app" || selected.kind === "reference") && <small role="alert">{appError}</small>}
         {pilots.error && <small role="alert">{pilots.error}</small>}
         {error && <small role="alert">{error}</small>}
       </section>

@@ -84,17 +84,20 @@ fn every_built_in_adapter_passes_the_check_a_persons_own_file_gets() {
         ids,
         [
             "blender", "ffmpeg", "godot", "unreal", "unity", "davinci-resolve", "obs", "freecad", "openscad", "imagemagick", "inkscape", "gimp", "mlt",
-            "krita", "libreoffice", "after-effects", "autocad"
+            "krita", "libreoffice", "after-effects", "autocad", "artex", "strix", "decepticon", "pent-agi"
         ]
     );
     // Only the ones that could be tried say so; the rest are marked as not run.
     let tried = |how: Tried| built_in().into_iter().filter(|known| known.tried == how).map(|known| known.adapter.id).collect::<Vec<_>>();
     assert_eq!(tried(Tried::ScriptOnly), ["blender"]);
-    assert_eq!(tried(Tried::NotRun), ["godot", "unreal", "unity", "davinci-resolve", "obs", "after-effects", "autocad"]);
+    assert_eq!(
+        tried(Tried::NotRun),
+        ["godot", "unreal", "unity", "davinci-resolve", "obs", "after-effects", "autocad", "artex", "strix", "decepticon", "pent-agi"]
+    );
     assert_eq!(tried(Tried::Ran), ["ffmpeg", "freecad", "openscad", "imagemagick", "inkscape", "gimp", "mlt", "krita", "libreoffice"]);
     // The adapters with an argument written from memory say which.
     let unverified: Vec<String> = built_in().into_iter().filter(|known| known.adapter.unverified.is_some()).map(|known| known.adapter.id).collect();
-    assert_eq!(unverified, ["davinci-resolve", "autocad"]);
+    assert_eq!(unverified, ["davinci-resolve", "autocad", "artex", "strix", "decepticon", "pent-agi"]);
     assert!(known("autocad").adapter.unverified.unwrap().contains("/i and /s"));
     assert!(known("davinci-resolve").adapter.unverified.unwrap().contains("-l py3"));
 }
@@ -121,6 +124,10 @@ fn the_built_in_command_forms_are_the_documented_ones() {
     assert_eq!(form("libreoffice", "soffice").unwrap(), "soffice --headless --convert-to pdf --outdir {output} {input}");
     assert_eq!(form("after-effects", "aerender").unwrap(), "aerender -project {input}");
     assert_eq!(form("autocad", "accoreconsole").unwrap(), "accoreconsole /i {input} /s {script}");
+    assert_eq!(form("artex", "artex").unwrap(), "artex run --target {input} --output {output}");
+    assert_eq!(form("strix", "strix").unwrap(), "strix -n -t {input}");
+    assert_eq!(form("decepticon", "decepticon").unwrap(), "decepticon --target {input} --output {output}");
+    assert_eq!(form("pent-agi", "pentagi").unwrap(), "pentagi run --target {input} --output {output}");
     // An app that does not exist for a system is still shown there by its own program's name.
     assert_eq!(usual_name(&known("after-effects").adapter, "linux"), "aerender");
     assert_eq!(usual_name(&known("autocad").adapter, "macos"), "accoreconsole.exe");
@@ -142,7 +149,7 @@ fn the_built_in_command_forms_are_the_documented_ones() {
     }
     assert_eq!(asks("imagemagick"), ["-version"]);
     // OpenSCAD answers where a version is not read; the others can be slow, need a display or a licence.
-    for id in ["unreal", "unity", "davinci-resolve", "obs", "openscad", "krita", "libreoffice", "after-effects", "autocad"] {
+    for id in ["unreal", "unity", "davinci-resolve", "obs", "openscad", "krita", "libreoffice", "after-effects", "autocad", "artex", "strix", "decepticon", "pent-agi"] {
         assert!(asks(id).is_empty(), "{id} is never started to ask its version");
     }
 }
@@ -299,6 +306,20 @@ fn the_creative_apps_are_found_where_their_installers_put_them() {
     let aerender = put(&["disk", "Applications", "Adobe After Effects 2024", "aerender"]);
     let entry = one(known("after-effects"), "macos", &[], &roots, &never);
     assert_eq!((entry.found.as_deref(), entry.version.as_deref()), (aerender.to_str(), Some("2024")));
+    // Red Team AI harnesses.
+    for (id, win, unix) in [
+        ("artex", "artex.exe", "artex"),
+        ("strix", "strix.exe", "strix"),
+        ("decepticon", "decepticon.exe", "decepticon"),
+        ("pent-agi", "pentagi.exe", "pentagi"),
+    ] {
+        let folder_name = if id == "pent-agi" { "pentagi" } else { id };
+        let win_bin = put(&["local", "Programs", folder_name, win]);
+        assert_eq!(one(known(id), "windows", &[], &roots, &never).found.as_deref(), win_bin.to_str(), "{id} windows");
+        let mac_bin = put(&["home", ".local", "bin", unix]);
+        assert_eq!(one(known(id), "macos", &[], &roots, &never).found.as_deref(), mac_bin.to_str(), "{id} macos");
+        assert_eq!(one(known(id), "linux", &[], &roots, &never).found.as_deref(), mac_bin.to_str(), "{id} linux");
+    }
 }
 
 #[test]

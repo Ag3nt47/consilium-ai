@@ -119,11 +119,12 @@ try {
   const godot = pilot("Godot", apps);
   await godot.waitFor();
   const rows = apps.locator(".tool-list").first().locator(":scope > li");
-  assert.equal(await rows.count(), entries.filter(({ id }) => id.startsWith("app:")).length);
+  assert.equal(await rows.count(), entries.filter(({ id }) => id.startsWith("app:")).length + references.length);
   for (const row of await rows.all()) {
     const name = await row.locator(".tool-head b").innerText();
     assert.equal(await pilot(name, row).count(), 1);
   }
+  await checkPilot(pilot(references[0].name, apps), "claude");
   await choose(godot, "gpt");
   await choose(godot, "qwen");
   expected.Godot = "qwen";

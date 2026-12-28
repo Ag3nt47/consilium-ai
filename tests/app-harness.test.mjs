@@ -175,13 +175,14 @@ test("the built-in adapter files and the documentation say the same", () => {
   const doc = read("docs/APP_HARNESS.md");
   const files = readdirSync(new URL("../src-tauri/builtin-adapters/", import.meta.url)).filter((name) => name.endsWith(".json")).sort();
   assert.deepEqual(files, [
-    "after-effects.json", "autocad.json", "blender.json", "davinci-resolve.json", "ffmpeg.json", "freecad.json", "gimp.json", "godot.json",
-    "imagemagick.json", "inkscape.json", "krita.json", "libreoffice.json", "mlt.json", "obs.json", "openscad.json", "unity.json", "unreal.json",
+    "after-effects.json", "artex.json", "autocad.json", "blender.json", "davinci-resolve.json", "decepticon.json", "ffmpeg.json", "freecad.json", "gimp.json", "godot.json",
+    "imagemagick.json", "inkscape.json", "krita.json", "libreoffice.json", "mlt.json", "obs.json", "openscad.json", "pent-agi.json", "strix.json", "unity.json", "unreal.json",
   ]);
   const programs = {
     blender: "blender", ffmpeg: "ffmpeg", godot: "godot", unreal: "UnrealEditor-Cmd", unity: "Unity", "davinci-resolve": "fuscript",
     freecad: "freecadcmd", openscad: "openscad", imagemagick: "magick", inkscape: "inkscape", gimp: "gimp-console", mlt: "melt", krita: "krita",
     libreoffice: "soffice", "after-effects": "aerender", autocad: "accoreconsole",
+    artex: "artex", strix: "strix", decepticon: "decepticon", "pent-agi": "pentagi",
   };
   // The systems an app does not exist for.
   const absent = { "after-effects": ["linux"], autocad: ["macos", "linux"] };
@@ -210,13 +211,13 @@ test("the built-in adapter files and the documentation say the same", () => {
       assert.ok(doc.includes(`\`${programs[built.id]} ${built.hand_over.args.join(" ")}\``), `${file}: ${built.hand_over.args.join(" ")}`);
     }
     // Only the adapters with an argument written from memory are marked, and the page says so.
-    assert.equal(Boolean(built.unverified), ["davinci-resolve", "autocad"].includes(built.id), file);
+    assert.equal(Boolean(built.unverified), ["davinci-resolve", "autocad", "artex", "strix", "decepticon", "pent-agi"].includes(built.id), file);
     assert.equal(row.includes("**unverified**"), Boolean(built.unverified), file);
   }
   assert.match(doc, /marked `unverified` and says so wherever it is\s+shown/);
-  // Blender was tried on its script side only; seven apps are marked as not run.
+  // Blender was tried on its script side only; eleven apps are marked as not run.
   assert.match(rust, /\("blender", [^\n]+, Tried::ScriptOnly\),\n\s+\("ffmpeg", [^\n]+, Tried::Ran\),/);
-  assert.equal(rust.match(/Tried::NotRun\),$/gm).length, 7);
+  assert.equal(rust.match(/Tried::NotRun\),$/gm).length, 11);
   assert.equal(rust.match(/Tried::Ran\),$/gm).length, 9);
   assert.match(doc, /The `blender` command line itself was not run\./);
   // The example on the page is the copy-ready file, and both are what the Rust tests accept.

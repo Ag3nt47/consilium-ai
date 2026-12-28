@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "id": "artex",
+  "name": "Artex",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["artex", "artex-cli"],
+      "locations": [
+        "%LocalAppData%\\Programs\\artex\\artex.exe",
+        "%LocalAppData%\\Microsoft\\WinGet\\Links\\artex.exe"
+      ]
+    },
+    "macos": {
+      "names": ["artex", "artex-cli"],
+      "locations": [
+        "/opt/homebrew/bin/artex",
+        "/usr/local/bin/artex",
+        "~/.local/bin/artex"
+      ]
+    },
+    "linux": {
+      "names": ["artex", "artex-cli"],
+      "locations": [
+        "/usr/local/bin/artex",
+        "/usr/bin/artex",
+        "~/.local/bin/artex"
+      ]
+    }
+  },
+  "version": { "args": [] },
+  "can": [
+    "run multi-agent target reconnaissance and asset mapping",
+    "orchestrate authorized security assessments",
+    "export structured findings to the workspace"
+  ],
+  "hand_over": {
+    "args": ["run", "--target", "{input}", "--output", "{output}"],
+    "script": "{input} is the target folder, URL or scope file and {output} the findings path"
+  },
+  "result": "The findings written to {output} and task progress in the command output.",
+  "cautions": [
+    "Only run against systems, networks or repositories you are authorized to test.",
+    "Autonomous scans can start sub-agents and network requests; verify the target scope first."
+  ],
+  "unverified": "The Artex CLI arguments (run --target --output) are written from community fork documentation and were not checked against a live install. Check --help or drive the local Artex API/Docker stack if installed differently."
+}

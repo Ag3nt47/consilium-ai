@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "id": "strix",
+  "name": "Strix",
+  "door": "command-line",
+  "find": {
+    "windows": {
+      "names": ["strix"],
+      "locations": [
+        "%LocalAppData%\\Programs\\strix\\strix.exe",
+        "%LocalAppData%\\Microsoft\\WinGet\\Links\\strix.exe"
+      ]
+    },
+    "macos": {
+      "names": ["strix"],
+      "locations": [
+        "/opt/homebrew/bin/strix",
+        "/usr/local/bin/strix",
+        "~/.local/bin/strix"
+      ]
+    },
+    "linux": {
+      "names": ["strix"],
+      "locations": [
+        "/usr/local/bin/strix",
+        "/usr/bin/strix",
+        "~/.local/bin/strix"
+      ]
+    }
+  },
+  "version": { "args": [] },
+  "can": [
+    "scan local codebases, repositories and web targets",
+    "validate exploitable vulnerabilities with proofs of concept",
+    "run non-interactive security checks via -n"
+  ],
+  "hand_over": {
+    "args": ["-n", "-t", "{input}"],
+    "script": "{input} is the target directory, repository URL or app URL; -n runs non-interactively"
+  },
+  "result": "A non-interactive report in command output and saved run artifacts under strix_runs.",
+  "cautions": [
+    "Only target repositories, applications or hosts you are authorized to test.",
+    "Strix requires configured LLM credentials and a container/sandbox runtime when executing live PoCs."
+  ],
+  "unverified": "The Strix headless invocation (-n -t {input}) is from usestrix/strix documentation and was not run against a live install here. Check strix --help for scan-mode and model environment variables."
+}
