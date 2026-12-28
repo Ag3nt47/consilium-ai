@@ -1,5 +1,7 @@
 interface CouncilGroupMember {
+  id?: string;
   local_model?: boolean;
+  member?: boolean;
   name?: string;
   ollama_tag?: string;
   red_team?: string;
@@ -11,6 +13,7 @@ export type ArchiveCard = Archive & { name: string; red_team?: string; blue_team
 export function councilGroups<T extends CouncilGroupMember>(members: readonly T[], archives?: readonly Archive[]): {
   cloud: T[]; local: T[]; redTeam: T[]; blueTeam: T[]; archived: ArchiveCard[]; ordered: T[];
 };
+export function redTeamLocalModels<T extends CouncilGroupMember>(agents: readonly T[], archives?: readonly Archive[]): T[];
 
 /** What the Local AIs divider's Turn on and Turn off buttons can do right now. */
 export function localPowerSwitches(

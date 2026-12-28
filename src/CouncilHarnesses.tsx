@@ -45,6 +45,9 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const task = drafts[active] ?? "";
   const apps = adapters?.filter((a) => !saved.some((h) => h.id === appHarness(a).id)) ?? [];
   const cards = references.filter((card) => !saved.some((h) => h.id === card.id));
+  const referenceAdapter = selected?.kind === "reference"
+    ? adapters?.find((a) => `reference:${a.id}` === selected.id)
+    : undefined;
   const app = apps.find((a) => appHarness(a).id === catalogId);
   const catalogItem = app ? appHarness(app) : cards.find((card) => card.id === catalogId);
   const blocker = !conversation ? "Open a conversation before running a harness."
@@ -135,7 +138,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     setPending(true);
     setError("");
     try {
-      await launch(runner.id, harnessPrompt(selected, task));
+      await launch(runner.id, harnessPrompt(selected, task, referenceAdapter));
       close();
     } catch (reason) {
       setError(`Couldn’t start the harness. ${reason}`);
@@ -215,7 +218,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
                     {a.name}{a.source === "own" ? " · Custom adapter" : ""}{!a.command ? " · Reference only" : !a.found ? " · Not found" : ""}
                   </option>)}
                 </optgroup>}
-                {cards.length > 0 && <optgroup label="Red Team AI · Reference only">
+                {cards.length > 0 && <optgroup label="Red Team AI">
                   {cards.map((card) => <option key={card.id} value={card.id}>{card.name}</option>)}
                 </optgroup>}
               </select>
@@ -223,7 +226,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div>
             {catalogItem && draftPicker(catalogItem)}
             {app && <small>{app.can.join(" · ")} {triedMark(app)}</small>}
-            {catalogItem?.kind === "reference" && <small>Reference only. You can save a pilot, but no runnable adapter is connected.</small>}
+            {catalogItem?.kind === "reference" && <small>Run through your chosen pilot in this chat.</small>}
           </> : adapters && !appError && <small>No more apps to add. Manage adapters in Settings → Tools → App harness.</small>}
           <button type="button" className="btn ghost" onClick={editCustom}>＋ Create custom harness</button>
           {back && <button type="button" className="link harness-back" onClick={back}>Back</button>}
@@ -249,10 +252,11 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
               <summary>Saved instructions</summary><p>{selected.instructions}</p>
             </details> : selected.kind === "app" ? <div className="harness-row">
               <small>App harness</small>{refresh}
-            </div> : preset && <p>{preset.description}</p>}
+            </div> : selected.kind === "reference" ? <p>
+              Run the {selected.name} Red Team AI workflow with your chosen pilot within this chat’s permissions.
+            </p> : preset && <p>{preset.description}</p>}
             <PilotPicker agents={agents} name={selected.name} disabled={pending} value={selected.agent}
               choose={(agent) => { pilots.assign(selected, agent); setError(""); }} />
-            {selected.kind === "reference" ? <p>Reference only. You can save a pilot, but no runnable adapter is connected.</p> : <>
             <label>Task
               <textarea rows={4} maxLength={12000} disabled={pending} value={task}
                 placeholder={selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}
@@ -266,7 +270,6 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
               <button type="button" className="btn primary" disabled={pending || !runner || !task.trim() || !!blocker}
                 onClick={() => void run()}>{pending ? "Starting…" : "Run harness"}</button>
             </div>
-            </>}
           </>}
         </>}
         {appError && !editing && (!selected || selected.kind === "app") && <small role="alert">{appError}</small>}
