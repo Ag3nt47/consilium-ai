@@ -1,5 +1,5 @@
-//! In-process SwitchBlade. The pure router and its solver modules
-//! is vendored from Ag3nt47/Local-A.I.-Super-Harness (see THIRD_PARTY_NOTICES.md).
+//! In-process SwitchBlade. The router, solvers and isolated code interpreters
+//! are vendored from Ag3nt47/Local-A.I.-Super-Harness (see THIRD_PARTY_NOTICES.md).
 //! Consilium supplies context, tools, permissions, verification and model transport.
 mod harness;
 
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the reviewed router and solvers pinned in THIRD_PARTY_NOTICES.md.
 pub(crate) const fn version() -> &'static str {
-    "0.2.0"
+    "0.3.0"
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

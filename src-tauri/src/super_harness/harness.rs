@@ -7,14 +7,30 @@ mod discrete;
 mod exact;
 #[path = "inference.rs"]
 mod inference;
+#[path = "multistep.rs"]
+mod multistep;
+#[path = "network.rs"]
+mod network;
+#[path = "programs.rs"]
+mod programs;
+#[path = "quantitative.rs"]
+mod quantitative;
 #[path = "quantities.rs"]
 mod quantities;
+#[path = "records.rs"]
+mod records;
 #[path = "reference.rs"]
 mod reference;
+#[path = "symbolic.rs"]
+mod symbolic;
+#[path = "table.rs"]
+mod table;
 #[path = "trace.rs"]
 mod trace;
 #[path = "transform.rs"]
 mod transform;
+#[path = "vm.rs"]
+mod vm;
 #[path = "word_math.rs"]
 mod word_math;
 
@@ -30,7 +46,9 @@ pub struct Plan {
 fn direct(route: &'static str, answer: String) -> Plan {
     // The desktop host interprets several words as workflow instructions.
     let upper = answer.to_ascii_uppercase();
-    if upper.contains("BEYOND")
+    if ["ADD_AI:", "REMEMBER:", "BEYOND"]
+        .iter()
+        .any(|w| upper.contains(w))
         || upper
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|s| s == "TASK")
@@ -163,6 +181,30 @@ fn concise(t: &str) -> bool {
     {
         return false;
     }
+    // A specific output format near the end of a question can be easy
+    // to lose after code or several numeric constraints. Remind the model
+    // once at the end. Never shorten the caller's actual generation limit.
+    static SHORT_FORM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[.?!]\s+)(?:use|reply|answer|return|give|respond|provide|write)",
+            r"(?: with)?(?: only| just)?(?: with)? (?:a |the )?(?:",
+            r"(?:(?:one|two|three|four|five|six|[1-9]) )?digits?|total|",
+            r"(?:in )?(?:24-hour )?hh:mm(?::ss)?|",
+            r"(?:reduced |simplified )?fraction(?: in the form a/b)?|",
+            r"[a-z](?:, [a-z]){0,6},? or [a-z]|",
+            r"(?:one|two|three|[1-9]) decimal places? (?:and|with) no (?:units|currency symbol))",
+            r"(?: only| alone)?[.!]?$"
+        ))
+        .unwrap()
+    });
+    let spec = t.lines().next().unwrap_or("").trim();
+    if SHORT_FORM.is_match(spec)
+        && [" only", " just", " alone", "no units", "no currency symbol"]
+            .iter()
+            .any(|w| spec.contains(w))
+    {
+        return true;
+    }
     static SPEC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
           r"(?:^|[.?!]\s+)(?:(?:respond|answer|reply|return|provide|give|supply|output|write|print)(?: only)?(?: with)? )?",
@@ -172,7 +214,6 @@ fn concise(t: &str) -> bool {
           r"(?: as [a-z:/ ]+| in [a-z:/ ]+)?(?: alone| only)?(?:,? (?:no |without )[a-z ,]+)?[.!]?$"
         )).unwrap()
     });
-    let spec = t.lines().next().unwrap_or("").trim();
     [" only", "only ", " alone", "just ", "no explanation"]
         .iter()
         .any(|s| spec.contains(s))
@@ -396,13 +437,55 @@ fn skill(t: &str) -> (&'static str, &'static str) {
 
 /// Bound the work even for a pasted transcript. Never truncate a task before solving it.
 pub fn plan(task: &str) -> Plan {
+    plan_with_guest(task, true)
+}
+
+/// Explicit commands always stay local, even when execution is unavailable.
+pub fn python_command(task: &str) -> bool {
+    matches!(
+        task.trim_start().lines().next().map(str::trim),
+        Some("/python" | "/python literal")
+    )
+}
+
+pub fn may_run_guest(task: &str) -> bool {
+    task.len() <= 4096
+        && (task.contains("def ") || task.contains("print(") || {
+            let lower = task.to_ascii_lowercase();
+            lower.contains("python") || lower.contains("javascript") || lower.contains("sqlite")
+        })
+}
+
+/// Callers with history, tool protocols or output constraints may skip
+/// instantiating the isolated interpreter even for an explicit trace.
+pub fn plan_with_guest(task: &str, guest: bool) -> Plan {
     let task = task.trim();
+    if python_command(task) {
+        let value = if guest && task.len() <= 4096 {
+            let (cmd, code) = task.split_once('\n').unwrap_or(("", ""));
+            let mode = if cmd.trim() == "/python literal" {
+                vm::Output::Literal
+            } else {
+                vm::Output::Printed
+            };
+            vm::evaluate(code, mode).map(|v| direct("python", v))
+        } else {
+            None
+        };
+        return value.filter(|p|p.answer.is_some()).unwrap_or_else(|| direct("python-error", "SwitchBlade could not evaluate this snippet locally. Check Python support, output and resource limits.".into()));
+    }
+    if let Some(result) = table::solve(task) {
+        return direct("table", result);
+    }
     if task.len() <= 4096 {
         if let Some(result) = exact::solve(task) {
             return direct("math", result);
         }
         if let Some(result) = task.strip_prefix("/order ").and_then(order) {
             return direct("order", result);
+        }
+        if let Some(answer) = network::solve(task) {
+            return direct("graph", answer);
         }
         if let Some((route, result)) = constraints::solve(task) {
             return direct(route, result);
@@ -416,11 +499,33 @@ pub fn plan(task: &str) -> Plan {
         if let Some(result) = trace::solve(task) {
             return direct("trace", result);
         }
+        if guest && may_run_guest(task) {
+            if let Some(answer) = trace::isolated(task) {
+                return direct("python", answer);
+            }
+        }
         if let Some((route, result)) = transform::solve(task) {
             return direct(route, result);
         }
         if let Some(result) = quantities::solve(task) {
             return direct("quantity", result);
+        }
+        if let Some(answer) = multistep::solve(task) {
+            return direct("multistep", answer);
+        }
+        if let Some(answer) = records::solve(task) {
+            return direct("records", answer);
+        }
+        if let Some(answer) = quantitative::solve(task) {
+            return direct("quantitative", answer);
+        }
+        if let Some(answer) = symbolic::solve(task) {
+            return direct("symbolic", answer);
+        }
+        if guest {
+            if let Some((route, answer)) = programs::solve(task) {
+                return direct(route, answer);
+            }
         }
         if let Some(result) = inference::solve(task) {
             return direct("logic", result);

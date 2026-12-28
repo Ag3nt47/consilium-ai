@@ -100,7 +100,7 @@ fn question<'a>(text: &'a str, language: &mut Language) -> Option<Goal<'a>> {
         Regex::new(
             r"(?ix-u)^what\s+(?:does|will)\s+
         (?:(?:(?:this|the|following|python3?|javascript|js)\s+)*function\s+return\s+for\s+)?
-        `?([a-z_]\w*)\s*\(([\x20-\x7e\t]*)\)`?(?:\s+return)?$",
+        `?([a-z_]\w*)\s*\(((?u:[^\r\n]*))\)`?(?:\s+return)?$",
         )
         .unwrap()
     });
@@ -225,8 +225,27 @@ fn question<'a>(text: &'a str, language: &mut Language) -> Option<Goal<'a>> {
 
 // Recognize an explicit answer contract independently of the program.
 pub(super) fn solve(task: &str) -> Option<String> {
+    interpret(task, false)
+}
+
+pub(super) fn isolated(task: &str) -> Option<String> {
+    if let Some(value) = interpret(task, true) {
+        return Some(value);
+    }
+    if let Some(value) = described_python(task) {
+        return Some(value);
+    }
+    // A plain "What does ... return?" paired with a single code block
+    // also specifies a target. Do not rewrite additional instructions.
+    if !task.contains("only") && task.lines().next()?.trim_end().ends_with('?') {
+        return interpret(&format!("{task}\nAnswer only."), true);
+    }
+    None
+}
+
+fn interpret(task: &str, guest: bool) -> Option<String> {
     if task.len() > 4096
-        || !task.is_ascii()
+        || (!guest && !task.is_ascii())
         || task.replace("\r\n", "\n").contains('\r')
         || task
             .bytes()
@@ -240,7 +259,7 @@ pub(super) fn solve(task: &str) -> Option<String> {
         (?:
           (?:(just|only)\s+(?:with\s+)?)?(?:(?:the|a|an|that|its)\s+)?
           (?:(?:exact|single|final|printed|resulting|numeric|decimal|json|console)\s+)*
-          (output|result|answer|value|number|integer|word|string|text|boolean|list|array|letters|name|count|digits|stdout)
+          (output|result|answer|value|number|integer|word|string|text|boolean|list|array|letters|name|count|digits|stdout|(?:python\s+)?literal|repr)
           (?:\s+of\s+`?([a-z_]\w*)`?)?
           (?:\s+(?:printed|as\s+(?:(?:a|an)\s+)?(?:json(?:\s+array)?|integer|number|string)))?
           (?:\s+(only|alone))?
@@ -272,7 +291,7 @@ pub(super) fn solve(task: &str) -> Option<String> {
     // Only peel off complete, recognized clauses. Leave code punctuation
     // (including ternaries, slices and method calls) intact.
     let before = first
-        .find('?')
+        .rfind('?')
         .or_else(|| first.find(':'))
         .map(|i| code.split_at(i + 1))
         .or_else(|| code.split_once('\n'));
@@ -337,12 +356,22 @@ pub(super) fn solve(task: &str) -> Option<String> {
             .iter()
             .any(|p| code.starts_with(p))
     });
+    let requested = instruction.get(2).map(|m| m.as_str().to_ascii_lowercase());
+    let description = header.to_ascii_lowercase();
+    if guest {
+        if js || language.0 != Some(false) && !code.starts_with("def ") && !code.contains("print(")
+        {
+            return None;
+        }
+        return run_guest(code, goal, &format, &description, requested.as_deref());
+    }
+    if format.contains("literal") || format.contains("repr") {
+        return None;
+    }
     let value = match goal {
         Goal::Call(name, args) => function(code, js, name, args)?,
         _ => program(code, js, goal)?,
     };
-    let requested = instruction.get(2).map(|m| m.as_str().to_ascii_lowercase());
-    let description = header.to_ascii_lowercase();
     if ((format.contains("numeric")
         || matches!(
             requested.as_deref(),
@@ -1438,6 +1467,199 @@ fn sequence(mut i: i64, end: i64, step: i64) -> Option<Vec<i64>> {
         i = i.checked_add(step)?;
     }
     Some(xs)
+}
+
+// Run only an explicitly requested result, independently of the model.
+// No reformatting arbitrary snippets into expressions or extracting partial
+// statements from a larger assignment.
+fn run_guest(
+    code: &str,
+    goal: Goal<'_>,
+    format: &str,
+    question: &str,
+    requested: Option<&str>,
+) -> Option<String> {
+    use super::vm::{evaluate, Output};
+    let literal = format.contains("literal") || format.contains("repr");
+    if question
+        .split_whitespace()
+        .any(|w| matches!(w, "last" | "final"))
+        && matches!(goal, Goal::Printed)
+    {
+        return None;
+    }
+    if format.contains("json") || code.contains('`') {
+        return None;
+    }
+    let mode = if literal {
+        Output::Literal
+    } else {
+        Output::Value
+    };
+    let value = match goal {
+        Goal::Printed if !literal && code.contains("print(") => evaluate(code, Output::Printed)?,
+        Goal::Variable(name) if identifier(name, false) => {
+            evaluate(&format!("{code}\n{name}"), mode)?
+        }
+        Goal::Call(name, args)
+            if identifier(name, false)
+                && code
+                    .lines()
+                    .any(|line| line.starts_with(&format!("def {name}("))) =>
+        {
+            evaluate(&format!("{code}\n{name}({args})"), mode)?
+        }
+        Goal::Expression if !code.contains(['\n', ';']) => evaluate(code, mode)?,
+        _ => return None,
+    };
+    if value.trim() != value
+        || value.is_empty()
+        || (matches!(requested, Some("integer" | "digits" | "count"))
+            || format.contains("as an integer")
+            || question.contains(" integer "))
+            && value.parse::<i128>().is_err()
+        || (requested == Some("number")
+            || format.contains("numeric")
+            || format.contains("as a number")
+            || question.contains(" number "))
+            && !value.parse::<f64>().ok()?.is_finite()
+        || matches!(requested, Some("word" | "letters"))
+            && !value.chars().all(|c| c.is_alphabetic())
+        || requested == Some("boolean") && !matches!(value.as_str(), "True" | "False")
+        || matches!(requested, Some("list" | "array"))
+            && !(value.starts_with('[') && value.ends_with(']'))
+    {
+        return None;
+    }
+    Some(value)
+}
+
+// Output-only questions often begin with a description of the program. Accept
+// a single declarative context sentence and an explicit, whole-program target.
+// Never extract and execute just a convenient subset of the provided body.
+fn described_python(task: &str) -> Option<String> {
+    use super::vm::{evaluate, Output};
+    let (intro, body) = task.split_once('\n')?;
+    if intro.len() > 400 || !intro.is_ascii() || task.len() > 4096 {
+        return None;
+    }
+    let lower = intro.to_ascii_lowercase();
+    if !lower.contains("python")
+        || [
+            "javascript",
+            "before ",
+            "instead",
+            "unless ",
+            "after changing",
+            "should ",
+            "if ",
+            "except ",
+            "last line",
+            "first line",
+            "explain",
+            "ignore ",
+            "without ",
+            "debug ",
+            "correct ",
+            "modify ",
+            "replace ",
+            "assuming ",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        return None;
+    }
+    let body = body.trim();
+    let code = if let Some(block) = body.strip_prefix("```") {
+        let (label, text) = block.split_once('\n')?;
+        if !matches!(label.trim(), "py" | "python" | "python3" | "") {
+            return None;
+        }
+        text.strip_suffix("```")?.trim()
+    } else {
+        body
+    };
+    if code.contains('`') || code.contains("___") || code.contains("_sb_json") || code.is_empty() {
+        return None;
+    }
+    static ARRAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix-u)^(?:(?:I|we|our|my|this|the)\s+[a-z0-9'\x20-]{1,110}\.\s+)?
+        (?:in\s+python(?:\s*3)?,?\s+)?what\s+
+        (?:is\s+(?:the\s+)?(?:final\s+)?value\s+of|value\s+(?:ends\s+up|is\s+left)\s+in)
+        \s+`?([a-z_]\w*)`?(?:\s+(?:in|under)\s+python(?:\s*3)?|
+        \s+after\s+(?:this|the)\s+python(?:\s*3)?(?:\s+[a-z]+){1,4})?
+        \?\s+(?:(?:just\s+)?(?:reply|return|give|provide|answer|respond)(?:\s+with)?\s+)?
+        (?:only\s+(?:with\s+)?|just\s+)?(?:(?:a|an|the)\s+)?json\s+(array|object)
+        (?:\s+of\s+(numbers|integers|pairs|strings))?(?:\s+(?:only|alone))?[.!]?$",
+        )
+        .unwrap()
+    });
+    let intro = intro.trim();
+    if let Some(c) = ARRAY.captures(intro) {
+        if ![" only", " just", " alone", "just "]
+            .iter()
+            .any(|s| lower.contains(s))
+        {
+            return None;
+        }
+        let name = c.get(1)?.as_str();
+        if !identifier(name, false) || c[2].eq_ignore_ascii_case("object") && c.get(3).is_some() {
+            return None;
+        }
+        let source = format!("{code}\nimport json as _sb_json\n_sb_json.dumps({name})");
+        let answer = evaluate(&source, Output::Value)?;
+        let value: serde_json::Value = serde_json::from_str(&answer).ok()?;
+        if c[2].eq_ignore_ascii_case("object") {
+            value.as_object()?;
+        } else {
+            let items = value.as_array()?;
+            if let Some(shape) = c.get(3) {
+                let shape = shape.as_str().to_ascii_lowercase();
+                if !items.iter().all(|v| match shape.as_str() {
+                    "integers" => v.is_i64() || v.is_u64(),
+                    "numbers" => v.is_number(),
+                    "strings" => v.is_string(),
+                    "pairs" => v.as_array().is_some_and(|pair| pair.len() == 2),
+                    _ => false,
+                }) {
+                    return None;
+                }
+            }
+        }
+        return Some(value.to_string());
+    }
+    static PRINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix-u)^(?:(?:I|we|our|my|this|the)\s+[a-z0-9'\x20-]{1,110}\.\s+)?
+         (?:(?:in\s+python(?:\s*3)?,?\s+)?what\s+(?:(?:exact\s+)?(?:line|integers|output)\s+)?
+          (?:does|will)\s+(?:this|the)(?:\s+[a-z0-9_-]+){0,7}\s+print\?
+          |(?:trace\s+this|one|two|three|several|some|the|this)\s+[a-z0-9'\x20-]{1,90}\.)
+         \s+(?:return|give|reply|answer)(?:\s+with)?\s+(?:(only|just)\s+)?(?:the\s+|that\s+)?
+         (?:printed\s+)?(characters|(?:two\s+)?integers|line|(?:comma-separated\s+)?output)
+         (?:,?\s+(?:in\s+order|separated\s+by\s+a\s+space))?(?:\s+(only|alone))?[.!]?$",
+        )
+        .unwrap()
+    });
+    let caps = PRINT.captures(intro)?;
+    if (caps.get(1).is_none() && caps.get(3).is_none()) || !code.contains("print(") {
+        return None;
+    }
+    let answer = evaluate(code, Output::Printed)?;
+    if answer.trim() != answer || answer.is_empty() || answer.contains('\n') {
+        return None;
+    }
+    let shape = caps[2].to_ascii_lowercase();
+    if shape.ends_with("integers") {
+        let fields = answer.split(' ').collect::<Vec<_>>();
+        if shape.starts_with("two ") && fields.len() != 2
+            || fields.iter().any(|s| s.parse::<i128>().is_err())
+        {
+            return None;
+        }
+    }
+    Some(answer)
 }
 
 #[cfg(test)]

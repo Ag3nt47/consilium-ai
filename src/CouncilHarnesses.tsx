@@ -243,7 +243,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div>
           </> : <>
             {selected.kind === "builtin" ? <p>
-              Give a local AI short coding, reasoning or writing guidance. Supported calculations run directly.
+              Ask a local AI for help with coding, reasoning or writing. SwitchBlade can calculate routes, query tables and trace Python in an isolated interpreter.
               SwitchBlade installs and updates with Consilium. This run works even when automatic use is off.
             </p> : selected.kind === "custom" ? <details>
               <summary>Saved instructions</summary><p>{selected.instructions}</p>

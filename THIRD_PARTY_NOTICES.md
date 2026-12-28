@@ -42,5 +42,16 @@ third-party notices in its `licenses` directory.
 ## SwitchBlade
 
 The routing and exact calculation modules in src-tauri/src/super_harness are from
-[SwitchBlade core 0.2.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/e991b7c5c7fe7c59d9372f0d27866e1eb55672b0/src).
+[SwitchBlade core 0.3.0](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/e69b3a480ac16daffae53b9be6dfb41cc3611832/src).
 Copyright (c) 2026 Local A.I. Super Harness contributors. [MIT license](src-tauri/src/super_harness/LICENSE).
+
+
+The SwitchBlade Python guest uses [Monty 1.7.0](https://github.com/pydantic/monty)
+inside Wasmi. The [guest source, dependency lock and rebuild instructions](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/e69b3a480ac16daffae53b9be6dfb41cc3611832/python-vm)
+are available at the pinned revision. See the [Monty license](public/licenses/switchblade/MONTY-LICENSE)
+and the [notice](public/licenses/switchblade/PYTHON-NOTICE) and [license](public/licenses/switchblade/PYTHON-LICENSE)
+for included CPython modules.
+
+The JavaScript and SQLite guests embed [QuickJS 2025-09-13-2](public/licenses/switchblade/QUICKJS-LICENSE)
+and [SQLite 3.51.2](public/licenses/switchblade/SQLITE-NOTICE) in WebAssembly.
+See the [guest sources, hashes and rebuild instructions](https://github.com/Ag3nt47/Local-A.I.-Super-Harness/tree/e69b3a480ac16daffae53b9be6dfb41cc3611832/code-vm).

@@ -4876,6 +4876,19 @@ mod tests {
         let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
         let conv = engine.store.create("SwitchBlade").unwrap().id;
         let post = |text: &str| engine.store.append(&conv, "human", "message", vec![], text).unwrap();
+        for (question, route, value) in [
+            ("/distance A D A-B:7,B-D:2,A-D:11", "graph", "9"),
+            ("/table sum price\nprice\n4\n7", "table", "11"),
+            ("/python literal\nsum(n*n for n in range(8))", "python", "140"),
+            ("What does this JavaScript log? Only the number.\nPromise.resolve(8).then(x=>console.log(x*5))", "javascript", "40"),
+            ("What number does this SQLite query return? Give only the integer.\nSELECT sum(pts) FROM (SELECT 13 AS pts UNION ALL SELECT -3)", "sqlite", "10"),
+        ] {
+            let request = post(question);
+            let result = crate::super_harness::prepare(&request, "smalla", true, false).unwrap();
+            assert_eq!(result.log.route, route);
+            assert_eq!(result.answer.as_deref(), Some(value));
+            assert!(result.log.direct);
+        }
         let event = post("What is 17.5% of 360?");
         assert!(crate::super_harness::prepare(&event, "smalla", true, true).is_none());
         let (reply, sent) = ask_local_model(&engine, &conv, "SmallA", vec![]).await;
