@@ -353,7 +353,8 @@ pub struct Progress {
 /// Whether `e` asks the council for a fresh round: the human's message, or a Consilium note
 /// addressed to the council (auto-continue, failed GitHub checks). Answers before it don't count.
 fn starts_turn(e: &Event) -> bool {
-    (e.sender == "human" && e.kind == "message") || (e.sender == CONSILIUM && e.kind == "system" && !e.to.is_empty())
+    (e.sender == "human" && e.kind == "message")
+        || (e.sender == CONSILIUM && e.kind == "system" && !e.to.is_empty() && !crate::prompt::is_handoff_receipt(e))
 }
 
 pub fn progress(events: &[Event]) -> Progress {
@@ -1196,7 +1197,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 let deferred = if check_handoff.is_some() {
                     defer_handoff_mentions(&public_reply, &mut to)
                 } else { vec![] };
-                let displayed = if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
+                let checked = check_handoff.is_some() && crate::tasks::handoff_targets(&public_reply).next().is_some();
+                let proposal;
+                let displayed = if checked {
+                    proposal = format!("{}{public_reply}", prompt::HANDOFF_PROPOSAL);
+                    &proposal
+                } else if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
                 let Ok(ev) = s.store.append_answer_with_trigger(
                     &s.turn.conversation, &id, to.clone(), displayed, reply.usage, human_context, trigger,
                 )
@@ -1204,7 +1210,21 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     finish_thinking(&s, &mut s.state.lock().unwrap(), &id);
                     break;
                 };
+                // Share one answer, after the board records its decision. The saved
+                // answer stays inert if interrupted before the receipt is written.
+                let checked_note = if checked && !s.cancel.is_cancelled() && !cloud_review && !specialist {
+                    let update = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref());
+                    let remote = match update.checked_recipient {
+                        Some(id) if deferred.contains(&id) => { to.push(id); None }
+                        Some(id) if prompt::checked_remote_owner(&public_reply, &id) => Some(id),
+                        _ => None,
+                    };
+                    let note = update.note.as_deref().unwrap_or("[Consilium check] No handoff was saved.");
+                    s.store.append_handoff_note(&ev, note, task_context.clone(), remote)
+                        .inspect_err(|error| eprintln!("consilium: could not save handoff receipt: {error}")).ok()
+                } else { None };
                 s.host.event(&ev);
+                if let Some(note) = checked_note { s.host.event(&note); }
                 // A reply that finished after the turn was stopped (the human pressed Stop or
                 // deleted the message it answers) is kept as text, but its memory and TASK
                 // lines aren't acted on: a stop must win over work committed afterwards.
@@ -1215,13 +1235,12 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }
-                    let update = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref());
-                    if let Some(recipient) = update.checked_recipient.filter(|id| deferred.contains(id)) {
-                        to.push(recipient);
-                    }
-                    if let Some(note) = update.note {
-                        if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
-                            s.host.event(&e);
+                    if !checked {
+                        let update = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref());
+                        if let Some(note) = update.note {
+                            if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
+                                s.host.event(&e);
+                            }
                         }
                     }
                     if let Some(note) = s.host.rulebooks(agent, &public_reply) {
@@ -1957,7 +1976,7 @@ mod tests {
         use crate::tasks::{self, handoff, CheckHandoff};
         use Offer::*;
         #[derive(Clone, Copy, Debug)]
-        enum Offer { Explicit(&'static str), Automatic, Ambiguous, Reassigned }
+        enum Offer { Explicit(&'static str), Automatic, Ambiguous, AmbiguousRemote, Reassigned }
         struct Trial {
             inner: Fake,
             store: Arc<Store>,
@@ -1971,7 +1990,7 @@ mod tests {
                 let board = tasks::load(self.store.dir(), &events[0].conversation);
                 let reply = self.inner.ask(agent, n, rounds, events, cancel);
                 let guard = agents::is_local(agent).then(|| match self.offer {
-                    Ambiguous => CheckHandoff::Unresolved,
+                    Ambiguous | AmbiguousRemote => CheckHandoff::Unresolved,
                     _ => CheckHandoff::Reserved { id: 2, binding: self.binding.clone() },
                 });
                 Box::pin(async move {
@@ -2007,6 +2026,7 @@ mod tests {
             (Automatic, false, Some("gpt")),
             (Automatic, true, None),
             (Ambiguous, false, None),
+            (AmbiguousRemote, false, None),
             (Reassigned, false, Some("gemini")),
         ] {
             let (store, c) = setup();
@@ -2027,6 +2047,7 @@ mod tests {
             let inner = powered_fake(move |id, _, _| Ok(if id == local.id {
                 match offer {
                     Explicit(recipient) => format!("TASK: hand #1 to @claude\nTASK: hand #2 to {recipient}"),
+                    AmbiguousRemote => "TASK: hand #2 to @ChatGPT-other-host\n@gpt-other-host please take it".into(),
                     _ => "BEYOND: the check still fails".into(),
                 }
             } else { "acknowledged".into() }), &[local], &[]);
@@ -2042,11 +2063,17 @@ mod tests {
             assert!(store.is_waiting(&c, "claude"));
             assert_eq!(store.is_waiting(&c, "gpt"), !wake, "{offer:?}");
             let events = store.load(&c).unwrap();
-            let saved = events.iter().find(|e| e.sender == local.id).unwrap();
+            let saved = events.iter().find(|e| e.sender == local.id && e.kind == "message").unwrap();
             assert!(saved.to.is_empty(), "{offer:?}: {:?}", saved.to);
-            if !matches!(offer, Explicit(_)) {
+            if !matches!(offer, Explicit(_) | AmbiguousRemote) {
                 assert!(!saved.text.lines().any(|line| line.starts_with('@')), "{}", saved.text);
             }
+            assert_eq!(events.iter().filter(|e| e.sender == local.id && e.kind == "message").count(), 1);
+            assert_eq!(progress(&events).answered.get(local.id), Some(&1), "a receipt must not reset the turn");
+            let owner = prompt::handoff_receipt(saved, &events).unwrap_or_default();
+            let remote = prompt::mentioned_on(&saved.text, "other-host", &owner);
+            assert_eq!(remote, if expected == Some("gpt-other-host") { ids(&["gpt"]) } else { vec![] },
+                "linked dispatch for {offer:?}, stale={stale}");
             let calls = host.inner.asked.lock().unwrap().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
             assert_eq!(calls, if wake { ids(&[local.id, "gpt"]) } else { ids(&[local.id]) });
             std::fs::remove_dir_all(store.dir()).unwrap();

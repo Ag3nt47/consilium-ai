@@ -1995,17 +1995,90 @@ pub(crate) fn mentions_other_computer(text: &str, peers: &[(String, String)]) ->
 
 /// This computer's AIs addressed by handle in a message from another computer, such as
 /// "@claude-<this computer>". A plain "@claude" there means that computer's own Claude.
+#[cfg(test)]
 pub fn mentioned_here(text: &str) -> Vec<String> {
-    let here = here();
+    mentioned_on(text, &here(), &[])
+}
+
+pub(crate) const HANDOFF_PROPOSAL: &str = "[Consilium check] Handoff proposed.\n";
+
+pub(crate) fn checked_proposal(text: &str) -> bool {
+    text.starts_with(HANDOFF_PROPOSAL)
+        || (text.contains(crate::work_check::MARK) && crate::tasks::handoff_targets(text).next().is_some()
+            && crate::work_check::recorded(text).iter().any(|r| matches!(r, crate::work_check::Recorded::Failed { .. })))
+}
+
+/// A receiver also knows its own custom models. The saved owner must be a
+/// literal single handle, never a broadcast, trailing prose, or a local id.
+pub(crate) fn checked_remote_owner(text: &str, owner: &str) -> bool {
+    owner.contains('-') && agents::by_id(owner).is_none()
+        && !owner.starts_with("all-") && !owner.starts_with("everyone-")
+        && crate::tasks::handoff_targets(text).any(|target| {
+            target.strip_prefix('@').is_some_and(|token| token.chars().all(handle_char))
+                && handoff_target(&target).trim_start_matches('@').to_lowercase() == owner
+        })
+}
+
+pub(crate) fn is_handoff_receipt(note: &Event) -> bool {
+    note.kind == "system" && note.sender == crate::council::CONSILIUM
+        && note.via.is_none() && note.source_event.is_none() && note.trigger.is_some()
+        && note.text.ends_with(HANDOFF_RECORDED)
+}
+
+pub(crate) const HANDOFF_RECORDED: &str = "\n[Consilium check] Handoff decision recorded.";
+
+/// The sender's local system note is the only source for a linked recipient.
+/// Use the same lookup for live delivery and retransmission after restart.
+pub(crate) fn handoff_receipt(answer: &Event, events: &[Event]) -> Option<Vec<String>> {
+    events.iter().rev().find(|note| is_handoff_receipt(note) && note.conversation == answer.conversation
+        && note.trigger.as_deref() == Some(answer.id.as_str()) && note.seq > answer.seq)
+        .map(|note| note.to.clone())
+}
+
+pub(crate) fn linked_mentions(event: &Event) -> Vec<String> {
+    mentioned_on(&event.text, &here(), &event.to)
+}
+
+pub(crate) fn mentioned_on(text: &str, here: &str, recipients: &[String]) -> Vec<String> {
     if here.is_empty() {
         return vec![];
     }
-    dedup(mentions(text).into_iter().filter(|(_, c)| c.as_ref().is_some_and(|c| slug(c) == here)).map(|(id, _)| id))
+    let addressed = |body: &str| mentions(body).into_iter()
+        .filter(|(_, c)| c.as_ref().is_some_and(|c| slug(c) == here)).map(|(id, _)| id);
+    let mut ids = dedup(addressed(text));
+    if checked_proposal(text) {
+        if crate::peer_sync::truncated_chat(text) { return vec![]; }
+        for target in crate::tasks::handoff_targets(text) {
+            for deferred in addressed(&target) {
+                ids.retain(|id| id != &deferred);
+            }
+        }
+        // Older senders did not distinguish an offer from an accepted assignment.
+        // Never replay their local recipients as a confirmed linked handoff.
+        let [owner] = recipients else { return ids };
+        let Some(id) = owner.strip_suffix(format!("-{here}").as_str()) else { return ids };
+        if text.starts_with(HANDOFF_PROPOSAL) && agents::by_id(id).is_some() && !ids.iter().any(|other| other == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_checked_handoff_defers_aliases_but_preserves_independent_questions() {
+        let text = format!("{HANDOFF_PROPOSAL}@ChatGPT-host take this\nTASK: give #3 to @gpt-host\n@claude-host review it");
+        assert_eq!(mentioned_on(&text, "host", &[]), ["claude"]);
+        assert_eq!(mentioned_on(&text, "host", &["gpt-host".into()]), ["claude", "gpt"]);
+        assert!(mentioned_on(&text, "another", &["gpt-host".into()]).is_empty());
+        assert!(checked_remote_owner("TASK: hand #3 to @unknownmodel-host", "unknownmodel-host"));
+        assert!(!checked_remote_owner("TASK: hand #3 to @all-host", "all-host"));
+        assert!(!checked_remote_owner("TASK: hand #3 to @gpt-host extra", "gpt-host extra"));
+        assert!(!checked_remote_owner("TASK: hand #3 to @gpt-host", "claude-host"));
+    }
 
     #[test]
     fn scene_guidance_is_given_only_while_aurelia_is_running() {

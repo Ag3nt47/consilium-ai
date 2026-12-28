@@ -59,6 +59,22 @@ const RECENT: usize = 4096;
 const MAX_PER_MINUTE: usize = 40;
 /// Longest message text accepted from another computer, in characters.
 const MAX_TEXT: usize = 64_000;
+// Older peers dispatch ordinary messages by scanning their text. They must
+// ignore a live proposal rather than interpreting every suggested owner as a request.
+const CHECKED_HANDOFF: &str = "checked_handoff";
+
+fn chat_targets(event: &Event, receipt: impl FnOnce() -> Option<Vec<String>>) -> Option<(String, Vec<String>)> {
+    if event.sender != "human" && event.text.starts_with(crate::prompt::HANDOFF_PROPOSAL) {
+        Some((CHECKED_HANDOFF.into(), receipt()?))
+    } else {
+        Some((event.kind.clone(), event.to.clone()))
+    }
+}
+
+pub(crate) fn truncated_chat(text: &str) -> bool {
+    text.chars().nth(MAX_TEXT).is_some()
+}
+
 const MINUTE_MS: u64 = 60_000;
 /// Most earlier messages sent when a conversation is first shared with linked computers.
 const HISTORY_LIMIT: usize = 200;
@@ -601,9 +617,20 @@ struct Earlier {
     routing: ChatRouting,
 }
 
+fn contribution_payload(mut shared: Shared) -> Result<Value, serde_json::Error> {
+    if shared.kind == CHECKED_HANDOFF {
+        shared.routing.handoff_owner = shared.owner.take();
+    }
+    serde_json::to_value(shared)
+}
+
 /// Optional provenance travels separately from the visible message and its chat identity.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ChatRouting {
+    /// Older conversation owners mark unknown contributions filed, even when
+    /// skipped. Keep this route out of their ordinary contribution handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -637,7 +664,7 @@ impl ChatRouting {
         let signal_group = if event.sender == "human" && event.via.as_deref() == Some("Signal") {
             event.signal_group.clone().filter(|group| valid_signal_group(group))
         } else { None };
-        Self { trigger, signal_group }
+        Self { trigger, signal_group, handoff_owner: None }
     }
 
     fn trigger_in(&self, me: &str, resolve: impl FnOnce(&str) -> Option<String>) -> Option<String> {
@@ -855,7 +882,8 @@ impl Sync {
     fn notify(&self, conversation: &str, e: &Event) {
         if let Some(wake) = self.wake.get() {
             let human = e.sender == "human";
-            let addressed = !human && !crate::prompt::mentioned_here(&e.text).is_empty();
+            let addressed = !human && !crate::prompt::linked_mentions(e).is_empty();
+            if !human && !addressed && crate::prompt::checked_proposal(&e.text) { return; }
             wake(conversation, e, &|| human || if addressed { self.may_address(conversation) } else { self.may_react(conversation) });
         }
     }
@@ -3243,6 +3271,11 @@ impl Sync {
         if origin.is_some() && ((e.sender == "human" && e.via.is_some()) || !known_sender(&e.sender)) {
             return None;
         }
+        // The window watcher can see the answer before its board write. Do
+        // not spend the send-once slot until the decision is durable.
+        let (kind, to) = chat_targets(e, || {
+            crate::prompt::handoff_receipt(e, &self.store.load(&e.conversation).ok()?)
+        })?;
         if !self.first_time(&e.id) {
             return None;
         }
@@ -3262,13 +3295,13 @@ impl Sync {
                 // Its copy coming back from the owner is already shown here.
                 self.sent.lock().unwrap().push((e.conversation.clone(), e.text.trim().to_string()));
             }
-            return serde_json::to_value(Shared {
+            return contribution_payload(Shared {
                 conversation,
                 title: String::new(),
                 id: e.id.clone(),
                 sender: e.sender.clone(),
-                kind: e.kind.clone(),
-                to: e.to.clone(),
+                kind,
+                to,
                 text: e.text.clone(),
                 via: None,
                 routing,
@@ -3289,8 +3322,8 @@ impl Sync {
             title,
             id: e.id.clone(),
             sender: e.sender.clone(),
-            kind: e.kind.clone(),
-            to: e.to.clone(),
+            kind,
+            to,
             text: e.text.clone(),
             via: e.via.clone(),
             routing,
@@ -3514,7 +3547,7 @@ impl Sync {
             if let Err(error) = &result { eprintln!("peer chat reconciliation: {error}"); }
             return if transport_failed { Ok(None) } else { result };
         }
-        let shared: Shared = match serde_json::from_value(packet.payload.clone()) {
+        let mut shared: Shared = match serde_json::from_value(packet.payload.clone()) {
             Ok(shared) => shared,
             Err(error) if matches!(packet.payload.get("kind").and_then(Value::as_str), Some(WORKSPACE_CHUNK_KIND | WORKSPACE_OPEN_KIND)) => {
                 eprintln!("peer workspace delivery rejected: {error}");
@@ -3522,6 +3555,15 @@ impl Sync {
             }
             Err(error) => return Err(error.to_string()),
         };
+        if shared.kind == CHECKED_HANDOFF {
+            if shared.sender == "human" || shared.owner.is_some() || !shared.text.starts_with(crate::prompt::HANDOFF_PROPOSAL) {
+                return Ok(None);
+            }
+            shared.owner = shared.routing.handoff_owner.take();
+            shared.kind = "message".into();
+        } else if shared.kind == "message" && shared.sender != "human" && shared.text.starts_with(crate::prompt::HANDOFF_PROPOSAL) {
+            shared.to.clear();
+        }
         if shared.kind == AUTO_APPROVAL_KIND {
             return self.take_auto_approval(packet, shared, computer);
         }
@@ -3978,7 +4020,7 @@ fn shown_via(sender: &str, via: &Option<String>, computer: &str) -> Option<Strin
 
 /// `text`, cut to `MAX_TEXT` characters with a note if it was longer.
 fn capped(text: String) -> String {
-    if text.chars().count() <= MAX_TEXT {
+    if !truncated_chat(&text) {
         return text;
     }
     let mut t: String = text.chars().take(MAX_TEXT).collect();
@@ -6506,7 +6548,7 @@ mod tests {
         assert_eq!(filed.trigger.as_deref(), Some(prompt.id.as_str()));
         assert!(filed.signal_group.is_none(), "answers inherit the origin only through their trigger");
 
-        let unverified = ChatRouting { trigger: None, signal_group: Some("fixture-agent-group".into()) };
+        let unverified = ChatRouting { signal_group: Some("fixture-agent-group".into()), ..Default::default() };
         assert!(unverified.signal_group_in("human", Some("Signal"), "ev:owner-node/source", "another-node").is_none());
         assert!(unverified.signal_group_in("human", None, "ev:owner-node/source", "owner-node").is_none());
         let _ = std::fs::remove_dir_all(root);
@@ -7413,6 +7455,44 @@ mod tests {
         let texts: Vec<String> = b.store.load(&mirror).unwrap().into_iter().map(|e| e.text).collect();
         assert_eq!(texts, vec!["first", "second"], "each message once");
         assert!(b.catch_up(&["node-a".to_string()]).is_empty(), "copies aren't sent back");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linked_checked_handoff_replay_wakes_once_only_after_confirmation() {
+        crate::prompt::set_here("Windows PC");
+        let root = std::env::temp_dir().join(format!("peer-checked-handoff-{}", uuid::Uuid::new_v4()));
+        let (a_dir, b_dir) = (root.join("a"), root.join("b"));
+        let a = Sync::new(Arc::new(Store::new(a_dir.join("c")).unwrap()), &a_dir);
+        let b = Sync::new(Arc::new(Store::new(b_dir.join("c")).unwrap()), &b_dir);
+        let wakes = record_wakes(&b);
+        let c = a.store.create("Handoff").unwrap().id;
+        let human = a.store.append(&c, "human", "message", vec![], "check work").unwrap();
+        b.file(&packet("node-a", "start", a.outgoing(&human).unwrap()), "MacBook").unwrap().unwrap();
+        wakes.lock().unwrap().clear();
+        let text = format!("{}TASK: hand #2 to @ChatGPT-windows-pc\n@gpt-windows-pc take it", crate::prompt::HANDOFF_PROPOSAL);
+        let proposal = a.store.append(&c, "claude", "message", vec![], &text).unwrap();
+        assert!(a.outgoing(&proposal).is_none(), "the watcher must wait for the board decision");
+        a.store.append_handoff_note(&proposal, "Tasks: held", vec![], None).unwrap();
+        let pending = a.outgoing(&proposal).unwrap();
+        assert_eq!(pending["kind"], CHECKED_HANDOFF);
+        let proposed = packet("node-a", "offer", pending);
+        let stored = b.file(&proposed, "MacBook").unwrap().unwrap();
+        assert_eq!(stored.text, text);
+        assert!(b.file(&proposed, "MacBook").unwrap().is_none());
+        assert!(wakes.lock().unwrap().is_empty());
+        let cut = capped(format!("{}@gpt-windows-pc {}\nTASK: hand #2 to @gpt-windows-pc", crate::prompt::HANDOFF_PROPOSAL, "x".repeat(MAX_TEXT)));
+        assert!(crate::prompt::mentioned_here(&cut).is_empty());
+        let confirmation = a.store.append(&c, "claude", "message", vec![], &text).unwrap();
+        assert!(a.outgoing(&confirmation).is_none());
+        a.store.append_handoff_note(&confirmation, "Tasks: assigned", vec![], Some("gpt-windows-pc".into())).unwrap();
+        let payload = a.outgoing(&confirmation).unwrap();
+        assert_eq!(payload["kind"], CHECKED_HANDOFF);
+        let confirmed = packet("node-a", "confirmed", payload);
+        let received = b.file(&confirmed, "MacBook").unwrap().unwrap();
+        assert_eq!(crate::prompt::linked_mentions(&received), ["gpt"]);
+        assert!(b.file(&confirmed, "MacBook").unwrap().is_none());
+        assert_eq!(*wakes.lock().unwrap(), [(stored.conversation, "claude".to_string(), true)]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

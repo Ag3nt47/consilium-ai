@@ -942,11 +942,15 @@ impl Engine {
         let addressed: Vec<String> = if event.sender == "human" {
             vec![]
         } else {
-            prompt::mentioned_here(&event.text)
+            prompt::linked_mentions(event)
                 .into_iter()
                 .filter(|m| members.contains(m) && !crate::switched::is_off(self.store.dir(), id, m))
                 .collect()
         };
+        // A held handoff is not a passive invitation to pick up arbitrary board work.
+        if addressed.is_empty() && event.sender != "human" && prompt::checked_proposal(&event.text) {
+            return;
+        }
         if !addressed.is_empty() {
             let _ = crate::waiting::clear_agents(self.store.dir(), id, &addressed);
         }
@@ -7997,6 +8001,36 @@ mod tests {
         assert_eq!(note.to, vec!["gpt"]);
         assert!(events.iter().any(|e| e.sender == "gpt" && e.kind == "message"));
         assert!(!events.iter().any(|e| e.sender == "claude" && e.kind == "message"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn linked_checked_handoff_keeps_waits_until_confirmation_and_allows_other_questions() {
+        prompt::set_here("Windows PC");
+        let (app, term, dir) = pair(1);
+        let conv = app.store.create("linked checked handoff").unwrap().id;
+        let root = app.store.dir();
+        save_board(&app, &conv, "claude", crate::tasks::Status::Doing);
+        crate::waiting::set_ci(root, &conv, "gpt", "abc1234").unwrap();
+        let deliver = |text: &str, to: Vec<String>| {
+            let event = app.store.append_imported(&conv, "peerlocal", "message", to, text, Some("MacBook".into()), None).unwrap();
+            app.from_linked(&conv, &event, &|| true);
+        };
+        let pending = format!("{}TASK: give #2 to @ChatGPT-windows-pc\n@gpt-windows-pc please take it", prompt::HANDOFF_PROPOSAL);
+        deliver(&pending, vec![]);
+        deliver(&pending, vec!["gpt-other-host".into()]);
+        deliver(&format!("{}\nTASK: hand #2 to @ChatGPT-windows-pc", crate::work_check::failed_note("cargo test", "error")), vec![]);
+        assert!(app.store.is_waiting(&conv, "gpt"));
+        assert!(!app.busy(&conv), "a rejected proposal cannot start a passive turn");
+        deliver(&format!("{pending}\n@claude-windows-pc check the log"), vec![]);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(app.store.is_waiting(&conv, "gpt"));
+        deliver(&pending, vec!["gpt-windows-pc".into()]);
+        until_idle(&[&app, &term], &conv).await;
+        assert!(!app.store.is_waiting(&conv, "gpt"));
+        let replies: Vec<_> = app.store.load(&conv).unwrap().into_iter()
+            .filter(|e| e.kind == "message" && e.via.is_none()).map(|e| e.sender).collect();
+        assert_eq!(replies, ["claude", "gpt"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
