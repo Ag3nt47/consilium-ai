@@ -471,6 +471,50 @@ impl Engine {
         self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback, request_key, &peers)
     }
 
+    /// Reserve an idle, locally owned conversation before posting. A regular send may join
+    /// another turn or wake a standby AI, neither of which honours the selected runner.
+    pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return Err("Give the harness a task to run.".into());
+        }
+        if crate::peer_sync::is_mirror(id) {
+            return Err("Run this harness on the computer that owns the conversation.".into());
+        }
+        self.store.meta(id)?;
+        let busy = "Wait for the current Council turn to finish before running a harness.";
+        // Stop can leave its late-message cursor in the journal after releasing the worker.
+        // Retire it through normal recovery, so we never absorb unrelated work into this run.
+        if let Some(saved) = self.journal.pending_checked(id).map_err(|e| e.to_string())? {
+            if !saved.stopped || !self.try_stopped_late_scan(id, &saved.turn, None)? {
+                return Err(busy.into());
+            }
+        }
+        let lock = self.store.try_turn_lock(id).ok_or(busy)?;
+        if !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), id, agent)
+            || !ranked_provider_ready(&self.bench, agent, store::now_ms()) || !self.is_available(agent)
+        {
+            return Err("The selected AI is unavailable in this conversation. Choose an available Council AI.".into());
+        }
+        let peers = crate::link_handle().map(|link| link.enabled_peer_names()).unwrap_or_default();
+        let text = prompt::harness_message(agent, prompt, &peers);
+        let targets = vec![agent.to_owned()];
+        crate::link::note_local_activity();
+        crate::held::let_go(self.store.dir(), id)?;
+        let event = {
+            let mut mine = self.mine.lock().unwrap();
+            let event = self.store.append_with_attachments(id, targets.clone(), &text, vec![])?;
+            mine.insert(event.id.clone());
+            event
+        };
+        let _ = crate::waiting::clear_agents(self.store.dir(), id, &targets);
+        self.ui.event(&event);
+        let mut pending = Pending::for_event(id, targets, 1, &event);
+        pending.harness_agent = Some(agent.to_owned());
+        self.begin(&mut self.running.lock().unwrap(), pending, Arc::new(lock), event.seq)?;
+        Ok(event)
+    }
+
     pub fn send_via(
         self: &Arc<Self>,
         id: &str,
@@ -1195,7 +1239,8 @@ impl Engine {
             conversation: pending.conversation.clone(),
             targets: pending.targets.clone(),
             rounds: pending.rounds,
-            members: self.config.get().members,
+            // Stand-ins, failure alarms and AI mentions all draw from this turn's members.
+            members: pending.harness_agent.as_ref().map_or_else(|| self.config.get().members, |id| vec![id.clone()]),
         };
         let token = CancellationToken::new();
         let council = Council::new_with_allowance(
@@ -2987,6 +3032,7 @@ struct RealHost {
     agent_slot_limit: usize,
     cloud_review_turn: bool,
     review_dispatch: bool,
+    harness_turn: bool,
 }
 
 /// What asks `agent` in a trial with a real model (`local_trial_tests`).
@@ -3014,6 +3060,7 @@ impl RealHost {
             cloud_review_turn: pending.dispatch_start.is_some_and(|seq| engine.store.load(&pending.conversation)
                 .is_ok_and(|events| crate::cloud_review::invitation_starts_turn(&events, seq))),
             review_dispatch: false,
+            harness_turn: pending.harness_agent.is_some(),
         }
     }
 
@@ -3264,7 +3311,7 @@ impl council::Host for RealHost {
         let local = agents::is_local(agent);
         let notes = workspace.as_deref().and_then(|w| memory::project_notes(std::path::Path::new(w), local));
         let shared = if local { self.memory.for_prompt_within(LOCAL_MEMORY_CHARS) } else { self.memory.for_prompt() };
-        let members = settings.members.clone();
+        let members = if self.harness_turn { vec![agent.id.to_owned()] } else { settings.members.clone() };
         let prompt_access = agents::prompt_access(agents::effective_kind(agent), access);
         let conversation_files = self.store.files_dir(conv);
         let mut files = crate::attach::files_for(&events, &conversation_files);
@@ -3295,7 +3342,7 @@ impl council::Host for RealHost {
         // What a hand-over is logged with, when the person turned the log on.
         let handover_request = focus.as_ref().filter(|_| settings.handover_log).map(|focus| focus.task.clone());
         let handover_model = crate::customai::entry(agent.id).map(|entry| entry.model).filter(|model| !model.is_empty());
-        let council_members = focused.then(|| members.clone());
+        let council_members = (focused && !self.harness_turn).then(|| members.clone());
         // Which features a cloud AI is told about in full (see `guides`).
         let guides = if local || !settings.guides_on_demand {
             crate::guides::Guides::all()
@@ -3346,7 +3393,7 @@ impl council::Host for RealHost {
         // about specialists, memory entries and voices only where its request is about them.
         let short = focus.as_ref().filter(|_| focused).map(|focus| focus.topic());
         let mentions = |words: &[&str]| short.as_deref().is_none_or(|topic| words.iter().any(|word| topic.contains(word)));
-        if workspace.is_some() && specialist_generation.is_some() && !reviewing && mentions(&["specialist"]) {
+        if workspace.is_some() && specialist_generation.is_some() && !reviewing && !self.harness_turn && mentions(&["specialist"]) {
             live.push_str(crate::agent_roster::DELEGATION_PROMPT);
         }
         let memory_query = events.iter().rev().find(|e| e.sender == "human" && e.kind == "message")
@@ -3914,7 +3961,7 @@ checking what it would remove (list the folder first), so everything else still 
             // slot first so a machine with capacity for one provider cannot deadlock itself.
             let mut reply = reply;
             if let Ok(ref mut answer) = reply {
-                if !reviewing && answer.text.contains("SPECIALIST:") {
+                if !reviewing && !workload_host.harness_turn && answer.text.contains("SPECIALIST:") {
                     let specialist_runtime = crate::agent_roster::Runtime {
                         data: workload_host.data.clone(), store: workload_host.store.clone(), config: workload_host.config.clone(),
                         bench: workload_host.bench.clone(), memory: workload_host.memory.clone(), ui: workload_host.ui.clone(),
@@ -5598,6 +5645,83 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "the turn never ended");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn council_harness_rejects_busy_and_unavailable_runs_without_posting() {
+        let (app, other, dir) = pair(1);
+        let conv = app.store.create("Harness checks").unwrap().id;
+        let run = |agent: &str| app.run_council_harness(&conv, agent, "Review this file");
+        assert!(app.run_council_harness(&conv, "gpt", "   ").is_err());
+        assert!(run("gemini").is_err(), "a non-member cannot run a harness");
+        let lock = other.store.try_turn_lock(&conv).unwrap();
+        assert!(run("gpt").is_err(), "do not join the other process's turn");
+        drop(lock);
+        crate::switched::set(app.store.dir(), &conv, "claude", false).unwrap();
+        assert!(run("claude").is_err());
+        app.bench.bench("gpt", store::now_ms() + 60_000, true);
+        assert!(run("gpt").is_err());
+        assert!(app.store.load(&conv).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_addresses_only_the_chosen_runner_even_with_quoted_handles() {
+        let (app, other, dir) = pair(1);
+        let conv = app.store.create("Harness routing").unwrap().id;
+        let mut stopped = Pending::new(&conv, vec!["gpt".into()], 1);
+        stopped.stopped = true;
+        app.journal.begin(stopped);
+        crate::held::hold(app.store.dir(), &conv, false).unwrap();
+        let literals = "@org/pkg, @react-three/fiber, @tauri-apps/api and person@gpt.test."; // consilium-allow-secret-scan (reserved test domain with AI handle)
+        let event = app.run_council_harness(&conv, "claude",
+            &format!("Review @gpt, @all, @everyone-peer, @unknown-peer, {literals}")).unwrap();
+        assert_eq!(event.to, ["claude"]);
+        assert!(event.text.starts_with("@claude Review "));
+        assert!(event.text.ends_with(literals));
+        assert_eq!(prompt::harness_message("gpt", "@other-laptop/run", &[("remote".into(), "Laptop".into())]),
+            "@gpt ＠other-laptop/run");
+        assert_eq!(prompt::mentioned_agents(&event.text), ["claude"]);
+        assert_eq!(prompt::linked_human_mentions(&event.text, &event.to, "peer"), Some(vec![]));
+        until_idle(&[&app, &other], &conv).await;
+        let events = app.store.load(&conv).unwrap();
+        let senders: Vec<_> = events.iter().filter(|e| e.kind == "message").map(|e| e.sender.as_str()).collect();
+        assert_eq!(senders, ["human", "claude"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_restart_keeps_the_runner_and_never_substitutes_a_peer_on_failure() {
+        #[derive(Default)]
+        struct Failing(Mutex<Vec<String>>);
+        impl council::Host for Failing {
+            fn ask(&self, agent: &'static Agent, _: u32, _: u32, _: Vec<Event>, _: CancellationToken) -> council::Reply {
+                self.0.lock().unwrap().push(agent.id.into());
+                Box::pin(async { Err("fixture failed".into()) })
+            }
+            fn event(&self, _: &Event) {}
+            fn thinking(&self, _: Vec<String>, _: u32) {}
+            fn installed(&self, _: &'static Agent) -> bool { true }
+            fn remember(&self, _: &'static Agent, _: &str) -> Option<String> { None }
+        }
+        let dir = std::env::temp_dir().join(format!("consilium-harness-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("council.json"), r#"{"members":["gpt","claude"]}"#).unwrap();
+        let host = Arc::new(Failing::default());
+        let open = |spawn: Box<Spawn>| {
+            let host = host.clone();
+            Arc::new(Engine::open(&dir, Arc::new(Quiet), spawn).unwrap().with_host(Box::new(move |_, _| host.clone())))
+        };
+        let first = open(Box::new(drop));
+        let conv = first.store.create("Harness restart").unwrap().id;
+        first.run_council_harness(&conv, "gpt", "Check the save flow").unwrap();
+        drop(first); // The request was persisted but the worker never ran.
+        let resumed = open(Box::new(|task| { tokio::spawn(task); }));
+        resumed.resume_interrupted(Some(&conv));
+        until_idle(&[&resumed], &conv).await;
+        assert_eq!(*host.0.lock().unwrap(), ["gpt"]);
+        assert!(resumed.store.load(&conv).unwrap().iter().any(|e| e.sender == "gpt" && e.kind == "error"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     struct GateEcho {

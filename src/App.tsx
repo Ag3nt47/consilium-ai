@@ -76,6 +76,9 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
+import { HARNESS_KEY, assignPilot, readHarnesses, type Harness } from "./council-harnesses";
+import { HarnessIcon } from "./HarnessIcon";
+import "./council-harnesses.css";
 import { LocalAiPreferences, orderLocalAis } from "./LocalAiPreferences";
 import { LocalWorkLogSwitch } from "./LocalWorkLogSwitch";
 import "./mission.css";
@@ -184,6 +187,7 @@ const OfflineSkills = lazy(() => import("./OfflineSkills"));
 const EnvironmentAudit = lazy(() => import("./EnvironmentAudit"));
 const NetworkDisplays = lazy(() => import("./NetworkDisplays"));
 const AppHarness = lazy(() => import("./AppHarness"));
+const CouncilHarnesses = lazy(() => import("./CouncilHarnesses"));
 const McpServers = lazy(() => import("./McpServers"));
 const ModulesPanel = lazy(() => import("./ModulesPanel"));
 const AgentRoster = lazy(() => import("./AgentRoster"));
@@ -1630,8 +1634,9 @@ function resetTime(ts: number): string {
 }
 
 /** Hovering the card previews its settings. Activating the member name opens them for interaction. */
-function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
-  agent: AgentInfo;
+function CouncilControlTree({ name, label, card, children, onClose, pickerOpen }: {
+  name: string;
+  label?: React.ReactNode;
   card: React.RefObject<HTMLDivElement | null>;
   children: React.ReactNode;
   onClose?: () => void;
@@ -1742,7 +1747,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
         ref={trigger}
         type="button"
         className="council-name-trigger"
-        aria-label={`${agent.name} settings`}
+        aria-label={`${name} settings`}
         aria-expanded={!!mode}
         aria-controls={position ? panelId : undefined}
         onClick={() => {
@@ -1754,7 +1759,7 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
           }
         }}
       >
-        {agent.name}
+        {label ?? name}
       </button>
       {mode && position && createPortal(
         <div
@@ -1766,8 +1771,8 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
           onPointerLeave={leave}
           onPointerDown={() => { if (mode === "hover") setMode("active"); }}
         >
-          <div id={panelId} className="council-control-panel folder-panel" role="group" aria-label={`${agent.name} settings`}>
-            <div className="folder-panel-head"><CardWriting text={`${agent.name} settings`} enabled={document.documentElement.dataset.effects !== "off"} delay={150} /></div>
+          <div id={panelId} className="council-control-panel folder-panel" role="group" aria-label={`${name} settings`}>
+            <div className="folder-panel-head"><CardWriting text={`${name} settings`} enabled={document.documentElement.dataset.effects !== "off"} delay={150} /></div>
             <div className="council-control-list">{children}</div>
           </div>
         </div>,
@@ -1775,6 +1780,46 @@ function CouncilControlTree({ agent, card, children, onClose, pickerOpen }: {
       )}
     </>
   );
+}
+
+/** Harness rows share the Council's hover, keyboard, touch and flyout placement behavior. */
+function HarnessRow({ harness, agents, open }: {
+  harness: Harness;
+  agents: AgentInfo[];
+  open: (agent?: string) => void;
+}) {
+  const card = useRef<HTMLDivElement>(null);
+  const runner = agents.find((a) => a.id === harness.agent);
+  const groups = councilGroups(agents);
+  return <div ref={card} role="listitem" className="harness-row-trigger">
+    <CouncilControlTree name={harness.name} card={card} label={<>
+      <HarnessIcon id={harness.id} />
+      <span className="council-control-text">
+        <b>{harness.name}</b>
+        <small>{runner ? `${runner.local_model ? "Local" : "Cloud"} · ${runner.name}`
+          : harness.agent ? "AI unavailable" : "Choose Pilot AI"}</small>
+      </span>
+      <span className="council-control-caret" aria-hidden="true">›</span>
+    </>}>
+      <button type="button" className="council-control-action" onClick={() => open()}>
+        <span className="council-control-icon update" aria-hidden="true">▶</span>
+        <span className="council-control-text"><b>{harness.kind === "reference" ? "Manage harness…" : "Run or manage…"}</b>
+          <small>{runner?.name ?? "No ready pilot assigned"}</small></span>
+      </button>
+      <div className="harness-pilot-heading">Choose Pilot AI</div>
+      {!agents.length && <small className="harness-no-ai">No Council AIs are ready in this chat.</small>}
+      {[groups.cloud, groups.local].map((group, index) => group.length > 0 && (
+        <div key={index} role="group" aria-label={index ? "Local AIs" : "Cloud AIs"}>
+          <div className="harness-group-label">{index ? "Local AIs" : "Cloud AIs"}</div>
+          {group.map((a) => <button type="button" key={a.id} className="council-control-action"
+            aria-pressed={a.id === harness.agent} onClick={() => open(a.id)}>
+            <span className="council-control-icon" aria-hidden="true">{a.id === harness.agent ? "✓" : a.name.slice(0, 1)}</span>
+            <span className="council-control-text"><b>{a.name}</b><small>{ACCESS_LEVELS.find((l) => l.id === a.access)?.name}</small></span>
+          </button>)}
+        </div>
+      ))}
+    </CouncilControlTree>
+  </div>;
 }
 
 function AgentDot({
@@ -1866,7 +1911,7 @@ function AgentDot({
             <span className="visually-hidden">{localPriority.favorite ? "Favorite. " : ""}Backup position {localPriority.position}. </span>
           </span>
         )}
-        {controls ? <CouncilControlTree agent={agent} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
+        {controls ? <CouncilControlTree name={agent.name} card={card} onClose={onControlsClose} pickerOpen={pickerOpen}>{controls}</CouncilControlTree> : agent.name}
         {exhausted && (
           <em className="agent-exhausted-tag" title="This AI has used all of its plan allowance. It sits out until its limit resets.">
             Exhausted
@@ -2750,6 +2795,25 @@ export default function App() {
   const localAiPreferencesRevision = useRef(0);
   const [showModules, setShowModules] = useState(false);
   const [showAgentRoster, setShowAgentRoster] = useState(false);
+  const [harnesses, setHarnesses] = useState(readHarnesses);
+  const harnessRows = useRef<HTMLDivElement>(null);
+  const previousHarnessCount = useRef(harnesses.length);
+  useLayoutEffect(() => {
+    const rows = harnessRows.current;
+    if (rows && harnesses.length > previousHarnessCount.current) rows.scrollTop = rows.scrollHeight;
+    previousHarnessCount.current = harnesses.length;
+  }, [harnesses.length]);
+  const [harnessPanel, setHarnessPanel] = useState<string | null>(null);
+  const [harnessSaveError, setHarnessSaveError] = useState("");
+  function saveHarnesses(next: Harness[]) {
+    setHarnesses(next);
+    try {
+      localStorage.setItem(HARNESS_KEY, JSON.stringify(next));
+      setHarnessSaveError("");
+    } catch {
+      setHarnessSaveError("Couldn’t save changes on this computer. They will last until this window reloads.");
+    }
+  }
   const [showFeatureRequest, setShowFeatureRequest] = useState(false);
   const [featureName, setFeatureName] = useState("");
   const [featureDescription, setFeatureDescription] = useState("");
@@ -2757,7 +2821,7 @@ export default function App() {
   const [featureRequestBusy, setFeatureRequestBusy] = useState(false);
   const featureRequestTrigger = useRef<HTMLButtonElement>(null);
   const [quickSummonAvailable, setQuickSummonAvailable] = useState(false);
-  const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | null>(!IN_APP && demoAddAi ? "ai" : null);
+  const [addPanel, setAddPanel] = useState<"choose" | "ai" | "device" | "harness" | null>(!IN_APP && demoAddAi ? "ai" : null);
   const addTrigger = useRef<HTMLButtonElement>(null);
   const focusAddHeading = useCallback((heading: HTMLHeadingElement | null) => {
     heading?.focus({ preventScroll: true });
@@ -4469,6 +4533,18 @@ export default function App() {
     }
   }
 
+  async function launchHarness(agent: string, prompt: string) {
+    if (!current || current !== currentRef.current || busy) throw new Error("Open an idle conversation first.");
+    ownSendRef.current = true;
+    try {
+      const message = await api.runCouncilHarness(current, agent, prompt);
+      showSentMessage(message);
+    } catch (error) {
+      ownSendRef.current = false;
+      throw error;
+    }
+  }
+
   // Ask every council member, even ones not selected in the composer. During an active turn this
   // joins the work without interrupting it; while idle it starts one short parallel status turn.
   async function requestStatus() {
@@ -5763,6 +5839,11 @@ export default function App() {
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
   const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
+  const harnessAgents = councilList.ordered.filter(readyInChat);
+  const pilots = {
+    agents: harnessAgents, saved: harnesses, error: harnessSaveError,
+    assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
+  };
   const councilFocusId = councilFocus(councilList.ordered.map((a) => ({
     id: a.id,
     working: busy && (turn?.agents?.includes(a.id) ?? (turn?.agent === a.id)),
@@ -6136,7 +6217,7 @@ export default function App() {
           <ArchivedLocals items={councilList.archived} divider={!councilList.local.length} recover={storage.recover} />
           </div>
           <RedTeamSection agents={councilList.redTeam} archives={councilList.archived} recover={storage.recover} move={storage.move}
-            available={councilList.ordered.filter(readyInChat)}
+            pilots={pilots}
             conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} memoryMb={pressure?.total_memory_mb} />
           {linkedCouncil.length > 0 && <div className="linked-council" aria-label="Linked council controls">
             <div className="section-label">Linked council</div>
@@ -6160,6 +6241,21 @@ export default function App() {
               </div>;
             })}
           </div>}
+          {harnesses.length > 0 && <section className="harness-list" aria-label="Council harnesses">
+            <div className="council-divider">
+              <span className="council-divider-label">Harnesses</span>
+              <span className="council-divider-status">{harnesses.length}</span>
+              <span className="council-divider-actions">
+                <button type="button" className="link" aria-haspopup="dialog" onClick={() => setHarnessPanel("")}>＋ Add</button>
+              </span>
+            </div>
+            <div ref={harnessRows} className="harness-rows" role="list" aria-label="Saved harnesses">
+              {harnesses.map((h) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} open={(agent) => {
+                if (agent && h.agent !== agent) pilots.assign(h, agent);
+                setHarnessPanel(h.id);
+              }} />)}
+            </div>
+          </section>}
           <div className="council-links">
           {council && (
             <button
@@ -6176,6 +6272,8 @@ export default function App() {
           <button type="button" className="link" aria-haspopup="dialog" onClick={() => setShowAgentRoster(true)}>
             Agent Roster
           </button>
+          {!harnesses.length && <button type="button" className="link" aria-haspopup="dialog"
+            title="Add a harness to the Council" onClick={() => setHarnessPanel("")}>Harnesses</button>}
           </div>
         </div>
         <div className="sidebar-foot">
@@ -6185,7 +6283,7 @@ export default function App() {
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
         )}
         <div className="sidebar-actions">
-          <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI or device">
+          <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI, device or harness">
             Add
           </button>
           <button
@@ -6847,6 +6945,15 @@ export default function App() {
           <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)} />
         </Suspense>
       )}
+      {(addPanel === "harness" || harnessPanel !== null) && (
+        <Suspense fallback={null}>
+          <CouncilHarnesses pilots={pilots} save={saveHarnesses}
+            initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
+            launch={launchHarness}
+            back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
+            close={addPanel === "harness" ? closeAddPanel : () => setHarnessPanel(null)} />
+        </Suspense>
+      )}
       {showAgentRoster && (
         <Suspense fallback={null}>
           <AgentRoster conversation={current} workspace={projectWorkspaceRoot} agents={members} close={() => setShowAgentRoster(false)} />
@@ -7378,7 +7485,7 @@ export default function App() {
               <EnvironmentAudit key={current ?? ""} conversation={current ?? undefined} />
               <McpServers />
               <NetworkDisplays />
-              <AppHarness />
+              <AppHarness pilots={pilots} />
             </Suspense>
             <ToolsSettings
               ais={members.map((a) => ({ id: a.id, name: a.name }))}
@@ -7583,6 +7690,10 @@ export default function App() {
             <button className="btn ghost add-choice" onClick={() => setAddPanel("device")}>
               <span aria-hidden="true">💻</span> Connect a device
               <small>Pair a Windows or Mac computer and test the connection.</small>
+            </button>
+            <button className="btn ghost add-choice" onClick={() => setAddPanel("harness")}>
+              <span aria-hidden="true">🧰</span> Add New Harnesses
+              <small>Add a workflow or app to the Council and choose a cloud or local AI to run it.</small>
             </button>
             <div className="row end"><button className="btn ghost" onClick={closeAddPanel}>Cancel</button></div>
           </div>

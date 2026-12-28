@@ -1,5 +1,34 @@
 # App harness
 
+## Run a harness from the Council
+
+Open **Add → Add New Harnesses**. Choose **Game Development** to implement and playtest a feature,
+**Code Analysis** to request a review without edits, or **Create custom harness** to save your own
+instructions. You can also select an app and choose **Add to Council**. **Choose Pilot AI** lets
+you assign a cloud or local Council member now or later.
+
+Every app under **Settings → Tools and terminal → App harness** has the same picker. Selecting
+a pilot there adds the harness to the Council or updates its existing row. You can save a pilot
+before installing an app. Use **Refresh apps** after installing software or adding an adapter.
+An app needs a detected installation and a command adapter to run. The four reference cards
+under **Red Team AI** can save a pilot and join the Council, but have no runnable adapters.
+
+Hover over the harness in **Council → Harnesses**, click the row or press Enter. Select an AI
+under **Choose Pilot AI** to open the task form. **Run or manage** keeps the previous assignment.
+Enter a task and select **Run harness**. Only that button submits work. The task and instructions
+appear in the shared chat. The regular message draft, attachments and AI selections stay in place.
+
+Start a run in an idle chat on the computer that owns it. The picker lists ready Council members
+that are on in that chat. If the selected AI becomes unavailable, choose another or turn it back on.
+App adapters require a project folder and at least **Edit project** access. Normal command approvals
+and access settings still apply. Without a project, the other workflows can use the text in the chat.
+
+Each computer remembers its own harnesses and chosen AIs. Use **Edit** to change custom instructions
+or **Remove** to take a harness off the Council. These actions leave past messages and installed
+apps intact.
+
+## How app adapters work
+
 The app harness lets the AIs in a conversation drive creative, engineering and game software on
 your computer, in the background wherever the app has a way to do that: Blender, ffmpeg, Godot, Unreal Engine, Unity,
 DaVinci Resolve, FreeCAD, OpenSCAD, ImageMagick, Inkscape, GIMP, MLT (Kdenlive and Shotcut

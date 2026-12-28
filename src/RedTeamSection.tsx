@@ -5,29 +5,15 @@ import { redTeamCard, redTeamCards, type ArchiveCard, type RedTeamCard } from ".
 import { hiveCapacity } from "./hive-fit.mjs";
 import { LocalPowerButton } from "./localpower";
 import { ArchiveActions, type Recovery } from "./ModelStorage";
+import { references } from "./council-harnesses";
+import { CatalogPilot, type PilotMenu } from "./PilotPicker";
 
 const modelCards = redTeamCards.filter((card) => card.kind !== "harness");
-const harnessCards = redTeamCards.filter((card) => card.kind === "harness");
-
-function AvailableAiPreview({ agents }: { agents: AgentInfo[] }) {
-  const [selection, setSelection] = useState("");
-  const selected = agents.find((agent) => agent.id === selection);
-  return <div className="red-team-preview">
-    <label>Available AIs
-      <select value={selected?.id ?? ""} disabled={!agents.length} onChange={(event) => setSelection(event.target.value)}>
-        <option value="">{agents.length ? "Choose an AI to preview" : "No AIs available"}</option>
-        {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-      </select>
-    </label>
-    {selected && <small role="status">{selected.local_model ? "Local" : "Cloud"} · {selected.model || selected.ollama_tag || selected.version || selected.company}</small>}
-    <small className="muted">Preview only. No harness is connected.</small>
-  </div>;
-}
 
 /** Catalogue entries never join the Council or start a server just by being displayed. */
-export function RedTeamSection({ agents, available, archives, recover, move, conversation, onChanged, onError, memoryMb }: {
+export function RedTeamSection({ agents, pilots, archives, recover, move, conversation, onChanged, onError, memoryMb }: {
   agents: AgentInfo[];
-  available: AgentInfo[];
+  pilots: PilotMenu;
   archives: ArchiveCard[];
   recover: Recovery;
   move: (model: string, after: () => void) => Promise<void>;
@@ -82,19 +68,20 @@ export function RedTeamSection({ agents, available, archives, recover, move, con
     <div id={listId} hidden={!open}>
       <div className="red-team-list">
         <ol aria-label="Harnesses">
-          {harnessCards.map((card) => (
+          {references.map((card, index) => (
             <li className="model-storage-card red-team-harness" key={card.id}>
               <strong className="red-team-name">
-                <span className="red-team-rank">{card.priority}.</span>
+                <span className="red-team-rank">{index + 1}.</span>
                 <span className="agent-favorite-star" aria-label="Starred priority" role="img" title="Starred priority">★</span>
                 {card.name}
               </strong>
               <small className="muted">Harness · Off</small>
-              <small>Needs another AI to run.</small>
+              <small>Reference only. No runnable adapter is connected.</small>
+              <CatalogPilot menu={pilots} harness={card} />
             </li>
           ))}
         </ol>
-        <AvailableAiPreview agents={available} />
+        {pilots.error && <small role="alert">{pilots.error}</small>}
         <ul aria-label="Red Team AI models">
           {modelCards.map((card) => {
             const member = agents.find((agent) => agent.red_team === card.id);

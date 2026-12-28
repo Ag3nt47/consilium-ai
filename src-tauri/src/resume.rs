@@ -103,6 +103,9 @@ pub struct Pending {
     /// A standby-card activation before normal task ownership/dispatch is recomputed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fallback_activation: Option<String>,
+    /// A harness is assigned to one AI. Keep that limit when rebuilding its Council on restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) harness_agent: Option<String>,
     /// Dispatches already admitted in this turn, including ones that have left the queue.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     recorded_dispatches: HashMap<String, HashSet<String>>,
@@ -117,6 +120,7 @@ impl Pending {
             dispatches: HashMap::new(),
             dispatch_start: None,
             fallback_activation: None,
+            harness_agent: None,
             recorded_dispatches: HashMap::new(),
         }
     }

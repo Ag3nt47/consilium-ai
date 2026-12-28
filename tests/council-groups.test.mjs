@@ -33,14 +33,16 @@ test("Red Team AI starts with four numbered stars and has exactly eleven other c
   }
 });
 
-test("the model preview lists only available Council members and leaves harnesses off", () => {
+test("every catalogue harness can save a pilot from the ready Council without starting an adapter", () => {
   const section = readFileSync(new URL("../src/RedTeamSection.tsx", import.meta.url), "utf8");
-  assert.match(app, /available=\{councilList\.ordered\.filter\(readyInChat\)\}/);
+  const picker = readFileSync(new URL("../src/PilotPicker.tsx", import.meta.url), "utf8");
+  assert.match(app, /harnessAgents = councilList\.ordered\.filter\(readyInChat\)/);
   assert.match(section, /Harness · Off/);
-  assert.match(section, /Needs another AI to run\./);
-  assert.match(section, /<AvailableAiPreview agents=\{available\}/);
-  assert.match(section, /No AIs available/);
-  assert.match(section, /Preview only\. No harness is connected\./);
+  assert.match(section, /references\.map\([\s\S]*<CatalogPilot menu=\{pilots\} harness=\{card\}/);
+  assert.match(section, /Reference only\. No runnable adapter is connected\./);
+  assert.doesNotMatch(section, /runCouncilHarness/);
+  assert.match(picker, /No AIs available/);
+  assert.match(picker, /Choose Pilot AI for/);
 });
 
 test("archived models keep a card, separate from the live list and ordinary power buttons", () => {

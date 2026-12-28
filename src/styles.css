@@ -6166,18 +6166,6 @@ button.attachment {
 .red-team .council-divider::after { background: #ef444469; }
 .red-team-list { padding: 3px 5px 6px; flex: 1 1 auto; min-height: 0; }
 .red-team-list > :is(ol, ul) { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; min-width: 0; }
-.red-team-preview { display: grid; gap: 4px; padding: 5px; font-size: 12px; overflow-wrap: anywhere; }
-.red-team-preview label { display: grid; gap: 4px; min-width: 0; font-weight: 600; }
-.red-team-preview select {
-  width: 100%;
-  min-width: 0;
-  padding: 5px;
-  color: var(--text);
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font: inherit;
-}
 .red-team-list .model-storage-card { border-color: #ef44444a; }
 .red-team-name { display: flex; align-items: baseline; gap: 5px; line-height: 1.3; min-width: 0; }
 .red-team-rank { color: var(--muted); font-variant-numeric: tabular-nums; }

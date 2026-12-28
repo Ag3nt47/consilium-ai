@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
+} from "../src/council-harnesses.ts";
+
+const [game, code] = PRESETS.map(presetHarness);
+const custom = { kind: "custom", id: "custom:check", name: "Level review", instructions: "Check transitions.", agent: "qwen" };
+const adapter = { id: "godot", name: "Godot", source: "built-in", found: "/test/bin/godot", command: "godot --headless" };
+const app = { ...appHarness(adapter), agent: "gpt" };
+const restore = (items) => readHarnesses(() => JSON.stringify(items));
+
+test("saved harnesses keep independent assignments without paths, commands or one-off tasks", () => {
+  const items = [{ ...game, agent: "claude" }, code, custom, app];
+  assert.deepEqual(restore(items.map((item) => ({ ...item, task: "private draft", command: "ignored" }))), items);
+  assert.deepEqual(app, { kind: "app", id: "app:built-in:godot", name: "Godot", agent: "gpt" });
+  assert.deepEqual(restore([{ ...game, name: "edited", instructions: "override" }]), [game]);
+});
+
+test("adding from any list and changing a pilot updates just that harness, including after a reload", () => {
+  const items = [game, code, custom, app, appHarness({ ...adapter, found: null, command: null, source: "own" }), ...references];
+  let saved = [];
+  for (const item of items) {
+    saved = assignPilot(saved, item, "");
+    saved = assignPilot(saved, item, "gpt");
+    saved = restore(saved);
+  }
+  assert.deepEqual(saved, items.map((item) => ({ ...item, agent: "gpt" })));
+  for (const item of items) {
+    const copy = restore(assignPilot(saved, item, "qwen"));
+    assert.deepEqual(copy, items.map((h) => ({ ...h, agent: h.id === item.id ? "qwen" : "gpt" })));
+    const cleared = restore(assignPilot(copy, item, ""));
+    assert.equal(cleared.find((h) => h.id === item.id).agent, "");
+    assert.equal(cleared.length, items.length);
+  }
+});
+
+test("reference cards accept pilots but cannot become runnable by changing saved data", () => {
+  assert.equal(references.length, 4);
+  for (const card of references) {
+    const [item] = restore([{ ...card, name: "renamed", instructions: "override", agent: "gpt" }]);
+    assert.deepEqual(item, { ...card, agent: "gpt" });
+    assert.match(harnessBlocker(item, { id: "gpt", access: "edit" }, "/test", [adapter]), /Reference only/);
+    assert.throws(() => harnessPrompt(item, "Test"), /no runnable adapter/);
+    assert.deepEqual(restore([{ ...card, kind: "app" }]), []);
+  }
+});
+
+test("unreadable storage, stale IDs, blank workflows and duplicate entries are handled safely", () => {
+  for (const read of [() => null, () => "invalid", () => "{}", () => { throw Error("denied"); }]) {
+    assert.deepEqual(readHarnesses(read), []);
+  }
+  assert.deepEqual(restore([null, {}, { ...code, id: "unknown" }, { ...custom, instructions: " " },
+    { ...custom, instructions: "x".repeat(8001) }, { ...app, id: "app:own:../other" },
+    custom, { ...custom, agent: "different" }, game]), [custom, game]);
+  assert(nameTaken(" code ANALYSIS ", [], ""));
+  assert(nameTaken("Godot", [], "", [adapter]));
+  assert(nameTaken("level Review", [custom], ""));
+  assert(!nameTaken(custom.name, [custom], custom.id));
+});
+
+test("a missing runner stays unassigned and app harnesses require a live matching command adapter and suitable access", () => {
+  const ai = { id: "gpt", access: "edit" };
+  assert.match(harnessBlocker(custom, undefined, null, []), /unavailable/);
+  assert.equal(harnessBlocker(code, undefined, null, undefined), "");
+  assert.match(harnessBlocker(app, ai, null, [adapter]), /project folder/);
+  assert.match(harnessBlocker(app, ai, "/test", undefined), /Waiting/);
+  assert.match(harnessBlocker(app, ai, "/test", [{ ...adapter, found: null }]), /not found/);
+  assert.match(harnessBlocker(app, ai, "/test", [{ ...adapter, command: null }]), /no command/);
+  for (const change of [{ source: "own" }, { name: "Changed" }]) {
+    assert.match(harnessBlocker(app, ai, "/test", [{ ...adapter, ...change }]), /no longer available/);
+  }
+  for (const access of ["read", "chat"]) {
+    assert.match(harnessBlocker(app, { ...ai, access }, "/test", [adapter]), /Edit project/);
+  }
+  for (const access of ["edit", "own", "unrestricted"]) {
+    assert.equal(harnessBlocker(app, { ...ai, access }, "/test", [adapter]), "");
+  }
+});
+
+test("runs combine the selected workflow and current task, keeping application commands out of the chat request", () => {
+  assert.match(harnessPrompt(game, "Playtest"), /engine.*focused tests/);
+  assert.match(harnessPrompt(code, "Review"), /without changing files/);
+  assert.match(harnessPrompt(custom, "  Check stage 3  "), /Check transitions\.\n\nTask\nCheck stage 3$/);
+  const prompt = harnessPrompt(app, "Import the project");
+  assert.match(prompt, /Godot app harness/);
+  assert.match(prompt, /command box/);
+  assert(!prompt.includes(adapter.found) && !prompt.includes(adapter.command));
+  assert.throws(() => harnessPrompt(code, "  "));
+});
+
+test("Add and the Council hover tree open the harness runner without using the composer selection", () => {
+  const read = (file) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+  const ui = read("App.tsx");
+  assert.match(ui, /setAddPanel\("harness"\)[\s\S]{0,100}Add New Harnesses/);
+  assert.match(ui, /<CouncilControlTree name=\{harness\.name\} card=\{card\}/);
+  assert.match(ui, /harnessAgents = councilList\.ordered\.filter\(readyInChat\)/);
+  assert.match(ui, /<HarnessRow [^>]*agents=\{harnessAgents\}/);
+  assert.match(ui, /harness-pilot-heading">Choose Pilot AI/);
+  const dialog = read("CouncilHarnesses.tsx");
+  assert.match(dialog, /<PilotPicker agents=\{agents\} name=\{selected\.name\}/);
+  assert.match(dialog, /pilots\.assign\(item, newPilot\)/);
+  assert.match(dialog, /cards = references\.filter/);
+  assert.match(dialog, /catalogItem && add\(catalogItem\)/);
+  assert.match(read("PilotPicker.tsx"), /menu\.assign\(harness, agent\)/);
+  const launch = ui.slice(ui.indexOf("async function launchHarness"), ui.indexOf("async function requestStatus"));
+  assert.match(launch, /api\.runCouncilHarness\(current, agent, prompt\)/);
+  assert.doesNotMatch(launch, /composerTargets|setDraft|setPending|api\.send\(/);
+  assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt \}\)/);
+});

@@ -1287,6 +1287,8 @@ const appApi = {
   toolCatalog: () => invoke<CatalogTool[]>("tool_catalog"),
   /** Settings → Tools → App harness: every app adapter with what was last found on this computer. */
   appHarness: () => invoke<HarnessView>("app_harness_list"),
+  runCouncilHarness: (id: string, agent: string, prompt: string) =>
+    invoke<ChatEvent>("run_council_harness", { id, agent, prompt }),
   /** Reads the adapters folder and looks for every app again. */
   refreshAppHarness: () => invoke<HarnessView>("app_harness_refresh"),
   /** Opens the folder the person's own adapters go in, in the system's file manager. */

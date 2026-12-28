@@ -514,15 +514,15 @@ const liveSaid: ChatEvent[] = [];
 const demoLive = {
   conversation: ACTIVE_CONV,
   /** Deliver one invented message (or note) as if it had just arrived. */
-  say(sender: string, text: string, kind: ChatEvent["kind"] = "message"): ChatEvent {
+  say(sender: string, text: string, kind: ChatEvent["kind"] = "message", to: string[] = [], conversation = ACTIVE_CONV): ChatEvent {
     const event: ChatEvent = {
       id: `demo-live-${++liveCount}`,
       seq: 1_000_000 + liveCount,
       ts: Date.now(),
-      conversation: ACTIVE_CONV,
+      conversation,
       sender,
       kind,
-      to: [],
+      to,
       text,
       requests: [],
       add_ai: [],
@@ -1381,6 +1381,8 @@ export const demoApi = {
   saveApproval: async () => ({ ...demoCouncilForApprovals }),
   forgetApproval: async () => ({ ...demoCouncilForApprovals }),
   appHarness: async (): Promise<HarnessView> => demoHarness(),
+  runCouncilHarness: async (id: string, agent: string, prompt: string) =>
+    demoLive.say("human", `@${agent} ${prompt}`, "message", [agent], id),
   refreshAppHarness: async (): Promise<HarnessView> => demoHarness(),
   openAppHarnessFolder: async () => { throw new Error("The adapters folder opens in the app, not the demo"); },
   mcpServers: async (): Promise<McpView> => demoMcp(),
