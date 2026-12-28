@@ -5274,14 +5274,9 @@ export default function App() {
       if (!current) return;
       const key = `${eventId}#${index}`;
       setError(null);
-      setRunningCommands((r) => new Set(r).add(key));
-      api.runLinkedCommand(current, eventId, index)
-        .catch((e) => setError(String(e)))
-        .finally(() => setRunningCommands((r) => {
-          const next = new Set(r);
-          next.delete(key);
-          return next;
-        }));
+      runTracked(setManualCommandRuns, current, key,
+        () => api.runLinkedCommand(current, eventId, index))
+        .catch((e) => setError(String(e)));
     },
     run: (eventId: string, index: number) => {
       if (!current) return;

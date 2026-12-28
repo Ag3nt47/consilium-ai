@@ -842,7 +842,7 @@ pub(crate) fn take_linked_command(events: &[Event], event_id: &str, index: usize
     let (event, block) = linked_source(events, event_id, index)?;
     check(&block)?;
     check_pending(events, event_id, index)?;
-    let guard = claim(&format!("{event_id}#{index}"))?;
+    let guard = claim_block(events, event_id, index)?;
     Ok((event.clone(), block, guard))
 }
 
