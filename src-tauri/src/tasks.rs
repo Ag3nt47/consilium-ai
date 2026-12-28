@@ -1679,6 +1679,9 @@ fn validate_reassignment_batch(
         let source = change.source_binding.as_ref().ok_or(REASSIGNMENT_REVIEW)?;
         if !seen.insert(id)
             || change.task_key.as_ref() != Some(key)
+            || change.status == Status::Done
+            || change.from.trim().is_empty()
+            || change.to.trim().is_empty()
             || change.from == change.to
         {
             return Err(REASSIGNMENT_REVIEW.into());
@@ -3050,6 +3053,24 @@ mod tests {
 
         fn events(store: &Store, conversation: &str) -> Vec<crate::store::Event> {
             store.load(conversation).unwrap()
+        }
+
+        #[test]
+        fn review_rejects_invalid_fields_even_with_current_recipient_binding() {
+            let (d, store, c, pending) = fixture();
+            let mut completed = pending.clone();
+            completed.changes[0].status = Status::Done;
+            let mut blank_owner = pending;
+            blank_owner.changes[0].from = " ".into();
+            for invalid in [completed, blank_owner] {
+                save_pending_reassignment(&d, &c, &invalid).unwrap();
+                assert!(reassign_unavailable(&d, &c, &[], &[]).is_err());
+                assert!(warn_reassignment_review(&store, &c).unwrap().is_some());
+                assert!(warn_reassignment_review(&store, &c).unwrap().is_none());
+                assert!(invalid.publication_key().publish_reassignment(&store, &c).is_err());
+            }
+            assert_eq!(events(&store, &c).len(), 2);
+            let _ = std::fs::remove_dir_all(d);
         }
 
         #[test]
