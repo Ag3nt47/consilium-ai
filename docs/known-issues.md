@@ -84,6 +84,11 @@ library on every start, so it is replaced on update. Add new findings to
 - **Always run held back a command that reads `.env` or drops a table.** Commands that print or
   copy a file that usually holds keys, or that drop or empty a database, wait for your click, like
   a delete does. Click Run if it is what you want. Code: `runcmd.rs` `risky`.
+- **A read-only search was mistaken for a software install.** A quoted grep/rg pattern containing
+  alternatives such as `'pip install|brew install'` was split at its literal pipes and classified
+  as commands. Since the next release, install parsing splits only at unquoted shell operators,
+  while commands passed to `sh -c` or PowerShell are still checked recursively. Code: `toolbox.rs`
+  `unquoted_segments`, `install_command_with_workspace`.
 - **A `memory/` folder appeared in my project.** An AI wrote a `MEMORY:` line, and Consilium
   saved it there for the next conversation. The files are yours to edit or delete; turn it off
   with **Settings → Keep a project memory**. Code: `memory_bank.rs`.
