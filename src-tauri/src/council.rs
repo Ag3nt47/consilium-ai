@@ -107,9 +107,9 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Saves an answer's REMEMBER: lines to council memory; returns the note to show, if any.
     fn remember(&self, agent: &'static Agent, reply: &str) -> Option<String>;
-    /// Applies an answer's TASK: lines to the conversation's task board; returns the note to show.
-    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> Option<String> {
-        None
+    /// Apply TASK lines and report the recipient of any committed checked handoff.
+    fn tasks(&self, _agent: &'static Agent, _reply: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
+        crate::tasks::TaskUpdate::default()
     }
     /// Carries out an answer's `LOCAL_AI:` lines (check, start, force, stop, clean up). `busy` are
     /// the AIs answering now; once `stop` is cancelled no further line is carried out. The future
@@ -890,6 +890,22 @@ enum AnswerOutcome {
     ReviewFailed,
 }
 
+/// A rejected transfer must not clear a wait or wake its proposed recipient. Keep
+/// ordinary mentions separate until the board confirms who actually received the task.
+fn defer_handoff_mentions(text: &str, to: &mut Vec<String>) -> Vec<String> {
+    let mut deferred = Vec::new();
+    for op in crate::tasks::task_lines(text) {
+        if let crate::tasks::Op::Hand { to: target, .. } = op {
+            for id in prompt::mentioned_agents(&target) {
+                if let Some(index) = to.iter().position(|agent| agent == &id) {
+                    deferred.push(to.remove(index));
+                }
+            }
+        }
+    }
+    deferred
+}
+
 /// Answers until there is nothing new to react to; returns its outcome and newest read message.
 async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (AnswerOutcome, Option<u64>) {
     let agent = s.host.resolve_agent(&id).expect("known agent");
@@ -1178,7 +1194,10 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 // A reviewer can quote handles or task directives from the evidence.
                 // Keep them as text instead of starting another provider or changing the board.
                 let specialist = crate::red_team::specialist(&id);
-                let to = if cloud_review || specialist { vec![] } else { prompt::mentioned_agents(&public_reply) };
+                let mut to = if cloud_review || specialist { vec![] } else { prompt::mentioned_agents(&public_reply) };
+                let deferred = if check_handoff.is_some() {
+                    defer_handoff_mentions(&public_reply, &mut to)
+                } else { vec![] };
                 let displayed = if public_reply.trim().is_empty() { "Scoped memory request." } else { &public_reply };
                 let Ok(ev) = s.store.append_answer_with_trigger(
                     &s.turn.conversation, &id, to.clone(), displayed, reply.usage, human_context, trigger,
@@ -1198,7 +1217,11 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     if let Some(note) = s.host.remember(agent, &public_reply) {
                         note_as(&s, &id, &note);
                     }
-                    if let Some(note) = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref()) {
+                    let update = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref());
+                    if let Some(recipient) = update.checked_recipient.filter(|id| deferred.contains(id)) {
+                        to.push(recipient);
+                    }
+                    if let Some(note) = update.note {
                         if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
                             s.host.event(&e);
                         }
@@ -1931,6 +1954,15 @@ mod tests {
         (store, c)
     }
 
+    #[test]
+    fn failed_check_defers_handoff_mentions_but_keeps_independent_questions() {
+        let text = "@gemini check the log\nTASK: hand #1 to @claude\nTASK: hand #2 to @gpt\n@gpt please take it";
+        let mut to = prompt::mentioned_agents(text);
+        let deferred = defer_handoff_mentions(text, &mut to);
+        assert_eq!(to, ["gemini"]);
+        assert_eq!(deferred, ["claude", "gpt"]);
+    }
+
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -2043,7 +2075,7 @@ mod tests {
                 self.inner.event(event);
             }
 
-            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> Option<String> {
+            fn tasks(&self, agent: &'static Agent, text: &str, _event: &Event, _check: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
                 self.assert_reserved();
                 let note = crate::tasks::apply(
                     self.store.dir(), &self.conversation, agent.id,
@@ -2055,7 +2087,7 @@ mod tests {
                 );
                 self.assert_reserved();
                 self.checked.lock().unwrap().push("tasks saved");
-                note
+                crate::tasks::TaskUpdate { note, checked_recipient: None }
             }
 
             fn thinking(&self, agents: Vec<String>, round: u32) {

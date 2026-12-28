@@ -2071,6 +2071,14 @@ pub(crate) fn apply_with_additions(
     permission: Additions,
 ) -> Result<(Option<String>, HeldAdditions), String> {
     apply_reply(conversations, conversation, who, ops, permission, None)
+        .map(|(update, held)| (update.note, held))
+}
+
+/// The recipient is known only after the checked transfer has been saved under the board lock.
+#[derive(Default)]
+pub struct TaskUpdate {
+    pub note: Option<String>,
+    pub checked_recipient: Option<String>,
 }
 
 /// Validate the original assignment under the same lock as the write. A correction to a
@@ -2082,9 +2090,9 @@ pub(crate) fn apply_reply(
     ops: &[Op],
     permission: Additions,
     check: Option<&CheckHandoff>,
-) -> Result<(Option<String>, HeldAdditions), String> {
+) -> Result<(TaskUpdate, HeldAdditions), String> {
     if ops.is_empty() {
-        return Ok((None, HeldAdditions::default()));
+        return Ok(Default::default());
     }
     let _g = lock_board(conversations)?;
     let mut stored = load_stored(conversations)?;
@@ -2096,7 +2104,7 @@ pub(crate) fn apply_reply(
                 if current.is_some_and(|id| exact_task_number(task) == Some(id))));
         let (Some(selected), None) = (eligible.next(), eligible.next()) else {
             held.hold("failed check", "task assignment changed or handoff is ambiguous");
-            return Ok((None, held));
+            return Ok((TaskUpdate::default(), held));
         };
         std::slice::from_ref(selected)
     } else {
@@ -2200,7 +2208,7 @@ pub(crate) fn apply_reply(
         }
     }
     if said.is_empty() {
-        return Ok((None, held));
+        return Ok((TaskUpdate::default(), held));
     }
     // A hand-off to "@claude-<this computer>" means this computer's own Claude.
     localize(board, &crate::prompt::here_slug(), None);
@@ -2209,12 +2217,13 @@ pub(crate) fn apply_reply(
     for (source, target) in merges { archive_merge(conversations, &source, &target, who, now)?; }
     record_workspace_tasks(conversations, conversation, changed)?;
     save_stored(conversations, &stored)?;
-    Ok((Some(format!(
-        "Tasks: {} {}. {}",
-        name(who),
-        said.join("; "),
-        progress
-    )), held))
+    let checked_recipient = check.and_then(CheckHandoff::number)
+        .filter(|id| transferred.contains(id))
+        .and_then(|id| stored.board.tasks.iter().find(|row| row.id == id)?.owner.clone());
+    Ok((TaskUpdate {
+        note: Some(format!("Tasks: {} {}. {}", name(who), said.join("; "), progress)),
+        checked_recipient,
+    }, held))
 }
 
 /// One change named in the note `apply` posts, as the scorecard counts it.
@@ -5123,7 +5132,8 @@ mod tests {
         let failed = crate::local_focus::check_gave_up("cargo test -- --nocapture", 3, "missing file", Some(2));
         let reply = crate::local_focus::hand_over(&failed, who, &snapshot.board, None, true, Some(&guard)).unwrap();
         let (change, held) = apply_reply(&d, "chat", who, &task_lines(&reply), Additions::Hold, Some(&guard)).unwrap();
-        assert!(change.is_some() && held.count == 0, "{reply}");
+        assert!(change.note.is_some() && held.count == 0, "{reply}");
+        assert!(change.checked_recipient.is_none());
         let board = load(&d, "chat");
         assert_eq!(board.tasks.len(), 2);
         assert_eq!(board.tasks[0], snapshot.board.tasks[0]);

@@ -3123,6 +3123,8 @@ struct RealHost {
 /// Keep the reservation's original assignment identities alongside the text sent to the model.
 struct TaskNote {
     text: String,
+    // Unowned work can be granted alongside an assignment without a checkpoint binding.
+    sole_grant: Option<u32>,
     bindings: HashMap<u32, String>,
 }
 
@@ -3132,9 +3134,10 @@ impl TaskNote {
     fn failed_check_task(&self, focus: &crate::local_focus::Focus, reply: &str, conversations: &Path) -> Option<u32> {
         let named = focus.explicit_task_numbers();
         let mut reported = None;
-        for op in crate::tasks::task_lines(reply) {
+        let ops = crate::tasks::task_lines(reply);
+        for op in &ops {
             if let crate::tasks::Op::Done { task } = op {
-                let id = crate::tasks::exact_task_number(&task)?;
+                let id = crate::tasks::exact_task_number(task)?;
                 if reported.is_some_and(|previous| previous != id) { return None; }
                 reported = Some(id);
             }
@@ -3143,7 +3146,7 @@ impl TaskNote {
             Some(id) if named.is_empty() || named.contains(&id) => id,
             Some(_) => return None,
             None if named.len() == 1 => *named.iter().next()?,
-            None if focus.continuing() && self.bindings.len() == 1 => *self.bindings.keys().next()?,
+            None if focus.continuing() && ops.is_empty() => self.sole_grant?,
             None => return None,
         };
         let issued = self.bindings.get(&id)?;
@@ -3165,9 +3168,11 @@ impl TaskNote {
 
     fn correction_handoff(&self, focus: &crate::local_focus::Focus, report: &str, correction: &str, conversations: &Path)
         -> Option<crate::tasks::CheckHandoff> {
-        use crate::tasks::{self, CheckHandoff, Op};
+        use crate::tasks::{self, CheckHandoff};
         let beyond = crate::local_focus::beyond_in(correction);
-        if beyond.is_none() && !tasks::task_lines(correction).iter().any(|op| matches!(op, Op::Hand { .. } | Op::Block { .. })) {
+        // All board commands in a correction go through the assignment check. Otherwise
+        // an unrelated priority change or reopen would reach the ordinary write path.
+        if beyond.is_none() && tasks::task_lines(correction).is_empty() {
             return None;
         }
         let handoff = self.check_handoff(focus, report, conversations);
@@ -3314,10 +3319,12 @@ impl RealHost {
             numbers = keys.into_iter().map(|(id, key)| (key, id)).collect();
             Ok(claims)
         })?;
+        let mut sole_grant = None;
         if let Some(lease) = &lease {
             let granted: Vec<u32> = lease.claims().iter()
                 .filter_map(|claim| claim.task.as_ref().and_then(|key| numbers.get(key)).copied())
                 .collect();
+            if let [id] = granted.as_slice() { sole_grant = Some(*id); }
             if !granted.is_empty() {
                 let labels = granted.iter().map(|id| format!("#{id}")).collect::<Vec<_>>();
                 note.push_str(&format!("\nTasks reserved for this request: {}. Existing ownership remains authoritative; claim unowned work with TASK: take.",
@@ -3332,7 +3339,7 @@ impl RealHost {
                 note.push_str(handoff_guidance);
             }
         }
-        Ok((lease, TaskNote { text: note, bindings: handoff_bindings }))
+        Ok((lease, TaskNote { text: note, sole_grant, bindings: handoff_bindings }))
     }
 
     /// The cloud AI a local model's out-of-reach task goes to: one of this council that is set
@@ -4452,8 +4459,9 @@ checking what it would remove (list the folder first), so everything else still 
         Some(Box::pin(async move { crate::local_health::trouble(&conversation, &id, &data).await }))
     }
 
-    fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event, check: Option<&crate::tasks::CheckHandoff>) -> Option<String> {
+    fn tasks(&self, agent: &'static Agent, reply: &str, event: &Event, check: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
         let mut ops = crate::tasks::task_lines(reply);
+        let mut checked_recipient = None;
         let mut notes = Vec::new();
         if !ops.is_empty() {
             let events = self.store.load(&self.conversation).unwrap_or_default();
@@ -4480,8 +4488,9 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
             let permission = task_addition_permission(&events, event, agents::is_local(agent));
-            if let Ok((note, held)) = crate::tasks::apply_reply(self.store.dir(), &self.conversation, agent.id, &ops, permission, check) {
-                if let Some(note) = note {
+            if let Ok((update, held)) = crate::tasks::apply_reply(self.store.dir(), &self.conversation, agent.id, &ops, permission, check) {
+                checked_recipient = update.checked_recipient;
+                if let Some(note) = update.note {
                     notes.push(note);
                     self.ui.task_board_changed();
                     crate::peer_sync::share_board(&self.conversation);
@@ -4502,7 +4511,7 @@ checking what it would remove (list the folder first), so everything else still 
                 }
             }
         }
-        (!notes.is_empty()).then(|| notes.join("\n"))
+        crate::tasks::TaskUpdate { note: (!notes.is_empty()).then(|| notes.join("\n")), checked_recipient }
     }
 }
 
@@ -4928,6 +4937,12 @@ mod tests {
 
     async fn ask_named_local_model(engine: &Engine, conv: &str, name: &str, model: &str, replies: Vec<&'static str>)
         -> (AgentReply, Vec<(String, String)>) {
+        let (done, prompts) = ask_local_turn(engine, conv, name, model, replies).await;
+        (done.reply.expect("the local model produces a reply"), prompts)
+    }
+
+    async fn ask_local_turn(engine: &Engine, conv: &str, name: &str, model: &str, replies: Vec<&'static str>)
+        -> (council::CompletedReply, Vec<(String, String)>) {
         let (base_url, sent) = scripted_local_model(replies).await;
         let agent = crate::customai::test_agent(crate::customai::CustomAi {
             id: name.to_lowercase(), name: name.into(), base_url, model: model.into(),
@@ -4942,7 +4957,7 @@ mod tests {
             .await.expect("the local model answers").unwrap();
         let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
         let prompts = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
-        (done.reply.expect("the local model produces a reply"), prompts)
+        (done, prompts)
     }
 
     #[tokio::test]
@@ -5820,17 +5835,21 @@ mod tests {
             assert_eq!(note.failed_check_task(&focus, unclear, root), None, "{unclear}");
         }
         note.bindings.remove(&1);
-        assert_eq!(note.failed_check_task(&focus, "Done.", root), Some(2));
+        // A granted but unowned task has no binding. That does not make the other grant unique.
+        assert_eq!(note.failed_check_task(&focus, "Done.", root), None);
+        assert_eq!(note.failed_check_task(&focus, "TASK: take #1\nDone.", root), None);
+        assert_eq!(note.failed_check_task(&focus, report, root), Some(2));
         assert_eq!(note.failed_check_task(&focus, "TASK: done #1", root), None);
         let ask = engine.store.append(&conv, "human", "message", vec![who.into()], "Fix task #2 and check it").unwrap();
         let named = crate::local_focus::focus(&[ask], who, true).unwrap();
         assert_eq!(note.failed_check_task(&named, "Done.", root), Some(2));
         let guard = note.check_handoff(&named, report, root);
-        for action in ["TASK: blocked #1 - failed", "TASK: hand #1 to @claude"] {
+        for action in ["TASK: blocked #1 - failed", "TASK: hand #1 to @claude", "TASK: priority #1 high",
+            "TASK: reopen #1", "TASK: drop #1", "TASK: take #1", "TASK: add unrelated task"] {
             let handoff = note.correction_handoff(&focus, report, action, root).unwrap();
             let (change, held) = tasks::apply_reply(root, &conv, who, &tasks::task_lines(action),
                 tasks::additions::Additions::Hold, Some(&handoff)).unwrap();
-            assert!(change.is_none() && held.count == 1, "{action}");
+            assert!(change.note.is_none() && change.checked_recipient.is_none() && held.count == 1, "{action}");
         }
         assert!(note.correction_handoff(&focus, report, "Checking again.", root).is_none());
         let mut ops = tasks::task_lines("TASK: blocked Second active task - check failed");
@@ -5840,21 +5859,63 @@ mod tests {
         let apply = |moves: &[Op], check: &tasks::CheckHandoff| {
             tasks::apply_reply(root, &conv, who, moves, tasks::additions::Additions::Hold, Some(check)).unwrap()
         };
-        assert!(apply(&ops, &tasks::CheckHandoff::Unresolved).0.is_none());
-        assert!(apply(&tasks::task_lines("TASK: blocked #1 - wrong row"), &guard).0.is_none());
-        assert!(apply(&tasks::task_lines("TASK: blocked #2 - waiting\nTASK: hand #2 to @claude"), &guard).0.is_none());
+        assert!(apply(&ops, &tasks::CheckHandoff::Unresolved).0.note.is_none());
+        assert!(apply(&tasks::task_lines("TASK: blocked #1 - wrong row"), &guard).0.note.is_none());
+        assert!(apply(&tasks::task_lines("TASK: blocked #2 - waiting\nTASK: hand #2 to @claude"), &guard).0.note.is_none());
         // Same visible owner and number, but the original assignment is no longer valid.
         for to in ["claude", who] {
             tasks::apply(root, &conv, "human", &[Op::Hand { task: "#2".into(), to: to.into() }]).unwrap();
             assert_eq!(note.failed_check_task(&named, report, root), None);
             let (changed, held) = apply(&ops, &guard);
-            assert!(changed.is_none() && held.count == 1);
+            assert!(changed.note.is_none() && held.count == 1);
+            let (stale, _) = apply(&tasks::task_lines("TASK: hand #2 to @gemini"), &guard);
+            assert!(stale.note.is_none() && stale.checked_recipient.is_none());
         }
         drop(lease);
         let (_lease, fresh) = host.reserve_work(agents::by_id(who).unwrap(), &[]).unwrap();
         let fresh = fresh.check_handoff(&named, report, root);
-        assert!(apply(&ops, &fresh).0.is_some());
+        let (saved, _) = apply(&tasks::task_lines("TASK: hand #1 to @gemini\nTASK: hand #2 to @claude"), &fresh);
+        assert!(saved.note.is_some());
+        assert_eq!(saved.checked_recipient.as_deref(), Some("claude"));
         drop(_lease);
+        let (last_lease, last) = host.reserve_work(agents::by_id(who).unwrap(), &[]).unwrap();
+        assert_eq!(last.failed_check_task(&focus, "Done.", root), Some(1));
+        assert_eq!(last.failed_check_task(&focus, "TASK: take #2\nDone.", root), None);
+        drop(last_lease);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_check_correction_cannot_reprioritize_another_task() {
+        use crate::tasks::{self, Op, Priority};
+        let dir = std::env::temp_dir().join(format!("consilium-check-priority-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".consilium")).unwrap();
+        let check = "git no-such-command-consilium";
+        std::fs::write(project.join(".consilium/checks.txt"), format!("{check}\n")).unwrap();
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Check priority").unwrap().id;
+        engine.store.set_workspace(&conv, Some(project.to_str().unwrap())).unwrap();
+        crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+        let who = "localpriority";
+        tasks::apply(engine.store.dir(), &conv, who, &[
+            Op::Take { task: "Keep the pager working".into() },
+            Op::Take { task: "Change the width type".into() },
+        ]).unwrap();
+        engine.store.append(&conv, "human", "message", vec![who.into()],
+            "Fix the width type and make the width check pass").unwrap();
+        ran_ok(&engine, &conv, who, "LocalPriority", "```bash\ntouch width\n```", 0);
+        let (done, prompts) = ask_local_turn(&engine, &conv, "LocalPriority", "qwen-test",
+            vec!["Changed the width.\nTASK: done #2", "Width still fails.\nTASK: priority #1 high"]).await;
+        let reply = done.reply.unwrap();
+        assert_eq!(prompts.len(), 2, "{}", reply.text);
+        let ops = tasks::task_lines(&reply.text);
+        assert!(matches!(ops.as_slice(), [Op::Priority { .. }]), "{}", reply.text);
+        let (changed, held) = tasks::apply_reply(engine.store.dir(), &conv, who, &ops,
+            tasks::additions::Additions::Hold, done.check_handoff.as_ref()).unwrap();
+        assert!(changed.note.is_none() && held.count == 1, "{:?}", changed.note);
+        assert_eq!(tasks::load(engine.store.dir(), &conv).tasks[0].priority, Priority::Normal);
+        drop(done.workload);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5894,13 +5955,19 @@ mod tests {
         assert!(matches!(tasks::task_lines(&mixed.text).as_slice(),
             [Op::Hand { task, .. } | Op::Block { task, .. }] if task == "#2"), "{}", mixed.text);
 
-        let (reply, prompts) = ask_local_model(&engine, &conv, "LocalHandoff",
+        let (done, prompts) = ask_local_turn(&engine, &conv, "LocalHandoff", "qwen-test",
             vec!["Changed the width.\nTASK: finished #2"]).await;
+        let reply = done.reply.unwrap();
         assert_eq!(prompts.len(), 1);
         assert!(reply.text.contains("BEYOND: #2 "), "{}", reply.text);
         let ops = tasks::task_lines(&reply.text);
         assert!(matches!(ops.as_slice(), [Op::Hand { task, .. } | Op::Block { task, .. }] if task == "#2"), "{ops:?}");
-        tasks::apply(engine.store.dir(), &conv, who, &ops).unwrap();
+        let guard = done.check_handoff.as_ref().expect("the check must reach the board write");
+        assert_eq!(guard.number(), Some(2));
+        let (changed, held) = tasks::apply_reply(engine.store.dir(), &conv, who, &ops,
+            tasks::additions::Additions::Hold, Some(guard)).unwrap();
+        assert!(changed.note.is_some() && held.count == 0);
+        drop(done.workload);
         let board = tasks::load(engine.store.dir(), &conv);
         let row = |id| board.tasks.iter().find(|t| t.id == id).unwrap();
         assert_eq!((row(1).owner.as_deref(), row(1).status), (Some(who), Status::Doing));
