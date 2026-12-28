@@ -71,6 +71,8 @@ pub trait Host: Send + Sync + 'static {
     /// Whether this AI is installed, so it can stand in for one that can't answer.
     fn installed(&self, agent: &'static Agent) -> bool;
     fn local_ai_priority(&self) -> Vec<String> { Vec::new() }
+    /// Whether a cloud AI is at or below the user's configured backup threshold (when > 0).
+    fn cloud_below_threshold(&self, _id: &str, _now: u64) -> bool { false }
     /// Whether cloud AIs get the shorter form of a long conversation.
     fn short_history(&self) -> bool { false }
     /// Whether a local model on this computer is switched off; tests supply their own.
@@ -648,6 +650,15 @@ impl Council {
         let s = &self.shared;
         if !s.cancel.is_cancelled() {
             s.stop_record_pending.store(true, Ordering::Release);
+            // A desktop turn usually has no linked receipts. Close it immediately under
+            // the same state lock as admission, without waiting on a blocking worker.
+            // Contention or any receipt still goes through durable recording.
+            if let Ok(state) = s.state.try_lock() {
+                if state.peer_receipts.is_empty() {
+                    s.cancel.cancel();
+                    s.stop_record_pending.store(false, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -1386,7 +1397,9 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
     loop {
         let (outcome, seen) = answer(s.clone(), id.clone(), last_seen).await;
         last_seen = seen;
-        if outcome == AnswerOutcome::Finished && !s.host.cloud_review_only() && s.host.resolve_agent(&id).is_some_and(|a| !agents::is_local(a)) {
+        if outcome == AnswerOutcome::Finished && !s.host.cloud_review_only()
+            && s.host.resolve_agent(&id).is_some_and(|a| !agents::is_local(a))
+            && !s.host.cloud_below_threshold(&id, now_ms()) {
             switch_off_idle_locals(&s, &id);
         }
         #[cfg(test)]
@@ -1442,7 +1455,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                     let ready_for_fallback = local_priority.is_empty() || if agents::is_local(a) {
                         !s.host.local_powered_off(a.id) && s.bench.local_unavailable_until(a.id, now).is_none()
                     } else {
-                        !s.bench.measured_exhausted(a.id, now)
+                        !s.bench.measured_exhausted(a.id, now) && !s.host.cloud_below_threshold(a.id, now)
                     };
                     ready_for_fallback && !policy_blocked.contains(a.id) && s.bench.until(a.id, now).is_none()
                         && s.host.installed(a)
@@ -1544,6 +1557,7 @@ fn power_on_candidates(
 fn cloud_ready(s: &Shared, policy_blocked: &HashSet<String>, a: &'static Agent, now: u64) -> bool {
     !agents::is_local(a)
         && !s.bench.measured_exhausted(a.id, now)
+        && !s.host.cloud_below_threshold(a.id, now)
         && s.bench.until(a.id, now).is_none()
         && !policy_blocked.contains(a.id)
         && s.host.installed(a)
@@ -1762,6 +1776,7 @@ mod tests {
         installed: HashSet<&'static str>,
         locals: Vec<&'static Agent>,
         local_priority: Vec<String>,
+        cloud_below: HashSet<&'static str>,
         ci_wait_error: Option<String>,
         needs_project_folder: bool,
         off_locals: Arc<Mutex<HashSet<String>>>,
@@ -1844,6 +1859,9 @@ mod tests {
         fn local_ai_priority(&self) -> Vec<String> {
             self.local_priority.clone()
         }
+        fn cloud_below_threshold(&self, id: &str, _now: u64) -> bool {
+            self.cloud_below.contains(id)
+        }
         fn local_powered_off(&self, id: &str) -> bool {
             self.off_locals.lock().unwrap().contains(id)
         }
@@ -1905,6 +1923,7 @@ mod tests {
             care: false,
             locals: vec![],
             local_priority: vec![],
+            cloud_below: Default::default(),
             ci_wait_error: None,
             needs_project_folder: false,
             off_locals: Default::default(),
@@ -2884,6 +2903,24 @@ mod tests {
         assert_eq!(said(&ev), [(top.id.to_string(), "local here".to_string())]);
         assert!(host.auto_power.owns(top.id), "every cloud AI is still out, so the model stays on");
         assert!(!ev.iter().any(|e| e.text.starts_with("No other AI")));
+    }
+
+    #[tokio::test]
+    async fn cloud_below_threshold_activates_local_backup_even_when_cloud_could_answer() {
+        let (store, c) = setup();
+        let top = power_fixture("thresholdbackup");
+        let mut fake_host = powered_fake(move |id, _, _| match id {
+            "gpt" => Err("quota exceeded".into()),
+            id if id == top.id => Ok("backup took over".into()),
+            _ => panic!("cloud below threshold should not be asked as stand-in: {id}"),
+        }, &[top], &[top]);
+        fake_host.cloud_below.insert("claude");
+        fake_host.cloud_below.insert("gemini");
+        let host = Arc::new(fake_host);
+        let ev = go_with_members(&store, &c, host.clone(), &["gpt"], &[top.id, "gpt", "claude", "gemini"], 1, Arc::new(Bench::new())).await;
+        assert_eq!(*host.power_log.lock().unwrap(), vec![format!("on {}", top.id)]);
+        assert_eq!(said(&ev), [(top.id.to_string(), "backup took over".to_string())]);
+        assert!(host.auto_power.owns(top.id));
     }
 
     #[tokio::test]

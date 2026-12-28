@@ -20,6 +20,12 @@ test("resting the mouse on the folded tray opens it, and its buttons wait until 
   assert.match(tray, /event\.pointerType === "touch"\) return;/);
   assert.match(tray, /inert=\{!collapsed \|\| \(peek && armed\) \? undefined : true\}/);
   assert.match(tray, /contains\(document\.activeElement\)\) setPeek\(false\)/, "typing an answer keeps it open");
+  assert.match(tray, /document\.documentElement\.addEventListener\("mouseleave", leaveWindow\)/,
+    "leaving the app closes a hover-open tray when it does not contain focus");
+  assert.match(tray, /window\.addEventListener\("blur", leaveWindow\)/);
+  assert.match(tray, /if \(!over\.current && !inner\.current\?\.contains\(document\.activeElement\)\) setPeek\(false\);/,
+    "replacing a focused request reconciles focus even when its control unmounts without blur");
+  assert.match(tray, /\}, \[item\?\.key\]\);/);
   const ms = (name) => Number(app.match(new RegExp(`const ${name} = (\\d+);`))[1]);
   assert.ok(ms("TRAY_ARM_MS") > 280, "longer than the 280ms opening movement in styles.css");
 });
