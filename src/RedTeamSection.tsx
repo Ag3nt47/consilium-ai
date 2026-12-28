@@ -10,13 +10,15 @@ import { CatalogPilot, type PilotMenu } from "./PilotPicker";
 
 const modelCards = redTeamCards.filter((card) => card.kind !== "harness");
 
-/** Catalogue entries never join the Council or start a server just by being displayed. */
-export function RedTeamSection({ agents, pilots, archives, recover, move, conversation, onChanged, onError, memoryMb }: {
+/** Red Team AI catalogue entries can connect to configured or Ollama local models and runnable harnesses. */
+export function RedTeamSection({ agents, configured = [], pilots, archives, recover, move, openHarness, conversation, onChanged, onError, memoryMb }: {
   agents: AgentInfo[];
+  configured?: AgentInfo[];
   pilots: PilotMenu;
   archives: ArchiveCard[];
   recover: Recovery;
   move: (model: string, after: () => void) => Promise<void>;
+  openHarness?: (id: string) => void;
   conversation: string | null;
   onChanged: () => Promise<void>;
   onError: (error: string) => void;
@@ -27,14 +29,15 @@ export function RedTeamSection({ agents, pilots, archives, recover, move, conver
   const [busy, setBusy] = useState(false);
   const [splitMb, setSplitMb] = useState(0);
   const listId = useId();
-  const active = modelCards.filter((card) => agents.some((agent) => agent.red_team === card.id && agent.local_power === "on"));
+  const active = modelCards.filter((card) =>
+    agents.some((agent) => agent.red_team === card.id && (agent.local_power === "on" || (!agent.local_power && agent.available))));
   const memory = (memoryMb ?? 0) / 1024;
   async function scan() {
     if (busy) return;
     setBusy(true);
     try {
       const next = await api.scoutLocalModels();
-      const found = next.candidates.filter((item) => redTeamCard(item.model)?.source);
+      const found = next.candidates.filter((item) => redTeamCard(item.model));
       setSplitMb(found.some((item) => item.fit === "too_big") ? await hiveCapacity(api, next.machine) : 0);
       setModels(found);
     } catch (e) {
@@ -45,18 +48,27 @@ export function RedTeamSection({ agents, pilots, archives, recover, move, conver
     }
   }
 
-  async function add(card: RedTeamCard, item: ScoutCandidate) {
-    if (busy || !card.source || redTeamCard(item.model)?.id !== card.id) return;
+  async function joinCouncil(resolveId: () => Promise<string>) {
+    if (busy) return;
     setBusy(true);
     try {
-      const id = item.agent ?? await api.addCustomAi(card.shortName ?? card.name, "http://127.0.0.1:11434/v1", item.model, true, "");
-      await api.setMember(id, true);
+      await api.setMember(await resolveId(), true);
       await onChanged();
     } catch (e) {
       onError(String(e));
     } finally {
       setBusy(false);
     }
+  }
+
+  async function add(card: RedTeamCard, item: ScoutCandidate) {
+    if (redTeamCard(item.model)?.id !== card.id) return;
+    await joinCouncil(async () =>
+      item.agent ?? api.addCustomAi(card.shortName ?? card.name, "http://127.0.0.1:11434/v1", item.model, true, ""));
+  }
+
+  async function enableMember(agentId: string) {
+    await joinCouncil(async () => agentId);
   }
   return <section className="red-team" aria-label="Red Team AI">
     <button type="button" className="council-divider red-team-toggle" aria-expanded={open} aria-controls={listId}
@@ -68,23 +80,28 @@ export function RedTeamSection({ agents, pilots, archives, recover, move, conver
     <div id={listId} hidden={!open}>
       <div className="red-team-list">
         <ol aria-label="Harnesses">
-          {references.map((card, index) => (
-            <li className="model-storage-card red-team-harness" key={card.id}>
+          {references.map((card, index) => {
+            const saved = pilots.saved.find((h) => h.id === card.id);
+            const pilot = saved?.agent ? pilots.agents.find((a) => a.id === saved.agent) : undefined;
+            return <li className="model-storage-card red-team-harness" key={card.id}>
               <strong className="red-team-name">
                 <span className="red-team-rank">{index + 1}.</span>
                 <span className="agent-favorite-star" aria-label="Starred priority" role="img" title="Starred priority">★</span>
                 {card.name}
               </strong>
-              <small className="muted">Harness · Off</small>
-              <small>Reference only. No runnable adapter is connected.</small>
+              <small className="muted">
+                {pilot ? `Harness · ${pilot.name}` : saved?.agent ? `Harness · ${saved.agent} unavailable` : "Harness · Ready"}
+              </small>
               <CatalogPilot menu={pilots} harness={card} />
-            </li>
-          ))}
+              {saved && openHarness && <button type="button" className="link" onClick={() => openHarness(card.id)}>Run…</button>}
+            </li>;
+          })}
         </ol>
         {pilots.error && <small role="alert">{pilots.error}</small>}
         <ul aria-label="Red Team AI models">
           {modelCards.map((card) => {
             const member = agents.find((agent) => agent.red_team === card.id);
+            const configuredMatch = !member ? configured.find((agent) => agent.red_team === card.id) : undefined;
             const archive = archives.find((item) => item.red_team === card.id);
             const installed = models?.find((item) => redTeamCard(item.model)?.id === card.id);
             const tooLarge = memory > 0 && card.sizeGiB && card.sizeGiB > memory;
@@ -94,19 +111,22 @@ export function RedTeamSection({ agents, pilots, archives, recover, move, conver
             return <li className="model-storage-card" key={card.id}>
               <strong className="red-team-name">{card.name}</strong>
               <small className="muted">
-                {archive ? `Off · Archived on ${archive.folder}` : member?.local_power === "on" ? "On" :
+                {archive ? `Off · Archived on ${archive.folder}` : (member?.local_power === "on" || (member && !member.local_power && member.available)) ? "On" :
                   member?.local_power === "starting" ? "Starting…" : installed ?
                     `Off · ${(installed.size_mb / 1024).toFixed(1)} GiB · ${canRun ? "Fits locally" : split ? "Possible hive split" : "Cannot run locally"}` :
-                  member ? "Off" : card.source ?
-                    `Off · ${card.sizeGiB} GiB${tooLarge ? " · Exceeds RAM" : models ? " · Not in Ollama" : " · Source weights"}` : "Off · Reference only"}
+                  member ? "Off" : configuredMatch ? "Off · Configured locally" : card.source ?
+                    `Off · ${card.sizeGiB} GiB${tooLarge ? " · Exceeds RAM" : models ? " · Not in Ollama" : " · Source weights"}` :
+                  models ? "Off · Not in Ollama" : "Off"}
               </small>
-              {archive && card.source && <ArchiveActions item={archive} recover={recover} />}
-              {!archive && card.source && member?.local_power && (
+              {archive && <ArchiveActions item={archive} recover={recover} />}
+              {!archive && member?.local_power && (
                 <LocalPowerButton agent={member} conversation={conversation} onChanged={onChanged} onError={onError} compact />
               )}
-              {!archive && !member && installed && canRun && <button type="button" className="link"
+              {!archive && !member && configuredMatch && <button type="button" className="link"
+                disabled={busy} onClick={() => void enableMember(configuredMatch.id)}>Add to Council</button>}
+              {!archive && !member && !configuredMatch && installed && <button type="button" className="link"
                 disabled={busy} onClick={() => void add(card, installed)}>Add to Council</button>}
-              {!archive && card.source && tag && (!member || member.local_power === "off") &&
+              {!archive && tag && (!member || member.local_power === "off") &&
                 <button type="button" className="link" disabled={busy}
                   onClick={() => void move(tag, () => setModels(null)).catch((e) => onError(String(e)))}>Move to drive…</button>}
               {card.source && (archive || (!member && !installed)) && <button type="button" className="link"

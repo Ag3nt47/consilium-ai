@@ -4178,9 +4178,11 @@ export default function App() {
   const councilList = councilGroups(members, storage.archives);
   const archivedLocalCount = councilList.archived.filter((item) => !item.red_team).length;
   const scrollCouncil = councilList.ordered.length + archivedLocalCount >= 5;
+  const archivedRedTeam = new Set(councilList.archived.map((item) => item.red_team).filter(Boolean));
+  const liveRedTeam = councilList.redTeam.filter((agent) => !agent.red_team || !archivedRedTeam.has(agent.red_team));
   const localAiFavorite = council?.local_ai_favorite ?? null;
   const localAiOrder = council?.local_ai_fallback_order ?? [];
-  const orderedLocalAis = orderLocalAis(councilList.local, localAiFavorite, localAiOrder);
+  const orderedLocalAis = orderLocalAis([...councilList.local, ...liveRedTeam], localAiFavorite, localAiOrder);
   const localAiPositions = new Map(orderedLocalAis.map((agent, index) => [agent.id, index + 1]));
 
   async function saveLocalAiPreferences(favorite: string | null, order: string[]) {
@@ -5846,7 +5848,7 @@ export default function App() {
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
   const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
-  const harnessAgents = councilList.ordered.filter(readyInChat);
+  const harnessAgents = [...councilList.ordered, ...councilList.redTeam].filter(readyInChat);
   const pilots = {
     agents: harnessAgents, saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
@@ -6227,8 +6229,9 @@ export default function App() {
           })}
           <ArchivedLocals items={councilList.archived} divider={!councilList.local.length} recover={storage.recover} />
           </div>
-          <RedTeamSection agents={councilList.redTeam} archives={councilList.archived} recover={storage.recover} move={storage.move}
-            pilots={pilots}
+          <RedTeamSection agents={councilList.redTeam} configured={agents.filter((a) => a.local_model && a.red_team && !a.member)}
+            archives={councilList.archived} recover={storage.recover} move={storage.move}
+            pilots={pilots} openHarness={setHarnessPanel}
             conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} memoryMb={pressure?.total_memory_mb} />
           {linkedCouncil.length > 0 && <div className="linked-council" aria-label="Linked council controls">
             <div className="section-label">Linked council</div>

@@ -4,7 +4,8 @@ export const redTeamCards = catalogue;
 
 export function redTeamCard(model) {
   const key = model.trim().split("/").pop().split(":")[0].toLowerCase();
-  return catalogue.find((card) => key === card.id || key === card.name.toLowerCase());
+  return catalogue.find((card) =>
+    key === card.id || key === card.name.toLowerCase() || (card.shortName && key === card.shortName.toLowerCase()));
 }
 
 const tag = (model) => model.trim().toLowerCase().replace(/^registry\.ollama\.ai\//, "").replace(/^library\//, "").replace(/:latest$/, "");

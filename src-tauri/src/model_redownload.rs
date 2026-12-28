@@ -19,9 +19,6 @@ fn eligible(model: &str, receipts: &[Receipt]) -> Result<(), String> {
         || base.ends_with("-cloud")
         || tag == "cloud"
         || tag.ends_with("-cloud")
-        || [model, namespace, base, tag]
-            .iter()
-            .any(|name| crate::red_team::catalog_id(name).is_some())
     {
         return Err("This tag can only be restored from its archive.".into());
     }
@@ -111,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_entries_are_restore_only_even_under_a_namespace_or_different_tag() {
+    fn archived_catalog_entries_can_redownload_when_not_remote_or_cloud() {
         let cards: Vec<serde_json::Value> = serde_json::from_str(include_str!("red_team.json")).unwrap();
         for card in cards {
             let id = card["id"].as_str().unwrap();
@@ -121,7 +118,7 @@ mod tests {
                     bytes: 123,
                     folder: String::new(),
                 };
-                assert!(eligible(&model, &[receipt]).is_err());
+                assert!(eligible(&model, &[receipt]).is_ok(), "{model}");
             }
         }
     }

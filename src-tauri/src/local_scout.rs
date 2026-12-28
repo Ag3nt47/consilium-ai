@@ -328,13 +328,10 @@ fn candidate(model: &OllamaTagModel, machine: &Machine, council: &[LocalModel], 
 pub fn rank(models: &[OllamaTagModel], machine: Machine, council: &[LocalModel], members: &[String]) -> Report {
     let mut candidates: Vec<Candidate> = models.iter().map(|model| candidate(model, &machine, council, members)).collect();
     candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.size_mb.cmp(&b.size_mb)).then_with(|| a.model.cmp(&b.model)));
-    let usable = |c: &&Candidate| matches!(c.fit, Fit::Comfortable | Fit::Tight) && crate::red_team::catalog_id(&c.model).is_none();
+    let usable = |c: &&Candidate| matches!(c.fit, Fit::Comfortable | Fit::Tight);
     let best = candidates.iter().find(usable);
     let unused = candidates.iter().filter(usable).filter(|c| !c.in_council).count();
     let summary = match best {
-        None if !candidates.is_empty() && candidates.iter().all(|c| crate::red_team::catalog_id(&c.model).is_some()) => {
-            "The installed models are listed separately under Red Team AI.".into()
-        }
         None if candidates.is_empty() => {
             "Ollama has no models installed. Pull one first, for example `ollama pull qwen2.5-coder:7b`.".to_string()
         }
@@ -364,9 +361,6 @@ pub async fn scan(base_url: Option<&str>, members: &[String]) -> Result<Report, 
 /// Makes `model` (an installed Ollama tag) the favourite local AI: adds it to Consilium and to
 /// the council if it isn't there, and puts it first in the fallback order. Returns its id.
 pub async fn adopt(config: &crate::config::Config, model: &str, base_url: Option<&str>) -> Result<String, String> {
-    if crate::red_team::catalog_id(model).is_some() {
-        return Err("Red Team AI models are separate from automatic local backups.".into());
-    }
     let installed = crate::ollama::list_models(base_url).await?;
     let wanted = canonical(model);
     let found = installed
@@ -461,15 +455,15 @@ mod tests {
     }
 
     #[test]
-    fn separate_catalogue_cards_never_become_the_default_local_backup() {
+    fn catalogue_cards_can_rank_as_local_backup_candidates() {
         let models = [
             model("cyber-prime-1.1-2.6b:latest", 5.0, "2.6B", "BF16", "lfm2"),
             model("local:1b", 1.0, "1B", "Q4", "llama"),
         ];
         let report = rank(&models, machine(16, 8), &[], &[]);
-        assert_eq!(report.best.as_deref(), Some("local:1b"));
-        assert_eq!(report.unused, 1);
-        assert!(rank(&models[..1], machine(16, 8), &[], &[]).best.is_none());
+        assert_eq!(report.best.as_deref(), Some("cyber-prime-1.1-2.6b:latest"));
+        assert_eq!(report.unused, 2);
+        assert_eq!(rank(&models[..1], machine(16, 8), &[], &[]).best.as_deref(), Some("cyber-prime-1.1-2.6b:latest"));
     }
 
     #[test]
