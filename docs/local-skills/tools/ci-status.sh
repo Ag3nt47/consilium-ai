@@ -22,7 +22,7 @@ if ! git branch -r --contains "$sha" 2>/dev/null | grep -q .; then
   exit 1
 fi
 runs=$(gh api "repos/$slug/commits/$sha/check-runs?per_page=100" \
-  --jq '.check_runs[] | [.id, .status, (.conclusion // "-"), .name] | @tsv' 2>&1)
+  --jq '.check_runs[] | [.id, .status, (.conclusion // "-"), .name, (.html_url // "-")] | @tsv' 2>&1)
 if [ $? -ne 0 ]; then
   echo "GitHub did not answer: $(printf '%s' "$runs" | head -1)"
   echo "If this says to sign in, the human runs: gh auth login"
@@ -39,11 +39,19 @@ echo "Checks for ${sha:0:7} on $slug:"
 printf '%s\n' "$runs" | awk -F'\t' '{ printf "  %-12s %-10s %s\n", $2, $3, $4 }'
 if [ -n "$failed" ]; then
   echo "RESULT: FAILED ($(printf '%s\n' "$failed" | wc -l | tr -d ' ') of $total)."
-  printf '%s\n' "$failed" | head -3 | while IFS=$'\t' read -r id status conclusion name; do
+  printf '%s\n' "$failed" | head -3 | while IFS=$'\t' read -r id status conclusion name page; do
+    # Keep gh's terminal protections enabled, including on partial log errors.
+    if ! excerpt=$(set -o pipefail; gh api "repos/$slug/actions/jobs/$id/logs" 2>/dev/null | tail -40 | cut -c1-240) || [ -z "$excerpt" ]; then
+      if [[ "$page" != "https://github.com/$slug/actions/runs/"* || ! "$page" =~ /actions/runs/[0-9]+/job/[0-9]+$ ]]; then
+        page="https://github.com/$slug/commit/$sha"
+      fi
+      echo "Log unavailable for $name. See $page"
+      continue
+    fi
     echo "--- end of the log of: $name ---"
-    gh api "repos/$slug/actions/jobs/$id/logs" 2>/dev/null | tail -40 | cut -c1-240
+    printf '%s\n' "$excerpt"
   done
-  echo "Fix the first error shown, commit, push, and run this again."
+  echo "Check the first failure before making changes."
 elif [ "$running" -gt 0 ]; then
   echo "RESULT: STILL RUNNING ($running of $total). Run this again in a few minutes."
 else
