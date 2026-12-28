@@ -87,7 +87,12 @@ fn program_files() -> Result<PathBuf, String> {
 
 #[cfg(windows)]
 fn helper_path() -> Result<PathBuf, String> {
-    Ok(program_files()?.join(HELPER_DIR).join(HELPER_EXE))
+    Ok(helper_dir()?.join(HELPER_EXE))
+}
+
+#[cfg(windows)]
+fn helper_dir() -> Result<PathBuf, String> {
+    Ok(program_files()?.join(HELPER_DIR))
 }
 
 #[cfg(windows)]
@@ -101,7 +106,7 @@ fn task_exists() -> Result<bool, String> {
         .map_err(|error| format!("Windows could not inspect the Ethernet recovery task: {error}"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Installation {
     Absent,
@@ -109,13 +114,91 @@ enum Installation {
     Partial,
 }
 
+#[cfg(any(windows, test))]
+fn classify_installation(
+    task_exists: bool,
+    helper_dir_exists: bool,
+    helper_file_exists: bool,
+    task_is_secure: bool,
+) -> Installation {
+    match (
+        task_exists,
+        helper_dir_exists,
+        helper_file_exists,
+        task_is_secure,
+    ) {
+        (false, false, false, _) => Installation::Absent,
+        (true, true, true, true) => Installation::Installed,
+        _ => Installation::Partial,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn task_sddl(sid: &str) -> String {
+    // SYSTEM owns the task. SYSTEM and an elevated administrator may maintain it; the signed-in
+    // account may only inspect and run it. A split-token, medium-integrity process therefore
+    // cannot rewrite the highest-privilege action through the account's creator permissions.
+    format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;{sid})")
+}
+
+#[cfg(windows)]
+fn task_verification_script(helper: &Path, sid: &str) -> String {
+    let helper = crate::update::ps_quote(helper);
+    task_verification_script_with_helper(&helper, sid)
+}
+
+#[cfg(any(windows, test))]
+fn task_verification_script_with_helper(helper: &str, sid: &str) -> String {
+    let sid = sid.replace('\'', "''");
+    let sddl = task_sddl(&sid).replace('\'', "''");
+    format!(
+        "$definition = $registered.Definition\n\
+         if ($definition.Actions.Count -ne 1) {{ throw 'The Ethernet recovery task action count changed.' }}\n\
+         $registeredAction = $definition.Actions.Item(1)\n\
+         if ($registeredAction.Type -ne 0 -or -not [IO.Path]::GetFullPath($registeredAction.Path).Equals([IO.Path]::GetFullPath({helper}), [StringComparison]::OrdinalIgnoreCase) -or $registeredAction.Arguments -cne '{WORKER_ARG}' -or -not [string]::IsNullOrEmpty($registeredAction.WorkingDirectory)) {{ throw 'The Ethernet recovery task action changed.' }}\n\
+         $registeredSid = $definition.Principal.UserId\n\
+         try {{ $registeredSid = ([Security.Principal.NTAccount]$registeredSid).Translate([Security.Principal.SecurityIdentifier]).Value }} catch {{ }}\n\
+         if ($registeredSid -ne '{sid}' -or $definition.Principal.LogonType -ne 3 -or $definition.Principal.RunLevel -ne 1) {{ throw 'The Ethernet recovery task principal changed.' }}\n\
+         $expectedDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new('{sddl}').GetSddlForm([Security.AccessControl.AccessControlSections]::All)\n\
+         $actualDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new($registered.GetSecurityDescriptor(7)).GetSddlForm([Security.AccessControl.AccessControlSections]::All)\n\
+         if ($actualDescriptor -cne $expectedDescriptor) {{ throw 'The Ethernet recovery task permissions changed.' }}"
+    )
+}
+
+#[cfg(windows)]
+fn task_is_secure(helper: &Path, sid: &str) -> bool {
+    let verify = task_verification_script(helper, sid);
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $service = New-Object -ComObject 'Schedule.Service'\n\
+         $service.Connect()\n\
+         $registered = $service.GetFolder('\\').GetTask('Consilium Ethernet Recovery')\n\
+         {verify}\n\
+         [Console]::Out.Write('secure')"
+    );
+    let mut command = match powershell() {
+        Ok(shell) => std::process::Command::new(shell),
+        Err(_) => return false,
+    };
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    hidden(&mut command);
+    command.output().is_ok_and(|output| {
+        output.status.success() && String::from_utf8_lossy(&output.stdout) == "secure"
+    })
+}
+
 #[cfg(windows)]
 fn installation() -> Result<Installation, String> {
-    match (task_exists()?, helper_path()?.is_file()) {
-        (false, false) => Ok(Installation::Absent),
-        (true, true) => Ok(Installation::Installed),
-        _ => Ok(Installation::Partial),
-    }
+    let task_exists = task_exists()?;
+    let helper_dir = helper_dir()?;
+    let helper = helper_dir.join(HELPER_EXE);
+    let task_is_secure = task_exists && task_is_secure(&helper, &current_user_sid()?);
+    Ok(classify_installation(
+        task_exists,
+        helper_dir.exists(),
+        helper.is_file(),
+        task_is_secure,
+    ))
 }
 
 #[cfg(windows)]
@@ -251,6 +334,8 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
          if (Test-Path -LiteralPath $helperDir) { Remove-Item -LiteralPath $helperDir -Recurse -Force }"
             .to_owned()
     } else {
+        let task_sddl = task_sddl(&sid).replace('\'', "''");
+        let verify_task = task_verification_script_with_helper("$helper", &sid);
         format!(
             "$source = {source}\n\
              if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {{ throw 'The approved Consilium build is no longer present.' }}\n\
@@ -262,10 +347,24 @@ fn setup_script(source: &Path, digest: &str, sid: &str, remove: bool) -> String 
                Copy-Item -LiteralPath $source -Destination $staged -Force\n\
                if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne '{digest}') {{ throw 'The protected Ethernet helper copy did not verify.' }}\n\
                Move-Item -LiteralPath $staged -Destination $helper -Force\n\
-               $action = New-ScheduledTaskAction -Execute $helper -Argument '{WORKER_ARG}'\n\
-               $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest\n\
-               $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)\n\
-               Register-ScheduledTask -TaskName 'Consilium Ethernet Recovery' -Action $action -Principal $principal -Settings $settings | Out-Null\n\
+               $service = New-Object -ComObject 'Schedule.Service'\n\
+               $service.Connect()\n\
+               $root = $service.GetFolder('\\')\n\
+               $definition = $service.NewTask(0)\n\
+               $definition.RegistrationInfo.Description = 'Allows this signed-in account to run the fixed, enable-only Consilium Ethernet recovery worker.'\n\
+               $definition.Principal.UserId = $identity.Name\n\
+               $definition.Principal.LogonType = 3\n\
+               $definition.Principal.RunLevel = 1\n\
+               $definition.Settings.AllowDemandStart = $true\n\
+               $definition.Settings.DisallowStartIfOnBatteries = $false\n\
+               $definition.Settings.StopIfGoingOnBatteries = $false\n\
+               $definition.Settings.ExecutionTimeLimit = 'PT1M'\n\
+               $action = $definition.Actions.Create(0)\n\
+               $action.Path = $helper\n\
+               $action.Arguments = '{WORKER_ARG}'\n\
+               $taskSddl = '{task_sddl}'\n\
+               $registered = $root.RegisterTaskDefinition('Consilium Ethernet Recovery', $definition, 18, $identity.Name, $null, 3, $taskSddl)\n\
+               {verify_task}\n\
              }} catch {{\n\
                $installError = $_.Exception.Message\n\
                $rollbackErrors = @()\n\
@@ -413,14 +512,48 @@ mod tests {
             false,
         );
         assert!(script.contains("Get-FileHash") && script.contains(&"a".repeat(64)));
-        assert!(script.contains("-Argument '--ethernet-recovery-worker'"));
-        assert!(script.contains("-LogonType Interactive -RunLevel Highest"));
+        assert!(script.contains("$action.Arguments = '--ethernet-recovery-worker'"));
+        assert!(script.contains("RegisterTaskDefinition"));
+        assert!(script.contains("$definition.Principal.LogonType = 3"));
+        assert!(script.contains("$definition.Principal.RunLevel = 1"));
+        assert!(script.contains(", 18,"));
+        assert!(script.contains("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;S-1-5-21-1234)"));
+        assert!(script.contains("GetSecurityDescriptor(7)"));
         assert!(script.contains("$identity.User.Value -ne $expectedSid"));
         assert!(script.contains("[Environment+SpecialFolder]::ProgramFiles"));
         assert!(!script.contains("$env:ProgramFiles"));
         assert!(script.contains("rollback is incomplete"));
         assert!(script.contains("Unregister-ScheduledTask -InputObject $partialTask"));
+        assert!(!script.contains("Register-ScheduledTask"));
         assert!(!script.contains("Enable-NetAdapter"));
+    }
+
+    #[test]
+    fn any_leftover_helper_directory_is_a_visible_partial_installation() {
+        assert_eq!(
+            classify_installation(false, true, false, false),
+            Installation::Partial
+        );
+        assert_eq!(
+            classify_installation(false, true, true, false),
+            Installation::Partial
+        );
+        assert_eq!(
+            classify_installation(false, false, false, false),
+            Installation::Absent
+        );
+    }
+
+    #[test]
+    fn installed_state_requires_the_exact_task_contract() {
+        assert_eq!(
+            classify_installation(true, true, true, true),
+            Installation::Installed
+        );
+        assert_eq!(
+            classify_installation(true, true, true, false),
+            Installation::Partial
+        );
     }
 
     #[test]
@@ -444,7 +577,8 @@ mod tests {
                 "S-1-5-21-1234",
                 remove,
             );
-            let mut child = Command::new(powershell())
+            let shell = powershell().expect("Windows PowerShell should have a protected path");
+            let mut child = Command::new(shell)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
