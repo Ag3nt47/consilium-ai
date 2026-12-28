@@ -1,4 +1,5 @@
 import { LocalDictationStatus, useLocalDictation } from "./transcription-ui";
+import { CleanupNotifications } from "./CleanupNotifications";
 import { CardWriting, CardWritingView, useCardTyping } from "./typed";
 import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNestedWritingDelay } from "./card-writing.mjs";
 import { clock, clockShort, day, num } from "./fmt";
@@ -8592,6 +8593,7 @@ export default function App() {
           return api.send(current, text, to, 1).then(showSentMessage);
         } : null} />
       {toast && <div className="toast">{toast}</div>}
+      {IN_APP && <CleanupNotifications />}
     </div>
   );
 }

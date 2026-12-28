@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.8
+
+- **Cleanup notices** — Consilium shows how much space is free when cleanup starts. The closing notice shows free space before and after, how much was removed, and whether any cleanup step failed. Scheduled checks that have nothing due stay quiet.
+- **Worktree cleanup** — Git has up to 15 minutes to remove a finished worktree on a busy disk. Checks still run before removal and branches stay intact.
+
 ## 0.5.7
 
 - **Your GitHub account** — Choose a public installer repository you own in Settings → Updates. Fresh installations make no release or build-status requests until connected. Changing repositories clears the previous lookup and release links.

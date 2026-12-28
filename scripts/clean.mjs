@@ -302,6 +302,7 @@ export function runScheduledPostUpdate(dataDir, opts = {}) {
       recordCleanedVersion(dataDir, version);
     } catch (error) {
       // Cleanup itself may already have reclaimed space. Keep its result for reporting.
+      opts.onCleanupError?.();
       console.warn(`Could not record the post-update cleanup check: ${error.message}`);
     }
   }
@@ -699,7 +700,10 @@ export function runClean(opts = {}) {
       console.log(`[dry-run] ${note}: ${item.path}`);
     } else if (action !== "wait") {
       try { applyWorkspace(item); }
-      catch (err) { console.warn(`Kept chat workspace ${item.path}: ${err.message}`); }
+      catch (err) {
+        opts.onCleanupError?.();
+        console.warn(`Kept chat workspace ${item.path}: ${err.message}`);
+      }
     }
   }
   const cleanableBytes = targets.reduce((sum, item) => sum + item.bytes, 0);
@@ -740,8 +744,10 @@ export function runClean(opts = {}) {
         cleanedCount++;
         reclaimedBytes += item.bytes;
         removed.push(item);
+        opts.onRemoved?.(item.bytes);
         console.log(`Removed: ${item.path} (${item.category}, ${formatBytes(item.bytes)})`);
       } catch (err) {
+        opts.onCleanupError?.();
         console.warn(`Could not remove ${item.path}: ${err.message}`);
       }
     }
@@ -751,7 +757,7 @@ export function runClean(opts = {}) {
     console.log(`[dry-run] Total cleanable: ${targets.length} items, ${formatBytes(cleanableBytes)}.`);
     return { count: targets.length, totalBytes: cleanableBytes, targets, removed };
   }
-  if (prune) pruneWorktrees(prune, opts.git || runGit);
+  if (prune && !pruneWorktrees(prune, opts.git || runGit)) opts.onCleanupError?.();
   console.log(`Clean complete: ${cleanedCount} items, reclaimed ${formatBytes(reclaimedBytes)}.`);
   return { count: cleanedCount, totalBytes: reclaimedBytes, targets, removed };
 }
@@ -766,6 +772,117 @@ export function combineCleanupResults(transition, regular) {
     targets: [...transition.targets, ...regular.targets],
     removed: [...transition.removed, ...regular.removed],
   };
+}
+
+// A single local snapshot for the app, independent of the optional Council chat summary.
+// Never publish paths, process output or error messages. A full disk must not prevent cleanup.
+function writeCleanupStatus(dataDir, status) {
+  const file = join(dataDir, "cleanup-status.json");
+  let temp;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    const path = `${file}.${process.pid}-${randomUUID().replace(/-/g, "")}.tmp`;
+    const fd = openSync(path, "wx", 0o600);
+    temp = path;
+    try {
+      writeFileSync(fd, JSON.stringify(status) + "\n");
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, file);
+  } catch {
+    if (temp) {
+      try { rmSync(temp, { force: true }); } catch {}
+    }
+  }
+}
+
+const byteCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function diskDrive(dir) {
+  if (OS !== "win32") return null;
+  try {
+    return realpathSync.native(dir).match(/^[a-z]:/i)?.[0].toUpperCase() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Run one CLI request. The scheduled transition and regular pass share one notification. */
+export function runCleanup(opts = {}) {
+  const { days, longRun, dryRun, postUpdate } = opts;
+  const dataDir = opts.customDataDir || DATA;
+  const scheduled = days !== undefined;
+  // Measure the same volume before and after, including when the profile has yet to be created.
+  const disk = existsSync(dataDir) ? dataDir : homedir();
+  const freeBefore = byteCount(freeDiskBytes(disk, opts.statfs));
+  const reason = scheduled ? cleanupDue(dataDir, days, Date.now(), freeBefore) : postUpdate ? "post-update" : "requested";
+  let running = null;
+  let failed = false;
+  let removedCount = 0;
+  let reclaimedBytes = 0;
+  let freeAfter = null;
+  const pass = {
+    ...opts,
+    onCleanupError() { failed = true; },
+    onRemoved(bytes) { removedCount++; reclaimedBytes += bytes; },
+  };
+  function start() {
+    if (dryRun || running) return;
+    running = {
+      version: 1, runId: randomUUID(), state: "running", reason: reason ?? "post-update",
+      startedAt: Date.now(), finishedAt: null, freeBefore, freeAfter: null,
+      reclaimedBytes: null, removedCount: null, drive: diskDrive(disk),
+    };
+    writeCleanupStatus(dataDir, running);
+    if (scheduled) opts.startLog?.(dataDir);
+  }
+
+  let skipCheckoutOutputs = false;
+  let postUpdateRun = null;
+  let result;
+  try {
+    if (scheduled && longRun) {
+      try {
+        const transition = runScheduledPostUpdate(dataDir, {
+          ...pass,
+          onCleanup(version) {
+            start();
+            console.log(`Consilium post-update cleanup for ${version}`);
+          },
+        });
+        postUpdateRun = transition.result;
+        skipCheckoutOutputs = transition.skipCheckoutOutputs;
+      } catch (error) {
+        if (running) failed = true;
+        skipCheckoutOutputs = true;
+        console.warn(`Could not record the post-update cleanup check: ${error.message}`);
+      }
+    }
+    if (!reason && !postUpdateRun) {
+      if (!running) console.log(`The last scheduled cleanup was less than ${days} day(s) ago and the disk has room; nothing to do.`);
+      return null;
+    }
+    if (reason) {
+      start();
+      if (scheduled) console.log(`Consilium scheduled cleanup, ${new Date().toISOString()} (${reason})`);
+    }
+    const regularRun = reason ? runClean({ ...pass, scheduled, skipCheckoutOutputs }) : null;
+    result = combineCleanupResults(postUpdateRun, regularRun);
+    if (scheduled && reason && !dryRun) markCleaned(dataDir);
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    if (running) {
+      freeAfter = byteCount(freeDiskBytes(disk, opts.statfs));
+      writeCleanupStatus(dataDir, {
+        ...running, state: failed ? "failed" : "finished", finishedAt: Math.max(running.startedAt, Date.now()),
+        freeAfter, reclaimedBytes: byteCount(reclaimedBytes), removedCount,
+      });
+    }
+  }
+  return { reason: reason ?? "post-update", result, freeBefore, freeAfter };
 }
 
 // Direct CLI invocation
@@ -813,7 +930,7 @@ is kept. Conversations and task boards are never touched.
       console.error("--post-update only accepts --dry-run");
       process.exit(2);
     }
-    runClean({ dryRun, postUpdate: true });
+    runCleanup({ dryRun, postUpdate: true });
     process.exit(0);
   }
   const all = args.has("--all");
@@ -833,53 +950,17 @@ is kept. Conversations and task boards are never touched.
   }
 
   const dueAt = argv.indexOf("--if-due");
-  const freeBefore = freeDiskBytes(DATA);
-  let reason = "requested";
-  let skipCheckoutOutputs = false;
-  let postUpdateRun = null;
+  const days = dueAt >= 0 ? Number(argv[dueAt + 1]) : undefined;
   if (dueAt >= 0) {
-    const days = Number(argv[dueAt + 1]);
     if (!Number.isInteger(days) || days < 1 || days > 30) {
       console.error("--if-due takes a whole number of days from 1 to 30");
       process.exit(2);
     }
-    let logging = false;
-    if (longRun) {
-      try {
-        const transition = runScheduledPostUpdate(DATA, {
-          dryRun,
-          onCleanup(version) {
-            if (!dryRun) {
-              logTo(DATA);
-              logging = true;
-            }
-            console.log(`Consilium post-update cleanup for ${version}`);
-          },
-        });
-        postUpdateRun = transition.result;
-        skipCheckoutOutputs = transition.skipCheckoutOutputs;
-      } catch (error) {
-        skipCheckoutOutputs = true;
-        console.warn(`Could not record the post-update cleanup check: ${error.message}`);
-      }
-    }
-    reason = cleanupDue(DATA, days, Date.now(), freeBefore);
-    if (!reason) {
-      if (!postUpdateRun) {
-        console.log(`The last scheduled cleanup was less than ${days} day(s) ago and the disk has room; nothing to do.`);
-        process.exit(0);
-      }
-    } else {
-      if (!dryRun && !logging) logTo(DATA);
-      console.log(`Consilium scheduled cleanup, ${new Date().toISOString()} (${reason})`);
-    }
   }
 
-  const regularRun = reason ? runClean({ dryRun, all, target, repos, worktrees, data, force, skipCheckoutOutputs, scheduled: dueAt >= 0 }) : null;
-  const result = combineCleanupResults(postUpdateRun, regularRun);
-  if (dueAt >= 0 && reason && !dryRun) markCleaned(DATA);
-  if (args.has("--notify") && !dryRun) {
-    const note = { reason: reason ?? "post-update", computer: hostname().replace(/\.local$/, ""), result, freeBefore, freeAfter: freeDiskBytes(DATA) };
+  const outcome = runCleanup({ dryRun, all, target, repos, longRun, worktrees, data, force, days, startLog: logTo });
+  if (outcome && args.has("--notify") && !dryRun) {
+    const note = { ...outcome, computer: hostname().replace(/\.local$/, "") };
     // The health report walks every worktree again, so it is made only for a run worth reporting.
     const text = cleanupNote(note) && cleanupNote({ ...note, warnings: healthReport().warnings });
     if (text) {

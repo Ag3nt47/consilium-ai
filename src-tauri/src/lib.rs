@@ -8,6 +8,7 @@ mod approvals;
 mod agent_roster;
 mod agent_updates;
 mod chat_workspace;
+mod cleanup_report;
 mod cli_updates;
 mod api_stream;
 mod apiagent;
@@ -1831,6 +1832,12 @@ fn release_check_requested() -> bool {
 #[tauri::command]
 async fn offline_update_status() -> Result<offline_update::Status, String> {
     ui_request::blocking(|| Ok(data_dir().map(|data| offline_update::status(&data)).unwrap_or_default())).await
+}
+
+/// Read only this profile's most recent cleanup report. Polling never starts a cleanup.
+#[tauri::command]
+async fn cleanup_status() -> Result<Option<cleanup_report::Status>, String> {
+    ui_request::blocking(|| Ok(data_dir().and_then(|data| cleanup_report::read(&data)))).await
 }
 
 /// Turns automatic install-and-restart on or off (Settings → Updates).
@@ -4107,6 +4114,7 @@ pub fn run() {
             stress_test_link,
             release_check_requested,
             offline_update_status,
+            cleanup_status,
             request_peer_update,
             restart_app,
             agent_branches,
