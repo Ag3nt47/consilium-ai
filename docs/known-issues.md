@@ -173,6 +173,11 @@ library on every start, so it is replaced on update. Add new findings to
   The repo is UTF-8 without BOM, LF. Write files with
   `[IO.File]::WriteAllText($p, $text, [Text.UTF8Encoding]::new($false))`, check `git diff --stat`.
 
+- **Cleanup says "Could not remove …: spawnSync git ETIMEDOUT" and that worktree is never removed.**
+  Git was stopped part-way through deleting it, and the missing files then count as uncommitted
+  work. If `git status -s` there shows only ` D` lines, run `git restore .` in it and the next
+  cleanup removes it. Removals now get 15 minutes; inspections still get one.
+
 ## Working together
 - Never delete a worktree, branch or folder you didn't create: another AI's uncommitted work was
   lost that way. `git worktree list` shows whose is whose (`ai/<agent>-<computer>/…` branches).
