@@ -112,6 +112,26 @@ try {
   for (const card of references) assert.equal(await pilot(card.name, cards).count(), 1);
   await choose(pilot(references[0].name, cards), "claude");
   expected[references[0].name] = "claude";
+  const redTeam = page.getByRole("region", { name: "Red Team AI" });
+  const locals = redTeam.getByRole("list", { name: "Local AIs", exact: true });
+  await page.setViewportSize({ width: 760, height: 520 });
+  await button("Local AIs (1)", redTeam).click();
+  assert.deepEqual(await locals.locator("strong").allTextContents(), ["Qwen Coder"]);
+  assert.equal(await redTeam.getByRole("list", { name: "Red Team AI models" }).getByRole("listitem").count(), 11);
+  assert.ok(await locals.evaluate((list) => {
+    const frame = list.closest(".red-team-list").getBoundingClientRect();
+    const row = list.firstElementChild.getBoundingClientRect();
+    const council = list.closest(".agents").getBoundingClientRect();
+    return row.top >= Math.max(frame.top, council.top) && row.bottom <= Math.min(frame.bottom, council.bottom);
+  }), "the shortcut reveals a complete local AI row at the minimum window size");
+  await button("Turn Off Qwen Coder", locals).click({ trial: true });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await button("Turn off all local AIs").click();
+  await button("Turn On Qwen Coder", locals).waitFor();
+  assert.equal(await locals.locator("small").innerText(), "Off");
+  assert.deepEqual(await assignments(), expected);
+  await button("Turn on all local AIs").click();
+  await button("Turn Off Qwen Coder", locals).waitFor();
   await page.locator(".red-team-toggle").click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const apps = page.locator(".app-harness");

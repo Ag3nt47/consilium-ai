@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { councilGroups, localPowerSwitches, redTeamCards, redTeamCard } from "../src/council-groups.mjs";
+import { councilGroups, localPowerSwitches, redTeamCards, redTeamCard, redTeamCatalogue } from "../src/council-groups.mjs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const power = readFileSync(new URL("../src/localpower.tsx", import.meta.url), "utf8");
@@ -46,6 +46,36 @@ test("every catalogue harness and configured or local Red Team model works witho
   assert.doesNotMatch(section, /runCouncilHarness/);
   assert.match(picker, /No AIs available/);
   assert.match(picker, /<PilotPicker [^>]*name=\{harness\.name\}/);
+});
+
+test("the Red Team catalogue keeps all five local AIs visible even when none can answer", () => {
+  const members = ["llama3", "Llama", "DeepSeek-R1-8B", "Qwen Coder", "Phi"].map((name) => ({
+    id: name.toLowerCase().replace(/[^a-z0-9]/g, ""), name, member: true, local_model: true, local_power: "off", available: false,
+  }));
+  const cloud = { id: "cloud", member: true, available: true };
+  const { locals, models } = redTeamCatalogue([cloud, ...members]);
+  assert.deepEqual(locals, members);
+  assert.equal(models.length, 11);
+  assert.ok(models.every(({ card, member }) => card.kind !== "harness" && !member));
+  assert.deepEqual(redTeamCatalogue([cloud]).locals, []);
+});
+
+test("catalogue members take priority over aliases and archived tags stay in recovery", () => {
+  const member = { id: "qwen", local_model: true, member: true, local_power: "starting", ollama_tag: "qwen" };
+  const alias = { ...member, id: "alias", member: false, ollama_tag: "registry.ollama.ai/library/Qwen:latest" };
+  const spare = { ...alias, id: "spare", local_power: "off", ollama_tag: "phi:mini" };
+  const remote = { id: "remote", member: true, local_model: true, available: false };
+  const special = { ...member, id: "special", red_team: "deephat-v2", ollama_tag: "deephat-v2" };
+  const other = { ...special, id: "other", member: false };
+  const archive = { model: "qwen:latest" };
+  const agents = [alias, other, member, special, remote, spare];
+  const { locals, models } = redTeamCatalogue(agents);
+  assert.deepEqual(locals, [member, remote, spare]);
+  const match = models.find(({ card }) => card.id === special.red_team);
+  assert.equal(match.member, special);
+  assert.equal(match.configuredMatch, undefined);
+  assert.equal(redTeamCatalogue([other]).models.find(({ card }) => card.id === other.red_team).configuredMatch, other);
+  assert.deepEqual(redTeamCatalogue(agents, [archive]).locals, [remote, spare]);
 });
 
 test("archived models keep a card, separate from the live list and ordinary power buttons", () => {

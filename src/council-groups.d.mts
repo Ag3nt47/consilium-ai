@@ -22,6 +22,12 @@ export type ArchiveCard = Archive & { name: string; red_team?: string };
 export function councilGroups<T extends CouncilGroupMember>(members: readonly T[], archives?: readonly Archive[]): {
   cloud: T[]; local: T[]; redTeam: T[]; archived: ArchiveCard[]; ordered: T[];
 };
+export function redTeamCatalogue<T extends CouncilGroupMember & { member: boolean }>(
+  agents: readonly T[], archives?: readonly ArchiveCard[],
+): {
+  locals: T[];
+  models: { card: RedTeamCard; member?: T; configuredMatch?: T; archive?: ArchiveCard }[];
+};
 
 /** What the Local AIs divider's Turn on and Turn off buttons can do right now. */
 export function localPowerSwitches(

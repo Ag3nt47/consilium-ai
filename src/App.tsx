@@ -6232,7 +6232,7 @@ export default function App() {
           })}
           <ArchivedLocals items={councilList.archived} divider={!councilList.local.length} recover={storage.recover} />
           </div>
-          <RedTeamSection agents={councilList.redTeam} configured={agents.filter((a) => a.local_model && a.red_team && !a.member)}
+          <RedTeamSection agents={agents}
             archives={councilList.archived} recover={storage.recover} move={storage.move}
             pilots={pilots} openHarness={setHarnessPanel}
             conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} memoryMb={pressure?.total_memory_mb} />

@@ -1,6 +1,7 @@
 import catalogue from "../src-tauri/src/red_team.json" with { type: "json" };
 
 export const redTeamCards = catalogue;
+const modelCards = redTeamCards.filter((card) => card.kind !== "harness");
 
 export function redTeamCard(model) {
   const key = model.trim().split("/").pop().split(":")[0].toLowerCase();
@@ -22,6 +23,21 @@ export function councilGroups(members, archives = []) {
   const local = members.filter((member) => member.local_model && !member.red_team
     && !(member.ollama_tag && moved.has(tag(member.ollama_tag))));
   return { cloud, local, redTeam, archived, ordered: [...cloud, ...local] };
+}
+
+/** Catalogue visibility follows configuration, even when an AI cannot currently answer. */
+export function redTeamCatalogue(agents, archives = []) {
+  const { local, redTeam } = councilGroups(agents, archives);
+  const models = modelCards.map((card) => {
+    const member = redTeam.find((a) => a.member && a.red_team === card.id);
+    const configuredMatch = member ? undefined : redTeam.find((a) => a.red_team === card.id);
+    const archive = archives.find((item) => item.red_team === card.id);
+    return { card, member, configuredMatch, archive };
+  });
+  // Keep distinct Council identities, but don't offer to add a tag already in the Council.
+  const joined = new Set(agents.filter((a) => a.member && a.ollama_tag).map((a) => tag(a.ollama_tag)));
+  const locals = local.filter((a) => a.member || !a.ollama_tag || !joined.has(tag(a.ollama_tag)));
+  return { locals, models };
 }
 
 /**

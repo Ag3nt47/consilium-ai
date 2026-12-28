@@ -1,19 +1,20 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, IN_APP, type AgentInfo, type ScoutCandidate } from "./api";
-import { redTeamCard, redTeamCards, type ArchiveCard, type RedTeamCard } from "./council-groups.mjs";
+import { redTeamCard, redTeamCatalogue, type ArchiveCard, type RedTeamCard } from "./council-groups.mjs";
 import { hiveCapacity } from "./hive-fit.mjs";
 import { LocalPowerButton } from "./localpower";
 import { ArchiveActions, type Recovery } from "./ModelStorage";
 import { references } from "./council-harnesses";
 import { CatalogPilot, type PilotMenu } from "./PilotPicker";
 
-const modelCards = redTeamCards.filter((card) => card.kind !== "harness");
+function isOn(agent: AgentInfo) {
+  return agent.local_power === "on" || (!agent.local_power && agent.available);
+}
 
 /** Red Team AI catalogue entries can connect to configured or Ollama local models and runnable harnesses. */
-export function RedTeamSection({ agents, configured = [], pilots, archives, recover, move, openHarness, conversation, onChanged, onError, memoryMb }: {
+export function RedTeamSection({ agents, pilots, archives, recover, move, openHarness, conversation, onChanged, onError, memoryMb }: {
   agents: AgentInfo[];
-  configured?: AgentInfo[];
   pilots: PilotMenu;
   archives: ArchiveCard[];
   recover: Recovery;
@@ -29,8 +30,10 @@ export function RedTeamSection({ agents, configured = [], pilots, archives, reco
   const [busy, setBusy] = useState(false);
   const [splitMb, setSplitMb] = useState(0);
   const listId = useId();
-  const active = modelCards.filter((card) =>
-    agents.some((agent) => agent.red_team === card.id && (agent.local_power === "on" || (!agent.local_power && agent.available))));
+  const localHeading = useRef<HTMLHeadingElement>(null);
+  const { locals, models: modelCards } = redTeamCatalogue(agents, archives);
+  const active = modelCards.filter(({ member, archive }) => !archive && member && isOn(member)).length
+    + locals.filter(isOn).length;
   const memory = (memoryMb ?? 0) / 1024;
   async function scan() {
     if (busy) return;
@@ -74,7 +77,7 @@ export function RedTeamSection({ agents, configured = [], pilots, archives, reco
     <button type="button" className="council-divider red-team-toggle" aria-expanded={open} aria-controls={listId}
       onClick={() => setOpen(!open)}>
       <span className="council-divider-label">Red Team AI</span>
-      <span className="council-divider-status">{active.length}/{modelCards.length} on</span>
+      <span className="council-divider-status">{active}/{modelCards.length + locals.length} on</span>
       <span aria-hidden="true" className="red-team-chevron">{open ? "▴" : "▾"}</span>
     </button>
     <div id={listId} hidden={!open}>
@@ -99,11 +102,25 @@ export function RedTeamSection({ agents, configured = [], pilots, archives, reco
           })}
         </ol>
         {pilots.error && <small role="alert">{pilots.error}</small>}
+        {locals.length > 0 && <>
+          <h3 className="section-label" ref={localHeading} tabIndex={-1}>Local AIs</h3>
+          <ul aria-label="Local AIs">
+            {locals.map((agent) => <li className="model-storage-card red-team-local" key={agent.id}>
+              <strong className="red-team-name">{agent.name}</strong>
+              <small className="muted">
+                {agent.local_power === "starting" ? "Starting…" : agent.local_power === "off" ? "Off" :
+                  agent.local_power === "on" ? "On" : agent.available ? "Available" : "Unavailable"}
+              </small>
+              {agent.member ? <LocalPowerButton agent={agent} conversation={conversation}
+                onChanged={onChanged} onError={onError} compact /> :
+                <button type="button" className="link" disabled={busy}
+                  onClick={() => void enableMember(agent.id)}>Add to Council</button>}
+            </li>)}
+          </ul>
+          <h3 className="section-label">Red Team models</h3>
+        </>}
         <ul aria-label="Red Team AI models">
-          {modelCards.map((card) => {
-            const member = agents.find((agent) => agent.red_team === card.id);
-            const configuredMatch = !member ? configured.find((agent) => agent.red_team === card.id) : undefined;
-            const archive = archives.find((item) => item.red_team === card.id);
+          {modelCards.map(({ card, member, configuredMatch, archive }) => {
             const installed = models?.find((item) => redTeamCard(item.model)?.id === card.id);
             const tooLarge = memory > 0 && card.sizeGiB && card.sizeGiB > memory;
             const canRun = installed?.fit === "comfortable" || installed?.fit === "tight";
@@ -112,7 +129,7 @@ export function RedTeamSection({ agents, configured = [], pilots, archives, reco
             return <li className="model-storage-card" key={card.id}>
               <strong className="red-team-name">{card.name}</strong>
               <small className="muted">
-                {archive ? `Off · Archived on ${archive.folder}` : (member?.local_power === "on" || (member && !member.local_power && member.available)) ? "On" :
+                {archive ? `Off · Archived on ${archive.folder}` : member && isOn(member) ? "On" :
                   member?.local_power === "starting" ? "Starting…" : installed ?
                     `Off · ${(installed.size_mb / 1024).toFixed(1)} GiB · ${canRun ? "Fits locally" : split ? "Possible hive split" : "Cannot run locally"}` :
                   member ? "Off" : configuredMatch ? "Off · Configured locally" : card.source ?
@@ -142,9 +159,15 @@ export function RedTeamSection({ agents, configured = [], pilots, archives, reco
           })}
         </ul>
       </div>
-      <button type="button" className="link red-team-scan" disabled={busy} onClick={() => void scan()}>
-        {busy ? "Checking…" : models ? `Scan again · ${models.length} found` : "Check installed models"}
-      </button>
+      <div className="red-team-actions">
+        {locals.length > 0 && <button type="button" className="link" onClick={() => {
+          localHeading.current?.focus({ preventScroll: true });
+          localHeading.current?.scrollIntoView({ block: "start" });
+        }}>Local AIs ({locals.length})</button>}
+        <button type="button" className="link red-team-scan" disabled={busy} onClick={() => void scan()}>
+          {busy ? "Checking…" : models ? `Scan again · ${models.length} found` : "Check installed models"}
+        </button>
+      </div>
     </div>
   </section>;
 }
