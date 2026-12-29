@@ -261,7 +261,6 @@ pub struct Changes {
 
 static FILES: Mutex<()> = Mutex::new(());
 static CACHE: crate::file_cache::FileCache<Option<std::collections::HashSet<String>>> = crate::file_cache::FileCache::new();
-static WAITING_FOR: Mutex<Option<String>> = Mutex::new(None);
 
 fn load(data: &Path) -> Result<Saved, String> {
     saved::read_to_change(&data.join(FILE))
@@ -498,7 +497,7 @@ impl Engine {
 
     /// Does the next thing there is to do, if any.
     pub(crate) fn night_step(self: &Arc<Self>, now: u64) -> Result<(), String> {
-        let set_waiting = |why: Option<String>| *WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()) = why;
+        let set_waiting = |why: Option<String>| *self.night_waiting.lock().unwrap_or_else(|e| e.into_inner()) = why;
         if !self.data.join(FILE).exists() {
             return Ok(());
         }
@@ -1049,7 +1048,7 @@ End with one of these lines:\nREVIEW: pass\nREVIEW: fix\nAfter `fix`, list what 
         lessons.truncate(LESSONS_SHOWN);
         Ok(View {
             running, overlaps, settings: all.settings, home: all.home, project: all.project, jobs: all.jobs, shift: all.shift, lessons,
-            waiting_for: running.then(|| WAITING_FOR.lock().unwrap_or_else(|e| e.into_inner()).clone()).flatten(),
+            waiting_for: running.then(|| self.night_waiting.lock().unwrap_or_else(|e| e.into_inner()).clone()).flatten(),
         })
     }
 

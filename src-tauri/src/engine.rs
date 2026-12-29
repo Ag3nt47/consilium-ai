@@ -292,6 +292,8 @@ pub struct Engine {
     /// Conversations whose Auto-continue check is running now. The window's recheck and the end
     /// of a turn can both schedule one a few milliseconds apart; only one may post an approval.
     continuing: InFlight,
+    /// What the night shift is waiting for, if anything. Kept per engine, so two never share it.
+    pub(crate) night_waiting: Mutex<Option<String>>,
     saved_deliveries: Arc<InFlight>,
     /// One delayed Auto-continue check per conversation. A true value means that the check was
     /// requested solely for Auto-run approvals and can be dropped when Auto-run is turned off.
@@ -372,6 +374,7 @@ impl Engine {
             #[cfg(test)]
             after_stopped_snapshot: Mutex::new(None),
             continuing: InFlight::default(),
+            night_waiting: Mutex::new(None),
             saved_deliveries: Arc::new(InFlight::default()),
             rechecking: Mutex::default(),
         })
