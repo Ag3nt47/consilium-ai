@@ -292,6 +292,8 @@ pub struct Engine {
     /// Conversations whose Auto-continue check is running now. The window's recheck and the end
     /// of a turn can both schedule one a few milliseconds apart; only one may post an approval.
     continuing: InFlight,
+    /// What the night shift is waiting for, if anything. Kept per engine, so two never share it.
+    pub(crate) night_waiting: Mutex<Option<String>>,
     saved_deliveries: Arc<InFlight>,
     /// One delayed Auto-continue check per conversation. A true value means that the check was
     /// requested solely for Auto-run approvals and can be dropped when Auto-run is turned off.
@@ -372,6 +374,7 @@ impl Engine {
             #[cfg(test)]
             after_stopped_snapshot: Mutex::new(None),
             continuing: InFlight::default(),
+            night_waiting: Mutex::new(None),
             saved_deliveries: Arc::new(InFlight::default()),
             rechecking: Mutex::default(),
         })
@@ -3570,6 +3573,17 @@ impl TaskNote {
         (crate::tasks::handoff::issued_binding(assignment, id) == *issued).then_some(id)
     }
 
+    /// A request of the human's own that names no task, answered without task lines, has no
+    /// assignment to protect. Its `BEYOND:` line stays an ordinary question for a cloud AI;
+    /// guarding it as unresolved board work would drop the request for help.
+    fn outside_the_board(focus: &crate::local_focus::Focus, replies: &[&str]) -> bool {
+        !focus.continuing() && focus.explicit_task_numbers().is_empty()
+            && replies.iter().all(|reply| {
+                crate::tasks::task_lines(reply).is_empty()
+                    && !matches!(crate::local_focus::beyond_in(reply), Some((Some(_), _)))
+            })
+    }
+
     fn check_handoff(&self, focus: &crate::local_focus::Focus, report: &str, conversations: &Path) -> crate::tasks::CheckHandoff {
         use crate::tasks::CheckHandoff;
         match self.failed_check_task(focus, report, conversations) {
@@ -3585,6 +3599,9 @@ impl TaskNote {
         // All board commands in a correction go through the assignment check. Otherwise
         // an unrelated priority change or reopen would reach the ordinary write path.
         if beyond.is_none() && tasks::task_lines(correction).is_empty() {
+            return None;
+        }
+        if Self::outside_the_board(focus, &[report, correction]) {
             return None;
         }
         let handoff = self.check_handoff(focus, report, conversations);
@@ -4525,7 +4542,7 @@ checking what it would remove (list the folder first), so everything else still 
                                 let mut first = first;
                                 let handoff = task_note.check_handoff(focus, &first.text, workload_host.store.dir());
                                 let task = handoff.number();
-                                check_handoff = Some(handoff);
+                                check_handoff = (!TaskNote::outside_the_board(focus, &[&first.text])).then_some(handoff);
                                 first.text = format!(
                                     "{}\n\n{note}\n\n{}",
                                     crate::work_check::hold_done(first.text.trim_end()),
@@ -6223,7 +6240,14 @@ mod tests {
         assert_eq!(prompts.len(), 1, "no third try: {}", prompts.last().map(|(_, prompt)| &prompt[prompt.len().saturating_sub(900)..]).unwrap_or_default());
         assert!(prompts[0].1.contains(&format!("`{FAILS}` has failed 2 times")), "the brief warned that this was the last try");
         assert!(reply.text.contains(&format!("The check `{FAILS}` has failed 3 times for this request, which is the limit for a local AI.\nBEYOND: `{FAILS}` fails 3 times: {WHY}")), "{}", reply.text);
-        assert!(crate::prompt::mentioned_agents(&reply.text).is_empty(), "{}", reply.text);
+        // An ordinary request asks the available helper directly and leaves the board alone.
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec!["checkb".into()], 1));
+        let helper = host.cloud_helper(&engine.config.regular().members, &agents::installed);
+        assert_eq!(crate::prompt::mentioned_agents(&reply.text), helper.as_slice(), "{}", reply.text);
+        assert!(crate::tasks::task_lines(&reply.text).is_empty(), "{}", reply.text);
+        if helper.is_none() {
+            assert!(reply.text.contains("No cloud AI is in this council"), "{}", reply.text);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6269,6 +6293,29 @@ mod tests {
             assert!(change.note.is_none() && change.checked_recipient.is_none() && held.count == 1, "{action}");
         }
         assert!(note.correction_handoff(&focus, report, "Checking again.", root).is_none());
+        // The human's own request with no task is not board work: its plea for help is kept
+        // as an ordinary question. Naming a task anywhere keeps the assignment guard.
+        let ask = engine.store.append(&conv, "human", "message", vec![who.into()], "Change the width type to usize").unwrap();
+        let own = crate::local_focus::focus(&[ask], who, true).unwrap();
+        let beyond = "BEYOND: the check keeps failing";
+        assert!(TaskNote::outside_the_board(&own, &["It should pass now."]));
+        let check = note.correction_handoff(&own, "It should pass now.", beyond, root);
+        assert!(check.is_none());
+        let board = tasks::load(root, &conv);
+        assert_eq!(
+            crate::local_focus::hand_over(beyond, who, &board, Some("claude"), false, check.as_ref()).as_deref(),
+            Some("BEYOND: the check keeps failing\n@claude this request is beyond a local model (the check keeps failing). Please take it when you can."),
+        );
+        let unavailable = crate::local_focus::hand_over(beyond, who, &board, None, false, check.as_ref()).unwrap();
+        assert!(unavailable.contains("No cloud AI is in this council"), "{unavailable}");
+        assert!(tasks::task_lines(&unavailable).is_empty() && crate::prompt::mentioned_agents(&unavailable).is_empty());
+        for (focus, report, correction) in [
+            (&own, "TASK: done #2", beyond), (&own, "It should pass now.", "BEYOND: #2 - too large"),
+            (&own, "It should pass now.", "BEYOND: stuck\nTASK: blocked #2 - stuck"), (&named, "Done.", beyond), (&focus, "Done.", beyond),
+        ] {
+            assert!(!TaskNote::outside_the_board(focus, &[report, correction]), "{report} / {correction}");
+            assert!(note.correction_handoff(focus, report, correction, root).is_some(), "{report} / {correction}");
+        }
         let mut ops = tasks::task_lines("TASK: blocked Second active task - check failed");
         guard.normalize(&tasks::load(root, &conv), &mut ops);
         assert_eq!(tasks::retain_numbered_ops(&mut ops, &named.explicit_task_numbers()), 0);

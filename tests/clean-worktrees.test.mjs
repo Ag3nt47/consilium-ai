@@ -450,6 +450,9 @@ test("a scheduled cleanup is due on its first check, every N days, and sooner on
     assert.equal(cleanupDue(data, 2, now + DAY, 5 * GB), "low-disk", "a nearly full disk brings it forward");
     assert.equal(cleanupDue(data, 2, now + DAY, 50 * GB), null, "a disk with room does not");
     assert.equal(cleanupDue(data, 2, now + 60 * 60 * 1000, 5 * GB), null, "but not again an hour after a cleanup that could not free enough");
+    assert.equal(cleanupDue(data, 2, now + 4 * 60 * 60 * 1000, 6 * GB), null, "low, not critical: half a day");
+    assert.equal(cleanupDue(data, 2, now + 4 * 60 * 60 * 1000, 4 * GB), "low-disk", "almost full: again after three hours");
+    assert.equal(cleanupDue(data, 2, now + 2 * 60 * 60 * 1000, 4 * GB), null, "but not sooner");
 
     writeFileSync(join(data, "clean-last-run.txt"), "not a time");
     assert.equal(cleanupDue(data, 2, now), "first");
