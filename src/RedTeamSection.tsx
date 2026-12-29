@@ -9,7 +9,7 @@ import { references } from "./council-harnesses";
 import { CatalogPilot, type PilotMenu } from "./PilotPicker";
 
 /** Red Team AI harnesses can connect to configured local models and Council pilots. */
-export function RedTeamSection({ agents, archives, recover, move, pilots, openHarness, openDefensiveReview, conversation, onChanged, onError, transferFor }: {
+export function RedTeamSection({ agents, archives, recover, move, pilots, openHarness, openDefensiveReview, confirmMember, conversation, onChanged, onError, transferFor }: {
   agents: AgentInfo[];
   archives: ArchiveCard[];
   recover: Recovery;
@@ -17,6 +17,7 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
   pilots?: PilotMenu;
   openHarness?: (id: string) => void;
   openDefensiveReview: () => void;
+  confirmMember: (agent: AgentInfo) => boolean;
   conversation: string | null;
   onChanged: () => Promise<void>;
   onError: (error: string) => void;
@@ -30,11 +31,11 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
   const locals = redTeamLocalModels(agents, archives);
   const readyLocals = locals.filter((agent) => agent.local_power === "on" || (!agent.local_power && agent.available)).length;
 
-  async function enableMember(agentId: string) {
-    if (busy) return;
+  async function enableMember(agent: AgentInfo) {
+    if (busy || !confirmMember(agent)) return;
     setBusy(true);
     try {
-      await api.setMember(agentId, true);
+      await api.setMember(agent.id, true);
       await onChanged();
     } catch (e) {
       onError(String(e));
@@ -56,7 +57,7 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
       <ol aria-label="Harnesses">
         {references.map((card, index) => {
           const saved = pilots?.saved.find((h) => h.id === card.id);
-          const pilot = saved?.agent ? pilots?.agentsFor(card.kind).find((a) => a.id === saved.agent) : undefined;
+          const pilot = saved?.agent ? pilots?.agents.find((a) => a.id === saved.agent) : undefined;
           const pilotState = pilot?.local_power === "off" ? " · Off" : pilot?.local_power === "starting" ? " · Starting…" : "";
           return <li className="model-storage-card red-team-harness" key={card.id}>
             <strong className="red-team-name">
@@ -65,9 +66,12 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
               {card.name}
             </strong>
             <small className="muted">
-              {pilot ? `Harness · ${pilot.name}${pilotState}` : saved?.agent ? `Harness · ${saved.agent} · Unavailable` : "Harness · No pilot assigned"}
+              {pilot ? `Report review · ${pilot.name}${pilotState}` : saved?.agent ? `Report review · ${saved.agent} · Unavailable` : "Report review · No pilot assigned"}
             </small>
-            {openHarness && <button type="button" className="link" onClick={() => openHarness(card.id)}>{pilot ? "Run" : "Manage"}</button>}
+            {openHarness && <button type="button" className="link" onClick={() => {
+              if (!saved) pilots?.assign(card, "");
+              openHarness(card.id);
+            }}>Review report</button>}
             {pilots && <CatalogPilot menu={pilots} harness={card} />}
           </li>;
         })}
@@ -86,7 +90,7 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
             {agent.local_power &&
               <LocalPowerButton agent={agent} conversation={conversation} onChanged={onChanged} onError={onError} compact />}
             {!agent.member && <button type="button" className="link" disabled={busy}
-              onClick={() => void enableMember(agent.id)}>Add to Council</button>}
+              onClick={() => void enableMember(agent)}>Add to Council</button>}
             {agent.ollama_tag && agent.local_power === "off" &&
               <button type="button" className="link" disabled={busy} onClick={() => void move(agent.ollama_tag!, onChanged)
                 .catch((e) => onError(String(e)))}>Move to drive…</button>}

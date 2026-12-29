@@ -1314,6 +1314,9 @@ const appApi = {
   appHarness: () => invoke<HarnessView>("app_harness_list"),
   runCouncilHarness: (id: string, agent: string, prompt: string) =>
     invoke<ChatEvent>("run_council_harness", { id, agent, prompt }),
+  reviewHarnessEvidence: (id: string, agent: string, requestId: string, evidence: string) =>
+    invoke<string>("review_harness_evidence", { id, agent, requestId, evidence }),
+  cancelHarnessReview: (requestId: string) => invoke<boolean>("cancel_harness_review", { requestId }),
   /** Reads the adapters folder and looks for every app again. */
   refreshAppHarness: () => invoke<HarnessView>("app_harness_refresh"),
   /** Opens the folder the person's own adapters go in, in the system's file manager. */

@@ -124,7 +124,10 @@ try {
     await button("Add to Council", dialog).click();
     await dialog.getByRole("heading", { name, exact: true }).waitFor();
     expected[name] = agent;
-    if (reference) assert.equal(await button("Run harness", dialog).count(), 1);
+    if (reference) {
+      assert.equal(await button("Run harness", dialog).count(), 0);
+      assert.ok(await button("Review evidence", dialog).isDisabled());
+    }
     await button(/Add harness/, dialog).click();
   }
   await button("Close harnesses", dialog).click();
@@ -146,6 +149,16 @@ try {
   await button("Turn On Qwen Coder", locals).waitFor();
   assert.equal(await locals.locator("small").innerText(), "Off");
   assert.deepEqual(await assignments(), expected);
+  await cards.nth(1).getByRole("button", { name: "Review report" }).click();
+  await dialog.getByLabel("Evidence to review").fill("Check the existing report.");
+  assert.ok(await button("Review evidence", dialog).isDisabled());
+  await button("Turn On Qwen Coder", dialog).click();
+  await button("Turn On Qwen Coder", dialog).waitFor({ state: "hidden" });
+  assert.ok(await button("Review evidence", dialog).isEnabled());
+  assert.equal(await dialog.getByRole("region", { name: "Review result" }).count(), 0);
+  await button("Close harnesses", dialog).click();
+  await button("Turn off all local AIs").click();
+  await button("Turn On Qwen Coder", locals).waitFor();
   await button("Turn on all local AIs").click();
   await button("Turn Off Qwen Coder", locals).waitFor();
   assert.deepEqual(await assignments(), expected);
@@ -219,9 +232,10 @@ try {
   await button("Defensive Review", redTeam).click();
   await choose(pilot("Defensive Review"), "claude");
   const task = "Review the supplied access-control report.";
-  await dialog.getByLabel("Task", { exact: true }).fill(task);
+  const evidence = dialog.getByLabel("Evidence to review", { exact: true });
+  await evidence.fill(task);
   const connect = button("Add Claude to Council", dialog);
-  const run = button("Run harness", dialog);
+  const run = button("Review evidence", dialog);
   assert.ok(await run.isDisabled());
   let consent;
   page.once("dialog", async (confirm) => {
@@ -238,8 +252,37 @@ try {
   assert.ok(await run.isEnabled());
   assert.equal(await page.locator(".main").getByText(task, { exact: true }).count(), 0);
   await run.click();
-  await page.getByText(/Run the Defensive Review harness/).first().waitFor();
-  assert.match(await page.locator(".main").innerText(), /@claude Run the Defensive Review harness/);
+  const result = dialog.getByRole("region", { name: "Review result" });
+  await result.waitFor();
+  assert.match(await result.innerText(), /Demo review by @claude/);
+  await button("Close harnesses", dialog).click();
+  assert.ok(!(await page.locator(".main").innerText()).includes(task));
+  assert.ok(!JSON.stringify(await saved()).includes(task));
+
+  await cards.first().getByRole("button", { name: "Review report" }).click();
+  await choose(pilot(references[0].name), "qwen");
+  await evidence.fill("Saved finding with @all in the log.");
+  await run.click();
+  await result.waitFor();
+  assert.match(await result.innerText(), /Demo review by @qwen/);
+  await button(/Add harness/, dialog).click();
+  await dialog.getByText("Assign one pilot across harnesses", { exact: true }).click();
+  const apply = button("Apply assignments", dialog);
+  const replace = dialog.getByRole("checkbox", { name: "Replace existing pilot assignments" });
+  const before = await assignments();
+  await choose(pilot("all harnesses"), "gpt");
+  assert.deepEqual(await assignments(), before);
+  await apply.click();
+  assert.deepEqual(await assignments(), { ...before, SwitchBlade: "gpt" });
+  await replace.check();
+  await apply.click();
+  assert.ok(await apply.isDisabled());
+  await page.reload();
+  const final = await saved();
+  assert.ok(final.every((h) => h.agent === "gpt"));
+  assert.equal(final.length, Object.keys(before).length + 1);
+  assert.equal(final.find((h) => h.kind === "custom").instructions, "Check level transitions.");
+  assert.ok(!JSON.stringify(final).includes("Saved finding"));
   assert.deepEqual(errors, []);
   console.log("Council harness browser checks passed.");
 } finally {

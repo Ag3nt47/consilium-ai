@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  SUPER_HARNESS, DEFENSIVE_REVIEW, configuredHarnessPilots, configuredPilotBlocker, withBuiltIns,
+  SUPER_HARNESS, DEFENSIVE_REVIEW, configuredHarnessPilots, configuredPilotBlocker, withBuiltIns, isReportReview,
   PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
 } from "../src/council-harnesses.ts";
 
@@ -37,7 +37,7 @@ test("adding from any list and changing a pilot updates just that harness, inclu
   }
 });
 
-test("Red Team catalogue harnesses accept pilots and build runnable prompts without saved overrides", () => {
+test("each catalogue report has its own reviewer and can never build a normal tool-enabled turn", () => {
   assert.equal(references.length, 4);
   for (const card of references) {
     const [item] = restore([{ ...card, name: "renamed", instructions: "override", agent: "gpt" }]);
@@ -45,9 +45,8 @@ test("Red Team catalogue harnesses accept pilots and build runnable prompts with
     assert.equal(harnessBlocker(item, { id: "gpt", access: "edit" }, "/test", [adapter]), "");
     assert.match(harnessBlocker(item, { id: "qwen", access: "edit", local_power: "off" }, "/test", [adapter]), /switched off/);
     assert.match(harnessBlocker(item, { id: "qwen", access: "edit", local_power: "starting" }, "/test", [adapter]), /starting/);
-    const prompt = harnessPrompt(item, "Test");
-    assert.match(prompt, new RegExp(`Run the ${card.name} harness\\.`));
-    assert.match(prompt, /Red Team AI harness workflow/);
+    assert.equal(isReportReview(item), true);
+    assert.throws(() => harnessPrompt(item, "Test", adapter), /separate evidence review/);
     assert.deepEqual(restore([{ ...card, kind: "app" }]), []);
   }
 });
@@ -118,14 +117,20 @@ test("configured cloud and local providers can be assigned before joining, and t
   assert.match(harnessBlocker({ ...code, agent: local.id }, joinedLocal, null), /switched off/);
 });
 
-test("Defensive Review is restored from the shipped instructions and uses supplied evidence", () => {
+test("unreachable custom providers remain assignable but cannot submit a request", () => {
+  for (const local_model of [false, true]) {
+    const ai = { id: "named", custom: true, local_model, available: false, local_power: local_model ? "on" : undefined };
+    assert.deepEqual(configuredHarnessPilots([ai], []), [ai]);
+    assert.match(configuredPilotBlocker({ ...ai, member: true }, [], false), /unavailable/);
+  }
+});
+
+test("Defensive Review ignores saved instructions and never runs as a chat message", () => {
   const review = { ...presetHarness(DEFENSIVE_REVIEW), agent: "gpt" };
   assert.deepEqual(restore([{ ...review, instructions: "override" }]), [review]);
-  const prompt = harnessPrompt(review, "Review these access logs.");
-  assert.match(prompt, /Use only the material provided/);
-  assert.match(prompt, /recommend remediation/);
-  assert.match(prompt, /Do not contact targets, run tools/);
-  assert.match(prompt, /Task\nReview these access logs\.$/);
+  assert.equal(isReportReview(review), true);
+  assert.throws(() => harnessPrompt(review, "Log entry"), /separate evidence review/);
+  for (const h of [game, code, custom, app, SUPER_HARNESS]) assert.equal(isReportReview(h), false);
 });
 
 test("Add and the Council hover tree open the harness runner without using the composer selection", () => {
@@ -133,9 +138,8 @@ test("Add and the Council hover tree open the harness runner without using the c
   const ui = read("App.tsx");
   assert.match(ui, /setAddPanel\("harness"\)[\s\S]{0,100}Add New Harnesses/);
   assert.match(ui, /<CouncilControlTree name=\{harness\.name\} card=\{card\}/);
-  assert.match(ui, /harnessAgents = councilList\.ordered\.filter\(harnessPilotReady\)/);
-  assert.match(ui, /<HarnessRow [^>]*agents=\{pilots\.agentsFor\(h\.kind\)\}/);
-  assert.match(ui, /kind === "reference" \? harnessAgents : configuredPilots/);
+  assert.match(ui, /agents: configuredHarnessPilots\(agents, storage\.archives\)/);
+  assert.match(ui, /<HarnessRow [^>]*agents=\{pilots\.agents\}/);
   assert.match(ui, /menuLabel=\{pilotLabel\(harness\.name\)\}/);
   assert.match(ui, /<PilotOptions agents=\{agents\} name=\{harness\.name\} value=\{harness\.agent\} choose=\{open\}/);
   assert.match(ui, /agent !== undefined && h\.agent !== agent/);

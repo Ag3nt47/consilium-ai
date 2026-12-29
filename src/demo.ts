@@ -1066,6 +1066,13 @@ export const demoApi = {
   }),
   requestPeerResources: async () => "demo-memory-scan",
   agents: async () => activeAgents.map((agent) => ({ ...agent })),
+  localPowerOn: async (id: string) => {
+    const local = activeAgents.find((agent) => agent.id === id && agent.local_power);
+    if (!local) throw new Error("Choose an available local model.");
+    local.local_power = "on";
+    return { id, state: "on" as const, freed: [], need_mb: 0, available_mb: 0, short_by_mb: null,
+      top_apps: [], detail: "Turned on in the demo." };
+  },
   localPowerAllOn: async () => {
     const local = activeAgents.filter((agent) => agent.local_power);
     await new Promise((resolve) => window.setTimeout(resolve, 600));
@@ -1418,6 +1425,9 @@ export const demoApi = {
   appHarness: async (): Promise<HarnessView> => demoHarness(),
   runCouncilHarness: async (id: string, agent: string, prompt: string) =>
     demoLive.say("human", `@${agent} ${prompt}`, "message", [agent], id),
+  reviewHarnessEvidence: async (_id: string, agent: string, _requestId: string, _evidence: string) =>
+    `Demo review by @${agent}. No evidence was sent.`,
+  cancelHarnessReview: async () => false,
   refreshAppHarness: async (): Promise<HarnessView> => demoHarness(),
   openAppHarnessFolder: async () => { throw new Error("The adapters folder opens in the app, not the demo"); },
   mcpServers: async (): Promise<McpView> => demoMcp(),

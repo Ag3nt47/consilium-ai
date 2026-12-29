@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, type AgentInfo } from "./api";
 import { PILOT_ACTION, PilotPicker, type PilotMenu } from "./PilotPicker";
+import { LocalPowerButton } from "./localpower";
 import { sortAdapters, triedMark, type HarnessAdapter } from "./app-harness.mjs";
 import { HarnessIcon } from "./HarnessIcon";
-import { PRESETS, appHarness, harnessBlocker, harnessPrompt, nameTaken, presetHarness, references, type Harness } from "./council-harnesses";
+import { DEFENSIVE_REVIEW, PRESETS, SUPER_HARNESS, appHarness, harnessBlocker, harnessPrompt, isReportReview, nameTaken, presetHarness, references, type Harness } from "./council-harnesses";
+import { planHarnessAssignments } from "./harness-assignment";
 
 interface Props {
   versionMark?: React.ReactNode;
@@ -17,16 +19,52 @@ interface Props {
   busy: boolean;
   pilotBlocker: (agent: AgentInfo) => string;
   connect: (agent: AgentInfo) => Promise<void>;
+  refreshPilots: () => Promise<void>;
   launch: (agent: string, prompt: string) => Promise<void>;
   close: () => void;
 }
 
-export default function CouncilHarnesses({ pilots, save, initial, back, conversation, workspace, busy, pilotBlocker, connect, launch, close, versionMark, switchBladeUpdates }: Props) {
-  const { saved } = pilots;
+function AssignAcrossHarnesses({ pilots, adapters, save }: Pick<Props, "pilots" | "save"> & { adapters: HarnessAdapter[] }) {
+  const [id, setId] = useState("");
+  const [replace, setReplace] = useState(false);
+  const [notice, setNotice] = useState("");
+  const pilot = pilots.agents.find((a) => a.id === id);
+  const catalog = [SUPER_HARNESS, ...PRESETS.map(presetHarness), ...references,
+    ...adapters.map(appHarness), ...pilots.saved.filter((h) => h.kind === "custom")];
+  const plan = planHarnessAssignments(pilots.saved, catalog, pilots.agents, id, replace);
+  const changes = plan.added + plan.assigned + plan.replaced;
+  return <details className="harness-batch">
+    <summary>Assign one pilot across harnesses</summary>
+    <div>
+      <small>Includes SwitchBlade, presets, custom harnesses, app cards and defensive report reviews.
+        This saves choices on this computer. It won’t add an AI to the Council, start a model or send a task.</small>
+      <PilotPicker name="all harnesses" agents={pilots.agents} value={id}
+        choose={(value) => { setId(value); setReplace(false); setNotice(""); }} />
+      <label><input type="checkbox" checked={replace} disabled={!pilot}
+        onChange={(e) => { setReplace(e.target.checked); setNotice(""); }} /> Replace existing pilot assignments</label>
+      <div className="harness-row">
+        <small role="status">{notice || (pilot
+          ? `${plan.added} new · ${plan.assigned} unassigned · ${plan.replaced} replacements`
+          : "Choose a pilot to preview changes.")}</small>
+        <button type="button" className="btn" disabled={!pilot || !changes} onClick={() => {
+          if (!pilot || !changes) return;
+          save(plan.next);
+          setNotice(`Assigned ${pilot.name} to ${changes} ${changes === 1 ? "harness" : "harnesses"}.`);
+          setReplace(false);
+        }}>Apply assignments</button>
+      </div>
+    </div>
+  </details>;
+}
+
+export default function CouncilHarnesses({ pilots, save, initial, back, conversation, workspace, busy, pilotBlocker, connect, refreshPilots, launch, close, versionMark, switchBladeUpdates }: Props) {
+  const { saved, agents } = pilots;
   const dialog = useRef<HTMLDialogElement>(null);
   const openedIn = useRef(conversation);
   const sending = useRef(false);
   const [action, setAction] = useState<"run" | "connect" | null>(null);
+  const requestId = useRef("");
+  const [report, setReport] = useState("");
   const [error, setError] = useState("");
   const [active, setActive] = useState(initial);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -41,22 +79,19 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const [appError, setAppError] = useState("");
   const [scan, setScan] = useState(0);
   const selected = saved.find((h) => h.id === active);
-  const agents = selected ? pilots.agentsFor(selected.kind) : [];
+  const reviewing = selected && isReportReview(selected);
   const runner = agents.find((a) => a.id === selected?.agent);
   const preset = PRESETS.find((p) => p.id === active);
   const task = drafts[active] ?? "";
   const apps = adapters?.filter((a) => !saved.some((h) => h.id === appHarness(a).id)) ?? [];
   const cards = references.filter((card) => !saved.some((h) => h.id === card.id));
-  const referenceAdapter = selected?.kind === "reference"
-    ? adapters?.find((a) => `reference:${a.id}` === selected.id)
-    : undefined;
   const app = apps.find((a) => appHarness(a).id === catalogId);
   const catalogItem = app ? appHarness(app) : cards.find((card) => card.id === catalogId);
   const chatBlocker = !conversation ? "Open a conversation before running a harness."
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
     : busy ? "Wait for the current turn to finish before running a harness." : "";
-  const needsConnection = selected?.kind !== "reference" && !!runner && !runner.member;
-  const providerBlocker = runner && selected?.kind !== "reference" ? pilotBlocker(runner) : "";
+  const needsConnection = !!runner && !runner.member;
+  const providerBlocker = runner ? pilotBlocker(runner) : "";
   const blocker = chatBlocker || providerBlocker || (selected
     ? harnessBlocker(selected, runner, workspace, adapters) : "");
   const working = action !== null;
@@ -64,7 +99,10 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
-    return () => element.close();
+    return () => {
+      if (requestId.current) void api.cancelHarnessReview(requestId.current).catch(() => {});
+      element.close();
+    };
   }, []);
 
   useEffect(() => {
@@ -84,6 +122,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   }, [scan]);
 
   function choose(id: string) {
+    setReport("");
     setActive(id);
     setEditing(false);
     setRemoving(false);
@@ -101,7 +140,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   }
 
   function draftPicker(item: Harness) {
-    return <PilotPicker key={item.id} agents={pilots.agentsFor(item.kind)} name={item.name} value={pilotDrafts[item.id] ?? ""}
+    return <PilotPicker key={item.id} agents={agents} name={item.name} value={pilotDrafts[item.id] ?? ""}
       choose={(agent) => setPilotDrafts({ ...pilotDrafts, [item.id]: agent })} />;
   }
 
@@ -137,16 +176,24 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   }
 
   async function run() {
-    if (sending.current || !selected || !runner || blocker || !task.trim()) return;
+    if (sending.current || !conversation || !selected || !runner || blocker || !task.trim()) return;
     sending.current = true;
     setAction("run");
     setError("");
     try {
-      await launch(runner.id, harnessPrompt(selected, task, referenceAdapter));
+      if (reviewing) {
+        setReport("");
+        requestId.current = crypto.randomUUID();
+        const text = await api.reviewHarnessEvidence(conversation, runner.id, requestId.current, task);
+        setReport(text);
+        return;
+      }
+      await launch(runner.id, harnessPrompt(selected, task));
       close();
     } catch (reason) {
-      setError(`Couldn’t start the harness. ${reason}`);
+      setError(reviewing ? String(reason) : `Couldn’t start the harness. ${reason}`);
     } finally {
+      requestId.current = "";
       sending.current = false;
       setAction(null);
     }
@@ -182,7 +229,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
         {saved.map((h) => <button type="button" key={h.id} disabled={working} aria-current={active === h.id}
           onClick={() => choose(h.id)}>
           <strong>{h.name}{h.kind === "builtin" && versionMark}</strong>
-          <small>{h.agent ? pilots.agentsFor(h.kind).find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
+          <small>{h.agent ? agents.find((a) => a.id === h.agent)?.name ?? "AI unavailable" : PILOT_ACTION}</small>
         </button>)}
         <button type="button" disabled={working} aria-current={!active} onClick={() => choose("")}>＋ Add harness</button>
       </nav>}
@@ -196,7 +243,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             <textarea rows={6} maxLength={8000} value={instructions} onChange={(e) => setInstructions(e.target.value)}
               placeholder="Review the level layout for pacing, landmarks and difficulty spikes. Suggest three changes and a playtest for each." />
           </label>
-          <PilotPicker agents={pilots.agentsFor("custom")}
+          <PilotPicker agents={agents}
             name={selected?.name} value={newPilot} choose={setNewPilot} />
           <small>Saved on this computer. Each run includes these instructions in the chat.</small>
           <div className="harness-row">
@@ -207,7 +254,8 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
           </div>
         </> : !selected ? <>
           <h3>Add a harness to the Council</h3>
-          <p>Choose a cloud or local AI for each harness now or later in the Council.</p>
+          {adapters && !appError && <AssignAcrossHarnesses pilots={pilots} adapters={adapters}
+            save={(next) => { save(next); setPilotDrafts({}); setCatalogId(""); }} />}
           <div className="harness-presets">
             {PRESETS.map((p) => {
               const added = saved.find((h) => h.id === p.id);
@@ -216,7 +264,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
                 <HarnessIcon id={p.id} />
                 <strong>{p.name}</strong>
                 <small>{p.description}</small>
-                {added ? <PilotPicker agents={pilots.agentsFor(added.kind)} name={added.name} value={added.agent}
+                {added ? <PilotPicker agents={agents} name={added.name} value={added.agent}
                   choose={(agent) => pilots.assign(added, agent)} /> : draftPicker(item)}
                 {added ? <button type="button" className="link" aria-label={`Manage ${p.name} in Council`}
                   onClick={() => choose(p.id)}>✓ In Council</button> :
@@ -246,7 +294,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div>
             {catalogItem && draftPicker(catalogItem)}
             {app && <small>{app.can.join(" · ")} {triedMark(app)}</small>}
-            {catalogItem?.kind === "reference" && <small>Run through your chosen pilot in this chat.</small>}
+            {catalogItem?.kind === "reference" && <small>Review an existing report and get suggested fixes.</small>}
           </> : adapters && !appError && <small>No more apps to add. Manage adapters in Settings → Tools → App harness.</small>}
           <button type="button" className="btn ghost" onClick={editCustom}>＋ Create custom harness</button>
           {back && <button type="button" className="link harness-back" onClick={back}>Back</button>}
@@ -273,25 +321,35 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </details> : selected.kind === "app" ? <div className="harness-row">
               <small>App harness</small>{refresh}
             </div> : selected.kind === "reference" ? <p>
-              Run the {selected.name} Red Team AI workflow with your chosen pilot within this chat’s permissions.
+              Paste an existing {selected.name} report for remediation advice. This review won’t launch {selected.name}.
             </p> : preset && <p>{preset.description}</p>}
             <PilotPicker agents={agents} name={selected.name} disabled={working} value={selected.agent}
-              choose={(agent) => { pilots.assign(selected, agent); setError(""); }} />
+              choose={(agent) => { pilots.assign(selected, agent); setError(""); setReport(""); }} />
             {needsConnection && <button type="button" className="btn ghost" disabled={working || !!chatBlocker}
               onClick={() => void connectPilot()}>{action === "connect" ? "Adding…" : `Add ${runner.name} to Council`}</button>}
-            <label>Task
+            {!working && !chatBlocker && !providerBlocker && runner?.local_power === "off" &&
+              <LocalPowerButton key={runner.id} agent={runner} conversation={conversation}
+                onChanged={refreshPilots} onError={setError} />}
+            <label>{reviewing ? "Evidence to review" : "Task"}
               <textarea rows={4} maxLength={12000} disabled={working} value={task}
-                placeholder={selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}
-                onChange={(e) => { setDrafts({ ...drafts, [active]: e.target.value }); setError(""); }} />
+                placeholder={reviewing ? DEFENSIVE_REVIEW.example : selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}
+                onChange={(e) => { setDrafts({ ...drafts, [active]: e.target.value }); setError(""); setReport(""); }} />
             </label>
-            {blocker ? <small role="status">{blocker}</small> :
+            {blocker ? <small role="status">{blocker}</small> : reviewing ?
+              <small>Only the pasted evidence and review instructions go to {runner ? (runner.local_model ? runner.name + "’s configured model server" : runner.company) : "the chosen pilot"}.
+                The answer stays in this window until you switch harnesses or close it.</small> :
               <small>{!workspace || runner?.access === "chat" ? "Chat only. Include any relevant code in the task." :
                 "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.</small>}
             <div className="harness-row">
               <small>{runner && `Assigned to ${runner.name}`}</small>
-              <button type="button" className="btn primary" disabled={working || !runner || !task.trim() || !!blocker}
-                onClick={() => void run()}>{action === "run" ? "Starting…" : "Run harness"}</button>
+              {reviewing && action === "run" ?
+                <button type="button" className="btn" onClick={() => void api.cancelHarnessReview(requestId.current)
+                  .catch((e) => setError(String(e)))}>Stop review</button> :
+                <button type="button" className="btn primary" disabled={working || !runner || !task.trim() || !!blocker}
+                  onClick={() => void run()}>{reviewing ? "Review evidence" : action === "run" ? "Starting…" : "Run harness"}</button>}
             </div>
+            {reviewing && report && <div className="harness-report" role="region" aria-label="Review result"
+              aria-live="polite" tabIndex={0}>{report}</div>}
           </>}
         </>}
         {appError && !editing && (!selected || selected.kind === "app") && <small role="alert">{appError}</small>}

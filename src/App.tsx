@@ -6085,11 +6085,8 @@ export default function App() {
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
   const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
-  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && !offHere.includes(a.id) && (a.available || isLocalOffline(a));
-  const harnessAgents = councilList.ordered.filter(harnessPilotReady);
-  const configuredPilots = configuredHarnessPilots(agents, storage.archives);
   const pilots = {
-    agentsFor: (kind: Harness["kind"]) => kind === "reference" ? harnessAgents : configuredPilots,
+    agents: configuredHarnessPilots(agents, storage.archives),
     saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
   };
@@ -6110,7 +6107,7 @@ export default function App() {
       : downloadError || updateNote || (prefs.autoUpdate && (council?.auto_install_updates ?? true)
         ? "Checks at startup and installs with Consilium when idle." : "Automatic updates are limited by your Consilium update settings.")}</small>
   </div>;
-  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={pilots.agentsFor(h.kind)} versionMark={switchBladeMark} open={(agent) => {
+  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={pilots.agents} versionMark={switchBladeMark} open={(agent) => {
     if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
     setHarnessPanel(h.id);
   }} />;
@@ -6496,7 +6493,7 @@ export default function App() {
           </button>)}
           </div>
           <RedTeamSection agents={agents} archives={councilList.archived} recover={storage.recover} move={storage.move}
-            pilots={pilots} openHarness={setHarnessPanel}
+            pilots={pilots} openHarness={setHarnessPanel} confirmMember={confirmCouncilMember}
             openDefensiveReview={() => {
               if (!harnesses.some((h) => h.id === DEFENSIVE_REVIEW.id)) pilots.assign(presetHarness(DEFENSIVE_REVIEW), "");
               setHarnessPanel(DEFENSIVE_REVIEW.id);
@@ -7246,7 +7243,8 @@ export default function App() {
           <CouncilHarnesses pilots={pilots} save={saveHarnesses}
             versionMark={switchBladeMark} switchBladeUpdates={switchBladeUpdates}
             initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
-            connect={connectHarnessPilot} pilotBlocker={(agent) => configuredPilotBlocker(agent, offHere, isExhausted(agent))}
+            connect={connectHarnessPilot} refreshPilots={refreshAgentsAfterPower}
+            pilotBlocker={(agent) => configuredPilotBlocker(agent, offHere, isExhausted(agent))}
             launch={launchHarness}
             back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
             close={addPanel === "harness" ? closeAddPanel : () => setHarnessPanel(null)} />

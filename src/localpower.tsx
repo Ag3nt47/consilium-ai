@@ -154,7 +154,8 @@ export function LocalPowerButton({
           </div>
         </div>
       </div>,
-      document.body,
+      // A native modal makes everything outside it inert, including a warning on the body.
+      powerButton.current?.closest("dialog") ?? document.body,
     )}
   </>;
 }
