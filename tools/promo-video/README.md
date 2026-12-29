@@ -22,6 +22,7 @@ samples (`content.mjs`, a made-up weather-station kit called Skylark), played th
 | `music.py` | Writes the music bed as numbers. Nothing is sampled, so it is free to publish. |
 | `assemble.mjs` | Fades, narration, music, the `.srt` captions and the YouTube text (`youtube.txt` is its template). |
 | `thumbnail.mjs`, `thumbnail.html` | The YouTube thumbnail: a hive of eight results around the Consilium icon. Six are frames of the recorded scenes; the T. rex and the anime shot are photographed from the app's own demo conversations. |
+| `readme-gif.mjs` | Cuts the first GIF in the main README (`docs/media/council-demo.gif`) from the finished video. |
 
 ## Make it
 
@@ -36,6 +37,7 @@ python voice.py kokoro-v1.0.onnx voices-v1.0.bin      # the narration, in the vo
 PROMO_OUT=final node scenes.mjs all                                # 2560x1440, about an hour on four cores
 PROMO_PYTHON=python node assemble.mjs                              # out/Consilium-<version>-promo-1440p.mp4
 node thumbnail.mjs                                                 # out/Consilium-<version>-thumbnail.jpg
+node readme-gif.mjs                                                # docs/media/council-demo.gif, needs gifsicle
 ```
 
 While working on a scene, `PROMO_SCALE=1 PROMO_PROBE=30 node scenes.mjs ask` plays it in about a
