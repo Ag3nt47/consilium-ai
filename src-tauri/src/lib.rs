@@ -176,6 +176,7 @@ mod waiting;
 pub mod wallpaper;
 mod web_downloads;
 mod web_panes;
+mod full_screen;
 mod practice;
 mod work_check;
 mod file_check;
@@ -3894,6 +3895,9 @@ pub fn run() {
             if matches!(event, WindowEvent::Destroyed) {
                 web_downloads::view_closed(window.app_handle(), window.label());
             }
+            if matches!(event, WindowEvent::Resized(_)) && window.label() == "main" {
+                full_screen::follow(window);
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if cfg!(target_os = "macos") && window.label() == "main" {
                     api.prevent_close();
@@ -4060,6 +4064,7 @@ pub fn run() {
             web_panes::web_pane_place,
             web_panes::web_pane_go,
             web_panes::web_pane_close,
+            full_screen::full_screen,
             project_workspace_save,
             project_workspace_share,
             project_workspace_module_guard,
