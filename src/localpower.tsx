@@ -40,8 +40,6 @@ export function LocalPowerButton({
   const [memoryWarning, setMemoryWarning] = useState<LocalPowerReport | null>(null);
   const [reportedPower, setReportedPower] = useState<LocalPowerReport["state"] | null>(null);
   const requestRevision = useRef(0);
-  const titleId = useId();
-  const detailsId = useId();
   const powerButton = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   // The completed power command is newer than a status read taken during its preflight.
@@ -114,49 +112,61 @@ export function LocalPowerButton({
       <span className="local-power-icon" aria-hidden="true">⏻</span> {label}
     </button>
     {memoryWarning && createPortal(
-      <div className="modal-backdrop" onClick={(event) => {
-        event.stopPropagation();
-        dismissWarning();
-      }}>
-        <div
-          className="modal confirm-modal"
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby={titleId}
-          aria-describedby={detailsId}
-          onClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              event.preventDefault();
-              event.stopPropagation();
-              dismissWarning();
-            }
-            if (event.key === "Tab") {
-              const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
-              const next = wrappedFocusIndex(buttons.indexOf(document.activeElement as HTMLButtonElement), buttons.length, event.shiftKey);
-              if (next >= 0) {
-                event.preventDefault();
-                event.stopPropagation();
-                buttons[next].focus();
-              }
-            }
-          }}
-        >
-          <h2 id={titleId}>Start {agent.name} with low memory?</h2>
-          <p id={detailsId} style={{ whiteSpace: "pre-line" }}>{shortMemoryMessage(memoryWarning)}</p>
-          <div className="confirm-actions">
-            <button type="button" className="btn" autoFocus onClick={dismissWarning}>
-              Cancel
-            </button>
-            <button type="button" className="btn primary" onClick={() => void toggle(true)}>
-              Start anyway
-            </button>
-          </div>
-        </div>
-      </div>,
-      document.body,
+      <LowMemoryWarning agent={agent} report={memoryWarning} cancel={dismissWarning} proceed={() => void toggle(true)} />,
+      // A native modal makes everything outside it inert, including a warning on the body.
+      powerButton.current?.closest("dialog") ?? document.body,
     )}
   </>;
+}
+
+export function LowMemoryWarning({ agent, report, cancel, proceed }: {
+  agent: AgentInfo;
+  report: LocalPowerReport;
+  cancel: () => void;
+  proceed: () => void;
+}) {
+  const titleId = useId();
+  const detailsId = useId();
+  return <div className="modal-backdrop" onClick={(event) => {
+    event.stopPropagation();
+    cancel();
+  }}>
+    <div
+      className="modal confirm-modal"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      aria-describedby={detailsId}
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          cancel();
+        }
+        if (event.key === "Tab") {
+          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+          const next = wrappedFocusIndex(buttons.indexOf(document.activeElement as HTMLButtonElement), buttons.length, event.shiftKey);
+          if (next >= 0) {
+            event.preventDefault();
+            event.stopPropagation();
+            buttons[next].focus();
+          }
+        }
+      }}
+    >
+      <h2 id={titleId}>Start {agent.name} with low memory?</h2>
+      <p id={detailsId} style={{ whiteSpace: "pre-line" }}>{shortMemoryMessage(report)}</p>
+      <div className="confirm-actions">
+        <button type="button" className="btn" autoFocus onClick={cancel}>
+          Cancel
+        </button>
+        <button type="button" className="btn primary" onClick={proceed}>
+          Start anyway
+        </button>
+      </div>
+    </div>
+  </div>;
 }
 
 /**

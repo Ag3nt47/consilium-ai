@@ -2,27 +2,46 @@
 
 ## Run a harness from the Council
 
-Open **Add → Add New Harnesses**. Choose **Game Development** to implement and playtest a feature,
+Open **Modules → Harness pilots** or **Add → Add New Harnesses**. Choose **Game Development** to implement and playtest a feature,
 **Code Analysis** to request a review without edits, or **Create custom harness** to save your own
 instructions. You can also select an app or catalogue entry. Use **Choose Pilot Ai** on the harness
-to pick a cloud or local Council member, then select **Add to Council**. You can leave the pilot
+to pick a configured cloud or local AI, then select **Add to Council**. You can leave the pilot
 unassigned and choose one later.
+
+To set several at once, open **Assign one pilot across harnesses**. Choose a pilot to preview how
+many cards will be added or updated. **Apply assignments** adds missing cards and fills empty
+assignments. Enable **Replace existing pilot assignments** to change other pilots too. These choices
+include app cards, even for apps you have yet to install. Saving assignments does not enroll an AI,
+start a model or send a request.
 
 Every app under **Settings → Tools and terminal → App harness** has the same picker. Selecting
 a pilot there adds the harness to the Council or updates its existing row. You can save a pilot
 before installing an app. Use **Refresh apps** after installing software or adding an adapter.
-An app needs a detected installation and a command adapter to run. The four reference cards
-under **Red Team AI** can save a pilot and join the Council, but have no runnable adapters.
+An app needs a detected installation and a command adapter to run.
+
+Use **Red Team AI → Defensive Review** or **Review report** on a catalogue card to examine existing
+findings. Each card remembers its own reviewer. Remove sensitive information before pasting up to
+12,000 characters. **Review evidence** sends the pasted text and fixed review instructions to the
+selected provider using Chat access. Consilium leaves out conversation history, project files,
+attachments and shared memory. Provider privacy and account settings still apply. The answer appears
+as plain text in the dialog. Copy any results you want to keep before editing or closing it.
+**Stop review** cancels the request. Reviews time out after five minutes. This mode does not launch
+catalogue tools or run commands from reports.
 
 In **Council → Harnesses**, hover over the harness or activate **Choose Pilot Ai** with a click or
-Enter. The menu groups ready AIs by cloud and local and shows their current access. Select an AI
+Enter. The menu groups configured AIs by cloud and local and shows their current access. Select an AI
 to open the task form. **Run or manage** keeps the previous assignment. **No pilot assigned**
 clears the choice for just that harness. Escape closes the menu without changing the pilot.
-Enter a task and select **Run harness**. Only that button submits work. The task and instructions
+For ordinary harnesses, enter a task and select **Run harness**. The task and instructions
 appear in the shared chat. The regular message draft, attachments and AI selections stay in place.
 
-Start a run in an idle chat on the computer that owns it. The picker lists ready Council members
-that are on in that chat. If the selected AI becomes unavailable, choose another or turn it back on.
+Start a run in an idle chat on the computer that owns it. General-purpose harnesses and
+**Defensive Review** can save a configured cloud or local AI as a pilot before it joins the
+Council. If the pilot has not joined, use **Add [AI] to Council** in the harness and confirm.
+Selecting **Run harness** or **Review evidence** starts a switched-off local pilot after checking
+available memory. If memory is short, choose **Cancel** or **Start anyway**. Closing the panel
+during startup cancels the request. A model that already started can stay on.
+**SwitchBlade** can use a cloud or local pilot for an explicit run.
 App adapters require a project folder and at least **Edit project** access. Normal command approvals
 and access settings still apply. Without a project, the other workflows can use the text in the chat.
 
