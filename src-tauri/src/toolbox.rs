@@ -85,18 +85,39 @@ task needs native analysis",
         source: "https://github.com/VirtualDrivers/Virtual-Display-Driver",
         about: "Windows only: adds a virtual monitor so a network display extends the desktop instead of copying the main screen. The package installs the VDD Control app; open it and choose Install Driver (asks for admin rights), or install MttVDD.inf with its bundled devcon",
     },
+    CatalogTool {
+        name: "Cisco Skill Scanner",
+        detect: "skill-scanner",
+        source: "https://github.com/cisco-ai-defense/skill-scanner",
+        about: "optional Apache-2.0 scanner from Cisco AI Defense that reads agent skill folders (SKILL.md and their scripts) for prompt injection, data exfiltration and malicious code before a skill is enabled. PyPI `cisco-ai-skill-scanner`; needs Python 3.11 to 3.14; command `skill-scanner`. Run its offline analyzers by default: its LLM and cloud analyzers send skill text to an outside service and need the human's approval and their own key. A clean report is not proof a skill is safe",
+    },
+    CatalogTool {
+        name: "Cisco MCP Scanner",
+        detect: "mcp-scanner",
+        source: "https://github.com/cisco-ai-defense/mcp-scanner",
+        about: "optional Apache-2.0 scanner from Cisco AI Defense that checks MCP servers and their tool descriptions for hidden instructions and other threats before a server is registered with an AI. PyPI `cisco-ai-mcp-scanner`; needs Python 3.11.4 or newer; command `mcp-scanner`. Use its local YARA analyzer by default: its API and LLM analyzers send tool descriptions to an outside service and need the human's approval and their own key. A clean report is not proof a server is safe",
+    },
+    CatalogTool {
+        name: "Sandbox Runtime",
+        detect: "srt",
+        source: "https://github.com/anthropics/sandbox-runtime",
+        about: "optional Apache-2.0 command sandbox from Anthropic (`srt`) that runs one command with file and network limits enforced by the operating system: sandbox-exec on macOS, bubblewrap on Linux, a dedicated local account and firewall rules on Windows. npm `@anthropic-ai/sandbox-runtime`; needs Node 22.12 or newer. On Windows the package alone does nothing until its one-time `windows-install` step, which asks for admin rights, adds a local account and firewall rules, and needs its own elevated-command request",
+    },
 ];
 
 /// The exact, pinned install command for a catalog tool on `os`, when one is known. Tools without
 /// one are installed by asking an AI to find the right command and REQUEST it.
 fn install_for(name: &str, os: &str) -> Option<String> {
     let windows = os == "windows";
+    let pip = if windows { "pip" } else { "pip3" };
     match name {
-        "AnonRouter" => Some(format!(
-            "{} install --user anonrouter-confidential==0.1.3.post1",
-            if windows { "pip" } else { "pip3" }
-        )),
+        "AnonRouter" => Some(format!("{pip} install --user anonrouter-confidential==0.1.3.post1")),
         "REA (Reverse Engineer Anything)" => Some("npm install --global --ignore-scripts rea-agents@6.9.0".into()),
+        "Cisco Skill Scanner" => Some(format!("{pip} install --user cisco-ai-skill-scanner==2.3.4")),
+        "Cisco MCP Scanner" => Some(format!("{pip} install --user cisco-ai-mcp-scanner==4.8.9")),
+        "Sandbox Runtime" => {
+            Some("npm install --global --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.84".into())
+        }
         "Sunshine" if windows => {
             Some("winget install --id LizardByte.Sunshine --exact --version 2026.914.233613 --source winget".into())
         }
@@ -105,6 +126,12 @@ fn install_for(name: &str, os: &str) -> Option<String> {
         ),
         _ => None,
     }
+}
+
+/// Optional downloads the human approves one at a time: the page's "Install all" leaves them out,
+/// so each is installed only from its own Install button or its own request.
+fn approved_singly(name: &str) -> bool {
+    matches!(name, "Cisco Skill Scanner" | "Cisco MCP Scanner" | "Sandbox Runtime")
 }
 
 /// A catalog tool as the Settings → Tools page shows it.
@@ -118,6 +145,8 @@ pub struct CatalogEntry {
     /// Whether `installed` could be determined at all.
     pub detectable: bool,
     pub install_command: Option<String>,
+    /// Left out of "Install all": installed only by its own approval.
+    pub approved_singly: bool,
 }
 
 fn detect(tool: &CatalogTool, dirs_: &[PathBuf]) -> Option<PathBuf> {
@@ -149,6 +178,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             installed: detect(tool, &dirs_).map(|p| p.display().to_string()),
             detectable: !tool.detect.is_empty(),
             install_command: install_for(tool.name, os),
+            approved_singly: approved_singly(tool.name),
         })
         .collect()
 }
@@ -1003,6 +1033,47 @@ mod tests {
         assert!(catalog_install_grant(&msg("npm install --global rea-agents")).is_none());
         assert!(catalog_install_grant(&format!("please {}", msg(rea))).is_none());
         assert!(catalog().iter().all(|entry| entry.name != "Zero Breach Toolkit"));
+    }
+
+    #[test]
+    fn scanners_and_the_sandbox_are_pinned_optional_downloads_approved_one_at_a_time() {
+        let pins = [
+            ("Cisco Skill Scanner", "pip install --user cisco-ai-skill-scanner==2.3.4", "pip3 install --user cisco-ai-skill-scanner==2.3.4"),
+            ("Cisco MCP Scanner", "pip install --user cisco-ai-mcp-scanner==4.8.9", "pip3 install --user cisco-ai-mcp-scanner==4.8.9"),
+            (
+                "Sandbox Runtime",
+                "npm install --global --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.84",
+                "npm install --global --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.84",
+            ),
+        ];
+        let entries = catalog();
+        for (name, windows, unix) in pins {
+            assert_eq!(install_for(name, "windows").as_deref(), Some(windows));
+            assert_eq!(install_for(name, "macos").as_deref(), Some(unix));
+            assert_eq!(install_for(name, "linux").as_deref(), Some(unix));
+            let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+            assert!(entry.approved_singly && entry.detectable, "{name}");
+            // The Install button's message grants exactly this command and nothing looser.
+            let command = entry.install_command.clone().unwrap();
+            let msg = |c: &str| format!("{CATALOG_INSTALL_PREFIX} {name}. {INSTALL_COMMAND_MARKER} {}", serde_json::to_string(c).unwrap());
+            assert_eq!(catalog_install_grant(&msg(&command)), Some(command.clone()));
+            let unpinned = command.split(['=', '@']).next().unwrap().trim_end().to_string();
+            assert!(catalog_install_grant(&msg(&unpinned)).is_none(), "{name}");
+        }
+        // Tools that were already in the catalog still go with "Install all".
+        assert_eq!(entries.iter().filter(|entry| entry.approved_singly).count(), 3);
+        let root = std::env::temp_dir().join(format!("consilium-catalog-scanners-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(root.join(exe("mcp-scanner")), "").unwrap();
+        let find = |name: &str| detect(CATALOG.iter().find(|t| t.name == name).unwrap(), std::slice::from_ref(&root));
+        assert_eq!(find("Cisco MCP Scanner"), Some(root.join(exe("mcp-scanner"))));
+        assert_eq!(find("Cisco Skill Scanner"), None);
+        assert_eq!(find("Sandbox Runtime"), None);
+        let note = catalog_note(std::slice::from_ref(&root));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(note.contains("Sandbox Runtime (https://github.com/anthropics/sandbox-runtime, not installed)"));
+        assert!(note.contains("needs its own elevated-command request"));
     }
 
     #[test]

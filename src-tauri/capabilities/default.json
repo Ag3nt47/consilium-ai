@@ -69,6 +69,15 @@
         },
         {
           "url": "https://github.com/VirtualDrivers/Virtual-Display-Driver"
+        },
+        {
+          "url": "https://github.com/cisco-ai-defense/skill-scanner"
+        },
+        {
+          "url": "https://github.com/cisco-ai-defense/mcp-scanner"
+        },
+        {
+          "url": "https://github.com/anthropics/sandbox-runtime"
         }
       ]
     },
