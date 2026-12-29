@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.5.10
 
-- Workspace web pages now use native views on Windows and macOS. Windows and macOS 14 or later keep a separate sign-in for each pane address. Earlier macOS versions share sign-ins. Linux keeps the embedded frame.
-- Web panes on Windows and macOS ask where to save each download. Use the file picker to upload a file. Text paste still works.
+- **Workspace web pages** — Web pages in the workspace now use native views on Windows and macOS. Windows and macOS 14 or later keep a separate sign-in for each pane address. Earlier macOS versions share sign-ins. Linux keeps the embedded frame.
+- **Web pane downloads** — Web panes on Windows and macOS ask where to save each download. Use the file picker to upload a file. Text paste still works.
+- **Full screen on Windows** — Press F11 or the Full screen button to cover the title bar and the taskbar. Move to the top edge for minimise, leave full screen and close, or to the bottom edge for the taskbar.
+- **Commands from linked computers** — A command box written by an AI on a linked computer now offers `Run here…`. The system's own dialog shows the author, folder and whole command each time. Run, Always run and Auto-run still refuse these boxes.
+- **Local AI hand-offs** — When a local AI cannot finish a request that has no task on the board, a cloud AI is asked again instead of nobody picking it up.
+- **Splitting a model across computers** — `scripts/hive-plan.mjs` plans a llama.cpp split over any mix of computers and GPUs from the model's real layer sizes. See `docs/LLAMA_RPC_TUNNEL.md`.
+- **Low-disk cleanup** — When less than 15 GB is free, scheduled cleanup removes `node_modules` from worktrees idle for three days. Branches and unmerged work stay.
+- **README** — The README opens with an animated Consilium title.
 
 ## 0.5.9
 

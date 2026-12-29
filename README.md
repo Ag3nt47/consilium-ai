@@ -3,9 +3,9 @@
 <h1 align="center">Consilium - Local-First Multi-Agent AI Mesh</h1>
 <p align="center"><i>A council of minds: the offline capable, peer-linked AI hive mind.</i></p>
 
-<p align="center"><img src="docs/media/council-demo.gif" width="860" alt="A request arrives and Claude answers with a PowerShell command box; the pointer clicks Run, the box shows Running and the output comes back as the next message. Then cards arrive one by one and are pinned beside the chat: an area chart of a trail's climb, a bar chart of visitors, a scatter chart, a line chart, a map of the trailhead, a 3D summit marker that is turned with the pointer, and a table. A status box fills, a route map opens with Preview, a task board opens in the Project Workspace and fills from the live task list, and a request to publish waits for Approve or Deny"></p>
+<p align="center"><img src="docs/media/council-demo.gif" width="860" alt="A fast tour of Consilium. Cards are drawn in the chat and pinned beside it: a line chart, a map, a timeline, a 3D weather station that is turned with the pointer, and a dashboard. A command box runs and reports Succeeded, and a proposed change is accepted. A film goes from pencil storyboard to finished shots. Then the council's shared task board, the SwitchBlade harness being given a local AI as its pilot, the Project Workspace beside the chat, and the GlassOS and Retro '84 themes"></p>
 
-*Consilium 0.3.91, recorded from the built-in demo workspace. The conversation and its data are invented.*
+*Consilium 0.5.9, recorded from the built-in demo workspace. The conversations and their data are invented.*
 
 Consilium puts several AIs to work on one project, on every computer you own. Cloud assistants such as ChatGPT, Claude and Gemini and local models such as Qwen and Llama share one conversation and one task board. They split a job into parallel work, run commands only with your approval, and bring the results back for you to review.
 
