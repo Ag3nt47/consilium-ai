@@ -54,23 +54,46 @@
 </div>
 <div id="tags"><span id="new"></span><span id="free">FREE · OPEN SOURCE</span></div>
 <script>
-  const given = new URLSearchParams(location.search);
+  // The page reads nothing from its address. thumbnail.mjs calls draw() with the version and the cells,
+  // and every element is made here, so no text it is given is ever read as HTML.
+  const SVG = "http://www.w3.org/2000/svg";
+  const element = (name, className) => { const made = document.createElement(name); if (className) made.className = className; return made; };
   // Three rows of three, the middle row set half a cell to the left, with the core at its centre.
   const DX = 219, DY = 190, CX = 840.5, CY = 360;
   const places = [[-0.5, -1], [0.5, -1], [1.5, -1], [-1, 0], [1, 0], [-0.5, 1], [0.5, 1], [1.5, 1]].map(([ax, ay]) => [CX + ax * DX, CY + ay * DY]);
-  const cells = JSON.parse(given.get("cells") ?? "[]");
-  const hive = document.getElementById("hive"), links = document.getElementById("links");
-  // Every cell is wired to the cells it touches: one mind, not eight boxes.
-  const all = [[CX, CY], ...places];
-  for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
-    if (Math.hypot(all[a][0] - all[b][0], all[a][1] - all[b][1]) > DX * 1.1) continue;
-    links.insertAdjacentHTML("beforeend", `<line x1="${all[a][0]}" y1="${all[a][1]}" x2="${all[b][0]}" y2="${all[b][1]}" stroke="#19e6ff" stroke-width="5" opacity="0.9"/>`);
+
+  function cellAt(x, y) {
+    const cell = element("div", "cell");
+    cell.style.left = `${x}px`; cell.style.top = `${y}px`;
+    cell.append(element("i"), element("u"));
+    return cell;
   }
-  cells.forEach((cell, index) => {
-    const [x, y] = places[index];
-    hive.insertAdjacentHTML("beforeend", `<div class="cell" style="left:${x}px;top:${y}px"><i></i><u style="background-image:url('${cell.image}')"></u><b><span>${cell.label}</span></b></div>`);
-  });
-  hive.insertAdjacentHTML("beforeend", `<div class="cell" id="core" style="left:${CX}px;top:${CY}px"><i></i><u></u><img src="${given.get("icon")}" alt=""><em>CONSILIUM</em></div>`);
-  document.getElementById("icon").src = given.get("icon");
-  document.getElementById("new").textContent = `NEW ${given.get("version")}`;
+
+  /** version: "0.5.9". cells: up to eight of { label, image }, row by row around the core. */
+  window.draw = ({ version, cells }) => {
+    const hive = document.getElementById("hive"), links = document.getElementById("links");
+    hive.replaceChildren(); links.replaceChildren();
+    // Every cell is wired to the cells it touches: one mind, not eight boxes.
+    const all = [[CX, CY], ...places];
+    for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
+      if (Math.hypot(all[a][0] - all[b][0], all[a][1] - all[b][1]) > DX * 1.1) continue;
+      const line = document.createElementNS(SVG, "line");
+      for (const [name, value] of [["x1", all[a][0]], ["y1", all[a][1]], ["x2", all[b][0]], ["y2", all[b][1]], ["stroke", "#19e6ff"], ["stroke-width", 5], ["opacity", 0.9]]) line.setAttribute(name, value);
+      links.append(line);
+    }
+    cells.slice(0, places.length).forEach((given, index) => {
+      const cell = cellAt(...places[index]);
+      cell.querySelector("u").style.backgroundImage = `url(${JSON.stringify(String(given.image))})`;
+      const label = element("b"), words = element("span");
+      words.textContent = given.label;
+      label.append(words); cell.append(label);
+      hive.append(cell);
+    });
+    const core = cellAt(CX, CY), icon = element("img"), name = element("em");
+    core.id = "core"; icon.src = ICON; icon.alt = ""; name.textContent = "CONSILIUM";
+    core.append(icon, name); hive.append(core);
+    document.getElementById("new").textContent = `NEW ${version}`;
+  };
+  const ICON = "../../public/icon.png";
+  document.getElementById("icon").src = ICON;
 </script>

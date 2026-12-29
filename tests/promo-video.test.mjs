@@ -55,3 +55,10 @@ test("the README opens with the animated title, and the file it names is there",
   assert.ok(existsSync(new URL("../docs/media/consilium-intro.gif", import.meta.url)));
   assert.match(read("tools/readme-intro/build-intro.mjs"), /consilium-intro\.gif/);
 });
+
+test("the thumbnail page takes nothing from its address and writes no HTML from what it is given", () => {
+  const page = read("tools/promo-video/thumbnail.html");
+  assert.doesNotMatch(page, /location\.|URLSearchParams|insertAdjacentHTML|innerHTML|document\.write/);
+  assert.match(page, /window\.draw = /);
+  assert.match(read("tools/promo-video/thumbnail.mjs"), /window\.draw\(given\)/);
+});

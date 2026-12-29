@@ -62,10 +62,9 @@ for (const [index, cell] of CELLS.entries()) {
   execFileSync("ffmpeg", ["-loglevel", "error", "-y", ...from, "-frames:v", "1", "-vf", `crop=iw*${w}:ih*${h}:iw*${x}:ih*${y}`, file]);
   cells.push({ label: cell.label, image: pathToFileURL(file).href });
 }
-const given = new URLSearchParams({ version: VERSION, icon: pathToFileURL(join(here, "..", "..", "public", "icon.png")).href, cells: JSON.stringify(cells) });
-
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 2 });
-await page.goto(`${pathToFileURL(join(here, "thumbnail.html")).href}?${given}`);
+await page.goto(pathToFileURL(join(here, "thumbnail.html")).href);
+await page.evaluate((given) => window.draw(given), { version: VERSION, cells });
 await page.waitForLoadState("networkidle");
 await page.evaluate(() => document.fonts.ready);
 await page.screenshot({ path: join(work, "thumbnail.png") });
