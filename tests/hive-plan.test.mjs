@@ -28,13 +28,29 @@ test("a remote computer is left idle when the host can hold the model", () => {
   assert.deepEqual(result.args, ["--n-gpu-layers", "0", "--fit", "off"]);
 });
 
-test("several workers share the remainder, and unused workers keep RPC numbering", () => {
+test("several workers share the remainder without connecting to unused endpoints", () => {
   const result = plan({ devices: [worker(0, 150), worker(1, 700), worker(2, 900)] });
   assert.equal(result.fits, true);
   assert.deepEqual(layers(result), [8, 0, 4, 8]);
-  assert.equal(result.args[1], "127.0.0.1:50054,127.0.0.1:50055,127.0.0.1:50056");
-  assert.equal(result.args[3], "RPC2,RPC1");
+  assert.equal(result.args[1], "127.0.0.1:50055,127.0.0.1:50056");
+  assert.equal(result.args[3], "RPC1,RPC0");
   assert.equal(result.args[7], "8,5");
+});
+
+test("devices on the same endpoint share a registration and keep their relative numbering", () => {
+  const used = worker(2, 800);
+  const result = plan({ layers: 13, devices: [worker(0, 100), { ...worker(1, 100), endpoint: used.endpoint }, used] });
+  assert.equal(result.fits, true);
+  assert.deepEqual(layers(result), [8, 0, 0, 5]);
+  assert.equal(result.args[1], used.endpoint);
+  assert.equal(result.args[3], "RPC1");
+});
+
+test("a local GPU can run a fit without contacting any remote endpoint", () => {
+  const result = plan({ devices: [{ ...gpu, freeMiB: 1700 }, worker(0, 900)] });
+  assert.equal(result.fits, true);
+  assert.deepEqual(layers(result), [7, 13, 0]);
+  assert.deepEqual(result.args.slice(0, 2), ["--device", "Vulkan0"]);
 });
 
 test("a shortfall is reported and no device is overfilled", () => {

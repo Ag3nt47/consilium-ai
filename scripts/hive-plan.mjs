@@ -229,7 +229,7 @@ export function planHive(input) {
   for (const field of ["device", "name"]) {
     if (new Set(devices.map((entry) => entry[field])).size !== devices.length) throw new Error(`Each device needs a distinct ${field}.`);
   }
-  // llama.cpp numbers RPC devices in --rpc order, so the names have to match that order.
+  // RPC names identify the devices in the full inventory before endpoints are filtered.
   const workers = devices.filter((entry) => entry.remote).sort((a, b) => a.device.slice(3) - b.device.slice(3));
   if (workers.some((entry, index) => entry.device !== `RPC${index}`)) throw new Error("RPC devices must be numbered from RPC0 without gaps.");
 
@@ -283,10 +283,15 @@ export function planHive(input) {
   const ordered = result.order ?? [...taken.keys()].reverse();
   const shortfall = Math.max(0, Math.ceil(hostNeed - hostRoom));
   const split = ordered.map((entry) => taken.get(entry).layers + (entry === holder ? 1 : 0));
-  // Every worker is listed, used or not, so that RPC names keep their numbers.
+  // Connect only to endpoints that have work. Each endpoint registers all its devices,
+  // so an unused device on an active endpoint still counts toward the RPC numbering.
+  const activeEndpoints = new Set(ordered.filter((entry) => entry.remote).map((entry) => entry.endpoint));
+  const endpoints = [...new Set(workers.map((entry) => entry.endpoint))].filter((endpoint) => activeEndpoints.has(endpoint));
+  const registered = endpoints.flatMap((endpoint) => workers.filter((entry) => entry.endpoint === endpoint));
+  const deviceNames = ordered.map((entry) => entry.remote ? `RPC${registered.indexOf(entry)}` : entry.device);
   const args = ordered.length ? [
-    ...(workers.length ? ["--rpc", workers.map((entry) => entry.endpoint).join(",")] : []),
-    "--device", ordered.map((entry) => entry.device).join(","),
+    ...(endpoints.length ? ["--rpc", endpoints.join(",")] : []),
+    "--device", deviceNames.join(","),
     "--split-mode", "layer",
     "--tensor-split", split.join(","),
     "--n-gpu-layers", String(split.reduce((sum, count) => sum + count, 0)),

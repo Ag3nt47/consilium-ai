@@ -161,6 +161,10 @@ If that order does not fit, it tries every other device order before it reports
 a shortfall, because uneven layers can fit one way and not another. It does not start a
 model or predict its speed.
 
+List every device exposed by an RPC endpoint, in the order shown by `--list-devices`.
+The generated command connects only to endpoints assigned work and renumbers their
+RPC devices for that command.
+
 Add `--model model.gguf` to read every layer's real size from the file header.
 Layers can differ widely, and the last ones are the ones offloaded, so an average
 can overfill a GPU. A table that `--lazy-mode` reads from disk is not counted.
