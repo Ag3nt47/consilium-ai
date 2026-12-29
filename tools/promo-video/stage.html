@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Consilium promo stage</title>
+<style>
+  :root { --cyan: #19e6ff; --green: #3dff8f; --ink: #e9f6f8; --dim: #7fa3ab; --bg: #04090c; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1600px; height: 900px; overflow: hidden; background: var(--bg); color: var(--ink); font-family: Inter, system-ui, sans-serif; cursor: none; }
+  #backdrop { position: absolute; inset: 0; background:
+      radial-gradient(900px 520px at 18% 8%, rgba(25, 230, 255, 0.13), transparent 70%),
+      radial-gradient(820px 560px at 88% 96%, rgba(61, 255, 143, 0.09), transparent 70%),
+      linear-gradient(180deg, #050d11, #03070a); }
+  #backdrop::after { content: ""; position: absolute; inset: 0; opacity: 0.5;
+      background-image: linear-gradient(rgba(25, 230, 255, 0.05) 1px, transparent 1px), linear-gradient(90deg, rgba(25, 230, 255, 0.05) 1px, transparent 1px);
+      background-size: 40px 40px; mask-image: radial-gradient(1200px 700px at 50% 50%, #000 30%, transparent 100%); }
+  /* The frame stays put; a push-in moves the window inside it, so the foot of the stage is never covered. */
+  #frame { position: absolute; left: 56px; top: 12px; width: 1488px; height: 837px; border-radius: 9px; overflow: hidden;
+      box-shadow: 0 0 0 1px rgba(25, 230, 255, 0.32), 0 18px 60px rgba(0, 0, 0, 0.7), 0 0 70px rgba(25, 230, 255, 0.10); background: #050b0e; }
+  #window { width: 1488px; height: 837px; transform-origin: 50% 50%; }
+  #window iframe { width: 1488px; height: 837px; border: 0; display: block; }
+  #foot { position: absolute; left: 56px; right: 56px; top: 849px; height: 51px; display: flex; align-items: center; gap: 18px; }
+  #brand { display: flex; align-items: center; gap: 9px; font: 600 12.5px/1 "JetBrains Mono", monospace; letter-spacing: 0.2em; color: var(--dim); white-space: nowrap; }
+  #brand img { width: 20px; height: 20px; border-radius: 5px; }
+  #brand b { color: var(--ink); font-weight: 700; }
+  #caption { flex: 1; text-align: center; font: 500 19px/1.2 Inter, sans-serif; color: var(--ink); letter-spacing: 0.005em; text-shadow: 0 1px 10px rgba(0, 0, 0, 0.9); opacity: 0; }
+  #caption.on { animation: rise 0.32s ease-out forwards; }
+  #chapter { font: 600 12.5px/1 "JetBrains Mono", monospace; letter-spacing: 0.2em; color: var(--cyan); text-transform: uppercase; white-space: nowrap; min-width: 190px; text-align: right; }
+  @keyframes rise { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: none; } }
+
+  #cursor { position: absolute; left: 0; top: 0; width: 26px; height: 26px; z-index: 50; pointer-events: none; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.6)); }
+  .ripple { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; border: 2px solid var(--cyan); z-index: 49; pointer-events: none; animation: ripple 0.5s ease-out forwards; }
+  @keyframes ripple { from { transform: scale(0.6); opacity: 0.95; } to { transform: scale(4.2); opacity: 0; } }
+
+  #card { position: absolute; inset: 0; z-index: 40; display: none; align-items: center; justify-content: center; flex-direction: column; text-align: center;
+      background: radial-gradient(1000px 600px at 50% 42%, rgba(25, 230, 255, 0.14), transparent 70%), linear-gradient(180deg, #050d11, #03070a); }
+  #card.on { display: flex; }
+  #card.over { background: rgba(3, 8, 11, 0.86); backdrop-filter: blur(14px); }
+  #card::before { content: ""; position: absolute; inset: 0; opacity: 0.55; pointer-events: none;
+      background-image: linear-gradient(rgba(25, 230, 255, 0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(25, 230, 255, 0.06) 1px, transparent 1px);
+      background-size: 40px 40px; mask-image: radial-gradient(900px 520px at 50% 50%, #000 20%, transparent 100%); }
+  #card > * { position: relative; }
+  #card .logo { width: 132px; height: 132px; border-radius: 30px; box-shadow: 0 0 80px rgba(25, 230, 255, 0.35); margin-bottom: 30px; animation: pop 0.7s cubic-bezier(0.2, 0.9, 0.2, 1.1) both; }
+  #card .kicker { font: 600 15px/1 "JetBrains Mono", monospace; letter-spacing: 0.34em; color: var(--cyan); text-transform: uppercase; margin-bottom: 22px; animation: rise 0.5s 0.1s ease-out both; }
+  #card h1 { margin: 0; font: 800 84px/1.02 "Inter Display", Inter, sans-serif; letter-spacing: -0.02em; max-width: 1320px; animation: rise 0.55s 0.2s ease-out both; }
+  #card h1 em { font-style: normal; color: var(--cyan); }
+  #card h1.brand { font: 700 104px/1 "JetBrains Mono", monospace; letter-spacing: 0.14em; text-shadow: 0 0 40px rgba(25, 230, 255, 0.45); }
+  #card .sub { margin-top: 24px; font: 400 27px/1.35 Inter, sans-serif; color: #b6d3d9; max-width: 1080px; animation: rise 0.55s 0.38s ease-out both; }
+  #card .rows { margin-top: 34px; display: grid; gap: 13px; text-align: left; }
+  #card .rows div { font: 500 25px/1.25 Inter, sans-serif; color: var(--ink); display: flex; gap: 16px; align-items: baseline; opacity: 0; animation: rise 0.45s ease-out forwards; }
+  #card .rows div::before { content: "▸"; color: var(--green); }
+  #card .rows div span { color: var(--dim); font-weight: 400; }
+  #card .pills { margin-top: 36px; display: flex; gap: 14px; flex-wrap: wrap; justify-content: center; max-width: 1240px; }
+  #card .pills span { padding: 12px 20px; border: 1px solid rgba(25, 230, 255, 0.45); border-radius: 999px; font: 600 18px/1 "JetBrains Mono", monospace; letter-spacing: 0.06em; color: var(--ink); background: rgba(25, 230, 255, 0.07); opacity: 0; animation: rise 0.4s ease-out forwards; }
+  #card .url { margin-top: 40px; padding: 18px 30px; border-radius: 12px; background: var(--cyan); color: #031316; font: 700 30px/1 "JetBrains Mono", monospace; animation: pop 0.6s 0.7s cubic-bezier(0.2, 0.9, 0.2, 1.1) both; }
+  #card .fine { position: absolute; bottom: 34px; left: 0; right: 0; font: 400 15px/1.4 Inter, sans-serif; color: var(--dim); animation: rise 0.5s 0.9s ease-out both; }
+  @keyframes pop { from { opacity: 0; transform: scale(0.82); } to { opacity: 1; transform: none; } }
+  #card.out { animation: fade 0.35s ease-in forwards; }
+  @keyframes fade { to { opacity: 0; } }
+</style>
+</head>
+<body>
+<div id="backdrop"></div>
+<div id="frame"><div id="window"></div></div>
+<div id="foot">
+  <div id="brand"><img src="/__icon.png" alt=""><b>CONSILIUM</b> 0.5.9</div>
+  <div id="caption"></div>
+  <div id="chapter"></div>
+</div>
+<div id="card"></div>
+<svg id="cursor" viewBox="0 0 26 26"><path d="M3 2 L3 21 L8.4 16.4 L12 24.4 L15.4 22.9 L11.9 15.1 L19 15.1 Z" fill="#fff" stroke="#05161a" stroke-width="1.6" stroke-linejoin="round"/></svg>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const esc = (text) => String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+  // **word** in a title is drawn in the accent colour.
+  const accent = (text) => esc(text).replace(/\*\*(.+?)\*\*/g, "<em>$1</em>");
+  window.stage = {
+    open(src) {
+      const frame = document.createElement("iframe");
+      frame.name = "app"; frame.src = src; frame.allow = "autoplay";
+      $("window").replaceChildren(frame);
+    },
+    cursor(x, y) { $("cursor").style.transform = `translate(${x - 3}px, ${y - 2}px)`; },
+    ripple(x, y) {
+      const ring = document.createElement("div");
+      ring.className = "ripple"; ring.style.left = `${x}px`; ring.style.top = `${y}px`;
+      document.body.append(ring);
+      ring.addEventListener("animationend", () => ring.remove());
+    },
+    caption(text) {
+      const el = $("caption");
+      el.classList.remove("on");
+      el.textContent = text || "";
+      if (text) { void el.offsetWidth; el.classList.add("on"); }
+    },
+    chapter(text) { $("chapter").textContent = text || ""; },
+    zoom(scale, x, y) { $("window").style.transform = scale === 1 ? "" : `translate(${x}px, ${y}px) scale(${scale})`; },
+    card(card) {
+      const el = $("card");
+      if (!card) { el.classList.add("out"); el.addEventListener("animationend", () => { el.className = ""; el.replaceChildren(); }, { once: true }); return; }
+      el.className = `on${card.over ? " over" : ""}`;
+      const parts = [];
+      if (card.logo) parts.push(`<img class="logo" src="/__icon.png" alt="">`);
+      if (card.kicker) parts.push(`<div class="kicker">${esc(card.kicker)}</div>`);
+      if (card.title) parts.push(`<h1 class="${card.brand ? "brand" : ""}" style="${card.size ? `font-size:${card.size}px` : ""}">${accent(card.title)}</h1>`);
+      if (card.sub) parts.push(`<div class="sub">${accent(card.sub)}</div>`);
+      if (card.rows) parts.push(`<div class="rows">${card.rows.map(([head, tail], i) => `<div style="animation-delay:${0.45 + i * (card.stagger ?? 0.28)}s"><b>${esc(head)}</b>${tail ? `<span>${esc(tail)}</span>` : ""}</div>`).join("")}</div>`);
+      if (card.pills) parts.push(`<div class="pills">${card.pills.map((pill, i) => `<span style="animation-delay:${0.5 + i * (card.stagger ?? 0.09)}s">${esc(pill)}</span>`).join("")}</div>`);
+      if (card.url) parts.push(`<div class="url">${esc(card.url)}</div>`);
+      if (card.fine) parts.push(`<div class="fine">${esc(card.fine)}</div>`);
+      el.innerHTML = parts.join("");
+    },
+  };
+</script>
+</body>
+</html>

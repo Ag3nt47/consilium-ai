@@ -3,7 +3,7 @@
 // message arrives at which words, and which of the pinned card's own buttons are pressed.
 // DemoDirector.tsx plays any of them.
 
-export interface ScriptLine { sender: string; text: string; minutes: number; to?: string[] }
+export interface ScriptLine { sender: string; text: string; minutes: number; to?: string[]; kind?: "message" | "system" }
 
 /**
  * A press of one of the pinned card's own buttons, named by the words on it, and how long to watch

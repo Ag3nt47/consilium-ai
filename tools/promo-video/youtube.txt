@@ -1,0 +1,71 @@
+TITLE (pick one)
+
+1. The AI Hivemind: Every AI You Use, in One Room | Consilium {{VERSION}} (Free, Open Source)
+2. ChatGPT + Claude + Gemini + Grok + Local AI in ONE Chat | Consilium {{VERSION}}
+3. One Prompt → Charts, 3D Models, a Short Film | Consilium {{VERSION}} Full Tour
+
+────────────────────────────────────────
+THUMBNAIL
+────────────────────────────────────────
+Upload the thumbnail image that comes with the video (1920×1080 JPG, under 2 MB). Its T. rex and anime cells come from two of the app's built-in demo projects; the other six are frames of this video.
+
+────────────────────────────────────────
+DESCRIPTION
+────────────────────────────────────────
+
+Every AI you use. One room. One project. Consilium is an AI hivemind for your desktop: it puts ChatGPT, Claude, Gemini, Grok, DeepSeek and your local models in one chat with one shared task board, on every computer you own. Free, open source (MIT), local-first.
+
+Consilium {{VERSION}} in under five minutes: ask for a chart, a map, a timeline, a 3D model you can print, a poll, a task board and a dashboard. Then one prompt for a 16-second teaser film: storyboarded, lit, scored and exported from inside the chat. Then every menu: commands and approvals, the council, local AI, missions, the workspace, sync, themes.
+
+⬇️ DOWNLOAD (free)
+Windows (x64): https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-Windows-Setup.exe
+macOS (Intel and Apple Silicon): https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-macOS.dmg
+Linux (AppImage): https://github.com/Ag3nt47/consilium-ai/releases/latest/download/Consilium-Linux-x86_64.AppImage
+All files and release notes: https://github.com/Ag3nt47/consilium-ai/releases/latest
+Source code: https://github.com/Ag3nt47/consilium-ai
+
+⏱️ CHAPTERS
+{{CHAPTERS}}
+
+✨ WHAT YOU WILL SEE
+• Cards drawn from data: the AI sends checked data and Consilium draws the card. Nineteen kinds, from charts, maps, timelines, tables, task boards, polls, forms, diagrams and test grids to 3D models, films and a dashboard that arranges the others.
+• 3D models you can turn, animate and export as STL, OBJ or glTF.
+• A short film from one prompt: a cast of 3D models, cameras, weather, sound and music, with a pencil storyboard first and video export up to 4K.
+• Commands that wait for you: Run, Edit or Deny. Real output comes back as the next message. Diffs you accept or reject, one inbox for everything that is waiting, and Auto-run per chat that still stops for risky commands.
+• A council that shares the work: any mix of cloud and local AIs, one task board, peer review, green checks, token usage and a scorecard.
+• Local AI that stays on the job: kept on the request, checked before "done", a clean hand-over to a cloud model when a task is beyond it, model ranking for your hardware, a work log and sixteen editable rule books.
+• While you are away: Mission, Night shift, Research routines and a briefing when you return.
+• Project Workspace beside the chat: files, web pages, maps and windows the council builds.
+• Multi-Computer Sync over your own network, and answers from your phone over Signal.
+• Three themes (Netrunner, GlassOS, Retro '84) and voice chat.
+
+🆕 NEW IN {{VERSION}}
+• Red Team cards and harnesses now run with the AI you assign, using the tools and permissions the chat already has.
+• Harnesses such as SwitchBlade connect to the local models you have configured.
+• Better recovery of the local mesh when a computer moves between Ethernet and a VPN.
+• Auto-run approvals are recovered across busy turns and restarts.
+• Unanswered requests are kept when a message is deleted.
+• Failed local checks and hand-offs stay on the task they belong to.
+• Windows GitHub check reporting is restored.
+Full changelog: https://github.com/Ag3nt47/consilium-ai/blob/main/CHANGELOG.md
+
+ℹ️ ABOUT THIS VIDEO
+Recorded in Consilium {{VERSION}}'s built-in demo workspace. The conversations, the "Skylark" project and all data shown are scripted samples, and the AI replies are played back from that script rather than generated live. Every card, menu, dialog and control on screen is the app's own, drawn by the app as it would be for a real reply. Narration is a synthetic voice (Kokoro, an open text-to-speech model, a blend of its af_heart and af_sarah voices) and the music was generated for this video. Map data © OpenStreetMap contributors.
+
+ChatGPT, Claude, Gemini, Grok, DeepSeek, Llama and other names belong to their owners. Consilium is an independent open source project and is not affiliated with or endorsed by them. To use a cloud AI in Consilium you sign in with your own account through that provider's own tool.
+
+#Consilium #AI #OpenSource #LocalAI #AIAgents #MultiAgent #ChatGPT #Claude #Gemini #Ollama
+
+────────────────────────────────────────
+TAGS (paste into the Tags box)
+────────────────────────────────────────
+Consilium, Consilium AI, multi-agent AI, AI council, AI agents, local AI, local-first, open source AI, Ollama, LM Studio, Claude Code, Codex CLI, Gemini CLI, generative UI, AI generated 3D model, AI dashboard, AI task board, AI desktop app, Tauri, self-hosted AI, offline AI, AI workflow, AI coding assistant, multi computer sync, ChatGPT, Claude, Gemini, Grok, DeepSeek, AI hivemind, hive mind AI, AI tools, free AI app, Consilium {{VERSION}}
+
+────────────────────────────────────────
+UPLOAD NOTES
+────────────────────────────────────────
+• Video: 2560×1440, 30 fps, H.264 + AAC. YouTube will offer it up to 1440p.
+• Thumbnail: the 1920×1080 JPG that comes with the video (Details → Thumbnail → Upload file).
+• Captions: upload the .srt file that comes with the video (Subtitles → Add → Upload file → With timing).
+• Category: Science & Technology. Language: English.
+• "Altered or synthetic content": the narration is a synthetic voice and the on-screen conversations are scripted samples, which the description says. YouTube's disclosure question is about realistic-looking altered content of real people, places or events, which this is not, but answer it as you see fit.

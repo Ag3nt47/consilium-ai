@@ -1,0 +1,219 @@
+{
+  "voice": {
+    "af_heart": 0.5,
+    "af_sarah": 0.5
+  },
+  "speed": 1.15,
+  "lines": {
+    "intro1": {
+      "say": "Every A I you use. One room. One project.",
+      "text": "Every AI you use. One room. One project."
+    },
+    "intro2": {
+      "say": "This is Consilium, zero point five point nine. Free, and open source.",
+      "text": "This is Consilium 0.5.9. Free and open source."
+    },
+    "ask1": {
+      "say": "Just ask. Chart the first week of a weather station launch.",
+      "text": "Just ask. Chart the first week of a weather station launch.",
+      "caption": "Ask in your own words"
+    },
+    "ask2": {
+      "say": "ChatGPT sends data. Consilium checks it, and draws the card.",
+      "text": "ChatGPT sends data. Consilium checks it, and draws the card.",
+      "caption": "The AI sends data. Consilium draws the card."
+    },
+    "ask3": {
+      "say": "Toggle a series, switch the palette, export C S V or S V G.",
+      "text": "Toggle a series, switch the palette, export CSV or SVG.",
+      "caption": "Interactive and exportable"
+    },
+    "ask4": {
+      "say": "Ask where, and get a live map. Ask when, and get a timeline.",
+      "text": "Ask where, and get a live map. Ask when, and get a timeline.",
+      "caption": "Maps and timelines, pinned beside the chat"
+    },
+    "ask5": {
+      "say": "Ask for something you can hold, and Grok builds it in three D.",
+      "text": "Ask for something you can hold, and Grok builds it in 3D.",
+      "caption": "3D models, built from data"
+    },
+    "ask5b": {
+      "say": "Spin it. Animate it. Go wireframe. Export S T L, O B J, or G L T F.",
+      "text": "Spin it. Animate it. Go wireframe. Export STL, OBJ or glTF.",
+      "caption": "Turn, animate, export STL, OBJ or glTF"
+    },
+    "ask6": {
+      "say": "Vote in a poll, right in the chat.",
+      "text": "Vote in a poll, right in the chat.",
+      "caption": "Polls answer back as messages"
+    },
+    "ask6b": {
+      "say": "Task boards. Diagrams. Sortable tables. Live stats. Forms.",
+      "text": "Task boards. Diagrams. Sortable tables. Live stats. Forms.",
+      "caption": "Boards, diagrams, tables, live numbers, forms"
+    },
+    "ask6c": {
+      "say": "Nineteen kinds of card, and a dashboard to arrange them.",
+      "text": "Nineteen kinds of card, and a dashboard to arrange them.",
+      "caption": "19 kinds of card, and a dashboard"
+    },
+    "cmd1": {
+      "say": "Commands wait for you. Run, edit, or deny.",
+      "text": "Commands wait for you. Run, edit, or deny.",
+      "caption": "Commands wait for your click"
+    },
+    "cmd2": {
+      "say": "Real output comes straight back. Test grids. Diffs you accept or reject.",
+      "text": "Real output comes straight back. Test grids. Diffs you accept or reject.",
+      "caption": "Real output, test grids, diffs"
+    },
+    "cmd3": {
+      "say": "Every request lands in one inbox. Approve with a click.",
+      "text": "Every request lands in one inbox. Approve with a click.",
+      "caption": "Waiting for you: one inbox"
+    },
+    "cmd4": {
+      "say": "Trust the chat? Turn on Auto-run. Risky commands still stop and ask.",
+      "text": "Trust the chat? Turn on Auto-run. Risky commands still stop and ask.",
+      "caption": "Auto-run, per chat. Risky commands still ask."
+    },
+    "big1": {
+      "say": "Now go bigger. One prompt, one teaser film. The council splits the job, builds the star, and builds the set.",
+      "text": "Now go bigger. One prompt, one teaser film. The council splits the job, builds the star, and builds the set.",
+      "caption": "One prompt to a short film"
+    },
+    "big2": {
+      "say": "Storyboard in pencil first.",
+      "text": "Storyboard in pencil first.",
+      "caption": "Storyboard in pencil first"
+    },
+    "big3": {
+      "say": "Then light, weather, sound and music. Every frame drawn from data.",
+      "text": "Then light, weather, sound and music. Every frame drawn from data.",
+      "caption": "Cameras, weather, sound and music, all from data"
+    },
+    "big4": {
+      "say": "Play it in the chat, and export video up to four K.",
+      "text": "Play it in the chat, and export video up to 4K.",
+      "caption": "Export video: 720p, 1080p or 4K"
+    },
+    "council1": {
+      "say": "Mix any models. Cloud A I's through their own tools, any compatible endpoint, or local.",
+      "text": "Mix any models. Cloud AIs through their own tools, any compatible endpoint, or local.",
+      "caption": "Any mix of cloud and local AIs"
+    },
+    "council2": {
+      "say": "They share one task board, review each other, and wait for green checks.",
+      "text": "They share one task board, review each other, and wait for green checks.",
+      "caption": "One task board, peer review, green CI"
+    },
+    "council3": {
+      "say": "Set each one's model and access, or stop it.",
+      "text": "Set each one's model and access, or stop it.",
+      "caption": "Model and access for every AI"
+    },
+    "council4": {
+      "say": "Track token usage, and score what each one really did.",
+      "text": "Track token usage, and score what each one really did.",
+      "caption": "Token usage and a scorecard"
+    },
+    "council5": {
+      "say": "New in zero point five point nine: Red Team cards run with the A I you assign. Harnesses like Switchblade fly on your local models. Pick a pilot, add a task, run.",
+      "text": "New in 0.5.9: Red Team cards run with the AI you assign. Harnesses like SwitchBlade fly on your local models. Pick a pilot, add a task, run.",
+      "caption": "New in 0.5.9: Red Team cards and harnesses run with the AI you assign"
+    },
+    "local1": {
+      "say": "Local models keep working offline. Consilium keeps them on task, one command at a time, and checks the work.",
+      "text": "Local models keep working offline. Consilium keeps them on task, one command at a time, and checks the work.",
+      "caption": "Local AIs that stay on the job"
+    },
+    "local2": {
+      "say": "Too hard? It hands over to a cloud model, with the reason.",
+      "text": "Too hard? It hands over to a cloud model, with the reason.",
+      "caption": "A clean hand-over"
+    },
+    "local3": {
+      "say": "Rank your models for this machine, and read the work log of every turn.",
+      "text": "Rank your models for this machine, and read the work log of every turn.",
+      "caption": "Model fit and a work log"
+    },
+    "local4": {
+      "say": "Sixteen rule books set the standards.",
+      "text": "Sixteen rule books set the standards.",
+      "caption": "16 rule books, editable"
+    },
+    "away1": {
+      "say": "Stepping away? Launch a mission, and say what done means.",
+      "text": "Stepping away? Launch a mission, and say what done means.",
+      "caption": "Mission: one job, checked against what you asked for"
+    },
+    "away2": {
+      "say": "Or queue a night shift. Every job is checked, reviewed, and waiting on a branch.",
+      "text": "Or queue a night shift. Every job is checked, reviewed, and waiting on a branch.",
+      "caption": "Night shift: jobs reviewed and kept on branches"
+    },
+    "away3": {
+      "say": "Schedule research, and come back to a briefing.",
+      "text": "Schedule research, and come back to a briefing.",
+      "caption": "Research routines, and a briefing when you return"
+    },
+    "work1": {
+      "say": "The workspace sits beside the chat. Files, web pages, maps, and windows the council builds.",
+      "text": "The workspace sits beside the chat. Files, web pages, maps, and windows the council builds.",
+      "caption": "Project Workspace"
+    },
+    "work2": {
+      "say": "Search every conversation, or hit Control K.",
+      "text": "Search every conversation, or hit Ctrl+K.",
+      "caption": "Search everything. Command palette: Ctrl+K"
+    },
+    "work3": {
+      "say": "Add M C P tools, offline skills, and an app harness for Blender, F F mpeg and Unreal.",
+      "text": "Add MCP tools, offline skills, and an app harness for Blender, ffmpeg and Unreal.",
+      "caption": "MCP servers, offline skills, app harness"
+    },
+    "more1": {
+      "say": "Modules. One dialog to add an A I, a computer, or a harness. Live system status.",
+      "text": "Modules. One dialog to add an AI, a computer, or a harness. Live system status.",
+      "caption": "Modules, Add, System Status"
+    },
+    "more2": {
+      "say": "Missing a feature? Describe it, and the council gets the request. Updates sit right beside it.",
+      "text": "Missing a feature? Describe it, and the council gets the request. Updates sit right beside it.",
+      "caption": "Add Button/Feature, and updates"
+    },
+    "link1": {
+      "say": "Pair your computers over your own network. Windows, Mac and Linux share chats, tasks and models.",
+      "text": "Pair your computers over your own network. Windows, Mac and Linux share chats, tasks and models.",
+      "caption": "Multi-Computer Sync over your own network"
+    },
+    "link2": {
+      "say": "This release recovers the mesh across Ethernet and V P N. And Signal reaches you on your phone.",
+      "text": "This release recovers the mesh across Ethernet and VPN. And Signal reaches you on your phone.",
+      "caption": "New in 0.5.9: mesh recovery across Ethernet and VPN"
+    },
+    "style1": {
+      "say": "Three themes. Netrunner, Glass O S, and Retro eighty four.",
+      "text": "Three themes. Netrunner, GlassOS and Retro '84.",
+      "caption": "Three themes: Netrunner, GlassOS, Retro '84"
+    },
+    "style2": {
+      "say": "Talk out loud, and hide the menu.",
+      "text": "Talk out loud, and hide the menu.",
+      "caption": "Voice chat, and a menu that gets out of the way"
+    },
+    "new1": {
+      "say": "Also in zero point five point nine: approvals survive restarts. Requests survive deleted messages. Failed checks stay on their task. And Windows check reporting is back.",
+      "text": "Also in 0.5.9: approvals survive restarts. Requests survive deleted messages. Failed checks stay on their task. And Windows check reporting is back."
+    },
+    "outro1": {
+      "say": "Free. Open source. Windows, Mac and Linux.",
+      "text": "Free. Open source. Windows, Mac and Linux."
+    },
+    "outro2": {
+      "say": "Download Consilium, and convene your council.",
+      "text": "Download Consilium, and convene your council."
+    }
+  }
+}
