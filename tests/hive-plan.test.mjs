@@ -154,6 +154,13 @@ test("experts can stay on the host while the GPU runs their layers", () => {
   assert.deepEqual(layers(roomy), [0, 10, 0]);
   assert.equal(roomy.expertLayersOnHost, 8);
   assert.equal(plan({ ...changes, devices: [small], host: { name: "Host", freeMiB: 700, reserveMiB: 0 } }).shortfallMiB, 150);
+  // Layers a small GPU has no room for stay whole on the host when there is no other computer.
+  const alone = plan({ ...changes, devices: [{ ...gpu, freeMiB: 400 }], host: { name: "Host", freeMiB: 910, reserveMiB: 0 } });
+  assert.equal(alone.fits, true);
+  assert.deepEqual(layers(alone), [3, 7]);
+  assert.deepEqual(alone.placement.map((row) => row.needMiB), [910, 190]);
+  assert.deepEqual(alone.args.slice(0, 11), ["--device", "Vulkan0", "--split-mode", "layer", "--tensor-split", "8", "--n-gpu-layers", "8", "--fit", "off", "--override-tensor"]);
+  assert.match(alone.args[11], /^blk\\\.\(3\|4\|5\|6\|7\|8\|9\)/);
   assert.throws(() => plan({ ...changes, devices: [worker(0, 400)] }), /No local GPU/);
   assert.throws(() => plan({ ...changes, expertMiB: 0, devices: [gpu] }), /no experts/);
 });

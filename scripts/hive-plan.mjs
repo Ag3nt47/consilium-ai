@@ -170,26 +170,29 @@ function searchOrders(devices, { layers, before, output, fixed, hostRoom }) {
 /**
  * A split for mixture-of-experts models. The first GPU runs every layer that stays on this computer and
  * holds the output, but the experts of those layers stay in the host's memory, as many as do not fit on
- * the GPU. Other computers take whole layers from the start of the model, only as many as the host
- * cannot hold. Returns undefined when no local GPU has room for its part.
+ * the GPU. Layers the GPU has no room for stay whole on the host, at the start of the model. Other
+ * computers take the whole layers after those, only as many as the host cannot hold. Returns undefined
+ * when no local GPU has room for its part of even one layer.
  */
 function planExpertsOnHost({ layers, before, experts, output, fixed, hostRoom, local, remotes }) {
   const gpu = local[0];
   if (!gpu) return undefined;
   let best;
-  for (let first = 0; first < layers; first += 1) {
-    // Layers before `first` go to the other computers, in the order they are listed.
+  // The fewest layers on other computers come first, then the fewest whole layers on the host.
+  const splits = Array.from({ length: remotes.length ? layers : 1 }, (_, away) => Array.from({ length: layers - away }, (__, whole) => ({ whole, first: whole + away }))).flat();
+  for (const { whole, first } of splits) {
+    // Layers from `whole` to `first` go to the other computers, in the order they are listed.
     const taken = new Map();
-    let placed = 0;
+    let placed = whole;
     for (const entry of remotes) {
       const start = placed;
       while (placed < first && before[placed + 1] - before[start] <= entry.room) placed += 1;
       if (placed > start) taken.set(entry, { layers: placed - start, needMiB: before[placed] - before[start] });
     }
-    if (placed < first) break;
-    let hostNeed = fixed;
-    for (let layer = first; layer < layers; layer += 1) hostNeed += experts[layer];
-    let gpuNeed = output + before[layers] - before[first] - (hostNeed - fixed);
+    if (placed < first) continue;
+    const kept = experts.slice(first).reduce((sum, size) => sum + size, 0);
+    let hostNeed = fixed + before[whole] + kept;
+    let gpuNeed = output + before[layers] - before[first] - kept;
     if (gpuNeed > gpu.room) continue;
     let end = layers;
     while (end > first && gpuNeed + experts[end - 1] <= gpu.room) {
@@ -199,7 +202,7 @@ function planExpertsOnHost({ layers, before, experts, output, fixed, hostRoom, l
     }
     if (best && hostNeed >= best.hostNeed) continue;
     taken.set(gpu, { layers: layers - first, needMiB: gpuNeed });
-    best = { holder: gpu, left: 0, taken, order: [...taken.keys()], hostNeed, expertLayers: Array.from({ length: end - first }, (_, index) => first + index) };
+    best = { holder: gpu, left: whole, taken, order: [...taken.keys()], hostNeed, expertLayers: Array.from({ length: end - first }, (_, index) => first + index) };
     if (hostNeed <= hostRoom) break;
   }
   return best;
