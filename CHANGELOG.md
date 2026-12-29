@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Workspace web pages now use native views on Windows and macOS. Windows and macOS 14 or later keep a separate sign-in for each pane address. Earlier macOS versions share sign-ins. Linux keeps the embedded frame.
+- Web panes on Windows and macOS ask where to save each download. Use the file picker to upload a file. Text paste still works.
+
 ## 0.5.9
 
 - **Red Team AI & Harnesses** — Removed the `Reference only` restriction on Red Team cards so they run with their assigned AI using the chat's existing tools and permissions, and connected configured local models (including offline local AI runners in SwitchBlade and other harnesses).

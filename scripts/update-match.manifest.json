@@ -169,6 +169,8 @@
       "src-tauri/src/wifi.rs": 14,
       "src-tauri/src/wifi/ethernet.rs": 11,
       "src-tauri/src/wifi/linux_radio.rs": 1,
+      "src-tauri/src/web_downloads.rs": 5,
+      "src-tauri/src/web_panes.rs": 8,
       "src-tauri/src/windows_update.rs": 15,
       "src-tauri/src/worktree.rs": 5
     },
@@ -242,6 +244,8 @@
       "src-tauri/src/wifi.rs": "OS Wi-Fi RSSI and enable-only radio recovery adapters for CoreWLAN macOS, Native WLAN Windows, and NetworkManager Linux (#4447).",
       "src-tauri/src/wifi/linux_radio.rs": "Linux NetworkManager adapter; pure radio-state policy tests compile on every platform (#4447).",
       "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux; enable-only recovery on Windows and macOS while the Linux authorization port remains tracked in #5159.",
+      "src-tauri/src/web_downloads.rs": "Each system has its own mark for files from the internet: macOS quarantine and the Windows Zone.Identifier stream. Linux has none.",
+      "src-tauri/src/web_panes.rs": "Windows and macOS use child views. WebView2 needs its own data folder and native external-drop and app-link guards before navigation. WebKitGTK cannot position child views, so Linux keeps the sandboxed iframe.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
     }
