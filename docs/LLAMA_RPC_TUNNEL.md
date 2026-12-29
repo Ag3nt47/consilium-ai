@@ -149,3 +149,13 @@ Run `node --test tests/llama-rpc-tunnel.test.mjs`. The tests use synthetic local
 TCP services and temporary certificates; no model process or physical peer is
 contacted. Certificate fixtures require an existing OpenSSL executable. Set
 `CONSILIUM_TEST_OPENSSL` when it is not on PATH; this does not install software.
+
+## Planning a split over any mix of computers
+
+`node scripts/hive-plan.mjs --plan plan.json` turns measured free memory into
+layer counts and llama.cpp arguments for one host plus any number of GPUs and
+RPC workers. The input format is at the top of the script. Local GPUs are filled
+first and other computers take only what the host cannot hold, because each
+remote layer cost speed in the [December 5 sweep](LLAMA_SPLIT_BENCHMARK_2026-12-05.md).
+It reports the shortfall when the model still does not fit. It does not start a
+model or predict its speed. Leave out a table that `--lazy-mode` reads from disk.
