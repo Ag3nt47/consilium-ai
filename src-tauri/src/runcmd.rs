@@ -95,6 +95,12 @@ pub enum Shell {
     Cmd,
 }
 
+/// A box language this computer runs, for tests here and in other modules.
+#[cfg(test)]
+pub(crate) fn native_lang() -> &'static str {
+    if cfg!(windows) { "powershell" } else { "bash" }
+}
+
 pub fn shell_for(lang: &str) -> Option<Shell> {
     match lang {
         "bash" | "sh" | "shell" | "console" | "terminal" | "shell-session" => Some(Shell::Posix),
@@ -1276,14 +1282,14 @@ mod tests {
         ] {
             assert_eq!(risky(code), None, "should run on its own: {code}");
         }
-        let native = if cfg!(windows) { "powershell" } else { "bash" };
+        let native = native_lang();
         assert!(!auto_runnable(&Block { lang: native.into(), code: "rm -rf build".into(), closed: true }));
     }
 
     #[test]
     fn always_run_skips_admin_install_and_other_os_commands() {
         let block = |lang: &str, code: &str| Block { lang: lang.into(), code: code.into(), closed: true };
-        let native = if cfg!(windows) { "powershell" } else { "bash" };
+        let native = native_lang();
         assert!(auto_runnable(&block(native, "git status")));
         assert!(!auto_runnable(&block(native, "sudo ls /")));
         assert!(!auto_runnable(&block(native, "Start-Process powershell -Verb RunAs")));
@@ -1298,7 +1304,7 @@ mod tests {
 
     #[test]
     fn local_auto_run_holds_publishing_risky_admin_and_install_commands() {
-        let native = if cfg!(windows) { "powershell" } else { "bash" };
+        let native = native_lang();
         let block = |code: &str| Block { lang: native.into(), code: code.into(), closed: true };
         assert!(local_auto_runnable(&block("git status --short")));
         assert!(auto_runnable(&block("git push origin work")), "cloud Always-run behavior is unchanged");
@@ -1346,7 +1352,7 @@ mod tests {
 
     #[test]
     fn a_command_from_another_computers_ai_never_runs_here() {
-        let lang = if cfg!(windows) { "powershell" } else { "bash" };
+        let lang = native_lang();
         let mut theirs = ev("e9", "claude", &format!("```{lang}\necho hi\n```"));
         theirs.via = Some("Lukes-MBP".into());
         let err = take(&[theirs], "e9", 0).err().unwrap();
@@ -1355,7 +1361,7 @@ mod tests {
 
     #[test]
     fn a_linked_ais_command_is_claimed_only_for_native_review() {
-        let lang = if cfg!(windows) { "powershell" } else { "bash" };
+        let lang = native_lang();
         let body = format!("```text\nnote\n```\n```{lang}\necho hi\n```");
         let mut theirs = ev("linked-1", "claude", &body);
         assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1).is_err(), "a local AI's box uses Run");
@@ -1394,7 +1400,7 @@ mod tests {
 
     #[test]
     fn runs_once_and_only_ai_blocks() {
-        let lang = if cfg!(windows) { "powershell" } else { "bash" };
+        let lang = native_lang();
         let ai = ev("e1", "claude", &format!("```{lang}\necho hi\n```"));
         let human = ev("h1", "human", &format!("```{lang}\necho hi\n```"));
         let events = vec![ai.clone(), human];

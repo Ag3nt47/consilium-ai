@@ -6765,7 +6765,7 @@ mod tests {
             )
         }));
 
-        let lang = if cfg!(windows) { "powershell" } else { "bash" };
+        let lang = crate::runcmd::native_lang();
         let conversation = owner.store.create("Linked box").unwrap().id;
         let boxes = format!("```{lang}\necho one\n```\n```{lang}\necho two\n```");
         let theirs = owner.store.append(&conversation, "claude", "message", vec![], &boxes).unwrap();
