@@ -2,10 +2,11 @@
 // Plan a layer split of one GGUF model over any mix of computers and GPUs.
 // It only does arithmetic on the numbers it is given: it starts nothing and predicts no speed.
 //
-// node scripts/hive-plan.mjs --plan plan.json
+// node scripts/hive-plan.mjs --plan plan.json [--model model.gguf]
+// --model reads the first four sizes below from the GGUF header, so only free memory has to be measured.
 // {
 //   "layers": 40,             transformer layers
-//   "layerMiB": 281,          weights of one layer
+//   "layerMiB": 281,          weights of one layer, or a list with the weights of each layer
 //   "outputMiB": 400,         output layer (placed on the last device, or on the host)
 //   "hostMiB": 350,           weights that always stay on the inference host (token embedding)
 //   "contextMiBPerLayer": 4,  KV cache of one layer at the chosen context
@@ -15,8 +16,9 @@
 //     { "name": "Mac", "device": "RPC0", "endpoint": "127.0.0.1:50054", "freeMiB": 2600, "reserveMiB": 700 }
 //   ]
 // }
-// A table read lazily from disk (llama.cpp --lazy-mode) must be left out of the sizes.
-import { readFileSync } from "node:fs";
+// A table read lazily from disk (llama.cpp --lazy-mode) must be left out of the sizes. --model leaves
+// out per_layer_token_embd and reports its size as lazyMiB.
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -32,10 +34,98 @@ function room(entry, label) {
   return Math.max(0, amount(entry.freeMiB, `${label}.freeMiB`) - amount(entry.reserveMiB, `${label}.reserveMiB`));
 }
 
+const MIB = 1024 * 1024;
+const SCALAR_BYTES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
+
+/** Tensor sizes by layer, from the header of a single-file GGUF. The weights are not read. */
+export function readGgufSizes(path) {
+  const file = openSync(path, "r");
+  try {
+    const total = fstatSync(file).size;
+    let chunk = Buffer.alloc(0);
+    let chunkAt = 0;
+    let at = 0;
+    const take = (count) => {
+      if (!Number.isSafeInteger(count) || count < 0 || at + count > total) throw new Error("The GGUF header is incomplete or damaged.");
+      if (at < chunkAt || at + count > chunkAt + chunk.length) {
+        chunk = Buffer.alloc(Math.min(total - at, Math.max(count, MIB)));
+        chunkAt = at;
+        for (let filled = 0; filled < chunk.length;) {
+          const got = readSync(file, chunk, filled, chunk.length - filled, at + filled);
+          if (!got) throw new Error("The GGUF header is incomplete or damaged.");
+          filled += got;
+        }
+      }
+      const bytes = chunk.subarray(at - chunkAt, at - chunkAt + count);
+      at += count;
+      return bytes;
+    };
+    const u32 = () => take(4).readUInt32LE();
+    const u64 = () => Number(take(8).readBigUInt64LE());
+    const text = () => take(u64()).toString("utf8");
+    const skip = (type) => {
+      if (type === 8) take(u64());
+      else if (type === 9) {
+        const inner = u32();
+        const count = u64();
+        if (SCALAR_BYTES[inner]) take(count * SCALAR_BYTES[inner]);
+        else for (let index = 0; index < count; index += 1) skip(inner);
+      } else if (SCALAR_BYTES[type]) take(SCALAR_BYTES[type]);
+      else throw new Error(`Unknown GGUF value type ${type}.`);
+    };
+    if (take(4).toString("latin1") !== "GGUF") throw new Error("This is not a GGUF file.");
+    const version = u32();
+    if (version !== 2 && version !== 3) throw new Error(`GGUF version ${version} is not supported.`);
+    const tensorCount = u64();
+    const valueCount = u64();
+    let alignment = 32;
+    for (let index = 0; index < valueCount; index += 1) {
+      const key = text();
+      const type = u32();
+      if (key === "general.alignment" && type === 4) alignment = u32();
+      else if (key === "split.count" && type === 2) {
+        if (take(2).readUInt16LE() > 1) throw new Error("Split GGUF files are not supported. Merge the parts first.");
+      } else skip(type);
+    }
+    const tensors = [];
+    for (let index = 0; index < tensorCount; index += 1) {
+      const name = text();
+      take(u32() * 8 + 4);
+      tensors.push({ name, offset: u64() });
+    }
+    if (!alignment) throw new Error("The GGUF header is incomplete or damaged.");
+    const dataBytes = total - Math.ceil(at / alignment) * alignment;
+    tensors.sort((a, b) => a.offset - b.offset);
+    const layerMiB = [];
+    let outputMiB = 0;
+    let hostMiB = 0;
+    let lazyMiB = 0;
+    tensors.forEach(({ name, offset }, index) => {
+      const size = ((tensors[index + 1]?.offset ?? dataBytes) - offset) / MIB;
+      if (size < 0) throw new Error("The GGUF file is shorter than its header says.");
+      const layer = /^blk\.(\d+)\./.exec(name);
+      if (layer) layerMiB[Number(layer[1])] = (layerMiB[Number(layer[1])] ?? 0) + size;
+      else if (name.startsWith("output")) outputMiB += size;
+      else if (name.startsWith("per_layer_token_embd")) lazyMiB += size;
+      else hostMiB += size;
+    });
+    // Without its own output matrix, a model reuses the token embedding, and the output device needs a copy.
+    if (!tensors.some(({ name }) => name === "output.weight")) outputMiB += hostMiB;
+    return { layers: layerMiB.length, layerMiB: Array.from(layerMiB, (size) => size ?? 0), outputMiB, hostMiB, lazyMiB };
+  } finally {
+    closeSync(file);
+  }
+}
+
 export function planHive(input) {
   const layers = amount(input.layers, "layers", 1);
   if (!Number.isInteger(layers)) throw new Error("layers must be a whole number.");
-  const perLayer = amount(input.layerMiB, "layerMiB", 1) + amount(input.contextMiBPerLayer ?? 0, "contextMiBPerLayer");
+  const context = amount(input.contextMiBPerLayer ?? 0, "contextMiBPerLayer");
+  const weights = Array.isArray(input.layerMiB) ? input.layerMiB : Array(layers).fill(input.layerMiB);
+  if (weights.length !== layers) throw new Error("layerMiB must list one size for each layer.");
+  // before[n] is the memory of the first n layers.
+  const before = [0];
+  for (const size of weights) before.push(before.at(-1) + amount(size, "layerMiB", Number.MIN_VALUE) + context);
   const output = amount(input.outputMiB ?? 0, "outputMiB");
   const fixed = amount(input.hostMiB ?? 0, "hostMiB");
   const hostRoom = room(input.host, "host");
@@ -46,7 +136,7 @@ export function planHive(input) {
     const remote = /^RPC\d+$/.test(entry.device);
     if (remote !== Boolean(entry.endpoint)) throw new Error(`${label} needs an endpoint exactly when it is an RPC device.`);
     if (remote && !/^[\w.-]+:\d{1,5}$/.test(entry.endpoint)) throw new Error(`${label}.endpoint must be host:port.`);
-    return { ...entry, remote, room: room(entry, label), layers: 0, output: false };
+    return { ...entry, remote, room: room(entry, label) };
   });
   for (const field of ["device", "name"]) {
     if (new Set(devices.map((entry) => entry[field])).size !== devices.length) throw new Error(`Each device needs a distinct ${field}.`);
@@ -55,32 +145,42 @@ export function planHive(input) {
   const workers = devices.filter((entry) => entry.remote).sort((a, b) => a.device.slice(3) - b.device.slice(3));
   if (workers.some((entry, index) => entry.device !== `RPC${index}`)) throw new Error("RPC devices must be numbered from RPC0 without gaps.");
 
+  // llama.cpp offloads the last layers and gives each device one consecutive run of them, so devices
+  // are filled from the end of the model. The first one filled always holds the output layer too,
+  // so nothing can be offloaded unless one device has room for it.
   // Local GPUs take all they can hold. Remote layers were slower than local ones in our
   // measurements, so another computer only receives what the host cannot keep in memory.
-  let left = layers;
-  let outputLeft = output;
   const local = devices.filter((entry) => !entry.remote);
-  const place = (entry, wanted) => {
-    const count = Math.max(0, Math.min(left, wanted, Math.floor((entry.room - (entry.output ? output : 0)) / perLayer)));
-    entry.layers = count;
-    left -= count;
+  const remotes = devices.filter((entry) => entry.remote);
+  const fill = (holder, holderLimit) => {
+    let left = layers;
+    const hostNeed = () => fixed + (holder ? 0 : output) + before[left];
+    const taken = new Map();
+    for (const entry of holder ? new Set([holder, ...local, ...remotes]) : []) {
+      const end = left;
+      const space = entry.room - (entry === holder ? output : 0);
+      while (left > 0 && before[end] - before[left - 1] <= space
+        && (entry === holder && entry.remote ? end - left < holderLimit : !entry.remote || hostNeed() > hostRoom)) left -= 1;
+      if (end > left) taken.set(entry, { layers: end - left, needMiB: before[end] - before[left] + (entry === holder ? output : 0) });
+    }
+    return { left, taken, hostNeed: hostNeed() };
   };
-  const shortLayers = () => Math.ceil(Math.max(0, fixed + outputLeft + left * perLayer - hostRoom) / perLayer);
-  // The output layer follows the last offloaded layer, so it belongs to the first choice that can hold it.
-  const holder = [...local, ...(shortLayers() ? devices.filter((entry) => entry.remote) : [])]
-    .find((entry) => entry.room >= output + perLayer);
-  if (holder) { holder.output = true; outputLeft = 0; }
-  for (const entry of local) place(entry, left);
-  for (const entry of devices.filter((item) => item.remote)) {
-    place(entry, entry.output ? Math.max(1, shortLayers()) : shortLayers());
+  const canHold = (entry) => entry.room >= output + before[layers] - before[layers - 1];
+  let holder = local.find(canHold);
+  let result = fill(holder);
+  if (!holder && result.hostNeed > hostRoom && (holder = remotes.find(canHold))) {
+    // A remote computer that holds the output still takes as few layers as will do.
+    for (let limit = 1; limit <= layers; limit += 1) {
+      result = fill(holder, limit);
+      if (result.hostNeed <= hostRoom) break;
+    }
   }
-  const used = devices.filter((entry) => entry.layers > 0);
-  const ordered = [...used.filter((entry) => !entry.output), ...used.filter((entry) => entry.output)];
-  const hostNeed = fixed + outputLeft + left * perLayer;
+  const { left, taken, hostNeed } = result;
+  const ordered = [...taken.keys()].reverse();
   const shortfall = Math.max(0, Math.ceil(hostNeed - hostRoom));
-  const split = ordered.map((entry) => entry.layers + (entry.output ? 1 : 0));
+  const split = ordered.map((entry) => taken.get(entry).layers + (entry === holder ? 1 : 0));
   // Every worker is listed, used or not, so that RPC names keep their numbers.
-  const args = used.length ? [
+  const args = ordered.length ? [
     ...(workers.length ? ["--rpc", workers.map((entry) => entry.endpoint).join(",")] : []),
     "--device", ordered.map((entry) => entry.device).join(","),
     "--split-mode", "layer",
@@ -92,10 +192,10 @@ export function planHive(input) {
     fits: shortfall === 0,
     shortfallMiB: shortfall,
     placement: [
-      { name: input.host.name, layers: left, output: outputLeft > 0, needMiB: Math.ceil(hostNeed), roomMiB: Math.floor(hostRoom) },
+      { name: input.host.name, layers: left, output: !holder && output > 0, needMiB: Math.ceil(hostNeed), roomMiB: Math.floor(hostRoom) },
       ...devices.map((entry) => ({
-        name: entry.name, layers: entry.layers, output: entry.output && entry.layers > 0,
-        needMiB: Math.ceil(entry.layers * perLayer + (entry.output && entry.layers ? output : 0)), roomMiB: Math.floor(entry.room),
+        name: entry.name, layers: taken.get(entry)?.layers ?? 0, output: entry === holder,
+        needMiB: Math.ceil(taken.get(entry)?.needMiB ?? 0), roomMiB: Math.floor(entry.room),
       })),
     ],
     args,
@@ -104,12 +204,14 @@ export function planHive(input) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const { values } = parseArgs({ options: { plan: { type: "string" }, json: { type: "boolean" } } });
-    if (!values.plan) throw new Error("Usage: node scripts/hive-plan.mjs --plan plan.json [--json]");
-    const result = planHive(JSON.parse(readFileSync(values.plan, "utf8").replace(/^\uFEFF/, "")));
+    const { values } = parseArgs({ options: { plan: { type: "string" }, model: { type: "string" }, json: { type: "boolean" } } });
+    if (!values.plan) throw new Error("Usage: node scripts/hive-plan.mjs --plan plan.json [--model model.gguf] [--json]");
+    const sizes = values.model ? readGgufSizes(values.model) : {};
+    const result = planHive({ ...JSON.parse(readFileSync(values.plan, "utf8").replace(/^\uFEFF/, "")), ...sizes });
     if (values.json) console.log(JSON.stringify(result, null, 2));
     else {
       for (const row of result.placement) console.log(`${row.name}: ${row.layers} layers${row.output ? " + output" : ""}, ${row.needMiB} of ${row.roomMiB} MiB`);
+      if (sizes.lazyMiB) console.log(`Not counted: a ${Math.round(sizes.lazyMiB)} MiB lookup table. Start llama.cpp with --lazy-mode so it is read from disk.`);
       console.log(result.fits ? "Fits in memory." : `Short by ${result.shortfallMiB} MiB: the host will keep re-reading weights from disk.`);
       console.log(result.args.join(" "));
     }
