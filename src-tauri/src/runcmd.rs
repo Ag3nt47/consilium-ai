@@ -841,7 +841,7 @@ pub(crate) fn linked_author(event: &Event) -> String {
 pub(crate) fn take_linked_command(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Block, RunGuard), String> {
     let (event, block) = linked_source(events, event_id, index)?;
     check(&block)?;
-    check_pending(events, event_id, index)?;
+    check_linked_pending(events, event, index)?;
     let guard = claim_block(events, event_id, index)?;
     Ok((event.clone(), block, guard))
 }
@@ -852,7 +852,24 @@ pub(crate) fn recheck_linked_command(events: &[Event], source: &Event, index: us
     if event.text != source.text || event.sender != source.sender || event.via != source.via {
         return Err("the suggested command changed. Review it again".into());
     }
-    check_pending(events, &source.id, index)
+    check_linked_pending(events, event, index)
+}
+
+/// An imported box has two names: this computer's copy and the original. Either may be settled.
+fn check_linked_pending(events: &[Event], event: &Event, index: usize) -> Result<(), String> {
+    if crate::peer_sync::handled_at_source(events, event, index) {
+        return Err("this command was already run or denied on the computer that wrote it".into());
+    }
+    check_pending(events, &event.id, index)
+}
+
+/// `report` for a linked AI's box run here. It says which computer ran it, and also names the
+/// original box so the computer that wrote it doesn't run it again.
+pub(crate) fn linked_report(event: &Event, index: usize, mut outcome: Outcome, computer: &str) -> String {
+    let original = event.source_event.as_deref().and_then(crate::peer_sync::source_parts)
+        .map(|(_, id)| format!(" {}", reference(id, index))).unwrap_or_default();
+    outcome.output = format!("[Consilium ran this on {computer}, not on the computer that wrote it.{original}]\n{}", outcome.output);
+    report(&linked_author(event), &event.id, index, &outcome, false)
 }
 
 fn check_pending(events: &[Event], event_id: &str, index: usize) -> Result<(), String> {
@@ -932,7 +949,7 @@ pub(crate) fn edited_command_review(block: &Block, cwd: &Path) -> Result<Vec<Str
     for (index, line) in block.code.split('\n').enumerate() {
         append_review_rows(&mut rows, &format!("{:04} | ", index + 1), line);
         if rows.len() > MAX_REVIEW_ROWS {
-            return Err("the edited script exceeds the 64-page command review limit".into());
+            return Err("the script exceeds the 64-page command review limit".into());
         }
     }
     let total = rows.len().div_ceil(ROWS_PER_PAGE);

@@ -2488,7 +2488,10 @@ async fn run_linked_command(
         .map_err(|err| format!("couldn't resolve the command folder: {err}"))?;
     let mut pages = runcmd::edited_command_review(&block, &cwd)?;
     if let Some(first) = pages.first_mut() {
-        *first = format!("Written by {}\n\n{first}", runcmd::linked_author(&source));
+        *first = format!(
+            "Written by {}. That computer may also run it until your result reaches it.\n\n{first}",
+            runcmd::linked_author(&source)
+        );
     }
     if !confirm_pages(&window, "Run a linked AI's command on this computer?", "Run here", pages).await {
         return Ok(None);
@@ -2804,8 +2807,11 @@ async fn run_claimed_block(
             }
         },
         |outcome| {
-            let who = if event.via.is_some() { runcmd::linked_author(&event) } else { prompt::label(&event.sender) };
-            let text = runcmd::report(&who, &event.id, index, &outcome, edited);
+            let text = if event.via.is_some() {
+                runcmd::linked_report(&event, index, outcome, &link::computer_name())
+            } else {
+                runcmd::report(&prompt::label(&event.sender), &event.id, index, &outcome, edited)
+            };
             // A linked computer can have an AI this one doesn't; then everyone here may answer.
             let known = event.via.is_none() || engine.config.is_member(&event.sender);
             let targets = if known { vec![event.sender.clone()] } else { vec![] };
