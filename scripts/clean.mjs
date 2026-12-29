@@ -23,7 +23,7 @@ import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, 
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WORKTREE_MIN_IDLE_MS, inspectWorktrees, isInside, pruneWorktrees, removeWorktree, runGit, worktreeLastUsedMs } from "./clean-worktrees.mjs";
+import { WORKTREE_MIN_IDLE_MS, inspectWorktrees, isInside, pruneWorktrees, removeWorktree, runGit, worktreeLastWorkedMs } from "./clean-worktrees.mjs";
 import { configuredTargets, inspectBuild } from "./clean-builds.mjs";
 import { applyChatWorkspace, chatWorkspaces } from "./clean-chat-workspaces.mjs";
 
@@ -279,7 +279,7 @@ export function idleDependencies(wt, inspected, { git = runGit, nowMs = Date.now
     const path = join(wt.path, "node_modules");
     const entry = lstatSync(path);
     if (!entry.isDirectory() || !existsSync(join(wt.path, "package-lock.json"))) return null;
-    if (nowMs - Math.max(entry.mtimeMs, worktreeLastUsedMs(wt.path, git)) < DEPENDENCIES_MIN_IDLE_MS) return null;
+    if (nowMs - Math.max(entry.mtimeMs, worktreeLastWorkedMs(wt.path, git)) < DEPENDENCIES_MIN_IDLE_MS) return null;
     if (isInside(process.cwd(), wt.path) || processes.includes(wt.path.toLowerCase())) return null;
     git(wt.path, ["check-ignore", "--quiet", "--", "node_modules"]);
     if (git(wt.path, ["ls-files", "-z", "--", "node_modules"])) return null;

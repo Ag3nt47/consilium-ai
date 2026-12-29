@@ -13,7 +13,7 @@
 // Its branch is always kept, so `git worktree add <path> <branch>` brings it back.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
 /** A worktree an AI created today may simply not have its first commit yet. */
@@ -168,6 +168,36 @@ export function worktreeLastUsedMs(path, git = runGit) {
     } catch {}
   }
   return newest || Date.now();
+}
+
+/**
+ * When someone last worked in the worktree at `path`, ignoring housekeeping: `git gc` rewrites
+ * every worktree's log, and removing a build folder changes the date of the folder above it, so
+ * worktreeLastUsedMs can call a month-old worktree recent. This reads the time of the last logged
+ * action and the dates of uncommitted files instead. Now, when any of it cannot be read.
+ */
+export function worktreeLastWorkedMs(path, git = runGit) {
+  try {
+    const admin = resolve(path, git(path, ["rev-parse", "--git-dir"]).trim());
+    let newest = 0;
+    for (const file of ["HEAD", "gitdir", "index"]) {
+      if (existsSync(join(admin, file))) newest = Math.max(newest, statSync(join(admin, file)).mtimeMs);
+    }
+    const log = join(admin, "logs", "HEAD");
+    if (existsSync(log)) {
+      const last = readFileSync(log, "utf8").trimEnd().split("\n").pop();
+      const seconds = Number(/> (\d+) [+-]\d{4}(?:\t|$)/.exec(last)?.[1]);
+      newest = Math.max(newest, seconds ? seconds * 1000 : statSync(log).mtimeMs);
+    }
+    const changed = git(path, ["ls-files", "-z", "--modified", "--others", "--exclude-standard"]).split("\0");
+    for (const name of changed.filter(Boolean)) {
+      const file = join(path, name);
+      if (existsSync(file)) newest = Math.max(newest, lstatSync(file).mtimeMs);
+    }
+    return newest || Date.now();
+  } catch {
+    return Date.now();
+  }
 }
 
 /**

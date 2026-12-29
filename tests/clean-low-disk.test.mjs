@@ -1,11 +1,11 @@
 // On a low disk, scripts/clean.mjs may take node_modules from idle worktrees, and only from those.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupNote, runClean } from "../scripts/clean.mjs";
-import { runGit } from "../scripts/clean-worktrees.mjs";
+import { runGit, worktreeLastWorkedMs } from "../scripts/clean-worktrees.mjs";
 
 const DAY = 24 * 60 * 60 * 1000;
 const deps = (path) => join(path, "node_modules");
@@ -91,6 +91,20 @@ test("locked worktrees and tracked dependencies stay", (t) => {
   clean();
   assert.ok(existsSync(deps(trees.locked)));
   assert.ok(existsSync(deps(trees.tracked)));
+});
+
+test("housekeeping does not make an old worktree look used, but an edit does", (t) => {
+  const { repo, trees } = fixture(t, ["old"]);
+  const admin = join(repo, ".git", "worktrees", "old");
+  const log = join(admin, "logs", "HEAD");
+  const then = Math.floor(Date.now() / 1000) - 10 * 24 * 60 * 60;
+  writeFileSync(log, readFileSync(log, "utf8").replace(/> \d+ /g, `> ${then} `));
+  for (const file of [join(admin, "HEAD"), join(admin, "gitdir"), join(admin, "index"), join(trees.old, "notes.txt")]) utimesSync(file, then, then);
+  // The log was just rewritten and the folder just changed, as after `git gc` and a removed build.
+  assert.equal(worktreeLastWorkedMs(trees.old), then * 1000);
+  writeFileSync(join(trees.old, "notes.txt"), "an edit today");
+  assert.ok(Date.now() - worktreeLastWorkedMs(trees.old) < DAY);
+  assert.ok(Date.now() - worktreeLastWorkedMs(join(repo, "missing")) < DAY, "unreadable counts as in use");
 });
 
 test("a repeated low-disk run speaks up only when it freed something", () => {
