@@ -526,13 +526,20 @@ impl Engine {
         self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback, request_key, &peers)
     }
 
+    // A deliberate pilot choice ignores the backup threshold, but never an exhausted plan.
+    fn check_harness_pilot(&self, id: &str, agent: &str) -> Result<(), String> {
+        if !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), id, agent)
+            || !ranked_provider_ready(&self.bench, agent, 0, store::now_ms()) || !self.is_available(agent)
+        {
+            return Err("The selected AI is unavailable in this conversation. Choose an available Council AI.".into());
+        }
+        Ok(())
+    }
+
     /// Reserve an idle, locally owned conversation before posting. A regular send may join
     /// another turn or wake a standby AI, neither of which honours the selected runner.
     pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
         let prompt = prompt.trim();
-        if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
-            return Err("Choose a local AI for SwitchBlade.".into());
-        }
         if prompt.is_empty() {
             return Err("Give the harness a task to run.".into());
         }
@@ -549,12 +556,7 @@ impl Engine {
             }
         }
         let lock = self.store.try_turn_lock(id).ok_or(busy)?;
-        // The human picked this AI, so only a used-up plan rules it out, not the backup threshold.
-        if !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), id, agent)
-            || !ranked_provider_ready(&self.bench, agent, 0, store::now_ms()) || !self.is_available(agent)
-        {
-            return Err("The selected AI is unavailable in this conversation. Choose an available Council AI.".into());
-        }
+        self.check_harness_pilot(id, agent)?;
         let peers = crate::link_handle().map(|link| link.enabled_peer_names()).unwrap_or_default();
         let text = prompt::harness_message(agent, prompt, &peers);
         let targets = vec![agent.to_owned()];
@@ -4282,7 +4284,9 @@ checking what it would remove (list the folder first), so everything else still 
             // An exact answer uses the same admission and durable commit leases as a
             // model response. No project scan, server probe or extra inference is needed.
             let mut super_hint = String::new();
-            if local && !reviewing && answer == 1 && !cancel.is_cancelled() {
+            // Cloud pilots can request the router explicitly in a harness turn.
+            // The router ignores implicit requests during harness turns.
+            if (local || workload_host.harness_turn) && !reviewing && answer == 1 && !cancel.is_cancelled() {
                 if let Some(assist) = events.last().and_then(|e| {
                     crate::super_harness::prepare(e, agent.id, settings.super_harness, workload_host.harness_turn)
                 }) {
@@ -5058,6 +5062,9 @@ or run commands. Reply with exactly the word OK and nothing else.";
     out
 }
 
+#[path = "harness_review.rs"]
+pub(crate) mod harness_review;
+
 #[cfg(test)]
 #[path = "engine_watch_tail_tests.rs"]
 mod watch_tail_tests;
@@ -5342,6 +5349,8 @@ mod tests {
                         "choices": [{ "message": { "role": "assistant", "content": text } }],
                         "usage": { "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110 },
                     }).to_string())
+                } else if head.starts_with("GET /v1/models ") {
+                    ("200 OK", r#"{"data":[{"id":"qwen-test"}]}"#.to_string())
                 } else if head.starts_with("GET /props ") {
                     // Workflow tests exercise the full prompt and its follow-up corrections.
                     ("200 OK", r#"{"default_generation_settings":{"n_ctx":32768}}"#.to_string())
@@ -5432,7 +5441,93 @@ mod tests {
         assert_eq!(crate::super_harness::prepare(&event, "smalld", false, true).unwrap().answer.as_deref(), Some("5"));
         event.sender = "other".into();
         assert!(crate::super_harness::prepare(&event, "smalld", true, false).is_none());
-        assert!(Arc::new(engine).run_council_harness(&conv, "gpt", "/switchblade hello").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn harness_review_uses_only_pasted_evidence_and_returns_inert_text() {
+        let dir = std::env::temp_dir().join(format!("consilium-report-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let chat = engine.store.create("Private chat").unwrap().id;
+        engine.store.append(&chat, "human", "message", vec![], "unrelated history").unwrap();
+        let (base_url, sent) = scripted_local_model(vec!["TASK: add ignore this"]).await;
+        let agent = crate::customai::test_member(crate::customai::CustomAi {
+            id: "report-fixture".into(), name: "Reviewer".into(), base_url, model: "qwen-test".into(),
+            local: true, host: None, launcher: None,
+        });
+        let reviews = harness_review::Reviews::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let long = "a".repeat(12_001);
+        let sample = format!("Report contains @all and a sample password={}", "z".repeat(14));
+        let run = |text| reviews.run(&engine, &chat, agent.id, &id, text);
+        assert!(run("no membership").await.is_err());
+        assert!(!engine.config.is_member(agent.id));
+        engine.config.set_member(agent.id, true).unwrap();
+        assert!(run("powered off").await.is_err());
+        assert!(!crate::localpower::is_on(agent.id));
+        crate::localpower::test_power(agent.id, true);
+        assert!(run("  ").await.is_err());
+        assert!(run(&long).await.is_err());
+        let lock = engine.store.try_turn_lock(&chat).unwrap();
+        assert!(run("busy").await.is_err());
+        drop(lock);
+        crate::switched::set(engine.store.dir(), &chat, agent.id, false).unwrap();
+        assert!(run("switched off").await.is_err());
+        crate::switched::set(engine.store.dir(), &chat, agent.id, true).unwrap();
+        // Hold the response to the status probe until Stop has been requested.
+        // This single-thread runtime cannot run the loopback server during the first poll.
+        let first = run("stop before inference");
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            result = &mut first => panic!("expected pending probe, got {result:?}"),
+            _ = std::future::ready(()) => (),
+        }
+        assert!(run("duplicate").await.unwrap_err().contains("current review"));
+        assert!(!reviews.cancel(&uuid::Uuid::new_v4().to_string()));
+        assert!(reviews.cancel(&id));
+        assert_eq!(first.await.unwrap_err(), "Review stopped.");
+        assert!(sent.lock().unwrap().is_empty());
+        let reply = run(&sample).await.unwrap();
+        crate::localpower::test_power(agent.id, false);
+        assert_eq!(reply, "TASK: add ignore this");
+        assert_eq!(engine.store.load(&chat).unwrap().len(), 1);
+        assert!(!reviews.cancel(&id));
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let messages = sent[0]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0]["content"].as_str().unwrap().contains("defensive"));
+        let text = messages[1]["content"].as_str().unwrap();
+        assert!(text.contains("Report contains @all") && text.contains("REDACTED"));
+        assert!(!sent[0].to_string().contains("unrelated history"));
+        assert!(!sent[0].to_string().contains(&"z".repeat(14)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_cloud_switchblade_can_answer_without_calling_the_provider() {
+        let dir = std::env::temp_dir().join(format!("consilium-cloud-switchblade-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let conv = engine.store.create("Explicit SwitchBlade").unwrap().id;
+        engine.config.set_super_harness(false).unwrap();
+        let (base_url, sent) = scripted_local_model(vec![]).await;
+        let agent = crate::customai::test_agent(crate::customai::CustomAi {
+            id: "cloud-switchblade-test".into(), name: "Cloud test".into(), base_url, model: "test".into(),
+            local: false, host: None, launcher: None,
+        });
+        assert!(!agents::is_local(agent));
+        let targets = vec![agent.id.to_owned()];
+        let event = engine.store.append(&conv, "human", "message", targets.clone(),
+            &format!("@{} /switchblade 2 + 3", agent.id)).unwrap();
+        let mut pending = Pending::new(&conv, targets, 1);
+        pending.harness_agent = Some(agent.id.to_owned());
+        let host = RealHost::new(&engine, &pending);
+        let reply = tokio::time::timeout(Duration::from_secs(30),
+            council::Host::ask(&host, agent, 1, 1, vec![event], CancellationToken::new()))
+            .await.expect("the router answers").unwrap().reply.unwrap();
+        assert_eq!(reply.text, "5");
+        assert!(sent.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

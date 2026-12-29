@@ -44,9 +44,10 @@ function installLabel(inspection: ModulePackageInspection): string {
   return `Install v${inspection.module_version}`;
 }
 
-export default function ModulesPanel({ conversation, launch, close }: {
+export default function ModulesPanel({ conversation, launch, openHarnesses, close }: {
   conversation: string | null;
   launch: Launch;
+  openHarnesses: () => void;
   close: () => void;
 }) {
   const [catalog, setCatalog] = useState<ModuleCatalog | null>(null);
@@ -289,6 +290,10 @@ export default function ModulesPanel({ conversation, launch, close }: {
         </div>
 
         <div className="module-toolbar">
+          <button type="button" className="btn ghost small-btn" disabled={busy} onClick={openHarnesses}
+            aria-haspopup="dialog" title="Choose a cloud or local AI to run a harness">
+            Harness pilots
+          </button>
           <button type="button" className="btn ghost small-btn" disabled={busy} onClick={() => void pickAndInspect()}>
             Install package…
           </button>

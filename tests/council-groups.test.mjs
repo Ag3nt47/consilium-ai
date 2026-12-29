@@ -11,7 +11,7 @@ const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "u
 test("Red Team connects to catalogue harnesses and configured local models even when switched off", () => {
   const section = readFileSync(new URL("../src/RedTeamSection.tsx", import.meta.url), "utf8");
   assert.deepEqual(councilGroups([]).redTeam, []);
-  assert.match(app, /harnessAgents = councilList\.ordered\.filter\(harnessPilotReady\)/);
+  assert.match(app, /agents: configuredHarnessPilots\(agents, storage\.archives\)/);
   assert.match(section, /CatalogPilot/);
   assert.match(section, /redTeamLocalModels\(agents, archives\)/);
   assert.doesNotMatch(section, /Reference only|red_team\.json/);
