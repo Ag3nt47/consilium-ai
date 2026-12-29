@@ -4464,7 +4464,7 @@ fn enumerate_local_ip_addrs(port: u16, ipv6_enabled: bool) -> Vec<String> {
     bounded_ip_endpoints(ipv4, ipv6, 8)
 }
 
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     std::env::var("COMPUTERNAME")
         .ok()
         .or_else(|| {

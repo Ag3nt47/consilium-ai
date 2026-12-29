@@ -84,7 +84,6 @@ pub fn load_reconciled(
         if event.kind != "message"
             || event.sender == "human"
             || event.sender == CONSILIUM
-            || event.via.is_some()
         {
             continue;
         }
@@ -94,6 +93,7 @@ pub fn load_reconciled(
             if handled.contains(&runcmd::reference(&event.id, index)) {
                 continue;
             }
+            // A linked AI's box has a receipt only if the person ran it on this computer.
             // Claims precede receipts and remain held until result persistence finishes.
             if !runcmd::was_started(receipts, conversation, &event.id, index)
                 || running(&event.id, index)
@@ -463,6 +463,21 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(f.count_notes(&events), 0);
         assert!(runcmd::handled(&events, &f.command.id, 0));
+    }
+
+    #[test]
+    fn a_linked_command_started_here_without_a_result_gets_the_unknown_note() {
+        let f = Fixture::new();
+        let linked = f.store.append_imported_with_trigger(
+            &f.conversation, "claude", "message", vec![], &f.command.text,
+            Some("MSI-AGENT47".into()), Some("ev:peer-node/original-1".into()), None, None,
+        ).unwrap();
+        let note = runcmd::unknown_outcome_note(&linked.id, 0);
+        assert!(!f.reconcile().iter().any(|e| e.text == note), "never started here");
+        runcmd::mark_started(&f.receipts(), &f.conversation, &linked.id, 0).unwrap();
+        for _ in 0..2 {
+            assert_eq!(f.reconcile().iter().filter(|e| e.text == note).count(), 1);
+        }
     }
 
     #[test]
