@@ -157,7 +157,8 @@ layer counts and llama.cpp arguments for one host plus any number of GPUs and
 RPC workers. The input format is at the top of the script. Local GPUs are filled
 first and other computers take only what the host cannot hold, because each
 remote layer cost speed in the [December 5 sweep](LLAMA_SPLIT_BENCHMARK_2026-12-05.md).
-It reports the shortfall when the model still does not fit. It does not start a
+If that order does not fit, it tries every other device order before it reports
+a shortfall, because uneven layers can fit one way and not another. It does not start a
 model or predict its speed.
 
 Add `--model model.gguf` to read every layer's real size from the file header.

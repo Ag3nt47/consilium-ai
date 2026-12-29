@@ -75,6 +75,54 @@ test("a remote computer that holds the output takes only the layers the host can
   assert.deepEqual(plan({ devices: [worker(0, 250)] }).args, ["--n-gpu-layers", "0", "--fit", "off"]);
 });
 
+test("another device order is used when the preferred one does not fit", () => {
+  const result = planHive({
+    layers: 3, layerMiB: [100, 300, 100], outputMiB: 100, hostMiB: 100, host: { name: "Host", freeMiB: 200, reserveMiB: 0 },
+    devices: [worker(0, 410), worker(1, 310)],
+  });
+  assert.equal(result.fits, true);
+  assert.deepEqual(layers(result), [1, 1, 1]);
+  assert.deepEqual(result.placement.map((row) => row.output), [false, false, true]);
+  assert.equal(result.args[1], "127.0.0.1:50054,127.0.0.1:50055");
+  assert.equal(result.args[3], "RPC0,RPC1");
+  assert.equal(result.args[7], "1,2");
+});
+
+test("a mix is called too small only when no device order fits", () => {
+  let seed = 7;
+  const pick = (low, high) => { seed = (seed * 48271) % 2147483647; return low + (seed % (high - low + 1)); };
+  // The fewest layers left for the host, trying every order by hand.
+  const fewest = (left, rooms, sizes, output) => {
+    let best = left;
+    rooms.forEach((space, index) => {
+      if (space < output) return;
+      let next = left;
+      for (let used = output; next > 0 && used + sizes[next - 1] <= space; next -= 1) used += sizes[next - 1];
+      best = Math.min(best, fewest(next, rooms.toSpliced(index, 1), sizes, 0));
+    });
+    return best;
+  };
+  const sum = (sizes) => sizes.reduce((total, size) => total + size, 0);
+  const seen = { true: 0, false: 0 };
+  for (let round = 0; round < 500; round += 1) {
+    const layerMiB = Array.from({ length: pick(1, 7) }, () => pick(1, 9));
+    const outputMiB = pick(1, 6);
+    const rooms = Array.from({ length: pick(1, 4) }, () => pick(0, 16));
+    const hostMiB = pick(0, 20);
+    const result = planHive({
+      layers: layerMiB.length, layerMiB, outputMiB, host: { name: "Host", freeMiB: hostMiB, reserveMiB: 0 },
+      devices: rooms.map((space, index) => index % 2 ? worker((index - 1) / 2, space + 100) : { name: `GPU ${index}`, device: `Vulkan${index}`, freeMiB: space, reserveMiB: 0 }),
+    });
+    const possible = outputMiB + sum(layerMiB) <= hostMiB
+      || (rooms.some((space) => space >= outputMiB) && sum(layerMiB.slice(0, fewest(layerMiB.length, rooms, layerMiB, outputMiB))) <= hostMiB);
+    assert.equal(result.fits, possible, JSON.stringify({ layerMiB, outputMiB, rooms, hostMiB }));
+    assert.equal(sum(layers(result)), layerMiB.length);
+    for (const row of result.placement.slice(1)) assert.ok(row.needMiB <= row.roomMiB);
+    seen[possible] += 1;
+  }
+  assert.ok(seen.true > 50 && seen.false > 50, JSON.stringify(seen));
+});
+
 function gguf(tensors) {
   const u32 = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
   const u64 = (value) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };

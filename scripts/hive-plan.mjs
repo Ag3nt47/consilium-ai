@@ -11,7 +11,7 @@
 //   "hostMiB": 350,           weights that always stay on the inference host (token embedding)
 //   "contextMiBPerLayer": 4,  KV cache of one layer at the chosen context
 //   "host": { "name": "PC", "freeMiB": 8000, "reserveMiB": 1024 },
-//   "devices": [              in order of preference, fastest first
+//   "devices": [              in order of preference, fastest first (reordered only if that order does not fit)
 //     { "name": "PC GPU", "device": "Vulkan0", "freeMiB": 2900, "reserveMiB": 900 },
 //     { "name": "Mac", "device": "RPC0", "endpoint": "127.0.0.1:50054", "freeMiB": 2600, "reserveMiB": 700 }
 //   ]
@@ -117,6 +117,48 @@ export function readGgufSizes(path) {
   }
 }
 
+/**
+ * The best placement over every device order, for when the preferred order does not fit.
+ * Uneven layers can fit in one order and not in another. For each set of devices only the order that
+ * reaches furthest into the model is kept: any run that starts there can end at least as far along.
+ */
+function searchOrders(devices, { layers, before, output, fixed, hostRoom }) {
+  if (devices.length > 16) throw new Error("llama.cpp uses at most 16 devices.");
+  const reach = Array(1 << devices.length);
+  reach[0] = { left: layers, order: [] };
+  let best;
+  for (let used = 0; used < reach.length; used += 1) {
+    const state = reach[used];
+    if (!state) continue;
+    devices.forEach((entry, index) => {
+      if (used & (1 << index)) return;
+      const space = entry.room - (used ? 0 : output);
+      let left = state.left;
+      while (left > 0 && before[state.left] - before[left - 1] <= space) left -= 1;
+      // The first device may hold the output layer alone. Any other needs a layer to be worth using.
+      if (space < 0 || (used && left === state.left)) return;
+      const next = used | (1 << index);
+      if (!reach[next] || left < reach[next].left) reach[next] = { left, order: [...state.order, { entry, end: state.left, left }] };
+    });
+    if (!used) continue;
+    const runs = state.order.map((run) => ({ ...run }));
+    const last = runs.at(-1);
+    // Give the host back whatever it can hold instead of another computer.
+    while (last.entry.remote && last.left < last.end && fixed + before[last.left + 1] <= hostRoom) last.left += 1;
+    const hostNeed = fixed + before[last.left];
+    const remoteLayers = runs.reduce((sum, run) => sum + (run.entry.remote ? run.end - run.left : 0), 0);
+    const score = [Math.max(0, hostNeed - hostRoom), remoteLayers, runs.length];
+    const differs = best ? score.findIndex((value, index) => value !== best.score[index]) : 0;
+    if (differs >= 0 && (!best || score[differs] < best.score[differs])) best = { score, runs, hostNeed, left: last.left };
+  }
+  if (!best) return undefined;
+  const holder = best.runs[0].entry;
+  const taken = new Map(best.runs.filter((run) => run.entry === holder || run.end > run.left).map(({ entry, end, left }) => [
+    entry, { layers: end - left, needMiB: before[end] - before[left] + (entry === holder ? output : 0) },
+  ]));
+  return { holder, left: best.left, taken, hostNeed: best.hostNeed };
+}
+
 export function planHive(input) {
   const layers = amount(input.layers, "layers", 1);
   if (!Number.isInteger(layers)) throw new Error("layers must be a whole number.");
@@ -174,6 +216,10 @@ export function planHive(input) {
       result = fill(holder, limit);
       if (result.hostNeed <= hostRoom) break;
     }
+  }
+  if (result.hostNeed > hostRoom && devices.length) {
+    const other = searchOrders(devices, { layers, before, output, fixed, hostRoom });
+    if (other && other.hostNeed < result.hostNeed) ({ holder, ...result } = other);
   }
   const { left, taken, hostNeed } = result;
   const ordered = [...taken.keys()].reverse();
