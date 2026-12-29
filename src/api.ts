@@ -6,6 +6,7 @@ import { DEMO_TOUR, IN_SHELL } from "./demo-guard.mjs";
 import { markDeleted } from "./conversation-events.mjs";
 // Typed wrappers around the Rust commands, plus the two live event streams.
 import type { CiStatus } from "./projects";
+import type { WebPaneNoticeKind } from "./web-pane-place.mjs";
 import { invoke } from "@tauri-apps/api/core";
 import type { CleanupStatus } from "./cleanup-notice.mjs";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -1251,6 +1252,11 @@ const appApi = {
   /** Copies an open file, as it is on disk, to the place chosen in the system dialog. */
   projectWorkspaceExport: (id: string, path: string, expectedWorkspace: string, destination: string) =>
     invoke<void>("project_workspace_export", { id, path, expectedWorkspace, destination }),
+  /** Lays a web pane's own page over `place`, or hides it. False: this computer needs the iframe. */
+  webPanePlace: (pane: string, place: WebPanePlace | null) => invoke<boolean>("web_pane_place", { pane, place }),
+  webPaneGo: (pane: string, to: "back" | "reload" | "start") => invoke<void>("web_pane_go", { pane, to }),
+  /** Ends one web pane's page, or all of them. Sign-ins are kept. */
+  webPaneClose: (pane: string | null) => invoke<void>("web_pane_close", { pane }),
   /** Windows only. Returns whether the window is full screen; `state` only asks. */
   fullScreen: (action: "state" | "toggle" | "exit" | "minimize" | "close") => invoke<boolean>("full_screen", { action }),
   projectWorkspaceSave: (id: string, path: string, content: string, baseRevision: string, expectedRoot: string) =>
@@ -1589,6 +1595,15 @@ export function onInboxReplayed(fn: (conversations: string[]) => void): Promise<
 export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => undefined);
   return listen<ChatEvent[]>("consilium://history", (msg) => fn(msg.payload));
+}
+
+/** A web pane's position in this page's pixels, with the width this page thinks the window has. */
+export type WebPanePlace = { x: number; y: number; width: number; height: number; viewport: number };
+export type WebPaneNotice = { pane: string; kind: "loading" | "loaded" | WebPaneNoticeKind; url: string };
+
+export function onWebPane(fn: (notice: WebPaneNotice) => void): Promise<UnlistenFn> {
+  if (!IN_APP) return Promise.resolve(() => {});
+  return listen<WebPaneNotice>("web-pane", (msg) => fn(msg.payload));
 }
 
 /** A linked computer opened or refreshed one bounded attachment-style workspace copy. */

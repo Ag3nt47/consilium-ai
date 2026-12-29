@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions for Consilium's main window",
-  "windows": [
+  "description": "Permissions for Consilium's own page, not for web pages shown beside it",
+  "webviews": [
     "main"
   ],
   "permissions": [

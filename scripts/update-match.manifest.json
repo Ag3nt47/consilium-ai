@@ -173,6 +173,8 @@
       "src-tauri/src/wifi.rs": 14,
       "src-tauri/src/wifi/ethernet.rs": 11,
       "src-tauri/src/wifi/linux_radio.rs": 1,
+      "src-tauri/src/web_downloads.rs": 10,
+      "src-tauri/src/web_panes.rs": 8,
       "src-tauri/src/full_screen.rs": 9,
       "src-tauri/src/windows_update.rs": 15,
       "src-tauri/src/worktree.rs": 5
@@ -247,6 +249,8 @@
       "src-tauri/src/wifi.rs": "OS Wi-Fi RSSI and enable-only radio recovery adapters for CoreWLAN macOS, Native WLAN Windows, and NetworkManager Linux (#4447).",
       "src-tauri/src/wifi/linux_radio.rs": "Linux NetworkManager adapter; pure radio-state policy tests compile on every platform (#4447).",
       "src-tauri/src/wifi/ethernet.rs": "Wired Ethernet link state and negotiated speed on Windows, macOS, and Linux; enable-only recovery on Windows and macOS while the Linux authorization port remains tracked in #5159.",
+      "src-tauri/src/web_downloads.rs": "Replace checks use Windows file IDs or Unix inodes. New destinations use exclusive Windows and macOS moves or a Linux hard link. Internet files keep macOS quarantine and Windows Zone.Identifier marks.",
+      "src-tauri/src/web_panes.rs": "Windows and macOS use child views. WebView2 needs its own data folder and native external-drop and app-link guards before navigation. WebKitGTK cannot position child views, so Linux keeps the sandboxed iframe.",
       "src-tauri/src/full_screen.rs": "Windows full screen with edge reveal; macOS has the same behaviour built in and Linux desktops provide their own (#5039).",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
