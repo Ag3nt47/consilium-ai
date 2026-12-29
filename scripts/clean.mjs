@@ -23,7 +23,7 @@ import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, 
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WORKTREE_MIN_IDLE_MS, inspectWorktrees, isInside, pruneWorktrees, removeWorktree, runGit } from "./clean-worktrees.mjs";
+import { WORKTREE_MIN_IDLE_MS, inspectWorktrees, isInside, pruneWorktrees, removeWorktree, runGit, worktreeLastUsedMs } from "./clean-worktrees.mjs";
 import { configuredTargets, inspectBuild } from "./clean-builds.mjs";
 import { applyChatWorkspace, chatWorkspaces } from "./clean-chat-workspaces.mjs";
 
@@ -81,6 +81,11 @@ const LOG_MAX_BYTES = 512 * 1024;
 // A nearly full disk is what bogs the computer down, so it brings a cleanup forward. If the
 // cleanup could not free enough, it is not repeated every hour.
 const LOW_DISK_RETRY_MS = 12 * 60 * 60 * 1000;
+// Close to full, builds and saves start to fail, so the next try comes sooner.
+const CRITICAL_DISK_BYTES = 5 * 1024 * 1024 * 1024;
+const CRITICAL_DISK_RETRY_MS = 3 * 60 * 60 * 1000;
+// `npm ci` makes these again, but it needs a network, so they go only when the disk is low.
+const DEPENDENCIES_MIN_IDLE_MS = 3 * DAY_MS;
 // A summary goes to the chat only for a run that mattered, so the council is not told about
 // every emptied temp folder.
 const NOTIFY_MIN_BYTES = 100 * 1024 * 1024;
@@ -98,7 +103,7 @@ export function freeDiskBytes(dir, statfs = statfsSync) {
 /**
  * Why a scheduled cleanup should run now, or null when it should not: "first" (none ran yet),
  * "interval" (the last one was `days` days ago) or "low-disk" (the disk is nearly full and the
- * last one was not in the last half day).
+ * last one was not in the last half day, or the last three hours when it is almost full).
  */
 export function cleanupDue(dataDir, days, nowMs = Date.now(), freeBytes = null) {
   let last = NaN;
@@ -109,7 +114,8 @@ export function cleanupDue(dataDir, days, nowMs = Date.now(), freeBytes = null) 
   if (!Number.isFinite(last) || last > nowMs) return "first";
   // An hour of slack keeps a check made at the same time each day from slipping to the next day.
   if (nowMs - last >= days * DAY_MS - 60 * 60 * 1000) return "interval";
-  if (freeBytes !== null && freeBytes < LOW_DISK_BYTES && nowMs - last >= LOW_DISK_RETRY_MS) return "low-disk";
+  const retry = freeBytes !== null && freeBytes < CRITICAL_DISK_BYTES ? CRITICAL_DISK_RETRY_MS : LOW_DISK_RETRY_MS;
+  if (freeBytes !== null && freeBytes < LOW_DISK_BYTES && nowMs - last >= retry) return "low-disk";
   return null;
 }
 
@@ -150,6 +156,14 @@ function processList() {
   } catch {
     return null;
   }
+}
+
+const DEPENDENCIES = "idle worktree dependencies (npm ci restores them)";
+
+/** The process table as lower-case text, or null when it could not be read. */
+function processTable(source = processList) {
+  const text = typeof source === "function" ? source() : source;
+  return text === null ? null : text.toLowerCase();
 }
 
 function activity(processes = processList()) {
@@ -254,6 +268,34 @@ function postUpdateOutput(rootDir, relative, git = runGit, inspect = inspectPath
   }
 }
 
+/**
+ * The `node_modules` folder of an idle worktree when `npm ci` can make it again and nothing else
+ * needs it, or null. Worktrees often link to one shared install, so a folder another worktree
+ * links to stays. `processes` is the process table: a program started from the folder keeps it.
+ */
+export function idleDependencies(wt, inspected, { git = runGit, nowMs = Date.now(), processes = "" } = {}) {
+  if (["main", "missing", "unknown"].includes(wt.state) || wt.locked || processes === null) return null;
+  try {
+    const path = join(wt.path, "node_modules");
+    const entry = lstatSync(path);
+    if (!entry.isDirectory() || !existsSync(join(wt.path, "package-lock.json"))) return null;
+    if (nowMs - Math.max(entry.mtimeMs, worktreeLastUsedMs(wt.path, git)) < DEPENDENCIES_MIN_IDLE_MS) return null;
+    if (isInside(process.cwd(), wt.path) || processes.includes(wt.path.toLowerCase())) return null;
+    git(wt.path, ["check-ignore", "--quiet", "--", "node_modules"]);
+    if (git(wt.path, ["ls-files", "-z", "--", "node_modules"])) return null;
+    // Checkouts of other repositories beside this one may link to it as well.
+    const beside = readdirSync(dirname(wt.path)).map((name) => join(dirname(wt.path), name));
+    for (const other of new Set([...inspected.map((item) => item.path), ...beside])) {
+      if (other === wt.path) continue;
+      const link = join(other, "node_modules");
+      if (existsSync(link) && isInside(link, path)) return null;
+    }
+    return path;
+  } catch {
+    return null;
+  }
+}
+
 function observedVersion(dataDir, file) {
   try {
     const version = readFileSync(join(dataDir, file), "utf8").trim();
@@ -346,6 +388,8 @@ export function findCleanableTargets(opts = {}) {
   const outsideChats = item => item.chatWorkspace || (!isInside(item.path, managed) && !isInside(managed, item.path));
   const detected = activity(opts.customProcessList);
   const buildActive = opts.buildActive ?? (detected.buildActive || detected.testActive);
+  let processes;
+  const processText = () => (processes === undefined ? (processes = processTable(opts.customProcessList)) : processes);
   const turnActive = opts.turnActive ?? detected.turnActive;
   if (postUpdate && (buildActive || detected.testActive)) opts.onBuildBusy?.();
 
@@ -506,7 +550,8 @@ export function findCleanableTargets(opts = {}) {
   if (worktrees) {
     const inspected = opts.customWorktrees ?? inspectWorktrees(rootDir, { git: opts.git, nowMs, force, base: opts.base });
     for (const wt of inspected) {
-      if (wt.removable) {
+      // While an AI works, finished worktrees stay, but on a low disk their dependencies need not.
+      if (wt.removable && !(opts.lowDisk && turnActive)) {
         const kept = wt.branch ? `branch ${wt.branch} kept` : "no branch: it was on a detached commit";
         // A clean, merged checkout can still be another agent's working directory. Git's
         // timestamps do not record reads, and git worktree remove does not detect running
@@ -523,6 +568,10 @@ export function findCleanableTargets(opts = {}) {
       if (wt.state === "ignored") console.log(`Kept: ${wt.path} (${wt.reason})`);
       // A worktree that stays keeps its source, but a day-old Rust build cache is only disk space.
       const cache = join(wt.path, "src-tauri", "target");
+      if (opts.lowDisk && !buildActive) {
+        const path = idleDependencies(wt, inspected, { git: opts.git, nowMs, processes: processText() });
+        if (path) add(path, DEPENDENCIES, { buildSensitive: true, extra: { dependenciesOf: wt, inspected } });
+      }
       if (scheduled) addCargoProfiles(cache);
       else if (existsSync(cache)) add(cache, "idle worktree build cache", { aged: true, minAge: WORKTREE_MIN_IDLE_MS, buildSensitive: true });
     }
@@ -626,7 +675,9 @@ export function newestConversation(dataDir) {
  * One paragraph of plain text: no command boxes, TASK or REQUEST lines, so nothing in it runs
  * or changes the task board.
  */
-export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, warnings = [] }) {
+export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, warnings = [], repeat = false }) {
+  // The council was already told the disk is low; say it again only when something was freed.
+  if (repeat && !result.count) return null;
   const worktrees = result.removed.filter((item) => item.worktreeOf).length;
   const caches = result.removed.filter((item) => /build cache/.test(item.category)).length;
   const checkoutOutputs = result.removed.filter((item) => item.postUpdateOutput).length;
@@ -640,7 +691,9 @@ export function cleanupNote({ reason, computer, result, freeBefore, freeAfter, w
   if (caches) parts.push(`${caches} idle build cache(s)`);
   if (checkoutOutputs) parts.push(`${checkoutOutputs} idle generated output(s)`);
   if (chats) parts.push(`${chats} idle chat workspace(s)`);
-  const other = result.count - worktrees - caches - checkoutOutputs - chats;
+  const dependencies = result.removed.filter((item) => item.dependenciesOf).length;
+  if (dependencies) parts.push(`${dependencies} idle worktree dependency folder(s), which 'npm ci' restores`);
+  const other = result.count - worktrees - caches - checkoutOutputs - chats - dependencies;
   if (other > 0) parts.push(`${other} old snapshot(s) and temporary item(s)`);
   const did = result.count
     ? `Removed ${parts.join(", ")} and freed ${formatBytes(result.totalBytes)}.`
@@ -732,6 +785,13 @@ export function runClean(opts = {}) {
             const { buildActive, testActive } = activity(opts.customProcessList);
             if (buildActive || testActive) continue;
           }
+          if (item.dependenciesOf) {
+            // Removing the ones before it can take minutes, so look again at each.
+            const processes = processTable(opts.customProcessList);
+            const { buildActive, testActive } = activity(processes);
+            if ((opts.buildActive ?? buildActive) || testActive) continue;
+            if (!idleDependencies(item.dependenciesOf, item.inspected, { git: opts.git, nowMs: opts.nowMs, processes })) continue;
+          }
           if (item.postUpdateOutput) {
             const current = postUpdateOutput(opts.customRootDir || ROOT, item.postUpdateOutput, opts.git);
             if (current.state !== "output" || current.path !== item.path || (opts.nowMs ?? Date.now()) - current.newestMtimeMs < DEFAULT_MIN_AGE_MS) continue;
@@ -817,6 +877,9 @@ export function runCleanup(opts = {}) {
   const disk = existsSync(dataDir) ? dataDir : homedir();
   const freeBefore = byteCount(freeDiskBytes(disk, opts.statfs));
   const reason = scheduled ? cleanupDue(dataDir, days, Date.now(), freeBefore) : postUpdate ? "post-update" : "requested";
+  const lowDisk = Boolean(longRun) && freeBefore !== null && freeBefore < LOW_DISK_BYTES;
+  // A low-disk run that the ordinary half-day wait would have held back.
+  const repeat = reason === "low-disk" && cleanupDue(dataDir, days, Date.now(), CRITICAL_DISK_BYTES) === null;
   let running = null;
   let failed = false;
   let removedCount = 0;
@@ -867,7 +930,7 @@ export function runCleanup(opts = {}) {
       start();
       if (scheduled) console.log(`Consilium scheduled cleanup, ${new Date().toISOString()} (${reason})`);
     }
-    const regularRun = reason ? runClean({ ...pass, scheduled, skipCheckoutOutputs }) : null;
+    const regularRun = reason ? runClean({ ...pass, scheduled, skipCheckoutOutputs, lowDisk }) : null;
     result = combineCleanupResults(postUpdateRun, regularRun);
     if (scheduled && reason && !dryRun) markCleaned(dataDir);
   } catch (error) {
@@ -882,7 +945,7 @@ export function runCleanup(opts = {}) {
       });
     }
   }
-  return { reason: reason ?? "post-update", result, freeBefore, freeAfter };
+  return { reason: reason ?? "post-update", result, freeBefore, freeAfter, repeat };
 }
 
 // Direct CLI invocation
@@ -901,7 +964,9 @@ Options:
   --data      App-data upkeep: old snapshots, interrupted saves and verified
               chat workspaces idle for a week. Nonempty work needs a second
               check at least a day later. --dry-run never marks or removes it.
-  --long-run  Safe clean plus --worktrees and --data, for councils that run for days
+  --long-run  Safe clean plus --worktrees and --data, for councils that run for days.
+              Below 15 GB free it also removes node_modules from worktrees idle for
+              three days, unless another worktree links to it
   --post-update  Remove ignored build/test output idle for an hour and Cargo
                  profiles idle for a day (only combine with --dry-run)
   --report    Health report (disk, long conversations, worktrees); deletes nothing
