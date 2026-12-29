@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::webview::DownloadEvent;
 use tauri::{AppHandle, Manager, Url, Webview};
 use tauri_plugin_dialog::DialogExt;
@@ -25,7 +25,73 @@ const REFUSAL_REPORT: Duration = Duration::from_secs(2);
 enum Choice {
     Waiting,
     Cancelled,
-    Save(PathBuf),
+    Save(Destination),
+}
+
+/// Keep the identity of the file the save dialog offered to replace. Two panes
+/// may choose the same name well before either transfer has finished.
+#[derive(Clone, Debug, PartialEq)]
+struct Destination {
+    path: PathBuf,
+    original: Option<FileVersion>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct FileVersion {
+    device: u64,
+    index: u64,
+    size: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+impl Destination {
+    fn chosen(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let original = Self::snapshot(&path);
+        Self { path, original }
+    }
+
+    fn snapshot(path: &Path) -> Option<FileVersion> {
+        if !std::fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        // Don't keep a handle open across a transfer. Some volumes deny replacement while open.
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        #[cfg(unix)]
+        let (device, index) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let (device, index) = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: file owns the open handle and info is a valid output buffer.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return None;
+            }
+            (u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+        };
+        Some(FileVersion {
+            device, index, size: meta.len(), modified: meta.modified().ok()?, created: meta.created().ok(),
+        })
+    }
+
+    fn publish(&self, from: &Path) -> io::Result<()> {
+        // Serialize only the final check and move. Cross-drive copies run outside this lock.
+        static PUBLISH: Mutex<()> = Mutex::new(());
+        let _guard = PUBLISH.lock().unwrap();
+        if self.original.is_none() {
+            return move_new(from, &self.path);
+        }
+        if Self::snapshot(&self.path) != self.original {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The destination changed. Choose where to save again."));
+        }
+        std::fs::rename(from, &self.path)
+    }
 }
 
 struct Download {
@@ -60,7 +126,7 @@ struct Downloads {
 /// What is left to do once a download has both ended and been answered.
 #[derive(Debug, PartialEq)]
 enum Outcome {
-    Move(PathBuf),
+    Move(Destination),
     Discard,
     Failed,
 }
@@ -229,17 +295,50 @@ fn mark_from_internet(file: &Path) {
     let _ = file;
 }
 
-/// Moves a finished file to where the human chose. The dialog has already asked about replacing.
-fn deliver(staged: &Path, to: &Path) -> io::Result<()> {
+/// Create a previously unused name atomically, including on drives without hard links.
+#[cfg(windows)]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both paths are NUL-terminated and live for the call. No replace or copy flag.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are valid C strings for the duration of the call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    let _ = std::fs::remove_file(from);
+    Ok(())
+}
+
+fn deliver(staged: &Path, to: &Destination) -> io::Result<()> {
     mark_from_internet(staged);
-    if std::fs::rename(staged, to).is_ok() {
-        return Ok(());
+    match to.publish(staged) {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
+        result => return result,
     }
     // Another drive: copied beside the target first, so a failed copy never leaves half a file there.
-    let beside = to.with_file_name(format!(".consilium-{}.part", uuid::Uuid::new_v4()));
+    let beside = to.path.with_file_name(format!(".consilium-{}.part", uuid::Uuid::new_v4()));
     let copied = std::fs::copy(staged, &beside).and_then(|_| {
         mark_from_internet(&beside);
-        std::fs::rename(&beside, to)
+        to.publish(&beside)
     });
     if copied.is_err() {
         let _ = std::fs::remove_file(&beside);
@@ -268,7 +367,7 @@ fn finish(app: &AppHandle, label: &str) {
         let name = download.staged.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (kind, detail) = match outcome {
             Outcome::Move(to) => match deliver(&download.staged, &to) {
-                Ok(()) => ("saved", to.display().to_string()),
+                Ok(()) => ("saved", to.path.display().to_string()),
                 Err(error) => ("download-failed", format!("{name}: {error}")),
             },
             Outcome::Discard => ("download-cancelled", name),
@@ -318,7 +417,7 @@ fn requested(view: &Webview, pane: &str, url: &Url, destination: &mut PathBuf) -
     }
     dialog.save_file(move |chosen| {
         let choice = match chosen.and_then(|path| path.into_path().ok()) {
-            Some(path) => Choice::Save(path),
+            Some(path) => Choice::Save(Destination::chosen(path)),
             None => Choice::Cancelled,
         };
         with(|all| all.answered(&label, id, choice, Instant::now()));
@@ -397,15 +496,15 @@ mod tests {
             let mut all = Downloads::default();
             let id = begun(&mut all, now);
             if dialog_first {
-                all.answered("web-pane-1", id, Choice::Save("/x/a.zip".into()), now);
+                all.answered("web-pane-1", id, Choice::Save(Destination::chosen("/x/a.zip")), now);
                 assert!(all.settle("web-pane-1").is_none());
                 all.ended("web-pane-1", URL, true, now);
             } else {
                 all.ended("web-pane-1", URL, true, now);
                 assert!(all.settle("web-pane-1").is_none());
-                all.answered("web-pane-1", id, Choice::Save("/x/a.zip".into()), now);
+                all.answered("web-pane-1", id, Choice::Save(Destination::chosen("/x/a.zip")), now);
             }
-            assert_eq!(all.settle("web-pane-1").unwrap().1, Outcome::Move("/x/a.zip".into()));
+            assert_eq!(all.settle("web-pane-1").unwrap().1, Outcome::Move(Destination::chosen("/x/a.zip")));
             assert!(all.running.is_empty());
         }
     }
@@ -430,11 +529,11 @@ mod tests {
             for cancel in [false, true] {
                 let mut all = Downloads::default();
                 let id = all.begin(label, URL, URL, now).unwrap();
-                all.answered(label, id, if cancel { Choice::Cancelled } else { Choice::Save("a.zip".into()) }, now);
+                all.answered(label, id, if cancel { Choice::Cancelled } else { Choice::Save(Destination::chosen("a.zip")) }, now);
                 assert!(!all.start_popup_close(label, id, Some("about:blank")));
                 all.ended(label, URL, true, now);
                 let (_, outcome) = all.settle(label).unwrap();
-                assert_eq!(outcome, if cancel { Outcome::Discard } else { Outcome::Move("a.zip".into()) });
+                assert_eq!(outcome, if cancel { Outcome::Discard } else { Outcome::Move(Destination::chosen("a.zip")) });
                 assert!(!all.start_popup_close(label, id, None));
                 assert!(!all.start_popup_close(label, id, Some("https://example.com/account")));
                 assert_eq!(all.start_popup_close(label, id, Some("about:blank")), label == "web-popup-2");
@@ -448,13 +547,13 @@ mod tests {
         let mut all = Downloads::default();
         let label = "web-popup-1";
         let old = all.begin(label, URL, URL, now).unwrap();
-        all.answered(label, old, Choice::Save("old.zip".into()), now);
+        all.answered(label, old, Choice::Save(Destination::chosen("old.zip")), now);
         all.ended(label, URL, true, now);
         all.settle(label).unwrap();
         let new = all.begin(label, URL, URL, now).unwrap();
         assert!(!all.start_popup_close(label, old, Some("about:blank")));
         all.ended(label, URL, true, now);
-        all.answered(label, new, Choice::Save("new.zip".into()), now);
+        all.answered(label, new, Choice::Save(Destination::chosen("new.zip")), now);
         all.settle(label).unwrap();
         assert!(!all.start_popup_close(label, old, Some("about:blank")));
         assert!(all.start_popup_close(label, new, Some("about:blank")));
@@ -481,7 +580,7 @@ mod tests {
         all.ended("web-pane-1", URL, false, now);
         assert!(all.settle("web-pane-1").is_some());
         begun(&mut all, now);
-        all.answered("web-pane-1", old, Choice::Save("/x/old".into()), now);
+        all.answered("web-pane-1", old, Choice::Save(Destination::chosen("/x/old")), now);
         all.ended("web-pane-1", URL, true, now);
         assert!(all.settle("web-pane-1").is_none());
     }
@@ -506,6 +605,42 @@ mod tests {
     }
 
     #[test]
+    fn two_downloads_cannot_silently_replace_one_another() {
+        let folder = std::env::temp_dir().join(format!("web-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (first, second, to) = (folder.join("first"), folder.join("second"), folder.join("chosen"));
+        // Both a new path and two confirmations to replace the same old file.
+        for existing in [false, true] {
+            if existing {
+                std::fs::write(&to, "old").unwrap();
+            }
+            std::fs::write(&first, "one").unwrap();
+            std::fs::write(&second, "two").unwrap();
+            let a = Destination::chosen(&to);
+            let b = Destination::chosen(&to);
+            deliver(&first, &a).unwrap();
+            assert_eq!(deliver(&second, &b).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "one");
+            assert_eq!(std::fs::read_to_string(&second).unwrap(), "two");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn edits_after_the_save_dialog_are_preserved() {
+        let folder = std::env::temp_dir().join(format!("web-edited-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (staged, to) = (folder.join("staged"), folder.join("chosen"));
+        std::fs::write(&staged, "download").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        let chosen = Destination::chosen(&to);
+        std::fs::write(&to, "new human edits").unwrap();
+        assert_eq!(deliver(&staged, &chosen).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "new human edits");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn a_failed_replacement_preserves_the_destination_and_removes_the_partial_copy() {
         let folder = std::env::temp_dir().join(format!("consilium-web-download-{}", uuid::Uuid::new_v4()));
         let (staged, to) = (folder.join("staged.txt"), folder.join("chosen.txt"));
@@ -513,7 +648,7 @@ mod tests {
         std::fs::create_dir_all(&to).unwrap();
         std::fs::write(to.join("keep.txt"), "old").unwrap();
         std::fs::write(&staged, "new").unwrap();
-        assert!(deliver(&staged, &to).is_err());
+        assert!(deliver(&staged, &Destination::chosen(&to)).is_err());
         assert_eq!(std::fs::read_to_string(to.join("keep.txt")).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(&staged).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "no .part copy left behind");
@@ -527,7 +662,7 @@ mod tests {
         let (staged, to) = (folder.join("staged.txt"), folder.join("chosen.txt"));
         std::fs::write(&staged, "new").unwrap();
         std::fs::write(&to, "old").unwrap();
-        deliver(&staged, &to).unwrap();
+        deliver(&staged, &Destination::chosen(&to)).unwrap();
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
         assert!(!staged.exists());
         #[cfg(target_os = "macos")]
