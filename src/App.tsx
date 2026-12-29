@@ -78,7 +78,6 @@ import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpowe
 import { councilGroups } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
-import { connectAgentToHarnesses, eligibleHarnessAgents } from "./harness-adapter.mjs";
 import { CouncilSection } from "./CouncilSection";
 import { BlueTeamContents } from "./BlueTeamContents";
 import { TransferMark, type TransferState } from "./TransferMark";
@@ -6090,7 +6089,6 @@ export default function App() {
     agents: configuredHarnessPilots(agents, storage.archives),
     saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
-    assignMany: (targets: Harness[], agent: string) => saveHarnesses(connectAgentToHarnesses(harnesses, targets, agent)),
   };
   const switchBladeState: TransferState | null = updating && staged ? "installing"
     : downloadingUpdate ? "downloading" : checkingUpdate ? "checking"

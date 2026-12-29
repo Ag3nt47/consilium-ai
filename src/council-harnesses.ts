@@ -66,7 +66,7 @@ export function appHarness(adapter: HarnessAdapter): Harness {
   return { kind: "app", id: `app:${adapter.source}:${adapter.id}`, name: adapter.name, agent: "" };
 }
 
-// Each report source retains its own reviewer. Never resolve these IDs to executable adapters.
+// Red Team AI catalogue harnesses run through their assigned pilot just like other harnesses.
 export const references: Harness[] = [
   { kind: "reference", id: "reference:artex", name: "Artex", agent: "" },
   { kind: "reference", id: "reference:strix", name: "Strix", agent: "" },
@@ -127,9 +127,6 @@ export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, 
     return "The assigned AI is switched off. Choose an available Council member.";
   }
   if (runner?.local_power === "starting") return "The assigned local AI is still starting.";
-  if (runner && !runner.local_model && !runner.available) {
-    return "The assigned cloud AI is unavailable. Check sign-in or usage.";
-  }
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
     const match = adapters.find((a) => appHarness(a).id === harness.id && a.name === harness.name);
@@ -160,16 +157,20 @@ export async function startHarnessPilot(id: string, conversation: string, force:
 }
 
 export function isReportReview(harness: Harness): boolean {
-  return harness.kind === "reference" || harness.id === DEFENSIVE_REVIEW.id;
+  return harness.id === DEFENSIVE_REVIEW.id;
 }
 
-export function harnessPrompt(harness: Harness, task: string): string {
+export function harnessPrompt(harness: Harness, task: string, adapter?: HarnessAdapter): string {
   if (isReportReview(harness)) throw new Error("Use the separate evidence review.");
   if (!task.trim()) throw new Error("Provide a task to run.");
   if (harness.kind === "builtin") return `/switchblade ${task.trim()}`;
   const preset = PRESETS.find((p) => p.id === harness.id);
+  const referenceNote = adapter?.found && adapter.command
+    ? `Connected runnable adapter: ${adapter.command}${adapter.script ? ` (${adapter.script})` : ""}.${adapter.cautions?.length ? ` Cautions: ${adapter.cautions.join(" ")}` : ""} Run it in a command box if appropriate and verify the findings.`
+    : `Use the ${harness.name} Red Team AI harness workflow for this task within the current project permissions and approval rules. If a matching local tool, CLI, or adapter is installed, drive it via a command box or report what is missing; otherwise carry out the workflow directly with your available tools and verify the findings.`;
   const instructions = harness.kind === "custom" ? harness.instructions : harness.kind === "app"
     ? `Use the ${harness.name} app harness in this project. Follow its adapter guidance and cautions. Show any script and expected output location, use a command box for the app, and verify the result. If the app or guidance is unavailable, report what is missing.`
+    : harness.kind === "reference" ? referenceNote
     : preset && "instructions" in preset ? preset.instructions : undefined;
   if (!instructions) throw new Error("Provide a harness and a task to run.");
   return [`Run the ${harness.name} harness.`, instructions, `Task\n${task.trim()}`].join("\n\n");

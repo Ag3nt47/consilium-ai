@@ -6,7 +6,7 @@ import { ArchiveActions, type Recovery, type TransferFor } from "./ModelStorage"
 import { TransferMark } from "./TransferMark";
 import { CouncilSection } from "./CouncilSection";
 import { references } from "./council-harnesses";
-import { CatalogPilot, PilotPicker, type PilotMenu } from "./PilotPicker";
+import { CatalogPilot, type PilotMenu } from "./PilotPicker";
 
 /** Red Team AI harnesses can connect to configured local models and Council pilots. */
 export function RedTeamSection({ agents, archives, recover, move, pilots, openHarness, openDefensiveReview, confirmMember, conversation, onChanged, onError, transferFor }: {
@@ -24,7 +24,6 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
   transferFor?: TransferFor;
 }) {
   const [busy, setBusy] = useState(false);
-  const [connectAllPilot, setConnectAllPilot] = useState("");
   const localHeading = useRef<HTMLHeadingElement>(null);
   const stored = archives.filter((item) => item.red_team);
   const live = agents.filter((agent) => agent.local_model && agent.red_team && agent.local_power &&
@@ -67,12 +66,12 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
               {card.name}
             </strong>
             <small className="muted">
-              {pilot ? `Report review · ${pilot.name}${pilotState}` : saved?.agent ? `Report review · ${saved.agent} · Unavailable` : "Report review · No pilot assigned"}
+              {pilot ? `Harness · ${pilot.name}${pilotState}` : saved?.agent ? `Harness · ${saved.agent} · Unavailable` : "Harness · No pilot assigned"}
             </small>
             {openHarness && <button type="button" className="link" onClick={() => {
               if (!saved) pilots?.assign(card, "");
               openHarness(card.id);
-            }}>Review report</button>}
+            }}>{pilot ? "Run" : "Manage"}</button>}
             {pilots && <CatalogPilot menu={pilots} harness={card} />}
           </li>;
         })}

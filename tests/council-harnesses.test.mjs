@@ -37,7 +37,7 @@ test("adding from any list and changing a pilot updates just that harness, inclu
   }
 });
 
-test("each catalogue report has its own reviewer and can never build a normal tool-enabled turn", () => {
+test("Red Team AI catalogue cards restore safely, keep pilots independent, and build runnable prompts", () => {
   assert.equal(references.length, 4);
   for (const card of references) {
     const [item] = restore([{ ...card, name: "renamed", instructions: "override", agent: "gpt" }]);
@@ -45,8 +45,10 @@ test("each catalogue report has its own reviewer and can never build a normal to
     assert.equal(harnessBlocker(item, { id: "gpt", access: "edit" }, "/test", [adapter]), "");
     assert.match(harnessBlocker(item, { id: "qwen", access: "edit", local_power: "off" }, "/test", [adapter]), /switched off/);
     assert.match(harnessBlocker(item, { id: "qwen", access: "edit", local_power: "starting" }, "/test", [adapter]), /starting/);
-    assert.equal(isReportReview(item), true);
-    assert.throws(() => harnessPrompt(item, "Test", adapter), /separate evidence review/);
+    assert.equal(isReportReview(item), false);
+    assert.match(harnessPrompt(item, "Audit dependencies"), new RegExp(`${card.name} Red Team AI harness workflow`));
+    const matching = { ...adapter, id: card.id.replace(/^reference:/, ""), command: "run-tool", found: "/bin/run-tool" };
+    assert.match(harnessPrompt(item, "Audit dependencies", matching), /Connected runnable adapter: run-tool/);
     assert.deepEqual(restore([{ ...card, kind: "app" }]), []);
   }
 });
@@ -220,5 +222,4 @@ test("SwitchBlade accepts a ready cloud or local pilot, including restored choic
   assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, undefined, null), /unavailable/);
   assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, { ...local, local_power: "off" }, null), "");
   assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, local, null), "");
-  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, { id: "gpt", available: false }, null), /unavailable/);
 });

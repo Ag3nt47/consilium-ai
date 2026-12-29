@@ -36,7 +36,7 @@ function AssignAcrossHarnesses({ pilots, adapters, save }: Pick<Props, "pilots" 
   return <details className="harness-batch">
     <summary>Assign one pilot across harnesses</summary>
     <div>
-      <small>Includes SwitchBlade, presets, custom harnesses, app cards and defensive report reviews.
+      <small>Includes SwitchBlade, presets, custom harnesses, app cards, Red Team harnesses and Defensive Review.
         This saves choices on this computer. It won’t add an AI to the Council, start a model or send a task.</small>
       <PilotPicker name="all harnesses" agents={pilots.agents} value={id}
         choose={(value) => { setId(value); setReplace(false); setNotice(""); }} />
@@ -77,7 +77,6 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const [instructions, setInstructions] = useState("");
   const [catalogId, setCatalogId] = useState("");
   const [pilotDrafts, setPilotDrafts] = useState<Record<string, string>>({});
-  const [connectAllAgent, setConnectAllAgent] = useState("");
   const [newPilot, setNewPilot] = useState("");
   const [adapters, setAdapters] = useState<HarnessAdapter[]>();
   const [appError, setAppError] = useState("");
@@ -89,6 +88,9 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const task = drafts[active] ?? "";
   const apps = adapters?.filter((a) => !saved.some((h) => h.id === appHarness(a).id)) ?? [];
   const cards = references.filter((card) => !saved.some((h) => h.id === card.id));
+  const referenceAdapter = selected?.kind === "reference"
+    ? adapters?.find((a) => `reference:${a.id}` === selected.id)
+    : undefined;
   const app = apps.find((a) => appHarness(a).id === catalogId);
   const catalogItem = app ? appHarness(app) : cards.find((card) => card.id === catalogId);
   const chatBlocker = !conversation ? "Open a conversation before running a harness."
@@ -196,19 +198,6 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     add(next);
   }
 
-  function connectAllHarnesses() {
-    if (!connectAllAgent) return;
-    const allTargets: Harness[] = [
-      SUPER_HARNESS,
-      ...PRESETS.map(presetHarness),
-      ...(adapters?.map(appHarness) ?? []),
-      ...references,
-      ...saved.filter((h) => h.kind === "custom"),
-    ];
-    save(connectAgentToHarnesses(saved, allTargets, connectAllAgent));
-    setError("");
-  }
-
   function remove() {
     const next = saved.filter((h) => h.id !== active);
     save(next);
@@ -247,7 +236,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
         setReport(text);
         return;
       }
-      await launch(runner.id, harnessPrompt(selected, task));
+      await launch(runner.id, harnessPrompt(selected, task, referenceAdapter));
       close();
     } catch (reason) {
       setError(reviewing ? String(reason) : `Couldn’t start the harness. ${reason}`);
@@ -359,7 +348,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </div>
             {catalogItem && draftPicker(catalogItem)}
             {app && <small>{app.can.join(" · ")} {triedMark(app)}</small>}
-            {catalogItem?.kind === "reference" && <small>Review an existing report and get suggested fixes.</small>}
+            {catalogItem?.kind === "reference" && <small>Connect a pilot or custom adapter to run this Red Team AI harness.</small>}
           </> : adapters && !appError && <small>No more apps to add. Manage adapters in Settings → Tools → App harness.</small>}
           <button type="button" className="btn ghost" onClick={editCustom}>＋ Create custom harness</button>
           {back && <button type="button" className="link harness-back" onClick={back}>Back</button>}
@@ -386,7 +375,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </details> : selected.kind === "app" ? <div className="harness-row">
               <small>App harness</small>{refresh}
             </div> : selected.kind === "reference" ? <p>
-              Paste an existing {selected.name} report for remediation advice. This review won’t launch {selected.name}.
+              Run the {selected.name} Red Team AI harness with its assigned pilot, or configure a custom adapter in Settings.
             </p> : preset && <p>{preset.description}</p>}
             <PilotPicker agents={agents} name={selected.name} disabled={working} value={selected.agent}
               choose={(agent) => { pilots.assign(selected, agent); setError(""); setReport(""); }} />

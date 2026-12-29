@@ -19,13 +19,14 @@ a pilot there adds the harness to the Council or updates its existing row. You c
 before installing an app. Use **Refresh apps** after installing software or adding an adapter.
 An app needs a detected installation and a command adapter to run.
 
-Use **Red Team AI → Defensive Review** or **Review report** on a catalogue card to examine existing
-findings. Each card remembers its own reviewer. Remove sensitive information before pasting up to
-12,000 characters. **Review evidence** sends the pasted text and fixed review instructions to the
+Use **Red Team AI** cards (**Run** / **Manage**) to run Red Team AI catalogue harnesses through
+any configured cloud or local pilot, or use **Red Team AI → Defensive Review** to examine existing
+findings in isolation. Remove sensitive information before pasting up to
+12,000 characters into **Defensive Review**. **Review evidence** sends the pasted text and fixed review instructions to the
 selected provider using Chat access. Consilium leaves out conversation history, project files,
 attachments and shared memory. Provider privacy and account settings still apply. The answer appears
 as plain text in the dialog. Copy any results you want to keep before editing or closing it.
-**Stop review** cancels the request. Reviews time out after five minutes. This mode does not launch
+**Stop review** cancels the request. Reviews time out after five minutes. **Defensive Review** does not launch
 catalogue tools or run commands from reports.
 
 In **Council → Harnesses**, hover over the harness or activate **Choose Pilot Ai** with a click or
