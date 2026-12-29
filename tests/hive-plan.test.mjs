@@ -165,6 +165,35 @@ test("experts can stay on the host while the GPU runs their layers", () => {
   assert.throws(() => plan({ ...changes, expertMiB: 0, devices: [gpu] }), /no experts/);
 });
 
+test("expert placement can use a later GPU and a different worker order", () => {
+  const result = plan({
+    layers: 3, layerMiB: [100, 300, 100], expertMiB: [80, 240, 80], outputMiB: 100,
+    host: { name: "Host", freeMiB: 180, reserveMiB: 0 }, expertsOnHost: true,
+    devices: [
+      { ...gpu, freeMiB: 290 }, { ...gpu, name: "Second GPU", device: "Vulkan1", freeMiB: 350 },
+      worker(0, 400), worker(1, 200),
+    ],
+  });
+  assert.equal(result.fits, true);
+  assert.deepEqual(layers(result), [0, 0, 1, 1, 1]);
+  assert.deepEqual(result.placement.map((row) => row.needMiB), [180, 0, 120, 300, 100]);
+  assert.deepEqual(result.args.slice(0, 10), ["--rpc", "127.0.0.1:50054,127.0.0.1:50055",
+    "--device", "RPC1,RPC0,Vulkan1", "--split-mode", "layer", "--tensor-split", "1,1,2", "--n-gpu-layers", "4"]);
+});
+
+test("args stream the excluded lookup table while keeping selected experts on the host", () => {
+  const lazyMiB = 10_000;
+  const lazyArgs = ["--load-mode", "mmap", "--lazy-mode", "on", "--override-tensor"];
+  assert.deepEqual(plan({ lazyMiB }).args.slice(-6), [...lazyArgs, "per_layer_token_embd=CPU"]);
+  const result = plan({
+    layers: 10, expertMiB: 80, lazyMiB, expertsOnHost: true, devices: [{ ...gpu, freeMiB: 570 }, worker(0, 500)],
+  });
+  assert.equal(result.fits, true);
+  assert.deepEqual(result.args.slice(-7), [
+    ...lazyArgs, "per_layer_token_embd=CPU,blk\\.(2|3|4|5|6|7|8|9)\\.ffn_(gate|down|up)_exps\\.weight=CPU", "--no-op-offload",
+  ]);
+});
+
 function gguf(tensors) {
   const u32 = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
   const u64 = (value) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };

@@ -167,12 +167,15 @@ RPC devices for that command.
 
 Add `--model model.gguf` to read every layer's real size from the file header.
 Layers can differ widely, and the last ones are the ones offloaded, so an average
-can overfill a GPU. A table that `--lazy-mode` reads from disk is not counted.
+can overfill a GPU. When the model has a per-layer token embedding table, the
+memory estimate excludes it and the generated command asks b13171 to read it
+on demand from the host's model file.
 
 `--experts-on-host` plans a second kind of split for mixture-of-experts models. The
-first local GPU runs as many of this computer's layers as it can, while the experts that
-do not fit on it stay in the computer's memory. Layers it has no room for stay whole on this
-computer, at the start of the model, and other computers take the whole layers after those.
+first local GPU that produces a fit runs the final layers, while experts that
+exceed its budget stay in the computer's memory. Earlier layers stay whole on
+the host or run on workers. If the workers in inventory order cannot fit their
+layers, the planner tries alternative orders.
 It also works with no other computer. The placement was checked on b13171 with a 15M-parameter model and two
 loopback workers, which gave the same text as one CPU. Its speed has not been measured,
 so time it against the ordinary split before relying on it.
