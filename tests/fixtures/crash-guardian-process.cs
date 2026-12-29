@@ -50,6 +50,17 @@ class CrashGuardianProcess {
         return 0;
     }
 
+    // The driver may still have a file open when it is first seen. An unhandled sharing error
+    // here would be an abnormal exit, which the guardian rightly answers with another restart.
+    static T WhenFree<T>(Func<T> use) {
+        var timer=Stopwatch.StartNew();
+        while(true) {
+            try { return use(); }
+            catch(IOException) { if(timer.Elapsed.TotalSeconds>=5) throw; }
+            Thread.Sleep(10);
+        }
+    }
+
     static int Main(string[] args) {
         if(args.Length==4 && args[0]=="jobhost") return JobHost(args[1],args[2],args[3]);
         string profile=Environment.GetEnvironmentVariable("CONSILIUM_DATA");
@@ -61,11 +72,12 @@ class CrashGuardianProcess {
                 while(!File.Exists(Path.Combine(profile,"fixture-original.stop"))) Thread.Sleep(25);
                 return int.Parse(args[1]);
             }
-            File.AppendAllText(Path.Combine(profile,"fixture-starts.log"),Process.GetCurrentProcess().Id+"|"+profile+"|"+Process.GetCurrentProcess().SessionId+Environment.NewLine);
+            string started=Process.GetCurrentProcess().Id+"|"+profile+"|"+Process.GetCurrentProcess().SessionId+Environment.NewLine;
+            WhenFree(() => { File.AppendAllText(Path.Combine(profile,"fixture-starts.log"),started); return true; });
             if(File.ReadAllText(Path.Combine(profile,"fixture.mode"))=="crash") return 17;
             while(!File.Exists(Path.Combine(profile,"fixture-replacement.stop"))) Thread.Sleep(25);
             int requested;
-            if(Int32.TryParse(File.ReadAllText(Path.Combine(profile,"fixture-replacement.stop")),out requested)) return requested;
+            if(Int32.TryParse(WhenFree(() => File.ReadAllText(Path.Combine(profile,"fixture-replacement.stop"))),out requested)) return requested;
         }
         return 0;
     }
