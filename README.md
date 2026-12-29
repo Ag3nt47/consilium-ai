@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/icon-1024.png" width="128" alt="Consilium icon: glowing neural network of interconnected AI nodes converging into a central cognitive nexus"></p>
+<p align="center"><img src="docs/media/consilium-intro.gif" width="860" alt="Consilium, a council of minds: six coloured points fly in, link into a hexagon and become the Consilium icon, a glowing network of AI nodes around one centre; the name is written beside it, then the words cloud, local, offline and synced"></p>
 
 <h1 align="center">Consilium - Local-First Multi-Agent AI Mesh</h1>
 <p align="center"><i>A council of minds: the offline capable, peer-linked AI hive mind.</i></p>

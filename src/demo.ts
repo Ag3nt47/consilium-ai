@@ -26,6 +26,7 @@ import { TREX_DEMO } from "./demo-trex-script.ts";
 import type { CatchUp } from "./catch-up.mjs";
 import type { Mission, MissionReport, MissionUndone } from "./mission.mjs";
 import type { NightAction, NightItem, NightJob, NightSettings, NightShift } from "./night-shift.mjs";
+import type { ScriptLine } from "./demo-tour";
 
 const params = new URLSearchParams(location.search);
 let demoProcessGeneration = 0;
@@ -46,7 +47,16 @@ const isCardsScene = params.get("scene") === "cards";
 // rigged, animated, textured model with sound (demo-trex-script.ts). The app plays the same script
 // from Settings.
 // scene=anime is the other of the two: a short anime film, from a prompt to one video (demo-anime-script.ts).
-const played = DEMO_TOUR ?? params.get("scene"), tourDemo = played === "trex" ? TREX_DEMO : played === "anime" ? ANIME_DEMO : null;
+// scene=script is a conversation the page itself supplies, as `window.__consiliumDemoScene` set
+// before the app loads: a title, a workspace, the lines in order and the task board that goes with
+// them. It is how a recording plays a script that is not one of the built-in ones.
+const givenScene = typeof window !== "undefined" && !DEMO_TOUR && params.get("scene") === "script"
+  ? (window as unknown as { __consiliumDemoScene?: { title?: string; workspace?: string; prompt?: string; script?: ScriptLine[]; tasks?: [string, string, number, number][] } }).__consiliumDemoScene
+  : undefined;
+const givenDemo = givenScene && Array.isArray(givenScene.script)
+  ? { title: String(givenScene.title ?? "New conversation"), workspace: String(givenScene.workspace ?? "/projects/demo"), prompt: String(givenScene.prompt ?? ""), script: () => givenScene.script ?? [], tasks: givenScene.tasks ?? [] }
+  : null;
+const played = DEMO_TOUR ?? params.get("scene"), tourDemo = played === "trex" ? TREX_DEMO : played === "anime" ? ANIME_DEMO : givenDemo;
 /** The page was opened to play the demo by itself: the director (DemoDirector.tsx) runs it. */
 export const demoTour = DEMO_TOUR !== null;
 export const demoScene = params.get("scene") === "build" || isLocalScene || isCardsScene || tourDemo ? "build" : "default";
@@ -388,7 +398,7 @@ function cardsScript(): ChatEvent[] {
     bev("claude", "All six pieces are on main and the checks are green on all three systems.\n\nREQUEST: Publish the Ridgeline Loop page?", 40),
   ];
 }
-const buildScript: ChatEvent[] = tourDemo ? tourDemo.script().map((line) => bev(line.sender, line.text, line.minutes, "message", line.to ?? [])) : isLocalScene ? localScript() : isCardsScene ? cardsScript() : [
+const buildScript: ChatEvent[] = tourDemo ? tourDemo.script().map((line) => bev(line.sender, line.text, line.minutes, line.kind ?? "message", line.to ?? [])) : isLocalScene ? localScript() : isCardsScene ? cardsScript() : [
   bev("human", "Let's build Fieldline: a field-service app with a web dashboard, an iOS/Android app, a REST API and Stripe billing. Plan it, split the work between you, and ship v1 behind green CI.", 0.1, "message", ALL),
   bev("claude", "", 0.2, "seen", [], ["build-101"]),
   bev("claude", "Plan: one monorepo, six tracks, one git worktree each. Nothing merges to main without CI passing on macOS, Windows and Linux.\n\n- **API + data model** (Rust/axum, Postgres): me\n- **Web dashboard**: @gpt\n- **Mobile app** (Expo, offline-first): @gemini\n- **Billing** (Stripe): @grok\n- **Scheduling + route optimizer**: @deepseek\n- **Seed data + API docs**, local only: @llama\n\nTASK: take API and data model", 1.5),
@@ -499,8 +509,13 @@ let liveCount = 0;
 let scriptNext = isBuild ? activeState.events.length : 0;
 const scriptSent = new Set<string>();
 const demoRunning = new Map<string, Set<string>>();
-function deliverScripted(event: ChatEvent): ChatEvent {
-  scriptSent.add(event.id);
+function deliverScripted(scripted: ChatEvent): ChatEvent {
+  scriptSent.add(scripted.id);
+  // A page-supplied script is played live, so its lines are stamped as they arrive: they then sort with
+  // what the person does in between (a command run, a request answered), and the parts that read the
+  // whole conversation, such as the list of what is waiting, see them.
+  const event = givenDemo ? { ...scripted, ts: Date.now() } : scripted;
+  if (givenDemo) liveSaid.push(event);
   liveListeners.event.forEach((listener) => listener(event));
   const shown = buildScript.filter((entry, index) => entry.kind !== "seen" && (index < scriptNext || scriptSent.has(entry.id))).length;
   activeBoard.tasks = buildBoard(shown).tasks;
@@ -1036,6 +1051,8 @@ export const demoApi = {
     }],
   }),
   localToolInventory: async () => ["ollama"],
+  bluetoothStatus: async () => null,
+  ethernetRecoveryStatus: async () => ({ supported: false, installed: false, needs_cleanup: false, detail: "" }),
   networkDisplays: async () => demoDisplays,
   addNetworkDisplay: async (name: string, kind: string, host: string, method: string) =>
     (demoDisplays = [...demoDisplays, { id: `demo-${demoDisplays.length + 1}`, name, kind, host, method }]),
@@ -1199,7 +1216,15 @@ export const demoApi = {
   setVoice: async (_id: string, on: boolean) =>
     ev("consilium", on ? "Voice chat is on." : "Voice chat is off.", 6, "system"),
   // The demo has no engine: a sent message simply appears, so a widget's action shows in the chat.
-  send: async (_id?: string, text?: string) => ((demoStop = { ...demoStop, stopped: false, everywhere: false }), text ? demoLive.say("human", text) : state.events[0]),
+  send: async (_id?: string, text?: string) => {
+    demoStop = { ...demoStop, stopped: false, everywhere: false };
+    // In a supplied script, Send delivers your next line as it is written, so the scene goes on.
+    if (text && givenDemo) {
+      while (scriptSent.has(buildScript[scriptNext]?.id)) scriptNext++;
+      if (buildScript[scriptNext]?.sender === "human") return demoLive.next()!;
+    }
+    return text ? demoLive.say("human", text) : state.events[0];
+  },
   stop: async () => true,
   stopChat: async (_id: string, everywhere: boolean) => {
     demoStop = { stopped: true, everywhere, linked: 1 };
