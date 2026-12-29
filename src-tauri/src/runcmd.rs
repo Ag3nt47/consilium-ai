@@ -101,6 +101,12 @@ pub(crate) fn native_lang() -> &'static str {
     if cfg!(windows) { "powershell" } else { "bash" }
 }
 
+/// A linked computer whose system can't run `native_lang` boxes, for tests here and elsewhere.
+#[cfg(test)]
+pub(crate) fn other_os(_: &Event) -> Option<String> {
+    Some(if native_lang() == "bash" { "windows" } else { "macos" }.into())
+}
+
 pub fn shell_for(lang: &str) -> Option<Shell> {
     match lang {
         "bash" | "sh" | "shell" | "console" | "terminal" | "shell-session" => Some(Shell::Posix),
@@ -639,16 +645,22 @@ pub(crate) fn local_auto_runnable(block: &Block) -> bool {
 }
 
 fn auto_runnable_with_local_git_review(block: &Block, hold_local_git: bool) -> bool {
-    if check(block).is_err() || without_sudo(&block.code).is_some() || risky_with_local_git_review(&block.code, hold_local_git).is_some() {
-        return false;
-    }
-    let code = strip_prompts(&block.code);
+    check(block).is_ok()
+        && risky_with_local_git_review(&block.code, hold_local_git).is_none()
+        && !needs_exact_approval(&block.code)
+}
+
+/// Whether a script asks for administrator rights or installs software. Those need the person's
+/// approval of the exact command, so neither auto-run nor a linked computer's box may start one.
+fn needs_exact_approval(code: &str) -> bool {
+    // A command split over lines (`npm \` then `install -g x`) is read as the one command it is.
+    let code = strip_prompts(code).replace("\r\n", "\n").replace("\\\n", " ").replace("`\n", " ");
     let lower = code.to_ascii_lowercase();
-    if lower.contains("runas") || lower.contains("with administrator privileges") {
-        return false;
-    }
-    let whole = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>();
-    !whole.iter().any(|line| crate::agents::elevated_command(line) || crate::toolbox::install_command(line))
+    without_sudo(&code).is_some()
+        || lower.contains("runas")
+        || lower.contains("with administrator privileges")
+        || code.lines().map(str::trim).filter(|line| !line.is_empty())
+            .any(|line| crate::agents::elevated_command(line) || crate::toolbox::install_command(line))
 }
 
 fn receipt_path(dir: &Path, conversation: &str, event_id: &str, index: usize) -> PathBuf {
@@ -844,9 +856,26 @@ pub(crate) fn linked_author(event: &Event) -> String {
 
 /// Claims a box a linked computer's AI wrote, so the person here can review it and run it on
 /// this computer. The caller must show it in the native review before running it.
-pub(crate) fn take_linked_command(events: &[Event], event_id: &str, index: usize) -> Result<(Event, Block, RunGuard), String> {
+///
+/// `author_os` names the system of the computer that wrote the box. Its auto-run could start the
+/// box while the review is open here, and nothing reserves a box across computers, so only a box
+/// that computer's system cannot run is accepted. An unknown system is refused.
+pub(crate) fn take_linked_command(
+    events: &[Event], event_id: &str, index: usize, author_os: impl FnOnce(&Event) -> Option<String>,
+) -> Result<(Event, Block, RunGuard), String> {
     let (event, block) = linked_source(events, event_id, index)?;
     check(&block)?;
+    if needs_exact_approval(&block.code) {
+        return Err("this command installs software or needs administrator rights. Ask an AI on this computer to request it, so you can approve the exact command".into());
+    }
+    let shell = shell_for(&block.lang).ok_or("only shell commands can be run")?;
+    match author_os(event).as_deref() {
+        Some(os @ ("windows" | "macos" | "linux")) if plan(shell, &block.code, os).is_err() => {}
+        Some("windows" | "macos" | "linux") => {
+            return Err("the computer that wrote this command can run it too, so run it there; otherwise it could run twice".into());
+        }
+        _ => return Err("this computer doesn't know yet which system the linked computer uses. Try again once it is connected".into()),
+    }
     check_linked_pending(events, event, index)?;
     let guard = claim_block(events, event_id, index)?;
     Ok((event.clone(), block, guard))
@@ -1362,25 +1391,27 @@ mod tests {
     #[test]
     fn a_linked_ais_command_is_claimed_only_for_native_review() {
         let lang = native_lang();
+        // A computer whose system can't run this one's boxes, so it can't start the same box.
+        let foreign = other_os;
         let body = format!("```text\nnote\n```\n```{lang}\necho hi\n```");
         let mut theirs = ev("linked-1", "claude", &body);
-        assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1).is_err(), "a local AI's box uses Run");
+        assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1, foreign).is_err(), "a local AI's box uses Run");
         theirs.via = Some("MSI-AGENT47".into());
-        assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 0).is_err(), "not a shell box");
+        assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 0, foreign).is_err(), "not a shell box");
         {
-            let (event, block, _guard) = take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1).unwrap();
+            let (event, block, _guard) = take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1, foreign).unwrap();
             assert_eq!((event.via.as_deref(), block.code.as_str()), (Some("MSI-AGENT47"), "echo hi"));
-            assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1).is_err(), "claimed while reviewing");
+            assert!(take_linked_command(std::slice::from_ref(&theirs), "linked-1", 1, foreign).is_err(), "claimed while reviewing");
         }
         assert!(take(std::slice::from_ref(&theirs), "linked-1", 1).is_err(), "Run and auto-run still refuse it");
         let other = if cfg!(windows) { "bash" } else { "powershell" };
         let mut wrong = ev("linked-2", "claude", &format!("```{other}\necho hi\n```"));
         wrong.via = Some("MSI-AGENT47".into());
-        assert!(take_linked_command(&[wrong], "linked-2", 0).is_err(), "written for another system");
+        assert!(take_linked_command(&[wrong], "linked-2", 0, foreign).is_err(), "written for another system");
         for sender in ["human", crate::council::CONSILIUM] {
             let mut e = ev("linked-3", sender, &body);
             e.via = Some("MSI-AGENT47".into());
-            assert!(take_linked_command(&[e], "linked-3", 1).is_err(), "{sender}");
+            assert!(take_linked_command(&[e], "linked-3", 1, foreign).is_err(), "{sender}");
         }
 
         assert!(linked_author(&theirs).ends_with(" (MSI-AGENT47)"));
@@ -1396,6 +1427,31 @@ mod tests {
         let mut ran = ev("h-linked", "human", &format!("Ran command\n{}", reference("linked-1", 1)));
         ran.via = Some("MSI-AGENT47".into());
         assert!(recheck_linked_command(&[theirs.clone(), ran], &theirs, 1).is_err(), "it ran there meanwhile");
+    }
+
+    #[test]
+    fn a_linked_box_that_needs_exact_approval_or_could_run_twice_is_refused() {
+        let foreign = other_os;
+        let theirs = |code: &str| {
+            let mut e = ev("linked-9", "claude", &format!("```{}\n{code}\n```", native_lang()));
+            e.via = Some("MSI-AGENT47".into());
+            [e]
+        };
+        assert!(take_linked_command(&theirs("git status"), "linked-9", 0, foreign).is_ok());
+        for code in ["npm install -g left-pad", "echo ok\nnpm install -g left-pad", "sudo ls /", "echo ok; sudo ls /"] {
+            let err = take_linked_command(&theirs(code), "linked-9", 0, foreign).err().unwrap();
+            assert!(err.contains("exact command"), "{code}: {err}");
+        }
+        let split = if cfg!(windows) { "npm `\ninstall -g left-pad" } else { "npm \\\ninstall -g left-pad" };
+        assert!(take_linked_command(&theirs(split), "linked-9", 0, foreign).is_err(), "split over two lines");
+        assert!(!auto_runnable(&Block { lang: native_lang().into(), code: split.into(), closed: true }));
+
+        let same = |_: &Event| Some(std::env::consts::OS.to_string());
+        let err = take_linked_command(&theirs("git status"), "linked-9", 0, same).err().unwrap();
+        assert!(err.contains("run twice"), "{err}");
+        for unknown in [None, Some(String::new()), Some("plan9".to_string())] {
+            assert!(take_linked_command(&theirs("git status"), "linked-9", 0, |_| unknown).is_err());
+        }
     }
 
     #[test]

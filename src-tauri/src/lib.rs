@@ -2479,7 +2479,7 @@ async fn run_linked_command(
     }
     let engine = state.engine.clone();
     let events = engine.store.load(&id)?;
-    let (source, block, guard) = runcmd::take_linked_command(&events, &event_id, index)?;
+    let (source, block, guard) = runcmd::take_linked_command(&events, &event_id, index, peer_sync::author_os)?;
     if runcmd::was_started(&engine.data.join("run-started"), &id, &event_id, index) {
         return Err("this command already started and cannot be run again".into());
     }
@@ -2489,7 +2489,7 @@ async fn run_linked_command(
     let mut pages = runcmd::edited_command_review(&block, &cwd)?;
     if let Some(first) = pages.first_mut() {
         *first = format!(
-            "Written by {}. That computer may also run it until your result reaches it.\n\n{first}",
+            "Written by {}.\n\n{first}",
             runcmd::linked_author(&source)
         );
     }

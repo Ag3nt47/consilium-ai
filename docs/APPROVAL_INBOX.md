@@ -17,7 +17,9 @@ command palette opens it too.
   computer.
 - A command box written by a linked computer's AI never runs here on its own. When this system can
   run it, its box in the chat offers **Run here…**: the system's own dialog shows who wrote it, the
-  folder and the whole command every time, and nothing starts until you confirm.
+  folder and the whole command every time, and nothing starts until you confirm. It refuses a
+  command that installs software or needs administrator rights, and one the other computer's system
+  can run itself, so the same box can't run on both.
 
 If Signal is connected, the reply to a message from your phone also says how much is waiting and in
 how many conversations. It sends numbers only. What can be answered from the phone has not changed:

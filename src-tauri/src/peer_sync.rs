@@ -662,6 +662,13 @@ fn valid_signal_group(group: &str) -> bool {
     !group.is_empty() && group.len() <= 512 && group.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// The system of the linked computer that wrote imported message `event`, as that computer last
+/// reported it over its authenticated link. None until it has reported since this app started.
+pub(crate) fn author_os(event: &Event) -> Option<String> {
+    let (node, _) = source_parts(event.source_event.as_deref()?)?;
+    SYNC.get()?.peer_resources().get(node).map(|host| host.os.clone())
+}
+
 fn canonical_source_of(event: &Event, node: &str) -> Option<String> {
     event.source_event.clone().or_else(|| (!node.is_empty()).then(|| format!("ev:{node}/{}", event.id)))
 }
@@ -6781,7 +6788,7 @@ mod tests {
         mirror.file(&packet("owner-node", "denial", owner.outgoing(&denial).unwrap()), "Owner").unwrap().unwrap();
         let after = mirror.store.load(&local).unwrap();
         assert!(crate::runcmd::recheck_linked_command(&after, &copy, 1).is_err(), "the owner's denial counts here");
-        assert!(crate::runcmd::take_linked_command(&after, &copy.id, 1).is_err());
+        assert!(crate::runcmd::take_linked_command(&after, &copy.id, 1, crate::runcmd::other_os).err().unwrap().contains("already run or denied"));
         assert!(crate::runcmd::recheck_linked_command(&after, &copy, 0).is_ok(), "the other box is untouched");
 
         // Run here: the result is kept, reaches the owner, and settles the box on both computers.
