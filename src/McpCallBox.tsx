@@ -94,7 +94,9 @@ export default function McpCallBox({ event, code, index }: { event: ChatEvent; c
       {shown ? (
         <>
           <div className="mcp-call-summary">
-            <strong>{shown.server} · {shown.tool}</strong>
+            <strong>{shown.server === "aurelia" && shown.tool === "gods_eye_view" ? "Aurelia · God’s Eye View" : `${shown.server} · ${shown.tool}`}</strong>
+            {shown.server === "aurelia" && shown.tool === "gods_eye_view" && status === "waiting" &&
+              <span>Run sends this query to Aurelia. Its reply will be saved in the chat and shared with the requesting AI.</span>}
             {view?.description && <span>The server describes it as: {view.description}</span>}
           </div>
           <pre className="mcp-call-arguments" aria-label="Arguments">{shown.arguments}</pre>

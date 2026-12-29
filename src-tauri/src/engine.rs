@@ -4069,12 +4069,14 @@ impl council::Host for RealHost {
                 system.push_str(&crate::app_harness::guidance());
             }
         }
-        // The same AIs can ask for a tool of an MCP server the person switched on. A call is
+        // Chat API models see their MCP tools. CLI members get just the shared skills. A call is
         // approved in this window, so a review turn and a conversation mirrored from another
         // computer are told nothing. A local model on the short instructions hears only about
         // the servers its request names.
-        if agents::is_api(agents::effective_kind(agent)) && !reviewing && !crate::peer_sync::is_mirror(conv) {
+        if !reviewing && !crate::peer_sync::is_mirror(conv) {
+            system.push_str(crate::mcp::view_guidance(short.as_deref().unwrap_or(memory_query)));
             system.push_str(&match focus.as_ref().filter(|_| focused) {
+                _ if !agents::is_api(agents::effective_kind(agent)) => crate::mcp::shared_guidance(&self.data),
                 Some(focus) => crate::mcp::guidance_about(&self.data, &focus.topic()),
                 None if focused => String::new(),
                 None => crate::mcp::guidance(&self.data),

@@ -59,6 +59,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("kit-fix-build-errors.md", include_str!("../../docs/local-skills/kit-fix-build-errors.md")),
     ("kit-git.md", include_str!("../../docs/local-skills/kit-git.md")),
     ("kit-github.md", include_str!("../../docs/local-skills/kit-github.md")),
+    ("kit-quant.md", include_str!("../../docs/local-skills/kit-quant.md")),
     ("kit-run-tests.md", include_str!("../../docs/local-skills/kit-run-tests.md")),
     ("kit-start-a-project.md", include_str!("../../docs/local-skills/kit-start-a-project.md")),
     ("kit-task-handoff.md", include_str!("../../docs/local-skills/kit-task-handoff.md")),
@@ -446,6 +447,7 @@ mod tests {
             ("Did the CI checks pass on GitHub for the last push?", "kit-github"),
             ("The app crashes with a traceback when the list is empty, debug it", "kit-debug"),
             ("It says cannot find module express, install the dependencies", "kit-dependencies"),
+            ("Use Quant to find a color picker", "kit-quant"),
             ("Which ready-made tools come with Consilium?", "kit-toolbox"),
             ("Resume a numbered task from a handoff", "kit-task-handoff"),
         ] {

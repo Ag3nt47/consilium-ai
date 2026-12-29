@@ -33,6 +33,12 @@ struct CatalogTool {
 
 const CATALOG: &[CatalogTool] = &[
     CatalogTool {
+        name: "Quant",
+        detect: "special:quant",
+        source: "https://github.com/noqter/QUANT",
+        about: "desktop utilities. Choose Add Quant under MCP servers to let the Council search the catalog and check colors. File metadata needs a dedicated folder. Open other utilities in QUANT with Ctrl+K",
+    },
+    CatalogTool {
         name: "AnonRouter",
         detect: "anonrouter-verify",
         source: "https://anonrouter.ai",
@@ -116,6 +122,13 @@ pub struct CatalogEntry {
 
 fn detect(tool: &CatalogTool, dirs_: &[PathBuf]) -> Option<PathBuf> {
     match tool.detect {
+        "special:quant" => {
+            // Only the documented Windows installation includes a known bundled runtime.
+            // A portable copy can be selected in the MCP form without searching the disk.
+            let tools = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs/QUANT/tools");
+            let script = tools.join("mcp.cjs");
+            (tools.is_absolute() && tools.join("node.exe").is_file() && script.is_file()).then_some(script)
+        }
         "special:sunshine" => crate::network_displays::find_sunshine(),
         "special:virtual-display" => crate::network_displays::virtual_display_settings(),
         "" => None,
@@ -974,6 +987,7 @@ mod tests {
         assert!(text.contains(&format!("brew ({})", brew.display())));
         assert!(text.contains("Not installed:") && text.contains("pipx"));
         assert!(text.contains("without asking"));
+        assert!(catalog.contains("Quant (https://github.com/noqter/QUANT"));
         assert!(catalog.contains("AnonRouter (https://anonrouter.ai"));
         assert!(catalog.contains("Strata Local AI (https://github.com/Niko1221/Strata/releases/latest"));
         assert!(catalog.contains("not bundled"));

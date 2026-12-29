@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import {
-  MCP_LANG, STATES, argsFromText, callAnswer, callHead, canSwitch, commandWords, draftFrom, formFor, formProblem, ignoredWords,
+  MCP_LANG, STATES, argsFromText, callAnswer, callHead, canSwitch, commandWords, draftFrom, formFor, formProblem, quantForm, ignoredWords,
   isLocalMcpRequest, isMcpCall, mcpRef, parseMcpCall, reasonWords, saveNote, sortServers, stateAbout, stateLabel, summaryWords, toolsWords,
 } from "../src/mcp.mjs";
 
@@ -70,6 +70,20 @@ test("a server's line shows its program, why it is not running and what it offer
   assert.equal(toolsWords(list[0]), "");
   assert.equal(ignoredWords(server()), "");
   assert.equal(ignoredWords(server({ ignored: ["autoApprove", "disabled"] })), "Not used by Consilium: autoApprove, disabled. Every call is approved here, whatever the file says.");
+});
+
+test("Quant prepares the local server for review without sharing a folder or replacing a server", () => {
+  const script = String.raw`D:\Apps and tools\QUANT\tools\mcp.cjs`;
+  const form = quantForm(script);
+  assert.deepEqual(draftFrom(form), {
+    name: "quant", command: String.raw`D:\Apps and tools\QUANT\tools\node.exe`, args: [script], cwd: null, env: [], was: null,
+  });
+  assert.equal(formProblem(form), "");
+  assert.match(formProblem(form, [{ name: "quant" }]), /already a server/);
+  assert.equal(quantForm("/opt/QUANT/tools/mcp.cjs").command, "node");
+  for (const path of ["mcp.cjs", "../mcp.cjs", "/tools/wrong.cjs", "/tmp/../mcp.cjs", "//host/mcp.cjs", "/tmp/mcp.cjs\n/private"]) {
+    assert.throws(() => quantForm(path), /trusted local/);
+  }
 });
 
 test("the form never holds a value of the environment it did not get from the person", () => {
@@ -218,7 +232,7 @@ test("a server is the person's choice, and a call runs unasked only where every 
   // The list of everything waiting may ask what a call is and where it stands, and nothing more.
   assert.deepEqual([...new Set(read("src-tauri/src/approvals.rs").match(/\bmcp::[a-z_]+/g))].sort(), ["mcp::call_state_in", "mcp::is_call"]);
   assert.deepEqual(engine.match(/crate::mcp::[a-z_]+/g).filter((name) => !/::(program_of|open|call_state|deny_call|run_call|LIMITS|Phase)$/.test(name)).sort(),
-    ["crate::mcp::guidance", "crate::mcp::guidance_about", "crate::mcp::hold_calls"]);
+    ["crate::mcp::guidance", "crate::mcp::guidance_about", "crate::mcp::hold_calls", "crate::mcp::shared_guidance", "crate::mcp::view_guidance"]);
   assert.deepEqual([...new Set(lib.match(/\bmcp::[a-z_]+/g))].sort(), [
     "mcp::deny_mcp_call", "mcp::mcp_call", "mcp::mcp_server_remove", "mcp::mcp_server_save", "mcp::mcp_server_switch", "mcp::mcp_servers",
     "mcp::mcp_show_file", "mcp::run_mcp_call", "mcp::run_unasked", "mcp::stop_all", "mcp::warm",
@@ -236,8 +250,8 @@ test("a server is the person's choice, and a call runs unasked only where every 
   assert.equal(lib.match(/mcp::run_unasked\(/g).length, 1);
   // The result goes back as a command's result does, to the AI that asked.
   assert.match(rust, /engine\.send_command_result\(conversation, &text, vec!\[event\.sender\.clone\(\)\], &event\.id\)/);
-  // The engine tells only AIs on a chat API, never in a review turn or a mirrored conversation.
-  assert.match(engine, /if agents::is_api\(agents::effective_kind\(agent\)\) && !reviewing && !crate::peer_sync::is_mirror\(conv\) \{\n\s+system\.push_str\(&match focus/);
+  // CLI members receive only shared Council skills. Neither branch runs for reviews or mirrors.
+  assert.match(engine, /if !reviewing && !crate::peer_sync::is_mirror\(conv\) \{\n\s+system\.push_str\(crate::mcp::view_guidance[^\n]+\n\s+system\.push_str\(&match focus[^\n]+\n\s+_ if !agents::is_api\(agents::effective_kind\(agent\)\) => crate::mcp::shared_guidance/);
   // The call's time limit is the command box's.
   assert.match(rust, /call: Duration::from_secs\(600\),/);
   assert.match(read("src-tauri/src/runcmd.rs"), /^const TIMEOUT: Duration = Duration::from_secs\(600\);$/m);

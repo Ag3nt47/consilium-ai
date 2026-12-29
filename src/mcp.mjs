@@ -83,6 +83,29 @@ export function ignoredWords(server) {
   return `Not used by Consilium: ${keys.join(", ")}. Every call is approved here, whatever the file says.`;
 }
 
+/** A running HUD or an enabled server alone cannot answer a view request. */
+export function aureliaStatus(servers) {
+  const server = servers.find((entry) => entry.name === "aurelia");
+  if (!server) return "Waiting for an Aurelia MCP connection.";
+  if (server.state === "starting") return "Connecting to Aurelia…";
+  if (!server.on || server.state !== "running") return "Aurelia is offline or switched off.";
+  return server.tools.some((tool) => tool.name === "gods_eye_view")
+    ? "Available through Aurelia. Each request needs approval."
+    : "This Aurelia build does not offer gods_eye_view.";
+}
+
+/** Prepare a draft only. The user still reviews, saves and switches it on. */
+export function quantForm(script) {
+  if (typeof script !== "string" || /[\r\n\0]/.test(script) ||
+      !/^(?:[A-Za-z]:[\\/]|\/(?!\/))/.test(script) ||
+      !/(?:^|[\\/])mcp\.cjs$/i.test(script) || /(?:^|[\\/])\.\.?(?:[\\/]|$)/.test(script)) {
+    throw new Error("Choose the mcp.cjs file from a trusted local QUANT installation.");
+  }
+  const windows = /^[A-Za-z]:/.test(script);
+  const command = windows ? script.replace(/mcp\.cjs$/i, "node.exe") : "node";
+  return { ...formFor(), name: "quant", command, args: script };
+}
+
 /** An empty form, or the form for changing `server`. Environment values are never in it. */
 export function formFor(server) {
   if (!server) return { was: null, name: "", command: "", args: "", cwd: "", env: [] };

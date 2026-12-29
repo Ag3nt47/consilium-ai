@@ -120,7 +120,7 @@ const ENTRIES: [Entry; 10] = [
         guide: Guide::Tools,
         name: "tools",
         offers: "the catalogue of tools the human suggested, with install commands",
-        words: &["install", "tool", "download", "setup", "mcp", "plugin", "extension", "cli", "library"],
+        words: &["quant", "install", "tool", "download", "setup", "mcp", "plugin", "extension", "cli", "library"],
         phrases: &["set up"],
         marks: &["INSTALL_COMMAND_JSON"],
     },

@@ -3,13 +3,11 @@
 MCP (the Model Context Protocol) is a common way for a program to offer tools to an AI: read a
 file, search a tracker, query a database. Such a program is called an MCP server.
 
-Claude Code, Codex and Gemini use MCP by themselves, through their own settings. Consilium does
-nothing for them here and tells them nothing about the servers on this page.
-
-The AIs Consilium talks to over a chat API have no tools of their own: the ones in the cloud
-reached through an OpenAI-compatible address, and local models through Ollama or LM Studio. This
-page is about them. Consilium starts the MCP servers you choose, tells those AIs which tools there
-are, and makes a call when an AI asks for one and you approve it.
+Local and cloud chat API models can request tools from the servers you enable.
+Claude Code, Codex and Gemini use their own MCP settings for most tools. They can also
+request the [shared Council skills](COUNCIL_SKILLS.md) through Consilium. These are
+`quant.quant_search`, `quant.quant_color`, `quant.quant_files`, `quant.quant_inspect`
+and, once Aurelia supports it, `aurelia.gods_eye_view`.
 
 ## What Consilium does, and what it never does
 
@@ -17,8 +15,7 @@ are, and makes a call when an AI asks for one and you approve it.
   data folder. It is off until you switch it on in Settings → Tools and terminal → MCP servers.
 - It **never adds, changes or switches on a server because of something in a conversation**.
   Nothing an AI writes, and nothing a module contains, reaches the servers file or the switch.
-- It **tells only the AIs on a chat API** about the tools, and only while a server that is on has
-  tools. What they are told is capped (see [What the AIs are told](#what-the-ais-are-told)).
+- It **lists tools only while a server is enabled**. CLI members see only shared actions. What they are told is capped (see [What the AIs are told](#what-the-ais-are-told)).
 - It **calls a tool only for a call you approved**, in the conversation, the way you approve a
   command box. The one exception is the one that already exists for command boxes (see
   [Approval](#approval)).
@@ -146,8 +143,8 @@ of each, with the server's keys masked, and is shown in Settings under **What it
 
 ## What the AIs are told
 
-Only an AI on a chat API is told anything, only in a conversation this computer owns, never in a
-review turn, and only while a server that is on has tools. It does not need a project folder.
+Tool listings appear only in conversations this computer owns, outside review turns, while
+an enabled server offers tools. No project folder is required.
 For one server with three tools the text is exactly this (966 characters, counting the two line
 breaks that set it off from what comes before it):
 
@@ -221,7 +218,9 @@ Deny calls nothing and tells the AI not to call that tool.
 There is no "always allow" for a tool or a server. A command box has no such thing for one
 command either.
 
-**Auto-run.** Tool calls follow the command boxes' own rule, read as narrowly as it can be.
+**God’s Eye View always waits for Run.** Only the `aurelia` server can answer that request.
+
+**Auto-run.** Other tool calls follow the command boxes' own rule.
 Consilium has two settings that run command boxes without a click:
 
 - **Auto-run in a conversation.** For an AI in the council that is not a local model, every

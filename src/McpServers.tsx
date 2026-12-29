@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { api, IN_APP } from "./api";
 import {
-  canSwitch, commandWords, draftFrom, formFor, formProblem, ignoredWords, reasonWords, saveNote, sortServers, stateAbout, stateLabel,
+  aureliaStatus, canSwitch, commandWords, draftFrom, formFor, formProblem, quantForm, ignoredWords, reasonWords, saveNote, sortServers, stateAbout, stateLabel,
   summaryWords, toolsWords, type McpForm, type McpServer, type McpView,
 } from "./mcp.mjs";
 import "./mcp.css";
@@ -126,6 +127,18 @@ export default function McpServers() {
 
   const servers = sortServers(view?.servers);
 
+  function addQuant() {
+    void act("quant", "Couldn't prepare Quant", async () => {
+      const detected = (await api.toolCatalog()).find((item) => item.name === "Quant")?.installed;
+      if (!detected && !IN_APP) throw new Error("Choose your QUANT installation in the desktop app.");
+      const script = detected ?? await openDialog({
+        title: "Choose QUANT’s tools/mcp.cjs", directory: false, multiple: false,
+        filters: [{ name: "QUANT MCP server", extensions: ["cjs"] }],
+      });
+      if (script && mounted.current) setForm(quantForm(script));
+    });
+  }
+
   async function save() {
     if (!form) return;
     if (await act("save", "Couldn't save the server", () => api.saveMcpServer(draftFrom(form)))) setForm(undefined);
@@ -135,8 +148,8 @@ export default function McpServers() {
     <details className="small mcp-servers">
       <summary>MCP servers</summary>
       <p className="muted small">
-        Tools for the AIs that have none of their own: the ones Consilium talks to over a chat API, in the cloud or on this
-        computer (Ollama, LM Studio). Claude Code, Codex and Gemini use MCP by themselves and are not told about these. A server
+        Cloud and local chat API models can use the tools you enable here. Council members using Claude Code, Codex and Gemini
+        can also use the four supported Quant actions and Aurelia’s God’s Eye View. A server
         is a program on this computer that you choose; it is off until you switch it on here, and Consilium starts it only while
         it is on. An AI asks for a tool in an <code>mcp</code> box, and nothing is called until you approve that call in the
         conversation, like a command box. Only servers started as a program (stdio) work in this version; ones reached over HTTP
@@ -149,12 +162,32 @@ export default function McpServers() {
         <button type="button" className="btn small-btn" disabled={Boolean(busy) || form !== undefined} onClick={() => setForm(formFor())}>
           Add a server
         </button>
+        {!servers.some((server) => server.name === "quant") && (
+          <button type="button" className="btn small-btn" disabled={!view || !!view.problem || Boolean(busy) || !!form}
+            title="Find QUANT’s local MCP server or select mcp.cjs and review the setup" onClick={addQuant}>
+            {busy === "quant" ? "Finding Quant…" : "Add Quant"}
+          </button>
+        )}
+        {!servers.some((server) => server.name === "aurelia") && (
+          <button type="button" className="btn small-btn" disabled={!view || !!view.problem || Boolean(busy) || !!form}
+            onClick={() => setForm({ ...formFor(), name: "aurelia" })}>Add Aurelia</button>
+        )}
         <button type="button" className="btn ghost small-btn" title="Show the servers file, to edit by hand or paste an existing mcpServers config into"
           onClick={() => void act("", "Couldn't show the servers file", () => api.showMcpFile())}>
           Show the servers file
         </button>
       </div>
       {error && <p role="alert">{error}</p>}
+      {view && <p className="muted small" role="status">God’s Eye View · {aureliaStatus(servers)}</p>}
+      {form?.name === "aurelia" && (
+        <p className="muted small">Use the local MCP command and arguments supplied by a compatible Aurelia build.
+          Keep the name <code>aurelia</code>. The HUD alone cannot provide this view. Each query needs your approval.</p>
+      )}
+      {form?.name === "quant" && (
+        <p className="muted small">Check the program and script paths before saving. Quant offers catalog search and color analysis.
+          For file metadata, add the absolute path of a dedicated folder on the second argument line. Keep private files out of it.
+          Save, then switch Quant on to share these actions with the Council.</p>
+      )}
       {form && !form.was && (
         <ServerForm form={form} servers={servers} busy={busy === "save"} onChange={setForm} onSave={() => void save()} onCancel={() => setForm(undefined)} />
       )}

@@ -1487,6 +1487,7 @@ export const demoApi = {
     return demoLive.say("human", `Denied command from the AI's message: don't call that MCP tool.\n(mcp ref ${key})`);
   },
   toolCatalog: async () => [
+    { name: "Quant", source: "https://github.com/noqter/QUANT", about: "Search the desktop utility catalog and check colors through MCP servers → Add Quant.", installed: null, detectable: false, install_command: null },
     { name: "AnonRouter", source: "https://anonrouter.ai", about: "privacy router for AI model APIs", installed: null, detectable: false, install_command: "pip3 install --user anonrouter-confidential==0.1.3.post1" },
     { name: "REA (Reverse Engineer Anything)", source: "https://github.com/morluto/rea", about: "reverse-engineering MCP server", installed: "/usr/local/bin/rea", detectable: true, install_command: "npm install --global --ignore-scripts rea-agents@6.9.0" },
     { name: "Ghidra", source: "https://github.com/NationalSecurityAgency/ghidra", about: "decompiler REA uses for native programs", installed: null, detectable: true, install_command: null },

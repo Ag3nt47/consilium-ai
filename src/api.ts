@@ -368,6 +368,8 @@ export interface ChatEvent {
   seen?: string[];
   /** Transport or bridge the message arrived through (e.g. "Signal"), if not sent directly in-app. */
   via?: string | null;
+  /** Local journal event that generated a command or MCP result. */
+  trigger?: string | null;
   /** Canonical origin identity for a message or receipt imported from a linked computer. */
   source_event?: string | null;
 }

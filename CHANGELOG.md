@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.11
+
+- **Quant** — Connect QUANT under MCP servers. Council members can search desktop utilities and check colors in chat cards. A dedicated folder optionally enables read-only file metadata.
+- **God’s Eye View** — Added the Consilium side of an approval-based Aurelia connection and a read-only results card. Live use awaits a compatible Aurelia build. See [the proposed interface](docs/COUNCIL_SKILLS.md).
+- **Peer sync** — Queue diagnostics stay available when the operating system restricts network interface access. Checks skip interface enumeration when no IP routes need it.
+- **Workspace** — The diagram viewer loads on demand in both workspace previews and chat.
+
 ## 0.5.10
 
 - **Workspace web pages** — Web pages in the workspace now use native views on Windows and macOS. Windows and macOS 14 or later keep a separate sign-in for each pane address. Earlier macOS versions share sign-ins. Linux keeps the embedded frame.

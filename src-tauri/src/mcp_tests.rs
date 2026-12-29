@@ -984,7 +984,20 @@ async fn only_an_ai_without_tools_of_its_own_can_ask_and_only_for_what_is_listed
     // An AI driven through its own program has its own tools and its own approvals.
     let cli = crate::agents::all().into_iter().find(|agent| !crate::agents::is_api(crate::agents::effective_kind(agent))).unwrap();
     let from_cli = post(cli.id, ECHO);
-    assert!(refused(&from_cli, 0).await.ends_with("has tools of its own; MCP tools through Consilium are for the AIs that have none"));
+    assert!(refused(&from_cli, 0).await.ends_with("except for shared Council skills"));
+    assert!(shared_guidance(&engine.data).is_empty());
+    for (server, tool, allowed) in [
+        ("quant", "quant_search", true), ("quant", "quant_color", true),
+        ("quant", "quant_files", true), ("quant", "quant_inspect", true),
+        ("quant", "unlisted", false), ("fixture", "quant_search", false),
+    ] {
+        let body = json!({ "server": server, "tool": tool });
+        let request = post(cli.id, &format!("```mcp\n{body}\n```"));
+        let state = call_state(&engine, &conversation, &request.id, 0).unwrap();
+        // Even supported actions are invalid while Quant is absent.
+        assert_eq!(state.status, if allowed { "invalid" } else { "closed" });
+        assert!(run_call(&engine, &conversation, &request.id, 0).await.is_err());
+    }
     assert_eq!(call_state(&engine, &conversation, &from_cli.id, 0).unwrap().status, "closed");
     // A message that came in from another computer is for that computer to approve.
     let mut linked = post("localtool", ECHO);
@@ -1017,6 +1030,120 @@ async fn only_an_ai_without_tools_of_its_own_can_ask_and_only_for_what_is_listed
     manager.switch("fixture", false).await.unwrap();
     assert_eq!(refused(&asked, 0).await, "no MCP server with tools is switched on");
     assert_eq!(calls(&log), 0);
+}
+
+fn skill_request(server: &str, tool: &str, arguments: Value) -> String {
+    let body = json!({ "server": server, "tool": tool, "arguments": arguments });
+    format!("```mcp\n{body}\n```")
+}
+
+#[tokio::test]
+async fn cli_members_can_request_only_the_shared_tools_on_their_own_enabled_servers() {
+    if !node() {
+        return;
+    }
+    let folder = temp();
+    let quant = folder.0.join("quant.log");
+    let aurelia = folder.0.join("aurelia.log");
+    write_config(&folder.0, json!({ "quant": scripted("shared", &quant), "aurelia": scripted("shared", &aurelia) }));
+    let engine = Arc::new(Engine::open(&folder.0, Arc::new(Quiet), Box::new(|_| {})).unwrap());
+    let manager = open(&engine.data, QUICK);
+    let conversation = engine.store.create("Council skills").unwrap().id;
+    let cli = crate::agents::all().into_iter().find(|agent| !crate::agents::is_api(crate::agents::effective_kind(agent))).unwrap();
+    engine.config.set_member(cli.id, true).unwrap();
+    let ask = |server: &str, tool: &str, arguments: Value| {
+        engine.store.append(&conversation, cli.id, "message", vec![], &skill_request(server, tool, arguments)).unwrap()
+    };
+    let status = |event: &Event| call_state(&engine, &conversation, &event.id, 0).unwrap().status;
+
+    assert!(shared_guidance(&engine.data).is_empty());
+    assert_eq!(switched_on(&manager, "quant").await.state, Phase::Running);
+    let listing = shared_guidance(&engine.data);
+    assert!(listing.contains("quant.quant_search(query?: string)") && listing.contains("quant.quant_color(hex: string)"), "{listing}");
+    assert!(!listing.contains("gods_eye_view") && !listing.contains("quant_files") && !listing.contains("quant_inspect"));
+    assert_eq!(switched_on(&manager, "aurelia").await.state, Phase::Running);
+    let listing = shared_guidance(&engine.data);
+    assert!(listing.contains("aurelia.gods_eye_view(query: string)"), "{listing}");
+    assert!(!listing.contains("quant.gods_eye_view") && !listing.contains("aurelia.quant_") && !listing.contains(".echo("));
+    let focused = guidance_about(&engine.data, "show my god’s eye view");
+    assert!(focused.contains("aurelia.gods_eye_view(query: string)") && !focused.contains(".echo(") && !focused.contains("quant."), "{focused}");
+
+    // These calls are advertised by the scripted servers, but none is a shared pair.
+    for (server, tool, args) in [
+        ("quant", "gods_eye_view", json!({"query":"Calendar"})),
+        ("aurelia", "quant_search", json!({"query":"OCR"})),
+        ("quant", "echo", json!({"text":"hello"})),
+        ("aurelia", "echo", json!({"text":"hello"})),
+    ] {
+        let request = ask(server, tool, args);
+        assert_eq!(status(&request), "closed", "{server}.{tool}");
+        assert!(run_call(&engine, &conversation, &request.id, 0).await.is_err());
+    }
+    // The shared names do not bypass server discovery or argument checks.
+    for request in [
+        ask("quant", "quant_files", json!({})),
+        ask("quant", "quant_color", json!({"hex":42})),
+        ask("aurelia", "gods_eye_view", json!({})),
+        ask("aurelia", "gods_eye_view", json!({"query":false})),
+        ask("aurelia", "gods_eye_view", json!({"query":"   "})),
+        ask("aurelia", "gods_eye_view", json!({"query":"one\ntwo"})),
+        ask("aurelia", "gods_eye_view", json!({"query":"a".repeat(501)})),
+        ask("aurelia", "gods_eye_view", json!({"query":"Calendar","extra":"none"})),
+    ] {
+        assert_eq!(status(&request), "invalid");
+        assert!(run_call(&engine, &conversation, &request.id, 0).await.is_err());
+    }
+    assert_eq!((calls(&quant), calls(&aurelia)), (0, 0));
+
+    for (server, tool, args, expected, log) in [
+        ("quant", "quant_search", json!({"query":"OCR"}), "Live OCR", &quant),
+        ("quant", "quant_color", json!({"hex":"#60E5A0"}), "[96,229,160]", &quant),
+        ("aurelia", "gods_eye_view", json!({"query":"Upcoming events"}), "14:30", &aurelia),
+    ] {
+        let before = calls(log);
+        let request = ask(server, tool, args);
+        assert_eq!(status(&request), "waiting");
+        assert_eq!(calls(log), before);
+        let result = run_call(&engine, &conversation, &request.id, 0).await.unwrap();
+        assert!(result.text.contains(&format!("MCP tool {server}.{tool}, succeeded,")) && result.text.contains(expected), "{}", result.text);
+        assert_eq!(result.to, [cli.id.to_owned()]);
+        assert_eq!(status(&request), "ran");
+        assert!(run_call(&engine, &conversation, &request.id, 0).await.is_err());
+        assert_eq!(calls(log), before + 1);
+    }
+    let pending = ask("aurelia", "gods_eye_view", json!({"query":"Upcoming events"}));
+    assert_eq!(status(&pending), "waiting");
+    manager.switch("aurelia", false).await.unwrap();
+    assert!(!shared_guidance(&engine.data).contains("gods_eye_view"));
+    assert_eq!(status(&pending), "invalid");
+    assert!(run_call(&engine, &conversation, &pending.id, 0).await.is_err());
+    assert_eq!((calls(&quant), calls(&aurelia)), (2, 1));
+    manager.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gods_eye_always_waits_for_run_even_when_the_next_call_runs_unasked() {
+    if !node() {
+        return;
+    }
+    let (folder, engine, manager, log, conversation) = engine_with_server().await;
+    let aurelia = folder.0.join("aurelia.log");
+    write_config(&folder.0, json!({ "fixture": scripted("", &log), "aurelia": scripted("shared", &aurelia) }));
+    assert_eq!(switched_on(&manager, "aurelia").await.state, Phase::Running);
+    let api = crate::agents::all().into_iter().find(|agent| crate::agents::is_api(crate::agents::effective_kind(agent)) && !crate::agents::is_local(agent)).unwrap();
+    engine.config.set_member(api.id, true).unwrap();
+    crate::auto_run::set(engine.store.dir(), &conversation, true).unwrap();
+    let view = skill_request("aurelia", "gods_eye_view", json!({"query":"Upcoming events"}));
+    let request = engine.store.append(&conversation, api.id, "message", vec![], &format!("{view}\n{ECHO}")).unwrap();
+    let status = |index| call_state(&engine, &conversation, &request.id, index).unwrap().status;
+    run_unasked(engine.clone(), &request);
+    // The second call proves the loop processed the first, without relying on a fixed sleep.
+    until("echo ran unasked", || status(1) == "ran").await;
+    assert_eq!((status(0), calls(&aurelia), calls(&log)), ("waiting", 0, 1));
+    let result = run_call(&engine, &conversation, &request.id, 0).await.unwrap();
+    assert!(result.text.contains("14:30"), "{}", result.text);
+    assert_eq!((status(0), calls(&aurelia)), ("ran", 1));
+    manager.stop_all().await;
 }
 
 #[tokio::test]

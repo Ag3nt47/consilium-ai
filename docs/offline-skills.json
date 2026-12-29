@@ -23,5 +23,10 @@
     "summary": "Estimate memory fit for one or more computers.",
     "command": "node scripts/model-fit.mjs --host 10 --device Mac=6 --weights 10",
     "guidance": "Use free or usable RAM in GiB for each computer. Runtime overhead is reserved per device. The estimate requires no model runner."
+  },
+  "quant": {
+    "summary": "Quant · Find desktop utilities and check colors.",
+    "command": "```mcp\n{\"server\":\"quant\",\"tool\":\"quant_search\",\"arguments\":{\"query\":\"OCR\"}}\n```",
+    "guidance": "Connect https://github.com/noqter/QUANT under MCP servers → Add Quant. Use the listed actions only. Search finds desktop tools. Open one with Ctrl+K in QUANT. File metadata requires a dedicated folder."
   }
 }

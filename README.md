@@ -71,6 +71,17 @@ Seven projects, each showing a different use for Consilium. They use the built-i
 - **One place for what is waiting.** The request tray above the message box lists every command and request still waiting for you.
 - **Auto-run, per chat.** **Auto-run this chat** runs that chat's boxes without asking, after a warning. Deletes, force-pushes, database drops and reads of files that usually hold keys still wait for your click.
 
+### Shared Council skills
+
+In **Settings → Tools and terminal → MCP servers**, choose **Add Quant** to connect
+[QUANT](https://github.com/noqter/QUANT). Review the paths, save and switch it on. Try
+“Use Quant to find an OCR tool.” The Council can search the desktop catalog and check
+colors in chat cards. File metadata is optional and requires a dedicated folder.
+
+**God’s Eye View** has a client and chat card ready for a compatible Aurelia provider.
+Live requests are unavailable until Aurelia implements the interface. Each request
+waits for your approval. See [setup and the proposed contract](docs/COUNCIL_SKILLS.md).
+
 ### Several computers
 
 - **Pair over your own network.** Linked computers share conversations and task state. Windows and macOS have been exercised over wired Ethernet.
@@ -83,7 +94,7 @@ Small local models wander. Consilium keeps them on the request and checks their 
 
 - **Kept on the request.** A local AI gets short instructions with your request restated last. A reply that wanders is sent back once; after that its commands are shown but not run.
 - **Works down the task list.** With auto-continue and Auto-run on, it takes a task, works through command boxes, checks its change and takes the next. A task it cannot do gets one `BEYOND:` line and goes to a cloud AI with the reason.
-- **A toolkit.** Fourteen runbooks and ten ready-made tools (repository status, CI status, safe file edits, a page check and more) ship with the app, each in bash and PowerShell. See the [toolbox](docs/local-skills/kit-toolbox.md).
+- **A toolkit.** Fifteen runbooks and ten ready-made tools (repository status, CI status, safe file edits, a page check and more) ship with the app, each in bash and PowerShell. See the [toolbox](docs/local-skills/kit-toolbox.md).
 - **Rule books.** Sixteen editable rule books set the standards in **Settings → Rule books**. Every local AI gets the short `core` and `local-reliability` checklists, and a model is quizzed on them when it comes online. Cloud AIs can add rule books for the local ones.
 - **Checked before done.** When a local AI says it has finished, Consilium runs the project's own checks itself and holds `TASK: done` until they pass. The same command failing three times stops and goes to a cloud AI.
 - **Fitted to the model.** Consilium reads the context window Ollama really loaded and trims the prompt itself, so the instructions are never the part that gets dropped.

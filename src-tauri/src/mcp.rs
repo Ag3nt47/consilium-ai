@@ -1,9 +1,7 @@
-//! MCP tools for the AIs that have no tools of their own.
+//! MCP tools for chat API models, plus shared Council skills.
 //!
-//! The AIs Consilium drives through a command-line program (Claude Code, Codex, Gemini) speak
-//! MCP themselves and need nothing from here. The AIs it talks to over a chat API, in the cloud
-//! or on this computer (Ollama, LM Studio), can only write text. This module lets those call the
-//! tools of MCP servers, through Consilium and under the person's approval.
+//! CLI members use their own tools except for Quant and God’s Eye View. These go through
+//! the same switch, schema checks, approval boxes and receipts as the chat API members.
 //!
 //! The rules the code below keeps (`docs/MCP.md` says the same to the person):
 //! - A server is the person's choice. It is an entry in `mcp.json` in Consilium's data folder,
@@ -648,8 +646,16 @@ fn about(catalog: &[(String, Vec<Tool>)], topic: &str) -> Vec<(String, Vec<Tool>
     let all = mentions(topic, "mcp");
     catalog
         .iter()
-        .filter(|(server, tools)| all || mentions(topic, &server.to_lowercase()) || tools.iter().any(|tool| mentions(topic, &tool.name.to_lowercase())))
-        .cloned()
+        .filter_map(|(server, tools)| {
+            if all || mentions(topic, &server.to_lowercase()) || tools.iter().any(|tool| mentions(topic, &tool.name.to_lowercase())) {
+                return Some((server.clone(), tools.clone()));
+            }
+            if server == "aurelia" && asks_for_view(topic) {
+                let view = tools.iter().find(|tool| tool.name == "gods_eye_view")?;
+                return Some((server.clone(), vec![view.clone()]));
+            }
+            None
+        })
         .collect()
 }
 
@@ -1178,6 +1184,10 @@ impl Manager {
     /// and running, or that stopped and can still be started again by a call. At most
     /// `MAX_TOOLS_TOTAL` in all, in the order of the servers' names.
     pub(crate) fn catalog(&self) -> Vec<(String, Vec<Tool>)> {
+        self.catalog_for(|_, _| true)
+    }
+
+    fn catalog_for(&self, include: impl Fn(&str, &str) -> bool) -> Vec<(String, Vec<Tool>)> {
         let mut room = MAX_TOOLS_TOTAL;
         let mut catalog = Vec::new();
         for slot in self.slots().iter() {
@@ -1185,9 +1195,12 @@ impl Manager {
             if !usable || slot.tools.is_empty() || room == 0 {
                 continue;
             }
-            let tools: Vec<Tool> = slot.tools.iter().take(room).cloned().collect();
-            room -= tools.len();
-            catalog.push((slot.name.clone(), tools));
+            let offered = room.min(slot.tools.len());
+            room -= offered;
+            let tools: Vec<Tool> = slot.tools[..offered].iter().filter(|tool| include(&slot.name, &tool.name)).cloned().collect();
+            if !tools.is_empty() {
+                catalog.push((slot.name.clone(), tools));
+            }
         }
         catalog
     }
@@ -1205,6 +1218,15 @@ impl Manager {
             });
         };
         let tool = tools.iter().find(|tool| tool.name == call.tool).ok_or_else(|| format!("{} lists no tool named `{}`", call.server, call.tool))?;
+        if call.tool == "gods_eye_view" {
+            if call.server != "aurelia" {
+                return Err("God’s Eye View is available only through Aurelia.".into());
+            }
+            let query = call.arguments.get("query").and_then(Value::as_str).unwrap_or_default();
+            if call.arguments.len() != 1 || query.trim().is_empty() || query.chars().count() > 500 || query.chars().any(char::is_control) {
+                return Err("God’s Eye View needs only one plain query of 1–500 characters.".into());
+            }
+        }
         check_arguments(tool, &call.arguments)
     }
 
@@ -1400,6 +1422,31 @@ pub fn stop_all() {
     });
 }
 
+// The preset's exact server and tool names form the only exception for CLI members.
+// A new tool appearing in a server update must not silently widen access.
+fn shared_action(server: &str, tool: &str) -> bool {
+    (server == "quant" && matches!(tool, "quant_search" | "quant_color" | "quant_files" | "quant_inspect"))
+        || (server == "aurelia" && tool == "gods_eye_view")
+}
+
+fn asks_for_view(topic: &str) -> bool {
+    ["god's eye", "god’s eye", "gods eye", "godseye", "gods_eye_view", "gods-eye"].iter().any(|phrase| topic.contains(phrase))
+}
+
+pub fn view_guidance(topic: &str) -> &'static str {
+    if !asks_for_view(&topic.to_ascii_lowercase()) {
+        return "";
+    }
+    "\n\nGod’s Eye View goes only through the enabled aurelia.gods_eye_view MCP tool. Send one short query for the requested view, then wait for approval and the result. If it is absent from MCP TOOLS, say it is unavailable until Aurelia offers it. Never invent a live result or use the HUD display bus to request data. A successful v1 response appears in a chat card."
+}
+
+pub fn shared_guidance(data: &Path) -> String {
+    let Some(manager) = manager_for(data) else { return String::new() };
+    // Skip unrelated servers before copying their (potentially large) tool schemas.
+    let catalog = manager.catalog_for(shared_action);
+    guidance_text(&catalog, FOCUSED_HEAD, MAX_FOCUSED_GUIDANCE_CHARS)
+}
+
 /// What an AI without tools of its own is told about the MCP tools of this data folder, from
 /// what the running servers last listed. A prompt never starts or asks a server.
 pub fn guidance(data: &Path) -> String {
@@ -1541,11 +1588,12 @@ fn source<'a>(events: &'a [Event], event_id: &str, index: usize) -> Result<(&'a 
     if event.via.is_some() || event.source_event.is_some() {
         return Err(format!("this tool call is for {} and is approved there", event.via.as_deref().unwrap_or("another computer")));
     }
-    // The AIs driven through their own program have their own tools and their own approvals.
-    if let Some(agent) = crate::agents::by_id(&event.sender).filter(|agent| !crate::agents::is_api(crate::agents::effective_kind(agent))) {
-        return Err(format!("{} has tools of its own; MCP tools through Consilium are for the AIs that have none", agent.name));
-    }
     let block = crate::runcmd::fenced_blocks(&event.text).into_iter().nth(index).filter(is_call).ok_or("that isn't a closed mcp box in the message")?;
+    if let Some(agent) = crate::agents::by_id(&event.sender).filter(|agent| !crate::agents::is_api(crate::agents::effective_kind(agent))) {
+        if !parse_call(&block.code).is_ok_and(|call| shared_action(&call.server, &call.tool)) {
+            return Err(format!("{} uses its own MCP tools except for shared Council skills", agent.name));
+        }
+    }
     Ok((event, block))
 }
 
@@ -1612,6 +1660,10 @@ pub(crate) fn call_state_in(engine: &Engine, conversation: &str, events: &[Event
 /// as the human's message. The call is read from the stored message, never taken from the
 /// screen, is checked again against the tool's schema, and is made at most once.
 pub(crate) async fn run_call(engine: &Arc<Engine>, conversation: &str, event_id: &str, index: usize) -> Result<Event, String> {
+    run_checked(engine, conversation, event_id, index, true).await
+}
+
+async fn run_checked(engine: &Arc<Engine>, conversation: &str, event_id: &str, index: usize, approved: bool) -> Result<Event, String> {
     if crate::peer_sync::is_mirror(conversation) {
         return Err("Approve tool calls in a conversation owned by this computer.".into());
     }
@@ -1622,6 +1674,10 @@ pub(crate) async fn run_call(engine: &Arc<Engine>, conversation: &str, event_id:
     }
     let manager = manager_for(&engine.data).ok_or("MCP servers are not set up in this window")?;
     let call = parse_call(&block.code)?;
+    // Check the stored call again, even if the incoming event has since changed.
+    if !approved && call.tool == "gods_eye_view" {
+        return Err("God’s Eye View requires approval in this conversation.".into());
+    }
     manager.check(&call)?;
     let _claim = Claim::take(format!("{event_id}#{index}"))?;
     mark_started(&engine.data, conversation, event_id, index)?;
@@ -1662,7 +1718,7 @@ pub(crate) fn run_unasked(engine: Arc<Engine>, event: &Event) {
     tauri::async_runtime::spawn(async move {
         for index in calls {
             if engine.held(&conversation) { return; }
-            if let Err(error) = run_call(&engine, &conversation, &event_id, index).await {
+            if let Err(error) = run_checked(&engine, &conversation, &event_id, index, false).await {
                 eprintln!("consilium: auto-run skipped the tool call {event_id}#{index}: {error}");
             }
         }

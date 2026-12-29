@@ -98,6 +98,8 @@ export function commandWords(server: Pick<McpServer, "command" | "args">): strin
 export function reasonWords(server: McpServer): string;
 export function toolsWords(server: McpServer): string;
 export function ignoredWords(server: Pick<McpServer, "ignored">): string;
+export function aureliaStatus(servers: McpServer[]): string;
+export function quantForm(script: string): McpForm;
 export function formFor(server?: McpServer): McpForm;
 export function argsFromText(text: string): string[];
 export function formProblem(form: McpForm, servers?: Pick<McpServer, "name">[]): string;

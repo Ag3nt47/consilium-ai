@@ -5,6 +5,8 @@ import { NETRUNNER_CONTENT_START_MS, NETRUNNER_REVEAL_ACTIVE_MS, netrunnerNested
 import { clock, clockShort, day, num } from "./fmt";
 import { commandElementId, fencedBlocks, handledCommands, needsAdmin, pendingCommands, runsOn, shellName, shellSystem, deniedText, type Fence, type CommandState } from "./commands";
 import { computerControlLabel, deniedComputerControl, handledComputerControls, isComputerControl, isLocalControlRequest, pendingComputerControls } from "./computer-control.mjs";
+import { skillResult } from "./skill-result.mjs";
+import { SkillResultCard } from "./SkillResultCard";
 import McpCallBox, { isMcpCall } from "./McpCallBox";
 import { CommandEditDialog } from "./CommandEditDialog";
 import { PowerShellTransfer, powerShellSourceId, type PowerShellTransferItem } from "./PowerShellTransfer";
@@ -851,6 +853,8 @@ function MessageBody({ event, agents = [], answered, deciding, decide, respond, 
   const prose = lines.map((line, index) => fenceAt.has(index) || inside.has(index) ? "" : line);
   const proseText = prose.join("\n");
   const written = useCardTyping(proseText, writing && netrunner, NETRUNNER_CONTENT_START_MS);
+  const card = useMemo(() => skillResult(event), [event]);
+  if (card) return <SkillResultCard card={card} />;
   let proseOffset = 0;
   const inlineProgress = (index: number, content: string): InlineProgress | undefined => {
     if (!writing || !netrunner) return undefined;

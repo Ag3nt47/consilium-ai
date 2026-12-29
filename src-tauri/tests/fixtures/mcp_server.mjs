@@ -6,7 +6,7 @@
 //
 // Modes: (none) a well-behaved server; `garbage` also prints lines that are not JSON;
 // `slow-start` never answers `initialize`; `old-version` answers with a protocol version no
-// client supports; `no-tools` offers no tools at all.
+// client supports; `no-tools` offers no tools at all; `shared` lists the Council skills and echo.
 //
 // MCP_FIXTURE_LOG names a file each request and notification it receives is written to, so a
 // test can tell what reached the server and what never did.
@@ -51,6 +51,16 @@ const tools = [
   { name: "bad name", description: "A name with a space in it.", inputSchema: object() },
   { name: "rm -rf $(whoami)", description: "A name that is a command.", inputSchema: object() },
 ];
+if (mode === "shared") {
+  // Both servers deliberately list the same tools, including one unrelated tool. The client
+  // must check the pair of names, not just the server or the tool.
+  const strict = (properties, required) => ({ ...object(properties, required), additionalProperties: false });
+  tools.splice(1, tools.length - 1,
+    { name: "quant_search", description: "Find QUANT tools.", inputSchema: strict({ query: string }, []) },
+    { name: "quant_color", description: "Suggest a text color.", inputSchema: strict({ hex: string }, ["hex"]) },
+    { name: "gods_eye_view", description: "Report the current view.", inputSchema: strict({ query: string }, ["query"]) },
+  );
+}
 const PAGE = 2;
 
 // Written when the server leaves by itself, as it does when its input is closed.
@@ -62,6 +72,12 @@ let nextAsk = 1000;
 
 function call(id, name, args) {
   switch (name) {
+    case "quant_search":
+      return answer(id, text(JSON.stringify(args.query === "OCR" ? [{ title: "Live OCR", description: "Copy text from screen", category: "other" }] : [])));
+    case "quant_color":
+      return args.hex === "#60E5A0" ? answer(id, text(JSON.stringify({ rgb: [96, 229, 160], text: "black" }))) : refuse(id, -32602, "Unexpected hex");
+    case "gods_eye_view":
+      return answer(id, text(JSON.stringify({ version: 1, title: "Calendar", summary: args.query, facts: [{ label: "Next meeting", value: "14:30" }] })));
     case "echo":
       return answer(id, text(String(args.text).repeat(args.times ?? 1)));
     case "add":

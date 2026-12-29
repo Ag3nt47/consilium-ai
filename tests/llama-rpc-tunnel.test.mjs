@@ -4,7 +4,7 @@ import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
-import { networkInterfaces, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test, { after, before } from "node:test";
@@ -461,9 +461,24 @@ test("configuration restricts plaintext endpoints and requires explicit usable p
 test("a bound source must work before an alternative route can forward RPC bytes", async (t) => {
   const target = await targetServer(t, (socket) => socket.pipe(socket));
   const worker = await tunnel(t, workerOptions(target.port));
-  const assigned = new Set(Object.values(networkInterfaces()).flat().filter(Boolean).map(({ address }) => address));
-  const unassigned = ["10.255.255.253", "172.31.255.253", "192.168.255.253"].find((address) => !assigned.has(address));
-  assert.ok(unassigned);
+  // Test an actual source bind to a loopback listener. Interface enumeration
+  // can be denied even when local TCP connections are allowed.
+  const probe = await targetServer(t, (socket) => socket.destroy());
+  let unassigned;
+  for (const localAddress of ["10.255.255.253", "172.31.255.253", "192.168.255.253"]) {
+    const socket = net.connect({ host: loopback, port: probe.port, localAddress });
+    try {
+      await deadline(once(socket, "connect"));
+    } catch (error) {
+      if (error.code !== "EADDRNOTAVAIL") throw error;
+      unassigned = localAddress;
+      break;
+    } finally {
+      socket.destroy();
+    }
+  }
+  await probe.close();
+  assert.ok(unassigned, "Expected a source address unavailable for binding");
   const events = [];
   const client = await tunnel(t, routedClientOptions([
     workerRoute(worker.address.port, { source: unassigned }), workerRoute(worker.address.port),

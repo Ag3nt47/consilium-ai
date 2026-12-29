@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { BridgedFrame } from "./WindowBridge";
@@ -8,7 +8,6 @@ import { materialPreviewDocument, type MaterialDocument } from "./materials.mjs"
 import { participantColor } from "./chat-highlights.mjs";
 import { completeScopedWorkspaceSave, openScopedWorkspaceFile, reconcileWorkspaceSave, stageScopedWorkspaceDraft, workspacePreviewUrl } from "./project-workspace-actions.mjs";
 import WorkspaceAddressPane from "./WorkspaceAddressPane";
-import WorkspaceMermaid from "./WorkspaceMermaid";
 import WorkspaceModel from "./WorkspaceModel";
 import WorkspaceModuleRenderer from "./WorkspaceModuleRenderer";
 import {
@@ -31,6 +30,8 @@ import {
   type WorkspacePane,
   toggleWorkspace,
 } from "./workspace-state.mjs";
+
+const WorkspaceMermaid = lazy(() => import("./WorkspaceMermaid"));
 
 type LayoutUpdate = WorkspaceLayout | ((layout: WorkspaceLayout) => WorkspaceLayout);
 
@@ -480,7 +481,11 @@ function WorkspacePreview({
       {(preview.kind === "image" || preview.kind === "svg") && (
         <div className="project-workspace-image"><img src={preview.content} alt={preview.name} /></div>
       )}
-      {preview.kind === "mermaid" && <WorkspaceMermaid source={preview.content} eco={eco} />}
+      {preview.kind === "mermaid" && (
+        <Suspense fallback={<div className="project-workspace-state">Loading diagram…</div>}>
+          <WorkspaceMermaid source={preview.content} eco={eco} />
+        </Suspense>
+      )}
       {preview.kind === "model" && <WorkspaceModel preview={preview} url={protocolPreviewUrl} eco={eco} />}
       {(preview.kind === "step" || preview.kind === "module") && <WorkspaceModuleRenderer preview={preview} url={protocolPreviewUrl} />}
       {preview.kind === "code" && <pre><code>{preview.content}</code></pre>}
