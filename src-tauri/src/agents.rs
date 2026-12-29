@@ -3860,26 +3860,40 @@ fn claude_denial_message(access: Access, denials: &[serde_json::Value]) -> Strin
 
 /// Why Claude Code denied the calls listed in its result, from the `permission_denied` events in the
 /// same stream. Those events quote the command, so they only choose between fixed sentences.
-fn claude_denial_reason(stdout: &str, denials: &[serde_json::Value]) -> Option<&'static str> {
-    let kinds: std::collections::BTreeSet<&'static str> = stdout
+fn claude_denial_reason(stdout: &str, denials: &[serde_json::Value]) -> Option<String> {
+    let reasons: std::collections::HashMap<String, &'static str> = stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|event| event["type"] == "system" && event["subtype"] == "permission_denied")
-        .filter(|event| {
-            event["tool_use_id"].as_str().is_some_and(|id| denials.iter().any(|denial| denial["tool_use_id"] == id))
-        })
-        .filter_map(|event| match event["decision_reason_type"].as_str()? {
-            "safetyCheck" if event["decision_reason"].as_str().is_some_and(|r| r.starts_with("Dangerous rm")) => Some(
-                "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode.",
-            ),
-            "safetyCheck" => Some("Claude Code's own safety check stopped it. It applies in every access mode."),
-            "hook" => Some("A Claude Code hook on this computer stopped it."),
-            "rule" => Some("A permission rule in Claude Code's settings stopped it."),
-            _ => None,
+        .filter_map(|event| {
+            let detail = event["decision_reason"].as_str().unwrap_or_default();
+            let reason = match event["decision_reason_type"].as_str()? {
+                "safetyCheck" if detail.starts_with("Dangerous rm") => {
+                    "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode."
+                }
+                "safetyCheck" => "Claude Code's own safety check stopped it. It applies in every access mode.",
+                "hook" => "A Claude Code hook on this computer stopped it.",
+                "rule" => "A permission rule in Claude Code's settings stopped it.",
+                _ => return None,
+            };
+            Some((event["tool_use_id"].as_str()?.to_string(), reason))
         })
         .collect();
+    let known: Vec<&'static str> = denials
+        .iter()
+        .filter_map(|denial| reasons.get(denial["tool_use_id"].as_str()?).copied())
+        .collect();
+    let first = *known.first()?;
     // Several different reasons would need a sentence each to stay accurate, so none is given.
-    if kinds.len() == 1 { kinds.into_iter().next() } else { None }
+    if known.iter().any(|reason| *reason != first) {
+        return None;
+    }
+    // Don't let the reason for one call stand for another that came without one.
+    Some(if known.len() == denials.len() {
+        first.to_string()
+    } else {
+        format!("For {} of the {} denied calls: {first}", known.len(), denials.len())
+    })
 }
 
 fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> Result<String, String> {
@@ -4800,14 +4814,15 @@ mod plan_tests {
         };
         let plain = format!("{CLAUDE_TOOL_DENIED} Access mode is Unrestricted. Denied tools include Bash.");
         let removal = event("a", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        let second = event("b", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        let delete = "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode.";
+        assert_eq!(reply(&[removal.clone(), second]), format!("{plain} {delete}"));
         assert_eq!(
-            reply(std::slice::from_ref(&removal)),
-            format!("{plain} Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode.")
-        );
-        assert_eq!(
-            reply(&[event("a", "safetyCheck", "private reason")]),
+            reply(&[event("a", "safetyCheck", "private reason"), event("b", "safetyCheck", "private reason")]),
             format!("{plain} Claude Code's own safety check stopped it. It applies in every access mode.")
         );
+        // One call's reason must not stand for the other, which came without one.
+        assert_eq!(reply(std::slice::from_ref(&removal)), format!("{plain} For 1 of the 2 denied calls: {delete}"));
         // Unknown kinds, other calls and mixed reasons add nothing.
         assert_eq!(reply(&[event("a", "private kind", "private reason")]), plain);
         assert_eq!(reply(&[event("other", "safetyCheck", "Dangerous rm")]), plain);
