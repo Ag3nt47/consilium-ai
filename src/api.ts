@@ -1184,6 +1184,9 @@ const appApi = {
   runComputerControl: (id: string, eventId: string, index: number) => invoke<ChatEvent>("run_computer_control", { id, eventId, index }),
   runEditedCommand: (id: string, eventId: string, index: number, editedCode: string) =>
     invoke<ChatEvent | null>("run_edited_command", { id, eventId, index, editedCode }),
+  /** Runs a linked computer's AI's box here, after the native review. Null when cancelled there. */
+  runLinkedCommand: (id: string, eventId: string, index: number) =>
+    invoke<ChatEvent | null>("run_linked_command", { id, eventId, index }),
   /** Shows the system file picker; returns the chosen files. */
   pickFiles: async (): Promise<string[]> => {
     const r = await openDialog({ multiple: true, directory: false, title: "Attach files" });

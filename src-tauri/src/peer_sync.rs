@@ -475,6 +475,20 @@ fn completed_cloud_review(receipt: &crate::cloud_review::Receipt) -> bool {
         (Kind::Request, Action::Approve | Action::Deny) | (Kind::Command, Action::Deny))
 }
 
+/// Whether the computer that wrote imported AI message `event` already ran, denied or reviewed
+/// box `index`. Its records name the message by its original ID, not by this computer's copy.
+pub(crate) fn handled_at_source(events: &[Event], event: &Event, index: usize) -> bool {
+    let Some(source) = event.source_event.as_deref() else { return false };
+    let Some((_, original)) = source_parts(source) else { return false };
+    if crate::runcmd::handled(events, original, index) { return true; }
+    let Some(quote) = review_quote(event, crate::cloud_review::Kind::Command, index) else { return false };
+    events.iter().filter_map(peer_cloud_review_proof).any(|proof| {
+        let item = &proof.receipt.item;
+        item.kind == crate::cloud_review::Kind::Command && item.event_id == source && item.index == index
+            && item.sender == event.sender && proof.quote == quote
+    })
+}
+
 fn review_quote(event: &Event, kind: crate::cloud_review::Kind, index: usize) -> Option<String> {
     match kind {
         crate::cloud_review::Kind::Request => {
@@ -646,6 +660,13 @@ pub(crate) fn source_parts(source: &str) -> Option<(&str, &str)> {
 
 fn valid_signal_group(group: &str) -> bool {
     !group.is_empty() && group.len() <= 512 && group.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// The system of the linked computer that wrote imported message `event`, as that computer last
+/// reported it over its authenticated link. None until it has reported since this app started.
+pub(crate) fn author_os(event: &Event) -> Option<String> {
+    let (node, _) = source_parts(event.source_event.as_deref()?)?;
+    SYNC.get()?.peer_resources().get(node).map(|host| host.os.clone())
 }
 
 fn canonical_source_of(event: &Event, node: &str) -> Option<String> {
@@ -1077,12 +1098,18 @@ impl Sync {
     ) -> Result<(Event, Value), String> {
         if native_command_receipt_ref("human", "message", text, None) != Some(suggestion)
             || !self.store.load(mirror)?.iter().any(|event| {
-                event.id == suggestion && event.via.is_none() && event.source_event.is_none()
-                    && event.sender != "human" && known_sender(&event.sender)
+                // A linked AI's box that the person reviewed and ran here is imported; its receipt
+                // names this computer's copy, so the owner files it without a command trigger.
+                let author = if event.via.is_some() {
+                    event.source_event.as_deref().and_then(source_parts).is_some() && peer_sender(&event.sender)
+                } else {
+                    event.source_event.is_none() && known_sender(&event.sender)
+                };
+                event.id == suggestion && author && event.sender != "human" && event.sender != crate::council::CONSILIUM
                     && matches!(event.kind.as_str(), "message" | "error")
             })
         {
-            return Err("The command receipt does not match a local suggestion in this conversation.".into());
+            return Err("The command receipt does not match a suggestion in this conversation.".into());
         }
         self.reply_with_trigger(mirror, text, targets, Some(suggestion))
     }
@@ -1114,6 +1141,13 @@ impl Sync {
         self.sent.lock().unwrap().push((mirror.to_string(), event.text.trim().to_string()));
         // Sent here, so `outgoing` doesn't send it a second time when the window shows it.
         self.first_time(&event.id);
+        // Resolved to the original author's ID: only a command written here keeps its trigger. An
+        // imported one named as this computer's would wait on the owner for ever.
+        let me = self.me.lock().unwrap().clone();
+        let routing = ChatRouting::outgoing(&event, |id| {
+            self.store.load(mirror).ok()?.iter().find(|candidate| candidate.id == id)
+                .and_then(|candidate| canonical_source_of(candidate, &me))
+        });
         let payload = serde_json::to_value(Shared {
             conversation,
             title: String::new(),
@@ -1123,7 +1157,7 @@ impl Sync {
             to: targets.to_vec(),
             text: text.to_string(),
             via: None,
-            routing: ChatRouting::outgoing(&event, |id| Some(format!("ev:{}/{id}", self.me.lock().unwrap()))),
+            routing,
             owner: Some(owner),
             history: vec![],
             attachments: vec![],
@@ -6720,6 +6754,52 @@ mod tests {
         spoofed["id"] = Value::String(uuid::Uuid::new_v4().to_string());
         let unscoped = owner.file(&packet("other-node", "spoofed", spoofed), "Other").unwrap().unwrap();
         assert!(unscoped.trigger.is_none(), "another peer cannot claim the runner's command");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_linked_command_run_in_a_mirror_keeps_its_result_and_honours_the_owners_denial() {
+        let root = std::env::temp_dir().join(format!("peer-linked-receipt-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, mirror_dir) = (root.join("owner"), root.join("mirror"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("c")).unwrap()), &owner_dir);
+        let mirror = Sync::new(Arc::new(Store::new(mirror_dir.join("c")).unwrap()), &mirror_dir);
+        *owner.me.lock().unwrap() = "owner-node".into();
+        *mirror.me.lock().unwrap() = "mirror-node".into();
+        let owner_store = owner.store.clone();
+        let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, _, trigger| {
+            owner_store.append_imported_with_trigger(
+                id, "human", "message", to, text, Some(computer.into()), Some(source.into()), trigger, None,
+            )
+        }));
+
+        let lang = crate::runcmd::native_lang();
+        let conversation = owner.store.create("Linked box").unwrap().id;
+        let boxes = format!("```{lang}\necho one\n```\n```{lang}\necho two\n```");
+        let theirs = owner.store.append(&conversation, "claude", "message", vec![], &boxes).unwrap();
+        let copy = mirror.file(&packet("owner-node", "box", owner.outgoing(&theirs).unwrap()), "Owner").unwrap().unwrap();
+        assert_ne!(copy.id, theirs.id);
+        let local = copy.conversation.clone();
+
+        // Denied on the owner while the review is open here: the note names the owner's ID.
+        let before = mirror.store.load(&local).unwrap();
+        assert!(crate::runcmd::recheck_linked_command(&before, &copy, 1).is_ok());
+        let denial = format!("Denied command from Claude's message.\n{}", crate::runcmd::reference(&theirs.id, 1));
+        let denial = owner.store.append(&conversation, "human", "message", vec![], &denial).unwrap();
+        mirror.file(&packet("owner-node", "denial", owner.outgoing(&denial).unwrap()), "Owner").unwrap().unwrap();
+        let after = mirror.store.load(&local).unwrap();
+        assert!(crate::runcmd::recheck_linked_command(&after, &copy, 1).is_err(), "the owner's denial counts here");
+        assert!(crate::runcmd::take_linked_command(&after, &copy.id, 1, crate::runcmd::other_os).err().unwrap().contains("already run or denied"));
+        assert!(crate::runcmd::recheck_linked_command(&after, &copy, 0).is_ok(), "the other box is untouched");
+
+        // Run here: the result is kept, reaches the owner, and settles the box on both computers.
+        let outcome = crate::runcmd::Outcome { code: Some(0), output: "one".into(), elapsed: std::time::Duration::from_secs(1), timed_out: false };
+        let report = crate::runcmd::linked_report(&copy, 0, outcome, "Mirror");
+        let (receipt, payload) = mirror.reply_with_command_receipt(&local, &report, &[], &copy.id).unwrap();
+        assert_eq!(receipt.trigger.as_deref(), Some(copy.id.as_str()));
+        let filed = owner.file(&packet("mirror-node", "receipt", payload), "Mirror").unwrap().expect("the owner files the result");
+        assert!(filed.trigger.is_none(), "the sending computer did not write the command");
+        assert!(crate::runcmd::handled(&owner.store.load(&conversation).unwrap(), &theirs.id, 0), "it can't run there too");
+        assert!(crate::runcmd::handled(&mirror.store.load(&local).unwrap(), &copy.id, 0));
         let _ = std::fs::remove_dir_all(root);
     }
 

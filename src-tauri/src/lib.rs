@@ -2444,6 +2444,70 @@ async fn run_computer_control(window: tauri::WebviewWindow, state: State<'_, App
     engine.send_with(&id, &format!("{}\n{result}\n{reference}", held::WINDOW_RESULT), vec![], vec![event.sender], 1)
 }
 
+/// Shows each page in the system's own dialog. True only when the person confirmed every one.
+async fn confirm_pages(window: &tauri::WebviewWindow, title: &str, run_label: &str, pages: Vec<String>) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+
+    let total = pages.len();
+    for (page, review) in pages.into_iter().enumerate() {
+        let action = if page + 1 == total { run_label } else { "Next page" };
+        let (decision, confirmed) = tokio::sync::oneshot::channel();
+        window.app_handle().dialog()
+            .message(review)
+            .title(title)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(action.to_owned(), "Cancel".into()))
+            .parent(window)
+            .show_with_result(move |result| { let _ = decision.send(result); });
+        if !matches!(confirmed.await, Ok(MessageDialogResult::Custom(button)) if button == action) {
+            return false;
+        }
+    }
+    total > 0
+}
+
+/// Runs a box a linked computer's AI wrote on this computer, for the person sitting here. The
+/// stored command is reviewed in the native dialog every time; the window sends only its
+/// position, and auto-run never comes this way. It also works in a linked computer's chat,
+/// because the command, the review and the result all belong to this computer.
+#[tauri::command]
+async fn run_linked_command(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    event_id: String,
+    index: usize,
+) -> Result<Option<Event>, String> {
+    if window.label() != "main" {
+        return Err("Review linked commands in the main Consilium window.".into());
+    }
+    let engine = state.engine.clone();
+    let events = engine.store.load(&id)?;
+    let (source, block, guard) = runcmd::take_linked_command(&events, &event_id, index, peer_sync::author_os)?;
+    if runcmd::was_started(&engine.data.join("run-started"), &id, &event_id, index) {
+        return Err("this command already started and cannot be run again".into());
+    }
+    let cwd = command_workspace(&engine, &id)?
+        .canonicalize()
+        .map_err(|err| format!("couldn't resolve the command folder: {err}"))?;
+    let mut pages = runcmd::edited_command_review(&block, &cwd)?;
+    if let Some(first) = pages.first_mut() {
+        *first = format!(
+            "Written by {}.\n\n{first}",
+            runcmd::linked_author(&source)
+        );
+    }
+    if !confirm_pages(&window, "Run a linked AI's command on this computer?", "Run here", pages).await {
+        return Ok(None);
+    }
+    runcmd::recheck_linked_command(&engine.store.load(&id)?, &source, index)?;
+    if command_workspace(&engine, &id)?.canonicalize().ok().as_ref() != Some(&cwd) {
+        return Err("the command folder changed; review the command again before running it".into());
+    }
+    engine.let_go(&id);
+    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, false).await.map(Some)
+}
+
 /// A manual edit keeps the original command identity. Only the native confirmation can
 /// authorize replacing its stored script, and auto-run never invokes this path.
 #[tauri::command]
@@ -2455,8 +2519,6 @@ async fn run_edited_command(
     index: usize,
     edited_code: String,
 ) -> Result<Option<Event>, String> {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
-
     if window.label() != "main" {
         return Err("Review edited commands in the main Consilium window.".into());
     }
@@ -2473,20 +2535,8 @@ async fn run_edited_command(
         .canonicalize()
         .map_err(|err| format!("couldn't resolve the command folder: {err}"))?;
     let pages = runcmd::edited_command_review(&block, &cwd)?;
-    let total = pages.len();
-    for (page, review) in pages.into_iter().enumerate() {
-        let action = if page + 1 == total { "Run edited command" } else { "Next page" };
-        let (decision, confirmed) = tokio::sync::oneshot::channel();
-        window.app_handle().dialog()
-            .message(review)
-            .title("Review edited command")
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom(action.to_owned(), "Cancel".into()))
-            .parent(&window)
-            .show_with_result(move |result| { let _ = decision.send(result); });
-        if !matches!(confirmed.await, Ok(MessageDialogResult::Custom(button)) if button == action) {
-            return Ok(None);
-        }
+    if !confirm_pages(&window, "Review edited command", "Run edited command", pages).await {
+        return Ok(None);
     }
     if peer_sync::is_mirror(&id) {
         return Err("The conversation moved to another computer. Review the edit there.".into());
@@ -2761,8 +2811,15 @@ async fn run_claimed_block(
             }
         },
         |outcome| {
-            let text = runcmd::report(&prompt::label(&event.sender), &event.id, index, &outcome, edited);
-            engine.send_command_result(id, &text, vec![event.sender.clone()], &event.id)
+            let text = if event.via.is_some() {
+                runcmd::linked_report(&event, index, outcome, &link::computer_name())
+            } else {
+                runcmd::report(&prompt::label(&event.sender), &event.id, index, &outcome, edited)
+            };
+            // A linked computer can have an AI this one doesn't; then everyone here may answer.
+            let known = event.via.is_none() || engine.config.is_member(&event.sender);
+            let targets = if known { vec![event.sender.clone()] } else { vec![] };
+            engine.send_command_result(id, &text, targets, &event.id)
         },
         || reconcile_unknown_outcomes(engine, id),
     )
@@ -4060,6 +4117,7 @@ pub fn run() {
             run_command,
             run_computer_control,
             run_edited_command,
+            run_linked_command,
             update_available,
             update_download_status,
             update_now,
