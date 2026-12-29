@@ -123,6 +123,25 @@ test("a mix is called too small only when no device order fits", () => {
   assert.ok(seen.true > 50 && seen.false > 50, JSON.stringify(seen));
 });
 
+test("experts can stay on the host while the GPU runs their layers", () => {
+  const changes = { layers: 10, layerMiB: 100, expertMiB: 80, outputMiB: 50, hostMiB: 50, expertsOnHost: true };
+  const small = { ...gpu, freeMiB: 460 };
+  // The GPU has 260: output 50 + 20 for each of 8 layers. The worker takes the first 2 whole layers.
+  const result = plan({ ...changes, host: { name: "Host", freeMiB: 700, reserveMiB: 0 }, devices: [small, worker(0, 400)] });
+  assert.equal(result.fits, true);
+  assert.deepEqual(layers(result), [0, 8, 2]);
+  assert.deepEqual(result.placement.map((row) => row.needMiB), [690, 210, 200]);
+  assert.deepEqual(result.args.slice(2), ["--device", "RPC0,Vulkan0", "--split-mode", "layer", "--tensor-split", "2,9", "--n-gpu-layers", "11", "--fit", "off",
+    "--override-tensor", "blk\\.(2|3|4|5|6|7|8|9)\\.ffn_(gate|down|up)_exps\\.weight=CPU", "--no-op-offload"]);
+  // Spare GPU room takes the experts of the last layers, and then no worker is needed.
+  const roomy = plan({ ...changes, host: { name: "Host", freeMiB: 700, reserveMiB: 0 }, devices: [{ ...gpu, freeMiB: 620 }, worker(0, 400)] });
+  assert.deepEqual(layers(roomy), [0, 10, 0]);
+  assert.equal(roomy.expertLayersOnHost, 8);
+  assert.equal(plan({ ...changes, devices: [small], host: { name: "Host", freeMiB: 700, reserveMiB: 0 } }).shortfallMiB, 150);
+  assert.throws(() => plan({ ...changes, devices: [worker(0, 400)] }), /No local GPU/);
+  assert.throws(() => plan({ ...changes, expertMiB: 0, devices: [gpu] }), /no experts/);
+});
+
 function gguf(tensors) {
   const u32 = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; };
   const u64 = (value) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };
@@ -143,9 +162,9 @@ test("sizes are read from a GGUF header, with the lazy table kept apart", () => 
   const file = join(folder, "model.gguf");
   const MiB = 1024 * 1024;
   try {
-    const bytes = gguf([["token_embd.weight", 2 * MiB], ["blk.0.a", MiB], ["blk.1.a", MiB], ["blk.1.b", MiB], ["per_layer_token_embd.weight", 4 * MiB], ["output.weight", 3 * MiB]]);
+    const bytes = gguf([["token_embd.weight", 2 * MiB], ["blk.0.a", MiB], ["blk.1.a", MiB], ["blk.1.ffn_up_exps.weight", MiB], ["per_layer_token_embd.weight", 4 * MiB], ["output.weight", 3 * MiB]]);
     writeFileSync(file, bytes);
-    assert.deepEqual(readGgufSizes(file), { layers: 2, layerMiB: [1, 2], outputMiB: 3, hostMiB: 2, lazyMiB: 4 });
+    assert.deepEqual(readGgufSizes(file), { layers: 2, layerMiB: [1, 2], expertMiB: [0, 1], outputMiB: 3, hostMiB: 2, lazyMiB: 4 });
     writeFileSync(file, gguf([["token_embd.weight", 2 * MiB], ["blk.0.a", MiB]]));
     assert.equal(readGgufSizes(file).outputMiB, 2);
     writeFileSync(file, bytes.subarray(0, 90));

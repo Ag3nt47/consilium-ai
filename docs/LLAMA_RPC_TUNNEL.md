@@ -164,3 +164,10 @@ model or predict its speed.
 Add `--model model.gguf` to read every layer's real size from the file header.
 Layers can differ widely, and the last ones are the ones offloaded, so an average
 can overfill a GPU. A table that `--lazy-mode` reads from disk is not counted.
+
+`--experts-on-host` plans a second kind of split for mixture-of-experts models. The
+first local GPU runs every layer this computer keeps, while the experts that do not fit
+on it stay in the computer's memory. Other computers take whole layers from the start of
+the model. The placement was checked on b13171 with a 15M-parameter model and two
+loopback workers, which gave the same text as one CPU. Its speed has not been measured,
+so time it against the ordinary split before relying on it.

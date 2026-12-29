@@ -2,20 +2,23 @@
 // Plan a layer split of one GGUF model over any mix of computers and GPUs.
 // It only does arithmetic on the numbers it is given: it starts nothing and predicts no speed.
 //
-// node scripts/hive-plan.mjs --plan plan.json [--model model.gguf]
-// --model reads the first four sizes below from the GGUF header, so only free memory has to be measured.
+// node scripts/hive-plan.mjs --plan plan.json [--model model.gguf] [--experts-on-host]
+// --model reads the sizes below from the GGUF header, so only free memory has to be measured.
 // {
 //   "layers": 40,             transformer layers
 //   "layerMiB": 281,          weights of one layer, or a list with the weights of each layer
+//   "expertMiB": 240,         the part of layerMiB that is mixture-of-experts weights (only for --experts-on-host)
 //   "outputMiB": 400,         output layer (placed on the last device, or on the host)
 //   "hostMiB": 350,           weights that always stay on the inference host (token embedding)
 //   "contextMiBPerLayer": 4,  KV cache of one layer at the chosen context
-//   "host": { "name": "PC", "freeMiB": 8000, "reserveMiB": 1024 },
+//   "host": { "name": "PC", "freeMiB": 8000, "reserveMiB": 1024, "diskReadMs": 24 },
 //   "devices": [              in order of preference, fastest first (reordered only if that order does not fit)
 //     { "name": "PC GPU", "device": "Vulkan0", "freeMiB": 2900, "reserveMiB": 900 },
 //     { "name": "Mac", "device": "RPC0", "endpoint": "127.0.0.1:50054", "freeMiB": 2600, "reserveMiB": 700 }
 //   ]
 // }
+// diskReadMs is optional: the measured time of one cold random read from the disk that holds the model.
+// --experts-on-host is a second kind of split for mixture-of-experts models: see planExpertsOnHost.
 // A table read lazily from disk (llama.cpp --lazy-mode) must be left out of the sizes. --model leaves
 // out per_layer_token_embd and reports its size as lazyMiB.
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
@@ -35,6 +38,7 @@ function room(entry, label) {
 }
 
 const MIB = 1024 * 1024;
+const EXPERT_TENSOR = /\.ffn_(gate|down|up)_exps\.weight$/;
 const SCALAR_BYTES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
 /** Tensor sizes by layer, from the header of a single-file GGUF. The weights are not read. */
@@ -97,6 +101,7 @@ export function readGgufSizes(path) {
     const dataBytes = total - Math.ceil(at / alignment) * alignment;
     tensors.sort((a, b) => a.offset - b.offset);
     const layerMiB = [];
+    const expertMiB = [];
     let outputMiB = 0;
     let hostMiB = 0;
     let lazyMiB = 0;
@@ -104,14 +109,17 @@ export function readGgufSizes(path) {
       const size = ((tensors[index + 1]?.offset ?? dataBytes) - offset) / MIB;
       if (size < 0) throw new Error("The GGUF file is shorter than its header says.");
       const layer = /^blk\.(\d+)\./.exec(name);
-      if (layer) layerMiB[Number(layer[1])] = (layerMiB[Number(layer[1])] ?? 0) + size;
+      if (layer) {
+        layerMiB[Number(layer[1])] = (layerMiB[Number(layer[1])] ?? 0) + size;
+        if (EXPERT_TENSOR.test(name)) expertMiB[Number(layer[1])] = (expertMiB[Number(layer[1])] ?? 0) + size;
+      }
       else if (name.startsWith("output")) outputMiB += size;
       else if (name.startsWith("per_layer_token_embd")) lazyMiB += size;
       else hostMiB += size;
     });
     // Without its own output matrix, a model reuses the token embedding, and the output device needs a copy.
     if (!tensors.some(({ name }) => name === "output.weight")) outputMiB += hostMiB;
-    return { layers: layerMiB.length, layerMiB: Array.from(layerMiB, (size) => size ?? 0), outputMiB, hostMiB, lazyMiB };
+    return { layers: layerMiB.length, layerMiB: Array.from(layerMiB, (size) => size ?? 0), expertMiB: Array.from(layerMiB, (_, index) => expertMiB[index] ?? 0), outputMiB, hostMiB, lazyMiB };
   } finally {
     closeSync(file);
   }
@@ -157,6 +165,44 @@ function searchOrders(devices, { layers, before, output, fixed, hostRoom }) {
     entry, { layers: end - left, needMiB: before[end] - before[left] + (entry === holder ? output : 0) },
   ]));
   return { holder, left: best.left, taken, hostNeed: best.hostNeed };
+}
+
+/**
+ * A split for mixture-of-experts models. The first GPU runs every layer that stays on this computer and
+ * holds the output, but the experts of those layers stay in the host's memory, as many as do not fit on
+ * the GPU. Other computers take whole layers from the start of the model, only as many as the host
+ * cannot hold. Returns undefined when no local GPU has room for its part.
+ */
+function planExpertsOnHost({ layers, before, experts, output, fixed, hostRoom, local, remotes }) {
+  const gpu = local[0];
+  if (!gpu) return undefined;
+  let best;
+  for (let first = 0; first < layers; first += 1) {
+    // Layers before `first` go to the other computers, in the order they are listed.
+    const taken = new Map();
+    let placed = 0;
+    for (const entry of remotes) {
+      const start = placed;
+      while (placed < first && before[placed + 1] - before[start] <= entry.room) placed += 1;
+      if (placed > start) taken.set(entry, { layers: placed - start, needMiB: before[placed] - before[start] });
+    }
+    if (placed < first) break;
+    let hostNeed = fixed;
+    for (let layer = first; layer < layers; layer += 1) hostNeed += experts[layer];
+    let gpuNeed = output + before[layers] - before[first] - (hostNeed - fixed);
+    if (gpuNeed > gpu.room) continue;
+    let end = layers;
+    while (end > first && gpuNeed + experts[end - 1] <= gpu.room) {
+      end -= 1;
+      gpuNeed += experts[end];
+      hostNeed -= experts[end];
+    }
+    if (best && hostNeed >= best.hostNeed) continue;
+    taken.set(gpu, { layers: layers - first, needMiB: gpuNeed });
+    best = { holder: gpu, left: 0, taken, order: [...taken.keys()], hostNeed, expertLayers: Array.from({ length: end - first }, (_, index) => first + index) };
+    if (hostNeed <= hostRoom) break;
+  }
+  return best;
 }
 
 export function planHive(input) {
@@ -207,6 +253,17 @@ export function planHive(input) {
     }
     return { left, taken, hostNeed: hostNeed() };
   };
+  const placeExperts = () => {
+    const experts = Array.isArray(input.expertMiB) ? input.expertMiB : Array(layers).fill(input.expertMiB ?? 0);
+    if (experts.length !== layers) throw new Error("expertMiB must list one size for each layer.");
+    experts.forEach((size, index) => {
+      if (amount(size, "expertMiB") > weights[index]) throw new Error("expertMiB cannot be larger than layerMiB.");
+    });
+    if (!experts.some((size) => size > 0)) throw new Error("This model has no experts to keep on the host.");
+    const placed = planExpertsOnHost({ layers, before, experts, output, fixed, hostRoom, local, remotes });
+    if (!placed) throw new Error("No local GPU has room for its part of this model with the experts on the host.");
+    return placed;
+  };
   const canHold = (entry) => entry.room >= output + before[layers] - before[layers - 1];
   let holder = local.find(canHold);
   let result = fill(holder);
@@ -221,8 +278,9 @@ export function planHive(input) {
     const other = searchOrders(devices, { layers, before, output, fixed, hostRoom });
     if (other && other.hostNeed < result.hostNeed) ({ holder, ...result } = other);
   }
-  const { left, taken, hostNeed } = result;
-  const ordered = [...taken.keys()].reverse();
+  if (input.expertsOnHost) ({ holder, ...result } = placeExperts());
+  const { left, taken, hostNeed, expertLayers = [] } = result;
+  const ordered = result.order ?? [...taken.keys()].reverse();
   const shortfall = Math.max(0, Math.ceil(hostNeed - hostRoom));
   const split = ordered.map((entry) => taken.get(entry).layers + (entry === holder ? 1 : 0));
   // Every worker is listed, used or not, so that RPC names keep their numbers.
@@ -233,9 +291,12 @@ export function planHive(input) {
     "--tensor-split", split.join(","),
     "--n-gpu-layers", String(split.reduce((sum, count) => sum + count, 0)),
     "--fit", "off",
+    // Without --no-op-offload, long prompts would copy the host's experts to the GPU for every batch.
+    ...(expertLayers.length ? ["--override-tensor", `blk\\.(${expertLayers.join("|")})\\.ffn_(gate|down|up)_exps\\.weight=CPU`, "--no-op-offload"] : []),
   ] : ["--n-gpu-layers", "0", "--fit", "off"];
   return {
     fits: shortfall === 0,
+    ...(input.expertsOnHost ? { expertLayersOnHost: expertLayers.length } : {}),
     shortfallMiB: shortfall,
     placement: [
       { name: input.host.name, layers: left, output: !holder && output > 0, needMiB: Math.ceil(hostNeed), roomMiB: Math.floor(hostRoom) },
@@ -250,16 +311,22 @@ export function planHive(input) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const { values } = parseArgs({ options: { plan: { type: "string" }, model: { type: "string" }, json: { type: "boolean" } } });
-    if (!values.plan) throw new Error("Usage: node scripts/hive-plan.mjs --plan plan.json [--model model.gguf] [--json]");
+    const { values } = parseArgs({ options: { plan: { type: "string" }, model: { type: "string" }, json: { type: "boolean" }, "experts-on-host": { type: "boolean" } } });
+    if (!values.plan) throw new Error("Usage: node scripts/hive-plan.mjs --plan plan.json [--model model.gguf] [--experts-on-host] [--json]");
     const sizes = values.model ? readGgufSizes(values.model) : {};
-    const result = planHive({ ...JSON.parse(readFileSync(values.plan, "utf8").replace(/^\uFEFF/, "")), ...sizes });
+    const input = { ...JSON.parse(readFileSync(values.plan, "utf8").replace(/^\uFEFF/, "")), ...sizes };
+    if (values["experts-on-host"]) input.expertsOnHost = true;
+    const result = planHive(input);
+    const diskReadMs = input.host.diskReadMs === undefined ? 0 : amount(input.host.diskReadMs, "host.diskReadMs");
     if (values.json) console.log(JSON.stringify(result, null, 2));
     else {
       for (const row of result.placement) console.log(`${row.name}: ${row.layers} layers${row.output ? " + output" : ""}, ${row.needMiB} of ${row.roomMiB} MiB`);
-      if (sizes.lazyMiB) console.log(`Not counted: a ${Math.round(sizes.lazyMiB)} MiB lookup table. Start llama.cpp with --lazy-mode so it is read from disk.`);
+      if (result.expertLayersOnHost) console.log(`${input.host.name} keeps the experts of ${result.expertLayersOnHost} of the GPU's layers in memory.`);
+      if (sizes.lazyMiB) console.log(`Not counted: a ${Math.round(sizes.lazyMiB)} MiB lookup table. Start llama.cpp with --lazy-mode on so it is read from disk.`);
       console.log(result.fits ? "Fits in memory." : `Short by ${result.shortfallMiB} MiB: the host will keep re-reading weights from disk.`);
-      console.log(result.args.join(" "));
+      if (diskReadMs >= 5 && (sizes.lazyMiB || !result.fits)) console.log(`Slow model disk: ${diskReadMs} ms for each random read. Everything read from disk while it runs will hold it back; use an SSD.`);
+      // The override holds characters a shell would act on.
+      console.log(result.args.map((value) => /[|()\\]/.test(value) ? `"${value}"` : value).join(" "));
     }
   } catch (error) {
     console.error(error.message);
