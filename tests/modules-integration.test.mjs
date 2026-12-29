@@ -17,6 +17,11 @@ test("Modules is a first-class sidebar dialog backed by a registered typed comma
   assert.match(backend, /modules::modules_catalog,/);
 });
 
+test("Modules opens the shared pilot picker without sending a composer message", () => {
+  assert.match(panel, /disabled=\{busy\} onClick=\{openHarnesses\}[^>]*>\s*Harness pilots/);
+  assert.match(app, /openHarnesses=\{\(\) => \{\s*setShowModules\(false\);\s*setHarnessPanel\(""\);\s*\}\}/);
+});
+
 test("module actions use ordinary attachments and council sends, not a manifest process runner", () => {
   assert.match(panel, /api\.attachFiles\(conversation, paths\)/);
   assert.match(app, /api\.send\(current, prompt, to, composerRounds\(\), false, attachments, useLocalFallback\)/);

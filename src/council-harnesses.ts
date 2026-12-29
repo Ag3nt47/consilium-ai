@@ -1,7 +1,13 @@
-import type { AgentInfo } from "./api";
+import type { AgentInfo, ArchivedModel, LocalPowerReport } from "./api";
 import type { HarnessAdapter } from "./app-harness.mjs";
+import { councilGroups } from "./council-groups.mjs";
 
 export const HARNESS_KEY = "consilium.council-harnesses.v1";
+export const DEFENSIVE_REVIEW = {
+  id: "defensive-review", name: "Defensive Review",
+  description: "Review supplied code, configuration or existing findings and suggest fixes.",
+  example: "Paste the report, code or configuration to review. Remove sensitive information first.",
+} as const;
 export const PRESETS = [
   {
     id: "game", name: "Game Development",
@@ -15,6 +21,7 @@ export const PRESETS = [
     example: "Trace the save and load flow. Where could a player lose progress?",
     instructions: "Review the requested code without changing files. Trace the relevant paths and check assumptions against the available source and tests. Rank findings by impact, cite files and lines, and give a reproduction or regression test for each. Separate verified behavior from open questions. If code is missing, ask for it.",
   },
+  DEFENSIVE_REVIEW,
 ] as const;
 
 type Preset = typeof PRESETS[number];
@@ -34,8 +41,21 @@ export function withBuiltIns(saved: Harness[]): Harness[] {
   return [builtIn, ...saved.filter((h) => h.id !== SUPER_HARNESS.id)];
 }
 
-export function pilotsFor(harness: Harness, agents: AgentInfo[]): AgentInfo[] {
-  return harness.kind === "builtin" ? agents.filter((a) => a.local_model) : agents;
+/** Archived and private models keep their own flows. Assignment never starts a provider. */
+export function configuredHarnessPilots(agents: AgentInfo[], archives: ArchivedModel[]): AgentInfo[] {
+  const { ordered, blueTeam } = councilGroups(agents, archives);
+  return [...ordered, ...blueTeam].filter((agent) =>
+    agent.member || agent.available || agent.custom || agent.local_power === "off" || agent.local_power === "starting");
+}
+
+export function configuredPilotBlocker(agent: AgentInfo, offHere: readonly string[], exhausted: boolean): string {
+  if (!agent.member) return "Add the assigned AI to the Council before running.";
+  if (offHere.includes(agent.id)) return "The assigned AI is switched off in this chat. Turn it back on in the Council.";
+  if (exhausted) return "The assigned AI is out of usage. Choose another AI or wait for its usage to reset.";
+  if (!agent.available && agent.local_power !== "off" && agent.local_power !== "starting") {
+    return "The assigned AI is unavailable. Check its connection or sign-in in the Council.";
+  }
+  return "";
 }
 
 export function presetHarness(preset: Preset): Harness {
@@ -63,7 +83,7 @@ export function assignPilot(saved: Harness[], harness: Harness, agent: string): 
 }
 
 // Save references to apps, never command lines, detected paths or one-off tasks. Re-resolve
-// every runner against this chat's ready members, including after a restart.
+// every runner against the configured providers, including after a restart.
 export function readHarnesses(read = () => localStorage.getItem(HARNESS_KEY)): Harness[] {
   try {
     const data: unknown = JSON.parse(read() ?? "[]");
@@ -103,8 +123,9 @@ export function nameTaken(name: string, saved: Harness[], editing: string, adapt
 
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
   adapters: HarnessAdapter[] | undefined): string {
-  if (harness.kind === "builtin" && !runner?.local_model) return "Choose a ready local AI to run SwitchBlade.";
-  if (runner?.local_power === "off") return "The assigned local AI is switched off. Turn it on in the Council before running.";
+  if (runner?.local_power === "off" && (!runner.member || !runner.local_model)) {
+    return "The assigned AI is switched off. Choose an available Council member.";
+  }
   if (runner?.local_power === "starting") return "The assigned local AI is still starting.";
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
@@ -120,16 +141,37 @@ export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, 
   return harness.agent && runner?.id !== harness.agent ? "The assigned AI is unavailable in this chat. Choose another AI or turn it back on." : "";
 }
 
+/** A normal power request may ask the user once for permission to retry with low memory. */
+export async function startHarnessPilot(id: string, conversation: string, force: boolean,
+  powerOn: (id: string, force: boolean, conversation: string) => Promise<LocalPowerReport>,
+  refreshPilots: () => Promise<void>): Promise<LocalPowerReport> {
+  let result: LocalPowerReport;
+  try {
+    result = await powerOn(id, force, conversation);
+  } finally {
+    await refreshPilots();
+  }
+  if (result.id !== id) throw new Error("The power status belongs to a different AI.");
+  if (result.state === "on" || (!force && result.state === "off" && result.short_by_mb != null)) return result;
+  throw new Error(result.detail || "The local AI did not start.");
+}
+
+export function isReportReview(harness: Harness): boolean {
+  return harness.id === DEFENSIVE_REVIEW.id;
+}
+
 export function harnessPrompt(harness: Harness, task: string, adapter?: HarnessAdapter): string {
+  if (isReportReview(harness)) throw new Error("Use the separate evidence review.");
   if (!task.trim()) throw new Error("Provide a task to run.");
   if (harness.kind === "builtin") return `/switchblade ${task.trim()}`;
+  const preset = PRESETS.find((p) => p.id === harness.id);
   const referenceNote = adapter?.found && adapter.command
     ? `Connected runnable adapter: ${adapter.command}${adapter.script ? ` (${adapter.script})` : ""}.${adapter.cautions?.length ? ` Cautions: ${adapter.cautions.join(" ")}` : ""} Run it in a command box if appropriate and verify the findings.`
     : `Use the ${harness.name} Red Team AI harness workflow for this task within the current project permissions and approval rules. If a matching local tool, CLI, or adapter is installed, drive it via a command box or report what is missing; otherwise carry out the workflow directly with your available tools and verify the findings.`;
   const instructions = harness.kind === "custom" ? harness.instructions : harness.kind === "app"
     ? `Use the ${harness.name} app harness in this project. Follow its adapter guidance and cautions. Show any script and expected output location, use a command box for the app, and verify the result. If the app or guidance is unavailable, report what is missing.`
     : harness.kind === "reference" ? referenceNote
-    : PRESETS.find((preset) => preset.id === harness.id)?.instructions;
+    : preset && "instructions" in preset ? preset.instructions : undefined;
   if (!instructions) throw new Error("Provide a harness and a task to run.");
   return [`Run the ${harness.name} harness.`, instructions, `Task\n${task.trim()}`].join("\n\n");
 }

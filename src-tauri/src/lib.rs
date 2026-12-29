@@ -247,6 +247,7 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 struct AppState {
     engine: Arc<Engine>,
+    reviews: engine::harness_review::Reviews,
     transcription: Arc<transcription::Transcriber>,
     /// What the window was last told about each running turn (see `live_turn`).
     live: Arc<live_turns::LiveTurns>,
@@ -1421,6 +1422,18 @@ async fn run_council_harness(state: State<'_, AppState>, id: String, agent: Stri
         return Err(format!("{} is unavailable. Check its Council status and try again.", runner.name));
     }
     engine.run_council_harness(&id, &agent, &prompt)
+}
+
+#[tauri::command]
+async fn review_harness_evidence(
+    state: State<'_, AppState>, id: String, agent: String, request_id: String, evidence: String,
+) -> Result<String, String> {
+    state.reviews.run(&state.engine, &id, &agent, &request_id, &evidence).await
+}
+
+#[tauri::command]
+fn cancel_harness_review(state: State<'_, AppState>, request_id: String) -> bool {
+    state.reviews.cancel(&request_id)
 }
 
 /// Saves files (chosen, or dropped on the window) for the next message in `id`.
@@ -3699,7 +3712,7 @@ pub fn run() {
             let meaning = Arc::new(meaning::Meaning::new(&data, engine.store.clone(), engine.config.clone(), meaning::Manners::real()));
             tauri::async_runtime::spawn(meaning.clone().run(std::time::Duration::from_secs(20)));
             app.manage(meaning);
-            app.manage(AppState { engine, transcription, live });
+            app.manage(AppState { engine, transcription, live, reviews: Default::default() });
             // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
             // (see `hivemind_status`). No link means no file, which readers treat as unknown.
             {
@@ -3987,6 +4000,8 @@ pub fn run() {
             set_voice,
             send_message,
             run_council_harness,
+            review_harness_evidence,
+            cancel_harness_review,
             stop,
             stop_chat,
             chat_stop_state,

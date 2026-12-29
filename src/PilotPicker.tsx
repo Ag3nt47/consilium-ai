@@ -49,7 +49,8 @@ export function PilotOptions({ agents, name, value, choose, children }: PilotPro
         {group.map((a) => {
           const access = ACCESS_LEVELS.find((level) => level.id === a.access)?.name;
           const power = a.local_power === "off" ? "Off" : a.local_power === "starting" ? "Starting…" : "";
-          const detail = [access, power].filter(Boolean).join(" · ") || undefined;
+          const state = !a.member ? "Add to Council to run" : !a.available && !power ? "Unavailable" : "";
+          const detail = [access, power, state].filter(Boolean).join(" · ") || undefined;
           return option(a.id, a.name, detail);
         })}
       </div>;

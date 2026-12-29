@@ -82,7 +82,7 @@ import { CouncilSection } from "./CouncilSection";
 import { BlueTeamContents } from "./BlueTeamContents";
 import { TransferMark, type TransferState } from "./TransferMark";
 import { bluePilots, blueReady } from "./blue-team.mjs";
-import { HARNESS_KEY, assignPilot, pilotsFor, readHarnesses, withBuiltIns, type Harness } from "./council-harnesses";
+import { DEFENSIVE_REVIEW, HARNESS_KEY, assignPilot, configuredHarnessPilots, configuredPilotBlocker, presetHarness, readHarnesses, withBuiltIns, type Harness } from "./council-harnesses";
 import { HarnessIcon } from "./HarnessIcon";
 import { PILOT_ACTION, PilotOptions, pilotLabel } from "./PilotPicker";
 import "./council-harnesses.css";
@@ -1864,14 +1864,13 @@ function CouncilControlTree({ name, label, menuLabel, description, card, childre
 }
 
 /** Harness rows share the Council's hover, keyboard, touch and flyout placement behavior. */
-function HarnessRow({ harness, agents: ready, open, versionMark }: {
+function HarnessRow({ harness, agents, open, versionMark }: {
   versionMark?: React.ReactNode;
   harness: Harness;
   agents: AgentInfo[];
   open: (agent?: string) => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
-  const agents = pilotsFor(harness, ready);
   const runner = agents.find((a) => a.id === harness.agent);
   const runnerState = runner ? (runner.local_power === "off" ? "Off" : runner.local_power === "starting" ? "Starting…" : "") : "";
   const runnerLabel = runner ? `${runner.name}${runnerState ? ` (${runnerState})` : ""}` : "";
@@ -1881,7 +1880,7 @@ function HarnessRow({ harness, agents: ready, open, versionMark }: {
       <HarnessIcon id={harness.id} />
       <span className="council-control-text">
         <b>{harness.name}{harness.kind === "builtin" && versionMark}</b>
-        <small><span className="pilot-action">{harness.kind === "builtin" ? "Free · Local AIs" : PILOT_ACTION}</span>
+        <small><span className="pilot-action">{PILOT_ACTION}</span>
           {runner ? ` · ${runnerLabel}` : harness.agent ? " · AI unavailable" : ""}</small>
       </span>
       <span className="council-control-caret" aria-hidden="true">›</span>
@@ -5762,8 +5761,15 @@ export default function App() {
 
   // Adding an AI shares the conversations you address to it with that company, so it is the
   // person's decision, confirmed here; the AIs can only suggest it.
+  function confirmCouncilMember(a: AgentInfo): boolean {
+    const destination = a.local_model
+      ? `Messages you send to ${a.name}, with the conversation so far, will go to its configured model runner.`
+      : `Messages you send to ${a.name}, with the conversation so far, will go to ${a.company} through ${a.tool} and your own ${a.company} account.`;
+    return confirm(`Add ${a.name} to the Council?\n\n${destination}`);
+  }
+
   async function addMember(a: AgentInfo) {
-    if (!confirm(`Add ${a.name} to the council?\n\nMessages you send to ${a.name}, with the conversation so far, will go to ${a.company} through the ${a.tool} and your own ${a.company} account.`)) return;
+    if (!confirmCouncilMember(a)) return;
     try {
       await api.setMember(a.id, true);
       setTargets((t) => (t.includes(a.id) ? t : [...t, a.id]));
@@ -5773,6 +5779,13 @@ export default function App() {
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  async function connectHarnessPilot(agent: AgentInfo) {
+    if (!current || current !== currentRef.current || busy) throw new Error("Open an idle conversation first.");
+    if (!confirmCouncilMember(agent)) return;
+    await api.setMember(agent.id, true);
+    await refreshAgentsAfterPower();
   }
 
   // Bring an AI into the council: install or sign in first if needed, then ask the person to add it.
@@ -6072,10 +6085,9 @@ export default function App() {
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
   const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
-  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && !offHere.includes(a.id) && (a.available || isLocalOffline(a));
-  const harnessAgents = councilList.ordered.filter(harnessPilotReady);
   const pilots = {
-    agents: harnessAgents, saved: harnesses, error: harnessSaveError,
+    agents: configuredHarnessPilots(agents, storage.archives),
+    saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
   };
   const switchBladeState: TransferState | null = updating && staged ? "installing"
@@ -6095,7 +6107,7 @@ export default function App() {
       : downloadError || updateNote || (prefs.autoUpdate && (council?.auto_install_updates ?? true)
         ? "Checks at startup and installs with Consilium when idle." : "Automatic updates are limited by your Consilium update settings.")}</small>
   </div>;
-  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} versionMark={switchBladeMark} open={(agent) => {
+  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={pilots.agents} versionMark={switchBladeMark} open={(agent) => {
     if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
     setHarnessPanel(h.id);
   }} />;
@@ -6481,7 +6493,11 @@ export default function App() {
           </button>)}
           </div>
           <RedTeamSection agents={agents} archives={councilList.archived} recover={storage.recover} move={storage.move}
-            pilots={pilots} openHarness={setHarnessPanel}
+            pilots={pilots} openHarness={setHarnessPanel} confirmMember={confirmCouncilMember}
+            openDefensiveReview={() => {
+              if (!harnesses.some((h) => h.id === DEFENSIVE_REVIEW.id)) pilots.assign(presetHarness(DEFENSIVE_REVIEW), "");
+              setHarnessPanel(DEFENSIVE_REVIEW.id);
+            }}
             transferFor={storage.transferFor}
             conversation={current} onChanged={refreshAgentsAfterPower} onError={setError} />
           <CouncilSection kind="blue-team" label="Blue Team AI"
@@ -7219,7 +7235,11 @@ export default function App() {
 
       {showModules && (
         <Suspense fallback={null}>
-          <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)} />
+          <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)}
+            openHarnesses={() => {
+              setShowModules(false);
+              setHarnessPanel("");
+            }} />
         </Suspense>
       )}
       {(addPanel === "harness" || harnessPanel !== null) && (
@@ -7227,6 +7247,8 @@ export default function App() {
           <CouncilHarnesses pilots={pilots} save={saveHarnesses}
             versionMark={switchBladeMark} switchBladeUpdates={switchBladeUpdates}
             initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
+            connect={connectHarnessPilot} refreshPilots={refreshAgentsAfterPower}
+            pilotBlocker={(agent) => configuredPilotBlocker(agent, offHere, isExhausted(agent))}
             launch={launchHarness}
             back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
             close={addPanel === "harness" ? closeAddPanel : () => setHarnessPanel(null)} />

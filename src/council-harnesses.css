@@ -111,6 +111,17 @@
   border-radius: var(--radius-sm); color: var(--text); background: var(--bg-2); font: 14px/1.45 var(--font);
 }
 .harness-content textarea { resize: vertical; }
+.harness-batch, .harness-report {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  padding: 12px;
+  min-width: 0;
+}
+.harness-batch > div { display: grid; gap: 10px; padding-top: 10px; }
+.harness-batch label { display: flex; align-items: center; gap: 8px; }
+.harness-batch input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+.harness-report { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 32vh; overflow: auto; user-select: text; }
 .harness-content details p { white-space: pre-wrap; max-height: 9em; overflow: auto; padding-top: 6px; }
 .harness-content summary { cursor: pointer; font-size: 13px; color: var(--accent); }
 .harness-presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }

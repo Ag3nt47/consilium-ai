@@ -9,13 +9,15 @@ import { references } from "./council-harnesses";
 import { CatalogPilot, type PilotMenu } from "./PilotPicker";
 
 /** Red Team AI harnesses can connect to configured local models and Council pilots. */
-export function RedTeamSection({ agents, archives, recover, move, pilots, openHarness, conversation, onChanged, onError, transferFor }: {
+export function RedTeamSection({ agents, archives, recover, move, pilots, openHarness, openDefensiveReview, confirmMember, conversation, onChanged, onError, transferFor }: {
   agents: AgentInfo[];
   archives: ArchiveCard[];
   recover: Recovery;
   move: (model: string, after: () => void) => Promise<void>;
   pilots?: PilotMenu;
   openHarness?: (id: string) => void;
+  openDefensiveReview: () => void;
+  confirmMember: (agent: AgentInfo) => boolean;
   conversation: string | null;
   onChanged: () => Promise<void>;
   onError: (error: string) => void;
@@ -29,11 +31,11 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
   const locals = redTeamLocalModels(agents, archives);
   const readyLocals = locals.filter((agent) => agent.local_power === "on" || (!agent.local_power && agent.available)).length;
 
-  async function enableMember(agentId: string) {
-    if (busy) return;
+  async function enableMember(agent: AgentInfo) {
+    if (busy || !confirmMember(agent)) return;
     setBusy(true);
     try {
-      await api.setMember(agentId, true);
+      await api.setMember(agent.id, true);
       await onChanged();
     } catch (e) {
       onError(String(e));
@@ -45,11 +47,12 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
   return <CouncilSection kind="red-team" label="Red Team AI" count={live.length + readyLocals}>
     {!live.length && !stored.length && !locals.length &&
       <p className="muted small">No private Red Team models or local AIs configured on this computer.</p>}
-    {locals.length > 0 && <div className="red-team-actions">
-      <button type="button" className="link" onClick={() => localHeading.current?.scrollIntoView({ block: "start" })}>
+    <div className="red-team-actions">
+      <button type="button" className="link" aria-haspopup="dialog" onClick={openDefensiveReview}>Defensive Review</button>
+      {locals.length > 0 && <button type="button" className="link" onClick={() => localHeading.current?.scrollIntoView({ block: "start" })}>
         Local AIs ({locals.length})
-      </button>
-    </div>}
+      </button>}
+    </div>
     <div className="red-team-list">
       <ol aria-label="Harnesses">
         {references.map((card, index) => {
@@ -65,7 +68,10 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
             <small className="muted">
               {pilot ? `Harness · ${pilot.name}${pilotState}` : saved?.agent ? `Harness · ${saved.agent} · Unavailable` : "Harness · No pilot assigned"}
             </small>
-            {openHarness && <button type="button" className="link" onClick={() => openHarness(card.id)}>{pilot ? "Run" : "Manage"}</button>}
+            {openHarness && <button type="button" className="link" onClick={() => {
+              if (!saved) pilots?.assign(card, "");
+              openHarness(card.id);
+            }}>{pilot ? "Run" : "Manage"}</button>}
             {pilots && <CatalogPilot menu={pilots} harness={card} />}
           </li>;
         })}
@@ -84,7 +90,7 @@ export function RedTeamSection({ agents, archives, recover, move, pilots, openHa
             {agent.local_power &&
               <LocalPowerButton agent={agent} conversation={conversation} onChanged={onChanged} onError={onError} compact />}
             {!agent.member && <button type="button" className="link" disabled={busy}
-              onClick={() => void enableMember(agent.id)}>Add to Council</button>}
+              onClick={() => void enableMember(agent)}>Add to Council</button>}
             {agent.ollama_tag && agent.local_power === "off" &&
               <button type="button" className="link" disabled={busy} onClick={() => void move(agent.ollama_tag!, onChanged)
                 .catch((e) => onError(String(e)))}>Move to drive…</button>}
