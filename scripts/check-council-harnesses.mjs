@@ -1,7 +1,7 @@
-// Run after npm run build. Uses only the demo and a fresh browser profile.
+// Run after npm run build. Uses demo data, simulated local power and a fresh browser profile.
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-import { preview } from "vite";
+import { createServer, preview } from "vite";
 import { HARNESS_KEY, references } from "../src/council-harnesses.ts";
 
 const playwright = process.env.CONSILIUM_PLAYWRIGHT_MODULE
@@ -48,6 +48,13 @@ try {
   };
 
   await open("local");
+  await button("Modules").click();
+  const modules = page.getByRole("dialog", { name: "Modules", exact: true });
+  await button("Harness pilots", modules).click();
+  await modules.waitFor({ state: "hidden" });
+  await pilot("Game Development").waitFor();
+  assert.deepEqual(await saved(), []);
+  await button("Close harnesses", dialog).click();
   await page.locator(".harness-list-toggle").click();
   const switchBlade = page.getByRole("list", { name: "Built-in harnesses" });
   assert.equal(await switchBlade.locator(".switchblade-version").innerText().then((s) => s.trim()), "v0.2.0");
@@ -151,12 +158,14 @@ try {
   assert.deepEqual(await assignments(), expected);
   await cards.nth(1).getByRole("button", { name: "Review report" }).click();
   await dialog.getByLabel("Evidence to review").fill("Check the existing report.");
-  assert.ok(await button("Review evidence", dialog).isDisabled());
-  await button("Turn On Qwen Coder", dialog).click();
-  await button("Turn On Qwen Coder", dialog).waitFor({ state: "hidden" });
+  await dialog.getByText(/Review evidence will turn on Qwen Coder first/).waitFor();
   assert.ok(await button("Review evidence", dialog).isEnabled());
   assert.equal(await dialog.getByRole("region", { name: "Review result" }).count(), 0);
+  await button("Review evidence", dialog).click();
+  await dialog.getByRole("region", { name: "Review result" }).filter({ hasText: /Demo review by @qwen/ }).waitFor();
   await button("Close harnesses", dialog).click();
+  assert.ok(!(await page.locator(".main").innerText()).includes("Check the existing report."));
+  await button("Turn Off Qwen Coder", locals).waitFor();
   await button("Turn off all local AIs").click();
   await button("Turn On Qwen Coder", locals).waitFor();
   await button("Turn on all local AIs").click();
@@ -178,6 +187,8 @@ try {
   await choose(godot, "qwen");
   expected.Godot = "qwen";
   await page.reload();
+  await button("Turn off all local AIs").click();
+  await button("Turn On Qwen Coder").first().waitFor();
   await page.locator(".harness-list-toggle").click();
   const list = page.getByRole("list", { name: "Saved harnesses" });
   const game = pilot("Game Development", list);
@@ -205,6 +216,7 @@ try {
   await dialog.waitFor();
   await checkPilot(pilot("Game Development"), "qwen");
   await dialog.getByLabel("Task", { exact: true }).fill("Test jumping on a moving platform.");
+  await dialog.getByText(/Run harness will turn on Qwen Coder first/).waitFor();
   await button("Run harness", dialog).click();
   await page.getByText(/Test jumping on a moving platform/).first().waitFor();
   assert.match(await page.locator(".main").innerText(), /@qwen Run the Game Development harness/);
@@ -283,9 +295,101 @@ try {
   assert.equal(final.length, Object.keys(before).length + 1);
   assert.equal(final.find((h) => h.kind === "custom").instructions, "Check level transitions.");
   assert.ok(!JSON.stringify(final).includes("Saved finding"));
+  await checkPilotStartup(page);
   assert.deepEqual(errors, []);
   console.log("Council harness browser checks passed.");
 } finally {
   await browser?.close();
   await server.close();
+}
+
+// Render the real dialog with a controllable power request. No model or native command is started.
+async function checkPilotStartup(page) {
+  let body;
+  const fixture = await createServer({
+    server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, watch: null },
+    plugins: [{
+      name: "pilot-startup-test",
+      configureServer(server) {
+        server.middlewares.use("/pilot-test.html", (_req, res) => {
+          res.setHeader("Content-Type", "text/html");
+          res.end(body);
+        });
+      },
+    }],
+  });
+  try {
+    await fixture.listen();
+    const url = fixture.resolvedUrls.local[0] + "pilot-test.html";
+    body = await fixture.transformIndexHtml("/pilot-test.html", `<!doctype html>
+      <html><head><link rel="icon" href="data:,"></head><body><div id="root"></div><script type="module">
+      import { createElement } from "react";
+      import { createRoot } from "react-dom/client";
+      import { api } from "/src/api";
+      import { SUPER_HARNESS, configuredPilotBlocker } from "/src/council-harnesses";
+      import Harnesses from "/src/CouncilHarnesses";
+      import "/src/styles.css";
+      import "/src/council-harnesses.css";
+      const root = createRoot(document.querySelector("#root"));
+      const test = window.pilotTest = { starts: [], sent: [], chat: "a", power: "off", refreshes: 0, render };
+      const harness = { ...SUPER_HARNESS, agent: "local" };
+      const pilot = { id: "local", name: "Local pilot", member: true, local_model: true, access: "chat" };
+      api.appHarness = async () => ({ adapters: [] });
+      api.localPowerOn = async (id, force, chat) => {
+        test.starts.push([id, force, chat]);
+        if (test.delay) await new Promise(resolve => { test.resume = resolve; });
+        else if (!force) return { id, state: "off", detail: "Low memory", short_by_mb: 100, freed: [], top_apps: [] };
+        test.power = "on";
+        return { id, state: "on" };
+      };
+      function render() {
+        const agents = [{ ...pilot, local_power: test.power, available: test.power === "on" }];
+        const saved = [test.reassign ? { ...harness, agent: "" } : harness];
+        root.render(test.closed ? null : createElement(Harnesses, {
+          initial: harness.id, pilots: { agents, saved }, conversation: test.chat, workspace: null, busy: false,
+          pilotBlocker: agent => configuredPilotBlocker(agent, [], false),
+          refreshPilots: async () => { test.refreshes++; render(); },
+          launch: async (...args) => { test.sent.push(args); },
+          close: () => { test.closed = true; render(); },
+        }));
+      }
+      render();
+      </script></body></html>`);
+    const run = page.getByRole("button", { name: "Run harness", exact: true });
+    const warning = page.getByRole("alertdialog");
+    const open = async () => {
+      await page.goto(url);
+      await page.getByLabel("Task", { exact: true }).fill("Check the total.");
+    };
+    const twice = (button) => button.evaluate((el) => { el.click(); el.click(); });
+    await open();
+    await twice(run);
+    await warning.getByRole("button", { name: "Cancel" }).click();
+    await page.waitForFunction(() => document.activeElement?.textContent === "Run harness");
+    assert.deepEqual(await page.evaluate(() => [pilotTest.starts, pilotTest.sent]), [[["local", false, "a"]], []]);
+    await run.click();
+    await twice(warning.getByRole("button", { name: "Start anyway" }));
+    await page.waitForFunction(() => pilotTest.closed);
+    assert.deepEqual(await page.evaluate(() => pilotTest.starts.map((call) => call[1])), [false, false, true]);
+    assert.deepEqual(await page.evaluate(() => pilotTest.sent), [["local", "/switchblade Check the total."]]);
+
+    for (const change of ["close", "chat", "pilot"]) {
+      await open();
+      await page.evaluate(() => { pilotTest.delay = true; });
+      await twice(run);
+      await page.waitForFunction(() => !!pilotTest.resume);
+      if (change === "close") await page.getByRole("button", { name: "Close harnesses" }).click();
+      else await page.evaluate((change) => {
+        if (change === "chat") pilotTest.chat = "b";
+        else pilotTest.reassign = true;
+        pilotTest.render();
+      }, change);
+      await page.evaluate(() => pilotTest.resume());
+      await page.waitForFunction(() => pilotTest.refreshes === 1);
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(await page.evaluate(() => [pilotTest.starts, pilotTest.sent]), [[["local", false, "a"]], []], change);
+    }
+  } finally {
+    await fixture.close();
+  }
 }

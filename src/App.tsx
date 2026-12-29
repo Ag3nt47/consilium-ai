@@ -7235,7 +7235,11 @@ export default function App() {
 
       {showModules && (
         <Suspense fallback={null}>
-          <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)} />
+          <ModulesPanel conversation={current} launch={launchModule} close={() => setShowModules(false)}
+            openHarnesses={() => {
+              setShowModules(false);
+              setHarnessPanel("");
+            }} />
         </Suspense>
       )}
       {(addPanel === "harness" || harnessPanel !== null) && (

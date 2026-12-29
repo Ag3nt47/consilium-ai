@@ -1,4 +1,4 @@
-import type { AgentInfo, ArchivedModel } from "./api";
+import type { AgentInfo, ArchivedModel, LocalPowerReport } from "./api";
 import type { HarnessAdapter } from "./app-harness.mjs";
 import { councilGroups } from "./council-groups.mjs";
 
@@ -123,7 +123,9 @@ export function nameTaken(name: string, saved: Harness[], editing: string, adapt
 
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
   adapters: HarnessAdapter[] | undefined): string {
-  if (runner?.local_power === "off") return "The assigned local AI is switched off. Turn it on before running.";
+  if (runner?.local_power === "off" && (!runner.member || !runner.local_model)) {
+    return "The assigned AI is switched off. Choose an available Council member.";
+  }
   if (runner?.local_power === "starting") return "The assigned local AI is still starting.";
   if (harness.kind === "app") {
     if (!adapters) return "Waiting for the app list.";
@@ -137,6 +139,21 @@ export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, 
     }
   }
   return harness.agent && runner?.id !== harness.agent ? "The assigned AI is unavailable in this chat. Choose another AI or turn it back on." : "";
+}
+
+/** A normal power request may ask the user once for permission to retry with low memory. */
+export async function startHarnessPilot(id: string, conversation: string, force: boolean,
+  powerOn: (id: string, force: boolean, conversation: string) => Promise<LocalPowerReport>,
+  refreshPilots: () => Promise<void>): Promise<LocalPowerReport> {
+  let result: LocalPowerReport;
+  try {
+    result = await powerOn(id, force, conversation);
+  } finally {
+    await refreshPilots();
+  }
+  if (result.id !== id) throw new Error("The power status belongs to a different AI.");
+  if (result.state === "on" || (!force && result.state === "off" && result.short_by_mb != null)) return result;
+  throw new Error(result.detail || "The local AI did not start.");
 }
 
 export function isReportReview(harness: Harness): boolean {

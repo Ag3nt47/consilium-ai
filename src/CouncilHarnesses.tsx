@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, type AgentInfo } from "./api";
+import { api, type AgentInfo, type LocalPowerReport } from "./api";
 import { PILOT_ACTION, PilotPicker, type PilotMenu } from "./PilotPicker";
-import { LocalPowerButton } from "./localpower";
+import { LowMemoryWarning } from "./localpower";
 import { sortAdapters, triedMark, type HarnessAdapter } from "./app-harness.mjs";
 import { HarnessIcon } from "./HarnessIcon";
-import { DEFENSIVE_REVIEW, PRESETS, SUPER_HARNESS, appHarness, harnessBlocker, harnessPrompt, isReportReview, nameTaken, presetHarness, references, type Harness } from "./council-harnesses";
+import { DEFENSIVE_REVIEW, PRESETS, SUPER_HARNESS, appHarness, harnessBlocker, harnessPrompt, isReportReview, nameTaken, presetHarness, references, startHarnessPilot, type Harness } from "./council-harnesses";
 import { planHarnessAssignments } from "./harness-assignment";
 
 interface Props {
@@ -63,6 +63,9 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const openedIn = useRef(conversation);
   const sending = useRef(false);
   const [action, setAction] = useState<"run" | "connect" | null>(null);
+  const runButton = useRef<HTMLButtonElement>(null);
+  const currentStart = useRef<symbol | LocalPowerReport | null>(null);
+  const [startup, setStartup] = useState<"starting" | LocalPowerReport | null>(null);
   const requestId = useRef("");
   const [report, setReport] = useState("");
   const [error, setError] = useState("");
@@ -94,16 +97,42 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const providerBlocker = runner ? pilotBlocker(runner) : "";
   const blocker = chatBlocker || providerBlocker || (selected
     ? harnessBlocker(selected, runner, workspace, adapters) : "");
-  const working = action !== null;
+  const working = action !== null || startup !== null;
 
   useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
     return () => {
+      currentStart.current = null;
       if (requestId.current) void api.cancelHarnessReview(requestId.current).catch(() => {});
       element.close();
     };
   }, []);
+
+  function updateStart(value: symbol | LocalPowerReport | null) {
+    currentStart.current = value;
+    setStartup(typeof value === "symbol" ? "starting" : value);
+  }
+
+  // Invalidate the original click even if the user later switches back to the same chat or pilot.
+  useLayoutEffect(() => {
+    if (!currentStart.current) return;
+    updateStart(null);
+    setError("The chat or assigned AI changed. Nothing was sent.");
+  }, [conversation, workspace, chatBlocker, providerBlocker, selected, task,
+    runner?.id, runner?.access, runner?.model, runner?.ollama_tag, runner?.path, runner?.local_model]);
+
+  // Wait for the refreshed roster to render before using the current chat and pilot permissions.
+  useLayoutEffect(() => {
+    if (!startup || startup === "starting" || startup !== currentStart.current) return;
+    if (startup.state === "off" && runner?.local_power === "off" && !blocker) return;
+    updateStart(null);
+    if (startup.state === "on" && runner?.local_power === "on" && !blocker && dialog.current?.open) {
+      void run();
+    } else {
+      setError("Couldn’t confirm the assigned AI is ready. Nothing was sent.");
+    }
+  }, [startup, runner?.local_power, blocker]);
 
   useEffect(() => {
     let cancelled = false;
@@ -175,14 +204,30 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     choose(next[0]?.id ?? "");
   }
 
+  async function startPilot(approval: LocalPowerReport | null) {
+    if (currentStart.current !== approval || !conversation || runner?.local_power !== "off" || blocker) return;
+    const attempt = Symbol();
+    const isCurrent = () => currentStart.current === attempt;
+    updateStart(attempt);
+    try {
+      const result = await startHarnessPilot(runner.id, conversation, !!approval, api.localPowerOn, refreshPilots);
+      if (isCurrent()) updateStart(result);
+    } catch (reason) {
+      if (!isCurrent()) return;
+      updateStart(null);
+      setError(`Couldn’t start ${runner.name}. ${reason}`);
+    }
+  }
+
   async function run() {
-    if (sending.current || !conversation || !selected || !runner || blocker || !task.trim()) return;
+    if (sending.current || currentStart.current || !conversation || !selected || !runner || blocker || !task.trim()) return;
+    setError("");
+    setReport("");
+    if (runner.local_power === "off") return startPilot(null);
     sending.current = true;
     setAction("run");
-    setError("");
     try {
       if (reviewing) {
-        setReport("");
         requestId.current = crypto.randomUUID();
         const text = await api.reviewHarnessEvidence(conversation, runner.id, requestId.current, task);
         setReport(text);
@@ -197,6 +242,12 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
       sending.current = false;
       setAction(null);
     }
+  }
+
+  function dismiss() {
+    if (sending.current) return;
+    currentStart.current = null;
+    close();
   }
 
   async function connectPilot() {
@@ -218,10 +269,10 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     onClick={() => setScan((n) => n + 1)}>{adapters ? "Refresh apps" : "Checking apps…"}</button>;
 
   return <dialog ref={dialog} className="modal council-harnesses" aria-modal="true" aria-labelledby="harness-title"
-    onCancel={(event) => { event.preventDefault(); if (!sending.current) close(); }}>
+    onCancel={(event) => { event.preventDefault(); dismiss(); }}>
     <header className="harness-row">
       <h2 id="harness-title">Harnesses</h2>
-      <button type="button" className="link harness-close" aria-label="Close harnesses" disabled={working} onClick={close}>×</button>
+      <button type="button" className="link harness-close" aria-label="Close harnesses" disabled={!!action} onClick={dismiss}>×</button>
     </header>
     <div className={saved.length ? "harness-layout" : ""}>
       {saved.length > 0 && <nav aria-label="Harnesses in Council">
@@ -327,26 +378,26 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
               choose={(agent) => { pilots.assign(selected, agent); setError(""); setReport(""); }} />
             {needsConnection && <button type="button" className="btn ghost" disabled={working || !!chatBlocker}
               onClick={() => void connectPilot()}>{action === "connect" ? "Adding…" : `Add ${runner.name} to Council`}</button>}
-            {!working && !chatBlocker && !providerBlocker && runner?.local_power === "off" &&
-              <LocalPowerButton key={runner.id} agent={runner} conversation={conversation}
-                onChanged={refreshPilots} onError={setError} />}
             <label>{reviewing ? "Evidence to review" : "Task"}
               <textarea rows={4} maxLength={12000} disabled={working} value={task}
                 placeholder={reviewing ? DEFENSIVE_REVIEW.example : selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}
                 onChange={(e) => { setDrafts({ ...drafts, [active]: e.target.value }); setError(""); setReport(""); }} />
             </label>
-            {blocker ? <small role="status">{blocker}</small> : reviewing ?
+            {startup === "starting" ? <small role="status">Starting {runner?.name}… Close this window to cancel the request.</small>
+            : blocker ? <small role="status">{blocker}</small> : reviewing ?
               <small>Only the pasted evidence and review instructions go to {runner ? (runner.local_model ? runner.name + "’s configured model server" : runner.company) : "the chosen pilot"}.
                 The answer stays in this window until you switch harnesses or close it.</small> :
               <small>{!workspace || runner?.access === "chat" ? "Chat only. Include any relevant code in the task." :
                 "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.</small>}
             <div className="harness-row">
-              <small>{runner && `Assigned to ${runner.name}`}</small>
+              <small>{runner && (!blocker && !working && runner.local_power === "off"
+                ? `${reviewing ? "Review evidence" : "Run harness"} will turn on ${runner.name} first.`
+                : `Assigned to ${runner.name}`)}</small>
               {reviewing && action === "run" ?
                 <button type="button" className="btn" onClick={() => void api.cancelHarnessReview(requestId.current)
                   .catch((e) => setError(String(e)))}>Stop review</button> :
-                <button type="button" className="btn primary" disabled={working || !runner || !task.trim() || !!blocker}
-                  onClick={() => void run()}>{reviewing ? "Review evidence" : action === "run" ? "Starting…" : "Run harness"}</button>}
+                <button ref={runButton} type="button" className="btn primary" disabled={working || !runner || !task.trim() || !!blocker}
+                  onClick={() => void run()}>{startup || action === "run" ? "Starting…" : reviewing ? "Review evidence" : "Run harness"}</button>}
             </div>
             {reviewing && report && <div className="harness-report" role="region" aria-label="Review result"
               aria-live="polite" tabIndex={0}>{report}</div>}
@@ -357,5 +408,11 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
         {error && <small role="alert">{error}</small>}
       </section>
     </div>
+    {runner && startup && startup !== "starting" && startup.state === "off" &&
+      <LowMemoryWarning agent={runner} report={startup} proceed={() => void startPilot(startup)}
+        cancel={() => {
+          updateStart(null);
+          requestAnimationFrame(() => runButton.current?.focus({ preventScroll: true }));
+        }} />}
   </dialog>;
 }

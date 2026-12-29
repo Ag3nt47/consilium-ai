@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   SUPER_HARNESS, DEFENSIVE_REVIEW, configuredHarnessPilots, configuredPilotBlocker, withBuiltIns, isReportReview,
-  PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
+  PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references, startHarnessPilot,
 } from "../src/council-harnesses.ts";
 
 const [game, code] = PRESETS.map(presetHarness);
@@ -114,7 +114,39 @@ test("configured cloud and local providers can be assigned before joining, and t
   assert.match(configuredPilotBlocker({ ...joined, available: false }, [], false), /sign-in/);
   const joinedLocal = { ...local, member: true };
   assert.equal(configuredPilotBlocker(joinedLocal, [], false), "");
-  assert.match(harnessBlocker({ ...code, agent: local.id }, joinedLocal, null), /switched off/);
+  assert.match(configuredPilotBlocker(local, [], false), /Add the assigned AI/);
+  assert.match(configuredPilotBlocker(joinedLocal, [local.id], false), /switched off in this chat/);
+  assert.match(harnessBlocker({ ...code, agent: local.id }, local, null), /switched off/);
+  for (const harness of [SUPER_HARNESS, game, code, custom, presetHarness(DEFENSIVE_REVIEW), ...references]) {
+    assert.equal(harnessBlocker({ ...harness, agent: local.id }, joinedLocal, null), "");
+  }
+  const localApp = { ...app, agent: local.id };
+  assert.match(harnessBlocker(localApp, joinedLocal, null, [adapter]), /project folder/);
+  assert.match(harnessBlocker(localApp, { ...joinedLocal, access: "chat" }, "/test", [adapter]), /Edit project/);
+  assert.equal(harnessBlocker(localApp, { ...joinedLocal, access: "edit" }, "/test", [adapter]), "");
+});
+
+test("starting a harness pilot refreshes power after each attempt and never retries low memory on its own", async () => {
+  const low = { id: "local", state: "off", short_by_mb: 123, detail: "Low memory" };
+  const on = { id: "local", state: "on" };
+  const calls = [];
+  const start = async (...args) => { calls.push(args); return args[1] ? on : low; };
+  const refresh = async () => { calls.push("refresh"); };
+  assert.equal(await startHarnessPilot("local", "chat", false, start, refresh), low);
+  assert.deepEqual(calls, [["local", false, "chat"], "refresh"]);
+  assert.equal(await startHarnessPilot("local", "chat", true, start, refresh), on);
+  assert.deepEqual(calls.slice(2), [["local", true, "chat"], "refresh"]);
+  await assert.rejects(startHarnessPilot("local", "chat", true, async () => low, refresh), /Low memory/);
+});
+
+test("a failed or mismatched power request cannot be used to send a harness task", async () => {
+  let refreshed = 0;
+  const attempt = (powerOn) => startHarnessPilot("pilot", "chat", false, powerOn, async () => { refreshed++; });
+  await assert.rejects(attempt(async () => { throw Error("Power failed"); }), /Power failed/);
+  await assert.rejects(attempt(async () => ({ id: "other", state: "on" })), /different AI/);
+  await assert.rejects(attempt(async () => ({ id: "pilot", state: "starting" })), /did not start/);
+  await assert.rejects(attempt(async () => ({ id: "pilot", state: "off", detail: "No server" })), /No server/);
+  assert.equal(refreshed, 4);
 });
 
 test("unreachable custom providers remain assignable but cannot submit a request", () => {
@@ -182,9 +214,9 @@ test("SwitchBlade ships with fresh and existing Councils and keeps a single opti
 
 test("SwitchBlade accepts a ready cloud or local pilot, including restored choices", () => {
   const cloud = { id: "gpt" };
-  const local = { id: "qwen", local_model: true };
+  const local = { id: "qwen", member: true, local_model: true };
   assert.equal(harnessBlocker(restore([{ ...SUPER_HARNESS, agent: "gpt" }])[0], cloud, null), "");
   assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, undefined, null), /unavailable/);
-  assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, { ...local, local_power: "off" }, null), /switched off/);
+  assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, { ...local, local_power: "off" }, null), "");
   assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, local, null), "");
 });

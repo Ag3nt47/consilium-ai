@@ -2,10 +2,10 @@
 
 ## Run a harness from the Council
 
-Open **Add → Add New Harnesses**. Choose **Game Development** to implement and playtest a feature,
+Open **Modules → Harness pilots** or **Add → Add New Harnesses**. Choose **Game Development** to implement and playtest a feature,
 **Code Analysis** to request a review without edits, or **Create custom harness** to save your own
 instructions. You can also select an app or catalogue entry. Use **Choose Pilot Ai** on the harness
-to pick a cloud or local Council member, then select **Add to Council**. You can leave the pilot
+to pick a configured cloud or local AI, then select **Add to Council**. You can leave the pilot
 unassigned and choose one later.
 
 To set several at once, open **Assign one pilot across harnesses**. Choose a pilot to preview how
@@ -38,9 +38,10 @@ appear in the shared chat. The regular message draft, attachments and AI selecti
 Start a run in an idle chat on the computer that owns it. General-purpose harnesses and
 **Defensive Review** can save a configured cloud or local AI as a pilot before it joins the
 Council. If the pilot has not joined, use **Add [AI] to Council** in the harness and confirm.
-For an offline local model, select **Turn On** and wait for it to become available. Starting the model
-and sending the task are separate actions. **SwitchBlade** can use a
-cloud or local pilot for an explicit run.
+Selecting **Run harness** or **Review evidence** starts a switched-off local pilot after checking
+available memory. If memory is short, choose **Cancel** or **Start anyway**. Closing the panel
+during startup cancels the request. A model that already started can stay on.
+**SwitchBlade** can use a cloud or local pilot for an explicit run.
 App adapters require a project folder and at least **Edit project** access. Normal command approvals
 and access settings still apply. Without a project, the other workflows can use the text in the chat.
 
