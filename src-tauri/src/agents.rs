@@ -2600,7 +2600,9 @@ fn antigravity_command(step: &serde_json::Value) -> Option<&str> {
 /// Whether a command crosses the OS administrator/root boundary. Full capacity deliberately does
 /// not imply elevation: a matching, one-turn grant from an exact REQUEST is required separately.
 pub(crate) fn elevated_command(command: &str) -> bool {
-    shell_segments(command).into_iter().any(elevated_segment)
+    shell_segments(&without_inert_heredocs(command))
+        .into_iter()
+        .any(elevated_segment)
 }
 
 fn elevated_segment(segment: String) -> bool {
@@ -3124,7 +3126,7 @@ fn destructive_part(command: &str) -> Option<String> {
 /// such as `"format", "version"` isn't read as the `format` command. Anything uncertain is kept
 /// and scanned: a body with command substitution, an unknown reader, a missing end marker, or a
 /// command that also names a shell which could run the body.
-fn without_inert_heredocs(command: &str) -> String {
+pub(crate) fn without_inert_heredocs(command: &str) -> String {
     const READERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "cat", "tee", "git", "gh"];
     const SHELLS: &[&str] = &[
         "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "source", ".", "eval",
@@ -3237,9 +3239,23 @@ fn heredoc_start(line: &str, quote: &mut Option<char>) -> Option<(String, String
 }
 
 fn shell_segments(command: &str) -> Vec<String> {
+    split_shell_segments(command, false)
+}
+
+/// Splits a command into shell segments outside single/double quotes. When
+/// `split_pipes_and_bg` is true, single `|` and `&` (outside `>&` / `<&` redirections)
+/// also split segments so pipelines and `cmd1 & cmd2` chains check each stage.
+pub(crate) fn split_shell_segments(command: &str, split_pipes_and_bg: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote = None;
+    let mut prev_redirect = false;
+    let push_segment = |out: &mut Vec<String>, current: &mut String| {
+        if !current.trim().is_empty() {
+            out.push(current.trim().to_string());
+        }
+        current.clear();
+    };
     let mut chars = command.chars().peekable();
     while let Some(ch) = chars.next() {
         if let Some(q) = quote {
@@ -3251,32 +3267,46 @@ fn shell_segments(command: &str) -> Vec<String> {
                     current.push(next);
                 }
             }
+            prev_redirect = false;
             continue;
         }
         match ch {
             '\'' | '"' => {
                 quote = Some(ch);
                 current.push(ch);
+                prev_redirect = false;
             }
             ';' | '\n' => {
-                if !current.trim().is_empty() {
-                    out.push(current.trim().to_string());
+                push_segment(&mut out, &mut current);
+                prev_redirect = false;
+            }
+            '|' if split_pipes_and_bg => {
+                push_segment(&mut out, &mut current);
+                prev_redirect = false;
+            }
+            '&' if split_pipes_and_bg && !prev_redirect => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
                 }
-                current.clear();
+                push_segment(&mut out, &mut current);
+                prev_redirect = false;
             }
             '&' | '|' if chars.peek() == Some(&ch) => {
                 chars.next();
-                if !current.trim().is_empty() {
-                    out.push(current.trim().to_string());
-                }
-                current.clear();
+                push_segment(&mut out, &mut current);
+                prev_redirect = false;
             }
-            _ => current.push(ch),
+            '>' | '<' => {
+                current.push(ch);
+                prev_redirect = true;
+            }
+            _ => {
+                current.push(ch);
+                prev_redirect = false;
+            }
         }
     }
-    if !current.trim().is_empty() {
-        out.push(current.trim().to_string());
-    }
+    push_segment(&mut out, &mut current);
     out
 }
 
@@ -4489,9 +4519,12 @@ mod plan_tests {
             "bash -lc 'cargo test'",
             "winget search Widget",
             "systemctl --user restart widget",
+            "python3 - <<'E'\nsudo ls /\nE",
         ] {
             assert!(!elevated_command(command), "ordinary shell use should be allowed: {command}");
         }
+        assert!(elevated_command("bash <<'E'\nsudo ls /\nE"));
+        assert!(elevated_command("python3 - <<'E'\nprint(1)\nE\nsudo ls /"));
     }
 
     #[test]

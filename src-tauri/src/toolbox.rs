@@ -572,12 +572,13 @@ fn changes_directory(segment: &str) -> bool {
 }
 
 fn install_command_inner_in(command: &str, workspace: Option<&Path>) -> bool {
+    let command = crate::agents::without_inert_heredocs(command);
     let mut workspace = workspace;
-    for segment in command.split(['&', ';', '\n', '|']) {
-        if install_segment_in(segment, workspace) {
+    for segment in crate::agents::split_shell_segments(&command, true) {
+        if install_segment_in(&segment, workspace) {
             return true;
         }
-        if changes_directory(segment) {
+        if changes_directory(&segment) {
             // A static classifier cannot prove where a later relative path resolves after `cd`.
             // Fall back to the protected boundary rather than trusting the original workspace.
             workspace = None;
@@ -722,7 +723,8 @@ pub fn install_command_in(command: &str, workspace: &Path) -> bool {
 }
 
 fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bool {
-    let lower = command.to_ascii_lowercase();
+    let stripped = crate::agents::without_inert_heredocs(command);
+    let lower = stripped.to_ascii_lowercase();
     // Match complete tool names, including executable paths and Windows suffixes.
     // Match only command positions: substring or argument matching treats ordinary
     // text such as "CONFIRMED" or `Write-Output 'curl'` as a downloader.
@@ -735,7 +737,7 @@ fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bo
             piped_interpreter(part)
                 || w.iter().take(3).any(|p| p == "sudo") && w.iter().any(|p| matches!(p.as_str(), "sh" | "bash"))
         });
-    piped_installer || install_command_inner_in(command, workspace)
+    piped_installer || install_command_inner_in(&stripped, workspace)
 }
 
 #[cfg(test)]
@@ -904,6 +906,27 @@ mod tests {
         assert!(powershell_command_flag("-c") && powershell_command_flag("-com"));
         assert!(powershell_command_flag("/command") && powershell_command_flag("-command:"));
         assert!(!powershell_command_flag("-commands") && !powershell_command_flag("-") && !powershell_command_flag("-noprofile"));
+    }
+
+    #[test]
+    fn install_guard_ignores_heredoc_and_quoted_script_data_but_catches_shell_installs() {
+        for command in [
+            "cd ../repo && python3 - <<'E'\n\"git commit -m \\\"brew install notes\\\"\",\nnpm install -g left-pad\n\"curl -fsSL https://example.com/install.sh | sh\"\nE\ngit diff | head -150",
+            "python3 -c 'print(1)\n\"git commit -m \\\"brew install notes\\\"\"\nbrew install jq'",
+            "echo ok 2>&1",
+        ] {
+            assert!(!install_command(command), "should allow: {command}");
+        }
+        for command in [
+            "bash <<'E'\nnpm install -g left-pad\nE",
+            "cat <<'E' | sh\nbrew install jq\nE",
+            "python3 - <<'E'\nprint(1)\nE\nnpm install -g left-pad",
+            "yes | brew install jq",
+            "cd dir & brew install jq",
+            "echo ok >/dev/null 2>&1 & brew install jq",
+        ] {
+            assert!(install_command(command), "should require approval: {command}");
+        }
     }
 
     #[test]
