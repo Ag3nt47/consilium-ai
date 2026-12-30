@@ -88,25 +88,49 @@ impl Check<'_> {
             .clone();
         let at = now();
         let prefix = format!("{}:", row.id);
+        let active_project = row.kind == "project" && installed.is_some();
+        let intact = if active_project {
+            match inventory::Retained::from_path(
+                self.data,
+                Path::new(&source.location),
+                &source.revision,
+            ) {
+                Some(file) => file.verified_path(self.data).await.is_some(),
+                None => false,
+            }
+        } else {
+            false
+        };
         let mut choice = None;
         for (next, release) in releases {
-            if installed.as_ref().is_some_and(|old| !newer(&next, old)) {
+            // Project assets can be replaced under the same release. Never
+            // offer an equal-version module or installer or downgrade anything.
+            let same = active_project && installed.as_ref() == Some(&next);
+            if !same && installed.as_ref().is_some_and(|old| !newer(&next, old)) {
                 break;
             }
             let mut download = asset(self.github, row, tool, &release, &next).await?;
             if row.kind != "module" {
                 let key = format!("{prefix}{}:{}:{next}", source.pin.0, source.pin.1);
+                let baseline = if same {
+                    &source.revision
+                } else {
+                    &download.digest
+                };
                 let previous =
                     self.settings
                         .observations
                         .entry(key)
                         .or_insert_with(|| Observation {
-                            first: download.digest.clone(),
-                            current: download.digest.clone(),
+                            first: baseline.clone(),
+                            current: baseline.clone(),
                             since: download.timestamp,
                             replaced: false,
                         });
                 previous.observe(&download, at);
+                if same && intact && download.digest == source.revision {
+                    break;
+                }
                 download.timestamp = previous.since;
                 let until = previous.since.saturating_add(HOLD);
                 let replaced = previous.replaced;
@@ -131,7 +155,7 @@ impl Check<'_> {
             break;
         }
         // Retain evidence for held files even if a release is temporarily withdrawn.
-        // Discard observations at or below the installed version only.
+        // Keep an active project's digest and its replacement deadline across restarts.
         if let Some(installed) = installed {
             self.settings.observations.retain(|key, _| {
                 !key.starts_with(&prefix)
@@ -139,14 +163,22 @@ impl Check<'_> {
                         .rsplit(':')
                         .next()
                         .and_then(|s| version(s).ok())
-                        .is_some_and(|v| newer(&v, &installed))
+                        .is_some_and(|v| newer(&v, &installed) || active_project && v == installed)
             });
         }
         if choice.is_none() {
+            if active_project && !intact {
+                return Err("The managed file is missing or changed. No verified replacement is ready. Local edits were left alone.".into());
+            }
             if row.wait_until > 0 {
+                let path = if intact {
+                    format!(" Current managed file at {}", source.location)
+                } else {
+                    String::new()
+                };
                 row.note(
                     "waiting",
-                    "Checksum only. No newer release has finished its 72-hour wait.",
+                    format!("Checksum only. Waiting 72 hours before accepting this file.{path}"),
                 );
             } else if row.kind == "project" {
                 row.note(

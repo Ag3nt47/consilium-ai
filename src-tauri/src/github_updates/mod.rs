@@ -335,14 +335,23 @@ impl Check<'_> {
                 return Ok(());
             }
             Gate::Handled => {
-                let path = self
+                if let Some(file) = self
                     .settings
                     .retained
                     .get(&row.id)
-                    .map(|file| format!(" File saved at {}", file.path(self.data).display()))
-                    .unwrap_or_default();
-                row.note("pending",format!("Installer already offered for this version. Finish setup and check again.{path}"));
-                return Ok(());
+                    .filter(|f| f.matches_offer(&key, &download))
+                {
+                    if let Some(path) = file.verified_path(self.data).await {
+                        row.note("pending", format!(
+                            "Installer already offered for this version. Finish setup and check again. File saved at {}",
+                            path.display()
+                        ));
+                        return Ok(());
+                    }
+                }
+                // The process may have stopped after consuming approval but
+                // before opening setup. Only a new review can launch it again.
+                self.settings.handled.remove(&row.id);
             }
             _ => {}
         }
@@ -443,8 +452,10 @@ impl Check<'_> {
             }
             Local::Tool(tool) => {
                 let expected = tool.clone();
-                let retained = inventory::Retained::from_path(self.data, &path, &download.digest)
-                    .ok_or(STALE)?;
+                let mut retained =
+                    inventory::Retained::from_path(self.data, &path, &download.digest)
+                        .ok_or(STALE)?;
+                retained.offer.clone_from(&key);
                 // Persist consumption before invoking a potentially long-lived OS installer.
                 self.settings.handled.insert(row.id.clone(), key);
                 self.settings.save(self.data)?;
@@ -564,8 +575,28 @@ fn begin(
     Ok((guard, lock, Settings::load(data)?))
 }
 
-fn schedule(data: &Path, manual: bool) -> Result<View, String> {
-    let (guard, lock, mut settings) = begin(data)?;
+fn report_error(mut view: View, why: String) {
+    let mut row = Row {
+        id: "status".into(),
+        name: "GitHub updates".into(),
+        kind: "tool".into(),
+        ..Default::default()
+    };
+    row.note("error", why);
+    view.items.retain(|r| r.id != row.id);
+    view.items.push(row);
+    remember(view);
+}
+
+async fn schedule(data: &Path, manual: bool) -> Result<View, String> {
+    let (guard, lock, mut settings) = if manual {
+        begin(data)?
+    } else {
+        // Opening Settings can be scanning the local inventory at startup.
+        // Queue behind that read and recheck the saved preference under lock.
+        let guard = BUSY.lock().await;
+        (guard, inventory::lock(data)?, Settings::load(data)?)
+    };
     if settings.paused && !manual {
         return Ok(View::default());
     }
@@ -575,17 +606,7 @@ fn schedule(data: &Path, manual: bool) -> Result<View, String> {
     tauri::async_runtime::spawn(async move {
         let (_guard, _lock) = (guard, lock);
         if let Err(why) = refresh(&dir, &mut settings).await {
-            let mut view = last().unwrap_or_else(|| render(&settings, &[]));
-            let mut row = Row {
-                id: "status".into(),
-                name: "GitHub updates".into(),
-                kind: "tool".into(),
-                ..Default::default()
-            };
-            row.note("error", why);
-            view.items.retain(|r| r.id != row.id);
-            view.items.push(row);
-            remember(view);
+            report_error(last().unwrap_or_else(|| render(&settings, &[])), why);
         }
     });
     Ok(view)
@@ -594,8 +615,15 @@ fn schedule(data: &Path, manual: bool) -> Result<View, String> {
 pub fn start(engine: Arc<Engine>) {
     tauri::async_runtime::spawn(async move {
         loop {
-            let _ = schedule(&engine.data, false);
-            tokio::time::sleep(EVERY).await;
+            let delay = match schedule(&engine.data, false).await {
+                Ok(_) => EVERY,
+                Err(why) => {
+                    // A second process can temporarily own the profile lock.
+                    report_error(last().unwrap_or_default(), why);
+                    Duration::from_secs(60)
+                }
+            };
+            tokio::time::sleep(delay).await;
         }
     });
 }
@@ -640,7 +668,7 @@ pub async fn github_updates_check(
     state: tauri::State<'_, AppState>,
 ) -> Result<View, String> {
     from_main(window.label())?;
-    schedule(&state.engine.data, true)
+    schedule(&state.engine.data, true).await
 }
 
 #[tauri::command]
@@ -683,7 +711,7 @@ pub async fn github_updates_link(
             return Ok(render(&settings, &entries));
         }
     }
-    schedule(data, false)
+    schedule(data, false).await
 }
 
 #[tauri::command]

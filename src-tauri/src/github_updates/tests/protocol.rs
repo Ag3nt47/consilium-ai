@@ -119,6 +119,102 @@ async fn newer_files_on_hold_do_not_starve_an_eligible_stable_release() {
 }
 
 #[tokio::test]
+async fn installed_file_replacements_wait_across_restarts_and_local_edits_survive() {
+    let data = temp("installed-replacement");
+    let data = &data.0;
+    let _lock = inventory::lock(data).unwrap();
+    let start = now();
+    let mut settings = Settings::default();
+    settings
+        .links
+        .insert("project:test".into(), source("guide.zip"));
+    let scan = |text: &str, fetch: bool| {
+        let mut replies = vec![
+            repo(20),
+            json!([release("v1.0.0", "2024-01-01T00:00:00Z", text)]).to_string(),
+        ];
+        if fetch {
+            replies.extend([text.to_owned(), repo(20)]);
+        }
+        fixture(replies)
+    };
+    let mut entry = project(&settings.links["project:test"]);
+    let github = scan("original", true).await;
+    Check {
+        data,
+        github: &github,
+        settings: &mut settings,
+    }
+    .one(&mut entry, None)
+    .await
+    .unwrap();
+    let original = settings.links["project:test"].location.clone();
+    // Even a profile predating observations has the original file's digest.
+    settings.observations.clear();
+    settings.save(data).unwrap();
+    let mut until = None;
+    for _ in 0..2 {
+        let mut settings = Settings::load(data).unwrap();
+        let mut entry = project(&settings.links["project:test"]);
+        let github = scan("swapped", false).await;
+        Check {
+            data,
+            github: &github,
+            settings: &mut settings,
+        }
+        .one(&mut entry, None)
+        .await
+        .unwrap();
+        assert_eq!(entry.row.state, "waiting");
+        assert!(entry.row.replaced && entry.row.wait_until >= start + remote::HOLD);
+        assert_eq!(
+            *until.get_or_insert(entry.row.wait_until),
+            entry.row.wait_until
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        settings.save(data).unwrap();
+    }
+    // Simulate expiration without waiting three days.
+    let mut saved = serde_json::to_value(Settings::load(data).unwrap()).unwrap();
+    saved["observations"]["project:test:10:20:1.0.0"]["since"] = json!(start - remote::HOLD);
+    let mut settings: Settings = serde_json::from_value(saved).unwrap();
+    let mut entry = project(&settings.links["project:test"]);
+    let github = scan("swapped", true).await;
+    Check {
+        data,
+        github: &github,
+        settings: &mut settings,
+    }
+    .one(&mut entry, None)
+    .await
+    .unwrap();
+    let installed = settings.links["project:test"].location.clone();
+    assert_eq!(fs::read(&installed).unwrap(), b"swapped");
+    assert_eq!(fs::read(&original).unwrap(), b"original");
+    for (edited, state) in [(false, "current"), (true, "updated")] {
+        if edited {
+            fs::write(&installed, b"edited").unwrap();
+        }
+        let mut entry = project(&settings.links["project:test"]);
+        let github = scan("swapped", edited).await;
+        Check {
+            data,
+            github: &github,
+            settings: &mut settings,
+        }
+        .one(&mut entry, None)
+        .await
+        .unwrap();
+        assert_eq!(entry.row.state, state);
+    }
+    assert_eq!(fs::read(&installed).unwrap(), b"edited");
+    assert_eq!(
+        fs::read(&settings.links["project:test"].location).unwrap(),
+        b"swapped"
+    );
+}
+
+#[tokio::test]
 async fn changed_checksum_restarts_hold_even_for_a_backdated_file_and_survives_restart() {
     let data = temp("release-swap");
     let data = &data.0;
@@ -245,6 +341,44 @@ async fn unsigned_archive_is_parked_and_checked_again_on_approval() {
     let token = &shown.row.token;
     let parked = inventory::root(data).join(format!("review-{token}"));
     assert_eq!(fs::read(&parked).unwrap(), b"good");
+    // Consumption without a matching retained file must ask again, never
+    // launch an installer or display the previous version's location.
+    let stage = Stage::new(data, name).unwrap();
+    let file = stage.file.as_ref().unwrap();
+    fs::write(file, b"good").unwrap();
+    let mut retained =
+        inventory::Retained::from_path(data, file, &format!("sha256:{}", hash("good"))).unwrap();
+    for (offer, state) in [
+        ("old", "review"),
+        (token.as_str(), "pending"),
+        (token.as_str(), "review"),
+    ] {
+        retained.offer = offer.into();
+        settings
+            .retained
+            .insert(shown.row.id.clone(), retained.clone());
+        settings.handled.insert(shown.row.id.clone(), token.clone());
+        settings.save(data).unwrap();
+        settings = Settings::load(data).unwrap();
+        let github = fixture(vec![repo.clone(), metadata.clone()]).await;
+        let mut refreshed = entry();
+        Check {
+            data,
+            settings: &mut settings,
+            github: &github,
+        }
+        .one(&mut refreshed, None)
+        .await
+        .unwrap();
+        assert_eq!(refreshed.row.state, state);
+        if state == "pending" {
+            assert!(refreshed.row.message.contains(&file.display().to_string()));
+            fs::write(file, b"evil").unwrap();
+        } else {
+            assert!(!settings.handled.contains_key(&shown.row.id));
+            assert_eq!(&refreshed.row.token, token);
+        }
+    }
     fs::write(&parked, b"evil").unwrap();
     let github = fixture(vec![repo, metadata]).await;
     let error = Check {

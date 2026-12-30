@@ -505,10 +505,13 @@ impl Release {
     pub fn asset(&self, repo: &str, name: &str, module: bool) -> Result<Download, String> {
         let mut matches = self.assets.iter().filter(|a| a.name == name);
         let asset = matches.next().ok_or("No matching release file.")?;
-        let url = format!(
-            "https://github.com/{repo}/releases/download/{}/{name}",
-            self.tag_name
-        );
+        // GitHub canonicalizes owner and repository casing. Tags and filenames
+        // are still exact, as are the scheme, host and download route.
+        let suffix = format!("/releases/download/{}/{name}", self.tag_name);
+        let publisher = asset
+            .browser_download_url
+            .strip_prefix("https://github.com/")
+            .and_then(|path| path.strip_suffix(&suffix));
         let limit = if module { 128 * 1024 } else { MAX_BYTES };
         if !component(name)
             || !component(&self.tag_name)
@@ -516,7 +519,7 @@ impl Release {
             || asset.state != "uploaded"
             || asset.size == 0
             || asset.size > limit
-            || asset.browser_download_url != url
+            || !publisher.is_some_and(|slug| slug.eq_ignore_ascii_case(repo))
         {
             return Err("Unexpected repository, version, size or release file.".into());
         }
@@ -535,7 +538,7 @@ impl Release {
         };
         Ok(Download {
             name: name.into(),
-            url,
+            url: asset.browser_download_url.clone(),
             digest,
             timestamp: stamp(&self.published_at)?.max(stamp(&asset.updated_at)?),
             limit: asset.size,
@@ -618,6 +621,20 @@ mod tests {
             }],
         };
         assert!(r.asset("a/c", "app.zip", false).is_err());
+        assert_eq!(
+            r.asset("A/B", "app.zip", false).unwrap().url,
+            r.assets[0].browser_download_url
+        );
+        let original = r.assets[0].browser_download_url.clone();
+        for invalid in [
+            original.replace("v1.0.1", "V1.0.1"),
+            original.replace("app.zip", "App.zip"),
+            original.replace("github.com/", "github.com.example/"),
+        ] {
+            r.assets[0].browser_download_url = invalid;
+            assert!(r.asset("a/b", "app.zip", false).is_err());
+        }
+        r.assets[0].browser_download_url = original;
         assert_eq!(
             r.asset("a/b", "app.zip", false).unwrap().timestamp,
             stamp("2026-01-03T00:00:00Z").unwrap()

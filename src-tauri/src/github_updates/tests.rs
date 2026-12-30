@@ -137,6 +137,32 @@ fn settings_are_profile_scoped_locked_and_survive_restart() {
 }
 
 #[tokio::test]
+async fn startup_waits_for_inventory_and_honours_pause_after_contention() {
+    let data = temp("startup-check");
+    let data = &data.0;
+    let guard = BUSY.lock().await;
+    let profile = inventory::lock(data).unwrap();
+    let request = schedule(data, false);
+    tokio::pin!(request);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut request)
+            .await
+            .is_err()
+    );
+    Settings {
+        paused: true,
+        ..Default::default()
+    }
+    .save(data)
+    .unwrap();
+    drop(profile);
+    drop(guard);
+    let view = request.await.unwrap();
+    assert!(!view.checking && !view.enabled);
+    assert!(inventory::lock(data).is_ok());
+}
+
+#[tokio::test]
 async fn pruning_is_limited_to_unchanged_managed_files() {
     let data = temp("release-retention");
     let data = &data.0;

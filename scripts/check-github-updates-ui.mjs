@@ -55,7 +55,8 @@ try {
         wait_version: "v2.0.0", wait_until: 1900000000, replaced: true },
     ] };
   });
-  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
+  // A fresh Vite cache can take over 30 seconds on a busy build host.
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`, { timeout: 90_000 });
   const row = (name) => page.getByRole("article", { name, exact: true });
   const click = (item, name) => row(item).getByRole("button", { name, exact: true }).click();
   await row("Delayed").getByText(/72-hour wait restarted/).waitFor();

@@ -21,6 +21,8 @@ The check considers stable versions among the 30 most recent releases. If the ne
 
 Unsigned installers and installers that may need administrator access wait for your review. Current catalogue adapters require review. Windows or macOS can still ask for permission. Opening an installer, disk image or archive does not establish that setup completed. Finish it and run **Check now** to confirm the detected version. REA uses npm with install scripts disabled and may resolve dependencies. AnonRouter installs a local wheel without fetching dependencies.
 
+If setup was interrupted and the reviewed file is missing or changed, the next check asks for a fresh review. For a managed project download, Consilium can recover a missing or edited file into a new folder. It leaves local edits in place and applies the same 72-hour wait to a replacement under the existing version.
+
 For REA, Consilium compares the npm registry's workflow, repository, owner, commit and package digest with the pinned GitHub project and its release. That comparison still requires installer review. For ZIP files and AppImages, **Show download** opens the containing folder. Driver installation remains a separate manual step.
 
 A skip applies only to the reviewed revision. Approval is bound to the installed item, proposed revision, source and contents. If any changes, check again. A failed download or failed verification leaves the installed item alone. If the repository moves or the publisher changes, verify the new source independently before linking again. No update source is inferred from a chat message, a project remote or a skill description.

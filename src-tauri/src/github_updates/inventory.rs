@@ -41,6 +41,8 @@ pub(super) struct Retained {
     folder: [u8; 16],
     name: String,
     digest: String,
+    #[serde(default)]
+    pub offer: String,
 }
 impl Retained {
     pub fn from_path(data: &Path, path: &Path, digest: &str) -> Option<Self> {
@@ -56,6 +58,7 @@ impl Retained {
             folder,
             name: name.into(),
             digest: digest.into(),
+            offer: String::new(),
         };
         (file.path(data) == path).then_some(file)
     }
@@ -64,23 +67,33 @@ impl Retained {
             .join(uuid::Uuid::from_bytes(self.folder).to_string())
             .join(&self.name)
     }
-    pub async fn prune(self, data: &Path) {
+    pub fn matches_offer(&self, key: &str, download: &remote::Download) -> bool {
+        self.offer == key && self.digest == download.digest && self.name == download.name
+    }
+    pub async fn verified_path(&self, data: &Path) -> Option<PathBuf> {
         if !remote::component(&self.name) || !self.digest.starts_with("sha256:") {
-            return;
+            return None;
         }
         let path = self.path(data);
-        let Some(dir) = path.parent() else { return };
-        if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-            return;
+        if !fs::symlink_metadata(path.parent()?).is_ok_and(|m| m.is_dir()) {
+            return None;
         }
         let file = remote::Download {
-            name: self.name,
+            name: self.name.clone(),
             url: String::new(),
-            digest: self.digest,
+            digest: self.digest.clone(),
             timestamp: 0,
             limit: remote::MAX_BYTES,
         };
-        if file.verify(&path).await.is_ok() && fs::remove_file(&path).is_ok() {
+        file.verify(&path).await.ok()?;
+        Some(path)
+    }
+    pub async fn prune(self, data: &Path) {
+        let Some(path) = self.verified_path(data).await else {
+            return;
+        };
+        let Some(dir) = path.parent() else { return };
+        if fs::remove_file(&path).is_ok() {
             let _ = fs::remove_dir(dir);
         }
     }
