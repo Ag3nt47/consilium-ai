@@ -831,7 +831,7 @@ fn entries(known: &[Known], host: &Host, ask: Ask) -> Vec<Entry> {
 const GUIDANCE_HEAD: &str = "\n\nApps on this computer you can drive:";
 const GUIDANCE_RULE: &str = "\nTo drive one, even with tools of your own: write the script to a file in the project folder, show it, \
 say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person \
-approves it like any command. A box stops after 10 minutes. An app not listed is not installed.";
+approves it like any command. A box stops after 60 minutes. An app not listed is not installed.";
 const GUIDANCE_POWERSHELL: &str = " In PowerShell, put `& ` before a quoted program path.";
 
 /// `text` cut to `max` characters at a word, with a mark that it was cut.

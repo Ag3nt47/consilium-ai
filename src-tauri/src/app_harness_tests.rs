@@ -528,7 +528,7 @@ fn the_ais_are_told_each_found_app_its_command_form_and_the_rule() {
         "run the form in a command box with real paths for the {placeholders}",
         "the person approves it like any command",
         "even with tools of your own",
-        "A box stops after 10 minutes.",
+        "A box stops after 60 minutes.",
         "An app not listed is not installed.",
     ] {
         assert!(GUIDANCE_RULE.contains(part), "{part}");

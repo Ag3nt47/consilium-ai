@@ -192,6 +192,14 @@ fn is_runbook(path: &Path) -> bool {
 
 static INDEXED: crate::file_cache::FileCache<(String, Vec<String>)> = crate::file_cache::FileCache::new();
 
+pub(crate) fn bundled_runbook(name: &str) -> bool {
+    BUILT_IN.iter().any(|(file, _)| file.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn forget_runbook(path: &Path) {
+    INDEXED.forget(path);
+}
+
 /// The runbooks in `dir` (`*.md`, by name), each with its summary: the first line of text that
 /// isn't a heading, or the first heading when there is none.
 pub fn index(dir: &Path) -> Vec<Skill> {

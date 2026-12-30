@@ -52,7 +52,6 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
   const catalogItem = app ? appHarness(app) : cards.find((card) => card.id === catalogId);
   const blocker = !conversation ? "Open a conversation before running a harness."
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
-    : busy ? "Wait for the current turn to finish before running a harness."
     : !agents.length && selected?.kind === "builtin" ? "Add a local model to the Council or turn one on in this chat."
     : !agents.length ? "No Council AI is ready. Check sign-in, usage and the power switches in this chat."
     : selected ? harnessBlocker(selected, runner, workspace, adapters) : "";
@@ -264,7 +263,8 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </label>
             {blocker ? <small role="status">{blocker}</small> :
               <small>{!workspace || runner?.access === "chat" ? "Chat only. Include any relevant code in the task." :
-                "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.</small>}
+                "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.{busy && runner &&
+                ` The Council keeps working. If ${runner.name} is writing an answer, the run starts right after it.`}</small>}
             <div className="harness-row">
               <small>{runner && `Assigned to ${runner.name}`}</small>
               <button type="button" className="btn primary" disabled={pending || !runner || !task.trim() || !!blocker}

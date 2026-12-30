@@ -40,7 +40,7 @@ jobs:
       id: ${{ steps.v.outputs.id }}
       preview: ${{ steps.v.outputs.preview }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - name: Verify cross-OS feature parity
@@ -117,20 +117,21 @@ jobs:
     # If GitHub cannot allocate Intel hardware, a rerun uses the Apple Silicon pool.
     runs-on: ${{ matrix.platform == 'macos-26-intel' && github.run_attempt > 1 && 'macos-26' || matrix.platform }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           # Full history: build.rs stamps the build number from `git rev-list --count HEAD`, and a
           # shallow clone made every release "#1", so linked computers could never match it.
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           key: ${{ hashFiles('.cargo/config.toml') }}
@@ -149,7 +150,7 @@ jobs:
         run: |
           read -r -a build_args <<< "$TAURI_ARGS"
           npm run app:build -- "${build_args[@]}"
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         if: needs.prepare.outputs.id != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -415,7 +416,7 @@ jobs:
           DESKTOP
           FEDORA
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.prepare.outputs.preview == 'true'
         with:
           name: Consilium-preview-${{ matrix.platform }}-${{ github.run_attempt }}

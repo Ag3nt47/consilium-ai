@@ -252,9 +252,9 @@ test("a server is the person's choice, and a call runs unasked only where every 
   assert.match(rust, /engine\.send_command_result\(conversation, &text, vec!\[event\.sender\.clone\(\)\], &event\.id\)/);
   // CLI members receive only shared Council skills. Neither branch runs for reviews or mirrors.
   assert.match(engine, /if !reviewing && !crate::peer_sync::is_mirror\(conv\) \{\n\s+system\.push_str\(crate::mcp::view_guidance[^\n]+\n\s+system\.push_str\(&match focus[^\n]+\n\s+_ if !agents::is_api\(agents::effective_kind\(agent\)\) => crate::mcp::shared_guidance/);
-  // The call's time limit is the command box's.
+  // A tool call keeps its own ten minutes; command boxes, which run builds, get an hour.
   assert.match(rust, /call: Duration::from_secs\(600\),/);
-  assert.match(read("src-tauri/src/runcmd.rs"), /^const TIMEOUT: Duration = Duration::from_secs\(600\);$/m);
+  assert.match(read("src-tauri/src/runcmd.rs"), /^const TIMEOUT: Duration = Duration::from_secs\(3600\);$/m);
 });
 
 test("the documentation quotes the limits and the words the code uses", () => {

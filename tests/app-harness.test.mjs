@@ -166,8 +166,8 @@ test("the AIs are told about apps only through the kept look, after the command 
   assert.doesNotMatch(rust, /Command::new|std::process|tokio::process|runcmd::/);
   assert.match(rust, /known\.source == Source::BuiltIn && !known\.adapter\.version\.args\.is_empty\(\)/);
   // The rule names the command box time limit, so it has to stay the real one.
-  assert.match(rust, /A box stops after 10 minutes\./);
-  assert.match(read("src-tauri/src/runcmd.rs"), /^const TIMEOUT: Duration = Duration::from_secs\(600\);$/m);
+  assert.match(rust, /A box stops after 60 minutes\./);
+  assert.match(read("src-tauri/src/runcmd.rs"), /^const TIMEOUT: Duration = Duration::from_secs\(3600\);$/m);
 });
 
 test("the built-in adapter files and the documentation say the same", () => {
