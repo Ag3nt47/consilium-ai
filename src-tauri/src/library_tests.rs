@@ -211,6 +211,21 @@ fn every_folder_linked_computers_may_search_is_listed_and_has_a_name_of_its_own(
     assert_eq!(sources(engine, Some(&conversations[1])).len(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_folder_is_not_followed_even_where_git_still_names_what_was_there() {
+    let (data, away) = (temp("library-links"), temp("library-links-away"));
+    write(&away.0, "x.md", "tulip from elsewhere");
+    write(&data.0, "notes/x.md", "crocus");
+    crate::restore::git(&data.0, &["init", "-q"]).unwrap();
+    crate::restore::git(&data.0, &["add", "."]).unwrap();
+    std::fs::remove_dir_all(data.0.join("notes")).unwrap();
+    std::os::unix::fs::symlink(&away.0, data.0.join("notes")).unwrap();
+    std::os::unix::fs::symlink(away.0.join("x.md"), data.0.join("y.md")).unwrap();
+    assert!(Folder::read(&data.0, None).unwrap().find(&Question::of("tulip"), 9).is_empty());
+    assert_eq!(read(&data.0, "notes/x.md"), None);
+}
+
 /// How long a search and the passages for an answer take on a project of real size.
 /// `LIBRARY_ROOT=/path cargo test --release --lib the_cost_on_a_real -- --ignored --nocapture`
 #[tokio::test]

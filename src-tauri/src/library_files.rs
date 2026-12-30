@@ -640,21 +640,6 @@ mod tests {
         assert_eq!(shown.lines().nth(5), Some("after"), "the lines are still where they were");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_link_out_of_the_folder_is_not_followed_even_where_git_still_names_what_was_there() {
-        let (data, away) = (temp("library-links"), temp("library-links-away"));
-        write(&away.0, "x.md", "tulip from elsewhere");
-        write(&data.0, "notes/x.md", "crocus");
-        crate::restore::git(&data.0, &["init", "-q"]).unwrap();
-        crate::restore::git(&data.0, &["add", "."]).unwrap();
-        std::fs::remove_dir_all(data.0.join("notes")).unwrap();
-        std::os::unix::fs::symlink(&away.0, data.0.join("notes")).unwrap();
-        std::os::unix::fs::symlink(away.0.join("x.md"), data.0.join("y.md")).unwrap();
-        assert!(best(&Folder::read(&data.0, None).unwrap(), "tulip").is_empty());
-        assert_eq!(read(&data.0, "notes/x.md"), None);
-    }
-
     #[test]
     fn only_what_changed_is_read_again() {
         let data = temp("library-again");
