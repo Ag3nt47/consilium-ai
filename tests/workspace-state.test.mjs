@@ -163,6 +163,24 @@ test("a shared copy replaces the pane waiting for it, but not one showing a file
   assert.deepEqual(openLinkedCopy(shown, copy, "peer:Mac").panes.map((pane) => pane.path), ["handoff/README.md", copy]);
 });
 
+test("opening a waiting file here keeps it when a shared copy arrives before the first read", () => {
+  const path = "handoff/README.md";
+  const copy = `@linked/transfer-1/${path}`;
+  const waiting = applyWorkspaceEvents(emptyWorkspaceLayout(), [linkedOpen(1, path)]);
+  const claimed = openWorkspacePane(waiting, path, "human");
+  assert.equal(linkedPaneMissingNotice(claimed.panes[0], WINDOWS_MISSING), null);
+  const updated = applyWorkspaceEvents(claimed, [linkedOpen(2, path)]);
+  assert.deepEqual(openLinkedCopy(updated, copy, "peer:Mac").panes.map((pane) => pane.path), [path, copy]);
+});
+
+test("a human message from another computer leaves the waiting pane available for replacement", () => {
+  const path = "handoff/README.md";
+  const copy = `@linked/transfer-1/${path}`;
+  const waiting = applyWorkspaceEvents(emptyWorkspaceLayout(), [linkedOpen(1, path)]);
+  const remote = applyWorkspaceEvents(waiting, [{ ...linkedOpen(2, path), sender: "human" }]);
+  assert.deepEqual(openLinkedCopy(remote, copy, "peer:Mac").panes.map((pane) => pane.path), [copy]);
+});
+
 /** A layout as versions before the linked mark saved it, after a message named the file. */
 function savedBeforeUpgrade(path, sender = "gpt") {
   const values = new Map();
