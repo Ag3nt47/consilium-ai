@@ -1,4 +1,4 @@
-import type { AgentInfo, api } from "./api";
+import type { AgentInfo } from "./api";
 import type { HarnessAdapter } from "./app-harness.mjs";
 
 export const HARNESS_KEY = "consilium.council-harnesses.v1";
@@ -36,28 +36,6 @@ export function withBuiltIns(saved: Harness[]): Harness[] {
 
 export function pilotsFor(harness: Harness, agents: AgentInfo[]): AgentInfo[] {
   return harness.kind === "builtin" ? agents.filter((a) => a.local_model) : agents;
-}
-
-/** Called only by the explicit local Run action. The new chat keeps its own project and
- * switches. The native harness command rechecks the pilot and ownership at dispatch. */
-export async function runInNewLocalChat(
-  service: Pick<typeof api, "getCouncil" | "create" | "switchedOff" | "runCouncilHarness">,
-  source: string, agent: string, prompt: string, defaultProject: string | null, stillOpen: () => boolean,
-): Promise<string> {
-  if ((await service.getCouncil()).default_workspace !== defaultProject) {
-    throw new Error("The default project changed. Check the project in Settings before starting.");
-  }
-  if (!stillOpen()) throw new Error("The conversation changed before the harness could start.");
-  const chat = await service.create();
-  if (!chat.id || chat.id === source || chat.mirrored_at != null || chat.workspace != null) {
-    throw new Error("Couldn’t confirm a new local conversation.");
-  }
-  if ((await service.switchedOff(chat.id)).includes(agent)) {
-    throw new Error("The selected pilot is switched off in the new chat.");
-  }
-  if (!stillOpen()) throw new Error("The conversation changed before the harness could start.");
-  await service.runCouncilHarness(chat.id, agent, prompt);
-  return chat.id;
 }
 
 export function presetHarness(preset: Preset): Harness {

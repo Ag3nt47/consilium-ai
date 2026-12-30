@@ -13,14 +13,13 @@ interface Props {
   initial: string;
   back?: () => void;
   conversation: string | null;
-  newLocalChat: boolean;
   workspace: string | null;
   busy: boolean;
   launch: (agent: string, prompt: string) => Promise<void>;
   close: () => void;
 }
 
-export default function CouncilHarnesses({ pilots, save, initial, back, conversation, newLocalChat, workspace, busy, launch, close, versionMark, switchBladeUpdates }: Props) {
+export default function CouncilHarnesses({ pilots, save, initial, back, conversation, workspace, busy, launch, close, versionMark, switchBladeUpdates }: Props) {
   const { saved } = pilots;
   const dialog = useRef<HTMLDialogElement>(null);
   const openedIn = useRef(conversation);
@@ -55,7 +54,6 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
     : !agents.length && selected?.kind === "builtin" ? "Add a local model to the Council or turn one on in this chat."
     : !agents.length ? "No Council AI is ready. Check sign-in, usage and the power switches in this chat."
-    : newLocalChat && selected?.kind === "app" && !workspace ? "Open a local chat and choose a project folder before running this app."
     : selected ? harnessBlocker(selected, runner, workspace, adapters) : "";
 
   useLayoutEffect(() => {
@@ -254,7 +252,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </details> : selected.kind === "app" ? <div className="harness-row">
               <small>App harness</small>{refresh}
             </div> : selected.kind === "reference" ? <p>
-              Run the {selected.name} Red Team AI workflow with your chosen pilot within the destination chat’s permissions.
+              Run the {selected.name} Red Team AI workflow with your chosen pilot within this chat’s permissions.
             </p> : preset && <p>{preset.description}</p>}
             <PilotPicker agents={agents} name={selected.name} disabled={pending} value={selected.agent}
               choose={(agent) => { pilots.assign(selected, agent); setError(""); }} />
@@ -263,21 +261,14 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
                 placeholder={selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}
                 onChange={(e) => { setDrafts({ ...drafts, [active]: e.target.value }); setError(""); }} />
             </label>
-            {newLocalChat && <small>
-              Another computer owns this chat. Run starts a new local chat with just the harness instructions and your task.
-              {" "}No messages, files or chat permissions are copied. Normal sync settings apply.
-              {" "}{runner?.access === "chat" ? "The pilot has chat access only." : workspace
-                ? `The pilot keeps its existing access to the default project “${workspace}”.`
-                : "The new chat has its own working folder."}
-            </small>}
-            {blocker ? <small role="status">{blocker}</small> : !newLocalChat &&
+            {blocker ? <small role="status">{blocker}</small> :
               <small>{!workspace || runner?.access === "chat" ? "Chat only. Include any relevant code in the task." :
                 "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.{busy && runner &&
                 ` The Council keeps working. If ${runner.name} is writing an answer, the run starts right after it.`}</small>}
             <div className="harness-row">
               <small>{runner && `Assigned to ${runner.name}`}</small>
               <button type="button" className="btn primary" disabled={pending || !runner || !task.trim() || !!blocker}
-                onClick={() => void run()}>{pending ? "Starting…" : newLocalChat ? "Run in new local chat" : "Run harness"}</button>
+                onClick={() => void run()}>{pending ? "Starting…" : "Run harness"}</button>
             </div>
           </>}
         </>}

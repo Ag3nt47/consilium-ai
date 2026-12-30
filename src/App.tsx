@@ -85,7 +85,7 @@ import { CouncilSection } from "./CouncilSection";
 import { BlueTeamContents } from "./BlueTeamContents";
 import { TransferMark, type TransferState } from "./TransferMark";
 import { bluePilots, blueReady } from "./blue-team.mjs";
-import { HARNESS_KEY, assignPilot, pilotsFor, readHarnesses, runInNewLocalChat, withBuiltIns, type Harness } from "./council-harnesses";
+import { HARNESS_KEY, assignPilot, pilotsFor, readHarnesses, withBuiltIns, type Harness } from "./council-harnesses";
 import { HarnessIcon } from "./HarnessIcon";
 import { PILOT_ACTION, PilotOptions, pilotLabel } from "./PilotPicker";
 import "./council-harnesses.css";
@@ -4320,7 +4320,6 @@ export default function App() {
   }, [showUsage, current, loadTokenUsage]);
 
   const meta = conversations.find((c) => c.id === current);
-  const newLocalHarnessChat = meta?.mirrored_at != null;
   const projectWorkspace = useProjectWorkspace(current, events);
   const chosenRoot = meta?.workspace ?? council?.default_workspace ?? null;
   const [chatFolder, setChatFolder] = useState<{ id: string; path: string } | null>(null);
@@ -4805,26 +4804,6 @@ export default function App() {
 
   async function launchHarness(agent: string, prompt: string) {
     if (!current || current !== currentRef.current) throw new Error("Open a conversation first.");
-    if (newLocalHarnessChat) {
-      const target = await runInNewLocalChat(api, current, agent, prompt, council?.default_workspace ?? null,
-        () => currentRef.current === current);
-      // The run was accepted. A list refresh failure must never invite a duplicate submission.
-      // Let the dialog close before checking for drafts, attachments and unsaved project edits.
-      window.requestAnimationFrame(() => {
-        void refreshList().catch(() => null).then((list) => {
-          const chat = list?.find((item) => item.id === target);
-          if (chat && currentRef.current === current && mayInterrupt(heldWork.current())) {
-            setCurrent(target);
-            return;
-          }
-          const note = chat ? `Harness started in “${chat.title}”. Open it from Conversations to see results.`
-            : "Harness started in a new local chat. Check Conversations for results.";
-          setToast(note);
-          window.setTimeout(() => setToast((shown) => shown === note ? null : shown), 6500);
-        });
-      });
-      return;
-    }
     ownSendRef.current = true;
     try {
       const message = await api.runCouncilHarness(current, agent, prompt);
@@ -6208,7 +6187,7 @@ export default function App() {
   // can still answer, so a working AI below a run of exhausted ones is never scrolled out of view.
   const councilListRef = useRef<HTMLDivElement | null>(null);
   const readyInChat = (a: AgentInfo) => a.available && !isExhausted(a) && !isLocalOffline(a) && !offHere.includes(a.id);
-  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && (newLocalHarnessChat || !offHere.includes(a.id)) && (a.available || isLocalOffline(a));
+  const harnessPilotReady = (a: AgentInfo) => !isExhausted(a) && !offHere.includes(a.id) && (a.available || isLocalOffline(a));
   const harnessAgents = councilList.ordered.filter(harnessPilotReady);
   const pilots = {
     agents: harnessAgents, saved: harnesses, error: harnessSaveError,
@@ -7428,8 +7407,7 @@ export default function App() {
         <Suspense fallback={null}>
           <CouncilHarnesses pilots={pilots} save={saveHarnesses}
             versionMark={switchBladeMark} switchBladeUpdates={switchBladeUpdates}
-            initial={harnessPanel ?? ""} conversation={current} newLocalChat={newLocalHarnessChat}
-            workspace={newLocalHarnessChat ? council?.default_workspace ?? null : projectWorkspaceRoot} busy={busy}
+            initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
             launch={launchHarness}
             back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
             close={addPanel === "harness" ? closeAddPanel : () => setHarnessPanel(null)} />
