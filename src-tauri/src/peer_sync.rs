@@ -3725,6 +3725,10 @@ impl Sync {
             if self.take_control_once(packet)? { crate::peer_processes::take_response(packet, &shared.text); }
             return Ok(None);
         }
+        if matches!(shared.kind.as_str(), crate::peer_library::REQUEST_KIND | crate::peer_library::RESPONSE_KIND) {
+            if self.take_control_once(packet)? { crate::peer_library::take(packet, &shared.kind, &shared.text); }
+            return Ok(None);
+        }
         if shared.kind == crate::process_actions::REQUEST_KIND {
             if self.take_control_once(packet)? { crate::process_actions::take_request(packet, &shared.text); }
             return Ok(None);

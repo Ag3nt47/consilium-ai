@@ -34,6 +34,7 @@ pub const WATCHERS: &[Watcher] = &[
     Watcher { name: "new council members", switch: Some(crate::ai_onboarding::SWITCH), every: crate::ai_onboarding::EVERY, step: crate::ai_onboarding::step },
     // lane: routing-eval
     // lane: retrieval-proofs
+    Watcher { name: "the search of files", switch: None, every: Duration::from_secs(30), step: crate::library::tend },
     // lane: mesh-storage
     Watcher { name: "mesh", switch: None, every: Duration::from_secs(5), step: crate::mesh::step },
     Watcher { name: "workers", switch: Some(crate::workers::SWITCH), every: Duration::from_secs(5), step: crate::workers::step },

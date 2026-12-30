@@ -1,0 +1,17 @@
+/* How a local server guesses ahead, and what it brings. */
+.guess-ways { display: flex; flex-direction: column; margin: 0; padding: 0; border: 0; border-top: 1px solid var(--k-line); }
+.guess-ways label { display: flex; align-items: flex-start; gap: var(--k-3); padding: var(--k-3) 0; border-bottom: 1px solid var(--k-line); cursor: pointer; }
+.guess-ways label > span { display: flex; flex-direction: column; }
+.guess-ways [data-off] { cursor: default; }
+.guess-ways [data-off] strong { color: var(--k-dim); font-weight: 500; }
+.guess-ways input { margin: 3px 0 0; accent-color: var(--accent); }
+.guess-model { display: flex; flex-wrap: wrap; gap: var(--k-3) var(--k-5); }
+.guess-model label { display: flex; align-items: center; gap: var(--k-2); color: var(--k-dim); font-size: var(--k-type-2); }
+.guess-model select { height: 34px; max-width: 320px; padding: 0 var(--k-2); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); font: var(--k-type-3) var(--font); }
+.guess-rest { font-size: var(--k-type-2); color: var(--k-dim); }
+.guess-rest summary { cursor: pointer; }
+.guess-rest ul { margin: var(--k-2) 0 0; padding: 0 0 0 var(--k-4); }
+.guess-others { display: flex; flex-direction: column; gap: var(--k-2); margin: 0; }
+.guess-others > div { display: grid; grid-template-columns: minmax(120px, 200px) 1fr; gap: var(--k-3); }
+.guess-others dt { font-weight: 600; overflow-wrap: anywhere; }
+.guess-others dd { margin: 0; color: var(--k-dim); }

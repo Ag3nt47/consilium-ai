@@ -83,6 +83,8 @@ pub const SECTIONS: &[Section] = &[
     Section { name: "briefing", place: Place::Live, switch: Some(crate::ai_onboarding::SWITCH), max_chars: 2_200, local_chars: 600, text: crate::ai_onboarding::briefing },
     // lane: routing-eval
     // lane: retrieval-proofs
+    Section { name: "library-project", place: Place::Live, switch: Some("library_passages"), max_chars: 2_500, local_chars: 600, text: crate::library::project_section },
+    Section { name: "library-vault", place: Place::Live, switch: Some("library_passages"), max_chars: 2_000, local_chars: 600, text: crate::library::vault_section },
     // lane: mesh-storage
     // lane: bridges-vault
     // lane: ui-browser-spatial

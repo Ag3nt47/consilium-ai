@@ -94,6 +94,62 @@ pub const FLAGS: &[Flag] = &[
     },
     // lane: routing-eval
     // lane: retrieval-proofs
+    Flag {
+        id: "ui_from_picture",
+        title: "Build a screen from a picture",
+        note: "Sends a picture of a screen to the AI you choose, with a request to rebuild it as a web page, and lays the page over the picture so you can mark what differs. The picture goes to that AI when you press Send.",
+        pane: "tools",
+        needs: "An AI that can look at pictures",
+        widens_ai: false,
+    },
+    Flag {
+        id: "speculation",
+        title: "Faster local answers by guessing ahead",
+        note: "Sets speculative decoding for local models that Consilium starts with llama.cpp: the server guesses the next words and the model checks them together. The answer stays the model's own. Measure whether it is faster here.",
+        pane: "application",
+        needs: "A local model started by llama.cpp's llama-server",
+        widens_ai: false,
+    },
+    Flag {
+        id: "rehearsal",
+        title: "Rehearse a change on a copy",
+        note: "Tries a command or a patch on a copy of the project, with a check before and after, and shows every file that came out different. You allow each command once. A copy is not a sandbox: the command still runs as you.",
+        pane: "tools",
+        needs: "Git, and a project in the conversation",
+        widens_ai: false,
+    },
+    Flag {
+        id: "proof_check",
+        title: "Check proofs with Lean or Coq",
+        note: "Lets you have a proof from the chat checked by the Lean or Coq that is installed on this computer. You see each proof and allow it once. The AIs are told how to write one that can be checked.",
+        pane: "tools",
+        needs: "Lean 4 or Coq on this computer",
+        widens_ai: false,
+    },
+    Flag {
+        id: "library",
+        title: "Search project files and notes",
+        note: "Finds the passages of the project's files, or of an Obsidian vault you add, that a question is about, and names the file and lines of each. Nothing is given to an AI by this switch.",
+        pane: "tools",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "library_passages",
+        title: "Give the AIs passages that fit",
+        note: "Looks up each new message in the project's files and in the vaults you ticked, and adds the passages that fit to what the AIs are told, with their file and lines. Cloud AIs then receive them too.",
+        pane: "tools",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "library_linked",
+        title: "Search linked computers too",
+        note: "Your search also asks your linked computers, and they may search the folders you tick here. The same passage on two computers is shown once. No AI is given anything by this switch.",
+        pane: "connections",
+        needs: "Linked computers with this switch on",
+        widens_ai: false,
+    },
     // lane: mesh-storage
     Flag {
         id: "paged_chats",

@@ -209,6 +209,12 @@ mod agent_shed;
 mod ai_onboarding;
 // lane: routing-eval
 // lane: retrieval-proofs
+mod library;
+mod library_files;
+mod peer_library;
+mod proofs;
+mod rehearsal;
+mod speculation;
 // lane: mesh-storage
 mod device_power;
 mod device_power_os;
@@ -3824,6 +3830,7 @@ pub fn run() {
             let meaning = Arc::new(meaning::Meaning::new(&data, engine.store.clone(), engine.config.clone(), meaning::Manners::real()));
             tauri::async_runtime::spawn(meaning.clone().run(std::time::Duration::from_secs(20)));
             app.manage(meaning);
+            library::lend(Arc::new(meaning::files::Files::new(&engine.data, engine.config.clone(), meaning::Manners::real())));
             app.manage(AppState { engine, transcription, live });
             // Publishes this computer's busy state for heartbeats and writes hivemind-status.json
             // (see `hivemind_status`). No link means no file, which readers treat as unknown.
@@ -4383,6 +4390,31 @@ pub fn run() {
             ai_onboarding::ai_onboarding_change,
             // lane: routing-eval
             // lane: retrieval-proofs
+            library::library_sources,
+            library::library_search,
+            library::library_read,
+            library::library_show,
+            library::library_vault_add,
+            library::library_vault_remove,
+            library::library_tick,
+            library::library_forget,
+            speculation::speculation_view,
+            speculation::speculation_choose,
+            speculation::speculation_measure,
+            rehearsal::rehearsal_view,
+            rehearsal::rehearsal_prepare,
+            rehearsal::rehearsal_run,
+            rehearsal::rehearsal_stop,
+            rehearsal::rehearsal_take_over,
+            rehearsal::rehearsal_forget,
+            proofs::proofs_view,
+            proofs::proofs_prepare,
+            proofs::proofs_run,
+            proofs::proofs_stop,
+            peer_library::peer_library_computers,
+            peer_library::peer_library_search,
+            peer_library::peer_library_folders,
+            peer_library::peer_library_compare,
             // lane: mesh-storage
             store::log_pages::chat_pages_read,
             fleet_votes::fleet_votes_start,

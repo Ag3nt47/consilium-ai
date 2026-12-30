@@ -165,6 +165,8 @@ pub const EXTRA: &[ExtraGuide] = &[
     },
     // lane: routing-eval
     // lane: retrieval-proofs
+    ExtraGuide { switch: Some("rehearsal"), name: "rehearsal", offers: "a change the human can try on a copy of the project first", words: &["rehearse", "rehearsal", "migrate", "migration", "upgrade", "refactor"], phrases: &["dry run", "digital twin", "try it first", "on a copy"], marks: &["I rehearsed "], offered: |ctx| ctx.workspace.is_some(), text: crate::rehearsal::guide },
+    ExtraGuide { switch: Some("proof_check"), name: "proofs", offers: "a mathematical proof the human can have checked by Lean or Coq", words: &["proof", "prove", "theorem", "lemma", "lean", "coq", "rocq"], phrases: &["formal verification", "formally verify"], marks: &["```lean", "```coq"], offered: |_| true, text: crate::proofs::guide },
     // lane: mesh-storage
     // lane: bridges-vault
     // lane: ui-browser-spatial

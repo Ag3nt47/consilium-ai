@@ -799,6 +799,10 @@ impl Meaning {
     }
 }
 
+/// The same model, lent to the search of files.
+#[path = "meaning_files.rs"]
+pub mod files;
+
 #[cfg(test)]
 #[path = "meaning_tests.rs"]
 mod tests;
