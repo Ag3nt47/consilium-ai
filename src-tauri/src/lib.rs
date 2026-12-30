@@ -27,7 +27,6 @@ pub mod auto_run;
 mod cloud_review;
 pub mod bridge;
 pub mod cli;
-pub mod escalation;
 mod file_cache;
 mod config;
 mod conversation_cleanup;
@@ -208,6 +207,20 @@ mod tool_wrapper;
 mod agent_shed;
 mod ai_onboarding;
 // lane: routing-eval
+mod prompt_bench;
+mod edge_cases;
+mod mentor;
+mod self_profile;
+mod preflight;
+mod own_files;
+mod decisions;
+mod eval_tasks;
+mod evals;
+mod request_kind;
+mod ratings;
+mod ballot;
+mod limits;
+mod council_rounds;
 // lane: retrieval-proofs
 mod library;
 mod library_files;
@@ -1297,6 +1310,7 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
         if deleted.is_ok() {
             mission::forget(&engine.data, &id);
             night_shift::forget_conversation(&engine.data, &id);
+            own_files::forget_conversation(&engine.data, &id);
         }
         deleted
     }).await
@@ -4404,6 +4418,37 @@ pub fn run() {
             ai_onboarding::ai_onboarding_start,
             ai_onboarding::ai_onboarding_change,
             // lane: routing-eval
+            prompt_bench::prompt_bench_view,
+            prompt_bench::prompt_bench_run,
+            edge_cases::edge_cases_make,
+            mentor::mentor_view,
+            mentor::mentor_rules,
+            mentor::mentor_settle,
+            mentor::mentor_forget,
+            self_profile::self_profile_view,
+            preflight::preflight_view,
+            preflight::preflight_rules,
+            preflight::preflight_run,
+            evals::evals_view,
+            evals::evals_plan,
+            evals::evals_start,
+            evals::evals_stop,
+            evals::evals_clear,
+            evals::evals_pair,
+            ratings::ratings_view,
+            ratings::ratings_rate,
+            ratings::ratings_judge,
+            ratings::ratings_clear,
+            ballot::ballot_view,
+            ballot::ballot_preview,
+            limits::limits_view,
+            limits::limits_save,
+            decisions::decisions_view,
+            decisions::decisions_clear,
+            council_rounds::council_rounds_view,
+            council_rounds::council_rounds_ideas,
+            council_rounds::council_rounds_preset,
+            council_rounds::council_rounds_stop,
             // lane: retrieval-proofs
             library::library_sources,
             library::library_search,

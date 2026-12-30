@@ -906,6 +906,7 @@ async fn run_turn(
         None => None,
     };
     let chosen = engine.config.model(agent.id);
+    if let Some(why) = crate::limits::sits_out(&engine.data, &engine.store, engine.ui.as_ref(), &specialist.conversation, agent) { return Err(why); }
     let reply = agents::run_with_files_observed(
         agent,
         access,

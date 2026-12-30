@@ -57,6 +57,15 @@ pub const KINDS: &[Kind] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
     // lane: routing-eval
+    // How much was sent for one answer: the instructions, and the conversation as it was given.
+    Kind { name: "prompt", fields: &[
+        ("conversation", Shape::Id), ("agent", Shape::Id), ("system_chars", Shape::Number), ("history_chars", Shape::Number),
+    ] },
+    // A message went to the AIs that were measured best instead of to everyone.
+    Kind { name: "route", fields: &[
+        ("conversation", Shape::Id), ("agent", Shape::Id), ("candidates", Shape::Number),
+        ("work", Shape::One(&["code", "data", "reason", "writing", "general"])), ("weight", Shape::One(&["light", "normal", "heavy"])),
+    ] },
     // lane: retrieval-proofs
     // lane: mesh-storage
     // An answer of a local AI was moved to a linked computer (see `mesh`).

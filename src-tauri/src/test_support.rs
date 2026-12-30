@@ -142,6 +142,8 @@ impl council::Host for Played {
         self.real.after_answer(agent, reply, event, stop)
     }
     fn fact(&self, kind: &'static str, fields: serde_json::Value) { self.real.fact(kind, fields); }
+    fn sits_out(&self, agent: &'static Agent) -> Option<String> { self.real.sits_out(agent) }
+    fn may_answer(&self, agent: &'static Agent) -> bool { self.real.may_answer(agent) }
 }
 
 // The sample feature. It has a line in each table in test builds only, so that the tests go the

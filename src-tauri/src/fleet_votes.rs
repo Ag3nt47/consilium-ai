@@ -226,15 +226,18 @@ fn voter(engine: &Engine) -> Option<&'static Agent> {
     let now = crate::store::now_ms();
     engine.config.regular().members.iter().filter_map(|id| agents::by_id(id)).find(|agent| {
         agents::installed(agent) && engine.bench.until(agent.id, now).is_none()
+            && crate::limits::reached(engine, agent.id).is_none()
             && !(agents::is_local(agent) && crate::localpower::is_powered_off(agent.id))
     })
 }
 
-async fn ask_ai(agent: &'static Agent, system: String, prompt: String, limit: Duration) -> Result<String, String> {
+async fn ask_ai(data: std::path::PathBuf, agent: &'static Agent, system: String, prompt: String, limit: Duration) -> Result<String, String> {
     let stop = CancellationToken::new();
     let _ends = stop.clone().drop_guard();
-    tokio::time::timeout(limit, agents::run(agent, Access::Chat, None, &system, &prompt, &stop)).await
-        .map_err(|_| "it did not answer in time".to_string())?
+    let reply = tokio::time::timeout(limit, agents::run_with_usage(agent, Access::Chat, None, &system, &prompt, &stop)).await
+        .map_err(|_| "it did not answer in time".to_string())??;
+    crate::limits::used(&data, agent.id, reply.usage);
+    Ok(reply.text)
 }
 
 /// Gives this computer's ballot. `ask` is the real AI, or a test's.
@@ -283,7 +286,7 @@ pub fn take(packet: &PeerPacket, text: &str) {
         engine.background(async move {
             let _place = place;
             let me = crate::link_handle().map(|link| link.node_id()).unwrap_or_default();
-            let ballot = cast(&host, &me, &question, &options, closes_at, ask_ai).await;
+            let ballot = cast(&host, &me, &question, &options, closes_at, |a, s, p, l| ask_ai(host.data.clone(), a, s, p, l)).await;
             let _ = send(&from, &Wire::Ballot { vote, agent: ballot.agent, choice: ballot.choice, why: ballot.why });
         });
     }
@@ -366,7 +369,7 @@ fn start(engine: &Arc<Engine>, question: &str, options: &[String], nodes: &[Stri
     }
     let (host, own) = (engine.clone(), vote.clone());
     engine.background(async move {
-        let ballot = cast(&host, &me, &own.question, &own.options, own.closes_at, ask_ai).await;
+        let ballot = cast(&host, &me, &own.question, &own.options, own.closes_at, |a, s, p, l| ask_ai(host.data.clone(), a, s, p, l)).await;
         let _ = tokio::task::spawn_blocking(move || count(&host, &own.id, ballot)).await;
     });
     engine.ui.signal("fleet-votes/changed", &json!({ "id": vote.id }));

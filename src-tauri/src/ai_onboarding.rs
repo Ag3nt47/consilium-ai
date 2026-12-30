@@ -216,6 +216,7 @@ fn hindered(engine: &Engine, agent: &'static Agent) -> Option<String> {
     if !engine.config.regular().members.iter().any(|id| id == agent.id) { return Some(format!("{} is not in the council.", agent.name)); }
     if crate::localpower::is_powered_off(agent.id) { return Some(format!("{} is switched off. Start it first.", agent.name)); }
     if engine.bench.until(agent.id, crate::store::now_ms()).is_some() { return Some(format!("{} is at its usage limit. Try again when it is back.", agent.name)); }
+    if let Some(why) = crate::limits::reached(engine, agent.id) { return Some(format!("{} {why}.", agent.name)); }
     if !agents::installed(agent) { return Some(format!("{} is not set up on this computer.", agent.name)); }
     None
 }
@@ -250,8 +251,8 @@ async fn onboard(engine: &Arc<Engine>, id: &str) -> Result<Profile, String> {
             // Each question costs something, so switching it off ends it here.
             if !crate::features::is_on(&engine.data, SWITCH) { return Err("Onboarding was switched off.".into()); }
             let token = CancellationToken::new();
-            match tokio::time::timeout(PATIENCE, agents::run(agent, Access::Chat, None, &system, &prompt, &token)).await {
-                Ok(Ok(reply)) => { bench.clear(agent.id); Ok(reply) }
+            match tokio::time::timeout(PATIENCE, agents::run_with_usage(agent, Access::Chat, None, &system, &prompt, &token)).await {
+                Ok(Ok(reply)) => { bench.clear(agent.id); crate::limits::used(&engine.data, agent.id, reply.usage); Ok(reply.text) }
                 Ok(Err(why)) => {
                     let now = crate::store::now_ms();
                     if let Some(until) = crate::bench::usage_limit(&why, now) { bench.bench(agent.id, until, crate::bench::reset_reported(&why, now)); }

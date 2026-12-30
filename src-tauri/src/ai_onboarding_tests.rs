@@ -110,6 +110,10 @@ async fn nothing_is_asked_while_it_is_off_or_twice_at_once() {
     assert!(onboard(&bench.engine, "claude").await.unwrap_err().contains("switched off"));
     crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
     assert!(onboard(&bench.engine, "gpt").await.unwrap_err().contains("not in the council"));
+    crate::features::set(&bench.engine.data, crate::limits::SWITCH, true).unwrap();
+    std::fs::write(bench.engine.data.join("limits.json"), r#"{"each":{"claude":10}}"#).unwrap();
+    crate::limits::used(&bench.engine.data, "claude", Some(crate::store::TokenUsage { input_tokens: 20, total_tokens: 20, ..Default::default() }));
+    assert!(onboard(&bench.engine, "claude").await.unwrap_err().contains("its limit is 10"));
     let first = Asking::start("onboard-twice");
     assert!(first.is_some() && Asking::start("onboard-twice").is_none());
     drop(first);

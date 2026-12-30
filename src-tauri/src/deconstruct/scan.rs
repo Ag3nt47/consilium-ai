@@ -318,7 +318,7 @@ fn read_manifest(path: &str, text: &str, scan: &mut Scan) {
 fn package(scan: &mut Scan, manifest: &str, kind: &str, name: &str, version: &str, dev: bool) {
     scan.packages.push(Package {
         // An address of a package can hold a token too.
-        name: plain(name, 120), version: plain(&without_login(&crate::redact::scrub(version)), 80), kind: kind.into(), dev, manifest: manifest.into(),
+        name: plain(name, 120), version: plain(&crate::redact::scrub(&without_login(version)), 80), kind: kind.into(), dev, manifest: manifest.into(),
     });
 }
 
@@ -331,7 +331,7 @@ fn without_login(text: &str) -> String {
 fn command(scan: &mut Scan, from: &str, name: &str, run: &str) {
     if scan.commands.len() < 200 && !scan.commands.iter().any(|known| known.from == from && known.name == plain(name, 80)) {
         // A script can hold a token that somebody pasted into it.
-        scan.commands.push(Command { name: plain(name, 80), run: plain(&without_login(&crate::redact::scrub(run)), 300), from: from.into() });
+        scan.commands.push(Command { name: plain(name, 80), run: plain(&crate::redact::scrub(&without_login(run)), 300), from: from.into() });
     }
 }
 

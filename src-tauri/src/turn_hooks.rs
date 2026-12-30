@@ -62,6 +62,8 @@ pub const HOOKS: &[Hook] = &[
     Hook { switch: Some(crate::skill_vault::SWITCH), run: crate::skill_vault::after_answer },
     Hook { switch: Some(crate::agent_shed::SWITCH), run: crate::agent_shed::after_answer },
     // lane: routing-eval
+    Hook { switch: Some(crate::preflight::SWITCH), run: crate::preflight::after_answer },
+    Hook { switch: Some(crate::mentor::SWITCH), run: crate::mentor::after_answer },
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault

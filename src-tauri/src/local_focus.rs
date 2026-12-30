@@ -356,6 +356,21 @@ fn said(text: &str) -> String {
 /// message. Once a model has a targeted assignment, an unaddressed note is context for that
 /// assignment. Older journals without recipient metadata still have their broadcast fallback.
 fn focus_index(events: &[Event], me: &str) -> Option<usize> {
+    // None is less than any request, so a request taken over counts when it is the newer one.
+    own_request(events, me).max(taken_over(events, me))
+}
+
+/// The request `me` answers in place of an AI that could not. It was addressed to that AI, so
+/// without this the stand-in went back to the last thing it had been asked itself.
+fn taken_over(events: &[Event], me: &str) -> Option<usize> {
+    let name = crate::agents::by_id(me)?.name;
+    let note = events.iter().rposition(|event| event.sender == crate::council::CONSILIUM && event.kind == "system"
+        && event.text.strip_prefix(name).is_some_and(|rest| (rest.starts_with(" is taking ") || rest.starts_with(" is on and is taking ")) && rest.ends_with("'s turn.")))?;
+    events[..note].iter().rposition(|event| event.sender == "human" && event.kind == "message"
+        && crate::completion_audit::is_human_request(event) && !event.text.trim().is_empty())
+}
+
+fn own_request(events: &[Event], me: &str) -> Option<usize> {
     events.iter().rposition(|event| addressed_to(event, me) && (event.sender != "human"
         || event.to.iter().any(|id| id == me) || prompt::mentioned_agents(&event.text).iter().any(|id| id == me)))
         .or_else(|| events.iter().rposition(|event| addressed_to(event, me)))

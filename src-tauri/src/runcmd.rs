@@ -552,6 +552,8 @@ fn risky_with_local_git_review(code: &str, hold_local_git: bool) -> Option<&'sta
                 _ => None,
             },
             "dd" | "mkfs" | "diskpart" | "format" | "format-volume" | "clear-disk" | "initialize-disk" => Some("it can erase a disk"),
+            // mkfs.ext4 and the like are programs of their own.
+            cmd if cmd.starts_with("mkfs.") => Some("it can erase a disk"),
             "diskutil" if args.iter().any(|a| a.starts_with("erase") || a.starts_with("partition") || *a == "zerodisk") => Some("it can erase a disk"),
             "shutdown" | "reboot" | "halt" | "poweroff" | "restart-computer" | "stop-computer" => Some("it shuts down or restarts the computer"),
             "kill" | "killall" | "pkill" | "taskkill" | "stop-process" | "spps" => Some("it stops running programs"),

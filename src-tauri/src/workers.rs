@@ -253,6 +253,7 @@ fn start(engine: &Arc<Engine>, wanted: Wanted) -> Result<Job, String> {
 
 /// What one run of the AI gets.
 pub struct Ask {
+    data: PathBuf,
     agent: &'static agents::Agent,
     access: Access,
     folder: PathBuf,
@@ -276,6 +277,7 @@ fn ask_ai(ask: Ask) -> Asking {
             ask.agent, ask.access, Some(&ask.folder), &ask.system, &ask.prompt, &files, &ask.stop, Some(ask.beat), Vec::new(), ask.model.as_deref(), None,
         );
         let (reply, session) = crate::provider_session::kept(ask.session, run).await;
+        if let Ok(reply) = &reply { crate::limits::used(&ask.data, ask.agent.id, reply.usage); }
         (reply.map(|reply| reply.text), session)
     })
 }
@@ -352,6 +354,17 @@ fn begin_step(engine: &Arc<Engine>, id: &str) -> Result<Next, String> {
             (job.status, job.not_before, job.note) = (Status::Queued, until, "Its plan is used up. It goes on when the plan resets.".into());
             return Ok(Next::Rest);
         }
+        // What the person set about who may be asked holds for a worker as it does in the chat.
+        if let Some(agent) = agents::by_id(&job.agent) {
+            if let Some(why) = crate::council_rounds::keeps_out(&engine.data, &job.conversation, agent) {
+                (job.status, job.note) = (Status::NeedsYou, why);
+                return Ok(Next::Rest);
+            }
+            if let Some(why) = crate::limits::reached(engine, agent.id) {
+                (job.status, job.not_before, job.note) = (Status::Queued, now + LIMIT_LOOK_MS, format!("{} {why}. It goes on when it is below your limit again.", agent.name));
+                return Ok(Next::Rest);
+            }
+        }
         if job.steps[at].counted >= TRIES {
             (job.status, job.note) = (Status::NeedsYou, format!("Step {} was tried {TRIES} times without a result.", at + 1));
             return Ok(Next::Rest);
@@ -363,6 +376,9 @@ fn begin_step(engine: &Arc<Engine>, id: &str) -> Result<Next, String> {
         Ok(Next::Run { at, job: Box::new(job.clone()) })
     })
 }
+
+/// How long a worker over a spending limit waits before the limit is looked at again.
+const LIMIT_LOOK_MS: u64 = 10 * 60 * 1000;
 
 fn wait_after(tries: usize) -> u64 {
     // 10 seconds, then 40.
@@ -441,7 +457,7 @@ async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Durat
         let this = state.stop.child_token();
         let warm = job.steps[at].tries.last().is_some_and(|one| one.warm);
         let mut asking = run(Ask {
-            agent, access: job.access, folder: job.folder.clone(), system: SYSTEM.into(), prompt: prompt(&job, at, warm),
+            data: engine.data.clone(), agent, access: job.access, folder: job.folder.clone(), system: SYSTEM.into(), prompt: prompt(&job, at, warm),
             session: job.session.clone(), model: engine.config.model(agent.id), stop: this.clone(),
             beat: Arc::new(move |signal| {
                 let now = crate::store::now_ms();

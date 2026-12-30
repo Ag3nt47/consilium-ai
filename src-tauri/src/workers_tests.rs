@@ -320,6 +320,37 @@ async fn a_worker_never_gets_more_than_the_person_gave_that_ai() {
 }
 
 #[tokio::test]
+async fn a_worker_keeps_to_offline_only_and_to_the_spending_limit() {
+    let set = set_up(COUNCIL);
+    let data = &set.bench.engine.data;
+    crate::features::set(data, crate::council_rounds::PRESETS, true).unwrap();
+    crate::features::set(data, crate::limits::SWITCH, true).unwrap();
+    let presets = data.join("council-rounds.json");
+    std::fs::write(&presets, json!({ "presets": { (set.conversation.as_str()): "offline_only" } }).to_string()).unwrap();
+    let id = set.begin(&["look"]);
+    let job = set.rest(&id).await;
+    assert_eq!(job.status, Status::NeedsYou);
+    assert!(job.note.contains("offline only"), "{}", job.note);
+    assert!(set.asked().is_empty(), "a cloud AI was asked in a chat that is offline only");
+
+    std::fs::remove_file(&presets).unwrap();
+    std::fs::write(data.join("limits.json"), r#"{"each":{"claude":1000}}"#).unwrap();
+    crate::limits::used(data, "claude", Some(crate::store::TokenUsage { input_tokens: 2_000, total_tokens: 2_000, ..Default::default() }));
+    let id = set.begin(&["look"]);
+    let job = set.rest(&id).await;
+    assert_eq!((job.status, job.steps[0].counted), (Status::Queued, 0), "a limit is not the step's fault");
+    assert!(job.note.contains("its limit is 1,000"), "{}", job.note);
+    assert!(set.asked().is_empty(), "an AI over its limit was asked");
+
+    // With a higher limit the same job goes on by itself.
+    std::fs::write(data.join("limits.json"), r#"{"each":{"claude":5000}}"#).unwrap();
+    set.skip_the_wait(&id);
+    set.go();
+    assert_eq!(set.rest(&id).await.status, Status::Done);
+    assert_eq!(set.asked().len(), 1);
+}
+
+#[tokio::test]
 async fn jobs_that_write_in_one_folder_take_turns_and_a_damaged_file_is_left_alone() {
     let set = set_up(COUNCIL);
     let (first, second) = (set.begin(&["stuck"]), start(&set.bench.engine, set.job(&["look"])).unwrap().id);

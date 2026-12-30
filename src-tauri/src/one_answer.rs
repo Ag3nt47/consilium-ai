@@ -25,6 +25,8 @@ pub fn ready(engine: &Engine, conversation: &str) -> Vec<String> {
     let config = engine.config.get();
     let priority = config.local_ai_priority();
     let mut ready = engine.automatic_members(conversation, &config.members);
+    // Whom the chat's preset or a spending limit keeps out would only post that it sits out.
+    ready.retain(|id| crate::agents::by_id(id).is_some_and(|agent| crate::limits::may_answer(&engine.data, &engine.store, conversation, agent)));
     ready.sort_by_key(|id| crate::agents::is_local_id(id).then(|| crate::task_balance::local_rank(&priority, id)));
     ready
 }

@@ -791,6 +791,7 @@ impl Engine {
         let off = crate::switched::off(self.store.dir(), id);
         let stopped: Vec<String> = targets.iter().filter(|t| off.contains(t)).cloned().collect();
         let targets: Vec<String> = targets.into_iter().filter(|t| !off.contains(t)).collect();
+        let targets = crate::council_rounds::before_tiers(self, id, targets, context.trigger.is_some())?;
         // If the human message didn't explicitly @mention any agent, apply AI tiering:
         // Tier 1 flagship models take the work first; Tier 2 local models act as standby fallback.
         let targets = if prompt::mentioned_agents(text).is_empty() {
@@ -800,6 +801,10 @@ impl Engine {
             targets
         };
         let rounds = rounds.clamp(1, MAX_ROUNDS);
+        // Only a request the person typed is routed or opens a round, never a report or an approval.
+        let plain = via.is_none() && source_event.is_none() && request_key.is_none() && !for_feature
+            && context.trigger.is_none() && context.signal_group.is_none() && crate::autocontinue::decided_request(text).is_none();
+        let targets = crate::council_rounds::after_tiers(self, id, text, targets, rounds, plain);
         // Before the message is saved, so whoever finds it there also finds the chat let go.
         if crate::held::lets_go(context.trigger.as_deref(), text) {
             crate::held::let_go(self.store.dir(), id)?;
@@ -4406,6 +4411,7 @@ checking what it would remove (list the folder first), so everything else still 
             };
             let transcript = prompt::with_focus(prompt::with_live_status(transcript, &live), &brief);
             let system_chars = system.chars().count();
+            council::Host::fact(&workload_host, "prompt", serde_json::json!({ "agent": agent.id, "system_chars": system_chars, "history_chars": transcript.chars().count() }));
             // A cloud AI's turn is timed for the scorecard, when the person has that log on. A
             // local model's turn is timed by its work log instead.
             let cloud_turn = (!local && settings.cloud_turn_log).then(crate::cloud_turn_log::Clock::start);
@@ -4917,6 +4923,14 @@ checking what it would remove (list the folder first), so everything else still 
     fn fact(&self, kind: &'static str, mut fields: serde_json::Value) {
         if let Some(fields) = fields.as_object_mut() { fields.insert("conversation".into(), self.conversation.as_str().into()); }
         crate::turn_facts::record(&self.data, kind, fields);
+    }
+
+    fn sits_out(&self, agent: &'static Agent) -> Option<String> {
+        crate::limits::sits_out(&self.data, &self.store, self.ui.as_ref(), &self.conversation, agent)
+    }
+
+    fn may_answer(&self, agent: &'static Agent) -> bool {
+        crate::limits::may_answer(&self.data, &self.store, &self.conversation, agent)
     }
 
     fn review_reply(&self, reply: &Event) {

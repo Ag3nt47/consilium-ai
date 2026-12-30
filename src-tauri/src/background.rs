@@ -33,6 +33,11 @@ pub const WATCHERS: &[Watcher] = &[
     Watcher { name: "proposals", switch: None, every: crate::proposals::EVERY, step: crate::proposals::step },
     Watcher { name: "new council members", switch: Some(crate::ai_onboarding::SWITCH), every: crate::ai_onboarding::EVERY, step: crate::ai_onboarding::step },
     // lane: routing-eval
+    Watcher { name: "checks after cloud work", switch: Some(crate::preflight::SWITCH), every: Duration::from_secs(3), step: crate::preflight::step },
+    Watcher { name: "mentor reports", switch: Some(crate::mentor::SWITCH), every: Duration::from_secs(3), step: crate::mentor::step },
+    Watcher { name: "measured records", switch: Some(crate::self_profile::SWITCH), every: Duration::from_secs(300), step: crate::self_profile::step },
+    Watcher { name: "efficiency benchmark", switch: Some(crate::prompt_bench::SWITCH), every: Duration::from_secs(1800), step: crate::prompt_bench::step },
+    Watcher { name: "council rounds", switch: None, every: Duration::from_secs(2), step: crate::council_rounds::step },
     // lane: retrieval-proofs
     Watcher { name: "the search of files", switch: None, every: Duration::from_secs(30), step: crate::library::tend },
     // lane: mesh-storage
