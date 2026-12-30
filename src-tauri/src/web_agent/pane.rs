@@ -215,8 +215,33 @@ async fn still_there(page: &impl Page, plan: &PanePlan) -> Result<String, String
     Err(format!("The page went to {}, which is not on the card. Nothing was done or read there. Name it in “also” if the work goes on there.", place.unwrap_or_else(|| "a page without a web address".into())))
 }
 
+/// The page for as long as it is on the card. A step can wait for seconds until its control shows,
+/// and the page can go elsewhere in that time, so its place is looked at again right before
+/// anything is done or read.
+struct OnCard<'a, P: Page> { page: &'a P, plan: &'a PanePlan }
+
+impl<P: Page> Page for OnCard<'_, P> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let guarded = match method {
+            // `ask` has made its world in the page by now, and that world ends when the page leaves.
+            // So what runs in it runs in the page looked at here, or not at all. Whether a page has
+            // loaded says nothing of what is on it.
+            "Runtime.callFunctionOn" => params["arguments"][0]["value"] != "ready",
+            "Page.captureScreenshot" => true,
+            // What was pressed is let go wherever the page is by then.
+            _ => method.starts_with("Input.") && !matches!(params["type"].as_str(), Some("mouseReleased" | "keyUp")),
+        };
+        if guarded { still_there(self.page, self.plan).await?; }
+        self.page.call(method, params).await
+    }
+    fn is_open(&self) -> bool { self.page.is_open() }
+    fn quiet(&self) -> bool { self.page.quiet() }
+    async fn whereabouts(&self) -> Result<(String, String), String> { self.page.whereabouts().await }
+}
+
 /// Runs the plan to its end or to the first step that fails.
 async fn carry_out(page: &impl Page, plan: &PanePlan, tell: impl Fn(usize, &str)) -> Result<Report, String> {
+    let page = &OnCard { page, plan };
     if mark(&still_there(page, plan).await?) != plan.whole { return Err("The open page is not the one you approved any more.".into()) }
     let begin = Instant::now();
     let mut report = Report { ok: true, signed_in: true, ..Report::default() };
@@ -230,6 +255,8 @@ async fn carry_out(page: &impl Page, plan: &PanePlan, tell: impl Fn(usize, &str)
                 step => run::act(page, step, false, &mut report.shots).await,
             },
         };
+        // Why a step failed can hold the page's words, and they may be those of a page that is not on the card.
+        let result = match result { Err(why) => Err(still_there(page, plan).await.err().unwrap_or(why)), done => done };
         // A page can leave while its picture is taken.
         if matches!(step, Step::Picture(_)) && result.is_ok() && still_there(page, plan).await.is_err() { report.shots.pop(); }
         let ok = result.is_ok();

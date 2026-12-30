@@ -42,6 +42,7 @@ fn serve(other: u16) -> Site {
                 "/away" => ("302 Found", "text/plain", format!("Location: http://127.0.0.1:{other}/redirected\r\n"), String::new()),
                 "/socket" => ("200 OK", "text/html", String::new(), format!("<p>Socket</p><script>new WebSocket('ws://127.0.0.1:{other}/live')</script>")),
                 "/frame" => ("200 OK", "text/html", String::new(), format!("<p>Frame</p><iframe src='http://127.0.0.1:{other}/framed'></iframe><img src='http://127.0.0.1:{other}/pixel'>")),
+                "/later" => ("200 OK", "text/html", String::new(), format!("<p>Soon</p><script>setTimeout(()=>location.href='http://127.0.0.1:{other}/',2500)</script>")),
                 "/missing" => ("404 Not Found", "text/html", String::new(), "<p>Gone</p>".into()),
                 _ => ("200 OK", "text/html", String::new(), PAGE.replace("OTHER", &other.to_string())),
             };

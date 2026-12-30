@@ -72,6 +72,20 @@ pub(in crate::web_agent) async fn steps_stay_on_the_card(page: &impl Page, site:
     let told = run::told(&report, "Claude");
     assert!(!report.ok && report.left == 1 && report.steps[1].detail.contains("not on the card"), "{report:#?}");
     assert!(report.shots.is_empty() && report.outline.text.is_empty() && report.title.is_empty() && !told.contains("Join us"), "{told}");
+
+    // It leaves while a step waits for its control, and the other page has one of that name.
+    let later = format!("{site}later");
+    run::go(page, &later).await.unwrap();
+    let unguarded = run::act(page, &plan(r#"[{"click":"Join"}]"#, &later).steps[0], false, &mut Vec::new()).await;
+    assert!(unguarded.is_ok() && page.whereabouts().await.unwrap().0.starts_with(away), "the other page has to offer it: {unguarded:?}");
+    for step in [r#"{"click":"Join"}"#, r#"{"fill":"Name","text":"Ada"}"#, r#"{"choose":"Plan","option":"Paid"}"#, r#"{"wait":"Join us"}"#] {
+        run::go(page, &later).await.unwrap();
+        let mut leaves = plan(&format!("[{step}]"), &later);
+        leaves.from = bare(&later);
+        let report = carry_out(page, &leaves, |_, _| {}).await.unwrap();
+        assert!(!report.ok && report.steps[0].detail.contains("not on the card"), "{step}: {report:#?}");
+        assert!(report.shots.is_empty() && report.outline.text.is_empty(), "{step}: {report:#?}");
+    }
 }
 
 /// With a real WebView2 page in a small window. It needs a desktop, so it is run by hand:
