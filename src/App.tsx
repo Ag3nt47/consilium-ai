@@ -4803,7 +4803,7 @@ export default function App() {
   }
 
   async function launchHarness(agent: string, prompt: string) {
-    if (!current || current !== currentRef.current || busy) throw new Error("Open an idle conversation first.");
+    if (!current || current !== currentRef.current) throw new Error("Open a conversation first.");
     ownSendRef.current = true;
     try {
       const message = await api.runCouncilHarness(current, agent, prompt);

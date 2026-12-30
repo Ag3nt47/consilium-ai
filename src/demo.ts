@@ -869,7 +869,7 @@ function demoScorecard(id: string | null, from: number): ScorecardReport {
 
 /** The App harness list as a Mac with Blender, ffmpeg and one adapter of the person's own would show it. */
 function demoHarness(): HarnessView {
-  const rule = "\nTo drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 10 minutes. An app not listed is not installed.";
+  const rule = "\nTo drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 60 minutes. An app not listed is not installed.";
   const blender = "/Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 1 --python {script}";
   const ffmpeg = "/opt/homebrew/bin/ffmpeg -hide_banner -nostdin -n -i {input} {output}";
   const graphviz = "/opt/homebrew/bin/dot -Tsvg {input} -o {output}";
@@ -1405,7 +1405,7 @@ export const demoApi = {
     const load = Object.entries(demoWindowFiles).find(([file]) => file.endsWith(`/${name}`))?.[1];
     if (!load) throw new Error(`The demo has no file at ${path}.`);
     const content = await load();
-    return { path, name, workspace_root: expectedWorkspace, kind: "html" as const, content, url: null, file_revision: "demo", revision: "demo", size: content.length };
+    return { path, name, workspace_root: expectedWorkspace, kind: "html" as const, content, source_omitted: false, url: null, file_revision: "demo", revision: "demo", size: content.length };
   },
   tasksStagePlan: async (_id: string, plan: string, priority: TaskPriority) => {
     const titles = plan.split(/\r?\n/).map((line) => line

@@ -208,13 +208,16 @@ function WorkspacePreview({
     if (!scope || idle) return;
     let live = true;
     let running = false;
+    let nextRefresh = 0;
     const isCurrent = () => live && editorScope.current === scope;
     const refresh = async () => {
       if (running || document.hidden) return;
+      if (performance.now() < nextRefresh) return;
       running = true;
       try {
         const next = await api.projectWorkspacePreview(scope.conversation, scope.path, scope.root);
         if (!isCurrent()) return;
+        nextRefresh = next.source_omitted ? performance.now() + 4000 : 0;
         if (next.path !== pane.path) onResolved(pane.path, next.path);
         onObserved(next.path, next.file_revision, Date.now());
         setPreview((current) => current?.revision === next.revision && current.path === next.path
@@ -263,7 +266,9 @@ function WorkspacePreview({
           setPreview(result.current);
           setConflict(result.current);
           setView("compare");
-          setNotice("A newer edit is on disk. Review both versions before choosing what to keep.");
+          setNotice(result.current.source_omitted
+            ? "The newer file is too large to compare here. Your draft is still available to copy."
+            : "A newer edit is on disk. Review both versions before choosing what to keep.");
           return;
         }
         const next = result.preview;
@@ -305,7 +310,7 @@ function WorkspacePreview({
   };
 
   const keepDraftAfterReview = () => {
-    if (!conflict) return;
+    if (!conflict || conflict.source_omitted) return;
     setPreview(conflict);
     setSavedContent(conflict.content);
     setBaseRevision(conflict.file_revision);
@@ -318,7 +323,7 @@ function WorkspacePreview({
   };
 
   const linked = pane.path.startsWith("@linked/");
-  const editable = !linked && (preview?.kind === "html" || preview?.kind === "markdown");
+  const editable = !linked && ((preview?.kind === "html" && (!preview.source_omitted || dirty)) || preview?.kind === "markdown");
   const protocolPreviewUrl = IN_APP && preview?.url
     ? workspacePreviewUrl(convertFileSrc("", "consilium-workspace"), preview.url, preview.revision)
     : "";
@@ -327,10 +332,11 @@ function WorkspacePreview({
   const previewRoot = preview?.workspace_root;
   const previewPath = preview?.path;
   const previewContent = preview?.content;
+  const sourceOmitted = preview?.source_omitted;
   const draftRequest = useMemo<HtmlDraftRequest | null>(() => {
-    if (!IN_APP || linked || hidden || !showPreview || !htmlRoute || !previewRoot || previewPath !== pane.path || renderedDraft === previewContent) return null;
+    if (!IN_APP || linked || hidden || !showPreview || sourceOmitted || !htmlRoute || !previewRoot || previewPath !== pane.path || renderedDraft === previewContent) return null;
     return { conversation, path: pane.path, root: previewRoot, token: htmlRoute.split("/")[0], content: renderedDraft };
-  }, [conversation, root, pane.path, linked, hidden, showPreview, htmlRoute, previewRoot, previewPath, previewContent, renderedDraft]);
+  }, [conversation, root, pane.path, linked, hidden, showPreview, sourceOmitted, htmlRoute, previewRoot, previewPath, previewContent, renderedDraft]);
 
   useLayoutEffect(() => {
     draftGeneration.current = draftRequest;
@@ -393,7 +399,7 @@ function WorkspacePreview({
             <b>Newer file found</b>
             <span>An AI or another app changed this file after you began editing. Nothing was overwritten.</span>
             <button type="button" onClick={useNewer}>Use newer file</button>
-            <button type="button" onClick={keepDraftAfterReview}>Keep my reviewed draft</button>
+            {!conflict.source_omitted && <button type="button" onClick={keepDraftAfterReview}>Keep my reviewed draft</button>}
           </div>
         )}
         {error && <div className="project-workspace-stale" role="status">Editor refresh failed: {error}</div>}
@@ -427,7 +433,9 @@ function WorkspacePreview({
           {view === "compare" && conflict && (
             <section className="project-workspace-newer" aria-label="Newer file on disk">
               <span>Newer file on disk</span>
-              <pre><code>{conflict.content}</code></pre>
+              {conflict.source_omitted
+                ? <p>Open the newer file to preview it. Its source exceeds the 2 MiB editor limit.</p>
+                : <pre><code>{conflict.content}</code></pre>}
             </section>
           )}
           {showPreview && !hidden && preview.kind === "html" && IN_APP && (htmlPreviewUrl ? (
@@ -465,7 +473,10 @@ function WorkspacePreview({
   return (
     <div className="project-workspace-preview" data-kind={preview.kind}>
       {error && <div className="project-workspace-stale" role="status">Preview refresh failed: {error}</div>}
-      {linked && preview.kind === "html" && protocolPreviewUrl && (
+      {!linked && preview.source_omitted && (
+        <small className="project-workspace-address-note">Preview only. HTML source editing supports files up to 2 MiB.</small>
+      )}
+      {preview.kind === "html" && protocolPreviewUrl && !hidden && (
         <BridgedFrame
           key={preview.revision}
           windowKey={`${conversation}:${pane.path}`}
@@ -616,7 +627,7 @@ function PaneCard({
         </div>
       </header>
       {target.kind !== "file" ? (
-        <WorkspaceAddressPane target={target} title={label} hidden={hidden} />
+        <WorkspaceAddressPane conversation={conversation} target={target} title={label} hidden={hidden} />
       ) : root ? (
         <WorkspacePreview
           conversation={conversation}

@@ -594,8 +594,8 @@ pub fn local_events(events: &[Event], candidates: &[String]) -> Vec<Event> {
 /// restart the round count.
 pub const RAN: &str = "Ran command from ";
 pub const DENIED: &str = "Denied command from ";
-/// A box with no result after this long has timed out (`runcmd::TIMEOUT` is 10 minutes), been
-/// skipped or been left for the human, so it stops holding rounds back.
+/// A box with no result after this long is a long build (`runcmd::TIMEOUT` is an hour), was
+/// skipped or was left for the human, so it stops holding rounds back.
 pub const PENDING_MS: u64 = 12 * 60 * 1000;
 /// Boxes older than this aren't run when Auto-run is turned on later; they wait for a click.
 pub const CATCH_UP_MS: u64 = 30 * 60 * 1000;

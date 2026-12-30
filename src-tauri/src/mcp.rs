@@ -79,7 +79,7 @@ pub(crate) const MAX_RESTARTS: u32 = 3;
 /// how much of a link or a resource address is.
 const MAX_ADDRESS_CHARS: usize = 200;
 
-/// The waits and sizes the app uses. A call has the command box's ten minutes.
+/// The waits and sizes the app uses. A call has ten minutes.
 pub(crate) const LIMITS: Limits = Limits {
     start: Duration::from_secs(60),
     list: Duration::from_secs(20),

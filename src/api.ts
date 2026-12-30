@@ -76,6 +76,8 @@ export interface ProjectWorkspacePreview {
   kind: "html" | "markdown" | "mermaid" | "model" | "step" | "module" | "image" | "svg" | "code";
   /** Editable text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific protocol origin. */
   content: string;
+  /** Large HTML renders through the protocol without loading its source in the editor. */
+  source_omitted: boolean;
   url: string | null;
   /** Hash of this file alone, used to reject saves over a newer AI or external edit. */
   file_revision: string;
@@ -1276,6 +1278,8 @@ const appApi = {
     invoke<void>("project_workspace_release_html_draft", { previewToken, draftId }),
   projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
+  projectWorkspaceShareSite: (id: string, address: string) =>
+    invoke<void>("project_workspace_share_site", { id, address }),
   projectWorkspaceModuleGuard: (name: string) =>
     invoke<{ supported: boolean; ready: boolean }>("project_workspace_module_guard", { name }),
   projectWorkspaceModuleSource: (name: string, document: string) =>

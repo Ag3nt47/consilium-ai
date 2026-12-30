@@ -7,6 +7,7 @@ mod app_harness;
 mod approvals;
 mod agent_roster;
 mod agent_updates;
+mod github_updates;
 mod chat_workspace;
 mod cleanup_report;
 mod cli_updates;
@@ -591,6 +592,7 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
+            harness: false,
         };
         assert!(super::should_auto_run_event(&local, now));
         local.via = Some("Lukes-MBP".into());
@@ -630,7 +632,7 @@ mod tests {
             kind: "message".into(), to: vec![],
             text: commands.iter().map(|command| format!("```{shell}\n{command}\n```")).collect::<Vec<_>>().join("\n"),
             requests: vec![], add_ai: vec![], seen: vec![], usage: None, attachments: vec![], via: None,
-            source_event: None, trigger: None, signal_group: None,
+            source_event: None, trigger: None, signal_group: None, harness: false,
         };
         let events = vec![
             message("off", "localoff", &["git status"]),
@@ -3163,6 +3165,19 @@ async fn project_workspace_share(
     .map_err(|error| error.to_string())?
 }
 
+/// Adds the site's home address to the linked chat using the normal durable transcript.
+#[tauri::command]
+fn project_workspace_share_site(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    id: String,
+    address: String,
+) -> Result<(), String> {
+    web_panes::from_main(&webview)?;
+    let text = web_panes::site_share_message(&address)?;
+    state.engine.send_with(&id, &text, vec![], vec![], 1).map(|_| ())
+}
+
 /// Saves an editable workspace file after a revision check under the Consilium edit lease.
 #[tauri::command]
 async fn project_workspace_save(
@@ -4118,6 +4133,7 @@ pub fn run() {
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
             cli_updates::start(app.state::<AppState>().engine.clone());
+            github_updates::start(app.state::<AppState>().engine.clone());
             // Keeps SwitchBlade on its newest release, apart from Consilium's own updates.
             super_harness::updates::start(app.state::<AppState>().engine.config.clone(), data.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
@@ -4347,6 +4363,7 @@ pub fn run() {
             full_screen::full_screen,
             project_workspace_save,
             project_workspace_share,
+            project_workspace_share_site,
             project_workspace_module_guard,
             project_workspace_module_source,
             project_workspace_release_module,
@@ -4539,6 +4556,11 @@ pub fn run() {
             deconstruct::deconstruct_plan,
             deconstruct::deconstruct_ask_copy,
             deconstruct::deconstruct_forget,
+            github_updates::github_updates_view,
+            github_updates::github_updates_check,
+            github_updates::github_updates_enable,
+            github_updates::github_updates_link,
+            github_updates::github_updates_decide,
             skill_vault::skill_vault_view,
             skill_vault::skill_vault_read,
             skill_vault::skill_vault_save,
