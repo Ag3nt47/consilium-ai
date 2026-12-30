@@ -169,11 +169,31 @@ fn copy_of(path: &Path) -> String {
     digest(&format!("{}|{}|{changed}", real.display(), about.map_or(0, |about| about.len())))
 }
 
+fn record_said(path: &Path, said: serde_json::Value) {
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all((said.to_string() + "\n").as_bytes());
+    }
+}
+
 /// What the program is told: nothing when the command may run, or why it may not.
 fn answer(spec: &Spec, question: &str) -> Result<(), String> {
     const UNREADABLE: &str = "Consilium could not read this command, so it did not run.";
-    let question: serde_json::Value = serde_json::from_str(question).map_err(|_| UNREADABLE)?;
-    let command = question["tool_input"]["command"].as_str().ok_or(UNREADABLE)?;
+    let question: serde_json::Value = match serde_json::from_str(question) {
+        Ok(question) => question,
+        Err(_) => {
+            record_said(&spec.said, serde_json::json!({ "hook_error": true }));
+            return Err(UNREADABLE.into());
+        }
+    };
+    let Some(command) = question["tool_input"]["command"].as_str() else {
+        let mut entry = serde_json::json!({ "hook_error": true });
+        if let Some(id) = question["tool_use_id"].as_str().filter(|id| !id.is_empty()) {
+            entry["tool_use_id"] = serde_json::Value::String(id.to_string());
+        }
+        record_said(&spec.said, entry);
+        return Err(UNREADABLE.into());
+    };
+    let tool_use_id = question["tool_use_id"].as_str().filter(|id| !id.is_empty());
     if !crate::features::is_on(&spec.data, SWITCH) { return Ok(()); }
     let dialect = match question["tool_name"].as_str() {
         Some("PowerShell") => Dialect::Pwsh,
@@ -187,8 +207,11 @@ fn answer(spec: &Spec, question: &str) -> Result<(), String> {
     if let Ok(text) = serde_json::to_string(&Asked { ts: now, copy: spec.copy.clone() }) {
         let _ = std::fs::write(asked_file(&spec.data, &spec.program), text);
     }
-    let say = |said: serde_json::Value| {
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&spec.said) { let _ = file.write_all((said.to_string() + "\n").as_bytes()); }
+    let say = |mut said: serde_json::Value| {
+        if let Some(id) = tool_use_id {
+            said["tool_use_id"] = serde_json::Value::String(id.to_string());
+        }
+        record_said(&spec.said, said);
     };
     let Some(found) = judged(command, dialect, &cwd, &spec.project).filter(|found| found.level == Level::Stop) else {
         say(serde_json::json!({ "command": digest(command), "allowed": true }));
@@ -203,22 +226,37 @@ fn answer(spec: &Spec, question: &str) -> Result<(), String> {
     ))
 }
 
+fn worker_run(spec_path: Option<&Path>, mut stdin: impl Read) -> i32 {
+    let spec = spec_path
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Spec>(&text).ok());
+    let Some(spec) = spec else {
+        eprintln!("Consilium could not judge this command, so it did not run.");
+        return 2;
+    };
+    let outcome = crate::features::guarded("judging a command", || {
+        let mut question = String::new();
+        if stdin.by_ref().take(4 * 1024 * 1024).read_to_string(&mut question).is_err() {
+            record_said(&spec.said, serde_json::json!({ "hook_error": true }));
+            return Err("Consilium could not judge this command, so it did not run.".to_string());
+        }
+        answer(&spec, &question)
+    });
+    match outcome {
+        Some(Ok(())) => 0,
+        Some(Err(why)) => { eprintln!("{why}"); 2 }
+        None => {
+            record_said(&spec.said, serde_json::json!({ "hook_error": true }));
+            2
+        }
+    }
+}
+
 /// `consilium --judge-command`: one question on standard input. Exit code 2 refuses the command;
 /// whatever goes wrong here refuses it as well.
 pub fn worker_main() -> i32 {
-    let judge = || -> Result<(), String> {
-        let failed = |_| "Consilium could not judge this command, so it did not run.".to_string();
-        let spec = std::fs::read_to_string(std::env::var_os(SPEC).ok_or("Consilium could not judge this command, so it did not run.")?).map_err(failed)?;
-        let spec: Spec = serde_json::from_str(&spec).map_err(|_| "Consilium could not judge this command, so it did not run.")?;
-        let mut question = String::new();
-        std::io::stdin().take(4 * 1024 * 1024).read_to_string(&mut question).map_err(failed)?;
-        answer(&spec, &question)
-    };
-    match crate::features::guarded("judging a command", judge) {
-        Some(Ok(())) => 0,
-        Some(Err(why)) => { eprintln!("{why}"); 2 }
-        None => 2,
-    }
+    let path = std::env::var_os(SPEC).map(PathBuf::from);
+    worker_run(path.as_deref(), std::io::stdin())
 }
 
 fn hook_command(exe: &Path) -> String {
@@ -306,13 +344,45 @@ impl Armed {
         std::fs::read_to_string(&self.spec.said).unwrap_or_default().lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
     }
 
-    fn refused(&self) -> Vec<serde_json::Value> {
-        self.said().into_iter().filter(|line| line["allowed"] != true).collect()
+    pub fn armed(&self) -> bool {
+        self.exe.is_some() && program(self.kind).is_some() && self.file.is_file()
     }
 
-    fn refused_by_hook(&self, command: &str) -> bool {
-        let command = digest(command);
-        self.refused().iter().any(|line| line["command"] == command.as_str())
+    pub fn hook_error_states(&self, denial_ids: &[&str]) -> (bool, bool) {
+        let mut linked = false;
+        let mut unlinked = false;
+        for line in self.said() {
+            if line["hook_error"] != true {
+                continue;
+            }
+            let id = line["tool_use_id"].as_str().filter(|id| !id.is_empty());
+            if id.is_some_and(|id| denial_ids.contains(&id)) {
+                linked = true;
+            } else {
+                unlinked = true;
+            }
+        }
+        (linked, unlinked)
+    }
+
+    pub fn has_judgements(&self) -> bool {
+        !self.said().is_empty()
+    }
+
+    fn refused(&self) -> Vec<serde_json::Value> {
+        self.said().into_iter().filter(|line| line["why"].is_string()).collect()
+    }
+
+    fn refused_by_hook(&self, denial: &serde_json::Value) -> bool {
+        let command = denial["tool_input"]["command"].as_str().map(digest);
+        let tool_use_id = denial["tool_use_id"].as_str().filter(|id| !id.is_empty());
+        self.refused().iter().any(|line| {
+            let line_id = line["tool_use_id"].as_str().filter(|id| !id.is_empty());
+            match (tool_use_id, line_id) {
+                (Some(denial_id), Some(refusal_id)) => denial_id == refusal_id,
+                _ => command.as_deref().is_some_and(|cmd| line["command"] == cmd),
+            }
+        })
     }
 
     /// A command the stream has just shown. The part to end the turn for, or None.
@@ -347,7 +417,7 @@ impl Armed {
         stdout.lines().map(|line| {
             let Some(mut event) = serde_json::from_str::<serde_json::Value>(line).ok().filter(|event| event["type"] == "result") else { return line.to_string() };
             if let Some(denials) = event["permission_denials"].as_array_mut() {
-                denials.retain(|denial| !denial["tool_input"]["command"].as_str().is_some_and(|command| self.refused_by_hook(command)));
+                denials.retain(|denial| !self.refused_by_hook(denial));
             }
             event.to_string()
         }).collect::<Vec<_>>().join("\n")

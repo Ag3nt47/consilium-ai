@@ -2016,7 +2016,7 @@ async fn execute(
     let model = reply_model(kind, &stdout);
     let reply = match kind {
         Kind::Codex => std::fs::read_to_string(reply_file).unwrap_or_default(),
-        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded, access)?,
+        Kind::ClaudeCode => claude_reply_with_guard(&stdout, &stderr, succeeded, access, guard.as_ref())?,
         Kind::GeminiCli => match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
             Ok(v) => {
                 if let Some(msg) = v["error"]["message"].as_str() {
@@ -3892,13 +3892,126 @@ fn claude_denial_message(access: Access, denials: &[serde_json::Value]) -> Strin
     format!("{CLAUDE_TOOL_DENIED} Access mode is {mode}. Denied tools include {tools}.")
 }
 
+/// Why Claude Code denied the calls listed in its result, from the `permission_denied` events in the
+/// same stream. Those events quote the command, so they only choose between fixed sentences.
+fn claude_denial_reason(stdout: &str, denials: &[serde_json::Value]) -> Option<String> {
+    let reasons: std::collections::HashMap<String, &'static str> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "system" && event["subtype"] == "permission_denied")
+        .filter_map(|event| {
+            let detail = event["decision_reason"].as_str().unwrap_or_default();
+            let reason = match event["decision_reason_type"].as_str()? {
+                "safetyCheck" if detail.starts_with("Dangerous rm") => {
+                    "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode."
+                }
+                "safetyCheck" => "Claude Code's own safety check stopped it. It applies in every access mode.",
+                "hook" => "A Claude Code hook on this computer stopped it.",
+                "rule" => "A permission rule in Claude Code's settings stopped it.",
+                _ => return None,
+            };
+            Some((event["tool_use_id"].as_str()?.to_string(), reason))
+        })
+        .collect();
+    let known: Vec<&'static str> = denials
+        .iter()
+        .filter_map(|denial| reasons.get(denial["tool_use_id"].as_str()?).copied())
+        .collect();
+    let first = *known.first()?;
+    // Several different reasons would need a sentence each to stay accurate, so none is given.
+    if known.iter().any(|reason| *reason != first) {
+        return None;
+    }
+    // Don't let the reason for one call stand for another that came without one.
+    Some(if known.len() == denials.len() {
+        first.to_string()
+    } else {
+        format!("For {} of the {} denied calls: {first}", known.len(), denials.len())
+    })
+}
+
+#[derive(Default)]
+struct HookState {
+    linked_error: bool,
+    unlinked_error: bool,
+    armed_without_judgements: bool,
+}
+
+#[cfg(test)]
 fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> Result<String, String> {
+    claude_reply_with_hook_state(stdout, stderr, succeeded, access, HookState::default())
+}
+
+fn claude_reply_with_guard(
+    stdout: &str,
+    stderr: &str,
+    succeeded: bool,
+    access: Access,
+    guard: Option<&crate::command_guard::Armed>,
+) -> Result<String, String> {
+    let (linked_error, unlinked_error) = guard.map_or((false, false), |g| {
+        let denial_ids: Vec<String> = claude_result(stdout)
+            .and_then(|r| r["permission_denials"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|d| d["tool_use_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string))
+            .collect();
+        let refs: Vec<&str> = denial_ids.iter().map(String::as_str).collect();
+        g.hook_error_states(&refs)
+    });
+    let armed_without_judgements = guard.is_some_and(|g| g.armed() && !g.has_judgements());
+    claude_reply_with_hook_state(
+        stdout,
+        stderr,
+        succeeded,
+        access,
+        HookState { linked_error, unlinked_error, armed_without_judgements },
+    )
+}
+
+fn claude_reply_with_hook_state(
+    stdout: &str,
+    stderr: &str,
+    succeeded: bool,
+    access: Access,
+    hook_state: HookState,
+) -> Result<String, String> {
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
     let text = result["result"].as_str().unwrap_or_default().to_string();
     if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
-        let note = claude_denial_message(access, denials);
+        let mut note = claude_denial_message(access, denials);
+        let shell_denied = denials
+            .iter()
+            .any(|denial| matches!(denial["tool_name"].as_str(), Some("Bash" | "PowerShell")));
+        let reason = claude_denial_reason(stdout, denials);
+        if let Some(reason) = &reason {
+            note = format!("{note} {reason}");
+        }
+        if shell_denied {
+            if hook_state.linked_error {
+                let linked_note = if reason.is_some() {
+                    "Consilium's command-judge hook could not judge it."
+                } else {
+                    "Consilium's command-judge hook could not judge it, so it stopped it."
+                };
+                note = format!("{note} {linked_note}");
+            } else if hook_state.armed_without_judgements
+                && !hook_state.unlinked_error
+                && reason.as_deref().is_some_and(|r| r.contains("Claude Code hook"))
+            {
+                note = format!("{note} Consilium's command-judge hook recorded no decision for it.");
+            }
+            if hook_state.unlinked_error {
+                let unlinked_note = if reason.is_some() || hook_state.linked_error {
+                    "Consilium's command-judge hook also recorded an unlinked error in this turn."
+                } else {
+                    "Consilium's command-judge hook could not judge a command, so it stopped it."
+                };
+                note = format!("{note} {unlinked_note}");
+            }
+        }
         // A blocked file read doesn't make the rest of the answer unsafe, so keep that answer
         // with a note. Any other denied tool, an error, or a reply with command boxes (which could
         // retry the denied action through the human's terminal) still discards the reply.
@@ -4818,6 +4931,74 @@ mod plan_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn claude_denials_explain_known_stream_reasons() {
+        let event = |id: &str, kind: &str, reason: &str| {
+            serde_json::json!({
+                "type": "system",
+                "subtype": "permission_denied",
+                "tool_use_id": id,
+                "decision_reason_type": kind,
+                "decision_reason": reason,
+            })
+            .to_string()
+        };
+        let result = serde_json::json!({
+            "type": "result",
+            "is_error": false,
+            "result": "ok",
+            "permission_denials": [
+                {"tool_name": "Bash", "tool_use_id": "a"},
+                {"tool_name": "Bash", "tool_use_id": "b"},
+            ],
+        })
+        .to_string();
+        let reply = |events: &[String]| {
+            let stdout = if events.is_empty() {
+                result.clone()
+            } else {
+                format!("{}\n{result}", events.join("\n"))
+            };
+            claude_reply(&stdout, "", true, Access::Unrestricted).unwrap_err()
+        };
+        let plain = format!("{CLAUDE_TOOL_DENIED} Access mode is Unrestricted. Denied tools include Bash.");
+        let removal = event("a", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        let second = event("b", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        let delete = "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode.";
+        assert_eq!(reply(&[removal.clone(), second]), format!("{plain} {delete}"));
+        assert_eq!(
+            reply(&[event("a", "safetyCheck", "private reason"), event("b", "safetyCheck", "private reason")]),
+            format!("{plain} Claude Code's own safety check stopped it. It applies in every access mode.")
+        );
+        // One call's reason must not stand for the other, which came without one.
+        assert_eq!(reply(std::slice::from_ref(&removal)), format!("{plain} For 1 of the 2 denied calls: {delete}"));
+        // Unknown kinds, other calls and mixed reasons add nothing.
+        assert_eq!(reply(&[event("a", "private kind", "private reason")]), plain);
+        assert_eq!(reply(&[event("other", "safetyCheck", "Dangerous rm")]), plain);
+        assert_eq!(reply(&[removal.clone(), event("b", "hook", "private hook")]), plain);
+
+        // Per-call denial reasons stay visible even when a command-judge hook error also occurred.
+        let hook_event = event("a", "hook", "PreToolUse hook blocked");
+        let hook_stdout = format!("{hook_event}\n{result}");
+        assert_eq!(
+            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, HookState { linked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: A Claude Code hook on this computer stopped it. Consilium's command-judge hook could not judge it.")
+        );
+        let rm_stdout = format!("{removal}\n{result}");
+        assert_eq!(
+            claude_reply_with_hook_state(&rm_stdout, "", true, Access::Unrestricted, HookState { unlinked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: {delete} Consilium's command-judge hook also recorded an unlinked error in this turn.")
+        );
+        assert_eq!(
+            claude_reply_with_hook_state(&result, "", true, Access::Unrestricted, HookState { unlinked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} Consilium's command-judge hook could not judge a command, so it stopped it.")
+        );
+        assert_eq!(
+            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, HookState { armed_without_judgements: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: A Claude Code hook on this computer stopped it. Consilium's command-judge hook recorded no decision for it.")
+        );
     }
 
     #[test]
