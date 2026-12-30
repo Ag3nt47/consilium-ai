@@ -118,7 +118,7 @@ fn a_very_long_or_nested_command_ends() {
     let long = "echo hello world; ".repeat(60_000);
     let started = std::time::Instant::now();
     assert_eq!(level(&long), Some(Level::Stop), "nobody read its end");
-    assert_eq!(level(&"$(".repeat(40_000)).is_some(), true);
+    assert!(level(&"$(".repeat(40_000)).is_some());
     for open in ["$(", "`", "\"$(", "(", "{", "<(", "${"] { let _ = level(&format!("cat <<X\n{}\nX", open.repeat(60_000))); }
     let mut nested = "rm -rf /".to_string();
     for _ in 0..12 { nested = format!("eval {}", serde_json::to_string(&nested).unwrap()); }

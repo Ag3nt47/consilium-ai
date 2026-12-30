@@ -11,6 +11,9 @@ The tile **Freeze controls** in the Control Room, also from the live terminal. T
 - **Restart** ends the answer, waits until it is gone and asks the AI again. A command box runs only
   once: it cannot be restarted, and a restart of the AIs leaves it at work.
 
+Background work (workers and specialists) is ended by Interrupt all and Kill all, and a worker's job
+then waits until you let it go on. One job alone is ended in its own panel. A restart leaves it at work.
+
 Each works on one AI, or on all in the chat. Kill also works on every chat at once. After an
 interrupt or kill of all, nothing starts there until you write or approve something. A turn that
 the terminal command `consilium` runs is asked to stop; its programs are ended by that command.

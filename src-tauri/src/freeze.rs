@@ -121,6 +121,8 @@ async fn gone(runs: &[Arc<Run>], within: Duration) -> bool {
 pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>, action: Action) -> Result<Done, String> {
     if action == Action::Restart && run.is_some() { return Err("A command box runs once. Ask the AI for a new one.".into()); }
     let mut runs = chosen(conversation, agent, run);
+    // Only its own panel can tell a worker's job from the try it is at: ended here, it would be tried again.
+    if run.is_some() && runs.iter().any(|run| run.what == What::Beside) { return Err("This is background work. End it in its own panel, or end everything here.".into()); }
     // A box cannot be started again, so a restart of the AIs leaves it at work.
     if action == Action::Restart { runs.retain(|run| run.what == What::Turn); }
     let mut done = Done { ended: runs.len(), ..Done::default() };
@@ -139,6 +141,7 @@ pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option
     };
     for live in &runs {
         if live.what == What::Box { live.stop.cancel(); continue; }
+        if live.what == What::Beside { continue; }
         remember(&live.conversation, &live.agent);
         if agent.is_none() { continue; }
         match action {
@@ -159,6 +162,8 @@ pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option
             if action == Action::Restart { engine.stop_and_wait(id).await; } else { engine.stop_by_person(id)?; }
         }
     }
+    // After the conversations are stopped, so that a worker rests instead of trying again.
+    for live in runs.iter().filter(|live| live.what == What::Beside) { live.stop.cancel(); }
     let ended = gone(&runs, if action == Action::Restart { GONE } else { GRACE }).await;
     if action == Action::Kill {
         done.forced = tokio::task::spawn_blocking(move || finish_off(&family)).await.unwrap_or_default();

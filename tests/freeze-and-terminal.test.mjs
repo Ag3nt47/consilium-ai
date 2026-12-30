@@ -39,3 +39,8 @@ test("the panel never names a wall that is not there", () => {
   assert.deepEqual(sandbox.rungs.map((row) => rungState(row, sandbox, true).text), ["Not available", "Not available", "In use", "Works"]);
   assert.equal(rungState(sandbox.rungs[2], sandbox, false).text, "Works", "nothing is in use while it is off");
 });
+
+test("background work is not taken for an AI's answer", () => {
+  const [row] = freezeRows([{ id: "claude", name: "Claude" }], [run(1, { what: "beside" })], []);
+  assert.deepEqual([row.state, row.can.interrupt, row.can.restart], ["resting", false, false]);
+});

@@ -29,7 +29,7 @@ files can: a changed build script does what it says when you run it yourself.
 
 ## Keep the AIs' own programs in the project folder
 
-An AI that may change files starts behind the system sandbox. Its program and all it starts can
+An AI that may change files starts behind the system sandbox, also as a worker or a specialist. Its program and all it starts can
 write only the project folder, the program's own settings, the tools' caches and the temporary
 folder. The programs in `~/.cargo/bin`, `~/.bun/bin` and `~/go/bin` stay as they are. It limits writing. The AI can still read your files and use the network, which it needs.
 

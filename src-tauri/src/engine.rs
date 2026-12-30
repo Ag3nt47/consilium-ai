@@ -7673,6 +7673,20 @@ mod tests {
         verify_failed_desktop_admission_recovery(true).await;
     }
 
+    /// Takes the append lock as another writer would. A program that a test beside this one starts
+    /// has a copy of every open lock for the moment until it runs, so a lock just let go can still
+    /// be held then.
+    fn hold_appends(store: &Store, conversation: &str) -> std::fs::File {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match store.try_append_lock(conversation) {
+                Ok(lock) => return lock,
+                Err(why) => assert!(std::time::Instant::now() < until, "{why}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stopped_desktop_admission_retries_the_same_saved_message_after_append_contention() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -7683,7 +7697,7 @@ mod tests {
         impl Ui for ContendedUi {
             fn event(&self, event: &Event) {
                 if event.sender == "human" && event.text == "Desktop retry after contention" {
-                    let lock = self.store.try_append_lock(&event.conversation).unwrap();
+                    let lock = hold_appends(&self.store, &event.conversation);
                     self.locked.store(true, Ordering::SeqCst);
                     let _ = std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(30));
@@ -9177,7 +9191,7 @@ mod tests {
         };
 
         // A concurrent append must also leave ownership untouched.
-        let writing = term.store.try_append_lock(&conv).unwrap();
+        let writing = hold_appends(&term.store, &conv);
         assert_refused();
         drop(writing);
 

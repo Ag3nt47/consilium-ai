@@ -397,3 +397,31 @@ printf 'resumed %s' "$resumed" > "$out"
     let (second, _) = crate::provider_session::kept(session, run()).await;
     assert_eq!(second.unwrap(), "resumed 0199a213-81c0-7800-8aa1-bbab2a035a53");
 }
+
+/// The sandbox for the AIs' own programs and the freeze controls find a program by its run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_is_a_known_run_and_rests_after_a_kill_of_everything() {
+    static KNOWN: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+    fn looks(ask: Ask) -> Asking {
+        Box::pin(async move {
+            KNOWN.lock().unwrap().push((ask.data.clone(), crate::isolation::turns_on()));
+            made_up(ask).await
+        })
+    }
+    let set = set_up(COUNCIL);
+    let engine = &set.bench.engine;
+    crate::features::set(&engine.data, crate::isolation::TURNS, true).unwrap();
+    let id = start(engine, set.job(&["stuck"])).unwrap().id;
+    // It looks at the stop mark once an hour here: only the kill itself can end it in time.
+    step_with(engine, false, Duration::from_secs(3600), looks);
+    let mine = || crate::live_runs::rows(Some(&set.conversation), false).into_iter().find(|run| run.ended.is_none());
+    for _ in 0..2_000 { if KNOWN.lock().unwrap().iter().any(|(data, _)| *data == engine.data) { break; } tokio::time::sleep(Duration::from_millis(5)).await; }
+    assert!(KNOWN.lock().unwrap().iter().any(|(data, caged)| *data == engine.data && *caged), "the chosen sandbox covers a worker");
+    let run = mine().expect("the worker is listed").id;
+    let one = crate::freeze::act(engine, None, None, Some(run), crate::freeze::Action::Kill).await;
+    assert!(one.unwrap_err().contains("its own panel") && mine().is_some());
+    let done = crate::freeze::act(engine, Some(&set.conversation), None, None, crate::freeze::Action::Kill).await.unwrap();
+    assert_eq!(done.ended, 1);
+    let job = set.rest(&id).await;
+    assert_eq!((job.status, job.note.as_str()), (Status::Paused, "You pressed Stop."));
+}

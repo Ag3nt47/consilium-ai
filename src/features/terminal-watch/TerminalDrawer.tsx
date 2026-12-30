@@ -38,13 +38,13 @@ function Terminal({ run, name, now, elsewhere, fail }: { run: LiveRun; name: str
   // Stay at the newest line, unless the person scrolled up to read.
   useLayoutEffect(() => { if (follow.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [last]);
   const running = run.ended === null;
-  const title = run.what === "box" ? `Command box from ${name}` : name;
+  const title = run.what === "box" ? `Command box from ${name}` : run.what === "beside" ? `${name}, background work` : name;
   return (
     <section className="terminal" aria-label={title}>
       <header>
         <strong>{title}</strong>{elsewhere && <span className="kit-note">another conversation</span>}
         <Badge tone={running ? "busy" : "off"} mark>{running ? howLong(now - run.started) : "Ended"}</Badge>
-        {running && <button type="button" className="btn ghost small-btn" onClick={() => void freeze({ conversation: run.conversation, agent: run.what === "turn" ? run.agent : null, run: run.what === "box" ? run.id : null, action: "interrupt" }).catch((reason) => fail(sentence(reason)))}
+        {running && run.what !== "beside" && <button type="button" className="btn ghost small-btn" onClick={() => void freeze({ conversation: run.conversation, agent: run.what === "turn" ? run.agent : null, run: run.what === "box" ? run.id : null, action: "interrupt" }).catch((reason) => fail(sentence(reason)))}
           aria-label={`Interrupt ${title}`}>Interrupt</button>}
       </header>
       {run.lines.length > 0 ? (

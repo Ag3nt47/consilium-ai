@@ -31,6 +31,8 @@ pub enum What {
     Turn,
     /// A command box runs.
     Box,
+    /// An AI works beside the conversation: a worker's step, or a specialist's task.
+    Beside,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -71,7 +73,7 @@ pub struct Run {
     pub agent: String,
     pub what: What,
     pub started: u64,
-    /// Ends a command box. A turn is ended through its council.
+    /// Ends a command box or work beside the conversation. A turn is ended through its council.
     pub stop: CancellationToken,
     kept: Mutex<Kept>,
 }
@@ -107,10 +109,10 @@ impl Drop for Ending {
     }
 }
 
-async fn within<T>(data: PathBuf, conversation: &str, agent: &str, what: What, work: impl Future<Output = T>) -> T {
+async fn within<T>(data: PathBuf, conversation: &str, agent: &str, what: What, stop: CancellationToken, work: impl Future<Output = T>) -> T {
     let run = Arc::new(Run {
         id: NEXT.fetch_add(1, Ordering::Relaxed), data, conversation: conversation.into(), agent: agent.into(), what,
-        started: crate::store::now_ms(), stop: CancellationToken::new(), kept: Mutex::default(),
+        started: crate::store::now_ms(), stop, kept: Mutex::default(),
     });
     runs().push(run.clone());
     changed(&run.data);
@@ -122,12 +124,17 @@ async fn within<T>(data: PathBuf, conversation: &str, agent: &str, what: What, w
 /// `conversations` is the store's folder, which is in the data folder.
 pub async fn turn<T>(conversations: &Path, conversation: &str, agent: &str, work: impl Future<Output = T>) -> T {
     let data = conversations.parent().filter(|_| conversations.ends_with("conversations")).unwrap_or(conversations);
-    within(data.into(), conversation, agent, What::Turn, work).await
+    within(data.into(), conversation, agent, What::Turn, CancellationToken::new(), work).await
 }
 
 /// Runs one command box.
 pub async fn command_box<T>(data: &Path, conversation: &str, agent: &str, work: impl Future<Output = T>) -> T {
-    within(data.into(), conversation, agent, What::Box, work).await
+    within(data.into(), conversation, agent, What::Box, CancellationToken::new(), work).await
+}
+
+/// Runs an AI's work beside the conversation, which `stop` ends.
+pub async fn beside<T>(data: &Path, conversation: &str, agent: &str, stop: &CancellationToken, work: impl Future<Output = T>) -> T {
+    within(data.into(), conversation, agent, What::Beside, stop.clone(), work).await
 }
 
 /// The run this code works for. None in the tests that start a program directly.

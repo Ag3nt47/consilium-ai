@@ -456,7 +456,7 @@ async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Durat
         let (seen, sign, ui) = (first.clone(), state.clone(), engine.clone());
         let this = state.stop.child_token();
         let warm = job.steps[at].tries.last().is_some_and(|one| one.warm);
-        let mut asking = run(Ask {
+        let work = run(Ask {
             data: engine.data.clone(), agent, access: job.access, folder: job.folder.clone(), system: SYSTEM.into(), prompt: prompt(&job, at, warm),
             session: job.session.clone(), model: engine.config.model(agent.id), stop: this.clone(),
             beat: Arc::new(move |signal| {
@@ -471,6 +471,9 @@ async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Durat
                 }
             }),
         });
+        // Known as a run of this computer, the program gets the sandbox the person chose for the AIs,
+        // and the freeze controls end it with everything else.
+        let mut asking = Box::pin(crate::live_runs::beside(&engine.data, &job.conversation, agent.id, &this, work));
         let limit = job.stall_minutes * 60_000;
         let mut stalled = false;
         let (reply, session) = loop {
@@ -490,6 +493,7 @@ async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Durat
                 }
             }
         };
+        drop(asking);
         // The next start of the app finds this step as one that was cut off, and says so.
         if state.leaving.load(Ordering::SeqCst) && reply.is_err() { continue; }
         let now = crate::store::now_ms();

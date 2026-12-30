@@ -907,20 +907,21 @@ async fn run_turn(
     };
     let chosen = engine.config.model(agent.id);
     if let Some(why) = crate::limits::sits_out(&engine.data, &engine.store, engine.ui.as_ref(), &specialist.conversation, agent) { return Err(why); }
-    let reply = agents::run_with_files_observed(
+    let files = crate::attach::Files::default();
+    let work = agents::run_with_files_observed(
         agent,
         access,
         Some(&isolated.dir),
         &system,
         &prompt,
-        &crate::attach::Files::default(),
+        &files,
         token,
         Some(activity),
         Vec::new(),
         chosen.as_deref(),
         local_window,
-    )
-    .await?;
+    );
+    let reply = crate::live_runs::beside(&engine.data, &specialist.conversation, agent.id, token, work).await?;
     // Keep provider quota accounting in the same conversation store as ordinary council turns.
     let _ = engine
         .store

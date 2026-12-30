@@ -13,6 +13,7 @@ let demoRuns: LiveRun[] = [
     { n: 1, from: "command", text: "npm run build" }, { n: 2, from: "out", text: "vite building for production..." }, { n: 3, from: "out", text: "transforming (212) src/App.tsx" } ] },
   { id: 4, conversation: "demo", agent: "gemini", what: "turn", started: now - 400_000, ended: now - 240_000, program: false, command: null, lines: [
     { n: 1, from: "command", text: "deploy --token [secret removed]" }, { n: 2, from: "err", text: "error: no such host" } ] },
+  { id: 5, conversation: "demo", agent: "claude", what: "beside", started: now - 130_000, ended: null, program: true, command: null, lines: [] },
 ];
 
 /** The runs of a conversation, or of all with null. In the demo they belong to whatever is open. */
