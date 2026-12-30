@@ -399,6 +399,8 @@ export interface Conversation {
   id: string;
   title: string;
   created: number;
+  /** Provided by the native store for a copy whose original is on another computer. */
+  mirrored_at?: number | null;
   updated: number;
   /** Project folder the AIs may work in, subject to each AI's access level. */
   workspace: string | null;
