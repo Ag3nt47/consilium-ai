@@ -15,13 +15,27 @@ fn short(job: &str) -> String {
     job.chars().filter(char::is_ascii_alphanumeric).take(8).collect()
 }
 
-pub fn branch(job: &str) -> String {
-    format!("consilium/night-{}", short(job))
+/// What the work is for and its short name. A night-shift job has a bare id; a trial of another
+/// feature has the feature's word before it, as in `evolve:<id>`.
+fn named(job: &str) -> (&str, String) {
+    match job.split_once(':') {
+        Some((kind, id)) => (kind, short(id)),
+        None => (FOLDER, short(job)),
+    }
 }
 
-fn root(data: &Path, job: &str) -> PathBuf {
-    data.join(FOLDER).join(short(job))
+pub fn branch(job: &str) -> String {
+    let (kind, name) = named(job);
+    format!("consilium/{kind}-{name}")
 }
+
+pub(crate) fn root(data: &Path, job: &str) -> PathBuf {
+    let (kind, name) = named(job);
+    data.join(FOLDER).join(if kind == FOLDER { name } else { format!("{kind}-{name}") })
+}
+
+/// Where all copies are.
+pub fn folder(data: &Path) -> PathBuf { data.join(FOLDER) }
 
 /// The one repository of a project folder.
 pub fn repo_of(project: &Path) -> Result<PathBuf, String> {
@@ -148,7 +162,7 @@ pub fn merge(project: &Path, job: &str, title: &str, only_onto: Option<&str>) ->
         return Err("The project has changes that are not committed. Commit them first.".into());
     }
     let branch = branch(job);
-    git(&repo, &["merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", &format!("Night shift: {title}"), &branch]).map(|_| ()).map_err(|why| {
+    git(&repo, &["merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", &if named(job).0 == FOLDER { format!("Night shift: {title}") } else { title.to_owned() }, &branch]).map(|_| ()).map_err(|why| {
         let _ = git(&repo, &["merge", "--abort"]);
         format!("{branch} could not be merged, and nothing was changed. {why}")
     })
@@ -173,7 +187,7 @@ pub fn remove(data: &Path, project: &Path, job: &str, branch_too: bool) -> Resul
     Ok(())
 }
 
-fn remove_folder(root: &Path) -> Result<(), String> {
+pub(crate) fn remove_folder(root: &Path) -> Result<(), String> {
     if !root.exists() {
         return Ok(());
     }

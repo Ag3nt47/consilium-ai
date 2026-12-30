@@ -60,7 +60,7 @@ The permission to run commands holds in the jobs' own chats and ends with the jo
 
 ## Not there yet
 
-- Files are not locked between jobs that run side by side.
+- Files are not locked between jobs that run side by side. With [Keep work in copies out of each other's files](SELF_MAINTENANCE.md) on, a job that holds a file of another does not count as finished.
 - Nothing is released or pushed by itself. That stays yours.
 - A review is another AI's reading of the change. It finds faults; it does not prove there are none.
 - The night shift has been tested with scripted AIs, and not yet through a whole night with real ones.

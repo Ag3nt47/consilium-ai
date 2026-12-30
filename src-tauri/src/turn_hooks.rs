@@ -66,6 +66,7 @@ pub const HOOKS: &[Hook] = &[
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement
+    Hook { switch: Some(crate::repair_feedback::SWITCH), run: crate::repair_feedback::after_answer },
     #[cfg(test)]
     crate::test_support::HOOK,
 ];

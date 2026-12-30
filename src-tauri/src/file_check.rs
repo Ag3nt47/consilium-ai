@@ -129,7 +129,7 @@ fn read(project: &Path, path: &str, text: &str, programs: &mut Programs) -> Vec<
             if matches!(kind.as_str(), "js" | "mjs" | "cjs") && !compiled(project) { found.extend(programs.script(text, 0)); }
         }
         "py" => found.extend(programs.python(text)),
-        _ => {}
+        other => found.extend(programs.other(other, text)),
     }
     found
 }
@@ -322,6 +322,14 @@ impl Programs {
             }
         }
         said
+    }
+
+    fn other(&mut self, kind: &str, text: &str) -> Option<Fault> {
+        if self.left == 0 || !crate::syntax_programs::reads(kind) { return None; }
+        self.left -= 1;
+        let name = format!("read.{kind}");
+        self.put(&name, text)?;
+        crate::syntax_programs::fault(kind, text, &self.folder, &name).map(|(line, about)| Fault { line, about })
     }
 
     fn python(&mut self, text: &str) -> Option<Fault> {

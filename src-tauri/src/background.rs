@@ -37,6 +37,10 @@ pub const WATCHERS: &[Watcher] = &[
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement
+    Watcher { name: "idle maintenance", switch: Some(crate::idle_maintenance::SWITCH), every: Duration::from_secs(60), step: crate::idle_maintenance::step },
+    Watcher { name: "file claims", switch: Some(crate::file_claims::SWITCH), every: Duration::from_secs(20), step: crate::file_claims::step },
+    Watcher { name: "repair feedback", switch: Some(crate::repair_feedback::SWITCH), every: Duration::from_secs(3), step: crate::repair_feedback::step },
+    Watcher { name: "step times", switch: Some(crate::step_times::SWITCH), every: Duration::from_secs(60), step: crate::step_times::step },
 ];
 
 /// Starts everything that features do by themselves.
@@ -53,6 +57,7 @@ pub fn start_all(engine: &Arc<Engine>) {
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement
+    engine.background(crate::step_times::stop_when_off(engine.clone()));
 }
 
 /// Ends what must not outlive the app: child processes, containers, listeners. Called once as the

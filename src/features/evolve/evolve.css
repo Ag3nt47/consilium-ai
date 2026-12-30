@@ -1,0 +1,24 @@
+.evolve-parts { display: flex; flex-direction: column; gap: var(--k-5); }
+.evolve-end { align-self: flex-start; }
+.evolve-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--k-3) var(--k-4); align-items: start; }
+.evolve-form > .evolve-whole { grid-column: 1 / -1; }
+.evolve-form label { display: flex; flex-direction: column; gap: var(--k-1); font-size: var(--k-type-2); color: var(--k-dim); }
+.evolve-form :is(input, select):not([type="checkbox"], [type="radio"]) { width: 100%; min-width: 0; min-height: 34px; padding: 0 var(--k-3); color: var(--text); background: var(--k-well); border: 1px solid var(--k-line); border-radius: var(--k-corner); font: var(--k-type-3) var(--font); }
+.evolve-form :is(input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.evolve-form ::placeholder { color: var(--k-dim); opacity: 1; }
+.evolve-form option { color: var(--text); background: var(--k-surface); }
+.evolve-add { display: flex; gap: var(--k-2); }
+.evolve-add .btn { flex: none; }
+.evolve-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.evolve-form legend { margin-bottom: var(--k-1); padding: 0; font-size: var(--k-type-2); color: var(--k-dim); }
+.evolve-choice { display: flex; flex-wrap: wrap; gap: var(--k-1) var(--k-4); }
+.evolve-choice label { flex-direction: row; align-items: center; gap: var(--k-2); color: var(--text); }
+.evolve-choice[data-stack] { flex-direction: column; }
+.evolve-files { display: flex; flex-wrap: wrap; gap: var(--k-2); margin: 0; padding: 0; list-style: none; }
+.evolve-files li { display: flex; align-items: center; gap: var(--k-2); padding: 2px var(--k-2); background: var(--k-raised); border: 1px solid var(--k-line); font: var(--k-type-2) var(--k-figures); overflow-wrap: anywhere; }
+.evolve-idea { display: block; overflow-wrap: anywhere; }
+.evolve-why { display: block; max-height: 9em; overflow: auto; color: var(--k-dim); font-size: var(--k-type-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.evolve-steps { display: grid; gap: var(--k-2); margin: 0; padding: 0; list-style: none; }
+.evolve-steps li { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: var(--k-3); align-items: baseline; }
+.evolve-steps li > :first-child { justify-self: start; }
+@media (max-width: 640px) { .evolve-form { grid-template-columns: minmax(0, 1fr); } }

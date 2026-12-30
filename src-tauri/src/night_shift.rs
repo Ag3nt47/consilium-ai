@@ -259,6 +259,44 @@ pub struct Changes {
     pub cut: bool,
 }
 
+/// What `idle_maintenance` goes by.
+pub struct Work {
+    pub set_up: bool,
+    pub running: bool,
+    pub last: Option<Shift>,
+    /// The job that would come first.
+    pub next: Option<String>,
+    pub tokens: u64,
+    pub home: Option<String>,
+    pub project: Option<String>,
+    pub open: Vec<Job>,
+}
+
+/// Where jobs keep files that nobody has merged yet, for `file_claims`.
+pub fn places(data: &Path) -> Vec<crate::file_claims::Place> {
+    saved::read_json::<Saved>(&data.join(FILE)).ok().flatten().unwrap_or_default().jobs.into_iter().filter_map(|job| {
+        let ready = job.state == State::Ready;
+        if !ready && !job.state.at_work() && job.state != State::NeedsYou { return None; }
+        Some(crate::file_claims::Place {
+            conversation: job.conversation?, title: job.title, project: job.project.into(), shared: job.list_file,
+            folder: job.copy.map(PathBuf::from)?, base: job.base, files: ready.then_some(job.names),
+        })
+    }).collect()
+}
+
+/// Every job that is written down, for `stale_files`. One that cannot be read is an error.
+pub fn owners(data: &Path) -> Result<Vec<crate::stale_files::Owner>, String> {
+    let path = data.join(FILE);
+    let all = saved::read_json::<Saved>(&path).map_err(|fault| fault.of(&path))?.unwrap_or_default().jobs;
+    Ok(all.into_iter().map(|one| crate::stale_files::Owner { job: one.id, title: one.title, merged: one.state == State::Merged, project: one.project.into() }).collect())
+}
+
+/// The project a job's conversation works on, which is not the folder of its copy.
+pub fn project_of(data: &Path, conversation: &str) -> Option<String> {
+    is_job(data, conversation).then(|| saved::read_json::<Saved>(&data.join(FILE)).ok().flatten())??.jobs.into_iter()
+        .find(|job| job.conversation.as_deref() == Some(conversation)).map(|job| job.project)
+}
+
 static FILES: Mutex<()> = Mutex::new(());
 static CACHE: crate::file_cache::FileCache<Option<std::collections::HashSet<String>>> = crate::file_cache::FileCache::new();
 
@@ -430,7 +468,7 @@ fn new_job(project: &str, title: &str, detail: &str, done_when: Vec<String>, sou
 }
 
 /// The verdict of a review, if this message gives one: passed, and what was said.
-fn verdict(text: &str) -> Option<(bool, String)> {
+pub(crate) fn verdict(text: &str) -> Option<(bool, String)> {
     let mut fenced = false;
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let mut found = None;
@@ -618,6 +656,7 @@ impl Engine {
         for conversation in all.jobs.iter().filter(|job| job.state == State::NeedsYou).filter_map(|job| job.conversation.as_ref()) {
             auto_run::set(self.store.dir(), conversation, false)?;
         }
+        crate::night_checkpoint::tidy(&self.data, &all.jobs);
         let shift = all.shift.as_ref().expect("just ended");
         if let Some(home) = all.home.as_deref().filter(|home| self.store.meta(home).is_ok()) {
             self.note(home, &report(shift, &all.jobs))?;
@@ -647,19 +686,12 @@ impl Engine {
         let Some(project) = all.project.clone() else { return Ok(None) };
         let mut job = None;
         if all.settings.from_list {
-            let elsewhere = self.night_titles_elsewhere();
-            job = night_list::open_items(Path::new(&project)).into_iter()
-                .filter(|item| item.not_alone.is_none())
-                // Finished, set aside or waiting to be merged: once is enough until the list changes.
-                .find(|item| !all.jobs.iter().any(|job| job.project == project && job.key.as_deref() == Some(&item.key)) && !elsewhere.contains(&short(&item.title, TITLE)))
-                .map(|item| {
-                    let mut job = new_job(&project, &item.title, &item.detail, vec![], Source::List);
-                    (job.key, job.list_file) = (Some(item.key), Some(item.file.to_owned()));
-                    job
-                });
+            job = self.night_listed(all, &project);
         }
         if job.is_none() && all.settings.look && !shift.looked && !others {
-            job = Some(own_idea(&project));
+            let mut idea = own_idea(&project);
+            idea.detail.push_str(&crate::step_times::evidence(&self.data, Path::new(&project)));
+            job = Some(idea);
         }
         if let Some(job) = &job {
             edit(&self.data, |all| {
@@ -671,10 +703,59 @@ impl Engine {
         Ok(job)
     }
 
+    /// The next open entry of the project's list that nobody has taken.
+    fn night_listed(&self, all: &Saved, project: &str) -> Option<Job> {
+        let elsewhere = self.night_titles_elsewhere();
+        night_list::open_items(Path::new(project)).into_iter()
+            .filter(|item| item.not_alone.is_none())
+            // Finished, set aside or waiting to be merged: once is enough until the list changes.
+            .find(|item| !all.jobs.iter().any(|job| job.project == project && job.key.as_deref() == Some(&item.key)) && !elsewhere.contains(&short(&item.title, TITLE)))
+            .map(|item| {
+                let mut job = new_job(project, &item.title, &item.detail, vec![], Source::List);
+                (job.key, job.list_file) = (Some(item.key), Some(item.file.to_owned()));
+                job
+            })
+    }
+
+    /// What there is to do, without beginning any of it.
+    pub(crate) fn night_work(&self, now: u64) -> Result<Work, String> {
+        let all = load(&self.data)?;
+        let project = all.project.clone();
+        let waiting = all.jobs.iter().find(|job| job.state == State::Waiting).map(|job| job.title.clone());
+        let listed = || project.as_deref().filter(|_| all.settings.from_list).and_then(|project| self.night_listed(&all, project)).map(|job| job.title);
+        // One idea of its own a day is enough when nobody asked for any.
+        let looked = all.jobs.iter().any(|job| job.source == Source::Look && now.saturating_sub(job.added) < 24 * 60 * MINUTE);
+        let idea = || (all.settings.look && !looked && project.is_some()).then(|| "one improvement that can be measured".to_owned());
+        let next = waiting.or_else(listed).or_else(idea);
+        Ok(Work {
+            set_up: all.settings.commands && project.is_some(), running: all.running(), last: all.shift.clone(), next, tokens: all.settings.tokens, home: all.home.clone(),
+            open: all.jobs.iter().filter(|job| !matches!(job.state, State::Merged | State::SetAside)).cloned().collect(), project,
+        })
+    }
+
     /// Jobs that linked computers' night shifts took: their conversations are copied here.
     fn night_titles_elsewhere(&self) -> Vec<String> {
         self.store.list().into_iter().filter(|meta| crate::peer_sync::is_mirror(&meta.id))
             .filter_map(|meta| meta.title.split_once(TITLE_START).map(|(_, title)| title.to_owned())).collect()
+    }
+
+    /// Whether a linked computer began this entry of the shared list first. Two that begin within
+    /// the seconds a conversation takes to be copied both see it, and both come to the same answer.
+    fn night_taken_elsewhere(&self, job: &Job, conversation: &str) -> bool {
+        if job.source != Source::List { return false; }
+        let Ok(mine) = self.store.meta(conversation) else { return false };
+        let entry = |title: &str| title.split_once(TITLE_START).map(|(_, title)| title.to_owned());
+        // Copies keep the time the owner's conversation began, so both compare the same two times.
+        entry(&mine.title).is_some() && self.store.list().into_iter()
+            .any(|other| other.mirrored_at.is_some() && other.created < mine.created && mine.created - other.created < 30 * MINUTE && entry(&other.title) == entry(&mine.title))
+    }
+
+    fn night_leave_to_other(self: &Arc<Self>, job: &Job) -> Result<(), String> {
+        if let Some(conversation) = &job.conversation { self.night_quiet(conversation); }
+        night_copy::remove(&self.data, Path::new(&job.project), &job.id, true)?;
+        edit_job(&self.data, &job.id, |job| {
+            (job.state, job.why, job.ended, job.copy) = (State::SetAside, Some("A linked computer began this entry first and is on it.".into()), Some(now_ms()), None);
+        })
     }
 
     fn night_start(self: &Arc<Self>, all: &Saved, job: Job, now: u64) -> Result<(), String> {
@@ -713,7 +794,8 @@ impl Engine {
         self.let_go(conversation);
         if let Some(open) = mission::active(&self.data, conversation) {
             edit_job(&self.data, id, |job| job.mission = Some(open.id))?;
-            return self.night_ask(conversation, GOES_ON);
+            let events = self.store.load(conversation).unwrap_or_default();
+            return self.night_ask(conversation, &format!("{GOES_ON}{}", crate::night_checkpoint::hand_over(&self.data, &job, &events)));
         }
         // An AI the person switched off where they set this up stays off here.
         if let Some(home) = &all.home {
@@ -776,6 +858,9 @@ impl Engine {
         if self.held(&conversation) {
             return self.night_end("You pressed Stop.").map(|_| Next::Done);
         }
+        if self.night_taken_elsewhere(&job, &conversation) {
+            return self.night_leave_to_other(&job).map(|_| Next::Done);
+        }
         if shift.until.is_some_and(|until| now >= until) {
             return self.night_end("The night is over. The job it was on goes on next time.").map(|_| Next::Done);
         }
@@ -798,7 +883,7 @@ impl Engine {
             // Whoever was asked last had no allowance left, so somebody is asked now.
             if !self.busy(&conversation) && job.state == State::Working && mission::active(&self.data, &conversation).is_some()
                 && !self.night_waits_for_person(&conversation, now) {
-                self.night_ask(&conversation, GOES_ON)?;
+                self.night_ask(&conversation, &format!("{GOES_ON}{}", crate::night_checkpoint::hand_over(&self.data, &job, &events)))?;
             }
             return Ok(Next::Wait);
         }
@@ -856,6 +941,9 @@ impl Engine {
         if job.seen.last() == Some(&state) {
             return Ok(false);
         }
+        // The files changed, so what is kept about the job is brought up to date.
+        let events = job.conversation.as_deref().and_then(|id| self.store.load(id).ok()).unwrap_or_default();
+        crate::night_checkpoint::hand_over(&self.data, job, &events);
         edit_job(&self.data, &job.id, |job| {
             job.seen.push(state.clone());
             if job.seen.len() > 40 { job.seen.remove(0); }
@@ -868,6 +956,10 @@ impl Engine {
         let base = job.base.clone().unwrap_or_default();
         let commit = night_copy::commit(copy, &job.title)?;
         let mut names = night_copy::touched(copy, &base)?;
+        let others = crate::file_claims::of_others(self, copy, &names.iter().filter(|name| job.list_file.as_ref() != Some(name)).cloned().collect::<Vec<_>>());
+        if !others.is_empty() {
+            return self.night_fail(job, &format!("It changes files that other work has: {}. Do it without them, or leave the job until that work is merged.", others.join(", ")), false);
+        }
         let files = names.len();
         names.truncate(NAMES);
         self.night_lessons(job, events);

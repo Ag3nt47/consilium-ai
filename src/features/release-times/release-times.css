@@ -1,0 +1,2 @@
+.release-findings { display: grid; gap: var(--k-2); max-width: 80ch; margin: 0 0 var(--k-3); padding: 0; list-style: none; }
+.release-findings li { padding-left: var(--k-3); border-left: 2px solid var(--k-line); }

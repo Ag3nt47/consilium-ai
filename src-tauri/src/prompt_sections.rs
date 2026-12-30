@@ -83,6 +83,7 @@ pub const SECTIONS: &[Section] = &[
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement
+    Section { name: "files-of-other-work", place: Place::Live, switch: Some(crate::file_claims::SWITCH), max_chars: 1_600, local_chars: 500, text: crate::file_claims::for_prompt },
     #[cfg(test)]
     crate::test_support::SYSTEM_SECTION,
     #[cfg(test)]

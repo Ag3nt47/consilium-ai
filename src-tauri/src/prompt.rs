@@ -256,15 +256,33 @@ fn summarize_git(folder: &str, header: &str, changed: usize, truncated: bool) ->
     out
 }
 
+/// The arguments of a Git command and what it leaves out.
+fn leaving_out<'a>(args: &[&'a str], without: &'a [String]) -> Vec<&'a str> {
+    args.iter().copied().chain(without.iter().map(String::as_str)).collect()
+}
+
+/// How AIs that can change files share the work. handoff_check.rs asks with the same words.
+pub(crate) const COUNCIL_WORK: &str = "\n\nFor council implementation, work at full capacity and assign deliverables and file scope once with @mentions. \
+Build your part and review related changes. Skip greetings, repeated plans and unchanged code. \
+Report handoffs with one field per line: Status:, Files:, Artifacts:, Tests:, Blocker:, Next:. Omit empty fields. Use artifact paths or PR and workflow run links instead of copying output. \
+Resolve routine choices and use REQUEST: for decisions that belong to the human. \
+Working rules across computers and tasks:\n\
+- Git worktrees: when working on code concurrently with other AIs, work in an isolated git worktree \
+(`git worktree add ../consilium-<feature> -b ai/<handle>/<task-id>`) rather than editing the main checkout directly. \
+Leave the primary checkout clean for reading, and remove completed worktrees.\n\
+- Resource-aware builds: direct heavy builds to the computer or drive with sufficient disk space (e.g. on Windows \
+use D: for Cargo targets when C: is tight; offload releases to the Mac).";
+
 /// Returns just the bounded Git-issued diagnostics. The offending lines belong to the diff,
 /// not the preflight report. A failed check invocation is distinct from a detected issue.
 fn patch_preflight(workspace: &Path) -> Option<String> {
+    let without = crate::project_ignore::pathspecs(workspace);
     let (status, report) = git_capture(
         workspace,
-        &[
+        &leaving_out(&[
             "-c", "core.whitespace=cr-at-eol", "diff", "--check", "--no-ext-diff", "--no-textconv",
-            "HEAD", "--", ".", ":(exclude,attr:linguist-generated)",
-        ],
+            "HEAD", "--", ".",
+        ], &without),
         4096,
     )?;
     if status.success() {
@@ -307,9 +325,10 @@ fn append_patch_diagnostics(out: &mut String, report: &str, limit: usize) -> usi
 /// Check a small sample of new files without staging them or inserting their contents into prompts.
 fn untracked_preflight(workspace: &Path) -> Option<String> {
     let deadline = Instant::now() + GIT_COMMAND_TIMEOUT;
+    let without = crate::project_ignore::pathspecs(workspace);
     let (status, files) = git_capture_until(
         workspace,
-        &["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude,attr:linguist-generated)"],
+        &leaving_out(&["ls-files", "--others", "--exclude-standard", "-z", "--", "."], &without),
         4096,
         deadline,
     )?;
@@ -374,19 +393,18 @@ fn workspace_prompt(workspace: &Path, status: &GitOutput, detailed: bool) -> Opt
         status_end -= 1;
     }
     let status_excerpt = &status.shown[..status_end];
+    let without = crate::project_ignore::pathspecs(workspace);
     let read_tracked_diff = || {
         git_output(
             workspace,
-            &[
-                "diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=1", "--", ".", ":(exclude,attr:linguist-generated)",
-            ],
+            &leaving_out(&["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=1", "--", "."], &without),
             diff_limit,
         )
         .or_else(|| {
             // An unborn repository has no HEAD yet, but its index can still be described.
             git_output(
                 workspace,
-                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=1", "--", ".", ":(exclude,attr:linguist-generated)"],
+                &leaving_out(&["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=1", "--", "."], &without),
                 diff_limit,
             )
         })
@@ -443,11 +461,16 @@ fn workspace_prompt(workspace: &Path, status: &GitOutput, detailed: bool) -> Opt
         out.push_str(&preflight);
     }
     if !diff_text.is_empty() {
-        out.push_str("\n\nCurrent diff excerpt (files marked linguist-generated appear in Git status above):\n");
+        out.push_str("\n\nCurrent diff excerpt (files a tool wrote appear in Git status above only):\n");
         out.push_str(&diff_text);
         if diff.truncated {
             out.push_str("\n… diff truncated; inspect the workspace for the complete change");
         }
+    }
+    let own = crate::project_ignore::told(workspace);
+    if !own.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&own);
     }
     out.push_str("\nRe-read any file immediately before changing it; another participant may edit after this snapshot.");
     Some(out)
@@ -1192,18 +1215,7 @@ other than a policy or access denial.",
         s.push_str(crate::tasks::handoff::GUIDANCE);
     }
     if ctx.workspace.is_some() && matches!(ctx.access, Access::Edit | Access::Own | Access::Unrestricted) {
-        s.push_str(
-            "\n\nFor council implementation, work at full capacity and assign deliverables and file scope once with @mentions. \
-Build your part and review related changes. Skip greetings, repeated plans and unchanged code. \
-Report handoffs with one field per line: Status:, Files:, Artifacts:, Tests:, Blocker:, Next:. Omit empty fields. Use artifact paths or PR and workflow run links instead of copying output. \
-Resolve routine choices and use REQUEST: for decisions that belong to the human. \
-Working rules across computers and tasks:\n\
-- Git worktrees: when working on code concurrently with other AIs, work in an isolated git worktree \
-(`git worktree add ../consilium-<feature> -b ai/<handle>/<task-id>`) rather than editing the main checkout directly. \
-Leave the primary checkout clean for reading, and remove completed worktrees.\n\
-- Resource-aware builds: direct heavy builds to the computer or drive with sufficient disk space (e.g. on Windows \
-use D: for Cargo targets when C: is tight; offload releases to the Mac).",
-        );
+        s.push_str(COUNCIL_WORK);
     }
     if may_prepare_offline_update(agents::is_local_id(me), ctx) {
         s.push_str(OFFLINE_UPDATE_GUIDANCE);

@@ -1,0 +1,6 @@
+.handoff-points { display: grid; gap: var(--k-1); margin: var(--k-2) 0; padding: 0; list-style: none; }
+.handoff-points li { display: flex; gap: var(--k-2); align-items: baseline; }
+.handoff-points .kit-badge { flex: none; }
+.handoff-said { max-height: 220px; margin: var(--k-2) 0 var(--k-3); padding: var(--k-3); overflow: auto; border: 1px solid var(--k-line); background: var(--k-well); font-size: var(--k-type-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.handoff-ask select { min-height: 34px; padding: 0 var(--k-3); color: var(--text); background: var(--k-well); border: 1px solid var(--k-line); border-radius: var(--k-corner); font: var(--k-type-3) var(--font); }
+.handoff-ask select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

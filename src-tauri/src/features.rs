@@ -59,6 +59,78 @@ pub const FLAGS: &[Flag] = &[
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement
+    Flag {
+        id: "evolve_code",
+        title: "Improve code by trial and measurement",
+        note: "The AIs write many small variations of files you choose. Each is checked and measured in a copy of the project, and only what measures better is offered to you, on a branch. Every run and every merge asks you first.",
+        pane: "tools",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "update_proposals",
+        title: "Propose one update from the evidence",
+        note: "One AI writes a single small change for a failing check or an open entry of your project's list. It is tried in a copy, reviewed by another AI, and comes back as a branch. Every run and every merge asks you first.",
+        pane: "tools",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "idle_maintenance",
+        title: "Start the night shift when the council is idle",
+        note: "When nobody has written for twenty minutes and nothing runs, the night shift takes its next job at any hour, with the project, limits and yes to commands you set there. It gives way to your work and to updates.",
+        pane: "council",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "file_claims",
+        title: "Keep work in copies out of each other's files",
+        note: "When several conversations or night-shift jobs change one project in copies of their own, each file belongs to the first that changed it. The others are told, and a job that holds a file of another is not accepted.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "repair_feedback",
+        title: "Hand faults straight back to the AI that made them",
+        note: "After an answer, the files it changed are read for broken syntax, marks of a merge and imports that lead nowhere. What is found goes back to the same AI, twice at most, which uses your allowance.",
+        pane: "council",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "step_times",
+        title: "Measure how long the app's own steps take",
+        note: "Counts and milliseconds for each kind of request the window makes, kept on this computer. Never what was asked or answered. The night shift can use the slowest ones as evidence.",
+        pane: "application",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "release_times",
+        title: "Measure how long updates take",
+        note: "Notes on this computer when each update was found, loaded, installed and first ran. Release times at GitHub are read with your own login when you press the button. Nothing is sent anywhere.",
+        pane: "application",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "handoff_check",
+        title: "Measure how AIs hand work over",
+        note: "Asks one AI four fixed, made-up questions and counts what can be counted: whether the next AI could read the answer, whether it went to the right one, and how long it is. You approve every round. Nothing of your project is sent.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "stale_files",
+        title: "Clear up after finished work",
+        note: "Finds copies and merged branches that Consilium's own jobs left behind, and proves that nothing in them is missing from your project. You approve each piece before it is deleted.",
+        pane: "application",
+        needs: "",
+        widens_ai: false,
+    },
     #[cfg(test)]
     crate::test_support::FLAG,
 ];
