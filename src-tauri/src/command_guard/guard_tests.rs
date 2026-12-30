@@ -83,11 +83,28 @@ fn an_answer_after_a_refusal_is_kept_and_other_denials_still_count() {
     let folder = temp("guard-denials");
     on(&folder.0);
     let guard = armed(&folder.0, &folder.0, true);
-    let _ = answer(&guard.spec, &question("rm -rf ~", &folder.0));
+    let question_with_id = serde_json::json!({ "tool_name": "Bash", "tool_use_id": "call-1", "cwd": &folder.0, "tool_input": { "command": "rm -rf ~" } }).to_string();
+    let _ = answer(&guard.spec, &question_with_id);
     let result = |command: &str| serde_json::json!({ "type": "result", "result": "Done another way.", "permission_denials": [{ "tool_name": "Bash", "tool_input": { "command": command } }] }).to_string();
+    let by_id = serde_json::json!({ "type": "result", "result": "Done another way.", "permission_denials": [{ "tool_name": "Bash", "tool_use_id": "call-1" }] }).to_string();
     let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap()["permission_denials"].as_array().unwrap().len();
     assert_eq!(read(guard.without_own_refusals(&result("rm -rf ~"))), 0);
+    assert_eq!(read(guard.without_own_refusals(&by_id)), 0);
     assert_eq!(read(guard.without_own_refusals(&result("something else"))), 1);
+}
+
+#[test]
+fn unreadable_hook_inputs_record_a_hook_error_and_never_strip_denials() {
+    let folder = temp("guard-hook-error");
+    on(&folder.0);
+    let guard = armed(&folder.0, &folder.0, true);
+    std::fs::write(&guard.file, serde_json::to_string(&guard.spec).unwrap()).unwrap();
+    assert_eq!(worker_run(Some(&guard.file), "{".as_bytes()), 2);
+    assert!(guard.hook_failed());
+    assert!(guard.refused().is_empty());
+    let denied = serde_json::json!({ "type": "result", "result": "x", "permission_denials": [{ "tool_name": "Bash", "tool_input": { "command": "ls" } }] }).to_string();
+    let kept = serde_json::from_str::<serde_json::Value>(&guard.without_own_refusals(&denied)).unwrap();
+    assert_eq!(kept["permission_denials"].as_array().unwrap().len(), 1);
 }
 
 /// The fingerprint is Codex's own (0.180): another text or another order of it is not trusted, and
