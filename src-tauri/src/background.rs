@@ -35,6 +35,7 @@ pub const WATCHERS: &[Watcher] = &[
     // lane: mesh-storage
     // lane: bridges-vault
     // lane: ui-browser-spatial
+    Watcher { name: "browser plans", switch: Some(crate::web_agent::SWITCH), every: Duration::from_secs(1), step: crate::web_agent::step },
     // lane: security-compliance
     // lane: self-improvement
 ];
@@ -65,6 +66,7 @@ pub fn stop_all() {
     // lane: mesh-storage
     // lane: bridges-vault
     // lane: ui-browser-spatial
+    crate::web_agent::stop_all();
     // lane: security-compliance
     // lane: self-improvement
 }

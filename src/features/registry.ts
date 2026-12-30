@@ -52,6 +52,8 @@ export interface FeatureContext {
   openSettings(pane?: SettingsPane | string): void;
   /** Puts text in the message box and focuses it. Never sends. */
   offerDraft(text: string): void;
+  /** Adds files to the message being written, as pasting them would. Never sends. */
+  attachFiles(files: File[]): Promise<void>;
   /**
    * Sends as the person's own message. Call it only from the person's own click or key press, never
    * from a timer, an effect or an engine event: a feature must not speak for the person unasked.

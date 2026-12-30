@@ -205,6 +205,10 @@ mod turn_hooks;
 // lane: mesh-storage
 // lane: bridges-vault
 // lane: ui-browser-spatial
+mod council_changes;
+mod screen_shot;
+mod spatial;
+mod web_agent;
 // lane: security-compliance
 // lane: self-improvement
 
@@ -2848,11 +2852,14 @@ async fn run_claimed_block(
     command_outcomes::run_and_record(
         guard,
         || async {
-            if edited {
+            let seen = council_changes::before(engine, cwd).await;
+            let outcome = if edited {
                 runcmd::run_edited_command(&block, cwd, &scratch).await
             } else {
                 runcmd::run(&block, cwd, &scratch).await
-            }
+            };
+            council_changes::after(engine, id, &event.id, index, &event.sender, &block.code, seen).await;
+            outcome
         },
         |outcome| {
             let text = if event.via.is_some() {
@@ -4347,6 +4354,19 @@ pub fn run() {
             // lane: mesh-storage
             // lane: bridges-vault
             // lane: ui-browser-spatial
+            screen_shot::screen_shot_take,
+            spatial::spatial_code,
+            spatial::spatial_history,
+            web_agent::web_agent_view,
+            web_agent::web_agent_check,
+            web_agent::web_agent_save,
+            web_agent::web_agent_delete,
+            web_agent::web_agent_run,
+            web_agent::web_agent_accept,
+            web_agent::web_agent_stop,
+            web_agent::web_agent_show,
+            council_changes::council_changes_list,
+            council_changes::council_changes_patch,
             // lane: security-compliance
             // lane: self-improvement
             ollama_down_diagnose

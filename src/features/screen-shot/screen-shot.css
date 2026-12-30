@@ -1,0 +1,15 @@
+/* A picture of the screen, before it is added to a message. */
+.kit-dialog.shot .kit-dialog-body { display: flex; flex-direction: column; gap: var(--k-3); min-height: 0; overflow: hidden; }
+.shot-options { margin-right: auto; display: flex; flex-wrap: wrap; gap: var(--k-2) var(--k-4); font-size: var(--k-type-2); }
+.shot-options label { display: flex; align-items: center; gap: var(--k-2); }
+.shot-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--k-2); }
+.shot-tools .btn[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
+.shot-room { flex: 1 1 0; min-height: 0; display: flex; justify-content: center; align-items: center; padding: var(--k-3); background: var(--k-well); border: 1px solid var(--k-line); container-type: size; }
+.shot-stage { position: relative; overflow: hidden; max-width: 100%; max-height: 100%; width: min(100cqw, 100cqh * 16 / 9); cursor: crosshair; touch-action: none; user-select: none; }
+.shot-stage:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.shot-stage img { display: block; width: 100%; height: 100%; }
+.shot-stage i { position: absolute; box-sizing: border-box; pointer-events: none; }
+.shot-cover { background: #000; }
+.shot-mark { border: 3px solid #ff2e4d; }
+.shot-cut { box-shadow: 0 0 0 9999px rgb(0 0 0 / 62%); }
+.shot-part { border: 1px dashed #fff; box-shadow: 0 0 0 1px #000; background: rgb(255 255 255 / 14%); }

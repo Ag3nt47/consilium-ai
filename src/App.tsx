@@ -6053,6 +6053,7 @@ export default function App() {
       "agent-roster": () => setShowAgentRoster(true), harnesses: () => setHarnessPanel(""),
     },
     offerDraft: (text) => { offerDraft(text); draftBox.current?.focus(); },
+    attachFiles: (files) => attachPastedRef.current(files),
     send: async (text, to) => {
       if (!current) throw new Error("Open a conversation first.");
       ownSendRef.current = true;

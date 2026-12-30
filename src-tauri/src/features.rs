@@ -57,6 +57,38 @@ pub const FLAGS: &[Flag] = &[
     // lane: mesh-storage
     // lane: bridges-vault
     // lane: ui-browser-spatial
+    Flag {
+        id: "more_cards",
+        title: "Decision, heat map and network cards",
+        note: "Tells the AIs about three more kinds of card: options you weigh yourself, numbers in a coloured grid, and things joined by arrows. A card like this is drawn with or without the switch.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "live_cards",
+        title: "Draw a card while it is being written",
+        note: "Shows a card growing in the draft of an answer instead of the words “Drawing a card”. Nothing in it can be pressed until the message is finished. Models, films, maps and diagrams still wait for the end.",
+        pane: "appearance",
+        needs: "Live replies, and an AI that sends its answer in pieces",
+        widens_ai: false,
+    },
+    Flag {
+        id: "web_agent",
+        title: "A browser for the AIs, one approved plan at a time",
+        note: "An AI can write a plan for a web page: open, click, type, check, take a picture. You see every step and every place it may reach, and nothing happens until you approve it. It runs in a separate, empty browser without your sign-ins. What the page shows goes to the AIs of the conversation. Your own web tests use the same browser.",
+        pane: "tools",
+        needs: "Chrome, Edge, Brave or Chromium on this computer",
+        widens_ai: true,
+    },
+    Flag {
+        id: "command_changes",
+        title: "Keep what each command changed",
+        note: "Looks at the project before and after each command box and keeps the difference with the conversation, so you can read it side by side later. In a large project each command starts a little later.",
+        pane: "council",
+        needs: "A project folder that is a Git project",
+        widens_ai: false,
+    },
     // lane: security-compliance
     // lane: self-improvement
     #[cfg(test)]

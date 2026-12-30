@@ -1154,6 +1154,12 @@ impl Store {
         )
     }
 
+    /// A note of Consilium's that carries files it made itself, such as pictures of a page. They
+    /// are saved in `files_dir` first.
+    pub(crate) fn append_note_with_files(&self, id: &str, to: Vec<String>, text: &str, files: Vec<crate::attach::Attachment>) -> Result<Event, String> {
+        self.append_full(id, crate::council::CONSILIUM, "system", to, text, None, files, vec![], None, false, None, None, DeliveryContext::default())
+    }
+
     /// A Consilium note written for the turn answering the human messages `about` (their event
     /// ids), so later actions on those messages (deleting one) can find what the turn did even
     /// when newer messages arrived before the note.

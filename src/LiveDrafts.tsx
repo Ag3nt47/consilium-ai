@@ -2,6 +2,8 @@ import { Fragment, memo, useEffect, useMemo, useState, type CSSProperties } from
 import { api, onDraft, onEvent, onTurn, senderName, type AgentInfo } from "./api";
 import { tokenizeStyled } from "./chat-highlights.mjs";
 import { draftParts, draftsOfTurn, withDraft, withoutDraft, type Drafts } from "./live-drafts.mjs";
+import { GrowingCard } from "./features/more-cards/GrowingCard";
+import { cardsBeingWritten } from "./features/more-cards/growing.mjs";
 import "./live-drafts.css";
 
 /**
@@ -70,6 +72,8 @@ const DraftLine = memo(function DraftLine({ text, agents }: { text: string; agen
 
 const Draft = memo(function Draft({ agent, name, color, text, agents }: { agent: string; name: string; color: string; text: string; agents: AgentInfo[] }) {
   const parts = useMemo(() => draftParts(text), [text]);
+  const cards = useMemo(() => cardsBeingWritten(text), [text]);
+  let card = 0;
   return (
     // Not announced as it grows: a screen reader would start over with every word. The
     // Explainability line says who is working, and the finished message is read as usual.
@@ -83,6 +87,7 @@ const Draft = memo(function Draft({ agent, name, color, text, agents }: { agent:
             {part.text.split("\n").map((line, at) => <Fragment key={at}>{at > 0 && "\n"}<DraftLine text={line} agents={agents} /></Fragment>)}
           </div>
           : part.kind === "code" ? <pre key={index}><code>{part.text}</code></pre>
+          : part.text === "Drawing a card" ? <GrowingCard key={index} source={cards[card++] ?? ""} by={name} waiting={part.text} />
           : <div key={index} className="live-draft-drawn">{part.text}{part.closed ? "" : "…"}</div>)}
       </div>
     </article>

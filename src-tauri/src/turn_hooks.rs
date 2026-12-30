@@ -64,6 +64,7 @@ pub const HOOKS: &[Hook] = &[
     // lane: mesh-storage
     // lane: bridges-vault
     // lane: ui-browser-spatial
+    Hook { switch: Some(crate::web_agent::SWITCH), run: crate::web_agent::after_answer },
     // lane: security-compliance
     // lane: self-improvement
     #[cfg(test)]

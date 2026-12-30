@@ -3255,6 +3255,25 @@ don't repeat changes that are already made.",
         self.note_for_targets(conversation, text, targets)
     }
 
+    /// `hand_back` with files Consilium made itself. While a turn runs, its AIs are told of it there.
+    pub(crate) fn hand_back_with_files(self: &Arc<Self>, conversation: &str, text: &str, targets: Vec<String>, files: Vec<crate::attach::Attachment>) -> Result<Event, String> {
+        let e = self.store.append_note_with_files(conversation, targets.clone(), text, files)?;
+        self.ui.event(&e);
+        let mut running = self.running.lock().unwrap();
+        if targets.is_empty() || self.held(conversation) {
+            return Ok(e);
+        }
+        if let Some(active) = running.get(conversation) {
+            let council = active.council.clone();
+            drop(running);
+            council.mentioned(&e, &targets, self.spawn.as_ref());
+            return Ok(e);
+        }
+        let Some(lock) = self.store.try_turn_lock(conversation) else { return Ok(e) };
+        self.begin(&mut running, Pending::for_event(conversation, targets, 1, &e), Arc::new(lock), e.seq)?;
+        Ok(e)
+    }
+
     /// Auto-approval notes are durable decision receipts. Take the conversation's turn lease
     /// before appending one, so another process cannot accept the same request or strand it
     /// behind a turn that starts between the idle probe and the note.

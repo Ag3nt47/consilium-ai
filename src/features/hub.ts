@@ -24,7 +24,7 @@ let openPanels: readonly string[] = [];
 const listeners = new Set<() => void>();
 const tellAll = () => listeners.forEach((tell) => tell());
 
-const actions: Pick<FeatureContext, "open" | "close" | "isOpen" | "run" | "openSettings" | "offerDraft" | "send" | "fail" | "toast"> = {
+const actions: Pick<FeatureContext, "open" | "close" | "isOpen" | "run" | "openSettings" | "offerDraft" | "attachFiles" | "send" | "fail" | "toast"> = {
   open(panel) {
     if (openPanels.includes(panel)) return;
     openPanels = [...openPanels, panel];
@@ -46,6 +46,7 @@ const actions: Pick<FeatureContext, "open" | "close" | "isOpen" | "run" | "openS
     actions.run("settings");
   },
   offerDraft: (text) => input?.offerDraft(text),
+  attachFiles: (files) => (input ? input.attachFiles(files) : Promise.reject(new Error("The window is not ready."))),
   send: (text, to) => (input ? input.send(text, to) : Promise.reject(new Error("The window is not ready."))),
   fail: (message) => input?.fail(message),
   toast: (message) => input?.toast(message),

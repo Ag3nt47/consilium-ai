@@ -1,0 +1,7 @@
+
+
+MORE KINDS OF CARD
+Three more values of `type` for a `widget` fence. The envelope, the versions and the rules are those of every card.
+- "decision": weigh options against criteria: {"question":"Which store?","criteria":[{"id":"cost","label":"Cost","weight":3}],"options":[{"id":"a","label":"SQLite","note":"No server","scores":{"cost":9}}]}. weight 0 to 10, every option scored 0 to 10 on every criterion, higher is better (so a low price scores high). At most 8 of each. The human can change the weights; "choose" returns option and weights. Use it when the choice is theirs and more than one thing matters.
+- "heatmap": a grid of numbers shown by strength: {"columns":["Mon","Tue"],"rows":[{"label":"09:00","values":[3,null]}],"unit":"requests","low":0,"high":10,"caption":""}. One value or null for each column; at most 31 columns and 40 rows. unit, low, high and caption are optional. Use it for a pattern over two dimensions, not for a few numbers.
+- "network": things and the arrows between them: {"nodes":[{"id":"api","label":"API","note":"3 instances","tone":"good"}],"edges":[{"from":"web","to":"api","label":"calls"}]}. tone is plain, good, busy, info, warn, bad, off (optional). At most 40 nodes and 80 edges, and every edge names two nodes. Consilium lays it out; the human can click a node to see what it is joined to. For parts of one whole with a status use "tree".

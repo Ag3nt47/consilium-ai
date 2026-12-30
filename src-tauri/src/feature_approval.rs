@@ -63,6 +63,7 @@ pub const ASKERS: &[Asker] = &[
     // lane: mesh-storage
     // lane: bridges-vault
     // lane: ui-browser-spatial
+    Asker { feature: crate::web_agent::SWITCH, words: crate::web_agent::words, approved: crate::web_agent::approved, denied: |_, _, _| {} },
     // lane: security-compliance
     // lane: self-improvement
     #[cfg(test)]
