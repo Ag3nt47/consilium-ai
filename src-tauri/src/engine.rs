@@ -2408,7 +2408,7 @@ impl Engine {
                 && engine.store.load(&conv).is_ok_and(|events| crate::runcmd::recheck_edited_command(&events, &claim.0, index).is_ok())
                 && !crate::runcmd::was_started(&engine.data.join("run-started"), &conv, &claim.0.id, index);
             if eligible {
-                if let Err(why) = crate::run_claimed_block(&engine, &conv, index, claim, &cwd, edited).await {
+                if let Err(why) = crate::run_claimed_block(&engine, &conv, index, claim, &cwd, edited, None).await {
                     let _ = engine.note(&conv, &format!("Cloud-reviewed command did not finish: {why}"));
                 }
             } else {
