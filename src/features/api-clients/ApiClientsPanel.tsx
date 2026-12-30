@@ -32,7 +32,7 @@ export function ApiClientsPanel({ ctx, onClose }: PanelProps) {
         : <>
           <Section title="Your clients">
             {clients.length ? clients.map((one) => <div className="reach-state" key={one.id}><strong>{one.name}</strong>
-              <p className="kit-note">{one.api.operations.length} operations at {one.base}</p>
+              <p className="kit-note">{one.base}, operations: {one.api.operations.length}</p>
               <Badge tone={one.has_key ? "good" : "plain"} mark={one.has_key}>{one.has_key ? "Key in the vault" : "No key"}</Badge>
               <button type="button" className="btn" aria-label={`Open ${one.name}`} onClick={() => { setChosen(one.id); setFailed(""); }}>Open</button></div>)
               : <EmptyState title="No API client yet.">Give an OpenAPI file below.</EmptyState>}
@@ -73,7 +73,7 @@ function Add({ busy, act, fail, done }: { busy: boolean; act: Act; fail: (why: s
   );
   const { api } = read;
   return (
-    <Section title={`Make a client for ${api.title}`} note={`Read: ${api.operations.length} operations, ${Object.keys(api.types).length} types.`}>
+    <Section title={`Make a client for ${api.title}`} note={`Read. Operations: ${api.operations.length}. Types: ${Object.keys(api.types).length}.`}>
       <LeftOut api={api} />
       <form className="reach-form" onSubmit={async (event) => {
         event.preventDefault();
