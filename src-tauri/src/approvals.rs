@@ -92,6 +92,14 @@ pub(crate) fn items(engine: &Engine, conversation: &str, events: &[Event], now: 
             linked: event.via.is_some(),
         }));
     }
+    // What an optional feature asks for itself. It is answered like every other request.
+    for (event, line, text) in crate::feature_approval::waiting(events, fresh_after) {
+        let Some(at) = place(&event.id) else { continue };
+        found.push((at, line, Item {
+            kind: Kind::Request, event: event.id.clone(), index: line, sender: event.sender.clone(), ts: event.ts,
+            text: text.to_owned(), label: String::new(), risk: None, linked: false,
+        }));
+    }
     // Commands, tool calls and window control are approved on the computer that owns the chat.
     if !crate::peer_sync::is_mirror(conversation) {
         let started = engine.data.join("run-started");

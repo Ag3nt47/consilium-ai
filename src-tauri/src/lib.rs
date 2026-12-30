@@ -185,6 +185,28 @@ mod file_check_tests;
 #[cfg(windows)]
 mod windows_taskbar;
 mod worktree;
+// The seams that optional features plug into. Each holds a table to add a line to.
+mod background;
+mod feature_approval;
+mod features;
+#[cfg(test)]
+mod feature_seams_tests;
+mod prompt_sections;
+#[cfg(test)]
+mod test_support;
+mod turn_facts;
+mod turn_hooks;
+// New modules go under the lane they belong to, one per line, so that work done side by side
+// does not touch the same line.
+// lane: safety-exec
+// lane: deconstruct-agents
+// lane: routing-eval
+// lane: retrieval-proofs
+// lane: mesh-storage
+// lane: bridges-vault
+// lane: ui-browser-spatial
+// lane: security-compliance
+// lane: self-improvement
 
 use config::Access;
 use engine::{Engine, TurnState};
@@ -331,6 +353,9 @@ impl engine::Ui for Window {
     }
     fn specialist_voice(&self, result: &agent_roster::SpecialistVoiceResult) {
         let _ = self.0.emit("specialist-voice-result", result);
+    }
+    fn signal(&self, topic: &str, payload: &serde_json::Value) {
+        let _ = self.0.emit(engine::SIGNAL, engine::Signal { topic, payload });
     }
 }
 
@@ -3928,6 +3953,8 @@ pub fn run() {
             });
             // Turns on the top-ranked local model when every cloud AI is out, and off again after.
             tauri::async_runtime::spawn(engine::local_fallback_loop(app.state::<AppState>().engine.clone()));
+            // What the optional features do by themselves. Each waits for its switch.
+            background::start_all(&app.state::<AppState>().engine);
             // Starts Gemini's Antigravity for the most recent chat's folder, ready for its first answer.
             {
                 let engine = app.state::<AppState>().engine.clone();
@@ -4307,6 +4334,20 @@ pub fn run() {
             ollama_down_close,
             ollama_down_restart,
             ollama_down_keep_off,
+            features::features_list,
+            features::features_set,
+            turn_facts::turn_facts_recent,
+            turn_facts::turn_facts_clear,
+            // The commands of new features go under their lane, one per line.
+            // lane: safety-exec
+            // lane: deconstruct-agents
+            // lane: routing-eval
+            // lane: retrieval-proofs
+            // lane: mesh-storage
+            // lane: bridges-vault
+            // lane: ui-browser-spatial
+            // lane: security-compliance
+            // lane: self-improvement
             ollama_down_diagnose
         ])
         .build(context)
@@ -4322,6 +4363,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Local model servers Consilium started end with it, so they hold no memory.
                 localpower::stop_all();
+                // So does what optional features started.
+                background::stop_all();
                 // So do the MCP servers it started.
                 mcp::stop_all();
             }

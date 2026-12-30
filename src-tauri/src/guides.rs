@@ -8,6 +8,9 @@
 //!
 //! What a conversation has once needed it keeps. That also keeps the instructions the same from
 //! one turn to the next, which providers charge less for.
+//!
+//! Optional features bring their own guides in `EXTRA`. One of those exists for an AI only while its
+//! feature is switched on and usable here. Until then no AI hears of it.
 
 use crate::store::Event;
 
@@ -23,6 +26,8 @@ pub enum Guide {
     Control,
     Scenes,
     Tools,
+    /// A line of `EXTRA`.
+    Extra(usize),
 }
 
 struct Entry {
@@ -126,6 +131,44 @@ const ENTRIES: [Entry; 10] = [
     },
 ];
 
+/// The guide of an optional feature. Add a line to `EXTRA` under your lane's anchor; nothing else
+/// has to be changed. A local model on the short instructions gets no guides: tell it what it needs
+/// in a few words with a `prompt_sections` section.
+#[allow(dead_code, reason = "for the guides that features add under their lanes")]
+pub struct ExtraGuide {
+    /// The feature that switches it on, or None for one that has another switch of its own.
+    pub switch: Option<&'static str>,
+    /// What an AI writes after `GUIDE:`: one lowercase word that no other guide has.
+    pub name: &'static str,
+    /// The line in the list of what there is. The list is sent on every turn, so keep it short.
+    pub offers: &'static str,
+    /// As in `Entry`: what the human says, and what a message holds, that calls for it in full.
+    pub words: &'static [&'static str],
+    pub phrases: &'static [&'static str],
+    pub marks: &'static [&'static str],
+    /// Whether this AI can use it at all here.
+    pub offered: fn(&crate::prompt::Context) -> bool,
+    /// The instructions in full. The same text every time.
+    pub text: fn() -> String,
+}
+
+pub const EXTRA: &[ExtraGuide] = &[
+    // lane: safety-exec
+    // lane: deconstruct-agents
+    // lane: routing-eval
+    // lane: retrieval-proofs
+    // lane: mesh-storage
+    // lane: bridges-vault
+    // lane: ui-browser-spatial
+    // lane: security-compliance
+    // lane: self-improvement
+    #[cfg(test)]
+    crate::test_support::GUIDE,
+];
+
+/// The most that the lines of `EXTRA` add to the list of what there is.
+const EXTRA_INDEX_CHARS: usize = 700;
+
 /// What a guide builds on: a 3D model is a card, a film is made of 3D models, and drawings are cards.
 fn needs(guide: Guide) -> &'static [Guide] {
     match guide {
@@ -137,17 +180,21 @@ fn needs(guide: Guide) -> &'static [Guide] {
 
 /// The guides one AI is given.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Guides(Vec<Guide>);
+pub struct Guides(
+    Vec<Guide>,
+    /// Which lines of `EXTRA` there are for it, given in full or not.
+    Vec<usize>,
+);
 
 impl Guides {
     /// Every one of them, as before there was a choice.
     pub fn all() -> Self {
-        Self(ENTRIES.iter().map(|entry| entry.guide).collect())
+        Self(ENTRIES.iter().map(|entry| entry.guide).collect(), Vec::new())
     }
 
     /// Those this conversation has called for so far.
     pub fn for_conversation(events: &[Event]) -> Self {
-        let mut found = Self(Vec::new());
+        let mut found = Self(Vec::new(), Vec::new());
         for event in events.iter().filter(|event| event.kind == "message") {
             if found.0.len() == ENTRIES.len() {
                 break;
@@ -175,6 +222,23 @@ impl Guides {
         found
     }
 
+    /// These, and the guides of optional features that are switched on: in full where the
+    /// conversation calls for them, or where the person wants `everything` explained.
+    pub fn with_extras(mut self, data: &std::path::Path, events: &[Event], everything: bool) -> Self {
+        for (at, extra) in EXTRA.iter().enumerate().filter(|(_, extra)| crate::features::allows(data, extra.switch)) {
+            self.1.push(at);
+            if everything || events.iter().any(|event| called_for(extra, event)) {
+                self.0.push(Guide::Extra(at));
+            }
+        }
+        self
+    }
+
+    /// The guides of optional features that are given in full.
+    pub fn extras(&self) -> impl Iterator<Item = Guide> + '_ {
+        self.0.iter().copied().filter(|guide| matches!(guide, Guide::Extra(_)))
+    }
+
     pub fn has(&self, guide: Guide) -> bool {
         self.0.contains(&guide)
     }
@@ -182,7 +246,8 @@ impl Guides {
     /// These and what `reply` asks for, or None when it asks for nothing this AI does not have.
     pub fn with_asked_for(&self, reply: &str) -> Option<Self> {
         let mut more = self.clone();
-        for guide in asked_for(reply) {
+        let there = |guide: &Guide| !matches!(guide, Guide::Extra(at) if !self.1.contains(at));
+        for guide in asked_for(reply).into_iter().filter(there) {
             for needed in [guide].iter().chain(needs(guide)).copied() {
                 if !more.has(needed) {
                     more.0.push(needed);
@@ -195,10 +260,18 @@ impl Guides {
     /// The list of what there is besides the guides given in full. Empty when all are given.
     /// `offered` says whether a feature is there at all for this AI.
     pub fn index(&self, offered: impl Fn(Guide) -> bool) -> String {
-        let more: Vec<String> = ENTRIES.iter()
+        let mut more: Vec<String> = ENTRIES.iter()
             .filter(|entry| !self.has(entry.guide) && offered(entry.guide))
             .map(|entry| format!("\n- {}: {}", entry.name, entry.offers))
             .collect();
+        let mut room = EXTRA_INDEX_CHARS;
+        for at in self.1.iter().copied().filter(|at| !self.has(Guide::Extra(*at)) && offered(Guide::Extra(*at))) {
+            let line = format!("\n- {}: {}", EXTRA[at].name, EXTRA[at].offers);
+            if let Some(left) = room.checked_sub(line.chars().count()) {
+                room = left;
+                more.push(line);
+            }
+        }
         if more.is_empty() {
             return String::new();
         }
@@ -211,10 +284,28 @@ Never guess a format from memory.{}",
     }
 }
 
+/// As `for_conversation` decides it for the guides above.
+fn called_for(extra: &ExtraGuide, event: &Event) -> bool {
+    if event.kind != "message" {
+        return false;
+    }
+    if extra.marks.iter().any(|mark| event.text.contains(mark)) {
+        return true;
+    }
+    if event.sender != "human" {
+        return false;
+    }
+    let lower = event.text.to_lowercase();
+    extra.phrases.iter().any(|phrase| lower.contains(phrase))
+        || lower.split(|c: char| !c.is_alphanumeric())
+            .any(|said| extra.words.iter().any(|word| said.strip_prefix(word).is_some_and(|rest| matches!(rest, "" | "s"))))
+}
+
 fn guide_line(line: &str) -> Option<Vec<Guide>> {
     let names = line.trim().trim_matches('`').strip_prefix("GUIDE:")?;
     let guides: Vec<Guide> = names.split([',', ' ']).map(|name| name.trim_matches(['`', '.', '<', '>']).to_ascii_lowercase())
-        .filter_map(|name| ENTRIES.iter().find(|entry| entry.name == name).map(|entry| entry.guide)).collect();
+        .filter_map(|name| ENTRIES.iter().find(|entry| entry.name == name).map(|entry| entry.guide)
+            .or_else(|| EXTRA.iter().position(|extra| extra.name == name).map(Guide::Extra))).collect();
     (!guides.is_empty()).then_some(guides)
 }
 
@@ -267,12 +358,12 @@ pub(crate) mod tests {
         let found = Guides::for_conversation(&events);
         assert!(found.has(Guide::Cards) && found.has(Guide::Models) && !found.has(Guide::Files));
         // An AI's own words do not count: it may only be talking about a chart.
-        assert_eq!(Guides::for_conversation(&[said("claude", "The chart library is unused.")]), Guides(vec![]));
+        assert_eq!(Guides::for_conversation(&[said("claude", "The chart library is unused.")]), Guides(vec![], vec![]));
     }
 
     #[test]
     fn any_guide_can_be_asked_for_and_the_asking_is_not_shown() {
-        let none = Guides(vec![]);
+        let none = Guides(vec![], vec![]);
         for entry in &ENTRIES {
             assert!(none.with_asked_for(&format!("GUIDE: {}", entry.name)).unwrap().has(entry.guide), "{}", entry.name);
         }
@@ -289,8 +380,44 @@ pub(crate) mod tests {
     #[test]
     fn the_list_names_what_was_left_out_and_only_what_is_there() {
         assert_eq!(Guides::all().index(|_| true), "");
-        let list = Guides(vec![Guide::Cards]).index(|guide| guide != Guide::Scenes);
+        let list = Guides(vec![Guide::Cards], vec![]).index(|guide| guide != Guide::Scenes);
         assert!(list.contains("\n- 3d: ") && list.contains("\n- files: ") && !list.contains("\n- cards: ") && !list.contains("Aurelia"));
-        assert!(Guides(vec![]).index(|_| true).len() < 1_500, "the list must stay far shorter than the guides");
+        assert!(Guides(vec![], vec![]).index(|_| true).len() < 1_500, "the list must stay far shorter than the guides");
+    }
+
+    #[test]
+    fn every_extra_guide_has_a_name_of_its_own_and_a_switch_that_exists() {
+        for (at, extra) in EXTRA.iter().enumerate() {
+            assert!(!extra.name.is_empty() && extra.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "{}", extra.name);
+            assert!(ENTRIES.iter().all(|entry| entry.name != extra.name) && EXTRA[..at].iter().all(|other| other.name != extra.name), "{}", extra.name);
+            assert!(extra.switch.is_none_or(|id| crate::features::FLAGS.iter().any(|flag| flag.id == id)), "{}", extra.name);
+            assert!(extra.offers.chars().count() <= 120, "{}: the list is sent on every turn", extra.name);
+            assert_eq!((extra.text)(), (extra.text)(), "{}: providers charge less for instructions that stay the same", extra.name);
+        }
+    }
+
+    /// Off, no AI hears of it, even one that guesses its name. On, it is a line in the list, and
+    /// the whole guide once the conversation calls for it or the AI asks.
+    #[test]
+    fn an_extra_guide_is_there_only_while_its_feature_is_on() {
+        let data = crate::test_support::temp("guides-extra");
+        let sample = Guide::Extra(EXTRA.iter().position(|extra| extra.name == "sample").unwrap());
+        let plain = [said("human", "Fix the pager")];
+        let about = [said("human", "Draw two samovars, please"), said("claude", "Done."), said("human", "Thanks")];
+        let given = |events: &[Event]| Guides::for_conversation(events).with_extras(&data.0, events, false);
+        assert!(!given(&about).has(sample) && !given(&about).index(|_| true).contains("- sample: "));
+        assert_eq!(given(&plain).with_asked_for("GUIDE: sample"), None);
+
+        crate::features::set(&data.0, crate::test_support::SAMPLE, true).unwrap();
+        assert!(!given(&plain).has(sample) && given(&plain).index(|_| true).contains("\n- sample: "));
+        assert!(!given(&plain).index(|guide| guide != sample).contains("- sample: "), "not where it cannot be used");
+        assert!(given(&plain).with_asked_for("GUIDE: sample").unwrap().has(sample));
+        assert!(given(&about).has(sample) && !given(&about).index(|_| true).contains("- sample: "));
+        for text in ["The tea urn leaks", "```sample\nx\n```"] {
+            assert!(given(&[said("human", text)]).has(sample), "{text}");
+        }
+        assert!(!given(&[said("claude", "A samovar is a tea urn.")]).has(sample), "an AI's own words do not count");
+        assert!(!given(&[said("human", "samovarish")]).has(sample));
+        assert!(Guides::all().with_extras(&data.0, &plain, true).has(sample));
     }
 }

@@ -929,6 +929,7 @@ fn offered(guide: Guide, ctx: &Context) -> bool {
         Guide::Control => crate::computer_control::AVAILABLE,
         Guide::Tools => terminal_capability(std::env::consts::OS, ctx.access).is_some(),
         Guide::Cards | Guide::Models | Guide::Film | Guide::Drawn | Guide::Status | Guide::Files => true,
+        Guide::Extra(at) => (crate::guides::EXTRA[at].offered)(ctx),
     }
 }
 
@@ -946,6 +947,7 @@ fn guide_text(guide: Guide, given: &Guides) -> String {
         Guide::Windows => format!("{PROJECT_WORKSPACE_GUIDANCE}{WINDOW_BRIDGE_GUIDANCE}"),
         Guide::Control => computer_control_guidance(),
         Guide::Tools => crate::toolbox::catalog_guide(),
+        Guide::Extra(at) => (crate::guides::EXTRA[at].text)(),
     }
 }
 
@@ -958,6 +960,9 @@ pub fn guides_added(before: &Guides, now: &Guides) -> String {
         if new(guide) || guide == Guide::Cards && new(Guide::Models) {
             added.push_str(&guide_text(guide, now));
         }
+    }
+    for guide in now.extras().filter(|guide| !before.has(*guide)) {
+        added.push_str(&guide_text(guide, now));
     }
     added
 }
@@ -1169,6 +1174,9 @@ masks the output of a preceding step (such as a delete).",
         if guides.has(guide) && offered(guide, ctx) {
             s.push_str(&guide_text(guide, guides));
         }
+    }
+    for guide in guides.extras().filter(|guide| offered(*guide, ctx)) {
+        s.push_str(&guide_text(guide, guides));
     }
     s.push_str(&guides.index(|guide| offered(guide, ctx)));
     if matches!(ctx.access, Access::Own | Access::Unrestricted) {

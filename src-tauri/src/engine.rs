@@ -91,6 +91,16 @@ impl TurnState {
     }
 }
 
+/// The one event through which features tell their panels to look again.
+pub const SIGNAL: &str = "consilium://signal";
+
+/// What `SIGNAL` carries.
+#[derive(Clone, Serialize)]
+pub struct Signal<'a> {
+    pub topic: &'a str,
+    pub payload: &'a serde_json::Value,
+}
+
 /// Where a process shows what happens: the app's window, or the terminal.
 pub trait Ui: Send + Sync + 'static {
     /// An event was recorded (by this process, or, when watching, by the other one).
@@ -103,6 +113,9 @@ pub trait Ui: Send + Sync + 'static {
     fn task_board_changed(&self) {}
     /// A linked bulk deletion removed these conversations from the local store.
     fn conversations_cleared(&self, _ids: &[String]) {}
+    /// Something a panel shows has changed. `topic` is the feature's own word for it. The window
+    /// passes it on as `SIGNAL`, so a feature needs no method of its own here.
+    fn signal(&self, _topic: &str, _payload: &serde_json::Value) {}
 }
 
 pub type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -489,6 +502,12 @@ impl Engine {
         self
     }
 
+    /// The host a real turn has, for tests that replace only what the AIs say.
+    #[cfg(test)]
+    pub(crate) fn real_host(&self, pending: &Pending) -> Arc<dyn council::Host> {
+        Arc::new(RealHost::new(self, pending))
+    }
+
     /// Records the human's message, then asks the addressed council members, who all answer at the
     /// same time and react to each other's messages as they arrive (see `council`).
     ///
@@ -740,6 +759,9 @@ impl Engine {
         } else {
             self.addressed(targets, text)
         };
+        // The answer to something a feature asked is for Consilium itself, so it wakes no AI.
+        let for_feature = crate::feature_approval::is_answer(&self.data, id, text);
+        let (targets, use_local_fallback) = if for_feature { (vec![], false) } else { (targets, use_local_fallback) };
         if use_local_fallback && targets.is_empty() {
             let linked_recipient = if request_key.is_some() {
                 self.has_linked_request_recipient(id, text, request_key, enrolled_peers)
@@ -784,6 +806,11 @@ impl Engine {
             mine.insert(event.id.clone());
             event
         };
+        if for_feature {
+            self.ui.event(&event);
+            crate::feature_approval::answered(self, &event);
+            return Ok(event);
+        }
         if is_linked_report(&event) && is_passive_report(&event, &self.store.load(id)?) {
             self.ui.event(&event);
             return Ok(event);
@@ -3985,6 +4012,8 @@ impl council::Host for RealHost {
         } else {
             crate::guides::Guides::for_conversation(&events)
         };
+        // And the guides of optional features that are switched on.
+        let guides = guides.with_extras(&self.data, &events, !local && !settings.guides_on_demand);
         let mut system = if focused {
             crate::local_focus::system(
                 agent.id, &ctx, focus.as_ref(), std::env::consts::OS,
@@ -3994,6 +4023,13 @@ impl council::Host for RealHost {
             prompt::system_with(agent.id, &ctx, &guides)
         };
         system.push_str(&crate::mission::guidance(&self.data, conv));
+        // What optional features say, in the place their text belongs (see `prompt_sections`).
+        let feature_topic = focus.as_ref().filter(|_| focused).map(|focus| focus.topic());
+        let feature_ask = crate::prompt_sections::Ask {
+            data: &self.data, conversation: conv, agent, local, reviewing, workspace: workspace.as_deref(), access,
+            settings: &settings, events: &events, topic: feature_topic.as_deref(),
+        };
+        system.push_str(&crate::prompt_sections::system(&feature_ask));
         // Small local contexts retain the start of the system prompt if it must be shortened.
         // Keep the enabled rule books immediately after the identity, ahead of optional project
         // context, tool guidance, memory and skill indexes. Cloud ordering stays as before.
@@ -4047,6 +4083,7 @@ impl council::Host for RealHost {
         if !reviewing {
             live.push_str(&crate::mission::tried(&self.data, conv, &events));
         }
+        live.push_str(&crate::prompt_sections::live(&feature_ask));
         // One line in the local work log for this turn, when the person has the log on. Without
         // a request worked out for it, the newest message from the human is what it answers.
         let mut work_log = if local && settings.local_work_log {
@@ -4845,6 +4882,19 @@ checking what it would remove (list the folder first), so everything else still 
         }
     }
 
+    fn after_answer(&self, agent: &'static Agent, reply: &str, event: &Event, stop: &CancellationToken) -> crate::turn_hooks::After {
+        let workspace = self.workspace();
+        crate::turn_hooks::run(&crate::turn_hooks::Answered {
+            data: &self.data, store: &self.store, settings: &self.config.get(), conversation: &self.conversation,
+            workspace: workspace.as_deref(), agent, local: agents::is_local(agent), reply, event, stop,
+        })
+    }
+
+    fn fact(&self, kind: &'static str, mut fields: serde_json::Value) {
+        fields["conversation"] = self.conversation.as_str().into();
+        crate::turn_facts::record(&self.data, kind, fields);
+    }
+
     fn review_reply(&self, reply: &Event) {
         if reply.trigger.is_none() || !crate::cloud_review::has_response_directive(reply) { return; }
         // Retain the response to the actual invitation even if the source's authorization
@@ -5070,6 +5120,10 @@ mod watch_tail_tests;
 #[cfg(test)]
 #[path = "engine_mission_tests.rs"]
 mod mission_tests;
+
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use tests::{cloud_answer, local_answer, model_server};
 
 #[cfg(test)]
 mod tests {
@@ -5362,6 +5416,38 @@ mod tests {
             }
         });
         (base_url, sent)
+    }
+
+    /// `scripted_local_model` for the tests of features in other files.
+    pub(crate) async fn model_server(replies: Vec<&'static str>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        scripted_local_model(replies).await
+    }
+
+    /// One answer of a local model called `name`, and what it was sent each time: the instructions,
+    /// then the conversation.
+    pub(crate) async fn local_answer(engine: &Engine, conv: &str, name: &str, replies: Vec<&'static str>) -> (String, Vec<(String, String)>) {
+        let (reply, sent) = ask_local_model(engine, conv, name, replies).await;
+        (reply.text, sent)
+    }
+
+    /// The same for a cloud AI on a chat API.
+    pub(crate) async fn cloud_answer(engine: &Engine, conv: &str, name: &'static str, replies: Vec<&'static str>) -> (String, Vec<(String, String)>) {
+        const KEY: &str = "CONSILIUM_TEST_GUIDE_KEY";
+        std::env::set_var(KEY, "test");
+        let (base_url, sent) = model_server(replies).await;
+        let provider = Box::leak(Box::new(crate::apiagent::Provider {
+            base_url: Box::leak(base_url.into_boxed_str()), env_var: KEY, key_page: "", prefer: &["big-model"], family: "", local: false,
+        }));
+        let agent: &'static agents::Agent = Box::leak(Box::new(agents::Agent {
+            id: name, name, company: "Test", kind: agents::Kind::CustomApi, provider: Some(provider),
+        }));
+        let host = RealHost::new(engine, &Pending::new(conv, vec![agent.id.into()], 1));
+        let events = engine.store.load(conv).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(180), council::Host::ask(&host, agent, 1, 1, events, CancellationToken::new()))
+            .await.expect("the model answers").unwrap();
+        let content = |request: &serde_json::Value, at: usize| request["messages"][at]["content"].as_str().unwrap().to_string();
+        let sent = sent.lock().unwrap().iter().map(|request| (content(request, 0), content(request, 1))).collect();
+        (done.reply.unwrap().text, sent)
     }
 
     /// One answer from a local model reached through the real prompt and HTTP path.

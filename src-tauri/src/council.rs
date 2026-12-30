@@ -144,6 +144,13 @@ pub trait Host: Send + Sync + 'static {
     fn extra_answers(&self, _extra: &HashMap<String, u32>, _pulled_in: usize) {}
     /// Persists actual dispatch requests while the generation lock still protects them.
     fn dispatches(&self, _dispatches: &Dispatches) {}
+    /// What optional features do with an answer that was posted (see `turn_hooks`). `stop` is
+    /// cancelled when the person stops the turn.
+    fn after_answer(&self, _agent: &'static Agent, _reply: &str, _event: &Event, _stop: &CancellationToken) -> crate::turn_hooks::After {
+        crate::turn_hooks::After::default()
+    }
+    /// Something about this turn that a feature may count (see `turn_facts`). Ids and numbers only.
+    fn fact(&self, _kind: &'static str, _fields: serde_json::Value) {}
 }
 
 pub(crate) enum JoinResult {
@@ -1270,6 +1277,18 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         note_as(&s, CONSILIUM, &note);
                     }
                     s.host.answered(agent, &public_reply);
+                    let after = s.host.after_answer(agent, &public_reply, &ev, &s.cancel);
+                    for note in after.notes {
+                        note_as(&s, CONSILIUM, &note);
+                    }
+                    for work in after.later {
+                        let shared = s.clone();
+                        tokio::spawn(async move {
+                            for note in work.await {
+                                late_note(&shared, &note);
+                            }
+                        });
+                    }
                     // Starting a model can take a minute; the turn goes on meanwhile.
                     let busy = s.state.lock().unwrap().live.iter().filter(|live| **live != id).cloned().collect();
                     if let Some(work) = s.host.local_ai(agent, &public_reply, busy, s.cancel.clone()) {
@@ -1559,6 +1578,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
         match stand_in {
             Some(Some(a)) => {
                 note_as(&s, CONSILIUM, &format!("{} is taking {}'s turn.", a.name, agent.name));
+                s.host.fact("stand_in", serde_json::json!({ "failed": id, "agent": a.id }));
                 tokio::spawn(worker(s.clone(), a.id.to_string(), None));
             }
             Some(None) => {

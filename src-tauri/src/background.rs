@@ -1,0 +1,168 @@
+//! Work that features do by themselves while the app is open, started from one place.
+//!
+//! `start_all` is called once, when the window opens. The terminal command does not call it.
+//!
+//! To add work that looks at something now and then, put a line in `WATCHERS` under your lane's
+//! anchor. The loop, the switch and the thread are taken care of here. Such a step:
+//! - says nothing on its first pass (`first` is true) about what was already so before it;
+//! - keeps what it must remember in its own file, so a restart neither repeats nor loses a notice;
+//! - before it posts into a conversation, leaves alone those that are held or copied from another
+//!   computer (`Engine::held`, `peer_sync::is_mirror`).
+//!
+//! Work with another shape (a listener, say) is started by a line in `start_all` with
+//! `engine.background(..)`. If it has to be ended with the app, its end goes into `stop_all`.
+
+use crate::engine::Engine;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[allow(dead_code, reason = "for the watchers that features add under their lanes")]
+pub struct Watcher {
+    pub name: &'static str,
+    /// The feature that switches it on, or None for one that has another switch of its own.
+    pub switch: Option<&'static str>,
+    pub every: Duration,
+    /// One look. It runs on a thread where reading files and waiting are fine. `first` is true on
+    /// the first look after the app started or the feature was switched on.
+    pub step: fn(&Arc<Engine>, first: bool),
+}
+
+pub const WATCHERS: &[Watcher] = &[
+    // lane: safety-exec
+    // lane: deconstruct-agents
+    // lane: routing-eval
+    // lane: retrieval-proofs
+    // lane: mesh-storage
+    // lane: bridges-vault
+    // lane: ui-browser-spatial
+    // lane: security-compliance
+    // lane: self-improvement
+];
+
+/// Starts everything that features do by themselves.
+pub fn start_all(engine: &Arc<Engine>) {
+    for watcher in WATCHERS {
+        engine.background(watch(engine.clone(), watcher));
+    }
+    // lane: safety-exec
+    // lane: deconstruct-agents
+    // lane: routing-eval
+    // lane: retrieval-proofs
+    // lane: mesh-storage
+    // lane: bridges-vault
+    // lane: ui-browser-spatial
+    // lane: security-compliance
+    // lane: self-improvement
+}
+
+/// Ends what must not outlive the app: child processes, containers, listeners. Called once as the
+/// app quits, on the window's thread, so each line is quick.
+pub fn stop_all() {
+    // lane: safety-exec
+    // lane: deconstruct-agents
+    // lane: routing-eval
+    // lane: retrieval-proofs
+    // lane: mesh-storage
+    // lane: bridges-vault
+    // lane: ui-browser-spatial
+    // lane: security-compliance
+    // lane: self-improvement
+}
+
+/// Looks every so often for as long as the app runs, and at once when a switch is changed. A step
+/// that fails is reported and tried again next time.
+async fn watch(engine: Arc<Engine>, watcher: &'static Watcher) {
+    let mut switches = crate::features::changes();
+    let mut first = true;
+    loop {
+        if crate::features::allows(&engine.data, watcher.switch) {
+            let (engine, step, first) = (engine.clone(), watcher.step, std::mem::take(&mut first));
+            if let Err(error) = tokio::task::spawn_blocking(move || step(&engine, first)).await {
+                eprintln!("{}: {error}", watcher.name);
+            }
+        } else {
+            first = true;
+        }
+        let next = tokio::time::sleep(watcher.every);
+        tokio::pin!(next);
+        loop {
+            tokio::select! {
+                _ = &mut next => break,
+                changed = switches.changed() => {
+                    // Another feature's switch is no reason for a look of one that is running.
+                    if changed.is_err() || crate::features::allows(&engine.data, watcher.switch) == first {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{temp_engine, SAMPLE};
+    use std::sync::Mutex;
+
+    #[test]
+    fn every_watcher_names_a_switch_that_exists_and_leaves_time_between_two_looks() {
+        for (at, watcher) in WATCHERS.iter().enumerate() {
+            assert!(WATCHERS[..at].iter().all(|other| other.name != watcher.name), "{}", watcher.name);
+            assert!(watcher.switch.is_none_or(|id| crate::features::FLAGS.iter().any(|flag| flag.id == id)), "{}", watcher.name);
+            assert!(watcher.every >= Duration::from_secs(1), "{}", watcher.name);
+        }
+    }
+
+    static LOOKS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    static SLOW: Watcher = Watcher {
+        name: "test", switch: Some(SAMPLE), every: Duration::from_secs(3_600),
+        step: |_, first| {
+            LOOKS.lock().unwrap().push(first);
+            if first { panic!("a step that fails is tried again") }
+        },
+    };
+
+    async fn looks(count: usize) -> Vec<bool> {
+        for _ in 0..3_000 {
+            if LOOKS.lock().unwrap().len() >= count { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        LOOKS.lock().unwrap().clone()
+    }
+
+    /// A watcher that looks once an hour still starts the moment its feature is switched on.
+    #[tokio::test]
+    async fn a_watcher_waits_for_its_switch_and_starts_at_once() {
+        let bench = temp_engine("");
+        let data = bench.engine.data.clone();
+        let running = tokio::spawn(watch(bench.engine.clone(), &SLOW));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(LOOKS.lock().unwrap().is_empty(), "off, it does nothing");
+        crate::features::set(&data, SAMPLE, true).unwrap();
+        assert_eq!(looks(1).await, [true]);
+        // Another switch does not make it look again, and it is still alive after its failure.
+        crate::features::set(&data, "turn_facts", true).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(LOOKS.lock().unwrap().len(), 1);
+        // Off for a moment and on again. A busy computer can miss a short moment, so it gets a few.
+        for pause in [80, 400, 2_000, 8_000] {
+            if LOOKS.lock().unwrap().len() > 1 { break; }
+            crate::features::set(&data, SAMPLE, false).unwrap();
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            crate::features::set(&data, SAMPLE, true).unwrap();
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+        }
+        assert_eq!(looks(2).await, [true, true], "switched on again, it starts afresh");
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn starting_and_stopping_everything_is_safe_with_nothing_switched_on() {
+        let bench = temp_engine("");
+        start_all(&bench.engine);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(bench.engine.store.list().is_empty() && bench.ui.signals().is_empty());
+        stop_all();
+    }
+}
