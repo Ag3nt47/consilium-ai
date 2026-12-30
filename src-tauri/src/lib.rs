@@ -7,6 +7,7 @@ mod app_harness;
 mod approvals;
 mod agent_roster;
 mod agent_updates;
+mod github_updates;
 mod chat_workspace;
 mod cleanup_report;
 mod cli_updates;
@@ -4026,6 +4027,7 @@ pub fn run() {
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
             cli_updates::start(app.state::<AppState>().engine.clone());
+            github_updates::start(app.state::<AppState>().engine.clone());
             // Keeps SwitchBlade on its newest release, apart from Consilium's own updates.
             super_harness::updates::start(app.state::<AppState>().engine.config.clone(), data.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
@@ -4447,6 +4449,11 @@ pub fn run() {
             deconstruct::deconstruct_plan,
             deconstruct::deconstruct_ask_copy,
             deconstruct::deconstruct_forget,
+            github_updates::github_updates_view,
+            github_updates::github_updates_check,
+            github_updates::github_updates_enable,
+            github_updates::github_updates_link,
+            github_updates::github_updates_decide,
             skill_vault::skill_vault_view,
             skill_vault::skill_vault_read,
             skill_vault::skill_vault_save,

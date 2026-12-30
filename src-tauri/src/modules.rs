@@ -363,7 +363,7 @@ fn parse_manifest_bytes(bytes: &[u8], builtin: bool) -> Result<InstalledModule, 
     validate(manifest, &folder)
 }
 
-fn read_manifest(path: &Path, folder: &str) -> Result<InstalledModule, String> {
+fn read_manifest(path: &Path, folder: &str) -> Result<(InstalledModule, Vec<u8>), String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
         return Err(format!(
@@ -378,7 +378,7 @@ fn read_manifest(path: &Path, folder: &str) -> Result<InstalledModule, String> {
         return Err(format!("{MANIFEST} exceeds {MAX_MANIFEST_BYTES} bytes"));
     }
     let manifest = serde_json::from_slice::<Manifest>(&bytes).map_err(|error| error.to_string())?;
-    validate(manifest, folder)
+    Ok((validate(manifest, folder)?, bytes))
 }
 
 /// A detected Windows Angerona source checkout is status evidence, not an approved launcher.
@@ -397,6 +397,16 @@ fn restrict_angerona_source_actions(module: &mut InstalledModule) {
 }
 
 pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
+    let mut catalog = manifest_catalog_in(directory)?;
+    for module in &mut catalog.modules {
+        restrict_angerona_source_actions(module);
+    }
+    Ok(catalog)
+}
+
+/// Package checks compare declarations, including actions hidden by runtime restrictions.
+/// Always use `catalog_in` for the workflows available to launch.
+pub(crate) fn manifest_catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
     let mut catalog = ModuleCatalog {
         directory: directory.display().to_string(),
         modules: Vec::new(),
@@ -445,15 +455,15 @@ pub(crate) fn catalog_in(directory: &Path) -> Result<ModuleCatalog, String> {
             continue;
         }
         match read_manifest(&entry.path().join(MANIFEST), folder) {
-            Ok(mut module) => {
+            Ok((mut module, bytes)) => {
                 match crate::module_packages::verified_installed_metadata(
                     &entry.path(),
                     &module.version,
+                    &bytes,
                 ) {
                     Ok(pkg) => module.package = pkg,
                     Err(error) => catalog.issues.push(format!("{folder}: {error}")),
                 }
-                restrict_angerona_source_actions(&mut module);
                 catalog.modules.push(module);
             }
             Err(error) => catalog.issues.push(format!("{folder}: {error}")),
@@ -634,6 +644,7 @@ mod tests {
         let metadata = crate::module_packages::InstalledModulePackage {
             publisher_id: "publisher-a".into(),
             key_id: "key-a".into(),
+            signature: None,
             algorithm: "ed25519-sha256".into(),
             manifest_sha256: Sha256::digest(original.as_bytes())
                 .iter()
