@@ -48,6 +48,7 @@ impl Program {
 struct Running {
     child: tokio::process::Child,
     id: &'static str,
+    /// Empty until the program has named it.
     address: String,
     since: u64,
 }
@@ -65,7 +66,7 @@ pub(super) fn open_now() -> Option<(&'static str, String, u64)> {
     if running.as_mut().is_some_and(|tunnel| !matches!(tunnel.child.try_wait(), Ok(None))) {
         *running = None;
     }
-    running.as_ref().map(|tunnel| (tunnel.id, tunnel.address.clone(), tunnel.since))
+    running.as_ref().filter(|tunnel| !tunnel.address.is_empty()).map(|tunnel| (tunnel.id, tunnel.address.clone(), tunnel.since))
 }
 
 /// Ends the tunnel. Quick, for it also runs as the app quits.
@@ -101,6 +102,11 @@ pub(super) async fn open(program: &'static Program, path: &Path, port: u16) -> R
     }
     follow(child.stdout.take(), send.clone());
     follow(child.stderr.take(), send);
+    // Held from the start, so that `close` ends a program that is still starting too.
+    let since = crate::store::now_ms();
+    let process = child.id();
+    close();
+    *running() = Some(Running { child, id: program.id, address: String::new(), since });
     let mut last = String::new();
     let found = tokio::time::timeout(START_TIME, async {
         while let Some(line) = lines.recv().await {
@@ -115,11 +121,18 @@ pub(super) async fn open(program: &'static Program, path: &Path, port: u16) -> R
     }).await;
     match found {
         Ok(Some(address)) => {
-            *running() = Some(Running { child, id: program.id, address: address.clone(), since: crate::store::now_ms() });
+            let mut running = running();
+            let Some(mine) = running.as_mut().filter(|tunnel| tunnel.child.id() == process) else {
+                return Err("The tunnel was closed while it was starting.".into());
+            };
+            mine.address.clone_from(&address);
             Ok(address)
         }
         _ => {
-            let _ = child.start_kill();
+            let mut running = running();
+            if running.as_ref().is_some_and(|tunnel| tunnel.child.id().is_none() || tunnel.child.id() == process) {
+                if let Some(mut tunnel) = running.take() { let _ = tunnel.child.start_kill(); }
+            }
             Err(format!("{} gave no address{}", program.name, if last.is_empty() { ".".into() } else { format!(". It said: {last}") }))
         }
     }

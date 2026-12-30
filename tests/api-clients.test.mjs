@@ -109,7 +109,7 @@ test("words from a description never become code", async () => {
   const bad = "x */ stop() /*\nimport os\u2028\"\"\" ${stop()} `";
   api.title = bad;
   api.operations = [{ id: "constructor", method: "GET", path: `/a"b\${x}`, about: bad, params: [{ name: "class", place: "query", required: false, about: bad, kind: { is: "text" } }, { name: "a\"];stop()", place: "query", required: true, about: "", kind: { is: "choice", of: [bad] } }], body: null, answer: null }];
-  api.types = { "a b; stop()": { is: "object", more: null, fields: [{ name: "x\"; stop()", required: true, about: bad, kind: { is: "null" } }] }, "A B stop": { is: "text" } };
+  api.types = { "a b; stop()": { is: "object", more: null, fields: [{ name: "x\"; stop()", required: true, about: bad, kind: { is: "null" } }] }, "A B stop": { is: "text" }, Exception: { is: "text" }, ValueError: { is: "text" } };
   await folder(async (dir) => {
     const file = join(dir, "client.ts");
     await writeFile(file, typescript(api, "https://example.org/\"+stop()+\""));
@@ -122,6 +122,7 @@ test("words from a description never become code", async () => {
       assert.ok(asked.startsWith("https://example.org/\"+stop()+\"/a\"b${x}?class=1&a%22%5D%3Bstop%28%29="), asked);
     } finally { delete globalThis.stop; }
   });
+  assert.match(python(api, "https://example.org"), /^Exception_ = str\nValueError_ = str$/m, "a type does not take the name of what the client itself needs");
   for (const line of python(api, "https://example.org").split("\n")) assert.ok(!line.trim().startsWith("import os"), line);
   for (const { make } of LANGUAGES) assert.ok(make(api, "https://example.org").split("\n")[0].includes(MARK), "the engine writes only over files with this line");
 });
@@ -135,7 +136,8 @@ test("YAML is read as JSON would say it, and refused where it could be misread",
   ].join("\r\n")), {
     a: "one\n  two # kept\n\nthree\n", b: "folded text\nnext", c: "plain goes on", d: [1, { x: 1, y: ["a", "b, c", { d: "0x" }] }, ["no", 1000]], e: "it's", f: "tab\tand é", 200: {}, g: "http://x.example/a#b", h: null, i: ["a", "b"], j: "1.10.0", k: "007",
   });
+  assert.deepEqual(readYaml("a: 'one\n\n  two\n  three'\nb: \"four\\\n  \\ five\\n\n\n  six\"\nc: >-\n  x\n\n    y\n\n  z"), { a: "one\ntwo three", b: "four five\n\nsix", c: "x\n\n  y\n\nz" }, "line ends in a text");
   assert.equal(Object.getPrototypeOf(readYaml("__proto__: {x: 1}")), Object.prototype);
   for (const [text, why] of [["a: &x 1", /Line 1: .*anchor/], ["a: 1\nb: *x", /Line 2: .*alias/], ["a: 1\na: 2", /twice/], ["<<: {a: 1}", /merges/], ["a: !!str 1", /tag/], ["a: 1\n---\nb: 2", /more than one document/],
-    ["a: \"open", /not closed/], ["a: [1, 2", /not closed/], ["a:\n\tb: 1", /tab/], ["a: b: c", /second key/], ["a: 1\n  b: 2", /./], ["a:\n    b: 1\n  c: 2", /fits nowhere/]]) assert.throws(() => readYaml(text), why, text);
+    ["a: \"open", /not closed/], ["a: [1, 2", /not closed/], ["a:\n\tb: 1", /tab/], ["a: b: c", /second key/], ["a: {? b : 1}", /question mark/], ["a: 1\n  b: 2", /./], ["a:\n    b: 1\n  c: 2", /fits nowhere/]]) assert.throws(() => readYaml(text), why, text);
 });

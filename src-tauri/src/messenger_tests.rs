@@ -361,6 +361,10 @@ async fn the_token_stays_in_the_vault_and_out_of_everything_else() {
     phone.world.lock().unwrap().refuse = Some((403, String::new(), json!({ "ok": false, "description": format!("Forbidden for {token}") }).to_string()));
     phone.wait("the refusal", |phone| phone.row().state == "failed").await;
     assert!(phone.row().detail.contains("refused (HTTP 403)") && !phone.row().detail.contains(&secret), "{}", phone.row().detail);
+    // Two programs asking at once is over soon, so the bridge tries again by itself.
+    let clash = fake(|_| (409, String::new(), json!({ "ok": false, "description": "Conflict" }).to_string())).await;
+    let twice = Kind::Telegram.service(&clash.url, Zeroizing::new(token.clone())).unwrap();
+    assert!(matches!(telegram::sign_in(&twice).await, Err(Failure::Other(_))));
     let gone = Kind::Telegram.service("http://127.0.0.1:9", Zeroizing::new(token)).unwrap();
     let why = telegram::sign_in(&gone).await.unwrap_err().to_string();
     assert!(why.contains("cannot be reached") && !why.contains(&secret) && !why.contains("127.0.0.1"), "{why}");

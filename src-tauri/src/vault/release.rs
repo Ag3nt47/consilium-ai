@@ -83,6 +83,9 @@ pub fn after_answer(answer: &Answered) -> After {
     if boxes.is_empty() {
         return After::default();
     }
+    if !crate::features::is_on(answer.data, super::SWITCH) {
+        return After { notes: vec![format!("{}'s request to use a secret was not asked: the secrets vault is switched off.", answer.agent.name)], later: vec![] };
+    }
     let mut notes = Vec::new();
     // More than a few at once is a pile nobody reads.
     for block in boxes.iter().take(3) {
@@ -108,6 +111,10 @@ pub fn approved(engine: &Arc<Engine>, approved: Approved) {
     engine.background(async move {
         let Ok(wanted) = of(approved.action()) else { return };
         let conversation = approved.conversation().to_owned();
+        if !crate::features::is_on(&engine2.data, super::SWITCH) {
+            let _ = engine2.note(&conversation, "The command with the secret did not run: the secrets vault is switched off.");
+            return;
+        }
         let folder = match crate::command_workspace(&engine2, &conversation) {
             Ok(folder) => folder,
             Err(why) => { let _ = engine2.note(&conversation, &format!("The command with the secret did not run: {why}")); return; }
@@ -170,6 +177,9 @@ pub fn denied(engine: &Arc<Engine>, conversation: &str, _action: &Value) {
 
 /// The names there are, for the AIs' live status. Never a value.
 pub fn for_prompt(ask: &crate::prompt_sections::Ask) -> String {
+    if !crate::features::is_on(ask.data, super::SWITCH) {
+        return String::new();
+    }
     let names = super::names(ask.data, super::OWN);
     if names.is_empty() || !ask.mentions(&["secret", "token", "password", "key", "deploy", "login", "sign in", "publish"]) {
         return String::new();

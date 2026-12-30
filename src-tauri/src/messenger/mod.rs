@@ -278,7 +278,7 @@ async fn connect(engine: &Arc<Engine>, kind: Kind, server: &str, token: String, 
         _ => {}
     }
     let host = http::host_of(&base);
-    let pages = vec![format!("Connect Consilium to {name}?\n\nServer: {host}\n\nWhat you write to the bot, and the AIs' answers, pass through that server. {name} can read them: a chat with a bot is not end-to-end encrypted.\n\nThe chat you pair can give your AIs work in this computer's newest conversation, stop them, and answer requests. It cannot approve commands, installs or administrator rights.",
+    let pages = vec![format!("Connect Consilium to {name}?\n\nServer: {host}\n\nWhat you write to the bot, and the AIs' answers, pass through that server. {name} can read them: a chat with a bot is not end-to-end encrypted.\n\nThe chat you pair can give your AIs work in this computer's newest conversation, stop them, and say yes or no to what they ask in words. They then act with the access they have on this computer. It cannot approve command boxes, tool calls, installs or administrator rights.",
         name = kind.name())];
     if !crate::window_engine::confirm(&format!("Connect to {}", kind.name()), "Connect", pages).await {
         return Err("Nothing was connected.".into());
@@ -296,6 +296,7 @@ async fn connect(engine: &Arc<Engine>, kind: Kind, server: &str, token: String, 
     crate::vault::put(&data, KEPT_AS, kind.id(), "", &token)?;
     // A new pairing starts with a new ledger: another bot counts its messages from the start.
     let _ = std::fs::remove_file(ledger_path(&data, kind));
+    outbound::forget(&data, kind);
     let mut made = Link { base, bot, bot_name, user: person.to_owned(), ..Default::default() };
     if kind == Kind::Discord {
         let chat = discord::chat_with(&service, person).await.map_err(|failure| failure.to_string())?;
@@ -318,6 +319,7 @@ async fn act(engine: &Arc<Engine>, step: Step) -> Result<(), String> {
             restart(&engine.data, service);
             live(&engine.data, service, |live| *live = Live::default());
             let _ = std::fs::remove_file(ledger_path(&engine.data, service));
+            outbound::forget(&engine.data, service);
             // The vault may be locked. The link is gone either way, and the panel lists the token.
             crate::vault::remove(&engine.data, KEPT_AS, service.id()).map_err(|why| format!("Disconnected, but the token is still in the vault: {why}"))?;
         }
@@ -418,7 +420,7 @@ async fn run(engine: &Arc<Engine>, kind: Kind, link: Link) -> Failure {
         Ok(service) => service,
         Err(why) => return Failure::Other(why),
     };
-    let ledger = match Ledger::open(&ledger_path(&data, kind)) {
+    let ledger = match Ledger::open(&ledger_path(&data, kind), &link.bot) {
         Ok(ledger) => Arc::new(Mutex::new(ledger)),
         Err(why) => return Failure::Other(format!("Which messages came before cannot be read, so none is taken: {why}")),
     };

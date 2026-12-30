@@ -87,13 +87,51 @@ async fn an_ai_asks_the_person_approves_once_and_the_answer_comes_back_as_data()
     let request = engine.store.load(&chat).unwrap().into_iter().find_map(|event| event.requests.first().cloned()).unwrap();
     assert!(request.contains(&format!("send POST {}/v1/pets to the API \"Pet shop\", signed in with its saved key, with this body: {{", server.url)) && request.contains("\"Bo\""), "{request}");
     assert_eq!(server.seen.lock().unwrap().len(), 0, "nothing is sent before the yes");
+    let place = format!("{}/v1/pets", server.url);
+    crate::window_engine::test_dialog::expect(&place, true);
     engine.send(&chat, &format!("Approved: {request}"), vec![], 1).unwrap();
     bench.until(|events| events.iter().any(|event| event.text == "Thanks.")).await;
+    assert!(crate::window_engine::test_dialog::shown(&place).unwrap().contains("\"Bo\""), "the system's dialog shows the body as well");
     let result = bench.texts(&chat).into_iter().find(|text| text.starts_with(RESULT)).unwrap();
     assert!(result.contains("HTTP 200") && result.contains("\"id\": \"9\"") && !result.contains(KEY), "{result}");
     engine.send(&chat, &format!("Approved: {request}"), vec![], 1).unwrap();
     bench.until(|events| events.iter().any(|event| event.text.contains("answered before"))).await;
     assert_eq!(server.seen.lock().unwrap().len(), 1, "one yes, one call");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yes_in_the_chat_alone_sends_nothing() {
+    let server = service().await;
+    let bench = bench(&server, "```api-call\n{\"client\":\"Pet shop\",\"operation\":\"listPets\"}\n```").await;
+    let engine = &bench.engine;
+    let chat = engine.store.create("Pets").unwrap().id;
+    engine.send(&chat, "List them", vec!["claude".into()], 1).unwrap();
+    bench.until(|events| events.iter().any(|event| !event.requests.is_empty())).await;
+    bench.idle(&chat).await;
+    let request = engine.store.load(&chat).unwrap().into_iter().find_map(|event| event.requests.first().cloned()).unwrap();
+    engine.send(&chat, &format!("Approved: {request}"), vec![], 1).unwrap();
+    bench.until(|events| events.iter().any(|event| event.text.contains("not confirmed in the system's dialog"))).await;
+    assert_eq!(server.seen.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn a_key_is_found_however_an_answer_writes_it() {
+    let key = "a/b+c\"d=e";
+    for said in [key.to_owned(), json!({ "k": key }).to_string(), format!("?k={}", part(key)), "?k=a%2Fb%2Bc%22d%3De&x=1".into()] {
+        let shown = without(said.clone(), key);
+        assert!(shown.contains("[key]") && !shown.contains("22d") && !shown.contains("d=e"), "{said} became {shown}");
+    }
+}
+
+#[test]
+fn types_that_name_themselves_many_times_are_looked_at_for_a_moment_only() {
+    let many: Vec<Value> = (0..40).map(|_| json!({ "$ref": "#/components/schemas/A" })).collect();
+    let api = parse(&json!({ "openapi": "3.1.0", "paths": { "/a": { "post": { "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/A" } } } } } } }, "components": { "schemas": { "A": { "allOf": many } } } }).to_string()).unwrap();
+    let client = Client { name: "x".into(), base: "https://x.example".into(), api, made: 0 };
+    assert!(prepare(&client, false, "post_a", &json!({ "body": 1 })).is_ok());
+    let round: Vec<Value> = (0..40).map(|_| json!({ "$ref": "#/x/a" })).collect();
+    let api = parse(&json!({ "openapi": "3.1.0", "x": { "a": { "allOf": round } }, "paths": { "/a": { "get": {} } }, "components": { "schemas": { "A": { "$ref": "#/x/a" } } } }).to_string()).unwrap();
+    assert_eq!(api.types["A"], Type::Any);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

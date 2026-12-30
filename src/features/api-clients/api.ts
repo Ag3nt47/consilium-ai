@@ -28,7 +28,7 @@ let demo: ApiClient[] = [{ id: "pet-shop", name: "Pet shop", base: api.servers[0
 function demoStep(step: ApiStep): ApiDone {
   const done = { text: "", status: 0, api: null };
   if (step.what === "read") return { ...done, api };
-  if (step.what === "add") demo = [...demo, { id: step.name.toLowerCase(), name: step.name, base: step.base, has_key: !!step.key, made: Date.now(), api }];
+  if (step.what === "add") demo = [...demo, { id: step.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""), name: step.name, base: step.base, has_key: !!step.key, made: Date.now(), api }];
   if (step.what === "key") demo = demo.map((one) => (one.id === step.id ? { ...one, has_key: !!step.key } : one));
   if (step.what === "remove") demo = demo.filter((one) => one.id !== step.id);
   if (step.what === "look") return { ...done, text: `send the call ${step.operation} to the API "Pet shop", signed in with its saved key, with ${JSON.stringify(step.given)}` };

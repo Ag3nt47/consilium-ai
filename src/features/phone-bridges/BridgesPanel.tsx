@@ -55,7 +55,7 @@ export function BridgesPanel({ onClose }: PanelProps) {
       <Section title="What a phone may do">
         <ul className="reach-steps">
           <li>Give your AIs work in the newest conversation on this computer, stop them, and ask for the status.</li>
-          <li>Answer a request by its mark, once the chat was shown it. Commands, installs, administrator rights and what an optional feature asks are answered at the computer only.</li>
+          <li>Answer what an AI asked in words, by its mark, once the chat was shown it. The AI then acts with the access it has here. Command boxes, tool calls, installs, administrator rights and what an optional feature asks are answered at the computer only.</li>
           <li>Messages from anyone else, repeats, forwards and anything older than ten minutes are not acted on.</li>
         </ul>
       </Section>

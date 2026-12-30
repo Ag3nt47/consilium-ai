@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
 import { ApprovalRow, Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Section, Tabs } from "../kit";
@@ -137,8 +137,11 @@ function Try({ client, operation, busy, act, fail, close }: { client: ApiClient;
   const [given, setGiven] = useState(() => example(operation));
   const [look, setLook] = useState<{ words: string; given: unknown } | null>(null);
   const [answer, setAnswer] = useState<ApiDone | null>(null);
+  // The list below may be long, and the button that opened this far down in it.
+  const place = useRef<HTMLDivElement>(null);
+  useEffect(() => { place.current?.querySelector("textarea")?.focus({ preventScroll: true }); place.current?.scrollIntoView({ block: "start" }); }, []);
   return (
-    <Section title={operation.id} note={operation.about} actions={<button type="button" className="btn ghost" onClick={close}>Close</button>}>
+    <div ref={place}><Section title={operation.id} note={operation.about} actions={<button type="button" className="btn ghost" onClick={close}>Close</button>}>
       {operation.params.length > 0 && <ul className="reach-steps">{operation.params.map((param) => <li key={`${param.place}/${param.name}`}><code>{param.name}</code> in the {param.place}{param.required ? ", needed" : ""}{param.about && `: ${param.about}`}</li>)}</ul>}
       <Field label="What to send, as JSON" mono rows={6} value={given} onChange={(text) => { setGiven(text); setLook(null); }} />
       {look ? <ApprovalRow title="Send this?" exact={look.words} risk={operation.method === "GET" ? "normal" : "high"} approve="Send" deny="Not yet"
@@ -150,7 +153,7 @@ function Try({ client, operation, busy, act, fail, close }: { client: ApiClient;
           if (words) setLook({ words, given: value });
         }}>Show what would be sent</button></div>}
       {answer && <div role="status"><Badge tone={answer.status < 400 ? "good" : "bad"} mark>HTTP {answer.status}</Badge><pre className="reach-text">{answer.text || "(no content)"}</pre></div>}
-    </Section>
+    </Section></div>
   );
 }
 

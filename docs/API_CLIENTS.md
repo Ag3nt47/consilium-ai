@@ -22,8 +22,8 @@ it is used, and an answer that repeats it is masked.
 
 With **Let an AI ask to call those APIs** on, the AIs see which clients and operations there are. An
 AI can write an `api-call` box with an operation, its parameters and a body. Consilium checks it
-against the description and puts the exact request before you on a card. One yes is good for one
-call. If the client was changed after the question, nothing is sent. The answer goes back to the AI
+against the description and puts the exact request before you on a card, and after your yes once more
+in your system's own dialog. That is good for one call. If the client was changed after the question, nothing is sent. The answer goes back to the AI
 as untrusted data, at most 8,000 characters of it.
 
 ## What is left out

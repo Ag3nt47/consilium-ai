@@ -86,8 +86,12 @@ pub struct Api {
     pub left_out: Vec<String>,
 }
 
+/// How many types one description may spell out. References that go round multiply without end.
+const MAX_TYPES: usize = 200_000;
+
 struct Reader<'a> {
     whole: &'a Value,
+    left: std::cell::Cell<usize>,
 }
 
 fn line(value: &Value, most: usize) -> String {
@@ -113,6 +117,10 @@ impl<'a> Reader<'a> {
         if depth > MAX_DEPTH {
             return Err("its types are nested too deep".into());
         }
+        if self.left.get() == 0 {
+            return Err("the description has too many types".into());
+        }
+        self.left.set(self.left.get() - 1);
         if let Some(name) = schema["$ref"].as_str().and_then(|place| place.strip_prefix("#/components/schemas/")) {
             let name = name.replace("~1", "/").replace("~0", "~");
             self.whole["components"]["schemas"].get(&name).ok_or_else(|| format!("it refers to the type {name}, which is not there"))?;
@@ -261,7 +269,7 @@ pub fn read(whole: &Value) -> Result<Api, String> {
         None if whole.get("swagger").is_some() => return Err("This is Swagger 2. Convert it to OpenAPI 3 first.".into()),
         None => return Err("This is not an OpenAPI description: it has no \"openapi\" line.".into()),
     }
-    let reader = Reader { whole };
+    let reader = Reader { whole, left: std::cell::Cell::new(MAX_TYPES) };
     let mut left_out = Vec::new();
     let mut types = BTreeMap::new();
     for (name, schema) in whole["components"]["schemas"].as_object().into_iter().flatten().filter(|(name, _)| name_ok(name)) {

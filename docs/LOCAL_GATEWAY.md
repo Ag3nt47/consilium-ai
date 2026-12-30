@@ -39,6 +39,8 @@ Apps on the web need a tunnel. Consilium brings none and installs none. If `clou
 `tailscale` is on this computer, the panel shows the exact command, and starts it only after you
 press **Open** and approve it in your system's own dialog. The tunnel closes when you close it,
 switch the gateway off, put the last app out or quit Consilium, and after four hours at the latest.
+If Consilium crashes or is killed, it cannot end the tunnel program: end that yourself. Nothing
+answers behind it until Consilium runs again, and then its old address is refused.
 You can also give the https address of a tunnel you run yourself.
 
 - **Custom GPT**: paste the description that came with the key into its Actions, and choose API key,

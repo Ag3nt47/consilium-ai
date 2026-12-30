@@ -238,6 +238,26 @@ async fn a_tunnel_opens_only_by_the_person_and_ends_with_the_gateway() {
     }
     assert!(tunnel::open_now().is_none() && TcpStream::connect(("127.0.0.1", door.port)).await.is_err());
     assert!(act(engine, Step::Open { program: "cloudflared".into() }).await.unwrap_err().contains("Turn the gateway on"));
+    // One that is closed before it has said its address does not go on by itself.
+    stand_in(&fake, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 60\n");
+    let (path, port, pid) = (fake.clone(), door.port, engine.data.join("cloudflared.pid"));
+    let starting = tokio::spawn(async move { tunnel::open(program, &path, port).await });
+    let mut id = 0;
+    for _ in 0..500 {
+        id = std::fs::read_to_string(&pid).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0);
+        if id > 0 { break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(id > 0 && tunnel::open_now().is_none(), "not open yet");
+    super::stop();
+    assert!(starting.await.unwrap().is_err());
+    // SAFETY: signal 0 only asks whether the process is there.
+    let there = || unsafe { libc::kill(id, 0) } == 0;
+    for _ in 0..500 {
+        if !there() { break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!there(), "the program is gone");
     // One that ends at once, with its reason.
     stand_in(&fake, "#!/bin/sh\necho 'no such account' >&2\n");
     assert!(tunnel::open(program, &fake, door.port).await.unwrap_err().contains("no such account"));

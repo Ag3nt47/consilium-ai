@@ -44,6 +44,12 @@ pub(super) fn begin(engine: &Engine, kind: Kind, conversation: &str) {
     }
 }
 
+/// A new pairing begins with what is said from then on, and not with what an earlier one missed.
+pub(super) fn forget(data: &Path, kind: Kind) {
+    let _one = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::fs::remove_file(places_path(data, kind));
+}
+
 fn passed(engine: &Engine, kind: Kind, conversation: &str, seq: u64) -> Result<(), Failure> {
     let _one = PLACES.lock().unwrap_or_else(|e| e.into_inner());
     let mut places = places(&engine.data, kind).unwrap_or_default();

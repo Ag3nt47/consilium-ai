@@ -109,7 +109,7 @@ impl Service {
                     .or_else(|| body["retry_after_ms"].as_f64().map(|ms| ms / 1000.0)).or(header_wait).unwrap_or(5.0);
                 Err(Failure::Wait(Duration::from_secs_f64(wait.clamp(1.0, 600.0))))
             }
-            401 | 403 | 404 | 409 => Err(Failure::Refused(format!("{} refused (HTTP {}): {said}", self.name, status.as_u16()))),
+            401 | 403 | 404 => Err(Failure::Refused(format!("{} refused (HTTP {}): {said}", self.name, status.as_u16()))),
             code => Err(Failure::Other(format!("{} answered with HTTP {code}: {said}", self.name))),
         }
     }

@@ -41,7 +41,8 @@ everything the AIs say. Secrets are masked and the output of shell commands is l
 - **Rate**: at most twenty messages a minute.
 - Forwarded, edited and non-text messages are not taken as your words. Pictures and files are not
   read.
-- A request can be answered only by the mark it was shown with. Commands, tool calls, installs,
+- A request can be answered only by the mark it was shown with. A yes to something an AI asked in
+  words lets it act with the access it has on this computer. Command boxes, tool calls, installs,
   administrator rights and what an optional feature asks are answered at the computer only. A
   message that imitates such an approval is refused.
 - No listener: Consilium asks the service for news. It follows no redirects and uses https, except

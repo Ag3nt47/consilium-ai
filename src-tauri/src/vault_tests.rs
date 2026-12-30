@@ -73,12 +73,12 @@ fn a_vault_that_does_not_open_is_locked_and_nothing_falls_back_to_plain_text() {
 
 #[test]
 fn without_a_credential_store_no_vault_is_left_half_made() {
-    // Every id is new, so the store is broken by its answer to any id.
     let data = temp("vault-nostore");
-    let (file, key) = File::new().unwrap();
-    os::store::BROKEN.lock().unwrap().insert(file.id.clone());
-    assert!(os::save(&file.id, &key).is_err());
+    let made = File::new().unwrap();
+    os::store::BROKEN.lock().unwrap().insert(made.0.id.clone());
+    assert!(begin(&data.0, None, made).unwrap_err().contains("did not answer"));
     assert_eq!(view(&data.0).state, "none");
+    assert!(!data.0.join(FILE).exists());
 }
 
 #[test]
@@ -148,6 +148,37 @@ fn the_ais_own_keys_move_in_and_out_whole() {
     assert!(names(data, PROVIDER).is_empty());
 }
 
+/// Two keys in the vault, as `the_ais_own_keys_move_in_and_out_whole` puts them there.
+fn with_moved_keys(name: &str) -> crate::test_support::Folder {
+    let data = temp(name);
+    on(&data.0);
+    let plain = serde_json::json!({ "grok": { "key": "fern-key-".repeat(4) }, "other": { "key": "moss-key-".repeat(4) } }).to_string();
+    std::fs::write(data.0.join("api-keys.json"), plain).unwrap();
+    act(&data.0, Step::Create { passphrase: None }).unwrap();
+    act(&data.0, Step::MoveKeys { into: true }).unwrap();
+    data
+}
+
+#[test]
+fn a_vault_set_aside_does_not_keep_the_other_keys_from_being_saved() {
+    let data = with_moved_keys("vault-aside");
+    act(&data.0, Step::StartOver).unwrap();
+    crate::apiagent::rewrite(&data.0.join("api-keys.json")).unwrap();
+    let file = on_disk(&data.0, "api-keys.json");
+    assert!(file.contains("vaulted") && file.contains("grok"), "what is lost is still named: {file}");
+}
+
+#[test]
+fn a_damaged_vault_never_sends_a_key_to_the_plain_file() {
+    let data = with_moved_keys("vault-damaged-keys");
+    let path = data.0.join("api-keys.json");
+    std::fs::write(data.0.join(FILE), "{ cut").unwrap();
+    let mut all: serde_json::Value = serde_json::from_str(&on_disk(&data.0, "api-keys.json")).unwrap();
+    all["fresh"] = serde_json::json!({ "key": "new-key-".repeat(4) });
+    std::fs::write(&path, all.to_string()).unwrap();
+    assert!(crate::apiagent::rewrite(&path).is_err(), "nobody can say whether keys belong in the vault");
+}
+
 #[test]
 fn an_opened_value_is_masked_everywhere_a_secret_is() {
     let data = temp("vault-mask");
@@ -214,6 +245,31 @@ async fn a_command_gets_the_secret_once_after_two_yeses_and_no_ai_sees_it() {
     bench.engine.send(&conv, &format!("Approved: {request}"), vec![], 1).unwrap();
     bench.idle(&conv).await;
     assert_eq!(bench.texts(&conv).iter().filter(|text| text.starts_with(release::RESULT)).count(), 1);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_short_secret_and_the_lines_of_a_long_one_are_masked_in_the_output_too() {
+    let data = temp("vault-short");
+    let block = |code: &str| crate::runcmd::Block { lang: "sh".into(), code: code.into(), closed: true };
+    let run = |code: &'static str, value: &'static str| {
+        let folder = data.0.clone();
+        async move { crate::runcmd::run_with_secret(&block(code), &folder, &folder.join("run"), ("PIN_CODE", value)).await.unwrap().output }
+    };
+    assert_eq!(run("echo pin $PIN_CODE", "4711").await, "pin [REDACTED vault secret]");
+    let lines = run("printf '%s' \"$PIN_CODE\" | tail -n 1", "first-line-of-it\nsecond-line-of-it").await;
+    assert_eq!(lines, "[REDACTED vault secret]");
+}
+
+#[tokio::test]
+async fn a_vault_switched_off_after_the_question_gives_nothing_out() {
+    let (bench, conv, request) = asked("echo relay-three").await;
+    test_dialog::expect("relay-three", true);
+    crate::features::set(&bench.engine.data, SWITCH, false).unwrap();
+    bench.engine.send(&conv, &format!("Approved: {request}"), vec![], 1).unwrap();
+    bench.until(|events| events.iter().any(|event| event.text.contains("vault is switched off"))).await;
+    assert!(test_dialog::shown("relay-three").is_none());
+    assert!(bench.texts(&conv).iter().all(|text| !text.starts_with(release::RESULT)));
 }
 
 #[tokio::test]

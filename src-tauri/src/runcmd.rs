@@ -734,7 +734,21 @@ pub(crate) async fn run_with_secret(block: &Block, cwd: &Path, scratch: &Path, s
     if outcome.output.contains(CUT_OUTPUT) {
         outcome.output = "(The output was too long to be checked for the secret, so it is not shown.)".into();
     }
+    outcome.output = without(outcome.output, secret.1);
     Ok(outcome)
+}
+
+/// `text` without `secret`, however short it is, and without the longer lines of one that has
+/// several, such as a private key printed with other line ends. `redact` leaves short values alone,
+/// because it reads everything; this is the output of the one command that had this value.
+fn without(mut text: String, secret: &str) -> String {
+    let mut parts = vec![secret, secret.trim()];
+    parts.extend(secret.lines().map(str::trim).filter(|line| line.chars().count() >= 8));
+    parts.dedup();
+    for part in parts.into_iter().filter(|part| !part.is_empty()) {
+        text = text.replace(part, "[REDACTED vault secret]");
+    }
+    text
 }
 
 /// How the note begins that part of an output was not kept.

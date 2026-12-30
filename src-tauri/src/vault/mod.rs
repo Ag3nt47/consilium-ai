@@ -136,8 +136,9 @@ fn key_for(data: &Path, file: &File, wait: Duration) -> Result<Key, String> {
         });
     }
     let (all, _) = ANSWERED.wait_timeout_while(all, wait, |all| all.get(data).is_some_and(|mine| mine.asking)).unwrap_or_else(|e| e.into_inner());
-    let mine = &all[data];
-    match (&mine.key, &mine.refused) {
+    // Gone when the person began again with it meanwhile.
+    let (key, refused) = all.get(data).map_or((None, None), |mine| (mine.key.as_ref(), mine.refused.as_ref()));
+    match (key, refused) {
         (Some(key), _) if file.fits(key) => Ok(key.clone()),
         (_, Some((_, why))) => Err(format!("The secrets vault is locked: {why}")),
         _ => Err(format!("The secrets vault is waiting for {}.", os::NAME)),
@@ -209,9 +210,10 @@ pub(crate) fn names(data: &Path, kind: &str) -> Vec<String> {
     read_file(data).ok().flatten().map(|file| file.entries.into_iter().filter(|entry| entry.kind == kind).map(|entry| entry.name).collect()).unwrap_or_default()
 }
 
-/// Whether the AIs' API keys live here.
-pub(crate) fn keeps_provider_keys(data: &Path) -> bool {
-    read_file(data).ok().flatten().is_some_and(|file| file.provider_keys)
+/// Whether the AIs' API keys live here. A vault that cannot be read is an error and not a no:
+/// otherwise a new key would go into the plain file.
+pub(crate) fn keeps_provider_keys(data: &Path) -> Result<bool, String> {
+    Ok(read_file(data)?.is_some_and(|file| file.provider_keys))
 }
 
 /// Moves the AIs' API keys in or out. `apiagent` rewrites its file; what it writes decides where a
@@ -238,11 +240,14 @@ fn passphrase_ok(passphrase: &str) -> Result<(), String> {
 }
 
 fn create(data: &Path, passphrase: Option<&str>) -> Result<(), String> {
+    begin(data, passphrase, File::new()?)
+}
+
+fn begin(data: &Path, passphrase: Option<&str>, (mut file, key): (File, Key)) -> Result<(), String> {
     let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     if data.join(FILE).exists() {
         return Err("There is a secrets vault already.".into());
     }
-    let (mut file, key) = File::new()?;
     match passphrase {
         Some(passphrase) => {
             passphrase_ok(passphrase)?;

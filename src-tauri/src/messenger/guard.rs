@@ -25,6 +25,9 @@ pub(super) enum Verdict {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Kept {
+    /// The bot whose messages these are. Another bot counts its own from the start.
+    #[serde(default)]
+    bot: String,
     /// Where the service's list was read to, in its own words.
     #[serde(default)]
     cursor: Option<String>,
@@ -41,8 +44,9 @@ pub(super) struct Ledger {
 impl Ledger {
     /// A ledger that cannot be read is an error and not an empty one: with nothing in it, everything
     /// the service sends again would count again.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let kept = crate::saved::read_json(path).map_err(|fault| fault.of(path))?.unwrap_or_default();
+    pub fn open(path: &Path, bot: &str) -> Result<Self, String> {
+        let kept: Kept = crate::saved::read_json(path).map_err(|fault| fault.of(path))?.unwrap_or_default();
+        let kept = if kept.bot == bot { kept } else { Kept { bot: bot.to_owned(), ..Kept::default() } };
         Ok(Self { path: path.to_path_buf(), kept })
     }
 
@@ -90,20 +94,23 @@ mod tests {
     fn a_message_counts_once_also_after_a_restart() {
         let data = temp("bridge-ledger");
         let path = data.0.join("ledger.json");
-        let mut ledger = Ledger::open(&path).unwrap();
+        let mut ledger = Ledger::open(&path, "b").unwrap();
         assert_eq!(ledger.admit("m1", 1_000_000, 1_000_500).unwrap(), Verdict::Fresh);
         assert_eq!(ledger.admit("m1", 1_000_000, 1_000_600).unwrap(), Verdict::Repeated);
         ledger.moved(Some("7".into())).unwrap();
-        let mut again = Ledger::open(&path).unwrap();
+        let mut again = Ledger::open(&path, "b").unwrap();
         assert_eq!(again.cursor(), Some("7"));
         assert_eq!(again.admit("m1", 1_000_000, 1_000_700).unwrap(), Verdict::Repeated);
+        let mut other = Ledger::open(&path, "another bot").unwrap();
+        assert!(other.cursor().is_none());
+        assert_eq!(other.admit("m1", 1_000_000, 1_000_700).unwrap(), Verdict::Fresh, "another bot's first message has the same number");
         assert_eq!(again.admit("", 1_000_000, 1_000_700).unwrap(), Verdict::Repeated, "without an id nothing can be told apart");
     }
 
     #[test]
     fn old_early_and_too_many_messages_do_not_count() {
         let data = temp("bridge-fresh");
-        let mut ledger = Ledger::open(&data.0.join("ledger.json")).unwrap();
+        let mut ledger = Ledger::open(&data.0.join("ledger.json"), "b").unwrap();
         let now = 10_000_000_000;
         assert_eq!(ledger.admit("edge", now - MAX_AGE_MS, now).unwrap(), Verdict::Fresh);
         assert_eq!(ledger.admit("old", now - MAX_AGE_MS - 1, now).unwrap(), Verdict::Old);
@@ -122,6 +129,6 @@ mod tests {
         let data = temp("bridge-damaged");
         let path = data.0.join("ledger.json");
         std::fs::write(&path, "{ cut").unwrap();
-        assert!(Ledger::open(&path).is_err());
+        assert!(Ledger::open(&path, "b").is_err());
     }
 }

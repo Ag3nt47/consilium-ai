@@ -30,7 +30,7 @@ let demo: GatewayView = {
   apps: [{ id: "a1", name: "Planning GPT", actions: ["status", "list_conversations", "read_conversation", "suggest"], conversations: ["demo-1"], made: Date.now() - 86_400_000 }],
   actions: [
     ["status", "See whether the AIs are working", false], ["list_conversations", "See the titles of the allowed conversations", false], ["read_conversation", "Read the messages in them", false],
-    ["list_waiting", "Read what waits for your answer", false], ["task_board", "Read the task board", false], ["post_note", "Leave a note that the AIs can read", true], ["suggest", "Suggest a message for you to send", true],
+    ["list_waiting", "Read what waits for your answer", false], ["task_board", "Read the whole task board, which all conversations share", false], ["post_note", "Leave a note that the AIs can read", true], ["suggest", "Suggest a message for you to send", true],
   ],
   conversations: [["demo-1", "Parser rewrite"], ["demo-2", "Trip to the coast"]],
   calls: [{ at: Date.now() - 40_000, app: "Planning GPT", what: "suggest", fine: true }, { at: Date.now() - 65_000, app: "Planning GPT", what: "read_conversation", fine: true }],

@@ -36,8 +36,8 @@ shows it again with the folder it runs in. Then it runs once. The output goes ba
 the value masked, and output too long to be checked is not shown at all. Administrator commands are
 refused here.
 
-The command can do anything with the value, also send it away. Masking does not find a value that
-the command changed first (encoded, reversed). Approve only a command whose destination you know.
+The command can do anything with the value, also send it away. The switch of the vault has to be on as well. Masking does not find a
+value that the command changed first (encoded, reversed). Approve only a command whose destination you know.
 
 ## What was tested, and where
 

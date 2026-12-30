@@ -24,7 +24,7 @@ function flow(text, from, line, inside = false) {
     let end = at + 1;
     while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
     if (end >= text.length) throw fault(line, "a quotation is not closed");
-    const raw = text.slice(at + 1, end).replace(/\\x([0-9a-fA-F]{2})/g, "\\u00$1").replace(/\\0/g, "\\u0000").replace(/\\ /g, " ").replace(/\t/g, "\\t");
+    const raw = text.slice(at + 1, end).replace(/\\x([0-9a-fA-F]{2})/g, "\\u00$1").replace(/\\0/g, "\\u0000").replace(/\\ /g, " ").replace(/\t/g, "\\t").replace(/\n/g, "\\n");
     try { return [JSON.parse(`"${raw}"`), end + 1]; } catch { throw fault(line, "a quotation has an escape that is not supported"); }
   }
   if (first === "'") {
@@ -56,6 +56,7 @@ function flow(text, from, line, inside = false) {
       else if (text[at] !== close && at < text.length) throw fault(line, `there is something other than a comma inside ${first}${close}`);
     }
   }
+  if (/^\?\s/.test(text.slice(at))) throw fault(line, "it has a key marked with a question mark, which is not supported");
   let end = at;
   while (end < text.length && !(inside ? /[,\]}]/.test(text[end]) || (text[end] === ":" && /[\s,\]}]|$/.test(text[end + 1] ?? "")) : false)) end += 1;
   return [scalar(text.slice(at, end).trim(), line), end];
@@ -120,9 +121,10 @@ export function readYaml(source) {
     if (found[1] === ">") {
       out = body.reduce((all, line, n) => {
         if (n === 0) return line;
-        const before = body[n - 1];
         if (line === "") return all + "\n";
-        return all + (before === "" ? "" : /^\s/.test(line) || /^\s/.test(before) ? "\n" : " ") + line;
+        const before = body.slice(0, n).findLast((other) => other !== "") ?? "";
+        // Lines that are indented further are not folded, and neither is what touches them.
+        return all + (/^\s/.test(line) || /^\s/.test(before) ? "\n" : body[n - 1] === "" ? "" : " ") + line;
       }, "");
     }
     return out + (chomp === "-" ? "" : chomp === "+" ? "\n".repeat(lines.length - kept + 1) : kept ? "\n" : "");
@@ -134,11 +136,16 @@ export function readYaml(source) {
     // A text or a [ ] may go on, indented more than what holds it.
     const open = () => { try { const [, end] = flow(whole, 0, line); return whole.slice(end).trim() !== ""; } catch { return true; } };
     const quoted = /^["'[{]/.test(whole);
+    let gap = 0;
     while (at < raw.length && (quoted ? open() : true)) {
       const next = raw[at], cleaned = quoted && /^["']/.test(whole) ? next.trimEnd() : bare(next);
-      if (cleaned.trim() === "") { if (quoted) { at += 1; continue; } break; }
+      if (cleaned.trim() === "") { if (quoted) { at += 1; gap += 1; continue; } break; }
       if (indent(next) <= parent && !(quoted && /^\s*[\]}]/.test(next))) break;
-      whole += ` ${cleaned.trim()}`;
+      // Folded like a text block: one line end is a space, an empty line is a line end. A line of a
+      // "text" that ends in a backslash goes on without either.
+      const goes = /^["[{]/.test(whole) && /(^|[^\\])(\\\\)*\\$/.test(whole);
+      whole = (goes ? whole.slice(0, -1) : whole) + (gap ? "\n".repeat(gap) : goes ? "" : " ") + cleaned.trim();
+      gap = 0;
       at += 1;
     }
     const [value, end] = flow(whole, 0, line);

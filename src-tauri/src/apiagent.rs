@@ -89,9 +89,11 @@ fn load_to_change() -> Result<HashMap<String, Entry>, String> {
 
 /// The entries with the keys that are in the vault. One it does not open leaves its key empty.
 fn opened(path: &Path, mut all: HashMap<String, Entry>) -> HashMap<String, Entry> {
+    let data = path.parent().unwrap_or(Path::new(""));
+    // Asked once for all of them: each look at a vault that does not open takes seconds.
+    let open = all.values().any(|entry| entry.vaulted) && crate::vault::ready(data).is_ok();
     for (id, entry) in all.iter_mut().filter(|(_, entry)| entry.vaulted) {
-        let data = path.parent().unwrap_or(Path::new(""));
-        entry.key = crate::vault::read(data, crate::vault::PROVIDER, id).ok().flatten().map(|key| key.to_string()).unwrap_or_default();
+        entry.key = open.then(|| crate::vault::read(data, crate::vault::PROVIDER, id).ok().flatten()).flatten().map(|key| key.to_string()).unwrap_or_default();
     }
     all
 }
@@ -101,7 +103,7 @@ fn opened(path: &Path, mut all: HashMap<String, Entry>) -> HashMap<String, Entry
 fn sealed(path: &Path, all: &HashMap<String, Entry>) -> Result<HashMap<String, Entry>, String> {
     let data = path.parent().unwrap_or(Path::new(""));
     let mut out = all.clone();
-    if crate::vault::keeps_provider_keys(data) {
+    if crate::vault::keeps_provider_keys(data)? {
         for (id, entry) in out.iter_mut().filter(|(_, entry)| !entry.key.is_empty()) {
             crate::vault::put(data, crate::vault::PROVIDER, id, "", &entry.key)?;
             (entry.key, entry.vaulted) = (String::new(), true);
@@ -110,8 +112,11 @@ fn sealed(path: &Path, all: &HashMap<String, Entry>) -> Result<HashMap<String, E
             crate::vault::remove(data, crate::vault::PROVIDER, &gone)?;
         }
     } else {
-        for entry in out.values_mut().filter(|entry| entry.vaulted) {
+        let kept = crate::vault::names(data, crate::vault::PROVIDER);
+        for (id, entry) in out.iter_mut().filter(|(_, entry)| entry.vaulted) {
             if entry.key.is_empty() {
+                // Deleted there, or in a vault that was set aside. It must not hold up the others.
+                if !kept.contains(id) { continue; }
                 return Err("Open the secrets vault first: a key in it could not be read.".into());
             }
             entry.vaulted = false;
@@ -186,7 +191,7 @@ pub fn set_key(agent: &str, value: &str) -> Result<(), String> {
 pub(crate) fn azure_speech_config() -> Option<(String, String)> {
     let mut entry = load().remove(AZURE_SPEECH)?;
     let region = entry.region.take()?;
-    Some((region, entry.key))
+    (!entry.key.is_empty()).then_some((region, entry.key))
 }
 
 /// Voice providers opt in through their own Settings panel, independent of chat API keys.
@@ -294,7 +299,7 @@ fn listed_local_model(provider: &Provider, ids: &[String]) -> Option<String> {
 /// Sign-in check: the key is present and the provider accepts it. Returns the model in use.
 pub async fn check(agent: &str, name: &str, provider: &Provider) -> Result<String, String> {
     let key = key(agent, provider).ok_or_else(|| match PATH.get().and_then(|path| crate::saved::read_to_show::<HashMap<String, Entry>>(path).remove(agent)) {
-        Some(entry) if entry.vaulted => format!("The {name} API key is in the secrets vault, which is locked. Open Secrets vault in the Control Room."),
+        Some(entry) if entry.vaulted => format!("The {name} API key could not be read from the secrets vault. Open Secrets vault in the Control Room: unlock it, or give the key again if it is not there any more."),
         _ => format!("No {name} API key yet."),
     })?;
     let ids = models(name, provider, &key).await?;

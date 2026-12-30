@@ -8,6 +8,7 @@ import type { PanelProps } from "../registry";
 import { gatewayStep, gatewayView, type GatewayDone, type GatewayStep, type GatewayView } from "./api";
 
 type Act = (step: GatewayStep) => Promise<GatewayDone | null>;
+type Made = GatewayDone & { name: string };
 const TABS = [{ id: "apps", label: "Apps" }, { id: "internet", label: "From the internet" }, { id: "calls", label: "What they did" }] as const;
 
 export function GatewayPanel({ ctx, onClose }: PanelProps) {
@@ -16,6 +17,8 @@ export function GatewayPanel({ ctx, onClose }: PanelProps) {
   const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("apps");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState("");
+  // Up here, because the key is shown only once and a look at another tab must not lose it.
+  const [made, setMade] = useState<Made | null>(null);
   const act: Act = async (step) => {
     setBusy(true); setFailed("");
     try { return await gatewayStep({ step }); } catch (reason) { setFailed(sentence(reason)); return null; } finally { await refresh(); setBusy(false); }
@@ -41,7 +44,7 @@ export function GatewayPanel({ ctx, onClose }: PanelProps) {
             ctx.offerDraft(one.text); void act({ what: "dismiss", id: one.id }); onClose();
           }} />)}
         <Tabs label="Gateway" tabs={TABS.map((one) => ({ ...one }))} value={tab} onChange={setTab}>
-          {tab === "apps" ? <Apps view={view} busy={busy} act={act} title={title} /> : tab === "internet" ? <Internet view={view} busy={busy} act={act} /> : (
+          {tab === "apps" ? <Apps view={view} busy={busy} act={act} title={title} made={made} setMade={setMade} /> : tab === "internet" ? <Internet view={view} busy={busy} act={act} /> : (
             <DataTable caption="The newest calls since Consilium started" rowKey={(row) => `${row.at}/${row.app}/${row.what}`} rows={view.calls} empty={<EmptyState title="No app has asked for anything yet." />}
               columns={[{ id: "at", label: "When", sort: (row) => row.at, render: (row) => dateAndTime(row.at) }, { id: "app", label: "App", sort: (row) => row.app, render: (row) => row.app },
                 { id: "what", label: "Action", sort: (row) => row.what, render: (row) => <code>{row.what}</code> }, { id: "fine", label: "Result", render: (row) => <Badge tone={row.fine ? "good" : "warn"} mark>{row.fine ? "Done" : "Refused"}</Badge> }]} />
@@ -62,11 +65,10 @@ function Checks({ legend, all, chosen, onChange }: { legend: string; all: [strin
   );
 }
 
-function Apps({ view, busy, act, title }: { view: GatewayView; busy: boolean; act: Act; title: (id: string) => string }) {
+function Apps({ view, busy, act, title, made, setMade }: { view: GatewayView; busy: boolean; act: Act; title: (id: string) => string; made: Made | null; setMade: (made: Made | null) => void }) {
   const [name, setName] = useState("");
   const [actions, setActions] = useState<string[]>(["status", "list_conversations", "read_conversation"]);
   const [chats, setChats] = useState<string[]>([]);
-  const [made, setMade] = useState<(GatewayDone & { name: string }) | null>(null);
   const [sure, setSure] = useState("");
   return <div className="reach-stack">
     {made && <Section title={`${made.name}: its key`} note="Shown only now. Keep it like a password, and paste it into that app alone." actions={<button type="button" className="btn ghost" onClick={() => setMade(null)}>I have copied it</button>}>
