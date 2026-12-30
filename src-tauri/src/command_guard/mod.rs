@@ -360,8 +360,11 @@ impl Armed {
         let command = denial["tool_input"]["command"].as_str().map(digest);
         let tool_use_id = denial["tool_use_id"].as_str().filter(|id| !id.is_empty());
         self.refused().iter().any(|line| {
-            command.as_deref().is_some_and(|cmd| line["command"] == cmd)
-                || tool_use_id.is_some_and(|id| line["tool_use_id"] == id)
+            let line_id = line["tool_use_id"].as_str().filter(|id| !id.is_empty());
+            match (tool_use_id, line_id) {
+                (Some(denial_id), Some(refusal_id)) => denial_id == refusal_id,
+                _ => command.as_deref().is_some_and(|cmd| line["command"] == cmd),
+            }
         })
     }
 
