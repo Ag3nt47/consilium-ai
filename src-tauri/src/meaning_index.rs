@@ -173,6 +173,13 @@ impl Index {
         self.messages.get(message).is_some_and(|kept| kept.text == *text)
     }
 
+    /// The vector of the first piece kept for `message`, or None when there is none.
+    pub fn vector_of(&self, message: &Key) -> Option<Vec<f32>> {
+        let row = self.messages.get(message)?.first;
+        let from = row * record_size(self.dims) + VECTOR;
+        (self.lengths[row] > 0.0).then(|| self.records[from..from + self.dims].iter().map(|x| f32::from(x.cast_signed())).collect())
+    }
+
     /// Adds messages, replacing any kept under the same key, and returns the bytes to append to
     /// the file. None when one was replaced, which the caller answers by writing the whole file.
     pub fn add(&mut self, messages: &[Message]) -> Option<Vec<u8>> {

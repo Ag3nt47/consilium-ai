@@ -1,0 +1,29 @@
+/* The picture and the page that was made from it. */
+.screen-field { display: flex; align-items: center; gap: var(--k-2); color: var(--k-dim); font-size: var(--k-type-2); }
+.screen-field select { height: 34px; max-width: 260px; padding: 0 var(--k-2); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); font: var(--k-type-3) var(--font); }
+.screen-field input[type="range"] { width: 180px; accent-color: var(--accent); }
+.screen-tools { margin-bottom: var(--k-3); }
+.screen-drop { display: flex; flex-direction: column; align-items: center; gap: var(--k-3); padding: var(--k-5); border: 1px dashed var(--k-edge); border-radius: var(--k-corner); background: var(--k-well); }
+.screen-drop img, .screen-only { max-width: 100%; max-height: 360px; border: 1px solid var(--k-line); }
+.screen-choose { cursor: pointer; }
+.screen-choose:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+.screen-notes { display: flex; flex-direction: column; gap: var(--k-1); color: var(--k-dim); font-size: var(--k-type-2); }
+.screen-notes textarea, .screen-marks input { box-sizing: border-box; padding: var(--k-2) var(--k-3); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); font: var(--k-type-3)/1.5 var(--font); }
+.screen-notes textarea { width: 100%; resize: vertical; }
+.screen-stage { position: relative; width: 100%; max-width: 860px; margin: 0 auto; border: 1px solid var(--k-line); isolation: isolate; }
+.screen-stage > img, .screen-beside figure > img { display: block; width: 100%; height: auto; }
+.screen-beside figure > img { border: 1px solid var(--k-line); }
+.screen-top { position: absolute; inset: 0; }
+.screen-stage[data-view="difference"] .screen-top { mix-blend-mode: difference; }
+.screen-fit { position: relative; width: 100%; overflow: hidden; }
+.screen-fit iframe { position: absolute; left: 0; top: 0; border: 0; color-scheme: light; background: Canvas; transform-origin: 0 0; }
+.screen-catch { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; background: none; cursor: crosshair; }
+.screen-mark { position: absolute; display: grid; place-items: center; width: 22px; height: 22px; margin: -11px 0 0 -11px; border: 2px solid var(--k-well); border-radius: 50%; background: var(--k-warn); color: var(--k-well); font: 700 var(--k-type-2) var(--k-figures); pointer-events: none; }
+.screen-beside { display: grid; grid-template-columns: 1fr 1fr; gap: var(--k-4); }
+.screen-beside figure { margin: 0; min-width: 0; }
+.screen-beside figcaption { margin-top: var(--k-1); color: var(--k-dim); font-size: var(--k-type-2); }
+.screen-marks { display: flex; flex-direction: column; gap: var(--k-2); margin: 0; padding: 0; list-style: none; }
+.screen-marks li { display: flex; align-items: center; gap: var(--k-2); }
+.screen-marks li > span { flex: none; width: 20px; color: var(--k-warn); font: 700 var(--k-type-2) var(--k-figures); text-align: right; }
+.screen-marks input { flex: 1; min-width: 0; }
+@media (max-width: 700px) { .screen-beside { grid-template-columns: 1fr; } }

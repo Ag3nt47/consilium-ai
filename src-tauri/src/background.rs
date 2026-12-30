@@ -32,6 +32,7 @@ pub const WATCHERS: &[Watcher] = &[
     // lane: deconstruct-agents
     // lane: routing-eval
     // lane: retrieval-proofs
+    Watcher { name: "the search of files", switch: None, every: Duration::from_secs(30), step: crate::library::tend },
     // lane: mesh-storage
     // lane: bridges-vault
     // lane: ui-browser-spatial

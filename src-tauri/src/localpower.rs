@@ -479,7 +479,7 @@ fn need_mb_with_headroom(launcher: Option<&Launcher>, headroom_mb: u64) -> u64 {
             .ok()
             .and_then(|t| script_model(&t))
             .and_then(|m| std::fs::metadata(m).ok())
-            .map(|m| m.len() / (1024 * 1024)),
+            .map(|m| m.len() / (1024 * 1024) + crate::speculation::extra_mb(p)),
         _ => None,
     };
     weights.map(|w| w + w / 4).unwrap_or(DEFAULT_NEED_MB).saturating_add(headroom_mb)
@@ -663,6 +663,7 @@ fn spawn(launcher: &Launcher) -> Result<std::process::Child, String> {
             c
         }
     };
+    cmd.envs(crate::speculation::variables(launcher));
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
