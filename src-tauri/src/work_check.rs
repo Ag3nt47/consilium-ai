@@ -528,7 +528,9 @@ pub fn recorded(text: &str) -> Vec<Recorded> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
     for (at, line) in lines.iter().enumerate() {
-        let Some(rest) = line.trim().strip_prefix(MARK) else { continue };
+        // Consilium's own notes start their line. An indented one was written by a model, and
+        // `apiagent::local_stops` does not end a reply there.
+        let Some(rest) = line.strip_prefix(MARK) else { continue };
         if rest.starts_with(PASSED) {
             found.push(Recorded::Passed);
         } else if let Some(check) = rest.trim_start().strip_prefix('`').and_then(|rest| rest.split_once('`')).filter(|(_, after)| after.starts_with(FAILED)).map(|(check, _)| check) {
@@ -699,6 +701,7 @@ mod tests {
         assert_eq!(recorded(&format!("Done.\n{passed}")), vec![Recorded::Passed]);
         assert_eq!(passed_note(&Verdict::Nothing), None);
         assert!(recorded("The [Consilium check] is a good idea.").is_empty());
+        assert!(recorded("Done.\n  [Consilium check] passed: `cargo test` (3 s).").is_empty(), "an indented note is not Consilium's");
         // Blocks runnable as commands never come from a note.
         assert!(crate::runcmd::fenced_blocks(&failed).iter().all(|block| crate::runcmd::shell_for(&block.lang).is_none()));
     }
