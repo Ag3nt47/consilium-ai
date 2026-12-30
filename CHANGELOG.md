@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Claude and Gemini now get file-only instructions when Edit access limits their tools. If a temporary chat folder blocks a project search or command, Consilium explains how to select a project on this computer and stops the council from retrying the same request.
+- Settings checks for installed tools in the background so the window stays responsive during the scan.
+
 ## 0.6.0
 
 Every feature here has a switch that is off at first, unless its entry says otherwise. All of them have a place in the new **Control Room**. They were tested on Linux with made-up AIs and local stand-in services. What still needs real accounts, devices or an installed app is in the [upgrade ledger](docs/UPGRADE_STATUS.md).
