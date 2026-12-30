@@ -70,12 +70,6 @@ pub struct Review {
     pub reading: Option<Reading>,
 }
 
-impl Review {
-    pub fn worst(&self) -> Option<Severity> {
-        self.findings.iter().map(|finding| finding.severity).max()
-    }
-}
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
@@ -316,8 +310,11 @@ fn recent(engine: &Engine, now: u64) -> Vec<(PathBuf, String)> {
     found
 }
 
+/// By data folder and project.
+type OpenWork = HashMap<(PathBuf, PathBuf), (u64, bool)>;
+
 /// What the last look saw of the open work: its hash, and whether it was reviewed as it is.
-static OPEN: Mutex<Option<HashMap<(PathBuf, PathBuf), (u64, bool)>>> = Mutex::new(None);
+static OPEN: Mutex<Option<OpenWork>> = Mutex::new(None);
 
 fn hash_of(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};

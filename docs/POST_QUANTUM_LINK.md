@@ -28,7 +28,8 @@ key can take the field out to force that. Changing the switch renews the session
 
 The pairing itself is still an elliptic curve exchange. Whoever breaks it one day could pose as one of
 the computers from then on, but not read the protected sessions. An ordinary session, also one with an
-older version, has no such protection. The traffic to AI providers, the phone page and the screens of
-other computers are not part of this.
+older version, has no such protection. Short connections beside a session, such as a connection test
+or a question about the other computer's status, are sealed with the pair key alone. The traffic to AI
+providers, the phone page and the tunnel for split local models are not part of this either.
 
 Code: `link_hybrid.rs`, `src/features/link-post-quantum`.

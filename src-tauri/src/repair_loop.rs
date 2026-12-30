@@ -176,7 +176,9 @@ pub fn approved(engine: &Arc<Engine>, approved: Approved) {
     let home = approved.conversation().to_string();
     let begun = action_of(approved.action()).and_then(|(project, fault, command, tries)| {
         check_command(&command)?;
-        if RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().next().is_some() { return Err("Another repair is running. Wait for it to end, then ask again.".into()); }
+        // Only the repairs of this data folder count.
+        let mine = all(&engine.data);
+        if RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().any(|(id, _)| mine.iter().any(|repair| repair.id == *id)) { return Err("Another repair is running. Wait for it to end, then ask again.".into()); }
         let id = format!("repair-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let repair = Repair { branch: night_copy::branch(&id), id, project, fault, command, tries, state: State::Test, home: home.clone(), conversation: None, started: now_ms(), ended: None, base: None, steps: vec![], why: None, files: vec![] };
         let extra = edit(&engine.data, |all| {

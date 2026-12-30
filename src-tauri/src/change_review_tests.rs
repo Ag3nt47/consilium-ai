@@ -66,7 +66,7 @@ fn a_new_commit_is_reviewed_once_and_said_once() {
     let bad = commit(&repo.0, "Fetch the page");
     step(&bench.engine, false);
     let kept = reviews(&bench.engine.data);
-    assert_eq!((kept.len(), kept[0].what, kept[0].commit.as_str(), kept[0].worst()), (1, What::Commit, bad.as_str(), Some(Severity::Serious)));
+    assert_eq!((kept.len(), kept[0].what, kept[0].commit.as_str(), kept[0].findings.iter().map(|finding| finding.severity).max()), (1, What::Commit, bad.as_str(), Some(Severity::Serious)));
     assert_eq!((kept[0].findings[0].path.as_str(), kept[0].findings[0].line), ("src/new.py", 2));
     let texts = bench.texts(&conversation);
     assert_eq!(texts.len(), 1);
