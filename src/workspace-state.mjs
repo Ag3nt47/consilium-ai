@@ -395,10 +395,15 @@ function settleSavedPanes(layout, events) {
   const unknown = new Set(layout.panes.filter(paneOriginUnknown).map((pane) => pane.path));
   if (!unknown.size) return layout;
   const origins = new Map();
-  for (const event of events) {
+  for (const event of [...events].sort((left, right) => left.seq - right.seq)) {
     if (event.kind !== "message" || !(event.seq <= layout.lastSeq)) continue;
     for (const command of parseWorkspaceCommands(event.text)) {
-      if (command.action === "close" || !unknown.has(command.path)) continue;
+      if (!unknown.has(command.path)) continue;
+      if (command.action === "close") {
+        // Whatever opened the pane before this has no say in the one open now.
+        origins.delete(command.path);
+        continue;
+      }
       // One message from this computer is enough to make the file its own.
       origins.set(command.path, Boolean(event.source_event) && origins.get(command.path) !== false);
     }

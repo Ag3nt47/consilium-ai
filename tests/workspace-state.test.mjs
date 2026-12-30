@@ -188,6 +188,19 @@ test("a pane saved before the upgrade is settled from messages already applied",
   }
 });
 
+test("closing a saved pane forgets who opened it before", () => {
+  const path = "handoff/README.md";
+  const mine = (seq) => ({ ...linkedOpen(seq, path), source_event: null });
+  const close = (seq) => ({ ...linkedOpen(seq, path), text: `WORKSPACE: close ${path}` });
+  // Opened here, closed, then opened again from a linked computer. Events may arrive out of order.
+  const events = [linkedOpen(3, path), mine(1), close(2)];
+  const reopened = applyWorkspaceEvents(savedBeforeUpgrade(path), [...events, linkedOpen(6, path)]);
+  assert.match(linkedPaneMissingNotice(reopened.panes[0], WINDOWS_MISSING), /on a linked computer/);
+  // The other way round, the file belongs to this computer.
+  const claimed = applyWorkspaceEvents(savedBeforeUpgrade(path), [linkedOpen(1, path), close(2), mine(3)]);
+  assert.equal(claimed.panes[0].linked, false);
+});
+
 test("a saved pane that a person opened or that has shown its file is never marked linked", () => {
   const opened = applyWorkspaceEvents(savedBeforeUpgrade("a.md", "human"), [linkedOpen(3, "a.md"), linkedOpen(6, "a.md")]);
   assert.equal(opened.panes[0].linked, undefined);
