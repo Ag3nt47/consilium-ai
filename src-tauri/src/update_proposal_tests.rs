@@ -141,6 +141,10 @@ fn the_card_names_who_is_sent_what_and_what_runs() {
     for part in ["“The greeting has no name”", "up to 6 source files", "`git --version`", "with your rights", "reviews it", &project.0.to_string_lossy()] {
         assert!(words.contains(part), "{part} is not in: {words}");
     }
+    let mut noted = action(&project, "git --version", Source::You);
+    noted["subject"]["detail"] = json!("x".repeat(400));
+    let noted = super::words(&noted).unwrap();
+    assert!(noted.contains("(400 characters)") && noted.contains("xxx") && noted.chars().count() <= 1000, "{noted}");
     assert!(super::words(&json!({ "do": "run", "subject": { "title": " ", "source": "you" } })).is_err());
     let seen = view(&bench.engine, Some(&conv)).unwrap();
     assert!(seen.problem.is_none() && seen.proposals.is_empty());

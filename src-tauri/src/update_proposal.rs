@@ -147,9 +147,14 @@ pub fn words(action: &Value) -> Result<String, String> {
     let (writers, checks) = (list("writers"), list("checks"));
     if writers.is_empty() { return Err("no AI to write it".into()); }
     let checks = if checks.is_empty() { "no checks run, because this project has none Consilium knows".into() } else { format!("its checks (`{}`) run there up to {} times, on what the AI wrote and with your rights", checks.join("`, `"), TRIES + 1) };
+    // The text under the title goes along; the list it comes from may be long, so its beginning stands here.
+    let note = match subject.detail.chars().count() {
+        0 => String::new(),
+        size => format!(", the note “{}” ({size} characters)", line(&subject.detail, 120)),
+    };
     let review = match action["reviewer"].as_str() { Some(id) => format!("{} reads the patch and reviews it", crate::prompt::label(id)), None => "no second AI is there to review it".into() };
     Ok(format!(
-        "write one small change for “{}”. {} may ask for up to {MOST_FILES} source files of {} (commit {}) and is sent them, the last commits about them and what the checks say. The change is tried in a copy: {checks}. Then {review}. Your own files stay as they are",
+        "write one small change for “{}”. {} may ask for up to {MOST_FILES} source files of {} (commit {}) and is sent them{note}, the last commits about them and what the checks say. The change is tried in a copy: {checks}. Then {review}. Your own files stay as they are",
         subject.title, candidate::names(&writers), text("project")?, text("base")?.get(..10).unwrap_or_default()))
 }
 
