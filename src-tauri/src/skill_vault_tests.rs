@@ -76,6 +76,11 @@ async fn the_ais_get_the_skill_that_fits_and_only_while_it_is_on() {
     assert!(sent[0].1.contains("brass hammer") && !sent[0].1.contains("silver bell"));
     let (_, sent) = crate::engine::local_answer(engine, &conv, "VaultLocal", vec!["Done."]).await;
     assert!((sent[0].0.clone() + &sent[0].1).contains("brass hammer"));
+    let handed = engine.store.create("Handed").unwrap().id;
+    engine.store.append(&handed, "human", "message", vec![], "Approved: run the tests").unwrap();
+    engine.store.append(&handed, crate::council::CONSILIUM, "system", vec![], &handoff(&engine.data, &["vault:run-tests".into()]).unwrap().text).unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &handed, "vaulthanded", vec!["Done."]).await;
+    assert_eq!(sent[0].1.matches("brass hammer").count(), 1, "a handoff is not given twice");
     with(&engine.data, "run-tests", |skill| { skill.retired = true; Ok(()) }).unwrap();
     let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultretired", vec!["Done."]).await;
     assert!(!sent[0].1.contains("brass hammer") && sent[0].1.contains("pager-duty"), "a retired skill is given to nobody");

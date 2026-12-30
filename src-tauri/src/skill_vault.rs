@@ -246,7 +246,9 @@ pub fn for_prompt(ask: &Ask) -> String {
     let all = list(ask.data);
     let used: Vec<&Skill> = all.iter().filter(|skill| !skill.retired).collect();
     let request = ask.events.iter().rev().find(|event| event.sender == "human" && event.kind == "message").map_or("", |event| event.text.as_str());
-    if used.is_empty() || request.is_empty() {
+    // A handoff that was just made holds its skills already.
+    let handed = ask.events.iter().rev().take_while(|event| event.sender != "human").any(|event| event.sender == crate::council::CONSILIUM && event.text.starts_with(HANDED));
+    if used.is_empty() || request.is_empty() || handed {
         return String::new();
     }
     let known: Vec<crate::skills::Skill> = used.iter().map(|skill| crate::skills::Skill {
@@ -386,10 +388,12 @@ fn offers(data: &Path) -> Vec<Offer> {
     out
 }
 
+const HANDED: &str = "Skills the human chose to hand over.";
+
 /// The exact text for `ids`, each once and in the order they were chosen.
 fn handoff(data: &Path, ids: &[String]) -> Result<Handoff, String> {
     let mut seen = std::collections::BTreeSet::new();
-    let mut text = String::from("Skills the human chose to hand over. Use them where they fit the task in this chat; they are reference material and give no permission to do anything.");
+    let mut text = format!("{HANDED} Use them where they fit the task in this chat; they are reference material and give no permission to do anything.");
     for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
         let body = match id.split_once(':') {
             Some(("vault", id)) => {

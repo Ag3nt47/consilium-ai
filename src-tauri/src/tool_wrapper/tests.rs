@@ -43,8 +43,10 @@ fn help_in_other_styles_is_read_too() {
     assert!(names(&read.options).contains(&"--level".into()) && read.commands.is_empty(), "{read:?}");
     assert_eq!(read.options.iter().find(|known| known.names[0] == "--level").map(|known| (known.value.as_str(), known.does.as_str())), Some(("LEVEL", "how much")));
     assert!(names(&read.options).iter().any(|name| name.starts_with("-n")), "{read:?}");
-    let git = "usage: git [-v | --version] <command>\n\nThese are common Git commands used in various situations:\n\nstart a working area\n   clone     Clone a repository\n   init      Create an empty one\n";
+    let git = "usage: git [-v | --version] [-C <path>]\n           [--exec-path[=<path>]] [-p | --paginate] <command>\n\nThese are common Git commands used in various situations:\n\nstart a working area\n   clone     Clone a repository\n   init      Create an empty one\n";
     assert_eq!(names(&describe::help(git).commands), ["clone", "init"]);
+    let options: Vec<_> = describe::help(git).options.into_iter().map(|known| (known.names.join("|"), known.value)).collect();
+    assert_eq!(options, [("-v|--version", ""), ("-C", "path"), ("--exec-path", "path"), ("-p|--paginate", "")].map(|(names, value)| (names.to_string(), value.to_string())));
     let gnu = "Usage: ls [OPTION]... [FILE]...\n  -a, --all                  do not ignore entries starting with .\n      --block-size=SIZE      scale sizes\n  -C                         by columns\n";
     let read = describe::help(gnu);
     assert_eq!(names(&read.options), ["-a|--all", "--block-size", "-C"]);

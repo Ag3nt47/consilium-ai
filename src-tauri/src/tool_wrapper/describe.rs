@@ -106,6 +106,15 @@ pub fn help(text: &str) -> Described {
             last = Some((option, at));
         }
     }
+    // Git and others name some options only in their usage: `[-v | --version] [-C <path>]`.
+    static BRACKET: LazyLock<Regex> = LazyLock::new(|| pattern(r"\[(-{1,2}[A-Za-z][\w-]*(?:\s*\|\s*-{1,2}[A-Za-z][\w-]*)*)(?:\[?[= ]?\s*<([^>]+)>\]?)?\]"));
+    let usage: String = text.lines().skip_while(|line| !line.trim().to_ascii_lowercase().starts_with("usage")).take_while(|line| !line.trim().is_empty()).collect::<Vec<_>>().join(" ");
+    for found in BRACKET.captures_iter(&usage) {
+        let names: Vec<String> = found[1].split('|').map(|name| name.trim().to_string()).filter(|name| plain_name(name)).collect();
+        if !names.is_empty() && out.options.len() < MAX_OPTIONS && !out.options.iter().any(|known| known.names.iter().any(|name| names.contains(name))) {
+            out.options.push(Opt { names, value: found.get(2).map_or("", |value| value.as_str()).chars().take(40).collect(), does: String::new() });
+        }
+    }
     out
 }
 
