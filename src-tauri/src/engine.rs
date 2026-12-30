@@ -4029,8 +4029,7 @@ impl council::Host for RealHost {
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
         let chat_grant = !reviewing && !temporary && !self.harness_turn
             && configured_access != Access::Unrestricted
-            && crate::auto_run::status(self.store.dir(), conv, workspace.as_deref().map(Path::new)).full_capacity
-            && self.store.saved_workspace(conv).is_ok_and(|selected| selected == workspace)
+            && workspace.as_deref().is_some_and(|path| crate::auto_run::project_is_granted(&self.store, conv, path))
             && !crate::night_shift::is_job(&self.data, conv);
         let configured_access = if chat_grant { Access::Unrestricted } else { configured_access };
         let access = agents::effective_access(
@@ -4485,7 +4484,20 @@ checking what it would remove (list the folder first), so everything else still 
             let mut chosen_model = workload_host.config.model(agent.id);
             let mut retry_context = transcript.clone();
             let mut attempts = 0;
+            // Access is planned before the turn waits for workload and process slots. Recheck it
+            // before launching any CLI that would use the grant, including model retries.
+            let check_chat_grant = || {
+                if local_process && access == Access::Unrestricted && chat_grant
+                    && !workspace.as_deref().is_some_and(|path| crate::auto_run::project_is_granted(
+                        &workload_host.store, &workload_host.conversation, path,
+                    ))
+                {
+                    return Err("Full capacity for this chat was revoked before the AI could start. Send your message again to use the current access settings.".to_string());
+                }
+                Ok(())
+            };
             let reply = loop {
+                if let Err(error) = check_chat_grant() { break Err(error); }
                 let result = work_log.ask(system_chars + retry_context.chars().count(), crate::draft::shown(draft.clone(), agents::run_with_files_observed(
                     agent,
                     access,
@@ -4562,20 +4574,22 @@ checking what it would remove (list the folder first), so everything else still 
                             "{transcript}{found}\n\n[Consilium] {given}{}Write your whole message for the human now.",
                             if said.is_empty() { String::new() } else { format!("Nobody has seen the rest of what you wrote, which was:\n{said}\n\n") },
                         );
-                        let second = crate::draft::shown(draft.clone(), agents::run_with_files_observed(
-                            agent,
-                            access,
-                            ws_path.as_deref(),
-                            &system,
-                            &again,
-                            &files,
-                            &cancel,
-                            Some(activity.clone()),
-                            elevated_commands.clone(),
-                            chosen_model.as_deref(),
-                            local_window,
-                        ))
-                        .await;
+                        let second = match check_chat_grant() {
+                            Err(error) => Err(error),
+                            Ok(()) => crate::draft::shown(draft.clone(), agents::run_with_files_observed(
+                                agent,
+                                access,
+                                ws_path.as_deref(),
+                                &system,
+                                &again,
+                                &files,
+                                &cancel,
+                                Some(activity.clone()),
+                                elevated_commands.clone(),
+                                chosen_model.as_deref(),
+                                local_window,
+                            )).await,
+                        };
                         match second {
                             Ok(mut second) => {
                                 second.usage = store::usage_of_both(first.usage, second.usage);

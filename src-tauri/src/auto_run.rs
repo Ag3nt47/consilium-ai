@@ -67,6 +67,12 @@ pub fn status(dir: &Path, conversation: &str, workspace: Option<&Path>) -> Statu
     Status { on: saved.on(conversation), full_capacity }
 }
 
+/// A turn may use only a project still assigned to this conversation.
+pub fn project_is_granted(store: &crate::store::Store, conversation: &str, workspace: &str) -> bool {
+    store.saved_workspace(conversation).is_ok_and(|selected| selected.as_deref() == Some(workspace))
+        && status(store.dir(), conversation, Some(Path::new(workspace))).full_capacity
+}
+
 /// Turns auto-run on or off in `conversation` only. Returns whether it is now on.
 pub fn set(dir: impl AsRef<Path>, conversation: &str, on: bool) -> Result<bool, String> {
     set_with_project(dir, conversation, on, None)
@@ -165,13 +171,18 @@ mod tests {
         let chat = store.create("Project").unwrap().id;
 
         store.set_workspace(&chat, project.to_str()).unwrap();
+        let selected = store.saved_workspace(&chat).unwrap().unwrap();
         set_with_project(&dir, &chat, true, Some(project.canonicalize().unwrap())).unwrap();
         store.set_workspace(&chat, project.to_str()).unwrap();
-        assert!(status(&dir, &chat, Some(&project)).full_capacity);
+        assert!(project_is_granted(&store, &chat, &selected));
         store.set_workspace(&chat, other.to_str()).unwrap();
+        assert!(!project_is_granted(&store, &chat, &selected));
         store.set_workspace(&chat, project.to_str()).unwrap();
         assert!(is_on(&dir, &chat));
-        assert!(!status(&dir, &chat, Some(&project)).full_capacity);
+        assert!(!project_is_granted(&store, &chat, &selected));
+        set_with_project(&dir, &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        set(&dir, &chat, false).unwrap();
+        assert!(!project_is_granted(&store, &chat, &selected));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
