@@ -150,7 +150,7 @@ fn a_folder_that_is_no_vault_is_refused_and_obsidians_own_list_is_read() {
     let vault = data.0.join("My Notes");
     write(&vault, ".obsidian/app.json", "{}");
     write(&settings.0, "obsidian/obsidian.json", &serde_json::json!({ "vaults": { "a": { "path": vault, "ts": 1 }, "b": { "path": "/nowhere/at/all" } } }).to_string());
-    assert_eq!(obsidian_vaults(&settings.0), [vault.clone()]);
+    assert_eq!(obsidian_vaults(&settings.0), std::slice::from_ref(&vault));
     assert!(obsidian_vaults(&data.0).is_empty());
     add_vault(&inside, vault.to_str().unwrap()).unwrap();
     assert_eq!(obsidian_address(Path::new("/a b/ö.md")), "obsidian://open?path=%2Fa%20b%2F%C3%B6.md");

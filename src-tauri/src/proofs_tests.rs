@@ -44,6 +44,10 @@ fn a_coq_proof_is_judged_the_same_way_and_cannot_print_its_own_verdict() {
     assert_eq!(found.iter().map(|one| one.verdict).collect::<Vec<_>>(), [Verdict::Proved, Verdict::Assumes, Verdict::Gap, Verdict::Unclear]);
     assert_eq!((found[0].says.as_str(), found[1].assumes.clone()), ("M.t : forall n : nat, n + 0 = n", names(&["ax : False", "d : 1 = 2"])));
     assert_eq!((verdict, notes.len(), notes[0].error, notes[0].line), (Verdict::Gap, 1, false, 2));
+    // A proof left open is noticed at our first question. That is a fault of the text, and says so.
+    let (verdict, _, notes) = read_coq("", "File \"./Proof.v\", line 12, characters 5-10:\nError: Nested proofs are not allowed.\n", &all[..1], 9, "K");
+    assert_eq!((verdict, notes.len(), notes[0].line), (Verdict::Failed, 1, 9));
+    assert!(notes[0].text.contains("still open"));
     let (verdict, _, notes) = read_coq("", "File \"./Proof.v\", line 3, characters 5-10:\nError:\nUnable to unify \"0\" with \"1\".\n", &all[..1], 9, "K");
     assert_eq!((verdict, notes[0].line, notes[0].text.as_str()), (Verdict::Failed, 3, "Unable to unify \"0\" with \"1\"."));
 }
@@ -65,8 +69,14 @@ fn a_text_that_has_its_checker_run_something_is_refused_by_line() {
         let found = refused(language, text).unwrap_or_else(|| panic!("{text}"));
         assert_eq!((found.0, found.1), (if word == "elab" { 3 } else { 2 }, word), "{text}");
     }
+    // What only looks like a comment hides nothing.
+    for text in ["def s := \"--\" #eval 1", "def a : {x : Nat //-1 = -1} := b\n#eval 1\n-/", "def «/-» := 1\n#eval 1", "/- a -/ #eval 1", "/- /- -/ -/ #eval 1"] {
+        assert!(refused(Lean, text).is_some(), "{text}");
+    }
     for (language, text) in [
         (Lean, "theorem initial (tactics : Nat) : elaborate = elaborate := rfl\n-- evaluated"),
+        (Lean, "/- A tactic proof,\n  no macro -/\ntheorem a : True := by -- the init step\n  trivial"),
+        (Coq, "(* Load the lemma first. *)\nLemma a : True. Proof. exact I. Qed."),
         (Coq, "Lemma Loaded : True. Proof. exact I. Qed.\nLemma x : forall Cdr, Cdr = Cdr. Proof. reflexivity. Qed."),
     ] {
         assert_eq!(refused(language, text), None, "{text}");

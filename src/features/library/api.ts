@@ -70,7 +70,7 @@ export const searchLinked = command<In & { query: string }, Together>("peer_libr
     computers: [{ name: "Laptop", found: 2, problem: null }, { name: "Studio", found: 0, problem: "It is not connected." }],
   };
 });
-export const foldersThere = command<{ node_id: string }, string[]>("peer_library_folders", () => ["consilium-ai", "Notes"]);
-export const compareFolder = command<In & { node_id: string; folder: string }, Compared>("peer_library_compare", () => ({
+export const foldersThere = command<{ nodeId: string }, string[]>("peer_library_folders", () => ["consilium-ai", "Notes"]);
+export const compareFolder = command<In & { nodeId: string; folder: string }, Compared>("peer_library_compare", () => ({
   same: 408, differ: 2, only_here: 1, only_there: 1, changed: [{ path: "docs/release.md", newer_here: false }, { path: "scripts/sign.mjs", newer_here: true }], here: ["scripts/sign-trial.mjs"], there: ["docs/old-plan.md"],
 }));

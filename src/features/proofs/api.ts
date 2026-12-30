@@ -19,7 +19,7 @@ const report = (text: string, language: Language): Report => {
   if (text.trim() === GAP) return { ...base, verdict: "gap", theorems: [proof("square_even : ∀ (n : Nat), (∃ k, n * n = 2 * k) → ∃ k, n = 2 * k", "square_even", "gap")], notes: [{ line: 1, error: false, text: "declaration uses 'sorry'" }] };
   throw new Error("The demo has no checker, so only its two own proofs have a result.");
 };
-let written: Written[] = [{ id: "demo#1", who: "claude", language: "lean", text: GAP, checked: null }, { id: "demo#0", who: "codex", language: "lean", text: SUM, checked: null }];
+let written: Written[] = [{ id: "demo#1", who: "claude", language: "lean", text: GAP, checked: null }, { id: "demo#0", who: "grok", language: "lean", text: SUM, checked: null }];
 let waiting: { ticket: string; language: Language; text: string } | null = null;
 
 export const view = command<{ conversation: string | null }, { tools: Tool[]; written: Written[] }>("proofs_view", () => ({

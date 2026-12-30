@@ -11,7 +11,7 @@
 //! itself comes first.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
@@ -292,7 +292,6 @@ fn read_head(path: &Path) -> Result<Head, String> {
             _ => from.skip(kind, 1)?,
         }
     }
-    let _ = from.0.seek(SeekFrom::Current(0));
     if head.words.is_empty() { return Err("the model file names no words, so it cannot be compared".into()); }
     Ok(head)
 }

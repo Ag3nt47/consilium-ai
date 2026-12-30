@@ -135,8 +135,24 @@ const COQ_REFUSED: &[&str] = &[
     "Back", "BackTo", "Reset", "Quit",
 ];
 
+/// The text to look for such words in: without its comments, so a remark about a tactic does not
+/// have a proof refused. Only where it is certain what a comment is. A text with quotes, or with a
+/// comment mark that touches something before it, may be read otherwise by the checker, and what is
+/// taken for a comment here could be code there; of such a text every word counts.
+fn searched(language: Language, text: &str) -> std::borrow::Cow<'_, str> {
+    let opens: &[&str] = match language { Language::Lean => &["--", "/-"], Language::Coq => &["(*"] };
+    let certain = !text.contains(['"', '«']) && {
+        let left = without_comments(language, text);
+        // Only what stands outside the comments found has to be looked at again.
+        let marks = |line: &str| opens.iter().any(|open| line.match_indices(open).any(|(at, _)| line[..at].chars().next_back().is_some_and(|c| !c.is_whitespace())));
+        !text.lines().zip(left.lines()).any(|(line, left)| left.trim() != "" && marks(line))
+    };
+    if certain { without_comments(language, text).into() } else { text.into() }
+}
+
 /// The word that has this proof refused, and its line.
 fn refused(language: Language, text: &str) -> Option<(usize, &'static str)> {
+    let text = &*searched(language, text);
     let list = match language { Language::Lean => LEAN_REFUSED, Language::Coq => COQ_REFUSED };
     let part_of_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'');
     // White space of any kind stands for one space, so a command split over two lines is found.
@@ -325,7 +341,7 @@ fn read_lean(said: &str, names: &[String], last: usize) -> (Verdict, Vec<Theorem
             }
             continue;
         };
-        if asked % 2 == 0 {
+        if asked.is_multiple_of(2) {
             theorem.says = text;
         } else if let Some(axioms) = text.split_once("depends on axioms: [").map(|(_, rest)| rest.trim_end().trim_end_matches(']')) {
             let axioms: Vec<&str> = axioms.split(',').map(str::trim).collect();
@@ -383,7 +399,12 @@ fn read_coq(said: &str, complained: &str, names: &[String], last: usize, mark: &
     }
     notes.iter_mut().for_each(|note| note.text = note.text.trim().trim_start_matches("Error:").trim().to_string());
     // A theorem that is not there to ask about shows as unclear; the error about it is about our own line.
+    let past_the_end = notes.iter().any(|note| note.error && note.line > last);
     notes.retain(|note| note.line <= last);
+    if past_the_end && !said.contains(mark) && !notes.iter().any(|note| note.error) {
+        // Not even the first question was answered: the proof is still open where our lines begin.
+        notes.push(Note { line: last, error: true, text: "The text ends in the middle of something: a proof, a sentence or a comment is still open.".into() });
+    }
     (together(&theorems, &notes, false), theorems, notes)
 }
 

@@ -64,7 +64,7 @@ async fn a_computer_answers_from_the_ticked_folders_only_and_only_while_switched
     assert_eq!((found.hits.len(), found.hits[0].path.as_str(), found.error), (1, "a.md", None));
     assert!(!found.hits[0].text.contains("abcdefgh12345") && found.hits[0].text.contains("[REDACTED"));
     let name = open.0.file_name().unwrap().to_string_lossy().into_owned();
-    assert_eq!(answer(data, request(Wanted::Folders)).await.folders, [name.clone()]);
+    assert_eq!(answer(data, request(Wanted::Folders)).await.folders, std::slice::from_ref(&name));
     assert_eq!(answer(data, request(Wanted::Files { folder: name })).await.files.len(), 1);
     let hidden = closed.0.file_name().unwrap().to_string_lossy().into_owned();
     assert!(answer(data, request(Wanted::Files { folder: hidden })).await.error.unwrap().contains("not ticked"));

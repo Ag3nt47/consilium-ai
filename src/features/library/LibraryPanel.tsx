@@ -231,14 +231,14 @@ function Copies({ ctx, data }: { ctx: FeatureContext; data: Sources }) {
   const there = (peers.data ?? []).filter((one) => one.connected);
   const [node, setNode] = useState(""), [folder, setFolder] = useState(""), [chosen, setChosen] = useState("");
   const source = data.sources.find((one) => one.id === chosen) ?? data.sources.find((one) => one.there), peer = there.find((one) => one.node_id === node) ?? there[0];
-  const folders = useEngine(() => (peer ? foldersThere({ node_id: peer.node_id }) : Promise.resolve([])), undefined, [peer?.node_id]);
+  const folders = useEngine(() => (peer ? foldersThere({ nodeId: peer.node_id }) : Promise.resolve([])), undefined, [peer?.node_id]);
   const picked = folders.data?.includes(folder) ? folder : folders.data?.find((name) => name === source?.name) ?? folders.data?.[0] ?? "";
   const [state, setState] = useState<{ of: string; found: Compared | null; error: string; busy: boolean }>({ of: "", found: null, error: "", busy: false });
   const of = `${source?.id} ${peer?.node_id} ${picked}`;
   const run = async () => {
     if (!source || !peer) return;
     setState({ of, found: null, error: "", busy: true });
-    try { setState({ of, found: await compareFolder({ conversation: ctx.conversation, source: source.id, node_id: peer.node_id, folder: picked }), error: "", busy: false }); } catch (reason) { setState({ of, found: null, error: sentence(reason), busy: false }); }
+    try { setState({ of, found: await compareFolder({ conversation: ctx.conversation, source: source.id, nodeId: peer.node_id, folder: picked }), error: "", busy: false }); } catch (reason) { setState({ of, found: null, error: sentence(reason), busy: false }); }
   };
   if (!peer) return <EmptyState title="No linked computer is connected.">Connect one first, and turn this switch on there as well.</EmptyState>;
   const now = state.of === of ? state : null;
