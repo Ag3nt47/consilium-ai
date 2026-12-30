@@ -186,7 +186,11 @@ fn answer(spec: &Spec, question: &str) -> Result<(), String> {
         }
     };
     let Some(command) = question["tool_input"]["command"].as_str() else {
-        record_said(&spec.said, serde_json::json!({ "hook_error": true }));
+        let mut entry = serde_json::json!({ "hook_error": true });
+        if let Some(id) = question["tool_use_id"].as_str().filter(|id| !id.is_empty()) {
+            entry["tool_use_id"] = serde_json::Value::String(id.to_string());
+        }
+        record_said(&spec.said, entry);
         return Err(UNREADABLE.into());
     };
     let tool_use_id = question["tool_use_id"].as_str().filter(|id| !id.is_empty());
@@ -344,8 +348,21 @@ impl Armed {
         self.exe.is_some() && program(self.kind).is_some() && self.file.is_file()
     }
 
-    pub fn hook_failed(&self) -> bool {
-        self.said().into_iter().any(|line| line["hook_error"] == true)
+    pub fn hook_error_states(&self, denial_ids: &[&str]) -> (bool, bool) {
+        let mut linked = false;
+        let mut unlinked = false;
+        for line in self.said() {
+            if line["hook_error"] != true {
+                continue;
+            }
+            let id = line["tool_use_id"].as_str().filter(|id| !id.is_empty());
+            if id.is_some_and(|id| denial_ids.contains(&id)) {
+                linked = true;
+            } else {
+                unlinked = true;
+            }
+        }
+        (linked, unlinked)
     }
 
     pub fn has_judgements(&self) -> bool {

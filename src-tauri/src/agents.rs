@@ -3907,8 +3907,16 @@ fn claude_denial_reason(stdout: &str, denials: &[serde_json::Value]) -> Option<S
     })
 }
 
+#[derive(Default)]
+struct HookState {
+    linked_error: bool,
+    unlinked_error: bool,
+    armed_without_judgements: bool,
+}
+
+#[cfg(test)]
 fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> Result<String, String> {
-    claude_reply_with_hook_state(stdout, stderr, succeeded, access, false, false)
+    claude_reply_with_hook_state(stdout, stderr, succeeded, access, HookState::default())
 }
 
 fn claude_reply_with_guard(
@@ -3918,9 +3926,24 @@ fn claude_reply_with_guard(
     access: Access,
     guard: Option<&crate::command_guard::Armed>,
 ) -> Result<String, String> {
-    let hook_failed = guard.is_some_and(crate::command_guard::Armed::hook_failed);
+    let (linked_error, unlinked_error) = guard.map_or((false, false), |g| {
+        let denial_ids: Vec<String> = claude_result(stdout)
+            .and_then(|r| r["permission_denials"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|d| d["tool_use_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string))
+            .collect();
+        let refs: Vec<&str> = denial_ids.iter().map(String::as_str).collect();
+        g.hook_error_states(&refs)
+    });
     let armed_without_judgements = guard.is_some_and(|g| g.armed() && !g.has_judgements());
-    claude_reply_with_hook_state(stdout, stderr, succeeded, access, hook_failed, armed_without_judgements)
+    claude_reply_with_hook_state(
+        stdout,
+        stderr,
+        succeeded,
+        access,
+        HookState { linked_error, unlinked_error, armed_without_judgements },
+    )
 }
 
 fn claude_reply_with_hook_state(
@@ -3928,8 +3951,7 @@ fn claude_reply_with_hook_state(
     stderr: &str,
     succeeded: bool,
     access: Access,
-    hook_failed: bool,
-    armed_without_judgements: bool,
+    hook_state: HookState,
 ) -> Result<String, String> {
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
@@ -3940,12 +3962,31 @@ fn claude_reply_with_hook_state(
         let shell_denied = denials
             .iter()
             .any(|denial| matches!(denial["tool_name"].as_str(), Some("Bash" | "PowerShell")));
-        if hook_failed && shell_denied {
-            note = format!("{note} Consilium's command-judge hook could not judge a command, so it stopped it.");
-        } else if let Some(reason) = claude_denial_reason(stdout, denials) {
+        let reason = claude_denial_reason(stdout, denials);
+        if let Some(reason) = &reason {
             note = format!("{note} {reason}");
-            if armed_without_judgements && shell_denied && reason.contains("Claude Code hook") {
+        }
+        if shell_denied {
+            if hook_state.linked_error {
+                let linked_note = if reason.is_some() {
+                    "Consilium's command-judge hook could not judge it."
+                } else {
+                    "Consilium's command-judge hook could not judge it, so it stopped it."
+                };
+                note = format!("{note} {linked_note}");
+            } else if hook_state.armed_without_judgements
+                && !hook_state.unlinked_error
+                && reason.as_deref().is_some_and(|r| r.contains("Claude Code hook"))
+            {
                 note = format!("{note} Consilium's command-judge hook recorded no decision for it.");
+            }
+            if hook_state.unlinked_error {
+                let unlinked_note = if reason.is_some() || hook_state.linked_error {
+                    "Consilium's command-judge hook also recorded an unlinked error in this turn."
+                } else {
+                    "Consilium's command-judge hook could not judge a command, so it stopped it."
+                };
+                note = format!("{note} {unlinked_note}");
             }
         }
         // A blocked file read doesn't make the rest of the answer unsafe, so keep that answer
@@ -4882,15 +4923,24 @@ mod plan_tests {
         assert_eq!(reply(&[event("other", "safetyCheck", "Dangerous rm")]), plain);
         assert_eq!(reply(&[removal, event("b", "hook", "private hook")]), plain);
 
-        // Hook failures recorded by Consilium's command judge take precedence over generic hook notices.
+        // Per-call denial reasons stay visible even when a command-judge hook error also occurred.
         let hook_event = event("a", "hook", "PreToolUse hook blocked");
         let hook_stdout = format!("{hook_event}\n{result}");
         assert_eq!(
-            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, true, false).unwrap_err(),
+            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, HookState { linked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: A Claude Code hook on this computer stopped it. Consilium's command-judge hook could not judge it.")
+        );
+        let rm_stdout = format!("{removal}\n{result}");
+        assert_eq!(
+            claude_reply_with_hook_state(&rm_stdout, "", true, Access::Unrestricted, HookState { unlinked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: {delete} Consilium's command-judge hook also recorded an unlinked error in this turn.")
+        );
+        assert_eq!(
+            claude_reply_with_hook_state(&result, "", true, Access::Unrestricted, HookState { unlinked_error: true, ..Default::default() }).unwrap_err(),
             format!("{plain} Consilium's command-judge hook could not judge a command, so it stopped it.")
         );
         assert_eq!(
-            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, false, true).unwrap_err(),
+            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, HookState { armed_without_judgements: true, ..Default::default() }).unwrap_err(),
             format!("{plain} For 1 of the 2 denied calls: A Claude Code hook on this computer stopped it. Consilium's command-judge hook recorded no decision for it.")
         );
     }

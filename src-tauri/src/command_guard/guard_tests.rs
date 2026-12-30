@@ -110,7 +110,10 @@ fn unreadable_hook_inputs_record_a_hook_error_and_never_strip_denials() {
     let guard = armed(&folder.0, &folder.0, true);
     std::fs::write(&guard.file, serde_json::to_string(&guard.spec).unwrap()).unwrap();
     assert_eq!(worker_run(Some(&guard.file), "{".as_bytes()), 2);
-    assert!(guard.hook_failed());
+    assert_eq!(guard.hook_error_states(&["call-1"]), (false, true));
+    assert!(answer(&guard.spec, r#"{"tool_use_id":"call-1","tool_input":{}}"#).is_err());
+    assert_eq!(guard.hook_error_states(&["call-1"]), (true, true));
+    assert_eq!(guard.hook_error_states(&["call-2"]), (false, true));
     assert!(guard.refused().is_empty());
     let denied = serde_json::json!({ "type": "result", "result": "x", "permission_denials": [{ "tool_name": "Bash", "tool_input": { "command": "ls" } }] }).to_string();
     let kept = serde_json::from_str::<serde_json::Value>(&guard.without_own_refusals(&denied)).unwrap();
