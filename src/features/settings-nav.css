@@ -38,6 +38,7 @@
 .settings-modal .settings-pane > .toggle { font-size: var(--k-type-4); margin-top: var(--k-1); }
 .settings-modal .settings-pane p { margin: 0; }
 .settings-modal .feature-settings { margin-top: var(--k-4); }
+.feature-switch { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--k-2) var(--k-4); }
 .settings-modal .settings-pane > .muted.small { color: var(--k-dim); font-size: var(--k-type-2); line-height: 1.55; }
 .settings-modal .settings-pane > .toggle + .muted.small { margin: -6px 0 var(--k-2) 44px; max-width: 700px; }
 .settings-modal .settings-pane select { min-height: 32px; padding: 0 var(--k-2); color: var(--text); background: var(--k-well); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); font: inherit; font-size: var(--k-type-3); }

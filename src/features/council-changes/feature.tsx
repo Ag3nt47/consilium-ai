@@ -17,6 +17,10 @@ export default defineFeature({
     panel: "council-changes", openLabel: "Read",
     note: "The old and the new text beside each other, for what is not committed, each AI’s branch, a mission or a single command. Reading changes nothing.",
     state: ({ conversation, workspace }) => ({ kind: "ready", text: !conversation ? "Open a conversation" : workspace ? "Ready" : "No project chosen" }),
+  }, {
+    id: "command-changes", station: "build", order: 26, title: "Keep what each command changed", keywords: "diff command box history before after",
+    capability: "command_changes", panel: "council-changes",
+    note: "Keeps the difference each command box made in the project, to read side by side later.",
   }],
   panels: { "council-changes": ChangesPanel },
   demoOpen: { param: "changes", panel: "council-changes" },

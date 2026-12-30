@@ -16,7 +16,7 @@ export function CapabilitySwitch({ id, label, note }: { id: string; label?: Reac
   return (
     <div className="kit-capability" data-capability={id}>
       <Switch on={on} busy={saving} disabled={!known} label={label ?? info?.title ?? id}
-        note={<>{said}{said && " "}{info?.needs && <>Needs: {info.needs}. </>}Off unless you turn it on.</>}
+        note={<>{said}{said && " "}{info?.needs && <>Needs: {info.needs}.</>}</>}
         onChange={(next) => { if (next && info?.widens_ai) setAsking(true); else { setAsking(false); void set(next); } }} />
       {asking && !on && <WidensAsk title={info?.title ?? id} onYes={async () => { await set(true); setAsking(false); }} onNo={() => setAsking(false)} />}
       {read && !known && <p className="kit-note">{error ? `The switches could not be read: ${error}` : "This version's engine does not have this switch yet."}</p>}

@@ -20,6 +20,10 @@ export default defineFeature({
     id: "isolation", station: "guard", order: 20, title: "Isolation", keywords: "sandbox container docker podman vm virtual machine bubblewrap worktree jail wall",
     capability: "isolation_ladder", panel: "isolation",
     note: "Runs command boxes in the strongest isolation that works on this computer, and says which one it was.",
+  }, {
+    id: "isolate-turns", station: "guard", order: 21, title: "AI programs in the project folder", keywords: "sandbox write protection bubblewrap turn wall",
+    capability: "isolate_ai_turns", panel: "isolation",
+    note: "An AI that may change files can then write only in its project, its own settings and temporary folders.",
   }],
   panels: { "isolation": IsolationPanel },
   demoOpen: { param: "isolation", panel: "isolation" },

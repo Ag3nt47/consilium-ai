@@ -290,6 +290,16 @@ test("what the front end says about a switch is what the engine has", () => {
   }
 });
 
+test("every switch has a tile of its own, so none drifts to the end of a station it does not belong in", () => {
+  const folder = new URL("../src/features/", import.meta.url);
+  const all = readdirSync(folder).filter((one) => existsSync(new URL(`${one}/feature.tsx`, folder))).map((one) => read(`../src/features/${one}/feature.tsx`)).join("\n");
+  const ids = [...read("../src-tauri/src/features.rs").split("pub const FLAGS")[1].split("\n];")[0].matchAll(/Flag \{\s*id: "(\w+)"[\s\S]*?pane: "([\w-]+)"/g)];
+  assert.ok(ids.length > 40);
+  // The panes "appearance" and "application" lead to the station App, where such a switch belongs.
+  const alone = ids.filter(([, id, pane]) => !["appearance", "application"].includes(pane) && !all.includes(`capability: "${id}"`)).map(([, id]) => id);
+  assert.deepEqual(alone, []);
+});
+
 test("a feature that throws is kept away from the rest of the window", () => {
   const slots = read("../src/features/Slots.tsx"), hub = read("../src/features/hub.ts");
   for (const part of ["<entry.render ", "<Part ctx", "<Panel ctx"]) {

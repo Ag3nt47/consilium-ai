@@ -31,6 +31,10 @@ export default defineFeature({
     id: "api-clients", station: "build", order: 60, title: "API clients", keywords: "openapi swagger rest generate code typescript python sdk endpoint call rpc",
     capability: "api_clients", panel: "api-clients",
     note: "Typed code from an OpenAPI file, and calls that you or an AI can make with your yes.",
+  }, {
+    id: "api-calls", station: "build", order: 61, title: "API calls by an AI", keywords: "openapi request endpoint approve key",
+    capability: "api_calls", panel: "api-clients",
+    note: "An AI may ask for one call to an API of yours. You see it whole and approve each one.",
   }],
   panels: { "api-clients": ApiClientsPanel },
   demoOpen: { param: "apiclients", panel: "api-clients" },

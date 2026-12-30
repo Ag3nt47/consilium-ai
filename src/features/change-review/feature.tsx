@@ -24,6 +24,10 @@ export default defineFeature({
     id: "change-review", station: "guard", order: 210, title: "Change review", keywords: "security policy compliance rules cwe red team blue team commit audit secrets",
     capability: "change_review", panel: "change-review",
     note: "Reads each new commit and the open work of your projects against rules, on this computer. Two AIs can read a change as well: one attacks it, one defends it.",
+  }, {
+    id: "review-readers", station: "guard", order: 211, title: "Red and blue readers", keywords: "attack defend security second opinion commit review",
+    capability: "review_readers", panel: "change-review",
+    note: "Two AIs read each new commit: one looks for what could go wrong, the other checks every point.",
   }],
   panels: { "change-review": ChangeReviewPanel },
   demoOpen: { param: "changereview", panel: "change-review" },

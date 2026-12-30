@@ -155,6 +155,17 @@ try {
       const wide = await settings.locator(".settings-pane:visible").evaluate((node) => node.scrollWidth - node.clientWidth);
       assert.ok(wide <= 1, `${theme}: ${await name.textContent()} does not scroll sideways (${wide}px)`);
     }
+    // A switch leads to its feature's panel, which stands above Settings and leads back to it.
+    await settings.locator(".settings-sections button", { hasText: "Council and automation" }).click();
+    const opens = settings.getByRole("button", { name: "Open Facts about each turn" });
+    await opens.focus();
+    await page.keyboard.press("Enter");
+    await panel.waitFor();
+    assert.equal(await panel.evaluate((node) => { const box = node.getBoundingClientRect(); return node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + 20)); }), true, "nothing covers it");
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "detached" });
+    assert.equal(await at(page), "Open Facts about each turn");
+    assert.equal(await settings.count(), 1);
     await page.keyboard.press("Escape");
     await settings.waitFor({ state: "detached" });
     assert.equal(await room(page).count(), 1, "Escape closed Settings and not the room behind it");
@@ -195,6 +206,14 @@ try {
     await page.keyboard.press("Escape");
     await room(page).waitFor({ state: "detached" });
     await page.waitForFunction(() => document.activeElement?.matches(".composer-row textarea"));
+    await page.close();
+  }
+
+  // A wide panel with nothing in it but its switch, because the feature is off, is no taller than that.
+  {
+    const page = await open("glass", "&rehearsal=1");
+    const box = await page.getByRole("dialog", { name: "Rehearse a change" }).boundingBox();
+    assert.ok(box.height < 360, `an empty panel is ${Math.round(box.height)}px high`);
     await page.close();
   }
 

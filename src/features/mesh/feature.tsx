@@ -26,6 +26,14 @@ export default defineFeature({
     id: "mesh", station: "local", order: 60, title: "Linked computers at work", keywords: "mesh battery heat temperature power gpu graphics memory pool route lend laptop",
     capability: "mesh_route", panel: "mesh",
     note: "Battery, heat and graphics memory of each linked computer, and which of them write a local AI's answers when this one is strained.",
+  }, {
+    id: "mesh-lend", station: "local", order: 61, title: "Take work from linked computers", keywords: "mesh lend pool borrow gpu",
+    capability: "mesh_lend", panel: "mesh",
+    note: "A strained linked computer may have a local AI here write an answer, one at a time.",
+  }, {
+    id: "device-power", station: "local", order: 62, title: "Tell how this computer is doing", keywords: "battery heat temperature power graphics memory share",
+    capability: "device_power", panel: "mesh",
+    note: "Your linked computers see the battery, heat and graphics memory of this one while they are connected.",
   }],
   panels: { "mesh": MeshPanel },
   demoOpen: { param: "mesh", panel: "mesh" },

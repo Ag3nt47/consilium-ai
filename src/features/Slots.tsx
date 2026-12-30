@@ -47,12 +47,17 @@ export function FeatureSettings({ pane }: { pane: SettingsPane }) {
   const drawn = new Set(FEATURES.flatMap((feature) => feature.settings ?? []).map((entry) => entry.capability));
   const switches = list.filter((entry) => !drawn.has(entry.id) && (PANES.includes(entry.pane) ? entry.pane === pane : pane === "application"));
   if (!own.length && !switches.length) return null;
+  const panelOf = (id: string) => FEATURES.flatMap((feature) => feature.tiles ?? []).find((tile) => tile.capability === id && tile.panel);
   return (
     <div className="feature-settings">
       {own.map(({ render: Part }, index) => <FeatureGuard key={index} what="A part of Settings" broken={BROKEN}><Part ctx={ctx} /></FeatureGuard>)}
       {switches.length > 0 && (
         <Section title="Optional capabilities" note="Each one is off until you turn it on, and is kept on this computer.">
-          {switches.map((entry) => <CapabilitySwitch key={entry.id} id={entry.id} />)}
+          {switches.map((entry) => {
+            const tile = panelOf(entry.id);
+            return <div key={entry.id} className="feature-switch"><CapabilitySwitch id={entry.id} />
+              {tile && <button type="button" className="btn ghost small-btn" aria-label={`Open ${tile.title}`} onClick={() => ctx.open(tile.panel!)}>Open</button>}</div>;
+          })}
         </Section>
       )}
     </div>

@@ -34,6 +34,10 @@ export default defineFeature({
     id: "secrets-vault", station: "guard", order: 60, title: "Secrets vault", keywords: "password key token credential keychain keyring encrypted passphrase api",
     capability: "secrets_vault", panel: "secrets-vault",
     note: "Keys and passwords, encrypted on this computer. An AI may ask to use one in a single command, and never sees it.",
+  }, {
+    id: "vault-release", station: "guard", order: 61, title: "Secrets an AI may ask for", keywords: "password token use-secret approve once",
+    capability: "vault_release", panel: "secrets-vault",
+    note: "An AI asks by name to run one command with a secret of yours. You approve each use, and it never sees the value.",
   }],
   panels: { "secrets-vault": VaultPanel },
   demoOpen: { param: "vault", panel: "secrets-vault" },

@@ -27,7 +27,7 @@
 [data-theme="glass"] {
   --k-well: #0a1220; --k-surface: #131d2e; --k-raised: #1d2a40;
   --k-line: #2b3a52; --k-edge: #6f82a0; --k-dim: #a9b8cd;
-  --k-good: #4ade80; --k-busy: #72aaff; --k-info: #a5cdff; --k-warn: #fbbf24; --k-bad: #fb8585; --k-off: #90a0b7;
+  --k-good: #4ade80; --k-busy: #72aaff; --k-info: #a5cdff; --k-warn: #fbbf24; --k-bad: #fb8585; --k-off: #9babc0;
   --k-corner: 14px; --k-corner-small: 8px;
   --k-lift-1: inset 0 1px 0 #ffffff24; --k-lift-2: inset 0 1px 0 #ffffff24, 0 12px 32px #0007; --k-lift-3: inset 0 1px 0 #ffffff2e, 0 28px 70px #000a;
 }
@@ -94,6 +94,8 @@
 .modal.kit-dialog:focus { outline: none; }
 .modal.kit-dialog[data-size="narrow"] { width: min(460px, 100%); }
 .modal.kit-dialog[data-size="wide"] { width: min(1080px, 100%); height: min(820px, calc(100dvh - 24px)); }
+/* A feature that is off shows its switch and nothing else: no tall empty window around it. */
+.modal.kit-dialog[data-size="wide"]:has(> .kit-dialog-body > .kit-capability:only-child) { height: auto; }
 .modal.kit-dialog[data-size="full"] { width: 100%; height: calc(100dvh - 24px); }
 .kit-dialog-head { flex: none; display: flex; align-items: flex-start; gap: var(--k-3); padding: var(--k-4) var(--k-4) var(--k-3) var(--k-5); border-bottom: 1px solid var(--k-line); }
 .kit-dialog-title { flex: 1; min-width: 0; }
