@@ -1684,7 +1684,11 @@ fn open_app(name: String) -> Result<(), String> {
 }
 
 /// Shown to the human and the AIs after an update to this version.
-const WHATS_NEW: &str = "What's new: a local AI's prompt is now cut to fit the window Ollama really loaded it with, so its rules are no longer dropped in a long conversation. Local AIs, Practice run tries a local AI on one small real task and says how it did. On Windows a command that failed is now reported as failed. A check that was already failing before a local AI's change is no longer held against it. The toolbox gains page-check, which loads a project page with no window and reports a blank page or script errors. None of this has been tried with a real local model yet, so run a practice run and report what goes wrong.";
+const WHATS_NEW: &str = concat!(
+    "Command boxes can run for up to 60 minutes. For a linked chat, you can choose a project folder ",
+    "and approve Full capacity on each computer. Workspace sign-ins now stay on this computer and ",
+    "are kept per site. Settings can check for updates to GitHub-sourced tools and skills.",
+);
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the
 /// conversations with a turn to resume, and in the most recent one, tells the human and the AIs

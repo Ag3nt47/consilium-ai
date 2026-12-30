@@ -18,6 +18,10 @@
 - **Tools settings** — Installed tool discovery runs in the background.
 - **GitHub update sources** — An error in one source leaves the others available. Reviews follow the configured runbook library, and saved managed downloads stay visible after a failed check.
 - **Startup cleanup** — Windows and Linux remove verified, abandoned installer downloads after 24 hours of inactivity.
+- **Council discussions** — A failed harness run keeps ordinary messages in the queue. Approval pauses and completed discussion progress are preserved.
+- **Local AIs** — Startup checks can verify a selected Ollama model if the full model list is slow. Local AI replies that imitate the human or Consilium are filtered.
+- **Claude Code denials** — Consilium shows the reason Claude reports for each blocked shell call and reports command judge errors separately.
+- **Optional tools** — Settings lists Cisco Skill Scanner, Cisco MCP Scanner and Sandbox Runtime with individual install buttons.
 
 ## 0.6.0
 
