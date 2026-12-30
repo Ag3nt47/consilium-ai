@@ -326,6 +326,24 @@ impl Pending {
                 recovered |= self.insert_dispatch(agent, &dispatch);
             }
         }
+        // A run can finish just before a restart, on either side of its queue save.
+        // A target added solely for that run has no ordinary answer to give on resume.
+        if previous.is_none() && !recovering_stopped {
+            let runs: HashSet<_> = events.iter().filter(|e| e.seq >= start && e.harness)
+                .map(|e| e.id.as_str()).collect();
+            if !runs.is_empty() {
+                self.dispatches.retain(|agent, queue| {
+                    queue.retain(|d| !d.is_harness() || !answered.contains(&(agent.as_str(), d.id.as_str())));
+                    !queue.is_empty()
+                });
+                self.targets.retain(|agent| {
+                    self.dispatches.contains_key(agent) || self.extra.contains_key(agent)
+                        || !self.recorded_dispatches.get(agent).is_some_and(|recorded| {
+                            !recorded.is_empty() && recorded.iter().all(|id| runs.contains(id.as_str()))
+                        })
+                });
+            }
+        }
         recovered
     }
 
@@ -828,6 +846,39 @@ mod tests {
 
     fn temp() -> PathBuf {
         std::env::temp_dir().join(format!("consilium-turns-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn restart_keeps_the_discussion_and_unfinished_runs_but_retires_a_finished_harness_guest() {
+        let dir = std::env::temp_dir().join(format!("consilium-harness-resume-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let conversation = store.create("Harness recovery").unwrap().id;
+        let ask = store.append(&conversation, "human", "message", vec!["gpt".into()], "Review the invoice").unwrap();
+        let done = store.append_harness_run(&conversation, "claude", "Check the margins").unwrap();
+        let waiting = store.append_harness_run(&conversation, "gemini", "Check the totals").unwrap();
+        let path = dir.join("turns.json");
+        let journal = Journal::load(path.clone());
+        let mut pending = Pending::for_event(&conversation, vec!["gpt".into()], 2, &ask);
+        journal.begin(pending.clone());
+        pending.insert_dispatch("claude", &Dispatch::from(&done));
+        pending.insert_dispatch("gemini", &Dispatch::from(&waiting));
+        journal.dispatches(&conversation, &pending.turn, &pending.dispatches).unwrap();
+        store.append_answer_with_trigger(&conversation, "claude", vec![], "Margins checked", None,
+            vec![done.id.clone()], Some(done.id)).unwrap();
+        let events = store.load(&conversation).unwrap();
+        for saved in [false, true] {
+            if saved {
+                pending.dispatches.remove("claude");
+                journal.dispatches(&conversation, &pending.turn, &pending.dispatches).unwrap();
+            }
+            let mut resumed = Journal::load(path.clone()).pending(&conversation).unwrap();
+            resumed.recover_dispatches(&events, None, |_, _, _| true);
+            assert_eq!(resumed.targets, ["gpt", "gemini"]);
+            assert!(!resumed.dispatches.contains_key("claude"));
+            assert_eq!(resumed.dispatches["gemini"].front(), Some(&Dispatch::from(&waiting)));
+            assert_eq!(resumed.dispatches["gpt"].front(), Some(&Dispatch::from(&ask)));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
