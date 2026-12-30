@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  SUPER_HARNESS, pilotsFor, withBuiltIns,
+  SUPER_HARNESS, pilotsFor, runInNewLocalChat, withBuiltIns,
   PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
 } from "../src/council-harnesses.ts";
 
@@ -126,6 +126,56 @@ test("Add and the Council hover tree open the harness runner without using the c
   assert.doesNotMatch(launch, /busy/);
   assert.doesNotMatch(dialog, /Wait for the current turn/);
   assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt \}\)/);
+});
+
+test("Run in a new local chat sends only the chosen pilot and explicit harness prompt", async () => {
+  const calls = [];
+  const service = {
+    getCouncil: async () => ({ default_workspace: "/default" }),
+    create: async (...args) => { calls.push(["create", ...args]); return { id: "fresh", workspace: null }; },
+    switchedOff: async (id) => { calls.push(["off", id]); return ["other"]; },
+    runCouncilHarness: async (...args) => { calls.push(["run", ...args]); },
+  };
+  const prompt = harnessPrompt(SUPER_HARNESS, "17.5% of 360");
+  const result = await runInNewLocalChat(service, "mirror", "qwen", prompt, "/default", () => true);
+  assert.equal(result, "fresh");
+  assert.deepEqual(calls, [["create"], ["off", "fresh"], ["run", "fresh", "qwen", prompt]]);
+});
+
+test("a stale origin, unexpected destination or unavailable pilot never redirects a harness", async () => {
+  const service = {
+    getCouncil: async () => ({ default_workspace: null }),
+    create: async () => ({ id: "fresh", workspace: null }),
+    switchedOff: async () => [],
+    runCouncilHarness: async () => assert.fail("should not run"),
+  };
+  const start = (options, open = true) =>
+    runInNewLocalChat({ ...service, ...options }, "mirror", "qwen", "task", null, () => open);
+  await assert.rejects(start({
+    getCouncil: async () => ({ default_workspace: "/changed" }),
+    create: async () => assert.fail("should not create a chat for a different project"),
+  }), /default project changed/);
+  for (const chat of [{ id: "mirror" }, { id: "other", mirrored_at: 0 }, { id: "other", workspace: "/unexpected" }]) {
+    await assert.rejects(start({ create: async () => chat }), /confirm a new local/);
+  }
+  await assert.rejects(start({ switchedOff: async () => ["qwen"] }), /switched off/);
+  await assert.rejects(start({}, false), /conversation changed/);
+  await assert.rejects(start({ runCouncilHarness: async () => { throw Error("pilot unavailable"); } }), /pilot unavailable/);
+});
+
+test("a mirrored chat announces the new destination and protects any work in hand", () => {
+  const read = (file) => readFileSync(new URL("../src/" + file, import.meta.url), "utf8");
+  const app = read("App.tsx");
+  const launch = app.slice(app.indexOf("async function launchHarness"), app.indexOf("async function requestStatus"));
+  assert.match(app, /newLocalHarnessChat = meta\?\.mirrored_at != null/);
+  assert.match(app, /workspace=\{newLocalHarnessChat \? council\?\.default_workspace \?\? null : projectWorkspaceRoot\}/);
+  assert.match(launch, /if \(newLocalHarnessChat\)[\s\S]*await runInNewLocalChat\(/);
+  assert.match(launch, /currentRef\.current === current && mayInterrupt\(heldWork\.current\(\)\)[\s\S]*?setCurrent\(target\)/);
+  assert.doesNotMatch(launch, /setWorkspace|setAiOn|setChatAutoRun|setAccess|api\.attach|api\.load/);
+  const dialog = read("CouncilHarnesses.tsx");
+  assert.match(dialog, /Run in new local chat/);
+  assert.match(dialog, /No messages, files or chat permissions are copied/);
+  assert.match(dialog, /await launch\([^;]+;\s*close\(\);\s*\} catch/);
 });
 
 test("SwitchBlade ships with fresh and existing Councils and keeps a single optional assignment", () => {
