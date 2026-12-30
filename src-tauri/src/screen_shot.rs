@@ -121,4 +121,14 @@ mod tests {
         let taken = take(&dir.0, vec![absent("one")], "", String::new()).unwrap();
         assert_eq!(taken.pictures, ["data:image/png;base64,iVBORy4uLi4="]);
     }
+
+    /// `xvfb-run -a cargo test --lib -- --ignored a_real_screen`, or on a desktop.
+    #[test]
+    #[ignore = "takes a picture of the real screen"]
+    fn a_real_screen_is_taken_and_not_left_on_the_disk() {
+        let dir = crate::test_support::temp("real-screen");
+        let taken = now(&dir.0).unwrap();
+        assert!(taken.pictures[0].starts_with("data:image/png;base64,") && taken.pictures[0].len() > 200, "{}", taken.with);
+        assert_eq!(std::fs::read_dir(dir.0.join("screen-shot")).unwrap().count(), 0);
+    }
 }

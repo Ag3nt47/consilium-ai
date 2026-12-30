@@ -229,4 +229,17 @@ mod tests {
         let place = |id: &String| all.commits.iter().position(|one| one.id == *id).unwrap();
         for (at, one) in all.commits.iter().enumerate() { assert!(one.parents.iter().all(|parent| place(parent) > at), "a child comes first"); }
     }
+
+    #[test]
+    #[ignore = "reads this whole repository; run it to see how long a large project takes"]
+    fn this_repository_is_read() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let start = std::time::Instant::now();
+        let map = super::code(root).unwrap();
+        let place = |path: &str| map.files.iter().position(|file| file.path == path).unwrap();
+        assert!(map.uses.contains(&(place("src/App.tsx"), place("src/api.ts"))));
+        assert!(map.uses.contains(&(place("src-tauri/src/lib.rs"), place("src-tauri/src/spatial.rs"))));
+        let commits = history(root).unwrap().commits.len();
+        eprintln!("{} files, {} uses, {} left out, {commits} commits, {:?}", map.files.len(), map.uses.len(), map.left_out, start.elapsed());
+    }
 }
