@@ -21,6 +21,8 @@ use std::sync::{Mutex, OnceLock};
 const HEADING: &str = "HOW THIS REPLY IS SENT (this replaces how a box or a TASK: or BEYOND: line is written)";
 /// More lines than a reply has reason to hold; a model that loops would fill any number.
 const MAX_TASK_LINES: usize = 4;
+const CUT_OFF: &str = "[Consilium focus] This reply was cut off before it was complete, so no command or task change was taken from it.";
+const LEFT_OUT: &str = "[Consilium focus] The command in this reply holds a line of ```, which would end its box early, so it was left out.";
 
 /// What the model is told. The fields are named so that alphabetical order is also the order to
 /// write them in: the words first, then the one thing to do.
@@ -139,10 +141,16 @@ pub fn to_text(reply: &str, shell: &str, name: &str, ends: &[String]) -> String 
         // is never offered, just as a box with no closing fence never is.
         Some(answer) => {
             let (answer, _) = before_invented(&answer, name, ends);
-            format!("{answer}\n\n[Consilium focus] This reply was cut off before it was complete, so no command or task change was taken from it.").trim().to_string()
+            format!("{answer}\n\n{CUT_OFF}").trim().to_string()
         }
         None => reply.to_string(),
     }
+}
+
+/// Whether the text opens with a note `to_text` writes itself. A linked computer sends its reply
+/// already turned into text, so there such an opening is Consilium's and not the model's.
+pub(crate) fn opens_with_own_note(text: &str) -> bool {
+    [CUT_OFF, LEFT_OUT].iter().any(|note| text.trim_start().starts_with(note))
 }
 
 /// The answer in a reply that is still being written, for a live draft (`draft`). None until it
@@ -232,7 +240,7 @@ fn boxed(command: &str, shell: &str, answer: &str) -> Option<String> {
     let text = format!("```{shell}\n{command}\n```");
     match runcmd::fenced_blocks(&text).as_slice() {
         [only] if only.closed && only.code == command => Some(text),
-        _ => Some("[Consilium focus] The command in this reply holds a line of ```, which would end its box early, so it was left out.".into()),
+        _ => Some(LEFT_OUT.into()),
     }
 }
 

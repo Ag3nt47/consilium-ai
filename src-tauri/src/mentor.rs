@@ -136,8 +136,7 @@ fn tried(text: &str) -> Option<String> {
 
 /// All of the failure's own lines, not only the first, from the message that reports it.
 fn evidence_in(text: &str) -> String {
-    let after = text.rsplit_once(crate::work_check::MARK).map_or("", |(_, after)| after);
-    after.lines().skip_while(|line| !line.starts_with("```")).skip(1).take_while(|line| !line.starts_with("```")).map(str::trim)
+    crate::work_check::after_last_note(text).into_iter().skip_while(|line| !line.starts_with("```")).skip(1).take_while(|line| !line.starts_with("```")).map(str::trim)
         .filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" / ")
 }
 

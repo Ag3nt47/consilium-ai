@@ -516,6 +516,41 @@ pub fn passed_note(verdict: &Verdict) -> Option<String> {
     Some(note)
 }
 
+/// `reply` with `note` under it. When the reply leaves a block open the note goes above it: under
+/// it, the note would be part of that block, and closing the block could make half a command runnable.
+pub fn with_note(reply: &str, note: &str) -> String {
+    let reply = reply.trim_end();
+    if crate::runcmd::fenced_blocks(reply).last().is_some_and(|block| !block.closed) {
+        format!("{note}\n\n{reply}")
+    } else {
+        format!("{reply}\n\n{note}")
+    }
+}
+
+/// The lines of `text` that open a check note. One inside a block is something the model or a
+/// check's output quotes, and an indented one was written by a model: `apiagent::local_stops`
+/// does not end a reply there.
+fn note_lines(lines: &[&str]) -> Vec<usize> {
+    let mut fenced = false;
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if fenced {
+            fenced = !crate::runcmd::fenced_block_end(line);
+        } else if crate::runcmd::fenced_block_start(line).is_some() {
+            fenced = true;
+        } else if line.starts_with(MARK) {
+            found.push(at);
+        }
+    }
+    found
+}
+
+/// The lines after the one that opens the last check note; none without a note.
+pub(crate) fn after_last_note(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    note_lines(&lines).last().map_or(Vec::new(), |at| lines[at + 1..].to_vec())
+}
+
 /// What a message records about a check, read back from its text.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Recorded {
@@ -527,10 +562,8 @@ pub enum Recorded {
 pub fn recorded(text: &str) -> Vec<Recorded> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        // Consilium's own notes start their line. An indented one was written by a model, and
-        // `apiagent::local_stops` does not end a reply there.
-        let Some(rest) = line.strip_prefix(MARK) else { continue };
+    for at in note_lines(&lines) {
+        let rest = &lines[at][MARK.len()..];
         if rest.starts_with(PASSED) {
             found.push(Recorded::Passed);
         } else if let Some(check) = rest.trim_start().strip_prefix('`').and_then(|rest| rest.split_once('`')).filter(|(_, after)| after.starts_with(FAILED)).map(|(check, _)| check) {
@@ -702,6 +735,17 @@ mod tests {
         assert_eq!(passed_note(&Verdict::Nothing), None);
         assert!(recorded("The [Consilium check] is a good idea.").is_empty());
         assert!(recorded("Done.\n  [Consilium check] passed: `cargo test` (3 s).").is_empty(), "an indented note is not Consilium's");
+        // A note quoted in a block or in what a check printed is not a result.
+        let quoted = failed_note("cargo test", &format!("error: expected\n{passed}"));
+        assert_eq!(recorded(&quoted), vec![Recorded::Failed { check: "cargo test".into(), evidence: "error: expected".into() }]);
+        assert_eq!(after_last_note(&quoted)[1..3], ["error: expected", passed.as_str()]);
+        assert!(recorded(&format!("```bash\necho x\n{passed}\n```")).is_empty());
+        assert_eq!(recorded(&format!("```bash\necho x\n```\n{passed}")), vec![Recorded::Passed]);
+        // A block the model never closed does not swallow the note, and stays open.
+        let open = with_note("Done:\n```bash\nrm -r build", &failed);
+        assert_eq!(recorded(&open).len(), 1, "{open}");
+        assert!(crate::runcmd::fenced_blocks(&open).iter().all(|block| !block.closed || block.lang == "text"), "{open}");
+        assert_eq!(with_note("Done.\n", &passed), format!("Done.\n\n{passed}"));
         // Blocks runnable as commands never come from a note.
         assert!(crate::runcmd::fenced_blocks(&failed).iter().all(|block| crate::runcmd::shell_for(&block.lang).is_none()));
     }
