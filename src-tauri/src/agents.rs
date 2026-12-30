@@ -1044,6 +1044,11 @@ pub fn plan(kind: Kind, access: Access, workdir: &Path, reply_file: &Path, syste
     plan_with_files(kind, access, workdir, reply_file, system, prompt, &crate::attach::Files::default())
 }
 
+/// These providers have native file tools but no shell grant in Edit mode.
+pub(crate) fn file_only_edit(kind: Kind, access: Access) -> bool {
+    access == Access::Edit && matches!(kind, Kind::ClaudeCode | Kind::Antigravity)
+}
+
 /// `plan`, letting the AI open the conversation's attached files and any non-Chat supplemental
 /// read folders: Codex gets the pictures on its command line; Claude Code, Antigravity and the
 /// Gemini CLI may read the folders. (Claude Code, otherwise without tools in "chat", gets its
@@ -1059,6 +1064,15 @@ pub fn plan_with_files(
 ) -> Plan {
     let mut args: Vec<OsString> = Vec::new();
     let dir = files.dir.as_ref();
+    // Use the final access and folder, including a downgrade from Own or Full capacity.
+    // Keep this out of the CLI arguments and leave an empty input empty.
+    let scope = if files.automatic_workspace && file_only_edit(kind, access) && !prompt.is_empty() {
+        "[Consilium] This turn has Edit access in a temporary folder. Use relative paths inside it \
+and read attachments only at their listed paths. Keep Glob and other searches inside this folder. \
+Do not run shell commands. If you need an existing project, ask the human to choose + Add project folder on the computer running this AI.\n\n"
+    } else {
+        ""
+    };
     // Chat access may read explicit attachments, but must not gain supplemental file access.
     let extra_dirs = if access == Access::Chat { &[][..] } else { files.extra_dirs.as_slice() };
     let mut push = |a: &str| args.push(a.into());
@@ -1131,7 +1145,7 @@ pub fn plan_with_files(
             // command-line limit. Keep their system role, but pass only a per-run file path.
             args.push("--append-system-prompt-file".into());
             args.push(reply_file.with_file_name("system-prompt.txt").into_os_string());
-            prompt.to_string()
+            format!("{scope}{prompt}")
         }
         Kind::GeminiCli => {
             push("-p");
@@ -1197,7 +1211,7 @@ pub fn plan_with_files(
             push("");
             let message = serde_json::json!({
                 "event": "user",
-                "message": { "content": format!("{system}\n\n{prompt}") }
+                "message": { "content": format!("{system}\n\n{scope}{prompt}") }
             });
             format!("{message}\n")
         }
@@ -3770,6 +3784,11 @@ fn antigravity_denial_message(denials: &[serde_json::Value]) -> String {
         .filter(|name| matches!(*name, "command" | "run_command" | "run_terminal_command"
             | "read_file" | "write_file" | "edit_file" | "list_directory" | "search_files"))
         .collect();
+    // A mixed denial must not look like one recoverable command or read denial.
+    // Keep unrecognised provider labels and arguments out of the conversation.
+    if !names.is_empty() && names.len() != denials.len() {
+        names.push("unknown action");
+    }
     names.sort_unstable();
     names.dedup();
     if names.is_empty() {
@@ -4697,6 +4716,39 @@ mod plan_tests {
     }
 
     #[test]
+    fn automatic_edit_limits_search_and_shell_guidance_to_file_only_clis() {
+        let plan_for = |kind, access, automatic_workspace, prompt| {
+            let files = crate::attach::Files {
+                automatic_workspace,
+                dir: Some(PathBuf::from("attachments")),
+                ..Default::default()
+            };
+            plan_with_files(kind, access, Path::new("work"), Path::new("reply"), "SYS", prompt, &files)
+        };
+        for kind in [Kind::ClaudeCode, Kind::Antigravity] {
+            let p = plan_for(kind, Access::Edit, true, "QUESTION");
+            let args: Vec<_> = p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(has(&args, &["--add-dir", "attachments"]));
+            assert!(!args.iter().any(|a| a == "--settings" || a.contains("skip-permissions")));
+            let input = if kind == Kind::Antigravity {
+                let message: serde_json::Value = serde_json::from_str(&p.input).unwrap();
+                message["message"]["content"].as_str().unwrap().to_owned()
+            } else {
+                assert!(has(&args, &["--tools", "Read,Grep,Glob,Edit,Write"]));
+                p.input
+            };
+            assert!(input.contains("relative paths") && input.contains("attachments only at their listed paths"));
+            assert!(input.contains("Keep Glob and other searches inside this folder"));
+            assert!(input.contains("Do not run shell commands") && input.contains("+ Add project folder"));
+            assert!(input.ends_with("QUESTION"));
+            assert!(!plan_for(kind, Access::Edit, false, "P").input.contains("+ Add project folder"));
+            assert!(!plan_for(kind, Access::Read, true, "P").input.contains("+ Add project folder"));
+        }
+        assert!(plan_for(Kind::ClaudeCode, Access::Edit, true, "").input.is_empty());
+        assert_eq!(plan_for(Kind::Codex, Access::Edit, true, "P").input, "SYS\n\nP");
+    }
+
+    #[test]
     fn antigravity_automatic_folders_keep_workspace_modes_without_outside_path_grants() {
         for (access, mode) in [(Access::Chat, "plan"), (Access::Read, "plan"), (Access::Edit, "accept-edits")] {
             for attached in [false, true] {
@@ -4785,7 +4837,10 @@ mod plan_tests {
             }
         }).to_string();
         assert_eq!(antigravity_reply(&value, true).unwrap_err(),
-            "Antigravity denied a tool call. Denied actions include command, read_file.");
+            "Antigravity denied a tool call. Denied actions include command, read_file, unknown action.");
+        let mixed = r#"{"event":"result","result":{"denied_actions":[{"action":"command"},{"action":"private_label"}]}}"#;
+        assert_eq!(antigravity_reply(mixed, true).unwrap_err(),
+            "Antigravity denied a tool call. Denied actions include command, unknown action.");
         assert_eq!(antigravity_denial_message(&[serde_json::json!({"action":"unknown_private_label"})]),
             ANTIGRAVITY_TOOL_DENIED);
     }

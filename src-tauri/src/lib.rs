@@ -708,8 +708,8 @@ fn save_approval(state: State<AppState>, request: String) -> Result<config::Coun
 
 /// Settings → Tools: the catalog of not-bundled tools, with install state and pinned commands.
 #[tauri::command]
-fn tool_catalog() -> Vec<toolbox::CatalogEntry> {
-    toolbox::catalog()
+async fn tool_catalog() -> Result<Vec<toolbox::CatalogEntry>, String> {
+    ui_request::blocking(|| Ok(toolbox::catalog())).await
 }
 
 /// Settings → Tools → Network displays: the human's saved TVs, monitors and other screens.

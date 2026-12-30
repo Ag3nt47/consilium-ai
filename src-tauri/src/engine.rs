@@ -3975,6 +3975,26 @@ fn gemini_needs_folder(id: &str, lowered_from: Option<Access>, error: &str) -> b
         && error == "Antigravity denied a tool call. Denied actions include read_file."
 }
 
+/// A temporary chat directory gives file access, but it is not a grant to work in
+/// an existing project. Only handle the specific denials from a capped turn here.
+fn temporary_folder_denial(id: &str, lowered_from: Option<Access>, error: &str) -> Option<String> {
+    let configured = lowered_from.filter(|a| matches!(a, Access::Own | Access::Unrestricted))?;
+    let action = match (id, error) {
+        ("claude", "Claude Code denied a tool call. Access mode is Edit. Denied tools include Glob.") => "File search was blocked",
+        ("claude", "Claude Code denied a tool call. Access mode is Edit. Denied tools include Grep.") => "Text search was blocked",
+        ("claude", "Claude Code denied a tool call. Access mode is Edit. Denied tools include Read.") => "File reading was blocked",
+        ("gemini", "Antigravity denied a tool call. Denied actions include command."
+            | "Antigravity denied a tool call. Denied actions include run_command."
+            | "Antigravity denied a tool call. Denied actions include run_terminal_command.") => "The command was blocked",
+        _ => return None,
+    };
+    Some(format!(
+        "{action}. This chat has only a temporary folder on the computer running this AI, so access was limited to Edit instead of {}. \
+On that computer, choose + Add project folder and resend your request.",
+        access_name(configured)
+    ))
+}
+
 /// Adds the reason to a tool denial that only happened because access was lowered to Chat.
 fn explain_lowered_access(error: String, lowered_from: Option<Access>) -> String {
     match lowered_from {
@@ -4065,6 +4085,8 @@ impl council::Host for RealHost {
         // Without a project folder every AI runs at Chat, whatever access it is set to. Say so,
         // to the AI and in any denial, rather than letting a higher setting fail silently.
         let lowered_from = (workspace.is_none() && configured_access != Access::Chat).then_some(configured_access);
+        let temporary_lowered_from = (temporary && !reviewing && access == Access::Edit && configured_access != access)
+            .then_some(configured_access);
         let review_lowered_from = (reviewing && workspace.is_some() && configured_access != access).then_some(configured_access);
         // The model choice is read after admission, immediately before dispatch.
         // Keep project notes and shared memory compact for local models' smaller context windows.
@@ -4614,7 +4636,8 @@ checking what it would remove (list the folder first), so everything else still 
                                 Ok(second)
                             }
                             Err(error) if error == "stopped" || said.is_empty()
-                                || gemini_needs_folder(agent.id, lowered_from, &error) => Err(error),
+                                || gemini_needs_folder(agent.id, lowered_from, &error)
+                                || temporary_folder_denial(agent.id, temporary_lowered_from, &error).is_some() => Err(error),
                             Err(_) => {
                                 first.text = said;
                                 Ok(first)
@@ -4626,8 +4649,12 @@ checking what it would remove (list the folder first), so everything else still 
                 failed => failed,
             };
             // Classify before adding display text, including a denial on a guide/recall follow-up.
-            let needs_project_folder = reply.as_ref().is_err_and(|error| gemini_needs_folder(agent.id, lowered_from, error));
-            let reply = reply.map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
+            let folder_help = reply.as_ref().err().and_then(|error| temporary_folder_denial(agent.id, temporary_lowered_from, error));
+            let needs_project_folder = folder_help.is_some()
+                || reply.as_ref().is_err_and(|error| gemini_needs_folder(agent.id, lowered_from, error));
+            let reply = reply.map_err(|error| folder_help.unwrap_or_else(||
+                explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from)
+            ));
             // Stopped here, so what Consilium does with the reply afterwards is not counted as
             // the AI's time.
             let cloud_turn = cloud_turn.map(crate::cloud_turn_log::Clock::stop);
@@ -9800,6 +9827,27 @@ mod tests {
                       "Antigravity denied a tool call. Denied actions include read_file. Additional error"] {
             assert!(!gemini_needs_folder("gemini", Some(Access::Edit), other));
         }
+    }
+
+    #[test]
+    fn only_matching_temporary_edit_denials_ask_for_a_local_project() {
+        let glob = "Claude Code denied a tool call. Access mode is Edit. Denied tools include Glob.";
+        let command = "Antigravity denied a tool call. Denied actions include command.";
+        for (id, denial, other) in [("claude", glob, command), ("gemini", command, glob)] {
+            for access in [Access::Unrestricted, Access::Own] {
+                let note = temporary_folder_denial(id, Some(access), denial).unwrap();
+                assert!(note.contains("temporary folder on the computer running this AI") && note.contains("limited to Edit"));
+                assert!(note.contains(access_name(access)) && note.contains("+ Add project folder"));
+                assert!(note.contains("resend your request"));
+                assert!(temporary_folder_denial(id, Some(access), other).is_none());
+                assert!(temporary_folder_denial(id, Some(access), &format!("{denial} More text")).is_none());
+            }
+            for intentional in [None, Some(Access::Chat), Some(Access::Read), Some(Access::Edit)] {
+                assert!(temporary_folder_denial(id, intentional, denial).is_none());
+            }
+        }
+        assert!(temporary_folder_denial("claude", Some(Access::Own), &glob.replace("Glob.", "Glob, Write.")).is_none());
+        assert!(temporary_folder_denial("gemini", Some(Access::Own), &command.replace("command.", "command, read_file.")).is_none());
     }
 
     #[test]
