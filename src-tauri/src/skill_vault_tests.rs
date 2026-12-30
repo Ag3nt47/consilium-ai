@@ -6,6 +6,33 @@ fn draft(id: &str, text: &str) -> Draft {
 }
 
 #[test]
+fn github_updates_keep_rollback_and_respect_local_edits() {
+    let data = temp("vault-github");
+    let id = "run-tests";
+    let url = "https://github.com/alice/skills/blob/main/SKILL.md";
+    save_from(&data.0, draft(id, "Original."), "github", Some(url.into())).unwrap();
+    let first = followed(&data.0).pop().unwrap();
+    assert_eq!(first.url(), url);
+    assert!(!refresh_github(&data.0, &first, "Original.\r\n".into(), || true).unwrap());
+    assert!(!refresh_github(&data.0, &first, "Disabled during download.".into(), || false).unwrap());
+    assert!(refresh_github(&data.0, &first, "Upstream update.".into(), || true).unwrap());
+    assert!(!refresh_github(&data.0, &first, "Stale result.".into(), || true).unwrap());
+    let second = followed(&data.0).pop().unwrap();
+    use_version(&data.0, id, 1).unwrap();
+    assert!(followed(&data.0).is_empty());
+    assert!(!refresh_github(&data.0, &second, "After rollback.".into(), || true).unwrap());
+    use_version(&data.0, id, 2).unwrap();
+    assert_eq!(followed(&data.0).len(), 1);
+    save(&data.0, draft(id, "My edit."), "written").unwrap();
+    assert!(followed(&data.0).is_empty());
+    assert!(!refresh_github(&data.0, &second, "After edit.".into(), || true).unwrap());
+    assert_eq!(text_of(&data.0, &list(&data.0)[0]).unwrap(), "My edit.\n");
+    remove(&data.0, id).unwrap();
+    save_from(&data.0, draft(id, "Linked again."), "github", Some(url.into())).unwrap();
+    assert!(!refresh_github(&data.0, &first, "From the previous link.".into(), || true).unwrap());
+}
+
+#[test]
 fn versions_are_kept_and_the_same_text_is_no_new_version() {
     let data = temp("vault-versions");
     save(&data.0, draft("run-tests", "Run them all.\n    cargo test"), "written").unwrap();

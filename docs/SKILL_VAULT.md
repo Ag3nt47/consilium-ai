@@ -7,6 +7,11 @@ Two switches, both off at first: **Skill vault** and **Tool wrappers** (Settings
 A skill is a Markdown text of at most 16 KB that says when to use it and how. It gets in in one of these ways:
 
 - You write it or import a Markdown file in the window.
+- **Follow a GitHub skill** previews a public Markdown file at a specific branch and path. **Save
+  and follow updates** keeps the previewed text. With GitHub content updates enabled in Settings →
+  Updates, Consilium checks on startup and every 30 minutes, and saves changed text as a new
+  version. Editing the text or choosing an older version pauses following. Select the last
+  GitHub version again to resume. Retiring the skill also pauses it.
 - An AI proposes one in its reply, in a `vault-skill` fence. A card names it and its checksum. It is kept only after you approve, and only while the message with that text stands in the chat.
 - You save a tool wrapper, which describes itself.
 

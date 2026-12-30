@@ -4,12 +4,12 @@ import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
 import { ApprovalRow, Badge, CapabilitySwitch, Dialog, EmptyState, Section, Tabs } from "../kit";
 import type { PanelProps } from "../registry";
-import { askHandoff, changeSkill, previewHandoff, readIndex, readSkill, saveSkill, vaultView, type Draft, type Skill, type VaultView } from "./api";
+import { askHandoff, changeSkill, previewGitHubSkill, previewHandoff, readIndex, readSkill, saveSkill, vaultView, type Draft, type Skill, type VaultView } from "./api";
 
 type View = "skills" | "handoff" | "index";
 const TABS = [{ id: "skills", label: "Skills" }, { id: "handoff", label: "Hand over" }, { id: "index", label: "Index" }] as const;
 const EMPTY: Draft = { id: "", title: "", keywords: [], about: "", licence: "", text: "" };
-const FROM: Record<string, string> = { written: "Written by you", proposed: "Proposed by an AI", wrapper: "Made with a tool wrapper", imported: "Imported" };
+const FROM: Record<string, string> = { written: "Written by you", proposed: "Proposed by an AI", wrapper: "Made with a tool wrapper", imported: "Imported", github: "GitHub" };
 
 export function SkillVaultPanel({ ctx, onClose }: PanelProps) {
   const [view, setView] = useState<View>("skills");
@@ -30,8 +30,10 @@ export function SkillVaultPanel({ ctx, onClose }: PanelProps) {
 
 function Skills({ data, refresh }: { data: VaultView; refresh: () => Promise<void> }) {
   const { on } = useCapability("skill_vault");
-  const [editing, setEditing] = useState<{ draft: Draft; imported: boolean; old: boolean } | null>(null);
+  const [editing, setEditing] = useState<{ draft: Draft; imported: boolean; old: boolean; github?: string } | null>(null);
   const [error, setError] = useState("");
+  const [link, setLink] = useState<string | null>(null);
+  const [fetching, setFetching] = useState(false);
   const file = useRef<HTMLInputElement>(null);
   const take = async (picked: File | undefined) => {
     if (!picked) return;
@@ -40,18 +42,40 @@ function Skills({ data, refresh }: { data: VaultView; refresh: () => Promise<voi
     const text = await picked.text(), name = picked.name.replace(/\.[^.]*$/, "");
     setEditing({ imported: true, old: false, draft: { ...EMPTY, id: name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48), title: /^#\s+(.+)/m.exec(text)?.[1] ?? name, text } });
   };
+  const fetchSkill = async () => {
+    if (!link?.trim() || fetching) return;
+    setError("");
+    setFetching(true);
+    try {
+      const text = await previewGitHubSkill({ url: link });
+      const name = link.trim().split("/").pop()?.replace(/\.md$/i, "") ?? "skill";
+      const title = /^#\s+(.+)/m.exec(text)?.[1] ?? name;
+      const id = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48);
+      setEditing({ imported: true, old: false, github: link.trim(), draft: { ...EMPTY, id, title, text } });
+    } catch (reason) {
+      setError(sentence(reason));
+    } finally {
+      setFetching(false);
+    }
+  };
   const edit = async (skill: Skill) => {
     setError("");
     try { setEditing({ imported: false, old: true, draft: { id: skill.id, title: skill.title, keywords: skill.keywords, about: skill.about, licence: skill.licence, text: await readSkill({ id: skill.id, version: skill.version }) } }); }
     catch (reason) { setError(sentence(reason)); }
   };
-  if (editing) return <Editor {...editing} onDone={async () => { setEditing(null); await refresh(); }} onLeave={() => setEditing(null)} />;
+  if (editing) return <Editor {...editing} onDone={async () => { setEditing(null); setLink(null); await refresh(); }} onLeave={() => setEditing(null)} />;
   return <>
     <div className="kit-row">
       <button type="button" className="btn" disabled={!on} onClick={() => setEditing({ draft: EMPTY, imported: false, old: false })}>Write a skill</button>
       <button type="button" className="btn ghost" disabled={!on} onClick={() => file.current?.click()}>Import a Markdown file…</button>
+      <button type="button" className="btn ghost" disabled={!on || fetching} onClick={() => setLink((now) => now === null ? "" : null)}>Follow a GitHub skill…</button>
       <input ref={file} type="file" hidden accept=".md,.txt,text/markdown,text/plain" onChange={(event) => { void take(event.target.files?.[0]); event.target.value = ""; }} />
     </div>
+    {link !== null && <form className="fields-row" onSubmit={(event) => { event.preventDefault(); void fetchSkill(); }}>
+      <label>GitHub Markdown file URL<input value={link} required disabled={fetching} onChange={(event) => setLink(event.target.value)}
+        placeholder="https://github.com/owner/repo/blob/main/SKILL.md" spellCheck={false} /></label>
+      <button type="submit" className="btn" disabled={!on || fetching || !link.trim()}>{fetching ? "Downloading…" : "Preview skill"}</button>
+    </form>}
     {error && <p className="kit-error" role="alert">{error}</p>}
     {!data.skills.length && <EmptyState title="The vault is empty.">Write a skill, import one, or let an AI propose one in a chat while this is on.</EmptyState>}
     {data.skills.map((skill) => <SkillCard key={skill.id} skill={skill} on={on} edit={() => void edit(skill)} refresh={refresh} />)}
@@ -73,6 +97,7 @@ function SkillCard({ skill, on, edit, refresh }: { skill: Skill; on: boolean; ed
     <h5>{skill.title} <Badge>{skill.id}</Badge> <Badge>Version {skill.version}</Badge> {skill.retired && <Badge tone="off">Retired</Badge>} {skill.problem && <Badge tone="bad">Not used</Badge>}</h5>
     <p>{skill.summary}</p>
     <p className="kit-note">{FROM[skill.origin] ?? skill.origin}{skill.about && `. About ${skill.about}`}{skill.licence && `. Licence ${skill.licence}`}{skill.keywords.length > 0 && `. Given for: ${skill.keywords.join(", ")}`}.</p>
+    {skill.github && <p className="kit-note">{skill.github.url} · {skill.retired || skill.github.version !== skill.version ? "Updates paused" : "Follows GitHub updates"}</p>}
     {(skill.problem || error) && <p className="kit-error" role="alert">{skill.problem || error}</p>}
     <div className="kit-row">
       <button type="button" className="btn ghost" aria-expanded={open} onClick={() => setOpen((now) => !now)}>{open ? "Close" : "Read"}</button>
@@ -92,7 +117,7 @@ function SkillCard({ skill, on, edit, refresh }: { skill: Skill; on: boolean; ed
   </article>;
 }
 
-function Editor({ draft: first, imported, old, onDone, onLeave }: { draft: Draft; imported: boolean; old: boolean; onDone: () => Promise<void>; onLeave: () => void }) {
+function Editor({ draft: first, imported, old, github, onDone, onLeave }: { draft: Draft; imported: boolean; old: boolean; github?: string; onDone: () => Promise<void>; onLeave: () => void }) {
   const [draft, setDraft] = useState(first);
   const [words, setWords] = useState(first.keywords.join(", "));
   const [error, setError] = useState("");
@@ -101,10 +126,10 @@ function Editor({ draft: first, imported, old, onDone, onLeave }: { draft: Draft
   const save = async () => {
     setBusy(true);
     setError("");
-    try { await saveSkill({ draft: { ...draft, keywords: words.split(",").map((word) => word.trim()).filter(Boolean) }, imported }); await onDone(); }
+    try { await saveSkill({ draft: { ...draft, keywords: words.split(",").map((word) => word.trim()).filter(Boolean) }, imported, github }); await onDone(); }
     catch (reason) { setError(sentence(reason)); setBusy(false); }
   };
-  return <Section title={old ? `Change ${first.title}` : imported ? "Import a skill" : "Write a skill"} note={imported ? "Read it first: the AIs follow what stands in it." : "The first line says when to use it. The AIs go by that."}>
+  return <Section title={old ? `Change ${first.title}` : imported ? "Import a skill" : "Write a skill"} note={github ? "Review this file before saving. If automatic GitHub updates are enabled, later versions from the same source are saved and used." : imported ? "Read the text before saving." : "Use the first line to say when to use the skill."}>
     <form className="fields" onSubmit={(event) => { event.preventDefault(); void save(); }}>
       <div className="fields-row">
         <label>Short name<input value={draft.id} disabled={old} required maxLength={48} placeholder="run-the-tests" onChange={(event) => set({ id: event.target.value })} /></label>
@@ -113,9 +138,10 @@ function Editor({ draft: first, imported, old, onDone, onLeave }: { draft: Draft
         <label>About<input value={draft.about} maxLength={200} placeholder="A project, a repository or a tool" onChange={(event) => set({ about: event.target.value })} /></label>
         <label>Licence<input value={draft.licence} maxLength={60} placeholder="If it is not yours" onChange={(event) => set({ licence: event.target.value })} /></label>
       </div>
-      <label>Text<textarea value={draft.text} rows={14} required onChange={(event) => set({ text: event.target.value })} /></label>
+      {github && <p className="kit-note">{github}</p>}
+      <label>Text<textarea value={draft.text} rows={14} readOnly={Boolean(github)} required onChange={(event) => set({ text: event.target.value })} /></label>
       {error && <p className="kit-error" role="alert">{error}</p>}
-      <div className="kit-row"><button type="submit" className="btn primary" disabled={busy}>Save</button><button type="button" className="btn ghost" onClick={onLeave}>Cancel</button></div>
+      <div className="kit-row"><button type="submit" className="btn primary" disabled={busy}>{github ? "Save and follow updates" : "Save"}</button><button type="button" className="btn ghost" onClick={onLeave}>Cancel</button></div>
     </form>
   </Section>;
 }

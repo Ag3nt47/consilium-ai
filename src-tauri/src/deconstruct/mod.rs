@@ -245,8 +245,7 @@ fn find(data: &Path, project: Option<&Path>, target: &str) -> Result<Found, Stri
     }
     match crate::repo::parse_github(target) {
         Ok((owner, name)) => {
-            let dir = data.join("repos").join(format!("{owner}__{name}"));
-            Ok(if dir.is_dir() {
+            Ok(if let Some(dir) = crate::repo::checkout(data, &owner, &name) {
                 Found::Here(Source { kind: "repo".into(), label: format!("github.com/{owner}/{name}"), commit: commit(&dir), root: dir.display().to_string() })
             } else {
                 Found::Elsewhere(format!("{owner}/{name}"))
@@ -499,7 +498,7 @@ pub fn approved(engine: &Arc<Engine>, ok: Approved) {
 fn act(engine: &Arc<Engine>, ok: &Approved) -> Result<String, String> {
     let action = ok.action();
     if let Some(slug) = action["fetch"].as_str() {
-        crate::repo::ingest(slug)?;
+        crate::repo::ingest(&engine.data, slug)?;
         let Found::Here(source) = find(&engine.data, None, slug)? else { return Err("the repository was fetched and is not where it should be".into()) };
         let map = read(source, ok.conversation(), action["goal"].as_str().unwrap_or(""))?;
         keep(engine, &map)?;

@@ -28,3 +28,9 @@ The AIs of that conversation are told the map in at most 1,700 characters, also 
 `/reassemble` adds whatever the chosen parts lead to. The card names the new folder, the number of files, the size and a checksum of the list. The copy goes only into a folder that is not there yet. A file that changed since the map stops it. Afterwards the copy is read again and links that lead nowhere are named. `REASSEMBLY.md` in it says where the files come from, their licence, what they need and in which order to read them. Only text files up to 512 KB are in a map, so pictures, fonts and other binary files are not copied; those that the copied files name are listed before you approve and in the note. Hidden files are left out too. Nothing is installed or run, so whether it builds is for you to try.
 
 Maps are kept in `deconstructions` in the data folder, the newest 40.
+
+
+GitHub repository imports in Consilium are read-only snapshots. With GitHub content updates enabled
+in Settings → Updates, Consilium checks their default branches at startup and every 30 minutes.
+A completed download becomes the current snapshot. Existing maps keep their original snapshot,
+and working project folders are outside this updater.
