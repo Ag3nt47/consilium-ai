@@ -285,7 +285,7 @@ they are, so put a key in `env`, not in an argument.
 | `env` | 32 variables, values of 4,096 characters |
 | Starting: from start to the answer to the greeting | 60 seconds |
 | One page of `tools/list` | 20 seconds, 32 pages |
-| One call | 10 minutes, the command box limit; then the server is told the request is cancelled |
+| One call | 10 minutes; then the server is told the request is cancelled |
 | One message from a server | 4 MiB; a longer line is dropped, and the request waiting on it fails |
 | Tools kept from one server | 64 |
 | Tools offered in all | 128 |
