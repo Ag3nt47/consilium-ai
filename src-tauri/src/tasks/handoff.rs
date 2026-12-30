@@ -227,8 +227,11 @@ fn packets(text: &str) -> Vec<Packet<'_>> {
     found
 }
 
-/// Task number, binding and fields of every checkpoint in `text` that a receiver could read.
-pub(crate) fn readable(text: &str) -> Vec<(u32, String, Vec<(&'static str, String)>)> {
+/// Task number, binding and fields of a checkpoint.
+pub(crate) type Readable = (u32, String, Vec<(&'static str, String)>);
+
+/// Every checkpoint in `text` that a receiver could read.
+pub(crate) fn readable(text: &str) -> Vec<Readable> {
     packets(text).into_iter().map(|packet| {
         let fields = FIELDS.iter().zip(packet.values).filter_map(|(name, value)| Some((*name, value?.to_owned()))).collect();
         (packet.id, packet.binding.to_owned(), fields)

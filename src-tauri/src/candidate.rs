@@ -74,7 +74,7 @@ impl Mind for Council {
             };
             match reply {
                 Ok(reply) => {
-                    let _ = engine.store.append_hidden_usage(&conversation, agent.id, reply.usage.clone());
+                    let _ = engine.store.append_hidden_usage(&conversation, agent.id, reply.usage);
                     Ok(reply)
                 }
                 Err(why) => {
@@ -300,9 +300,12 @@ pub struct Ran {
     pub took: Duration,
 }
 
+/// This computer's own, which is the one the project's checks run in too (work_check.rs).
+fn shell() -> &'static str { if std::env::consts::OS == "windows" { "powershell" } else { "bash" } }
+
 /// Runs a command line of the person's in the copy, with this computer's own shell.
 pub async fn run(command: &str, copy: &Path, scratch: &Path, limit: Duration, stop: &CancellationToken) -> Result<Ran, String> {
-    let block = crate::runcmd::Block { lang: crate::runcmd::native_lang().into(), code: command.into(), closed: true };
+    let block = crate::runcmd::Block { lang: shell().into(), code: command.into(), closed: true };
     let outcome = crate::runcmd::run_bounded(&block, copy, scratch, limit, stop).await?;
     Ok(Ran { code: if outcome.timed_out { None } else { outcome.code }, output: outcome.output, took: outcome.elapsed })
 }
@@ -310,7 +313,7 @@ pub async fn run(command: &str, copy: &Path, scratch: &Path, limit: Duration, st
 /// Whether a command may be part of such a run at all: one line, and nothing that could do
 /// lasting damage, install or publish.
 pub fn may_run(command: &str) -> Result<(), String> {
-    let block = crate::runcmd::Block { lang: crate::runcmd::native_lang().into(), code: command.into(), closed: true };
+    let block = crate::runcmd::Block { lang: shell().into(), code: command.into(), closed: true };
     if command.trim().is_empty() || command.contains(['\n', '\r']) || command.len() > 300 {
         return Err("Give the command as one line of at most 300 characters.".into());
     }
