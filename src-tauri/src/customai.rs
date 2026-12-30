@@ -131,6 +131,17 @@ pub fn test_member(c: CustomAi) -> &'static Agent {
     agent
 }
 
+/// `test_member` for a cloud AI whose key is read from `env_var`.
+#[cfg(test)]
+pub fn test_cloud_member(c: CustomAi, env_var: &'static str) -> &'static Agent {
+    let plain = leak(&c);
+    let from = plain.provider.unwrap();
+    let provider = Box::leak(Box::new(Provider { base_url: from.base_url, env_var, key_page: from.key_page, prefer: from.prefer, family: from.family, local: from.local }));
+    let agent: &'static Agent = Box::leak(Box::new(Agent { id: plain.id, name: plain.name, company: plain.company, kind: Kind::CustomApi, provider: Some(provider) }));
+    KNOWN_BY_ID.write().unwrap().push(agent);
+    agent
+}
+
 /// Builds an in-memory custom AI without adding it to the process-wide catalogue. Routing tests
 /// use this instead of changing `LIST`, which would make unrelated parallel tests see the provider.
 #[cfg(test)]

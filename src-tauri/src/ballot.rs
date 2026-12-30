@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 pub const SWITCH: &str = "electoral_routing";
 /// Fewer than this say nothing about an AI.
 const LEAST: u32 = 3;
-/// An AI that is right less often than this does not stand while a better one does.
+/// An AI that is right less often than this does not stand. When that is all of them, all are asked.
 const FLOOR: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -150,7 +150,9 @@ pub(crate) fn elect(kind: Kind, weight: Weight, known: &[(String, Known)]) -> El
         return everyone_answers("Only one AI could answer.", abstained, vec![]);
     }
     let most = voting.iter().map(|voter| voter.weight(weight)).sum::<u32>() as f64 * (known.len() - 1) as f64;
-    let rate = |known: &Known| known.value(Voter::RightAnswers).unwrap_or(1.0);
+    // The suite's word on who is good enough, or the person's where the suite has none.
+    let judge = voting.iter().copied().find(|voter| voter.judges_quality());
+    let rate = |known: &Known| judge.and_then(|judge| known.value(judge)).unwrap_or(1.0);
     let someone_is_good = known.iter().any(|(_, known)| rate(known) >= FLOOR);
     let mut candidates: Vec<Candidate> = known.iter().map(|(agent, mine)| {
         let votes: Vec<Vote> = voting.iter().map(|&voter| {
@@ -162,21 +164,27 @@ pub(crate) fn elect(kind: Kind, weight: Weight, known: &[(String, Known)]) -> El
         let won: f64 = votes.iter().map(|vote| vote.points * f64::from(vote.weight)).sum();
         Candidate {
             agent: agent.clone(), score: if most > 0.0 { won / most } else { 0.0 }, votes,
-            below_floor: voting.contains(&Voter::RightAnswers) && someone_is_good && rate(mine) < FLOOR,
+            below_floor: rate(mine) < FLOOR,
         }
     }).collect();
-    // The council's order decides between equals: a stable sort keeps it.
-    candidates.sort_by(|a, b| a.below_floor.cmp(&b.below_floor).then(b.score.total_cmp(&a.score)));
-    if !voting.iter().any(|voter| voter.judges_quality()) {
+    // Between equals the one that is right more often goes first, then the council's order: the
+    // sort is stable.
+    let right = |candidate: &Candidate| candidate.votes.iter().find(|vote| Some(vote.voter) == judge).map_or(0.0, |vote| vote.value);
+    candidates.sort_by(|a, b| a.below_floor.cmp(&b.below_floor).then(b.score.total_cmp(&a.score)).then(right(b).total_cmp(&right(a))));
+    if judge.is_none() {
         return everyone_answers(
             &format!("Not every AI has {LEAST} judged answers for this kind of work yet, so nobody was left out."), abstained, candidates,
         );
+    }
+    // Among AIs that are all wrong most of the time, cheap and fast is no reason to ask only one.
+    if !someone_is_good {
+        return everyone_answers("None of these AIs is right half of the time at this kind of work, so nobody was left out.", abstained, candidates);
     }
     let seats = if weight == Weight::Heavy { 2 } else { 1 };
     if known.len() <= seats {
         return everyone_answers("A heavy request goes to two AIs, and there are no more than two.", abstained, candidates);
     }
-    let chosen: Vec<String> = candidates.iter().take(seats).map(|candidate| candidate.agent.clone()).collect();
+    let chosen: Vec<String> = candidates.iter().take(seats).filter(|candidate| !candidate.below_floor).map(|candidate| candidate.agent.clone()).collect();
     let work = if kind == Kind::General { "general".to_string() } else { kind.name().to_string() };
     let why = format!("A {} request about {work} work: {} of {} points{}.", weight.name(),
         (candidates[0].score * 100.0).round(), 100,
@@ -299,6 +307,25 @@ mod tests {
         let election = elect(Kind::Reason, Weight::Light, &two(known(9, 10, 5_000.0, 9_000.0), known(2, 10, 10.0, 10.0)));
         assert_eq!(election.chosen, ["claude"]);
         assert!(election.candidates.iter().find(|candidate| candidate.agent == "gpt").unwrap().below_floor);
+    }
+
+    /// Figures of two small models measured with the suite: the one that was never right was also
+    /// the fastest, and it must not win for that.
+    #[test]
+    fn when_nobody_is_good_enough_everyone_is_asked() {
+        let election = elect(Kind::Code, Weight::Light, &two(known(0, 6, 670.0, 3_900.0), known(2, 6, 680.0, 11_900.0)));
+        assert!(!election.decided && election.why.contains("None of these AIs"), "{election:?}");
+        assert_eq!(election.chosen, ["claude", "gpt"]);
+    }
+
+    #[test]
+    fn equal_points_go_to_the_one_that_is_right_more_often() {
+        // Three points for being right against two for cost and one for the plan.
+        let mut field = two(known(6, 10, 100.0, 100.0), known(9, 10, 120.0, 100.0));
+        (field[0].1.plan_left, field[1].1.plan_left) = (Some(90), Some(40));
+        let election = elect(Kind::Code, Weight::Normal, &field);
+        assert!((election.candidates[0].score - 0.5).abs() < 1e-9, "{election:?}");
+        assert_eq!(election.chosen, ["gpt"]);
     }
 
     #[test]

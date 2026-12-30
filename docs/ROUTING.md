@@ -21,7 +21,9 @@ Every measurement is a voter that compares the AIs two by two:
 - A voter that does not know every candidate abstains.
 - If neither the suite nor you have judged every candidate three times at that kind of work, nobody
   is left out and everyone answers, as before.
-- An AI that is right less than half the time does not stand while a better one does.
+- An AI that is right less than half the time does not stand. If that is all of them, everyone
+  answers.
+- Equal points go to the AI that is right more often.
 - A name with @, a discussion, and anything Consilium starts by itself are never rerouted.
 
 The kind and the weight of a request are read from its words, its length and its attachments, with

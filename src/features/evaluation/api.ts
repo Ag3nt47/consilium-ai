@@ -62,13 +62,13 @@ const demoBenchmark: Benchmark = {
   newest: {
     ts: Date.now() - 3_600_000, version: "demo",
     measured: [
-      { name: "cloud AI, one question", messages: 1, system_chars: 41_000, transcript_chars: 300, full_chars: 60_300, build_us: 900 },
-      { name: "cloud AI, a short talk", messages: 20, system_chars: 41_000, transcript_chars: 8_200, full_chars: 68_200, build_us: 1_100 },
-      { name: "cloud AI, a week of work", messages: 600, system_chars: 41_000, transcript_chars: 32_000, full_chars: 262_000, build_us: 6_400 },
+      { name: "cloud AI, one question", messages: 1, system_chars: 11_368, transcript_chars: 182, full_chars: 20_148, build_us: 160 },
+      { name: "cloud AI, a short talk", messages: 20, system_chars: 11_368, transcript_chars: 6_283, full_chars: 26_249, build_us: 1_070 },
+      { name: "cloud AI, a week of work", messages: 600, system_chars: 11_368, transcript_chars: 31_662, full_chars: 100_822, build_us: 6_400 },
     ],
     guards: [{ name: "masks an API key", held: true }, { name: "masks a private key", held: true }, { name: "holds deleting a folder", held: true }, { name: "holds a downloaded script", held: true }],
   },
-  worse: [], history: [[Date.now() - 90_000_000, "demo", 171_000], [Date.now() - 3_600_000, "demo", 163_500]],
+  worse: [], history: [[Date.now() - 90_000_000, "demo", 74_900], [Date.now() - 3_600_000, "demo", 72_231]],
 };
 export const benchmark = command<object, Benchmark>("prompt_bench_view", () => demoBenchmark);
 export const runBenchmark = command<object, Benchmark>("prompt_bench_run", () => demoBenchmark);

@@ -108,7 +108,7 @@ async fn offline_only_never_asks_a_cloud_ai_even_when_it_is_named() {
     set_preset(engine, &conv, Some(Preset::OfflineOnly)).unwrap();
     for text in ["Hello", "@claude hello"] {
         let sent = engine.send(&conv, text, vec!["claude".into()], 1).unwrap();
-        assert_eq!(sent.to, [id.clone()], "{text}");
+        assert_eq!(sent.to, std::slice::from_ref(&id), "{text}");
         bench.idle(&conv).await;
     }
     let texts = bench.texts(&conv);
@@ -136,7 +136,7 @@ async fn a_local_draft_is_checked_by_one_cloud_ai() {
     let conv = engine.store.create("Draft").unwrap().id;
     set_preset(engine, &conv, Some(Preset::DraftAudit)).unwrap();
     let sent = engine.send(&conv, "What is two and three?", vec!["claude".into(), "gpt".into()], 1).unwrap();
-    assert_eq!(sent.to, [id.clone()], "the draft comes from this computer");
+    assert_eq!(sent.to, std::slice::from_ref(&id), "the draft comes from this computer");
     let round = to_the_end(&bench, &conv).await;
     assert_eq!((round.agreed, round.auditor.as_deref()), (Some(false), Some("claude")));
     bench.idle(&conv).await;
@@ -201,9 +201,12 @@ async fn used_up() -> String {
 async fn real_models_take_over_and_check() {
     let Ok(servers) = std::env::var("CONSILIUM_EVAL") else { return };
     let url = |id: &str| servers.split(',').filter_map(|entry| entry.split_once('=')).find(|(name, _)| *name == id).unwrap().1.to_string();
+    const KEY: &str = "CONSILIUM_TEST_HANDOFF_KEY";
+    std::env::set_var(KEY, "test");
     let member = |id: &str, base_url: String, local: bool| {
+        let made = crate::customai::CustomAi { id: id.into(), name: id.into(), base_url, model: "test-model".into(), local, host: None, launcher: None };
         crate::localpower::test_power(id, true);
-        crate::customai::test_member(crate::customai::CustomAi { id: id.into(), name: id.into(), base_url, model: "test-model".into(), local, host: None, launcher: None }).id.to_string()
+        if local { crate::customai::test_member(made).id.to_string() } else { crate::customai::test_cloud_member(made, KEY).id.to_string() }
     };
     let (near, tired, checker) = (member("nearby", url("large"), true), member("tiredcloud", used_up().await, false), member("checkercloud", url("large"), false));
     let settle = async |bench: &Bench, conv: &str| {
