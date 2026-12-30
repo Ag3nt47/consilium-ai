@@ -962,7 +962,7 @@ fn signal_conversation<T>(convs: &[T], id: impl Fn(&T) -> &str) -> Option<&T> {
 
 /// The immediate receipt uses the current council switches, local power and PeerLink state, and
 /// the last recorded plan usage. It does not start an AI or wait on a provider.
-fn status_receipt(engine: &Arc<Engine>) -> String {
+pub(crate) fn status_receipt(engine: &Arc<Engine>) -> String {
     let convs = engine.store.list();
     let conversation = signal_conversation(&convs, |c| c.id.as_str());
     let board = conversation.map(|c| crate::tasks::load(engine.store.dir(), &c.id)).unwrap_or_default();

@@ -63,6 +63,7 @@ pub const HOOKS: &[Hook] = &[
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault
+    Hook { switch: Some(crate::api_clients::CALLS), run: crate::api_clients::after_answer },
     Hook { switch: Some(crate::vault::release::SWITCH), run: crate::vault::release::after_answer },
     // lane: ui-browser-spatial
     // lane: security-compliance

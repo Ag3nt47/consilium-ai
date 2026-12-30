@@ -160,6 +160,16 @@ pub const EXTRA: &[ExtraGuide] = &[
     // lane: mesh-storage
     // lane: bridges-vault
     ExtraGuide {
+        switch: Some(crate::api_clients::CALLS),
+        name: "api",
+        offers: "one call to an API the human set up",
+        words: &["api", "endpoint"],
+        phrases: &["api client"],
+        marks: &["```api-call"],
+        offered: |_| true,
+        text: crate::api_clients::guide,
+    },
+    ExtraGuide {
         switch: Some(crate::vault::release::SWITCH),
         name: "secrets",
         offers: "running one command with a password or key of the human's that you never see",

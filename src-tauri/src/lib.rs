@@ -204,6 +204,11 @@ mod turn_hooks;
 // lane: retrieval-proofs
 // lane: mesh-storage
 // lane: bridges-vault
+mod api_clients;
+mod gateway;
+#[cfg(test)]
+mod fake_web;
+mod messenger;
 mod vault;
 mod window_engine;
 // lane: ui-browser-spatial
@@ -4348,6 +4353,12 @@ pub fn run() {
             // lane: retrieval-proofs
             // lane: mesh-storage
             // lane: bridges-vault
+            api_clients::api_clients_view,
+            api_clients::api_clients_step,
+            gateway::gateway_view,
+            gateway::gateway_step,
+            messenger::messenger_view,
+            messenger::messenger_step,
             vault::vault_view,
             vault::vault_step,
             // lane: ui-browser-spatial

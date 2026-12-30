@@ -1,0 +1,218 @@
+{
+ "left_out": [
+  "GET /broken/{id}: the parameters in its path are not the ones it describes.",
+  "POST /photos: it needs a body that is not JSON."
+ ],
+ "operations": [
+  {
+   "about": "Lists the pets",
+   "answer": {
+    "is": "list",
+    "of": {
+     "is": "named",
+     "name": "Pet"
+    }
+   },
+   "body": null,
+   "id": "listPets",
+   "method": "GET",
+   "params": [
+    {
+     "about": "",
+     "kind": {
+      "is": "text"
+     },
+     "name": "X-Trace",
+     "place": "header",
+     "required": false
+    },
+    {
+     "about": "",
+     "kind": {
+      "is": "integer"
+     },
+     "name": "limit",
+     "place": "query",
+     "required": false
+    },
+    {
+     "about": "",
+     "kind": {
+      "is": "list",
+      "of": {
+       "is": "text"
+      }
+     },
+     "name": "tag",
+     "place": "query",
+     "required": false
+    }
+   ],
+   "path": "/pets"
+  },
+  {
+   "about": "",
+   "answer": {
+    "is": "named",
+    "name": "Pet"
+   },
+   "body": {
+    "kind": {
+     "is": "named",
+     "name": "NewPet"
+    },
+    "required": true
+   },
+   "id": "listPets_2",
+   "method": "POST",
+   "params": [
+    {
+     "about": "",
+     "kind": {
+      "is": "text"
+     },
+     "name": "X-Trace",
+     "place": "header",
+     "required": false
+    }
+   ],
+   "path": "/pets"
+  },
+  {
+   "about": "",
+   "answer": {
+    "is": "named",
+    "name": "Pet"
+   },
+   "body": null,
+   "id": "get_pets_pet_id",
+   "method": "GET",
+   "params": [
+    {
+     "about": "Which pet",
+     "kind": {
+      "is": "text"
+     },
+     "name": "pet-id",
+     "place": "path",
+     "required": true
+    }
+   ],
+   "path": "/pets/{pet-id}"
+  },
+  {
+   "about": "",
+   "answer": null,
+   "body": null,
+   "id": "class",
+   "method": "DELETE",
+   "params": [
+    {
+     "about": "Which pet",
+     "kind": {
+      "is": "text"
+     },
+     "name": "pet-id",
+     "place": "path",
+     "required": true
+    }
+   ],
+   "path": "/pets/{pet-id}"
+  }
+ ],
+ "servers": [
+  "https://pets.example.org/v1"
+ ],
+ "sign": {
+  "is": "header",
+  "name": "X-Api-Key"
+ },
+ "title": "Pets */ for tests",
+ "types": {
+  "Kind": {
+   "is": "choice",
+   "of": [
+    "cat",
+    "dog\"; stop()"
+   ]
+  },
+  "NewPet": {
+   "fields": [
+    {
+     "about": "",
+     "kind": {
+      "is": "either",
+      "of": [
+       {
+        "is": "integer"
+       },
+       {
+        "is": "null"
+       }
+      ]
+     },
+     "name": "born",
+     "required": false
+    },
+    {
+     "about": "",
+     "kind": {
+      "is": "named",
+      "name": "Kind"
+     },
+     "name": "kind",
+     "required": true
+    },
+    {
+     "about": "Its name */ stop()",
+     "kind": {
+      "is": "text"
+     },
+     "name": "name",
+     "required": true
+    }
+   ],
+   "is": "object",
+   "more": null
+  },
+  "Notes": {
+   "fields": [],
+   "is": "object",
+   "more": {
+    "is": "text"
+   }
+  },
+  "Pet": {
+   "is": "all",
+   "of": [
+    {
+     "is": "named",
+     "name": "NewPet"
+    },
+    {
+     "fields": [
+      {
+       "about": "",
+       "kind": {
+        "is": "text"
+       },
+       "name": "id",
+       "required": true
+      },
+      {
+       "about": "",
+       "kind": {
+        "is": "named",
+        "name": "Pet"
+       },
+       "name": "parent",
+       "required": false
+      }
+     ],
+     "is": "object",
+     "more": null
+    }
+   ]
+  }
+ }
+}

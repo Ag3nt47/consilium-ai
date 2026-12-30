@@ -419,6 +419,12 @@ pub async fn open_early(engine: std::sync::Arc<crate::engine::Engine>) {
     let _ = tokio::task::spawn_blocking(move || ready(&engine.data)).await;
 }
 
+/// An open, empty vault for the tests of what keeps something in it.
+#[cfg(test)]
+pub(crate) fn for_tests(data: &Path) {
+    act(data, Step::Create { passphrase: None }).unwrap();
+}
+
 #[cfg(test)]
 #[path = "../vault_tests.rs"]
 mod tests;
