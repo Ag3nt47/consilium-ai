@@ -48,6 +48,9 @@ mod probe_status;
 #[path = "link_compute_routes.rs"]
 mod compute_routes;
 
+#[path = "link_hybrid.rs"]
+pub(crate) mod hybrid;
+
 #[cfg(windows)]
 #[path = "link_wired_failback.rs"]
 mod wired_failback;
@@ -606,6 +609,8 @@ pub struct PeerView {
     pub name: String,
     pub connected: bool,
     pub supports_lan_notes: bool,
+    /// Whether the current session has the post-quantum layer (see `hybrid`).
+    pub hybrid: bool,
     pub route: Option<String>,
     pub local_interface: Option<String>,
     pub route_evidence: Option<RouteEvidence>,
@@ -732,6 +737,8 @@ enum Wire {
     PairStart { node_id: String, name: String, port: u16, spake: String },
     PairConfirm { mac: String },
     Sealed { from: String, n: String, c: String },
+    /// Only in a session that agreed on it (see `hybrid`).
+    Hybrid { c: String },
 }
 
 #[derive(Clone, Copy)]
@@ -782,6 +789,8 @@ struct PeerState {
     outbox: VecDeque<PeerPacket>,
     supports_lan_notes: bool,
     supports_voice_frames: bool,
+    /// Whether the current session has the post-quantum layer.
+    hybrid: bool,
     cleanup_clock: Option<CleanupClock>,
     /// From the peer's latest heartbeat: Signal is running there, and when it was last used.
     signal_on: bool,
@@ -1776,6 +1785,7 @@ impl Link {
                         name: p.name.clone(),
                         connected: s.is_some_and(|s| s.tx.is_some()),
                         supports_lan_notes: s.is_some_and(|s| s.tx.is_some() && s.supports_lan_notes),
+                        hybrid: s.is_some_and(|s| s.tx.is_some() && s.hybrid),
                         route: s.and_then(|s| s.tx.as_ref().and(s.route.clone())),
                         local_interface: s.filter(|s| s.tx.is_some()).and_then(|s| s.local_interface.clone()),
                         route_evidence: s.filter(|s| s.tx.is_some()).and_then(|s| s.route_evidence.clone()),
@@ -2921,10 +2931,13 @@ impl Link {
                 self.learn_addrs(&peer, h, from, false);
                 let (me, _) = self.me();
                 let mine = random_hex(16);
-                let reply = self.hello(&me, &key, &their_nonce, &mine)?;
+                let (answer, layer) = h.get("hybrid").filter(|_| self.hybrid_on()).and_then(|offer| hybrid::accept(Some(offer), &hybrid::Context {
+                    pair: &key, dialler: &peer.node_id, acceptor: &me, nonces: [&nonce, &their_nonce],
+                })).unzip();
+                let reply = self.hello(&me, &key, &their_nonce, &mine, answer)?;
                 let line = seal(&me, &key, &reply)?;
                 w.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
-                self.session(peer, key, r, w, route, evidence, None, token, None).await;
+                self.session(peer, (key, layer), r, w, route, evidence, None, token, None).await;
                 Ok(())
             }
             _ => Err("unexpected first frame".into()),
@@ -3050,14 +3063,16 @@ impl Link {
         Ok(Peer { key: hex(&link_key(&shared, &my_id, &their_id)), node_id: their_id, name: clean_name(&name), addrs: vec![] })
     }
 
-    fn hello(&self, me: &str, key: &[u8], challenge: &str, nonce: &str) -> Result<PeerPacket, String> {
+    fn hello(&self, me: &str, key: &[u8], challenge: &str, nonce: &str, hybrid: Option<Value>) -> Result<PeerPacket, String> {
         let (_, name) = self.me();
+        let mut hello = json!({ "challenge": challenge, "nonce": nonce, "name": name, "addrs": self.local_addrs(true) });
+        if let Some(hybrid) = hybrid { hello["hybrid"] = hybrid; }
         PeerPacket::signed(
             me,
             now_ms(),
             PacketKind::Heartbeat,
             self.0.seq.fetch_add(1, Ordering::SeqCst),
-            json!({ "hello": { "challenge": challenge, "nonce": nonce, "name": name, "addrs": self.local_addrs(true) } }),
+            json!({ "hello": hello }),
             key,
         )
     }
@@ -3424,10 +3439,10 @@ impl Link {
                 reply = self.authenticate_route(&peer, &key, &mut r, &mut w) => reply,
             };
             match reply {
-                Ok(reply) => {
+                Ok((reply, layer)) => {
                     self.learn_addrs(&peer, &reply, route.parse().ok(), true);
                     let admission = pending.map(|(generation, _pending)| SessionAdmission::Reconnect { generation, _pending });
-                    self.session(peer, key, r, w, route, evidence, Some(rtt), token, admission).await;
+                    self.session(peer, (key, layer), r, w, route, evidence, Some(rtt), token, admission).await;
                     return Ok(());
                 }
                 Err(error) => {
@@ -3492,14 +3507,15 @@ impl Link {
         key: &[u8],
         r: &mut BufReader<LinkReadHalf>,
         w: &mut LinkWriteHalf,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Option<hybrid::Layer>), String> {
         let (me, _) = self.me();
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let Wire::Challenge { nonce } = read_wire(r).await? else {
                 return Err("expected challenge".to_string());
             };
             let mine = random_hex(16);
-            let hello = self.hello(&me, key, &nonce, &mine)?;
+            let offer = self.hybrid_on().then(hybrid::Offer::new).transpose()?;
+            let hello = self.hello(&me, key, &nonce, &mine, offer.as_ref().map(hybrid::Offer::field))?;
             w.write_all(format!("{}\n", seal(&me, key, &hello)?).as_bytes()).await.map_err(|e| e.to_string())?;
             let Wire::Sealed { from, n, c } = read_wire(r).await? else {
                 return Err("expected hello".to_string());
@@ -3513,7 +3529,14 @@ impl Link {
             if h.get("challenge").and_then(Value::as_str) != Some(mine.as_str()) {
                 return Err("stale hello".to_string());
             }
-            Ok(h)
+            // An older version, or one where it is switched off, answers without the field.
+            let layer = match (offer, h.get("hybrid")) {
+                (Some(offer), Some(answer)) => Some(offer.finish(answer, &hybrid::Context {
+                    pair: key, dialler: &me, acceptor: &peer.node_id, nonces: [&nonce, &mine],
+                })?),
+                _ => None,
+            };
+            Ok((h, layer))
         })
         .await
         .map_err(|_| "handshake timed out".to_string())?
@@ -3523,7 +3546,7 @@ impl Link {
     async fn session(
         &self,
         peer: Peer,
-        key: Vec<u8>,
+        keys: impl Into<hybrid::SessionKeys>,
         mut r: BufReader<LinkReadHalf>,
         mut w: LinkWriteHalf,
         route: String,
@@ -3532,6 +3555,8 @@ impl Link {
         token: CancellationToken,
         admission: Option<SessionAdmission>,
     ) {
+        let hybrid::SessionKeys { pair: key, layer } = keys.into();
+        let (mut wrap, mut unwrap) = layer.map(|layer| (layer.send, layer.receive)).unzip();
         let (me, _) = self.me();
         let local_addr = evidence.local_addr();
         let local_interface = evidence.local_interface();
@@ -3573,6 +3598,7 @@ impl Link {
             s.packets_in = 0;
             s.supports_lan_notes = false;
             s.supports_voice_frames = false;
+            s.hybrid = wrap.is_some();
             s.cleanup_clock = None;
             s.work_activities.clear();
             s.work_reported = None; s.busy_report = None;
@@ -3599,6 +3625,7 @@ impl Link {
                 let frame = if let Some(progress) = &reader_progress {
                     read_native_wire(&mut r, progress).await
                 } else { read_wire(&mut r).await };
+                let frame = match &mut unwrap { Some(half) => frame.and_then(|frame| half.unwrap(frame)), None => frame };
                 let stop = frame.is_err();
                 if in_tx.send(frame).await.is_err() || stop {
                     return;
@@ -3616,6 +3643,8 @@ impl Link {
                     line = rx.recv() => line,
                 };
                 let Some(line) = line else { break };
+                // Wrapped as it is written, because the frames of the layer are numbered.
+                let Ok(line) = (match &mut wrap { Some(half) => half.wrap(&line), None => Ok(line) }) else { break };
                 if !write_session_frame(&mut w, line, &token, SESSION_WRITE_IDLE).await {
                     break;
                 }
@@ -5337,7 +5366,7 @@ mod tests {
         assert_eq!(winners, vec!["b"]);
     }
 
-    fn free_port() -> u16 {
+    pub(super) fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
@@ -5703,7 +5732,7 @@ mod tests {
         (Link::open(&dir.join(name), free_port(), handler).unwrap(), got)
     }
 
-    async fn wait_for(mut f: impl FnMut() -> bool) -> bool {
+    pub(super) async fn wait_for(mut f: impl FnMut() -> bool) -> bool {
         for _ in 0..200 {
             if f() {
                 return true;

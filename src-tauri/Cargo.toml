@@ -37,6 +37,9 @@ base64 = "0.22"
 ring = "0.17"
 spake2 = "0.4"
 chacha20poly1305 = "0.11"
+# ML-KEM-768 for the post-quantum layer of the link (src/link_hybrid.rs). Formally verified code in
+# Rust alone; pinned, because a change of it is to be read first.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768", "std"] }
 if-addrs = "0.15"
 socket2 = "0.6"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }

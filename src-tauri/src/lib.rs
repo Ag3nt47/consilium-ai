@@ -206,6 +206,14 @@ mod turn_hooks;
 // lane: bridges-vault
 // lane: ui-browser-spatial
 // lane: security-compliance
+mod defence_drills;
+mod evidence_components;
+mod evidence_pack;
+mod repair_loop;
+mod change_review;
+mod one_answer;
+mod project_rules;
+mod review_readers;
 // lane: self-improvement
 
 use config::Access;
@@ -4348,6 +4356,27 @@ pub fn run() {
             // lane: bridges-vault
             // lane: ui-browser-spatial
             // lane: security-compliance
+            defence_drills::defence_drills_view,
+            defence_drills::defence_drills_play,
+            evidence_pack::evidence_pack_view,
+            evidence_pack::evidence_pack_make,
+            evidence_pack::evidence_pack_check,
+            evidence_pack::evidence_pack_copy,
+            evidence_pack::evidence_pack_remove,
+            link::hybrid::link_hybrid_view,
+            repair_loop::repair_loop_view,
+            repair_loop::repair_loop_ask,
+            repair_loop::repair_loop_stop,
+            repair_loop::repair_loop_patch,
+            repair_loop::repair_loop_merge,
+            repair_loop::repair_loop_forget,
+            change_review::change_review_view,
+            change_review::change_review_now,
+            change_review::change_review_rule,
+            change_review::change_review_own_rules,
+            change_review::change_review_clear,
+            review_readers::review_readers_begin,
+            review_readers::review_readers_stop,
             // lane: self-improvement
             ollama_down_diagnose
         ])

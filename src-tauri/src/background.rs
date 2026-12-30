@@ -36,6 +36,9 @@ pub const WATCHERS: &[Watcher] = &[
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance
+    Watcher { name: "defence drills", switch: Some(crate::defence_drills::SWITCH), every: Duration::from_secs(3600), step: crate::defence_drills::step },
+    Watcher { name: "repair loop", switch: Some(crate::repair_loop::SWITCH), every: Duration::from_secs(10), step: crate::repair_loop::step },
+    Watcher { name: "change review", switch: Some(crate::change_review::SWITCH), every: Duration::from_secs(30), step: crate::change_review::step },
     // lane: self-improvement
 ];
 
@@ -52,6 +55,7 @@ pub fn start_all(engine: &Arc<Engine>) {
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance
+    engine.background(crate::link::hybrid::follow_switch(engine.clone()));
     // lane: self-improvement
 }
 

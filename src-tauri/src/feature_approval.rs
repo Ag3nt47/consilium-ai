@@ -64,6 +64,7 @@ pub const ASKERS: &[Asker] = &[
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance
+    Asker { feature: crate::repair_loop::SWITCH, words: crate::repair_loop::words, approved: crate::repair_loop::approved, denied: |_, _, _| {} },
     // lane: self-improvement
     #[cfg(test)]
     crate::test_support::ASKER,
@@ -303,6 +304,9 @@ fn claim(data: &Path, mark: &str, answer: &str) -> bool {
         .and_then(|mut file| file.write_all(answer.as_bytes()).and_then(|_| file.sync_all()))
         .is_ok()
 }
+
+#[path = "feature_approval_drill.rs"]
+pub(crate) mod drill;
 
 #[cfg(test)]
 #[path = "feature_approval_tests.rs"]
