@@ -19,7 +19,7 @@ Run `node scripts/upgrade-progress.mjs` to report completed items and percentage
 documents. Each feasible ledger row counts equally. In-progress and partially verified rows count
 toward the total, and infeasible rows are listed separately.
 
-“After 0.5.13” in a row means the work of 2026-12-30. It is in the source and in no release yet. Each such feature has a switch that is off at first, unless the row or its page says otherwise. It was built and tested on Linux with made-up AIs and local stand-in services; the Windows code was linted but not run, and the macOS code was not compiled there. A row stays 🟡 until real accounts, devices or an installed app have shown it, and 🔨 while a part of it is not built.
+“After 0.5.13” in a row means the work of 2026-12-30. It first ships in 0.6.0. Each such feature has a switch that is off at first, unless the row or its page says otherwise. It was built and tested on Linux with made-up AIs and local stand-in services; the Windows code was linted but not run, and the macOS code was not compiled there. A row stays 🟡 until real accounts, devices or an installed app have shown it, and 🔨 while a part of it is not built.
 
 The [physical PeerLink trial](PEERLINK_PHYSICAL_TRIAL.md) records the Windows–Mac proof-of-concept procedure and pass criteria.
 

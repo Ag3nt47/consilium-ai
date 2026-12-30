@@ -2,7 +2,7 @@
 
 Status: the first part is built, as the [night shift](NIGHT_SHIFT.md) in 0.5.0. It works through a project's own list, does each job apart, checks and reviews it, learns from failures and goes on after a restart. The owner sets it up for a clone of Consilium like for any other project.
 
-Built since then ([self-maintenance](SELF_MAINTENANCE.md)). It is in the source and in no release yet. The features have switches that are off at first; the checkpoint belongs to every night-shift job.
+Built since then ([self-maintenance](SELF_MAINTENANCE.md)). It first ships in 0.6.0. The features have switches that are off at first; the checkpoint belongs to every night-shift job.
 
 - A shift begins by itself when the council is idle. When the person writes, or an update is ready, it finishes its job and begins no other. The shifts of one day share the tokens of one night.
 - A durable checkpoint, read from Git and from the commands that ran, carries a job to a local AI when the cloud allowance is empty, and back. Tested with made-up AIs through an empty allowance, a restart and the way back.

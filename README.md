@@ -104,9 +104,9 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
 
-### In the source, not released yet
+### New in 0.6.0
 
-You get these by [building from source](#build-from-source). Most have a switch, off until you turn it on. The **Control Room**, opened from the sidebar, shows every one with its state. A switch that lets the AIs see or do more asks a second time. The full list is in [CHANGELOG.md](CHANGELOG.md).
+Most of these have a switch, off until you turn it on. The **Control Room**, opened from the sidebar, shows every one with its state. A switch that lets the AIs see or do more asks a second time. The full list is in [CHANGELOG.md](CHANGELOG.md).
 
 - **Safety.** A [judge](docs/COMMAND_GUARD.md) reads commands before they run, and command boxes can run [behind a wall](docs/ISOLATION.md). There are [freeze controls and a live terminal](docs/FREEZE_AND_TERMINAL.md), a [loop breaker](docs/LOOP_BREAKER.md), a [secrets vault](docs/SECRETS_VAULT.md), [change reviews](docs/CHANGE_REVIEW.md) and signed [evidence packs](docs/EVIDENCE_PACK.md).
 - **Cost and choice.** [Routing by results, spending limits, offline-only chats and votes](docs/ROUTING.md), and an [evaluation suite](docs/EVALUATION.md).
@@ -368,12 +368,12 @@ Changing from one connection to another when a cable is pulled has only been tes
 | Memory Inspector, Agent Roster, voice packs | In the app | Voice packs install outside the repository |
 | Offline fine-tuning from approved traces | Partly | Collector, trainer, evaluation gate and rollback exist; real-model training needs hardware validation. See [local AI training](docs/local-ai-training/README.md) |
 | MCP servers for local and chat-API AIs | Built | Tested with a scripted server and two reference servers, not with a real model writing a call |
-| Speculative decoding for llama.cpp | In the source, not released | No speed-up shown on the test computer; Ollama and LM Studio models cannot be set |
+| Speculative decoding for llama.cpp | New in 0.6.0, off at first | No speed-up shown on the test computer; Ollama and LM Studio models cannot be set |
 | Language-server feedback | Not built | |
 
 ### What is next
 
-- **Verify with real accounts and devices.** Most of what is new in the source has run only with made-up AIs on Linux: the phone bridges, the gateway's tunnels, the vault on Windows and macOS, and work shared between two computers.
+- **Verify with real accounts and devices.** Most of what is new in 0.6.0 has run only with made-up AIs on Linux: the phone bridges, the gateway's tunnels, the vault on Windows and macOS, and work shared between two computers.
 - **Verify on real hardware.** Re-check the local-AI fixes on an installed build and with larger Qwen and Llama models, run `sandbox-run` in a real container, and measure Intel Arc and AMD-on-Windows cards in the model scout.
 - **Build.** Let AIs see and act inside a web page in the Project Workspace. Run the page check from the app's own check run. Ask Ollama for a context window per request. Add a check-up button for the human in a local AI's council box. Leave off-screen cards undrawn on macOS and Linux.
 - **Fix.** With a card pinned or the workspace open, the buttons of a command box or a material card are squeezed in the narrow chat column. A Node project's check run has no clean baseline; list the checks that count in `.consilium/checks.txt`.
