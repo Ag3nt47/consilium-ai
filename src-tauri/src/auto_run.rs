@@ -4,8 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const FILE: &str = "auto-run.json";
 static WRITE: Mutex<()> = Mutex::new(());
@@ -71,6 +72,39 @@ pub fn status(dir: &Path, conversation: &str, workspace: Option<&Path>) -> Statu
 pub fn project_is_granted(store: &crate::store::Store, conversation: &str, workspace: &str) -> bool {
     store.saved_workspace(conversation).is_ok_and(|selected| selected.as_deref() == Some(workspace))
         && status(store.dir(), conversation, Some(Path::new(workspace))).full_capacity
+}
+
+pub(crate) struct TurnGrant {
+    pub store: Arc<crate::store::Store>,
+    pub conversation: String,
+    pub workspace: String,
+}
+
+tokio::task_local! {
+    static TURN_GRANT: TurnGrant;
+}
+
+pub(crate) async fn with_turn_grant<T>(grant: Option<TurnGrant>, turn: impl Future<Output = T>) -> T {
+    match grant {
+        Some(grant) => TURN_GRANT.scope(grant, turn).await,
+        None => turn.await,
+    }
+}
+
+pub(crate) fn uses_turn_grant(access: crate::config::Access) -> bool {
+    access == crate::config::Access::Unrestricted && TURN_GRANT.try_with(|_| ()).is_ok()
+}
+
+/// Provider retries and follow-ups may start after the initial access decision and async setup.
+pub(crate) fn check_cli_launch(access: crate::config::Access) -> Result<(), String> {
+    if access != crate::config::Access::Unrestricted { return Ok(()); }
+    TURN_GRANT.try_with(|grant| {
+        if project_is_granted(&grant.store, &grant.conversation, &grant.workspace) {
+            Ok(())
+        } else {
+            Err("Full capacity for this chat was revoked before the AI could start. Send your message again to use the current access settings.".into())
+        }
+    }).unwrap_or(Ok(()))
 }
 
 /// Turns auto-run on or off in `conversation` only. Returns whether it is now on.

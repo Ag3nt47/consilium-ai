@@ -6914,13 +6914,13 @@ export default function App() {
             <div className="autorun-dialog">
               <h3>{chatAutoRun ? "Auto-run and auto-approve settings" : "Turn on Auto-run and auto-approve?"}</h3>
               <p>
-                Eligible cloud command boxes can run automatically, including commands that delete files or rewrite Git history.
+                In chats this computer owns, eligible cloud command boxes can run automatically, including commands that delete files or rewrite Git history.
                 Software installs outside the project and administrator actions wait for review.
                 For active local AIs, risky commands, Git pushes and branch switches also wait for review.
               </p>
               <p>
-                With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
-                after the AI turn. This setting applies only to this chat on this computer.
+                With auto-continue enabled, the computer that owns the chat can approve ordinary requests after the AI turn.
+                Command boxes from linked AIs require native review on their originating computer.
               </p>
               {autoRunProject && (
                 <label className="toggle">

@@ -1569,8 +1569,9 @@ async fn run_at_with_usage(
     }
     crate::provider_session::apply(kind, &mut plan);
     // Antigravity in a real project folder: the next process starts as soon as this one is done
-    // (see `take_spare`). Not for Chat, whose folder is this run's own temporary one.
-    let warm_args = (kind == Kind::Antigravity && access != Access::Chat && !crate::isolation::turns_on()).then(|| plan.args.clone());
+    // (see `take_spare`). A per-chat grant applies only to an admitted turn.
+    let warm_args = (kind == Kind::Antigravity && access != Access::Chat
+        && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access)).then(|| plan.args.clone());
     let result = async {
         if kind == Kind::ClaudeCode {
             let mut options = std::fs::OpenOptions::new();
@@ -1684,7 +1685,9 @@ async fn execute(
     if kind == Kind::ClaudeCode && plan.input.is_empty() {
         return Err(format!("{} received an empty prompt", tool_name(kind)));
     }
-    let spare = if kind == Kind::Antigravity && !crate::isolation::turns_on() { take_spare(path, dir, &plan.args) } else { None };
+    let spare = if kind == Kind::Antigravity && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access) {
+        take_spare(path, dir, &plan.args)
+    } else { None };
     let mut guard = crate::command_guard::Armed::new(kind, access, path, dir, reply_file);
     let mut child = match spare {
         Some(c) => c,
@@ -1693,6 +1696,7 @@ async fn execute(
             cmd.current_dir(dir).stdin(Stdio::piped()).args(&plan.args);
             if let Some(guard) = &guard { guard.arm(&mut cmd); }
             let mut cmd = crate::isolation::around_turn(cmd, access, dir).await?;
+            crate::auto_run::check_cli_launch(access)?;
             cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", path.display()))?
         }
     };
@@ -6370,6 +6374,36 @@ printf '{"type":"turn.completed"}\n'"#;
         let p = fake(script);
         assert!(run(p.clone(), vec!["synthetic grant".into()]).await.is_err());
         assert_eq!(launches(&p), 1);
+    }
+
+    #[tokio::test]
+    async fn revoked_full_capacity_grant_prevents_a_cli_retry() {
+        let path = fake(r#"project="$(dirname "$0")"
+printf 'launch\n' >> "$project/count"
+cat >/dev/null
+printf '[]' > "$project/chats/revoked.json"
+mv "$project/chats/revoked.json" "$project/chats/auto-run.json"
+printf '{"type":"thread.started"}\n{"type":"turn.started"}\n'
+echo 'ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Tls' >&2
+exit 1"#);
+        let project = path.parent().unwrap().canonicalize().unwrap();
+        let store = Arc::new(crate::store::Store::new(project.join("chats")).unwrap());
+        let conversation = store.create("Test project").unwrap().id;
+        store.set_workspace(&conversation, project.to_str()).unwrap();
+        let workspace = store.saved_workspace(&conversation).unwrap().unwrap();
+        crate::auto_run::set_with_project(store.dir(), &conversation, true, Some(project.clone())).unwrap();
+        let grant = crate::auto_run::TurnGrant { store, conversation, workspace };
+        let files = crate::attach::Files::default();
+        let cancel = CancellationToken::new();
+
+        let error = crate::auto_run::with_turn_grant(Some(grant), run_observed_at(
+            &path, Kind::Codex, Access::Unrestricted, Some(&project), "system", "prompt",
+            &files, &cancel, None, Vec::new(), None,
+        )).await.expect_err("a revoked grant must prevent a retry");
+
+        assert!(error.contains("Full capacity for this chat was revoked"), "{error}");
+        assert_eq!(std::fs::read_to_string(project.join("count")).unwrap(), "launch\n");
+        let _ = std::fs::remove_dir_all(project);
     }
 
     #[tokio::test]

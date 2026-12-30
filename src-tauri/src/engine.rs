@@ -4027,7 +4027,8 @@ impl council::Host for RealHost {
         let temporary = folder.as_ref().is_some_and(|(_, automatic)| *automatic);
         let workspace = folder.map(|(path, _)| path.display().to_string());
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
-        let chat_grant = !reviewing && !temporary && !self.harness_turn
+        let local_process = !agents::is_api(agents::effective_kind(agent));
+        let chat_grant = local_process && !reviewing && !temporary && !self.harness_turn
             && configured_access != Access::Unrestricted
             && workspace.as_deref().is_some_and(|path| crate::auto_run::project_is_granted(&self.store, conv, path))
             && !crate::night_shift::is_job(&self.data, conv);
@@ -4296,8 +4297,8 @@ checking what it would remove (list the folder first), so everything else still 
         }
         let mut ws_path = workspace.as_ref().map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
-        // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
-        // folder rather than running unrestricted where isolation was asked for.
+        // A chat grant requires its isolated copy when isolation is enabled. Account-wide
+        // Full capacity retains its existing fallback to Edit in the original folder.
         let mut access = access;
         // A night-shift job already has a copy of its own, and its work has to end up in that one.
         if access == Access::Unrestricted && settings.isolate_agents && !crate::night_shift::is_job(&self.data, conv) {
@@ -4309,6 +4310,9 @@ checking what it would remove (list the folder first), so everything else still 
                         ws_path = Some(iso.dir);
                     }
                     Ok(None) => {}
+                    Err(e) if chat_grant => return Box::pin(async move {
+                        Err(format!("Couldn't prepare an isolated copy for this chat's Full capacity: {e}"))
+                    }),
                     Err(e) => {
                         access = Access::Edit;
                         system.push_str(&format!(
@@ -4330,7 +4334,6 @@ checking what it would remove (list the folder first), so everything else still 
         let ui = self.ui.clone();
         let conversation = self.conversation.clone();
         let id = agent.id.to_string();
-        let local_process = !agents::is_api(agents::effective_kind(agent));
         let agent_slot_dir = self.agent_slot_dir.clone();
         let agent_slot_limit = self.agent_slot_limit;
         let started_at = store::now_ms();
@@ -4368,7 +4371,13 @@ checking what it would remove (list the folder first), so everything else still 
         let title = self.store.meta(conv).ok().map(|m| m.title).unwrap_or_default();
         let label = if title.trim().is_empty() { agent.name.to_string() } else { format!("{} in {}", agent.name, title.trim()) };
         let events = Arc::new(events);
-        Box::pin(async move {
+        let grant = workspace.filter(|_| chat_grant)
+            .map(|workspace| crate::auto_run::TurnGrant {
+                store: self.store.clone(),
+                conversation: conversation.clone(),
+                workspace,
+            });
+        Box::pin(crate::auto_run::with_turn_grant(grant, async move {
             // Linked computers see this answer in progress until it ends, however it ends.
             let _working = crate::link::working(&label);
             let (workload, task_note) = workload_host.wait_for_work(agent, &events, &cancel).await?;
@@ -4484,20 +4493,7 @@ checking what it would remove (list the folder first), so everything else still 
             let mut chosen_model = workload_host.config.model(agent.id);
             let mut retry_context = transcript.clone();
             let mut attempts = 0;
-            // Access is planned before the turn waits for workload and process slots. Recheck it
-            // before launching any CLI that would use the grant, including model retries.
-            let check_chat_grant = || {
-                if local_process && access == Access::Unrestricted && chat_grant
-                    && !workspace.as_deref().is_some_and(|path| crate::auto_run::project_is_granted(
-                        &workload_host.store, &workload_host.conversation, path,
-                    ))
-                {
-                    return Err("Full capacity for this chat was revoked before the AI could start. Send your message again to use the current access settings.".to_string());
-                }
-                Ok(())
-            };
             let reply = loop {
-                if let Err(error) = check_chat_grant() { break Err(error); }
                 let result = work_log.ask(system_chars + retry_context.chars().count(), crate::draft::shown(draft.clone(), agents::run_with_files_observed(
                     agent,
                     access,
@@ -4574,22 +4570,19 @@ checking what it would remove (list the folder first), so everything else still 
                             "{transcript}{found}\n\n[Consilium] {given}{}Write your whole message for the human now.",
                             if said.is_empty() { String::new() } else { format!("Nobody has seen the rest of what you wrote, which was:\n{said}\n\n") },
                         );
-                        let second = match check_chat_grant() {
-                            Err(error) => Err(error),
-                            Ok(()) => crate::draft::shown(draft.clone(), agents::run_with_files_observed(
-                                agent,
-                                access,
-                                ws_path.as_deref(),
-                                &system,
-                                &again,
-                                &files,
-                                &cancel,
-                                Some(activity.clone()),
-                                elevated_commands.clone(),
-                                chosen_model.as_deref(),
-                                local_window,
-                            )).await,
-                        };
+                        let second = crate::draft::shown(draft.clone(), agents::run_with_files_observed(
+                            agent,
+                            access,
+                            ws_path.as_deref(),
+                            &system,
+                            &again,
+                            &files,
+                            &cancel,
+                            Some(activity.clone()),
+                            elevated_commands.clone(),
+                            chosen_model.as_deref(),
+                            local_window,
+                        )).await;
                         match second {
                             Ok(mut second) => {
                                 second.usage = store::usage_of_both(first.usage, second.usage);
@@ -4879,7 +4872,7 @@ checking what it would remove (list the folder first), so everything else still 
                 check_handoff,
                 maintenance,
             })
-        })
+        }))
     }
 
     fn event(&self, e: &Event) {

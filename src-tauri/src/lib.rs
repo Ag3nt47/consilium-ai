@@ -791,32 +791,34 @@ fn linked_ai_switches(conversation: String) -> Vec<peer_sync::LinkedSwitchView> 
 
 /// "Auto-run this chat" on or off for one conversation (after the warning). A note tells the AIs.
 #[tauri::command]
-fn set_chat_auto_run(window: tauri::Webview, state: State<AppState>, conversation: String, on: bool, full_capacity_workspace: Option<String>) -> Result<auto_run::Status, String> {
-    let engine = &state.engine;
-    let dir = engine.store.dir();
-    let (was_on, now, full_capacity) = {
+async fn set_chat_auto_run(window: tauri::Webview, state: State<'_, AppState>, conversation: String, on: bool, full_capacity_workspace: Option<String>) -> Result<auto_run::Status, String> {
+    let main_window = window.label() == "main";
+    let engine = state.engine.clone();
+    let id = conversation.clone();
+    let (was_on, now, full_capacity) = ui_request::blocking(move || {
+        let dir = engine.store.dir();
         let _lock = project_workspace::lock_edits(&engine.data)?;
         let project = if let Some(requested) = full_capacity_workspace.filter(|_| on) {
-            if window.label() != "main" {
+            if !main_window {
                 return Err("Grant Full capacity in the main Consilium window.".into());
             }
-            let selected = engine.store.saved_workspace(&conversation)?;
+            let selected = engine.store.saved_workspace(&id)?;
             let folder = Path::new(&requested);
             if selected.as_deref() != Some(requested.as_str()) || !folder.is_absolute() || !folder.is_dir() {
                 return Err("Select this chat's project folder again before granting Full capacity.".into());
             }
-            if night_shift::is_job(&engine.data, &conversation) {
+            if night_shift::is_job(&engine.data, &id) {
                 return Err("Night Shift jobs use their own access limits.".into());
             }
             Some(folder.canonicalize().map_err(|error| error.to_string())?)
         } else {
             None
         };
-        let was_on = auto_run::is_on(dir, &conversation);
+        let was_on = auto_run::is_on(dir, &id);
         let full_capacity = project.is_some();
-        let now = auto_run::set_with_project(dir, &conversation, on, project)?;
-        (was_on, now, full_capacity)
-    };
+        let now = auto_run::set_with_project(dir, &id, on, project)?;
+        Ok((was_on, now, full_capacity))
+    }).await?;
     if !now { peer_sync::revoke_owner_review(&conversation); }
     let text = if full_capacity {
         "Auto-run is on with Full capacity for this chat's project on this computer. Native administrator commands and installations outside the project still require exact approval."
@@ -837,10 +839,12 @@ fn set_chat_auto_run(window: tauri::Webview, state: State<AppState>, conversatio
 
 /// Whether "Auto-run this chat" is on for `conversation`.
 #[tauri::command]
-fn chat_auto_run(state: State<AppState>, conversation: String) -> auto_run::Status {
-    let store = &state.engine.store;
-    let workspace = store.saved_workspace(&conversation).ok().flatten();
-    auto_run::status(store.dir(), &conversation, workspace.as_deref().map(Path::new))
+async fn chat_auto_run(state: State<'_, AppState>, conversation: String) -> Result<auto_run::Status, String> {
+    let store = state.engine.store.clone();
+    ui_request::blocking(move || {
+        let workspace = store.saved_workspace(&conversation).ok().flatten();
+        Ok(auto_run::status(store.dir(), &conversation, workspace.as_deref().map(Path::new)))
+    }).await
 }
 
 /// Gives an already-enabled Auto-run chat another chance to approve an ordinary request.
