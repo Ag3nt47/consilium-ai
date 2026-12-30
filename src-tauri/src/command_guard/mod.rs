@@ -57,7 +57,7 @@ fn place(cwd: &Path, project: &Path) -> Place {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     // A folder reached through a link is judged as the folder it is.
     let real = |path: &Path| text(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
-    Place { cwd: Some(real(cwd)), project: Some(real(project)), home: dirs::home_dir().map(|home| text(&home)), temp: Some(text(&std::env::temp_dir())), windows: windows() }
+    Place { cwd: Some(real(cwd)), project: Some(real(project)), home: dirs::home_dir().map(|home| text(&home)), temp: Some(real(&std::env::temp_dir())), windows: windows() }
 }
 
 /// What `code` would do in `cwd`, a folder of `project`.

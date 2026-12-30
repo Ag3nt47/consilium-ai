@@ -283,8 +283,9 @@ async fn a_no_in_the_systems_dialog_runs_nothing() {
 
 #[test]
 fn a_box_that_a_person_could_not_judge_is_refused() {
+    let shell = if cfg!(windows) { "powershell" } else { "bash" };
     let words = |change: &dyn Fn(&mut serde_json::Value)| {
-        let mut action = serde_json::json!({ "secret": "Deploy token", "variable": "DEPLOY_TOKEN", "shell": "bash", "command": "deploy", "agent": "claude" });
+        let mut action = serde_json::json!({ "secret": "Deploy token", "variable": "DEPLOY_TOKEN", "shell": shell, "command": "deploy", "agent": "claude" });
         change(&mut action);
         release::words(&action)
     };

@@ -10,6 +10,9 @@ import test from "node:test";
 import { bracketFaults, outlineText, textLanguage } from "../scripts/text-outline.mjs";
 import { programFault } from "../scripts/syntax-programs.mjs";
 
+let parser = true;
+try { await import("typescript-ast"); } catch (cause) { if (cause?.code !== "ERR_MODULE_NOT_FOUND") throw cause; parser = false; }
+
 const at = (name) => fileURLToPath(new URL(`../scripts/${name}`, import.meta.url));
 const lines = (...text) => text.join("\n") + "\n";
 const rows = (file, text, ...more) => outlineText(file, text, ...more).rows;
@@ -101,6 +104,8 @@ test("one declaration is replaced and everything around it stays as it was", () 
     const done = edit(file, "B.c", "--mark", markOf(read), "--with", write("new.txt", "    fn c() {\n        3;\n    }\n"));
     assert.equal(done.status, 0, done.stderr);
     assert.equal(readFileSync(file, "utf8"), "fn a() {\r\n    1;\r\n}\r\n\r\nimpl B {\r\n    fn c() {\r\n        3;\r\n    }\r\n}\r\n");
+    // Where the packages are not installed there is no parser for these files.
+    if (!parser) return;
     const script = write("a.ts", "export const one = 1;\nclass K { go() { return 1; } }\n");
     assert.equal(edit(script, "K.go", "--mark", markOf(edit(script, "K.go")), "--with", write("new.txt", "go() { return 2; }")).status, 0);
     assert.equal(readFileSync(script, "utf8"), "export const one = 1;\nclass K { go() { return 2; } }\n");

@@ -9,6 +9,11 @@ fn words(line: &Line) -> String {
     std::iter::once(&line.0).chain(&line.1).map(|word| word.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
 }
 
+/// Windows runs these tests too, and joins folders its own way.
+fn slashes(text: String) -> String {
+    if cfg!(windows) { text.replace("\\\\", "/").replace('\\', "/") } else { text }
+}
+
 fn inner() -> Line {
     ("bash".into(), vec!["/s/x.sh".into()])
 }
@@ -17,8 +22,8 @@ fn inner() -> Line {
 fn the_cages_close_what_they_say_they_close() {
     let folder = temp("cages");
     for path in ["app/.git/hooks", "app/own-keys", "keys", "run"] { std::fs::create_dir_all(folder.0.join(path)).unwrap(); }
-    let (cage, at) = (cage(&folder.0), folder.0.display().to_string());
-    let line = words(&cages::bubblewrap(Path::new("bwrap"), &cage, &inner()));
+    let (cage, at) = (cage(&folder.0), slashes(folder.0.display().to_string()));
+    let line = slashes(words(&cages::bubblewrap(Path::new("bwrap"), &cage, &inner())));
     assert!(line.contains("--unshare-all") && !line.contains("--share-net") && line.contains("--ro-bind / /"), "{line}");
     let place = |what: &str| line.find(what).unwrap_or_else(|| panic!("{what} is missing in {line}"));
     // Later wins: hidden before the project, the project before what stays fixed in it.
@@ -29,7 +34,7 @@ fn the_cages_close_what_they_say_they_close() {
     let open = words(&cages::bubblewrap(Path::new("bwrap"), &Cage { network: true, ..cage.clone() }, &inner()));
     assert!(open.contains("--share-net"));
 
-    let rules = cages::seatbelt_rules(&cage);
+    let rules = slashes(cages::seatbelt_rules(&cage));
     let place = |what: &str| rules.find(what).unwrap_or_else(|| panic!("{what} is missing in {rules}"));
     assert!(place("(deny file-write*)") < place("(deny file-read* file-write*") && place("(deny file-read* file-write*") < place("(allow file-read* file-write*"));
     assert!(rules.rfind("own-keys").unwrap() > place("(allow file-read* file-write*") && rules.contains("/app/.git\"))"));
@@ -42,8 +47,8 @@ fn the_cages_close_what_they_say_they_close() {
     }
     assert!(!line.contains("/keys"));
 
-    let line = words(&cages::micro_vm(Path::new("virtme-run"), Path::new("bwrap"), &cage, &inner(), false, "6.1", &[("HOME", "/h".into())]));
-    assert!(line.starts_with("bwrap ") && line.contains("--dev-bind /dev/kvm") && line.contains(&format!("--rwdir={at}/app")) && line.contains("export HOME='/h'; ") && line.contains(&format!("--rodir={}", cage.script.as_ref().unwrap().parent().unwrap().display())), "{line}");
+    let line = slashes(words(&cages::micro_vm(Path::new("virtme-run"), Path::new("bwrap"), &cage, &inner(), false, "6.1", &[("HOME", "/h".into())])));
+    assert!(line.starts_with("bwrap ") && line.contains("--dev-bind /dev/kvm") && line.contains(&format!("--rwdir={at}/app")) && line.contains("export HOME='/h'; ") && line.contains(&format!("--rodir={}", slashes(cage.script.as_ref().unwrap().parent().unwrap().display().to_string()))), "{line}");
     assert!(!line.contains("--net user") && !line.contains("--share-net"));
 }
 

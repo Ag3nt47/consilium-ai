@@ -69,8 +69,9 @@ fn owners(data: &Path) -> Result<Vec<Owner>, String> {
 fn projects(engine: &Engine, owners: &[Owner]) -> Vec<PathBuf> {
     let mut all: Vec<PathBuf> = owners.iter().map(|owner| owner.project.clone()).collect();
     all.extend(engine.store.list().into_iter().filter_map(|meta| meta.workspace).map(PathBuf::from));
+    // One project reached by two paths, as macOS has for its temporary folders, is one project.
     let mut seen = BTreeSet::new();
-    all.into_iter().filter_map(|folder| night_copy::repo_of(&folder).ok()).filter(|repo| seen.insert(repo.clone())).take(MOST_PROJECTS).collect()
+    all.into_iter().filter_map(|folder| night_copy::repo_of(&folder).ok()).filter(|repo| seen.insert(repo.canonicalize().unwrap_or_else(|_| repo.clone()))).take(MOST_PROJECTS).collect()
 }
 
 /// Also what Windows calls a junction.

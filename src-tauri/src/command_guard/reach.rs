@@ -42,7 +42,11 @@ const ALL_SYSTEM: &[&str] = &["etc", "boot", "dev", "sys", "proc", "system", "bi
 
 impl Place {
     fn slashes(&self, path: &str) -> String {
-        if self.windows { path.replace('\\', "/") } else { path.to_string() }
+        if !self.windows { return path.to_string(); }
+        let path = path.replace('\\', "/");
+        // Windows' own long way of writing a folder, which is how it answers where a folder really is.
+        if let Some(share) = path.strip_prefix("//?/UNC/") { return format!("/{share}"); }
+        path.strip_prefix("//?/").map(str::to_string).unwrap_or(path)
     }
 
     fn absolute(&self, path: &str) -> bool {
@@ -52,10 +56,11 @@ impl Place {
     /// `path` from the root, without `.` and `..`. None when the folder it starts in is not known.
     pub fn resolve(&self, path: &str) -> Option<String> {
         let path = self.slashes(path);
+        let home = self.home.as_deref().map(|home| self.slashes(home));
         let path = match path.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", self.home.as_deref()?),
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home?),
             // `~name` is the home folder of that person, beside this one's.
-            Some(rest) => { let home = self.home.as_deref()?; format!("{}/{rest}", &home[..home.rfind('/')?]) }
+            Some(rest) => { let home = home?; format!("{}/{rest}", &home[..home.rfind('/')?]) }
             _ => path,
         };
         let whole = if self.absolute(&path) { path } else { format!("{}/{path}", self.slashes(self.cwd.as_deref()?)) };
@@ -73,7 +78,7 @@ impl Place {
 
     fn same(&self, path: &str) -> String {
         let path = self.slashes(path);
-        let path = path.strip_prefix("//?/").unwrap_or(&path).trim_end_matches('/');
+        let path = path.trim_end_matches('/');
         if self.windows { path.to_ascii_lowercase() } else { path.to_string() }
     }
 
@@ -224,6 +229,16 @@ mod tests {
         ] {
             assert_eq!(place.reach(path), reach, "{path:?}");
         }
+        for (path, reach) in [("~", Reach::Home), (r"~\Desktop", Reach::Home), ("~/old", Reach::Outside), ("~other", Reach::System)] {
+            assert_eq!(place.reach(path), reach, "{path:?}");
+        }
+        // The folder a command runs in comes in Windows' long form too.
+        let long = Place { cwd: Some(r"\\?\D:\Work\App\src".into()), ..place.clone() };
+        for (path, reach) in [(".", Reach::Inside), ("bin", Reach::Inside), ("..", Reach::Project), (r"..\..\Other", Reach::Outside)] {
+            assert_eq!(long.reach(path), reach, "{path:?}");
+        }
+        let share = Place { cwd: Some(r"\\?\UNC\box\work\app".into()), project: Some(r"\\?\UNC\box\work\app".into()), ..place };
+        assert_eq!((share.reach("bin"), share.reach(".")), (Reach::Inside, Reach::Project));
     }
 
     #[test]

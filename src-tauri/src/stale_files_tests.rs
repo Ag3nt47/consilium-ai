@@ -119,6 +119,17 @@ fn a_repair_at_work_keeps_its_copy_and_its_branch() {
     assert_eq!(stale(&look(&bench.engine).unwrap()), [id, "consilium/repair-11111111"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_project_reached_by_two_paths_is_listed_once() {
+    let (bench, project) = setup();
+    git(&project.0, &["branch", "consilium/night-merged"]).unwrap();
+    let links = crate::test_support::temp("two-paths");
+    std::os::unix::fs::symlink(&project.0, links.0.join("same")).unwrap();
+    let owner = |project: PathBuf| Owner { job: "night".into(), title: "t".into(), project, merged: true };
+    assert_eq!(projects(&bench.engine, &[owner(project.0.clone()), owner(links.0.join("same"))]).len(), 1);
+}
+
 /// The whole way: the card, the person's yes, and the note of what went.
 #[tokio::test]
 async fn nothing_goes_before_the_yes_and_the_answer_says_what_went() {

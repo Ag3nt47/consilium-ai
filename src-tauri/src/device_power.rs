@@ -103,9 +103,10 @@ impl Supply {
                     }
                     if text(&path, "status").as_deref() == Some("Discharging") {
                         discharging = true;
-                        let power = number(&path, "power_now").or_else(|| {
-                            Some(number(&path, "current_now")?.checked_mul(number(&path, "voltage_now")?)? / 1_000_000)
-                        });
+                        let power = match number(&path, "power_now") {
+                            None => number(&path, "current_now").zip(number(&path, "voltage_now")).and_then(|(current, voltage)| current.checked_mul(voltage)).map(|product| product / 1_000_000),
+                            given => given,
+                        };
                         microwatts += power.unwrap_or(0).unsigned_abs();
                     }
                     if percents.is_empty() && number(&path, "present") != Some(0) { percents.push(u64::MAX); }

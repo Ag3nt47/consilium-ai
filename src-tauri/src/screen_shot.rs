@@ -109,7 +109,9 @@ mod tests {
         assert_eq!(names("linux", false, &["grim", "scrot", "import"]), ["scrot", "import"]);
         assert!(names("linux", false, &[]).is_empty());
         assert_eq!((names("macos", false, &[]), names("windows", false, &[])), (vec!["screencapture"], vec!["Windows"]));
-        assert_eq!(tools("macos", false, |_| None, Path::new("/t/shot-0.png"))[0].args, ["-x", "/t/shot-0.png", "/t/shot-1.png", "/t/shot-2.png", "/t/shot-3.png"]);
+        // Windows runs this test too, and joins folders its own way.
+        let args: Vec<String> = tools("macos", false, |_| None, Path::new("/t/shot-0.png"))[0].args.iter().map(|arg| arg.replace('\\', "/")).collect();
+        assert_eq!(args, ["-x", "/t/shot-0.png", "/t/shot-1.png", "/t/shot-2.png", "/t/shot-3.png"]);
     }
 
     #[test]
