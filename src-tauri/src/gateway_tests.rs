@@ -227,6 +227,9 @@ async fn a_tunnel_opens_only_by_the_person_and_ends_with_the_gateway() {
     let through = |key: &str| format!("POST /v1/status HTTP/1.1\r\nHost: made-up-words.trycloudflare.com\r\nAuthorization: Bearer {key}\r\n\r\n");
     assert_eq!(door.raw(&through(&door.key)).await.0, 200);
     assert_eq!(door.raw(&through("cg_wrong")).await.0, 401);
+    // So is the address of a tunnel the person runs themselves, beside it.
+    act(engine, Step::Address { address: "https://gateway.example.org".into() }).await.unwrap();
+    assert_eq!(door.raw(&through(&door.key).replace("made-up-words.trycloudflare.com", "gateway.example.org")).await.0, 200);
     // The switch goes off: nothing listens, and the tunnel is gone.
     crate::features::set(&engine.data, SWITCH, false).unwrap();
     for _ in 0..500 {
@@ -271,5 +274,16 @@ fn only_a_bare_https_address_can_be_the_persons_own() {
     assert_eq!(own_address("").unwrap(), "");
     for bad in ["http://gateway.example.org", "https://gateway.example.org/x", &format!("https://{}{}gateway.example.org", "user", "@"), "gateway"] {
         assert!(own_address(bad).is_err(), "{bad}");
+    }
+}
+
+/// The words `src/features/local-gateway/api.ts` sends.
+#[test]
+fn the_window_and_the_engine_use_the_same_words() {
+    for step in [
+        json!({ "what": "add", "name": "a", "actions": ["status"], "conversations": ["c"] }), json!({ "what": "remove", "id": "a" }), json!({ "what": "dismiss", "id": "a" }),
+        json!({ "what": "open", "program": "cloudflared" }), json!({ "what": "close" }), json!({ "what": "address", "address": "" }),
+    ] {
+        assert!(serde_json::from_value::<Step>(step.clone()).is_ok(), "{step}");
     }
 }

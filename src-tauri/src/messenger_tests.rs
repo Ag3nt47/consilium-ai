@@ -437,3 +437,18 @@ async fn the_person_may_follow_requests_or_everything_and_stop_the_ais() {
     phone.hears("stay stopped until you write again").await;
     assert!(crate::held::is_held(phone.bench.engine.store.dir(), &phone.chat));
 }
+
+/// The words `src/features/phone-bridges/api.ts` sends and reads.
+#[test]
+fn the_window_and_the_engine_use_the_same_words() {
+    for step in [
+        json!({ "what": "connect", "service": "matrix", "server": "", "token": "t", "person": "" }), json!({ "what": "disconnect", "service": "telegram" }),
+        json!({ "what": "test", "service": "discord" }), json!({ "what": "follow", "service": "telegram", "follow": "requests" }),
+    ] {
+        assert!(serde_json::from_value::<Step>(step.clone()).is_ok(), "{step}");
+    }
+    let data = crate::test_support::temp("bridge-words");
+    let shown = serde_json::to_value(view(&data.0).unwrap()).unwrap();
+    assert_eq!((&shown["bridges"][0]["service"], &shown["bridges"][0]["state"], &shown["bridges"][0]["follow"]), (&json!("telegram"), &json!("off"), &json!("asked")));
+    assert!(shown["blocked"].as_str().unwrap().contains("Turn the phone bridges on"));
+}

@@ -133,3 +133,15 @@ async fn generated_code_is_written_into_the_project_and_never_over_the_persons_o
     assert!(write(&code).await.unwrap_err().contains("left as it is"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine = 1\n");
 }
+
+/// The words `src/features/api-clients/api.ts` sends.
+#[test]
+fn the_window_and_the_engine_use_the_same_words() {
+    for step in [
+        json!({ "what": "read", "text": "" }), json!({ "what": "add", "name": "", "base": "", "text": "", "key": "" }), json!({ "what": "key", "id": "", "key": "" }), json!({ "what": "remove", "id": "" }),
+        json!({ "what": "look", "id": "", "operation": "", "given": {} }), json!({ "what": "send", "id": "", "operation": "", "given": null }),
+        json!({ "what": "save", "id": "", "conversation": "", "language": "python", "code": "" }),
+    ] {
+        assert!(serde_json::from_value::<Step>(step.clone()).is_ok(), "{step}");
+    }
+}

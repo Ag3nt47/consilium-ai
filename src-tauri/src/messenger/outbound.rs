@@ -115,7 +115,7 @@ pub(super) async fn forward(engine: &Arc<Engine>, kind: Kind, service: &Service,
     loop {
         let (engine_, link_, mut looked_) = (engine.clone(), link.clone(), std::mem::take(&mut looked));
         // Requests are gathered from every chat, so they are looked for less often.
-        let ask = turn % 5 == 0;
+        let ask = turn.is_multiple_of(5);
         turn = turn.wrapping_add(1);
         let Ok((news, requests, looked_)) = tokio::task::spawn_blocking(move || {
             let news = news(&engine_, kind, &link_, &mut looked_);

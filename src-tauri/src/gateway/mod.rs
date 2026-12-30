@@ -222,8 +222,9 @@ pub struct Done {
     openapi: String,
 }
 
-fn public_base(settings: &Settings) -> Option<String> {
-    tunnel::open_now().map(|(_, address, _)| address).or_else(|| (!settings.address.is_empty()).then(|| settings.address.clone()))
+/// The addresses that lead here from the internet: Consilium's tunnel, and the person's own.
+fn public_bases(settings: &Settings) -> impl Iterator<Item = String> {
+    tunnel::open_now().map(|(_, address, _)| address).into_iter().chain((!settings.address.is_empty()).then(|| settings.address.clone()))
 }
 
 async fn add(engine: &Arc<Engine>, name: &str, chosen: Vec<String>, conversations: Vec<String>) -> Result<Done, String> {
@@ -256,7 +257,7 @@ async fn add(engine: &Arc<Engine>, name: &str, chosen: Vec<String>, conversation
         settings.clients.push(client.clone());
         Ok(settings.clone())
     })??;
-    let base = public_base(&settings).unwrap_or_else(|| "https://your-tunnel.example".into());
+    let base = public_bases(&settings).next().unwrap_or_else(|| "https://your-tunnel.example".into());
     Ok(Done { key: key.to_string(), openapi: serde_json::to_string_pretty(&actions::openapi(&client, &base)).map_err(|e| e.to_string())? })
 }
 
@@ -417,10 +418,9 @@ fn answer(engine: &Arc<Engine>, request: &Request, port: u16) -> Answer {
     let (data, now) = (&engine.data, crate::store::now_ms());
     let Ok(settings) = load(data) else { return Answer::problem(503, "The gateway cannot read its settings.") };
     // A web page that points its own name at this computer is turned away here.
-    let public = public_base(&settings);
     let host = request.header("host").unwrap_or_default().to_ascii_lowercase();
     let base = if [format!("127.0.0.1:{port}"), format!("localhost:{port}")].contains(&host) { format!("http://{host}") }
-        else if let Some(base) = public.filter(|base| base.strip_prefix("https://") == Some(host.as_str())) { base }
+        else if let Some(base) = public_bases(&settings).find(|base| base.strip_prefix("https://") == Some(host.as_str())) { base }
         else { return Answer::problem(421, "This is not an address of the gateway.") };
     let path = request.path.as_str();
     // Apps on the web call from their servers. A browser says where a page comes from, and only
