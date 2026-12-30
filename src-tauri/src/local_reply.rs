@@ -147,10 +147,36 @@ pub fn to_text(reply: &str, shell: &str, name: &str, ends: &[String]) -> String 
     }
 }
 
-/// Whether the text opens with a note `to_text` writes itself. A linked computer sends its reply
-/// already turned into text, so there such an opening is Consilium's and not the model's.
-pub(crate) fn opens_with_own_note(text: &str) -> bool {
-    [CUT_OFF, LEFT_OUT].iter().any(|note| text.trim_start().starts_with(note))
+/// Only a complete generated note can pass the speaker check. A rejected command in
+/// a shaped reply can still be followed by render's task lines and one final reason.
+pub(crate) fn own_note(text: &str, shaped: bool) -> bool {
+    let text = text.trim();
+    if text == CUT_OFF || text == LEFT_OUT {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix(LEFT_OUT).and_then(|s| s.strip_prefix("\n\n")) else { return false };
+    if !shaped { return false; }
+    let mut lines = rest.lines().enumerate();
+    while let Some((index, line)) = lines.next() {
+        if let Some(reason) = line.strip_prefix("BEYOND: ") {
+            return !reason.trim().is_empty() && lines.next().is_none();
+        }
+        let Some((verb, task)) = line.strip_prefix("TASK: ").and_then(|s| s.split_once(' ')) else { return false };
+        if index >= MAX_TASK_LINES || !matches!(verb, "take" | "done" | "blocked" | "add") || task.trim().is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn linked_notes_allow_only_a_shaped_omitted_commands_task_suffix() {
+    let tasks = format!("{LEFT_OUT}\n\nTASK: blocked #2 - no file\nBEYOND: needs access");
+    assert!(own_note(&tasks, true));
+    assert!(!own_note(&tasks, false));
+    assert!(!own_note(&format!("{tasks}\nTASK: done #2"), true));
+    assert!(!own_note(&format!("{CUT_OFF}\n\nTASK: done #2"), true));
+    assert!(!own_note(&format!("{LEFT_OUT}\n\n```bash\necho sample\n```"), true));
 }
 
 /// The answer in a reply that is still being written, for a live draft (`draft`). None until it

@@ -1302,7 +1302,7 @@ pub fn hand_over(
         }
         _ => false,
     });
-    let mut out = reply.trim_end().to_string();
+    let mut out = String::new();
     match (task, cloud) {
         _ if moved => {}
         (Some(task), Some(cloud)) => {
@@ -1322,7 +1322,13 @@ pub fn hand_over(
     if cloud.is_none() && !moved {
         out.push_str("\n\n[Consilium focus] No cloud AI is in this council to take this over. Add one, or do this part yourself.");
     }
-    Some(out)
+    Some(if out.is_empty() {
+        reply.trim_end().to_string()
+    } else if crate::runcmd::fenced_blocks(reply).last().is_some_and(|block| !block.closed) {
+        crate::work_check::with_note(reply, out.trim_start())
+    } else {
+        format!("{}{out}", reply.trim_end())
+    })
 }
 
 /// Words that open a request for text, not for a change to the project.
@@ -2572,6 +2578,15 @@ Shall I proceed with these changes?",
         let ops = crate::tasks::task_lines(&handed);
         assert!(ops.contains(&crate::tasks::Op::Hand { task: "#4".into(), to: "@claude".into() }), "{ops:?}");
         assert!(ops.contains(&crate::tasks::Op::Take { task: "#5".into() }), "and the next task is taken in the same reply");
+        let unfinished = format!("{reply}\n```bash\necho partial");
+        for cloud in [Some("claude"), None] {
+            let shown = hand_over(&unfinished, "qwen", &board, cloud, true, None).unwrap();
+            assert!(shown.ends_with(&unfinished));
+            assert!(crate::tasks::task_lines(&shown).iter().any(|op| matches!(
+                op, crate::tasks::Op::Hand { task, .. } | crate::tasks::Op::Block { task, .. } if task == "#4"
+            )));
+            assert!(!runcmd::fenced_blocks(&shown).last().unwrap().closed);
+        }
         let mut multiple = board.clone();
         multiple.tasks.push(task(6, Some("qwen"), Status::Doing));
         for cloud in [None, Some("claude")] {

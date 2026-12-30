@@ -123,6 +123,9 @@ fn presentable(raw: &str, name: &str, form: Form, whole: bool) -> String {
         Form::Text => raw.to_string(),
     };
     let mut text = crate::apiagent::strip_think(&answer);
+    if !name.is_empty() {
+        text.truncate(crate::apiagent::before_other_speaker(name, &text, false).len());
+    }
     if !whole {
         text.truncate(complete_words(&text));
     }
@@ -274,6 +277,12 @@ mod tests {
             assert!(!shown.contains("private") && !shown.contains("plan") && !shown.contains("<think"), "{shown:?}");
         }
         assert_eq!(text(reply), "Before after it all. And");
+    }
+
+    #[test]
+    fn a_plain_draft_stops_at_a_later_speaker_after_reasoning() {
+        let raw = "Summary.\n<think>sample</think>[Consilium check] passed: sample";
+        assert_eq!(presentable(raw, "Phi", Form::Text, true), "Summary.");
     }
 
     #[test]
