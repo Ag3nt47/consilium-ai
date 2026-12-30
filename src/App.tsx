@@ -167,6 +167,8 @@ import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, me
 import { useFeatureHub } from "./features/hub";
 import { FeatureDrawers, FeaturePanels, FeatureSettings, FeatureSettingsPanes, FeatureSlot } from "./features/Slots";
 import { SettingsNav } from "./features/SettingsNav";
+import { openConversation } from "./features/paged-chats/api";
+import { addedBefore } from "./features/paged-chats/pages.mjs";
 import { explainabilityRow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeStyled } from "./chat-highlights.mjs";
 import {
@@ -2876,6 +2878,8 @@ export default function App() {
   const conversationReads = useRef({ issued: 0, applied: 0, list: [] as Conversation[] });
   const [current, setCurrent] = useState<string | null>(null);
   const [events, setEvents] = useState<ChatEvent[]>([]);
+  const eventsRef = useRef(events);
+  eventsRef.current = events;
   const cardArrivals = useMemo(createCardArrivals, [current]);
   const cardArrivalsRef = useRef(cardArrivals);
   const pendingSentReveal = useRef<{ conversation: string; id: string; acceptedAt: number } | null>(null);
@@ -4020,8 +4024,7 @@ export default function App() {
     if (!current) return;
     let disposed = false;
     const newest = beginTranscriptRead(current);
-    api.load(current)
-      .then((loaded) => {
+    const show = (loaded: ChatEvent[]) => {
         if (disposed || currentRef.current !== current) return;
         loaded = orderConversationEvents(loaded);
         // A newer read (the replay reload) already applied: keep it, it honours deletions.
@@ -4039,7 +4042,20 @@ export default function App() {
         }
         setPendingSnapshotWindow(current);
         setRequestFloor(initializeRequestFloor(current, loaded));
-      })
+    };
+    // The older messages of a conversation that opened with its newest ones. What is drawn stays.
+    const addOlder = (older: ChatEvent[]) => {
+      // A newer read of the whole conversation leaves nothing to add.
+      if (!newest()) return;
+      const before = eventsRef.current, after = mergeConversationEvents(older, before);
+      const above = addedBefore(before, after);
+      cardArrivals.remember(older);
+      seenCountRef.current += after.length - before.length;
+      setEvents((previous) => mergeConversationEvents(older, previous.filter((event) => event.conversation === current)));
+      if (before.length) setWindowStart((start) => start + above);
+      else setPendingSnapshotWindow(current);
+    };
+    openConversation(current, { first: show, rest: addOlder, wanted: () => !disposed && currentRef.current === current })
       .catch((e) => {
         if (!disposed && currentRef.current === current) setError(String(e));
       });

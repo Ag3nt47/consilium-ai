@@ -69,5 +69,11 @@ export function useCapability(id: string) {
     set: (on: boolean) => setCapability(id, on),
   };
 }
+/** The same, once the engine has told its switches: for what happens as the app starts. */
+export async function capabilityRead(id: string): Promise<boolean> {
+  start();
+  if (!store.read) await new Promise<void>((resolve) => { const stop = subscribe(() => { if (store.read) { stop(); resolve(); } }); });
+  return capabilityOn(id);
+}
 /** Whether a switch is on, for code outside a component. */
 export const capabilityOn = (id: string) => { start(); return store.list.some((entry) => entry.id === id && entry.on); };

@@ -1926,6 +1926,7 @@ impl Link {
                         "build": crate::build_id::Build::this(),
                         "council": ai.council,
                         "read": ai.read,
+                        "mesh": crate::mesh::heartbeat(),
                         "addrs": self.local_addrs(true),
                     }),
                     &key,
@@ -3675,6 +3676,7 @@ impl Link {
                             "lan_notes": true,
                             "voice_frames": true,
                             "conversation_cleanup_v1": true,
+                            "mesh": crate::mesh::heartbeat(),
                             "council": ai.council,
                             "read": ai.read,
                             "addrs": self.local_addrs(false),
@@ -3731,6 +3733,7 @@ impl Link {
                         s.cleanup_clock = (packet.payload.get("conversation_cleanup_v1").and_then(Value::as_bool) == Some(true))
                             .then_some(CleanupClock { peer_sent: packet.timestamp_ms, here_received: observed_ms });
                         s.record_ai_report(&packet.payload);
+                        crate::mesh::heard(from, packet.payload.get("mesh"));
                     }
                     if packet.payload.get("addrs").is_some() {
                         if let Some(peer) = self.peer(from).filter(|p| peer_key(p).is_ok_and(|k| k == key)) {
@@ -4619,6 +4622,10 @@ mod signal_status_tests;
 #[cfg(test)]
 #[path = "link_bluetooth_pairing_tests.rs"]
 mod bluetooth_pairing_tests;
+
+#[cfg(test)]
+#[path = "link_mesh_tests.rs"]
+mod mesh_tests;
 
 #[cfg(test)]
 #[path = "link_ai_probe_tests.rs"]

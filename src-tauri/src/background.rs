@@ -33,6 +33,9 @@ pub const WATCHERS: &[Watcher] = &[
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage
+    Watcher { name: "mesh", switch: None, every: Duration::from_secs(5), step: crate::mesh::step },
+    Watcher { name: "workers", switch: Some(crate::workers::SWITCH), every: Duration::from_secs(5), step: crate::workers::step },
+    Watcher { name: "fleet votes", switch: Some(crate::fleet_votes::SWITCH), every: Duration::from_secs(5), step: crate::fleet_votes::step },
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance
@@ -49,6 +52,7 @@ pub fn start_all(engine: &Arc<Engine>) {
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage
+    crate::fleet_votes::ready(engine);
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance
@@ -63,6 +67,8 @@ pub fn stop_all() {
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage
+    crate::workers::stop_all();
+    crate::peer_sync::fold_at_exit();
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance

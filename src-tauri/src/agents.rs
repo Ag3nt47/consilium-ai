@@ -1567,6 +1567,7 @@ async fn run_at_with_usage(
         let after = plan.args.iter().position(|arg| arg == "--verbose").map_or(0, |at| at + 1);
         plan.args.insert(after, cli_draft::PARTIAL.into());
     }
+    crate::provider_session::apply(kind, &mut plan);
     // Antigravity in a real project folder: the next process starts as soon as this one is done
     // (see `take_spare`). Not for Chat, whose folder is this run's own temporary one.
     let warm_args = (kind == Kind::Antigravity && access != Access::Chat).then(|| plan.args.clone());
@@ -1758,6 +1759,7 @@ async fn execute(
                 *last_codex_message = Some(message);
             }
         }
+        crate::provider_session::heard(kind, line);
         if draft_reader.line(kind, line) {
             // A piece of a message. The finished message follows, and is what the checks below
             // read; until then, writing it is progress.

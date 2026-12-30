@@ -203,6 +203,13 @@ mod turn_hooks;
 // lane: routing-eval
 // lane: retrieval-proofs
 // lane: mesh-storage
+mod device_power;
+mod device_power_os;
+mod fleet_votes;
+mod mesh;
+mod provider_session;
+mod workers;
+mod mirror_journal;
 // lane: bridges-vault
 // lane: ui-browser-spatial
 // lane: security-compliance
@@ -4345,6 +4352,14 @@ pub fn run() {
             // lane: routing-eval
             // lane: retrieval-proofs
             // lane: mesh-storage
+            store::log_pages::chat_pages_read,
+            fleet_votes::fleet_votes_start,
+            fleet_votes::fleet_votes_view,
+            mesh::mesh_settings,
+            mesh::mesh_view,
+            workers::workers_act,
+            workers::workers_start,
+            workers::workers_view,
             // lane: bridges-vault
             // lane: ui-browser-spatial
             // lane: security-compliance

@@ -55,6 +55,54 @@ pub const FLAGS: &[Flag] = &[
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage
+    Flag {
+        id: "paged_chats",
+        title: "Open long conversations in parts",
+        note: "The newest messages of a conversation appear first, and the older ones follow a moment later. Without it a conversation appears once all of it is read. Nothing is saved differently.",
+        pane: "application",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "device_power",
+        title: "Tell linked computers how this one is doing",
+        note: "Sends battery level, power source, heat and graphics memory to the computers you linked, a few words every second or two while they are connected. They show it, and use it to decide where a local AI should answer.",
+        pane: "connections",
+        needs: "A linked computer",
+        widens_ai: false,
+    },
+    Flag {
+        id: "mesh_lend",
+        title: "Take local AI work from linked computers",
+        note: "A linked computer that is hot, low on battery or busy may have a local AI on this computer write an answer. One at a time, and never while this computer is hot or low on battery itself.",
+        pane: "connections",
+        needs: "A linked computer with the same local AI and model",
+        widens_ai: false,
+    },
+    Flag {
+        id: "mesh_route",
+        title: "Move local AI work away when this computer is strained",
+        note: "While this computer is hot, low on battery or already answering, a local AI's next answer is written on a linked computer that agreed to take work. The conversation text it needs goes there over the encrypted link. A computer you chose yourself for a model is always used.",
+        pane: "connections",
+        needs: "A linked computer that has the same local AI and takes work",
+        widens_ai: false,
+    },
+    Flag {
+        id: "workers",
+        title: "Workers for longer jobs",
+        note: "An AI works through steps you wrote, beside your conversations, without asking in between. It reads the project folder, or edits files in it where you allow that. Codex can also run programs, held inside its own sandbox. A step that hangs is tried again up to three times. Claude Code and Codex keep the session of a job in their own folders on this computer.",
+        pane: "council",
+        needs: "A cloud AI that may read or edit your project folder",
+        widens_ai: true,
+    },
+    Flag {
+        id: "fleet_votes",
+        title: "Votes among linked computers",
+        note: "You ask one question with a few answers, and one AI on each computer that takes part gives a ballot with a reason. It also lets linked computers ask an AI on this one. Each ballot counts against that AI's plan. An answer needs more than half of all computers asked.",
+        pane: "council",
+        needs: "A linked computer with this turned on too",
+        widens_ai: false,
+    },
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance

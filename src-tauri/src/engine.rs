@@ -3820,11 +3820,13 @@ impl RealHost {
         cloud.iter().find(|id| self.bench.until(id, now).is_none()).or(cloud.first()).map(|id| id.to_string())
     }
 
-    async fn wait_for_work(&self, agent: &'static Agent, events: &[Event], cancel: &CancellationToken)
+    async fn wait_for_work(&self, agent: &'static Agent, events: &Arc<Vec<Event>>, cancel: &CancellationToken)
         -> Result<(Option<crate::task_reservations::Lease>, TaskNote), String> {
         loop {
             if cancel.is_cancelled() { return Err("stopped".into()); }
-            match self.reserve_work(agent, events) {
+            // It waits for the board's lock and reads several files.
+            let (host, events) = (self.clone(), events.clone());
+            match tokio::task::spawn_blocking(move || host.reserve_work(agent, &events)).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
                 Ok(work) => return Ok(work),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(format!("Could not reserve task workload: {error}")),
@@ -4292,6 +4294,7 @@ checking what it would remove (list the folder first), so everything else still 
         let workload_host = self.clone();
         let title = self.store.meta(conv).ok().map(|m| m.title).unwrap_or_default();
         let label = if title.trim().is_empty() { agent.name.to_string() } else { format!("{} in {}", agent.name, title.trim()) };
+        let events = Arc::new(events);
         Box::pin(async move {
             // Linked computers see this answer in progress until it ends, however it ends.
             let _working = crate::link::working(&label);
@@ -4374,13 +4377,19 @@ checking what it would remove (list the folder first), so everything else still 
             let transcript = if local {
                 // The live status and the focus brief share the local context window, so budget for them too.
                 let budgeted = format!("{system}{live}{brief}");
-                prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &budgeted)
+                // It saves a hand-off checkpoint and puts long messages into files.
+                let (events, data, handoff) = (events.clone(), data.clone(), handoff.clone());
+                tokio::task::spawn_blocking(move || {
+                    prompt::local_transcript(&events, agent.id, Some(&data), handoff.as_deref(), local_window, &budgeted)
+                }).await.map_err(|e| e.to_string())?
             } else if access == Access::Chat && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode) {
                 prompt::claude_chat_transcript(&events, agent.id, settings.short_history)
             } else if can_recover_cloud_message(local_process, access, ws_path.as_deref()) {
                 // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
                 // need an explicit folder grant outside the project; Codex can already read it.
-                let transcript = prompt::cli_transcript(&events, agent.id, &conversation_files, settings.short_history);
+                let (kept, folder, short) = (events.clone(), conversation_files.clone(), settings.short_history);
+                let transcript = tokio::task::spawn_blocking(move || prompt::cli_transcript(&kept, agent.id, &folder, short))
+                    .await.map_err(|e| e.to_string())?;
                 let offload_dir = crate::offload::dir(&conversation_files);
                 if offload_dir.is_dir()
                     && files.dir.as_ref().is_none_or(|attachments| !offload_dir.starts_with(attachments))
@@ -4643,9 +4652,15 @@ checking what it would remove (list the folder first), so everything else still 
             };
             // A local model that says its task is beyond it passes the task to a cloud AI, with
             // the reason, and is free for the next one.
+            let board = match &reply {
+                Ok(reply) if council_members.is_some() && crate::local_focus::says_beyond(&reply.text) => {
+                    let host = workload_host.clone();
+                    tokio::task::spawn_blocking(move || crate::tasks::load(host.store.dir(), &host.conversation)).await.unwrap_or_default()
+                }
+                _ => Default::default(),
+            };
             let reply = reply.map(|mut reply| {
                 if let Some(members) = council_members.as_ref().filter(|_| crate::local_focus::says_beyond(&reply.text)) {
-                    let board = crate::tasks::load(workload_host.store.dir(), &workload_host.conversation);
                     let cloud = workload_host.cloud_helper(members, &|a| agents::installed(a));
                     if let Some(text) = crate::local_focus::hand_over(
                         &reply.text, agent.id, &board, cloud.as_deref(), continuing, check_handoff.as_ref(),
@@ -4691,7 +4706,8 @@ checking what it would remove (list the folder first), so everything else still 
                 if local && crate::local_focus::proposes_action(&answer.text) {
                     answer.text = crate::work_check::hold_done_for_command(&answer.text);
                 } else if local {
-                    if let Some(text) = crate::work_check::hold_done_for_handoff(&answer.text, workload_host.store.dir()) {
+                    let (text, host) = (answer.text.clone(), workload_host.clone());
+                    if let Ok(Some(text)) = tokio::task::spawn_blocking(move || crate::work_check::hold_done_for_handoff(&text, host.store.dir())).await {
                         answer.text = text;
                     }
                 }
@@ -5220,6 +5236,34 @@ mod tests {
     }
 
 
+    /// The board's lock can be held by another program. Waiting for it must not stop the other
+    /// answers, which share one thread here.
+    #[tokio::test]
+    async fn asking_for_work_waits_for_the_board_away_from_the_other_answers() {
+        let bench = crate::test_support::temp_engine("");
+        let engine = bench.engine.clone();
+        let conv = engine.store.create("A").unwrap().id;
+        save_board(&engine, &conv, "gpt", crate::tasks::Status::Doing);
+        let host = RealHost::new(&engine, &Pending::new(&conv, vec!["gpt".into()], 1));
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let dir = engine.store.dir().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let board = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("network.tasks.lock")).unwrap();
+            board.lock().unwrap();
+            held.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(20)).is_ok()
+        });
+        is_held.recv().unwrap();
+        // Only this task lets the lock go, so it has to run while the other one waits.
+        let letting_go = async { tokio::time::sleep(Duration::from_millis(100)).await; release.send(()).unwrap(); };
+        let cancel = CancellationToken::new();
+        let events = Arc::default();
+        let (work, ()) = tokio::join!(host.wait_for_work(agents::by_id("gpt").unwrap(), &events, &cancel), letting_go);
+        assert!(work.unwrap().0.is_some());
+        assert!(holder.join().unwrap(), "the lock was let go by the other answer, not by the time limit");
+    }
+
     #[tokio::test]
     async fn direct_requests_share_task_exclusion_without_using_pc_slots() {
         let dir = std::env::temp_dir().join(format!("consilium-request-{}", uuid::Uuid::new_v4()));
@@ -5233,12 +5277,12 @@ mod tests {
         let agent = agents::by_id("gpt").unwrap();
         let cancel = CancellationToken::new();
         let (first, _) = tokio::time::timeout(Duration::from_secs(2),
-            host_a.wait_for_work(agent, &[], &cancel))
+            host_a.wait_for_work(agent, &Arc::default(), &cancel))
             .await.expect("first workload gate becomes available").unwrap();
         let first = first.unwrap();
         assert!(first.claims().iter().any(|claim| claim.task.is_some()));
         let (second, TaskNote { text: note, .. }) = tokio::time::timeout(Duration::from_secs(2),
-            host_b.wait_for_work(agent, &[], &cancel))
+            host_b.wait_for_work(agent, &Arc::default(), &cancel))
             .await.expect("second workload gate becomes available").unwrap();
         let second = second.unwrap();
         assert!(second.claims().iter().all(|claim| claim.task.is_none()));
@@ -5251,7 +5295,7 @@ mod tests {
         // intentionally nonblocking. A stale task lease still returns provider-only work and
         // fails the task-bearing assertion below.
         let (replacement, _) = tokio::time::timeout(Duration::from_secs(2),
-            host_b.wait_for_work(agent, &[], &cancel))
+            host_b.wait_for_work(agent, &Arc::default(), &cancel))
             .await.expect("released workload gate becomes available").unwrap();
         assert!(replacement.unwrap().claims().iter().any(|claim| claim.task.is_some()));
         drop((host_a, host_b, engine));
@@ -5289,9 +5333,14 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut request = council::Host::ask(&host_a, agent, 1, 1, vec![], cancel.clone());
 
-        // Poll the real request into its capacity wait.
-        assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-        assert!(ui.0.lock().unwrap().iter().any(|activity| activity.detail == "Waiting for PC capacity"));
+        // Poll the real request into its capacity wait. It gets its task on another thread first.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            if ui.0.lock().unwrap().iter().any(|activity| activity.detail == "Waiting for PC capacity") { break; }
+            assert!(std::time::Instant::now() < until, "the request never came to wait for the PC");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
 
         let (competing, TaskNote { text: note, .. }) = host_b.reserve_work(agent, &[]).unwrap();
         let competing = competing.unwrap();
@@ -5328,7 +5377,7 @@ mod tests {
         let token = CancellationToken::new();
         let child_token = token.clone();
         let wait = tokio::spawn(async move {
-            waiting_host.wait_for_work(agents::by_id("gpt").unwrap(), &[], &child_token).await
+            waiting_host.wait_for_work(agents::by_id("gpt").unwrap(), &Arc::default(), &child_token).await
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!wait.is_finished());
@@ -5338,7 +5387,7 @@ mod tests {
         drop(gate);
         let token = CancellationToken::new();
         let work = tokio::time::timeout(Duration::from_secs(2),
-            host.wait_for_work(agents::by_id("gpt").unwrap(), &[], &token)).await.unwrap().unwrap();
+            host.wait_for_work(agents::by_id("gpt").unwrap(), &Arc::default(), &token)).await.unwrap().unwrap();
         assert!(work.0.is_some());
         drop((work, host, engine));
         std::fs::remove_dir_all(dir).unwrap();

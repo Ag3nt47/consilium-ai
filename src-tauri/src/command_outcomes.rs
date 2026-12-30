@@ -79,6 +79,7 @@ pub fn load_reconciled(
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let events = store.load(conversation)?;
     let handled = handled_references(&events);
+    let mut looked_again = false;
 
     for event in &events {
         if event.kind != "message"
@@ -101,6 +102,7 @@ pub fn load_reconciled(
                 continue;
             }
             // A result may have been saved since the initial load, before claim release.
+            looked_again = true;
             let current = store.load(conversation)?;
             if !runcmd::handled(&current, &event.id, index) {
                 let text = runcmd::unknown_outcome_note(&event.id, index);
@@ -114,7 +116,9 @@ pub fn load_reconciled(
         }
     }
 
-    store.load(conversation)
+    // Nearly always no command was in question, and then a long chat is read once. What somebody
+    // else adds meanwhile reaches the window as it happens.
+    if looked_again { store.load(conversation) } else { Ok(events) }
 }
 
 /// Keep the active claim through execution and result persistence. On failure,

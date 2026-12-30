@@ -9,6 +9,7 @@ use crate::store::TokenUsage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -31,6 +32,10 @@ struct ModelRequest {
     model: String,
     system: String,
     prompt: String,
+    /// The computer that asks chose this one by itself, so this one's own word counts (`mesh`).
+    /// Without it the person chose this computer for the model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    moved: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct ModelResponse {
@@ -268,7 +273,28 @@ async fn await_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Moved answers that run here now.
+static MOVED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn moved_here() -> usize {
+    MOVED.load(Ordering::SeqCst)
+}
+
+/// Holds the one place for a moved answer.
+struct MovedPlace;
+
+impl MovedPlace {
+    fn take() -> Option<Self> {
+        MOVED.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| MovedPlace)
+    }
+}
+
+impl Drop for MovedPlace {
+    fn drop(&mut self) {
+        MOVED.store(0, Ordering::SeqCst);
+    }
+}
+
 pub(crate) async fn run(
     node_id: &str,
     agent: &str,
@@ -278,6 +304,33 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<(String, Option<TokenUsage>, String), String> {
+    send_and_wait(node_id, agent, model, system, prompt, cancel, timeout, false).await
+}
+
+/// `run` for a computer that `mesh` chose and not the person.
+pub(crate) async fn run_moved(
+    node_id: &str,
+    agent: &str,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Result<(String, Option<TokenUsage>, String), String> {
+    send_and_wait(node_id, agent, model, system, prompt, cancel, timeout, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_and_wait(
+    node_id: &str,
+    agent: &str,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    moved: bool,
+) -> Result<(String, Option<TokenUsage>, String), String> {
     let link = crate::link_handle().ok_or("No paired computers are available.")?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let request = ModelRequest {
@@ -286,6 +339,7 @@ pub(crate) async fn run(
         model: model.to_string(),
         system: system.to_string(),
         prompt: prompt.to_string(),
+        moved,
     };
     let text = serde_json::to_string(&request).map_err(|error| error.to_string())?;
     if request.system.len().saturating_add(request.prompt.len()) > MAX_CONTENT_BYTES {
@@ -405,8 +459,26 @@ pub(crate) fn take_request(packet: &PeerPacket, text: &str) {
         );
         return;
     }
+    let place = if request.moved {
+        // Asked now and not at the last heartbeat: a switch that is off since then is off.
+        let place = crate::mesh::takes_work().then(MovedPlace::take).flatten();
+        if place.is_none() {
+            hosted().lock().unwrap().finish(&packet.node_id, &request.request_id);
+            send_response(&packet.node_id, ModelResponse {
+                request_id: request.request_id,
+                reply: None,
+                error: Some("That computer takes no moved work right now.".into()),
+            });
+            return;
+        }
+        place
+    } else {
+        None
+    };
     let node_id = packet.node_id.clone();
     tauri::async_runtime::spawn(async move {
+        let _place = place;
+        let _answering = crate::mesh::Answering::here();
         let result = async {
             let agent = crate::agents::by_id(&request.agent)
                 .ok_or("The model is no longer configured on its selected host.")?;
@@ -555,6 +627,24 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_answer_says_so_and_only_one_runs_at_a_time() {
+        let mut request = ModelRequest {
+            request_id: "r".into(), agent: "qwen".into(), model: "qwen:3b".into(), system: String::new(), prompt: "hello".into(), moved: false,
+        };
+        // A computer chosen by hand gets the same words as before, so older versions agree on them.
+        assert!(!serde_json::to_string(&request).unwrap().contains("moved"));
+        request.moved = true;
+        assert!(serde_json::from_str::<ModelRequest>(&serde_json::to_string(&request).unwrap()).unwrap().moved);
+        let earlier = r#"{"request_id":"r","agent":"qwen","model":"qwen:3b","system":"","prompt":"hello"}"#;
+        assert!(!serde_json::from_str::<ModelRequest>(earlier).unwrap().moved);
+
+        let place = MovedPlace::take().unwrap();
+        assert!(MovedPlace::take().is_none() && moved_here() == 1);
+        drop(place);
+        assert!(moved_here() == 0 && MovedPlace::take().is_some());
+    }
+
+    #[test]
     fn malformed_or_oversized_requests_are_rejected_before_inference() {
         let request = ModelRequest {
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -562,6 +652,7 @@ mod tests {
             model: "qwen:3b".into(),
             system: String::new(),
             prompt: "hello".into(),
+            moved: false,
         };
         assert!(valid_request(&request));
         assert!(!valid_request(&ModelRequest {
@@ -581,6 +672,7 @@ mod tests {
             model: "qwen:3b".into(),
             system: String::new(),
             prompt: "\\".repeat(MAX_CONTENT_BYTES / 2),
+            moved: false,
         };
         assert!(valid_request(&request), "raw request bytes remain bounded");
         assert!(

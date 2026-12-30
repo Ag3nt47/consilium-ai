@@ -397,7 +397,14 @@ pub async fn run(
             // its Consilium is older than the shape; text passes through unchanged.
             return Ok((in_words(name, system, reply), usage, model));
         }
+        // Nobody chose a computer for this model. This one may still be strained (see `mesh`).
+        if let Some(moved) = crate::mesh::moved(agent, requested_model, system, prompt, cancel, timeout).await {
+            let (answer, computer) = moved;
+            crate::local_work_log::written_on(computer);
+            return answer.map(|(reply, usage, model)| (in_words(name, system, reply), usage, model));
+        }
     }
+    let _answering = provider.local.then(crate::mesh::Answering::here);
     run_here(agent, name, provider, system, prompt, cancel, timeout, window).await
 }
 

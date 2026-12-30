@@ -593,7 +593,8 @@ impl Engine {
                     report.gaps.push(format!("Condition {} ({}): {why}", i + 1, one_line(&condition.text, 80)));
                 }
             }
-            match tasks::load_checked(self.store.dir()) {
+            let board = self.store.dir().to_path_buf();
+            match tokio::task::spawn_blocking(move || tasks::load_checked(&board)).await.map_err(|e| e.to_string()).and_then(|board| board) {
                 Ok(board) => {
                     let open = open_tasks(&board, events, mission.started_seq);
                     if !open.is_empty() {
