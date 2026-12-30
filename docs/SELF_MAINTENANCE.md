@@ -4,15 +4,15 @@ Three switches under Settings → Council, all off at first. Control Room → **
 
 | Switch | What it does |
 |---|---|
-| Start the night shift when the council is idle | Starts the [night shift](NIGHT_SHIFT.md) as you set it up when nobody has written and no AI, command or update is at work. It rests after each shift, longer after one that got nothing done, and spends no more in a day than you allow one night. Stop all ends it. |
+| Start the night shift when the council is idle | Starts the [night shift](NIGHT_SHIFT.md) as you set it up when nobody has written and no AI, command or update is at work. It rests after each shift, longer after one that got nothing done, and the shifts it begins in one day share the tokens you allow one night. When you write, or an update stands ready, it finishes the job it is on and begins no other. Stop all ends it at once. |
 | Keep work in copies out of each other's files | A file belongs to the first copy of the project that changed it, for as long as it stays changed there. AIs in the other copies are told; a night-shift job that holds a file of another does not count as finished. Nothing is locked on the disk. |
-| Hand faults straight back to the AI that made them | After an answer that changed files, those that no longer parse go back to the AI that wrote them, with the lines, at most twice. Then you are told. |
+| Hand faults straight back to the AI that made them | After an answer that changed files, those that no longer parse go back to the AI that answered last, with the lines, at most twice. Then you are told. When several AIs answered, or you changed files yourself meanwhile, Consilium cannot tell whose fault it is. |
 
 ## A job goes on, whoever does it
 
 Each night-shift job has a small checkpoint in the data folder: where it began, the commit it is at, the files it changed, what is not committed, the checks that ran with their results, and what is left. Consilium reads all of it from Git and the commands that ran; none of it is an AI's word. Whoever takes the job over is given it: a local AI when the cloud allowance is used up, the cloud AI when it is back, or either after a restart.
 
-Two linked computers that took the same entry of a list notice it, and the one that began later leaves it.
+Two linked computers that took the same entry of a list notice it, and the one that began later leaves it. If it has changed files by the time it notices, its copy is kept. Entries are compared by their titles, so two projects with an entry of the same name are taken for one.
 
 ## Files that are left out
 
@@ -20,7 +20,7 @@ Lock files, minified files and whatever Git marks as `linguist-generated` are na
 
 ## Syntax of more languages
 
-The check of changed files also asks `bash -n`, `gofmt`, `php -l` and `ruby -c`, for files of those kinds, when the program is installed. None of them runs the file.
+The check of changed files also asks `bash -n`, `gofmt`, `php -l` and `ruby -c`, for files of those kinds, when the program is installed. None of them runs the file. On macOS a script with newer syntax than its bash 3.2 knows is not asked about, and on Windows the bash that only starts Linux is not used.
 
 On the command line:
 
@@ -39,11 +39,11 @@ Control Room → **Hand-off check** (`?handoffs=1`) asks one AI four fixed, made
 
 ## Clearing up
 
-Control Room → **Clear up after finished work** (`?clearup=1`) lists copies and `consilium/` branches that no job needs. A copy can go only when every commit in it is on a branch of the project and nothing in it is uncommitted. A branch can go only when all its commits are in the current one. The rest is shown with the reason it stays. You approve each piece by name, and each is proven again just before it goes. Files that Git ignores are not looked at: they go with the copy.
+Control Room → **Clear up after finished work** (`?clearup=1`) lists copies and `consilium/` branches that no job needs. A copy can go only when every commit in it is on a branch of the project and nothing in it is uncommitted. One that holds a file Git ignores, such as `.env`, stays too, unless it is in a folder that a build or a test makes again (`node_modules`, `target`, `dist` and the like). A branch can go only when all its commits are in the current one. The rest is shown with the reason it stays. You approve each piece by name, and each is proven again just before it goes.
 
 ## What the engine spends its time on
 
-Control Room → **The app's own steps** (`?steptimes=1`) counts how long each kind of request waits and runs. Only names from the program, counts and milliseconds are kept. The night shift gives the slowest ones to a job that looks for an improvement in Consilium itself.
+Control Room → **The app's own steps** (`?steptimes=1`) counts how long each kind of request waits and runs. Only names from the program, counts and milliseconds are kept. While it is on, the night shift gives the slowest ones to a job that looks for an improvement in Consilium itself.
 
 ## Not shown to work here
 

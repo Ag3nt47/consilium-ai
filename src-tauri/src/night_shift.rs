@@ -204,6 +204,16 @@ pub struct Shift {
     /// Whether it already looked for an improvement of its own.
     #[serde(default)]
     pub looked: bool,
+    /// Fewer tokens than the settings allow, for one that `idle_maintenance` began.
+    #[serde(default)]
+    pub budget: Option<u64>,
+    /// No job begins any more, and why: it ends with the one it is on.
+    #[serde(default)]
+    pub closing: Option<String>,
+}
+
+impl Shift {
+    fn allowed(&self, limit: u64) -> u64 { self.budget.map_or(limit, |budget| budget.min(limit)) }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -580,6 +590,7 @@ impl Engine {
             // The next one starts at the next look.
             if moved || at_work.len() >= all.settings.abreast as usize { return Ok(()); }
         }
+        if let Some(why) = &shift.closing { return if others { Ok(()) } else { self.night_end(why) }; }
         // Work the person was asked about, and has since answered.
         for job in all.jobs.iter().filter(|job| job.state == State::NeedsYou) {
             let Some(conversation) = &job.conversation else { continue };
@@ -599,7 +610,7 @@ impl Engine {
         if shift.until.is_some_and(|until| now >= until) { return self.night_end("The night is over."); }
         if shift.in_a_row >= BREAKER { return self.night_end(&format!("{BREAKER} jobs in a row could not be finished, so something other than the jobs is wrong.")); }
         if shift.done + shift.set_aside >= limits.jobs { return self.night_end("It did as many jobs as you allowed."); }
-        if shift.tokens >= limits.tokens { return self.night_end("It used the tokens you allowed."); }
+        if shift.tokens >= shift.allowed(limits.tokens) { return self.night_end("It used the tokens you allowed."); }
         // The person's own work goes first.
         if let Some(busy) = self.running_ids().into_iter().find(|id| !all.jobs.iter().any(|job| job.conversation.as_deref() == Some(id))) {
             let title = self.store.meta(&busy).map(|meta| meta.title).unwrap_or_else(|_| "another conversation".into());
@@ -630,6 +641,20 @@ impl Engine {
             let project = all.project.as_deref().ok_or("Choose a conversation with a project folder first.")?;
             night_copy::repo_of(Path::new(project))?;
             all.shift = Some(Shift { started: now, until, ..Shift::default() });
+            Ok(())
+        })
+    }
+
+    /// Begins a shift that nobody asked for just now, with what is left of the day's tokens.
+    pub(crate) fn night_begin_idle(self: &Arc<Self>, budget: u64, now: u64) -> Result<(), String> {
+        self.night_begin(None, now)?;
+        edit(&self.data, |all| { if let Some(shift) = all.shift.as_mut() { shift.budget = Some(budget); } Ok(()) })
+    }
+
+    /// Lets the shift that began at `started` finish the job it is on, and begin no other.
+    pub(crate) fn night_close(&self, started: u64, why: &str) -> Result<(), String> {
+        edit(&self.data, |all| {
+            if let Some(shift) = all.shift.as_mut().filter(|shift| shift.ended.is_none() && shift.started == started && shift.closing.is_none()) { shift.closing = Some(why.to_owned()); }
             Ok(())
         })
     }
@@ -752,9 +777,14 @@ impl Engine {
 
     fn night_leave_to_other(self: &Arc<Self>, job: &Job) -> Result<(), String> {
         if let Some(conversation) = &job.conversation { self.night_quiet(conversation); }
-        night_copy::remove(&self.data, Path::new(&job.project), &job.id, true)?;
+        // The other conversation may arrive late, after a night without a connection. Work that was
+        // done here by then stays in its copy until the person says otherwise.
+        let worked = job.copy.as_deref().zip(job.base.as_deref()).is_some_and(|(copy, base)| !night_copy::touched(Path::new(copy), base).is_ok_and(|files| files.is_empty()));
+        if !worked { night_copy::remove(&self.data, Path::new(&job.project), &job.id, true)?; }
         edit_job(&self.data, &job.id, |job| {
-            (job.state, job.why, job.ended, job.copy) = (State::SetAside, Some("A linked computer began this entry first and is on it.".into()), Some(now_ms()), None);
+            (job.state, job.ended) = (State::SetAside, Some(now_ms()));
+            job.why = Some(if worked { "A linked computer began this entry first and is on it. What was done here is kept in its copy." } else { "A linked computer began this entry first and is on it." }.into());
+            if !worked { job.copy = None; }
         })
     }
 
@@ -864,7 +894,7 @@ impl Engine {
         if shift.until.is_some_and(|until| now >= until) {
             return self.night_end("The night is over. The job it was on goes on next time.").map(|_| Next::Done);
         }
-        if shift.tokens + used.saturating_sub(job.tokens) >= all.settings.tokens {
+        if shift.tokens + used.saturating_sub(job.tokens) >= shift.allowed(all.settings.tokens) {
             return self.night_end("It used the tokens you allowed. The job it was on goes on next time.").map(|_| Next::Done);
         }
         // Usage limits end and programs start: no reason to give up on a job, or to count it as tried.

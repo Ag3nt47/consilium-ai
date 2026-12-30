@@ -156,11 +156,12 @@ pub fn words(action: &Value) -> Result<String, String> {
 pub fn approved(engine: &Arc<Engine>, ok: Approved) {
     let conversation = ok.conversation().to_owned();
     let said = if ok.action()["do"] == "merge" {
-        candidate::merge(engine, &ok).and_then(|()| {
+        candidate::merge(engine, &ok).map(|()| {
             let id = ok.action()["run"].as_str().unwrap_or_default();
-            edit(&engine.data, |all| { if let Some(one) = all.iter_mut().find(|one| one.id == id) { one.state = State::Merged; } Ok(()) })?;
+            // It is merged by now, whatever happens to the list.
+            let noted = edit(&engine.data, |all| { if let Some(one) = all.iter_mut().find(|one| one.id == id) { one.state = State::Merged; } Ok(()) });
             engine.ui.signal(CHANGED, &json!({ "id": id }));
-            Ok("Merged. Its panel shows when it is on GitHub, checked there and in a release.".to_owned())
+            format!("Merged. Its panel shows when it is on GitHub, checked there and in a release.{}", noted.err().map(|why| format!(" The list could not be brought up to date: {why}")).unwrap_or_default())
         })
     } else {
         let mind = Arc::new(Council { engine: engine.clone(), conversation: conversation.clone() });
@@ -207,6 +208,8 @@ fn over(one: &mut Proposal, state: State, why: Option<String>) {
 }
 
 async fn whole(engine: &Arc<Engine>, one: Proposal, mind: Arc<dyn Mind>, stop: CancellationToken) {
+    // Ends the watch below too, should anything in here fail.
+    let _ends = stop.clone().drop_guard();
     let (job, project, conversation) = (one.job(), PathBuf::from(&one.project), one.conversation.clone());
     let watch = tokio::spawn(candidate::until_stopped(engine.clone(), SWITCH, one.started, stop.clone()));
     let mut work = Work { engine: engine.clone(), one, mind, stop, copy: PathBuf::new() };
@@ -584,14 +587,14 @@ pub async fn update_proposal_merge(state: tauri::State<'_, crate::AppState>, id:
     crate::ui_request::blocking(move || ask_merge(&engine, &id)).await
 }
 
-/// Takes a proposal off the list, and its branch with it.
+/// Takes a proposal off the list, and its branch with it unless somebody went on working there.
 #[tauri::command]
 pub async fn update_proposal_remove(state: tauri::State<'_, crate::AppState>, id: String) -> Result<(), String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
         if active(&id) { return Err("Stop it first.".into()); }
         let one = find(&engine, &id)?;
-        night_copy::remove(&engine.data, Path::new(&one.project), &one.job(), true)?;
+        candidate::forget(&engine, &one.project, &one.job(), one.commit.as_deref())?;
         edit(&engine.data, |all| { all.retain(|one| one.id != id); Ok(()) })
     }).await
 }

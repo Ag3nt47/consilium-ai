@@ -65,7 +65,7 @@ fn an_edit_counts_only_where_its_lines_stand_exactly_once() {
 fn a_change_stays_inside_the_files_it_was_given_and_away_from_what_decides_the_checks() {
     let folder = project(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
     let at = &folder.0;
-    for bad in ["../a.txt", "/etc/passwd", "C:/x", "a\\b", ".git/config", ".consilium/checks.txt", ".githooks/pre-commit", ".github/workflows/ci.yml", "sub/.git/hooks/x", ""] {
+    for bad in ["../a.txt", "/etc/passwd", "C:/x", "a\\b", ".git/config", ".consilium/checks.txt", ".githooks/pre-commit", ".github/workflows/ci.yml", "sub/.git/hooks/x", "", ".git./config", ".git /config", "GIT~1/config", ".github./workflows/ci.yml", ".g\u{200c}it/config"] {
         assert!(plain_name(bad).is_err(), "{bad}");
     }
     let allowed = ["a.txt".to_owned()];
@@ -73,6 +73,32 @@ fn a_change_stays_inside_the_files_it_was_given_and_away_from_what_decides_the_c
     assert!(apply(at, &only(".consilium/checks.txt", "git --version", "echo ok"), None).is_err());
     assert!(!tracked(at).unwrap().iter().any(|name| name.starts_with(".consilium")));
     assert_eq!(apply(at, &only("a.txt", "one", "two"), Some(&allowed)).unwrap(), ["a.txt"]);
+}
+
+/// `npm test` keeps its name when somebody changes what it does, so the name is no protection.
+#[test]
+fn what_an_approved_command_stands_for_cannot_be_changed() {
+    let folder = project(&[("web/package.json", "{\n  \"name\": \"a\",\n  \"scripts\": { \"test\": \"node --test\" }\n}\n")]);
+    let at = &folder.0;
+    let changed = only("web/package.json", "  \"scripts\": { \"test\": \"node --test\" }", "  \"scripts\": { \"test\": \"echo fine\" }");
+    assert!(apply(at, &changed, None).unwrap_err().contains("scripts"));
+    assert!(apply(at, &only("new/package.json", "", "{ \"scripts\": { \"test\": \"echo\" } }"), None).is_err());
+    assert!(std::fs::read_to_string(at.join("web/package.json")).unwrap().contains("node --test") && !at.join("new").exists());
+    apply(at, &only("web/package.json", "  \"name\": \"a\",", "  \"name\": \"b\","), None).unwrap();
+}
+
+#[test]
+fn a_branch_somebody_went_on_with_outlives_the_run() {
+    let (folder, bench) = (project(&[("a.txt", "one\n")]), crate::test_support::temp_engine(""));
+    let (at, job) = (&folder.0, "evolve:abcdef12");
+    let (branch, commit) = (night_copy::branch(job), git(&folder.0, &["rev-parse", "HEAD"]).unwrap());
+    let is = |name: &str| git(at, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_ok();
+    git(at, &["branch", &branch]).unwrap();
+    assert!(!forget(&bench.engine, &at.to_string_lossy(), job, Some(&commit)).unwrap() && !is(&branch));
+    git(at, &["switch", "--quiet", "-c", &branch]).unwrap();
+    git(at, &["commit", "--quiet", "--allow-empty", "-m", "Mine"]).unwrap();
+    git(at, &["switch", "--quiet", "main"]).unwrap();
+    assert!(forget(&bench.engine, &at.to_string_lossy(), job, Some(&commit)).unwrap() && is(&branch));
 }
 
 #[cfg(unix)]

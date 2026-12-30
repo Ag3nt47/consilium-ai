@@ -35,7 +35,7 @@ export function SelfMaintenancePanel({ ctx, onClose }: PanelProps) {
   useEffect(() => { void refresh(); }, [idle.on, ctx.busy, refresh]);
   const data = upkeep.data;
   return (
-    <Dialog size="wide" title="Upkeep by itself" note="Work that goes on without a message from you, and gives way as soon as you need the council." onClose={onClose}
+    <Dialog size="wide" title="Upkeep by itself" note="Work that goes on without a message from you, and gives way when you need the council." onClose={onClose}
       footer={<><button type="button" className="btn ghost" onClick={() => { onClose(); ctx.run("night-shift"); }}>Set up the night shift</button><button type="button" className="btn primary" onClick={onClose}>Done</button></>}>
       <div className="upkeep-parts">
         <Section title="When the council is idle">

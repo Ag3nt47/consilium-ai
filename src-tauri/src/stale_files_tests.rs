@@ -81,6 +81,42 @@ fn a_branch_goes_only_when_merged_unused_and_unchanged() {
 }
 
 #[test]
+fn a_file_only_git_ignores_keeps_its_copy_and_a_loose_head_keeps_every_branch() {
+    if cfg!(windows) { return; }
+    let (bench, project) = setup();
+    std::fs::write(project.0.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    git(&project.0, &["add", ".gitignore"]).unwrap();
+    git(&project.0, &["commit", "--quiet", "-m", "Ignore"]).unwrap();
+    let (built, secret) = (copy(&bench, &project, "built"), copy(&bench, &project, "secret"));
+    for copy in [&built, &secret] { std::fs::create_dir_all(copy.join("target")).unwrap(); std::fs::write(copy.join("target/app"), "x").unwrap(); }
+    std::fs::create_dir_all(secret.join("server")).unwrap();
+    std::fs::write(secret.join("server/.env"), "A=1\n").unwrap();
+    git(&project.0, &["branch", "consilium/night-merged"]).unwrap();
+    age(&bench);
+    let found = look(&bench.engine).unwrap();
+    assert_eq!(stale(&found), ["built", "consilium/night-merged"], "{found:?}");
+    assert!(why(&found, "secret").contains("“server”"));
+    git(&project.0, &["switch", "--quiet", "--detach"]).unwrap();
+    assert!(why(&look(&bench.engine).unwrap(), "consilium/night-merged").contains("no branch checked out"));
+}
+
+/// The whole way: the card, the person's yes, and the note of what went.
+#[tokio::test]
+async fn nothing_goes_before_the_yes_and_the_answer_says_what_went() {
+    let (bench, project) = setup();
+    git(&project.0, &["branch", "consilium/night-merged"]).unwrap();
+    let talk = bench.engine.store.list()[0].id.clone();
+    let there = || git(&project.0, &["rev-parse", "--verify", "refs/heads/consilium/night-merged"]).is_ok();
+    let mark = mark(&look(&bench.engine).unwrap().stale[0]);
+    ask(&bench.engine, &talk, &[mark]).unwrap();
+    assert!(there());
+    let request = bench.engine.store.load(&talk).unwrap().last().unwrap().requests[0].clone();
+    bench.engine.send(&talk, &format!("Approved: {request}"), vec![], 1).unwrap();
+    bench.until(|_| bench.texts(&talk).iter().any(|text| text.contains("Deleted 1 piece"))).await;
+    assert!(!there());
+}
+
+#[test]
 fn a_list_that_cannot_be_read_never_counts_as_no_jobs() {
     let (bench, _project) = setup();
     std::fs::write(bench.engine.data.join("evolve.json"), "{ not a list").unwrap();
@@ -91,6 +127,6 @@ fn a_list_that_cannot_be_read_never_counts_as_no_jobs() {
 fn the_card_names_each_piece() {
     let action = json!({ "items": [{ "kind": "copy", "name": "abc", "project": "", "at": "1" }, { "kind": "branch", "name": "consilium/night-x", "project": "/work/site", "at": "2" }] });
     let said = words(&action).unwrap();
-    assert!(said.contains("the copy abc") && said.contains("the merged branch consilium/night-x in site") && said.starts_with("delete for good"));
+    assert!(said.contains("the copy abc") && said.contains("the merged branch consilium/night-x in /work/site") && said.starts_with("delete for good"));
     assert!(words(&json!({ "items": [] })).is_err() && words(&json!({ "items": vec![action["items"][0].clone(); 9] })).is_err());
 }

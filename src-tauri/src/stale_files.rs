@@ -1,7 +1,8 @@
 //! Finds what Consilium's own work left behind and proves, one by one, that nothing is lost with it:
 //!
 //! - a copy of a project (night shift, code trials, update proposals) that no job knows any more,
-//!   when every commit in it is also in the project and nothing in it is uncommitted;
+//!   when every commit in it is also in the project, nothing in it is uncommitted, and what Git
+//!   ignores in it is only what a build makes again;
 //! - a `consilium/` branch whose commits are all in the project's current one.
 //!
 //! Whatever cannot be proven is shown with the reason and cannot be chosen. Nothing goes without
@@ -88,6 +89,20 @@ fn weigh(folder: &Path) -> u64 {
     sum
 }
 
+/// Folders that installing, building or testing fills again.
+const MADE_AGAIN: [&str; 22] = [
+    "node_modules", "target", "dist", "build", "out", "coverage", "test-artifacts", ".build-tmp", ".next", ".nuxt", ".svelte-kit", ".vite", ".turbo", ".parcel-cache", ".gradle", ".build",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".cache",
+];
+
+/// The first ignored file that no build would make again: a `.env`, a database, notes.
+fn precious(copy: &Path) -> Result<Option<String>, String> {
+    let ignored = git(copy, &["-c", "core.quotePath=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
+    Ok(ignored.split('\0').map(|name| name.trim_end_matches('/')).filter(|name| !name.is_empty())
+        .find(|name| !name.split('/').any(|part| MADE_AGAIN.contains(&part)) && ![".pyc", ".tsbuildinfo", ".DS_Store", "Thumbs.db"].iter().any(|end| name.ends_with(end)))
+        .map(str::to_owned))
+}
+
 /// Why nothing is lost with this copy, or why that cannot be said.
 fn prove_copy(root: &Path, projects: &[PathBuf]) -> Result<(String, String), String> {
     let mut inside = std::fs::read_dir(root).map_err(|_| "It cannot be read.")?.flatten().map(|entry| entry.path())
@@ -100,6 +115,7 @@ fn prove_copy(root: &Path, projects: &[PathBuf]) -> Result<(String, String), Str
     // The mark is set last: without it the copy was never whole, and no job began in it.
     let Ok(began) = git(&copy, &["rev-parse", "--verify", "refs/consilium/began"]) else { return Err("It was never finished being made, so what is in it cannot be told.".into()) };
     if !git(&copy, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() { return Err("It holds changes that were never committed.".into()); }
+    if let Some(name) = precious(&copy)? { return Err(format!("It holds “{name}”, which Git ignores and no build makes again.")); }
     let head = git(&copy, &["rev-parse", "HEAD"])?;
     let mut commits: BTreeSet<String> = git(&copy, &["for-each-ref", "--format=%(objectname)"])?.lines().map(str::to_owned).collect();
     commits.insert(head.clone());
@@ -117,10 +133,11 @@ fn prove_copy(root: &Path, projects: &[PathBuf]) -> Result<(String, String), Str
 
 fn prove_branch(project: &Path, branch: &str) -> Result<(String, String), String> {
     let at = git(project, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).map_err(|_| "It is gone already.")?;
+    // With no branch checked out, nothing would hold those commits for good.
+    let Ok(into) = git(project, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else { return Err("The project has no branch checked out, so nothing says that its work is kept.".into()) };
     let used = git(project, &["worktree", "list", "--porcelain"])?;
     if used.lines().any(|line| line == format!("branch refs/heads/{branch}")) { return Err("It is open in a folder right now.".into()); }
     if git(project, &["merge-base", "--is-ancestor", &at, "HEAD"]).is_err() { return Err("It has commits that are not merged.".into()); }
-    let into = git(project, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
     Ok((at, format!("All its commits are in “{into}”.")))
 }
 
@@ -184,12 +201,18 @@ fn chosen(action: &Value) -> Result<Vec<Item>, String> {
 pub fn words(action: &Value) -> Result<String, String> {
     let named: Vec<String> = chosen(action)?.iter().map(|item| match item.kind {
         Kind::Copy => format!("the copy {}", item.name),
-        Kind::Branch => format!("the merged branch {} in {}", item.name, Path::new(&item.project).file_name().unwrap_or_default().to_string_lossy()),
+        Kind::Branch => format!("the merged branch {} in {}", item.name, item.project),
     }).collect();
     Ok(format!("delete for good what finished work left behind: {}. Nothing in them is missing from your projects; each is checked again first", named.join(", ")))
 }
 
+/// Proving and deleting can take a while, so the answer does not wait for it.
 pub fn approved(engine: &Arc<Engine>, ok: Approved) {
+    let owner = engine.clone();
+    engine.background(async move { let _ = tokio::task::spawn_blocking(move || finish(&owner, &ok)).await; });
+}
+
+fn finish(engine: &Arc<Engine>, ok: &Approved) {
     let (gone, stayed) = match clear(engine, ok.action()) { Ok(done) => done, Err(why) => { let _ = engine.note(ok.conversation(), &format!("Nothing was deleted: {why}")); return; } };
     let mut said = format!("Deleted {gone} {}.", if gone == 1 { "piece" } else { "pieces" });
     for (name, why) in stayed { said.push_str(&format!("\n- {name} stays: {why}")); }
@@ -197,7 +220,7 @@ pub fn approved(engine: &Arc<Engine>, ok: Approved) {
 }
 
 type Stayed = Vec<(String, String)>;
-/// Called by `approved` alone, and by the tests. Returns how many went, and what stayed and why.
+/// Called by `finish` alone, and by the tests. Returns how many went, and what stayed and why.
 fn clear(engine: &Arc<Engine>, action: &Value) -> Result<(usize, Stayed), String> {
     let (items, now) = (chosen(action)?, look(engine)?);
     let (mut gone, mut stayed) = (0, Vec::new());

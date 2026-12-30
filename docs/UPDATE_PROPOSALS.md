@@ -10,6 +10,8 @@ One proposal is one small change with its evidence.
 4. What passes is one commit on `consilium/update-…`. You read it, and a card asks whether to merge it.
 5. From then on the panel shows how far it is: merged, on GitHub, checked there, in a release, in the build that runs here.
 
+A change cannot touch the lists of checks and hooks or the scripts of a `package.json`. It can change a test, and a weakened one would pass: that is what the reviewer and your own reading are for.
+
 Pushing and releasing stay yours. With only one AI ready there is no second reader, and the panel says so.
 
 Code: `src-tauri/src/update_proposal.rs`, `src/features/update-proposals/`. Tests: `update_proposal_tests.rs`.

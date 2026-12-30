@@ -11,6 +11,8 @@ You name up to four files, what you want, and a command that measures it. The AI
 
 The AIs only write text: they have no tools here. What they wrote does run, with your rights, when the checks and the measurement run it. The copy keeps your project apart. It is not a sandbox.
 
+A change can touch neither `.git`, `.github`, `.githooks`, `.husky` and `.consilium` nor the scripts of a `package.json`. Tests and build files are source like any other: if you name one, or your measuring script, an AI can change what it proves. Read the patch before you merge.
+
 A run stops when you press Stop, turn the switch off or close Consilium. What it had measured stays in the list.
 
 Code: `src-tauri/src/evolve.rs`, `src-tauri/src/candidate.rs`, `src/features/evolve/`. Tests: `evolve_tests.rs`, `candidate_tests.rs`, `tests/evolve.test.mjs`.

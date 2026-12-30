@@ -217,7 +217,7 @@ pub fn words(action: &Value) -> Result<String, String> {
 pub fn approved(engine: &Arc<Engine>, ok: Approved) {
     let conversation = ok.conversation().to_owned();
     let said = if ok.action()["do"] == "merge" {
-        merge(engine, &ok).map(|()| "Merged. Run the project once more before you share it.".to_owned())
+        merge(engine, &ok)
     } else {
         let mind = Arc::new(Council { engine: engine.clone(), conversation: conversation.clone() });
         begin(engine, &conversation, ok.action(), mind).map(|()| "The run has started. Its panel shows every change it tries and what each measured.".to_owned())
@@ -225,12 +225,13 @@ pub fn approved(engine: &Arc<Engine>, ok: Approved) {
     let _ = engine.note(&conversation, &match said { Ok(text) => text, Err(why) => format!("Nothing was done: {why}") });
 }
 
-fn merge(engine: &Arc<Engine>, ok: &Approved) -> Result<(), String> {
+fn merge(engine: &Arc<Engine>, ok: &Approved) -> Result<String, String> {
     candidate::merge(engine, ok)?;
     let id = ok.action()["run"].as_str().unwrap_or_default().to_owned();
-    edit(&engine.data, |all| { if let Some(run) = all.iter_mut().find(|run| run.id == id) { run.state = State::Merged; } Ok(()) })?;
+    let noted = edit(&engine.data, |all| { if let Some(run) = all.iter_mut().find(|run| run.id == id) { run.state = State::Merged; } Ok(()) });
     engine.ui.signal(CHANGED, &json!({ "id": id }));
-    Ok(())
+    // It is merged by now, whatever happens to the list.
+    Ok(format!("Merged. Run the project once more before you share it.{}", noted.err().map(|why| format!(" The list of runs could not be brought up to date: {why}")).unwrap_or_default()))
 }
 
 /// Starts what was approved. Called by `approved` alone, and by the tests with made-up AIs.
@@ -279,6 +280,8 @@ fn over(run: &mut Run, state: State, why: String) {
 }
 
 async fn whole(engine: &Arc<Engine>, run: Run, mind: Arc<dyn Mind>, stop: CancellationToken) {
+    // Ends the watch below too, should anything in here fail.
+    let _ends = stop.clone().drop_guard();
     let (job, project, conversation) = (run.job(), PathBuf::from(&run.project), run.conversation.clone());
     let watch = tokio::spawn(candidate::until_stopped(engine.clone(), SWITCH, run.started, stop.clone()));
     let mut trial = Trial { engine: engine.clone(), run, mind, stop, copy: PathBuf::new() };
@@ -504,7 +507,7 @@ Begin with one line: IDEA: <what you change and why it should help>. Then write 
         match ran.code {
             Some(0) => {}
             None => return Err(format!("The measurement took longer than {} minutes.", ONE_RUN.as_secs() / 60)),
-            Some(code) => return Err(format!("The measurement ended with an error ({code}): {}", crate::work_check::evidence(&ran.output))),
+            Some(code) => return Err(format!("The measurement ended with an error ({code}): {}", crate::redact::scrub(&crate::work_check::evidence(&ran.output)))),
         }
         match self.run.plan.reading {
             Reading::Time => Ok((ran.took.as_secs_f64() * 1000.0 * 10.0).round() / 10.0),
@@ -685,14 +688,14 @@ fn ask_merge(engine: &Arc<Engine>, id: &str) -> Result<String, String> {
     crate::feature_approval::ask(engine, &run.conversation, SWITCH, candidate::merge_action(&run.id, &run.job(), &run.project, commit, &title)?)
 }
 
-/// Takes a run off the list, with its branch unless that was merged.
+/// Takes a run off the list, and its branch with it unless somebody went on working there.
 #[tauri::command]
 pub async fn evolve_remove(state: tauri::State<'_, crate::AppState>, id: String) -> Result<(), String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
         if active(&id) { return Err("Stop the run first.".into()); }
         let run = find(&engine, &id)?;
-        night_copy::remove(&engine.data, Path::new(&run.project), &run.job(), true)?;
+        candidate::forget(&engine, &run.project, &run.job(), run.commit.as_deref())?;
         edit(&engine.data, |all| { all.retain(|run| run.id != id); Ok(()) })
     }).await
 }

@@ -740,6 +740,57 @@ async fn of_two_computers_on_one_entry_the_later_one_leaves_it() {
     let left = bench.jobs().into_iter().find(|job| job.id == mine.id).unwrap();
     assert_eq!((left.state, left.copy.as_deref()), (State::SetAside, None));
     assert!(left.why.unwrap().contains("linked computer") && !Path::new(mine.copy.as_deref().unwrap()).exists());
+    // A copy that arrives after a night without a connection does not cost the work done meanwhile.
+    std::fs::write(Path::new(other.copy.as_deref().unwrap()).join("page.html"), "made here\n").unwrap();
+    bench.engine.night_leave_to_other(&other).unwrap();
+    let kept = bench.jobs().into_iter().find(|job| job.id == other.id).unwrap();
+    assert!(kept.state == State::SetAside && kept.why.unwrap().contains("kept in its copy"));
+    assert!(Path::new(&kept.copy.unwrap()).join("page.html").exists());
     // What the person asked for here is theirs, whoever else does the same.
     assert!(!taken(&Job { source: Source::You, ..mine }));
+}
+
+/// It begins with nobody there, spends only what is left of the day, and once the person writes it
+/// finishes the job it is on and begins no other.
+#[tokio::test]
+async fn a_shift_that_began_by_itself_gives_way_to_the_person() {
+    let bench = bench(good);
+    let write = |text: &str| bench.engine.store.append(&bench.home, "human", "message", vec![], text).unwrap();
+    crate::features::set(&bench.data.0, crate::idle_maintenance::SWITCH, true).unwrap();
+    let (first, second) = (bench.add("Make a page"), bench.add("Make another"));
+    write("Hello");
+    // Other tests of this process run commands too, and it waits for those.
+    let look = async |at: u64| loop {
+        let said = crate::idle_maintenance::look(&bench.engine, at).unwrap();
+        if said != "A command is running." { break said; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(look(now_ms()).await, "You wrote a moment ago. It waits 20 more minutes.");
+    std::fs::write(bench.data.0.join("idle-maintenance.json"), format!(r#"[{{"at":{},"tokens":500}}]"#, now_ms())).unwrap();
+    // Later, as far as this look can tell; the shift counts from then.
+    let later = now_ms() + 21 * MINUTE;
+    assert!(look(later).await.contains("It began with “Make a page”"));
+    assert_eq!(bench.shift().budget, Some(Settings::default().tokens - 500), "what the day has cost already is taken off");
+    edit(&bench.data.0, |all| { all.shift.as_mut().unwrap().started = now_ms(); Ok(()) }).unwrap();
+    std::fs::write(bench.data.0.join("idle-maintenance.json"), format!(r#"[{{"at":{},"tokens":0}}]"#, bench.shift().started)).unwrap();
+    bench.until("the first job is begun", |bench| bench.jobs()[0].conversation.is_some()).await;
+    crate::idle_maintenance::look(&bench.engine, now_ms()).unwrap();
+    assert_eq!(bench.shift().closing, None, "the job's own first message is not the person's");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    write("I am back");
+    crate::idle_maintenance::look(&bench.engine, now_ms()).unwrap();
+    assert!(bench.shift().closing.is_some());
+    bench.to_the_end().await;
+    let state = |id: &str| bench.jobs().into_iter().find(|job| job.id == id).unwrap().state;
+    assert_eq!((state(&first), state(&second)), (State::Ready, State::Waiting));
+    assert_eq!(bench.shift().why.as_deref(), Some("It gave way to your work."));
+}
+
+#[tokio::test]
+async fn a_shift_with_less_than_a_night_to_spend_stops_there() {
+    let bench = bench(good);
+    bench.add("Make a page");
+    bench.engine.night_begin_idle(0, now_ms()).unwrap();
+    bench.engine.night_step(now_ms()).unwrap();
+    assert!(bench.shift().why.unwrap().contains("used the tokens") && bench.jobs()[0].conversation.is_none());
 }

@@ -13,7 +13,7 @@ export default defineFeature({
     note: "Counts and milliseconds for each kind of request the window makes, kept on this computer. Never what was asked or answered. The night shift can use the slowest ones as evidence.",
     pane: "application",
     needs: "",
-    widens_ai: false,
+    widens_ai: true,
   }],
   tiles: [{
     id: "step-times", station: "measure", order: 64, title: "The app's own steps", keywords: "profiling performance slow latency requests",

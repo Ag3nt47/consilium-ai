@@ -8,7 +8,9 @@
 //!
 //! The copy keeps the work apart. It is not a sandbox: a check or a measurement that runs there
 //! runs what the AI wrote, with the person's rights. So the person approves the exact commands
-//! first (`feature_approval`), and the files that define checks and hooks can never be edited.
+//! first (`feature_approval`). A change can touch neither the lists of checks and hooks nor the
+//! scripts of a package.json, so the commands stay the ones that were approved. Tests, build files
+//! and other code those commands run can change like any source; the person sees the whole patch.
 
 use crate::agents::{self, AgentReply};
 use crate::config::Access;
@@ -166,6 +168,14 @@ pub fn plain_name(file: &str) -> Result<(), String> {
     if file.is_empty() || file.contains(['\\', ':', '\0']) || file.chars().any(char::is_control) || !path.components().all(|part| matches!(part, Component::Normal(_))) {
         return Err(format!("“{file}” is not a file inside the project."));
     }
+    // Names that Windows or macOS would take for another one: ".git.", "GIT~1", or with a
+    // character nobody sees in the middle.
+    let alias = |part: &str| part.ends_with(['.', ' ']) || part.starts_with(' ')
+        || part.split_once('~').is_some_and(|(_, end)| end.starts_with(|c: char| c.is_ascii_digit()))
+        || part.chars().any(|c| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'));
+    if file.split('/').any(alias) {
+        return Err(format!("“{}” is a name that not every system reads alike.", file.escape_debug()));
+    }
     let lower = file.to_lowercase();
     let first = lower.split('/').next().unwrap_or_default();
     // What decides which checks run, what runs at a commit, and what runs on GitHub.
@@ -231,6 +241,15 @@ pub fn apply(copy: &Path, edits: &[Edit], allowed: Option<&[String]>) -> Result<
         return Err("The answer has no edit in it.".into());
     }
     for (file, text) in &files {
+        // `npm test` is what these say it is, and the person approved it as it stands now.
+        if file.to_lowercase().rsplit('/').next() == Some("package.json") {
+            let before = if copy.join(file).exists() { read(copy, file)? } else { String::new() };
+            if scripts(&before) != scripts(text) {
+                return Err(format!("It changes the scripts of “{file}”, which decide what the approved commands run."));
+            }
+        }
+    }
+    for (file, text) in &files {
         let at = copy.join(file);
         if let Some(folder) = at.parent() {
             std::fs::create_dir_all(folder).map_err(|e| format!("“{file}” could not be written: {e}"))?;
@@ -238,6 +257,10 @@ pub fn apply(copy: &Path, edits: &[Edit], allowed: Option<&[String]>) -> Result<
         std::fs::write(&at, text).map_err(|e| format!("“{file}” could not be written: {e}"))?;
     }
     Ok(files.into_keys().collect())
+}
+
+fn scripts(package: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(package.trim_start_matches('\u{feff}')).ok()?.get("scripts").cloned()
 }
 
 fn replace_once(text: &str, edit: &Edit) -> Result<String, String> {
@@ -405,7 +428,7 @@ pub async fn check(data: &Path, copy: &Path, base: Option<&str>, expected: &[Str
 
 fn told(verdict: Result<Verdict, String>) -> Result<String, Refused> {
     match verdict {
-        Ok(Verdict::Failed { check, evidence }) => Err(Refused::Failed { check, evidence }),
+        Ok(Verdict::Failed { check, evidence }) => Err(Refused::Failed { check, evidence: crate::redact::scrub(&evidence) }),
         Ok(Verdict::Passed { ran, skipped, .. }) => {
             let mut text = if ran.is_empty() { "none could run".to_owned() } else { format!("{} passed", ran.join(", ")) };
             if !skipped.is_empty() { text.push_str(&format!("; not counted: {}", skipped.join(", "))); }
@@ -463,6 +486,16 @@ pub fn merge(engine: &Engine, approved: &crate::feature_approval::Approved) -> R
         return Err("Another branch is checked out now.".into());
     }
     night_copy::merge(project, text("job"), text("title"), Some(text("onto")))
+}
+
+/// Takes a run's branch away with it, unless somebody has gone on working on that branch.
+/// Returns whether the branch stays.
+pub fn forget(engine: &Engine, project: &str, job: &str, commit: Option<&str>) -> Result<bool, String> {
+    let project = Path::new(project);
+    let at = night_copy::repo_of(project).ok().and_then(|repo| git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", night_copy::branch(job))]).ok());
+    let stays = at.is_some() && at.as_deref() != commit;
+    night_copy::remove(&engine.data, project, job, !stays)?;
+    Ok(stays)
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 //! After an answer in a conversation with a project folder, the files that changed since the
 //! person's message are read the way `file_check` reads them: does it parse, are there marks of a
 //! merge left, does an import lead nowhere. No command of the project runs and no AI is asked. What
-//! is found goes back to the AI that answered last, once with the exact lines, and once more if
+//! is found goes back to the AI that answered last (which file is whose cannot be told when several
+//! answered), once with the exact lines, and once more if
 //! other faults are left after that. Then the person is told and it stops.
 //!
 //! A mission and the night shift check their work at the end by themselves; this is for the
@@ -67,7 +68,10 @@ fn one(engine: &Arc<Engine>, conversation: &str, look: &Look) -> Result<(), Stri
         return Ok(());
     }
     let events = engine.store.load(conversation)?;
-    let Some(asked) = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message") else { return Ok(()) };
+    // Only an AI that may change files here can have made them, or mend them.
+    if matches!(engine.config.access(&look.agent), crate::config::Access::Chat | crate::config::Access::Read) { return Ok(()); }
+    // What a command printed is told in the person's name, and does not begin the count anew.
+    let Some(asked) = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message" && crate::held::lets_go(event.trigger.as_deref(), &event.text)) else { return Ok(()) };
     let project = Path::new(&look.workspace);
     // Without Git nobody can say what changed, and that is no fault of the answer.
     let Ok(changed) = written(project, asked.ts) else { return Ok(()) };

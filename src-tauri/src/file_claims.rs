@@ -132,7 +132,7 @@ fn places(engine: &Engine) -> Vec<Place> {
         if all.iter().any(|place| place.folder == folder) { continue; }
         let Some(top) = top_of(&folder) else { continue };
         // The project itself, when this folder is one of its worktrees.
-        let project = repo(&top).and_then(|common| common.parent().map(Path::to_path_buf)).filter(|main| main.join(".git").is_dir()).unwrap_or_else(|| top.clone());
+        let project = repo(&top).and_then(|common| common.parent().map(crate::worktree::plain)).filter(|main| main.join(".git").is_dir()).unwrap_or_else(|| top.clone());
         if all.iter().any(|place| place.folder == top) { continue; }
         all.push(Place { conversation: meta.id, title: meta.title, folder: top, project, base: None, files: None, shared: None });
     }
@@ -209,7 +209,7 @@ fn home_of(data: &Path, conversation: &str, folder: &str, claims: &Claims) -> Op
         root.is_some_and(|root| Path::new(&project).starts_with(root) || std::fs::canonicalize(&project).is_ok_and(|at| at.starts_with(root)))
             || files.values().any(|claim| claim.conversation == conversation || Path::new(folder).starts_with(&claim.folder))
             // A worktree names its repository in a one-line file.
-            || std::fs::read_to_string(Path::new(folder).join(".git")).is_ok_and(|text| text.trim().strip_prefix("gitdir: ").is_some_and(|at| Path::new(at).starts_with(repo.as_str())))
+            || std::fs::read_to_string(Path::new(folder).join(".git")).is_ok_and(|text| text.trim().strip_prefix("gitdir: ").and_then(|at| std::fs::canonicalize(at).ok()).is_some_and(|at| at.starts_with(repo.as_str())))
     }).map(|(repo, _)| repo.clone())
 }
 

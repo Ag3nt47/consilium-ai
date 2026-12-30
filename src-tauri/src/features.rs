@@ -78,7 +78,7 @@ pub const FLAGS: &[Flag] = &[
     Flag {
         id: "idle_maintenance",
         title: "Start the night shift when the council is idle",
-        note: "When nobody has written for twenty minutes and nothing runs, the night shift takes its next job at any hour, with the project, limits and yes to commands you set there. It gives way to your work and to updates.",
+        note: "When nobody has written for twenty minutes and nothing runs, the night shift takes its next job at any hour, with the project, limits and yes to commands you set there. When you write or an update is ready, it finishes that job and begins no other.",
         pane: "council",
         needs: "",
         widens_ai: true,
@@ -86,15 +86,15 @@ pub const FLAGS: &[Flag] = &[
     Flag {
         id: "file_claims",
         title: "Keep work in copies out of each other's files",
-        note: "When several conversations or night-shift jobs change one project in copies of their own, each file belongs to the first that changed it. The others are told, and a job that holds a file of another is not accepted.",
+        note: "When several conversations or night-shift jobs change one project in copies of their own, each file belongs to the first that changed it. The AIs in the others are told its name and whose it is, and a job that holds a file of another is not accepted.",
         pane: "council",
         needs: "",
-        widens_ai: false,
+        widens_ai: true,
     },
     Flag {
         id: "repair_feedback",
         title: "Hand faults straight back to the AI that made them",
-        note: "After an answer, the files it changed are read for broken syntax, marks of a merge and imports that lead nowhere. What is found goes back to the same AI, twice at most, which uses your allowance.",
+        note: "After an answer, the files it changed are read for broken syntax, marks of a merge and imports that lead nowhere. What is found goes back to the AI that answered last, twice at most, which uses your allowance.",
         pane: "council",
         needs: "",
         widens_ai: true,
@@ -105,7 +105,7 @@ pub const FLAGS: &[Flag] = &[
         note: "Counts and milliseconds for each kind of request the window makes, kept on this computer. Never what was asked or answered. The night shift can use the slowest ones as evidence.",
         pane: "application",
         needs: "",
-        widens_ai: false,
+        widens_ai: true,
     },
     Flag {
         id: "release_times",

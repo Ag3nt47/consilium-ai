@@ -1,12 +1,11 @@
 use super::*;
 use crate::candidate::tests::project;
-use crate::restore::git;
 use crate::test_support::temp_engine;
 
 #[tokio::test]
 async fn faults_go_back_to_their_author_twice_at_most_and_then_to_the_person() {
     let folder = project(&[("data.json", "{}\n"), ("old.json", "{ broken\n")]);
-    let bench = temp_engine(r#"{"members":["claude"]}"#);
+    let bench = temp_engine(r#"{"members":["claude"],"default_access":"edit"}"#);
     let engine = &bench.engine;
     let conv = engine.store.create("Work").unwrap().id;
     engine.store.set_workspace(&conv, Some(&folder.0.to_string_lossy())).unwrap();
@@ -37,6 +36,9 @@ async fn faults_go_back_to_their_author_twice_at_most_and_then_to_the_person() {
     one(engine, &conv, &look).unwrap();
     one(engine, &conv, &look).unwrap();
     one(engine, &conv, &look).unwrap();
+    // What a command printed comes in the person's name, and is no new message of theirs.
+    engine.store.append(&conv, "human", "message", vec![], &format!("{} `git status`: clean", crate::autocontinue::RAN)).unwrap();
+    one(engine, &conv, &look).unwrap();
     let after: Vec<String> = said().split_off(1);
     assert_eq!(after.len(), 2, "{after:#?}");
     assert!(after[0].contains("found faults") && after[1].contains("No AI is asked about them again"));
@@ -45,5 +47,16 @@ async fn faults_go_back_to_their_author_twice_at_most_and_then_to_the_person() {
     write("{}\n");
     one(engine, &conv, &look).unwrap();
     assert_eq!(said().len(), 3);
-    git(&folder.0, &["status"]).unwrap();
+}
+
+/// An AI that may only read here did not write it and could not mend it.
+#[tokio::test]
+async fn a_fault_is_not_handed_to_an_ai_that_may_not_change_files() {
+    let folder = project(&[("data.json", "{}\n")]);
+    let bench = temp_engine(r#"{"members":["claude"],"default_access":"read"}"#);
+    let conv = bench.engine.store.create("Work").unwrap().id;
+    bench.engine.store.append(&conv, "human", "message", vec![], "Look at the data").unwrap();
+    std::fs::write(folder.0.join("data.json"), "{ \"a\": \n").unwrap();
+    one(&bench.engine, &conv, &Look { agent: "claude".into(), workspace: folder.0.to_string_lossy().into_owned() }).unwrap();
+    assert_eq!(bench.engine.store.load(&conv).unwrap().len(), 1);
 }

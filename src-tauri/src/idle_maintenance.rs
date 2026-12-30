@@ -5,8 +5,9 @@
 //! commands, its limits, its copies and its reviews. What is decided here is only when.
 //!
 //! It gives way to everything else: an AI at work, a command that runs, a message the person wrote
-//! within the last minutes, an update that is being loaded or waits for the restart, and Stop all.
-//! And it is kept from going round for nothing: it begins only when there is a job to take, rests
+//! within the last minutes, an update that waits for the restart, and Stop all. When the person
+//! writes or an update stands ready while such a shift runs, it finishes the job it is on and
+//! begins no other. And it is kept from going round for nothing: it begins only when there is a job to take, rests
 //! after each shift (longer after one that got nothing done), and spends no more in a day than the
 //! person allows one night.
 
@@ -66,7 +67,7 @@ pub fn step(engine: &Arc<Engine>, _first: bool) {
 }
 
 /// One look. What it waits for, or what it began.
-fn look(engine: &Arc<Engine>, now: u64) -> Result<String, String> {
+pub(crate) fn look(engine: &Arc<Engine>, now: u64) -> Result<String, String> {
     let work = engine.night_work(now)?;
     let mut begun = begun(&engine.data);
     let before = begun.clone();
@@ -74,13 +75,22 @@ fn look(engine: &Arc<Engine>, now: u64) -> Result<String, String> {
     if let Some((one, shift)) = begun.last_mut().zip(work.last.as_ref()).filter(|(one, shift)| one.at == shift.started) {
         one.tokens = shift.tokens;
     }
-    let spent = begun.iter().map(|one| one.tokens).sum();
+    let spent: u64 = begun.iter().map(|one| one.tokens).sum();
+    let written = last_written(engine);
+    // Only a shift that began here gives way; one the person started goes on as they set it up.
+    if let Some(shift) = work.last.as_ref().filter(|shift| work.running && shift.closing.is_none() && begun.last().is_some_and(|one| one.at == shift.started)) {
+        if written > shift.started {
+            engine.night_close(shift.started, "It gave way to your work.")?;
+        } else if crate::update::staged_build(&engine.data).is_some() {
+            engine.night_close(shift.started, "It gave way to an update.")?;
+        }
+    }
     let busy = busy(engine, now);
-    let why = waits(&work, spent, last_written(engine), busy.as_deref(), now);
+    let why = waits(&work, spent, written, busy.as_deref(), now);
     let said = match why {
         Some(why) => why,
         None => {
-            engine.night_begin(None, now)?;
+            engine.night_begin_idle(work.tokens.saturating_sub(spent), now)?;
             begun.push(Begun { at: now, tokens: 0 });
             let title = work.next.unwrap_or_default();
             if let Some(home) = &work.home {
@@ -95,6 +105,11 @@ fn look(engine: &Arc<Engine>, now: u64) -> Result<String, String> {
     Ok(said)
 }
 
+/// What a command printed is told in the person's name, and so is the beginning of a job.
+fn by_the_person(event: &crate::store::Event, job: bool) -> bool {
+    event.sender == "human" && event.kind == "message" && crate::held::lets_go(event.trigger.as_deref(), &event.text) && !(job && event.text.starts_with("MISSION:"))
+}
+
 /// When the person last wrote anywhere on this computer.
 fn last_written(engine: &Engine) -> u64 {
     let mut metas = engine.store.list();
@@ -104,7 +119,8 @@ fn last_written(engine: &Engine) -> u64 {
         // Sorted by the last message of anybody, so nothing after this can hold a newer one.
         if meta.updated <= newest { break; }
         let events = engine.store.load(&meta.id).unwrap_or_default();
-        newest = events.iter().rev().find(|event| event.sender == "human").map_or(newest, |event| newest.max(event.ts));
+        let job = crate::night_shift::is_job(&engine.data, &meta.id);
+        newest = events.iter().rev().find(|event| by_the_person(event, job)).map_or(newest, |event| newest.max(event.ts));
     }
     newest
 }

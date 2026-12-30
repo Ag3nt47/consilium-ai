@@ -23,6 +23,8 @@ fn program(kind: &str, text: &str) -> Option<Program> {
             let first = text.lines().next().unwrap_or_default();
             if first.starts_with("#!") && ["zsh", "fish", "ksh", "csh", "tcsh"].iter().any(|other| first.contains(other)) { return None; }
             // Extended patterns are allowed, because a script may switch them on further down.
+            // The bash of macOS is 3.2 and calls newer syntax an error.
+            if std::env::consts::OS == "macos" && [";;&", ";&", "|&", "&>>", "coproc "].iter().any(|new| text.contains(new)) { return None; }
             Program { name: "bash", args: &["-O", "extglob", "-n", "--"], says: r"line (?P<line>\d+): (?P<why>syntax error.*|unexpected EOF.*)" }
         }
         "go" => Program { name: "gofmt", args: &["-e", "-l", "--"], says: r":(?P<line>\d+):\d+: (?P<why>.+)" },
@@ -40,7 +42,10 @@ pub fn reads(kind: &str) -> bool { program(kind, "").is_some() }
 pub fn fault(kind: &str, text: &str, folder: &Path, file: &str) -> Option<(usize, String)> {
     let program = program(kind, text)?;
     let name = format!("{}{}", program.name, std::env::consts::EXE_SUFFIX);
-    let place = crate::searchpath::dirs().into_iter().map(|dir| dir.join(&name)).find(|place| place.is_file())?;
+    let place = crate::searchpath::dirs().into_iter()
+        // There, bash.exe only starts Linux, which may not be installed and takes long.
+        .filter(|dir| !(program.name == "bash" && std::env::consts::OS == "windows" && ["system32", "windowsapps"].iter().any(|end| dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase().ends_with(end))))
+        .map(|dir| dir.join(&name)).find(|place| place.is_file())?;
     let mut command = std::process::Command::new(place);
     command.current_dir(folder).args(program.args).arg(format!("./{file}")).env("LC_ALL", "C");
     for loads in ["RUBYOPT", "RUBYLIB", "BASH_ENV", "ENV", "PHPRC"] { command.env_remove(loads); }
