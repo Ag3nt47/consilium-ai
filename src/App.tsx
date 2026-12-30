@@ -7239,11 +7239,11 @@ export default function App() {
                 className="btn small autorun-toggle"
                 aria-pressed={true}
                 onClick={stopAutoRun}
-                title={autoApproves
-                  ? "Auto-run and auto-approve are on for this chat. Click to turn them off."
-                  : "Auto-run is on. Auto-approve is paused because auto-continue is off. Click to turn auto-run off."}
+                title={meta && meta.mirrored_at == null
+                  ? "Auto-run and auto-approve are on for ordinary cloud AI requests. Click to turn them off."
+                  : "The computer that owns this chat handles request approvals. Click to turn off Auto-run here."}
               >
-                {autoApproves ? "Auto-run / auto-approve on · stop" : "Auto-run on · auto-approve paused · stop"}
+                {meta && meta.mirrored_at == null ? "Auto-run / auto-approve on · stop" : "Auto-run on here · stop"}
               </button>
             )}
             {current && !chatAutoRun && chatAutoRunFor === current && (
