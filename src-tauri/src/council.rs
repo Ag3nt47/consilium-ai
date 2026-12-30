@@ -220,10 +220,19 @@ struct State {
 }
 
 impl State {
-    /// Whether a question to the human keeps `id` from answering. A harness the human started
-    /// after it was asked still runs.
+    /// During a pause only a harness can run, even behind a held ordinary request.
+    /// finish_dispatch removes the selected request by identity, preserving the others.
+    fn next_dispatch(&self, id: &str) -> Option<&Dispatch> {
+        let queue = self.dispatches.get(id)?;
+        if self.paused {
+            queue.iter().find(|request| request.is_harness())
+        } else {
+            queue.front()
+        }
+    }
+
     fn holds(&self, id: &str) -> bool {
-        self.paused && !self.dispatches.get(id).is_some_and(|queue| queue.iter().any(Dispatch::is_harness))
+        self.paused && self.next_dispatch(id).is_none()
     }
 
     /// Leaves the AIs that are here only for a harness no answers for the discussion.
@@ -399,7 +408,7 @@ pub struct Progress {
 /// Whether `e` asks the council for a fresh round: the human's message, or a Consilium note
 /// addressed to the council (auto-continue, failed GitHub checks). Answers before it don't count.
 fn starts_turn(e: &Event) -> bool {
-    (e.sender == "human" && e.kind == "message")
+    (e.sender == "human" && e.kind == "message" && !e.harness)
         || (e.sender == CONSILIUM && e.kind == "system" && !e.to.is_empty() && !crate::prompt::is_handoff_receipt(e))
 }
 
@@ -409,10 +418,12 @@ pub fn progress(events: &[Event]) -> Progress {
 
 fn progress_after(events: &[Event], after: Option<u64>) -> Progress {
     let start = events.iter().rposition(starts_turn).map_or(0, |i| i + 1);
+    let harness_ids: HashSet<&str> = events.iter().filter(|e| e.harness).map(|e| e.id.as_str()).collect();
     let mut p = Progress::default();
     for e in events[start..].iter().filter(|e| after.is_none_or(|seq| e.seq > seq)) {
         // A namesake on another computer never uses this computer's answers or passes.
-        if e.sender == "human" || e.sender == CONSILIUM || e.via.is_some() {
+        if e.sender == "human" || e.sender == CONSILIUM || e.via.is_some()
+            || e.trigger.as_deref().is_some_and(|trigger| harness_ids.contains(trigger)) {
             continue;
         }
         if e.kind == "message" {
@@ -1003,10 +1014,11 @@ fn worker(s: Arc<Shared>, id: String, last_seen: Option<u64>) -> Pin<Box<dyn Fut
     Box::pin(work(s, id, last_seen))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum AnswerOutcome {
     Finished,
-    Failed,
+    Failed(Option<Dispatch>),
+    Unavailable,
     NeedsProjectFolder,
     PolicyBlocked,
     ReviewFailed,
@@ -1067,14 +1079,14 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     about(until - now)
                 ),
             );
-            outcome = AnswerOutcome::Failed;
+            outcome = AnswerOutcome::Unavailable;
             break;
         }
         // What the person set about who may answer (see `limits::sits_out`).
         let kept_out = if owes_an_answer(&s, &id) { s.host.sits_out(agent) } else { None };
         if let Some(why) = kept_out {
             note_as(&s, CONSILIUM, &why);
-            outcome = AnswerOutcome::Failed;
+            outcome = AnswerOutcome::Unavailable;
             break;
         }
         // Wait for something new from someone else, unless this is the first answer.
@@ -1112,7 +1124,11 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         }
         let (n, asked_in, mine, dispatch, later_runs) = {
             let mut st = s.state.lock().unwrap();
-            let dispatch = st.dispatches.get(&id).and_then(VecDeque::front).cloned();
+            // A different worker may have paused the turn since the wait above.
+            if st.holds(&id) || st.stopped.contains(&id) || s.cancel.is_cancelled() {
+                break;
+            }
+            let dispatch = st.next_dispatch(&id).cloned();
             let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
             let harness = dispatch.as_ref().is_some_and(Dispatch::is_harness);
             if !harness && st.answered.get(&id).copied().unwrap_or(0) >= budget {
@@ -1436,7 +1452,9 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     }
                     // A question for one Signal group can't suspend a separate request queued
                     // for the same worker by another group.
-                    if !harness && !ev.requests.is_empty() && !st.dispatches.contains_key(&id) {
+                    let separate_request = st.dispatches.get(&id).into_iter().flatten()
+                        .any(|waiting| !waiting.is_harness());
+                    if !harness && !ev.requests.is_empty() && !separate_request {
                         st.paused = true;
                     }
                     // @mentioned members get another answer, and join in if they aren't taking part.
@@ -1583,7 +1601,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 } else if harness {
                     AnswerOutcome::HarnessFailed
                 } else {
-                    AnswerOutcome::Failed
+                    AnswerOutcome::Failed(dispatch)
                 };
                 break;
             }
@@ -1637,7 +1655,10 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             let dispatched = st.dispatches.contains_key(&id);
             let unread = dispatched
                 || last_seen.is_some_and(|seen| st.latest.iter().any(|(who, seq)| who != &id && *seq > seen));
-            if (outcome == AnswerOutcome::Finished || (outcome == AnswerOutcome::NeedsProjectFolder && dispatched))
+            // The failed harness was already removed. Preserve the order of every request
+            // behind it, including a lone ordinary message with no further harness.
+            let more_queued = dispatched && matches!(outcome, AnswerOutcome::NeedsProjectFolder | AnswerOutcome::HarnessFailed);
+            if (outcome == AnswerOutcome::Finished || more_queued)
                 && !s.cancel.is_cancelled()
                 && !st.holds(&id)
                 && !st.stopped.contains(&id)
@@ -1651,9 +1672,10 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
             st.waiting.remove(&id);
             // What another AI may take over never includes a harness run, which is for this AI.
             let runs = if s.cancel.is_cancelled() { VecDeque::new() } else { st.take_harness_runs(&id) };
-            let tried = st.dispatches.contains_key(&id) || outcome == AnswerOutcome::HarnessFailed;
+            let tried = matches!(outcome, AnswerOutcome::Failed(_) | AnswerOutcome::HarnessFailed);
             let owes = st.dispatches.contains_key(&id) || st.answered.get(&id).copied().unwrap_or(0) < budget;
-            let stand_in = if outcome == AnswerOutcome::Failed && (runs.is_empty() || owes) && !s.host.cloud_review_only() && !crate::red_team::specialist(&id)
+            let stand_in = if matches!(outcome, AnswerOutcome::Failed(_) | AnswerOutcome::Unavailable)
+                && (runs.is_empty() || owes) && !s.host.cloud_review_only() && !crate::red_team::specialist(&id)
                 && st.live.is_empty() && !st.paused && !s.cancel.is_cancelled() {
                 let now = now_ms();
                 // An AI switched off in this chat never stands in for one that couldn't answer.
@@ -1727,7 +1749,14 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                 carry_on = here && tried && !st.policy_blocked.contains(&id) && s.bench.until(&id, now_ms()).is_none();
                 not_run = here && !carry_on;
                 if carry_on {
-                    st.dispatches.insert(id.clone(), runs);
+                    // A stand-in has already taken any work it can. Do not retry the
+                    // failed question here or lose later messages mixed with the runs.
+                    let queue = st.dispatches.entry(id.clone()).or_default();
+                    if let AnswerOutcome::Failed(Some(failed)) = outcome {
+                        queue.retain(|waiting| waiting != &failed);
+                    }
+                    queue.extend(runs);
+                    queue.make_contiguous().sort_by_key(|waiting| waiting.seq);
                     st.live.insert(id.clone());
                 }
                 s.host.dispatches(&st.dispatches);
@@ -2860,6 +2889,167 @@ mod tests {
         let by = |id: &str| answers.iter().filter(|e| e.trigger.as_deref() == Some(id)).map(|e| e.sender.as_str()).collect::<Vec<_>>();
         assert_eq!(by(&run.id), ["claude"]);
         assert!(!by(&ask.id).contains(&"claude"));
+    }
+
+    #[tokio::test]
+    async fn a_queued_harness_keeps_an_ordinary_human_approval_pending() {
+        let (store, c) = setup();
+        let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let host = Arc::new(fake(|_, _, events| {
+            Ok(if events.last().is_some_and(|event| event.harness) {
+                "The formatting is consistent".into()
+            } else {
+                "REQUEST: Approve the invoice?".into()
+            })
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&ask), Dispatch::from(&run)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host, CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        council.run().await;
+        assert!(council.shared.state.lock().unwrap().paused);
+    }
+
+    #[tokio::test]
+    async fn a_failed_harness_still_services_a_single_ordinary_dispatch() {
+        let (store, c) = setup();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let host = Arc::new(fake(|_, _, events| {
+            if events.last().is_some_and(|event| event.harness) {
+                Err("formatter unavailable".into())
+            } else {
+                Ok("Checked".into())
+            }
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&run), Dispatch::from(&ask)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        assert_eq!(host.asked.lock().unwrap().len(), 2);
+        let events = store.load(&c).unwrap();
+        assert!(events.iter().any(|e| e.kind == "error" && e.trigger.as_deref() == Some(run.id.as_str())));
+        assert!(events.iter().any(|e| e.kind == "message" && e.trigger.as_deref() == Some(ask.id.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_harness_usage_limit_leaves_only_the_ordinary_message_for_a_stand_in() {
+        let (store, c) = setup();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let host = Arc::new(fake(|id, _, _| match id {
+            "claude" => Err("Claude AI usage limit reached|9999999999".into()),
+            _ => Ok("Checked".into()),
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude", "gpt"]) };
+        let queue = VecDeque::from([Dispatch::from(&run), Dispatch::from(&ask)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        assert_eq!(*host.asked.lock().unwrap(), [("claude".into(), 1), ("gpt".into(), 1)]);
+        let events = store.load(&c).unwrap();
+        let replies: Vec<_> = events.iter().filter(|e| e.kind == "message" && e.sender == "gpt")
+            .map(|e| e.trigger.as_deref()).collect();
+        assert_eq!(replies, [Some(ask.id.as_str())]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_question_does_not_suppress_the_next_question_after_a_harness() {
+        let (store, c) = setup();
+        let first = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let last = store.append(&c, "human", "message", ids(&["claude"]), "Check the receipt").unwrap();
+        let fail_once = std::sync::atomic::AtomicBool::new(true);
+        let host = Arc::new(fake(move |_, _, _| {
+            if fail_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Err("invoice unavailable".into())
+            } else {
+                Ok("Checked".into())
+            }
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&first), Dispatch::from(&run), Dispatch::from(&last)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+        assert_eq!(host.asked.lock().unwrap().len(), 3);
+        let events = store.load(&c).unwrap();
+        let replies: Vec<_> = events.iter().filter(|e| e.kind == "message" && e.sender == "claude")
+            .map(|e| e.trigger.as_deref()).collect();
+        assert_eq!(replies, [Some(run.id.as_str()), Some(last.id.as_str())]);
+    }
+
+    #[tokio::test]
+    async fn a_harness_behind_a_paused_or_failed_question_runs_once_without_retrying_the_question() {
+        for paused in [true, false] {
+            let (store, c) = setup();
+            let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+            let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+            let host = Arc::new(fake(|_, _, events| {
+                if events.last().is_some_and(|event| event.harness) {
+                    Ok("Formatted".into())
+                } else {
+                    Err("invoice unavailable".into())
+                }
+            }));
+            let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+            let queue = VecDeque::from([Dispatch::from(&ask), Dispatch::from(&run)]);
+            let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new(),
+                None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+            council.shared.state.lock().unwrap().paused = paused;
+            tokio::time::timeout(Duration::from_secs(5), council.run()).await.unwrap();
+            assert_eq!(host.asked.lock().unwrap().len(), if paused { 1 } else { 2 });
+            let events = store.load(&c).unwrap();
+            assert_eq!(events.iter().filter(|e| e.kind == "message" && e.trigger.as_deref() == Some(run.id.as_str())).count(), 1);
+            let st = council.shared.state.lock().unwrap();
+            assert_eq!(st.paused, paused);
+            if paused {
+                assert_eq!(st.dispatches["claude"], VecDeque::from([Dispatch::from(&ask)]));
+            } else {
+                assert!(!st.dispatches.contains_key("claude"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_harness_preserves_the_ordinary_message_waiting_behind_it() {
+        let (store, c) = setup();
+        let first = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        let second = store.append_harness_run(&c, "claude", "Review the margins").unwrap();
+        let ask = store.append(&c, "human", "message", ids(&["claude"]), "Check the invoice").unwrap();
+        let first_id = first.id.clone();
+        let host = Arc::new(fake(move |_, _, events| {
+            if events.last().is_some_and(|e| e.id == first_id) {
+                Err("formatter unavailable".into())
+            } else {
+                Ok("Checked".into())
+            }
+        }));
+        let turn = Turn { conversation: c.clone(), targets: ids(&["claude"]), rounds: 1, members: ids(&["claude"]) };
+        let queue = VecDeque::from([Dispatch::from(&first), Dispatch::from(&second), Dispatch::from(&ask)]);
+        let council = Council::new_with_allowance(turn, store.clone(), Arc::new(Bench::new()), host, CancellationToken::new(),
+            None, (HashMap::new(), 0), HashMap::from([("claude".into(), queue)]), None);
+        council.run().await;
+        let events = store.load(&c).unwrap();
+        for request in [ask, second] {
+            assert_eq!(events.iter().filter(|e| e.sender == "claude" && e.kind == "message"
+                && e.trigger.as_deref() == Some(request.id.as_str())).count(), 1);
+        }
+    }
+
+    #[test]
+    fn discussion_progress_survives_a_harness_request_and_reply() {
+        let (store, c) = setup();
+        let answer = store.append(&c, "claude", "message", vec![], "The invoice matches").unwrap();
+        let run = store.append_harness_run(&c, "claude", "Review the formatting").unwrap();
+        store.append_answer_with_trigger(&c, "claude", vec![], "Formatting checked", None,
+            vec![run.id.clone()], Some(run.id)).unwrap();
+
+        let saved = progress(&store.load(&c).unwrap());
+        assert_eq!(saved.answered, HashMap::from([("claude".into(), 1)]));
+        assert_eq!(saved.last, HashMap::from([("claude".into(), answer.seq)]));
     }
 
     #[tokio::test]

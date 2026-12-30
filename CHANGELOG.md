@@ -1,8 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
+- **Auto-run in linked chats** — A computer can now run command boxes in a chat that another computer owns. Choose a project folder there, turn on Auto-run and approve Full capacity for that chat. Commands that need review still wait for you.
+- **Fewer questions with Auto-run on** — AIs are told not to ask again for work you already requested or approved, and to keep human-only questions for what only you can answer. Installs and administrator commands still wait for you.
+- **Longer commands** — A command box can run for 60 minutes instead of 10. Stop still ends it at once.
+- **Workspace sign-ins** — A website sign-in is kept for the whole site, so opening another page there does not ask again. **Share site** sends only the site's address to a linked computer, and each computer signs in for itself. On Windows and macOS 14 or later, a sign-in that began on a deeper page may be asked for once more.
+- **Larger HTML previews** — The project workspace opens local HTML files up to 32 MiB. Files from a linked computer stay limited to 8 MiB each.
+- **GitHub updates** — Settings has a panel that checks installed tools, linked skills, signed modules and managed downloads at startup and every six hours. Releases with only a checksum wait 72 hours, and changed instructions or installers need your review.
+- **Update checks** — Finished GitHub checks release the profile lock immediately, even if a process they started still holds a copy of the lock file handle.
+- **Command results** — An AI no longer reports that a command never ran because it was reading an older copy of the chat.
+- **Council harnesses** — A selected harness can join the active chat so you can keep working in the same conversation.
+- **Mac updates** — The update helper has 30 seconds to report ready, so a busy Mac no longer cancels the install after 10.
+- **VPN mesh repair on Windows** — The repair script uses only network adapters that are connected.
+- **Release builds** — Installer builds use fixed revisions for GitHub Actions.
 - **Workspace panes from linked computers** — When an AI on a linked computer opens a file that isn't in this computer's project folder, its pane now says where the file is and how to have it shared, instead of "The system cannot find the path specified. (os error 3)". The shared copy takes that pane's place when it arrives.
+- **Claude and Gemini tool limits** — Temporary chats tell these AIs which file tools are available. If a tool is blocked because the chat uses a temporary folder, Consilium explains how to select a project on that computer.
+- **Tools settings** — Installed tool discovery runs in the background.
+- **GitHub update sources** — An error in one source leaves the others available. Reviews follow the configured runbook library, and saved managed downloads stay visible after a failed check.
+- **Startup cleanup** — Windows and Linux remove verified, abandoned installer downloads after 24 hours of inactivity.
+- **Council discussions** — A failed harness run keeps ordinary messages in the queue. Approval pauses and completed discussion progress are preserved.
+- **Local AIs** — Startup checks can verify a selected Ollama model if the full model list is slow. Local AI replies that imitate the human or Consilium are filtered.
+- **Claude Code denials** — Consilium explains blocked shell calls when the known reasons agree. It reports command judge errors separately.
+- **Optional tools** — Settings lists Cisco Skill Scanner, Cisco MCP Scanner and Sandbox Runtime with individual install buttons.
 
 ## 0.6.0
 

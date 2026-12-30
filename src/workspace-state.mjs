@@ -226,6 +226,10 @@ export function saveWorkspaceLayout(storage, conversation, layout) {
 }
 
 export function openWorkspacePane(layout, path, owner, title = null) {
+  return addWorkspacePane(layout, path, owner, title, owner === "human");
+}
+
+function addWorkspacePane(layout, path, owner, title, openedHere) {
   const normalized = normalizeWorkspacePath(path);
   if (!normalized) return layout;
   const panes = [...layout.panes];
@@ -234,6 +238,7 @@ export function openWorkspacePane(layout, path, owner, title = null) {
     const existing = panes[index];
     panes[index] = {
       ...existing,
+      ...(openedHere && existing.linked ? { linked: false } : {}),
       title: title || existing.title,
       owners: owner && !existing.owners.includes(owner) ? [...existing.owners, owner] : existing.owners,
     };
@@ -254,7 +259,8 @@ export function openWorkspacePane(layout, path, owner, title = null) {
 
 /** Records who says they changed a file. The next observed revision binds the claim to bytes. */
 export function declareWorkspaceChange(layout, path, actor, at, title = null) {
-  const opened = openWorkspacePane(layout, path, actor, title);
+  // A message from "human" can also come from a linked computer. Its event tells us which.
+  const opened = addWorkspacePane(layout, path, actor, title, false);
   const normalized = normalizeWorkspacePath(path);
   if (!normalized || !actor) return opened;
   return {

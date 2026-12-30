@@ -512,22 +512,63 @@ pub(crate) fn top_apps(limit: usize) -> Vec<String> {
         .collect()
 }
 
-/// Whether the model's server answers at its address.
-async fn answers(base_url: &str) -> bool {
+/// A model-specific native probe is only appropriate for the usual local Ollama endpoint.
+fn local_ollama_model<'a>(base_url: &str, model: &'a str) -> Option<&'a str> {
+    let name = model.trim().to_ascii_lowercase();
+    (crate::ollama_down::is_ollama_here(base_url)
+        && reqwest::Url::parse(base_url).is_ok_and(|url| url.path().trim_end_matches('/') == "/v1")
+        && !name.is_empty() && !name.ends_with(":cloud") && !name.ends_with("-cloud"))
+        .then_some(model)
+}
+
+/// A valid list suffices for a generic server. A named local Ollama must have the requested tag.
+async fn answers(base_url: &str, ollama_model: Option<&str>) -> bool {
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() else { return false };
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     match client.get(url).send().await {
         Ok(response) if response.status().is_success() => crate::web_answer::json::<serde_json::Value>(response).await
-            .is_ok_and(|body| body.get("data").is_some_and(serde_json::Value::is_array)),
+            .is_ok_and(|body| body["data"].as_array().is_some_and(|list| {
+                ollama_model.is_none_or(|model| list.iter().any(|item| item["id"].as_str()
+                    .is_some_and(|id| crate::local_scout::canonical(id) == crate::local_scout::canonical(model))))
+            })),
         _ => false,
     }
+}
+
+/// A full inventory can take minutes on a busy disk. Ask for one model without loading it,
+/// pulling it or sending a chat. An empty running list alone proves nothing about that model.
+async fn ollama_model_ready(base_url: &str, model: &str) -> Option<()> {
+    #[derive(serde::Deserialize)]
+    struct Running { models: Vec<crate::ollama::OllamaTagModel> }
+
+    let root = base_url.trim_end_matches('/').strip_suffix("/v1")?;
+    let client = reqwest::Client::builder().user_agent("Consilium").no_proxy()
+        .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(90)).build().ok()?;
+    let get = |route: &str| client.get(format!("{root}/api/{route}")).timeout(crate::ollama::LOCAL_STATUS_TIMEOUT).send();
+    let (version, running) = tokio::join!(get("version"), get("ps"));
+    let (version, running) = (version.ok()?, running.ok()?);
+    if !version.status().is_success() || !running.status().is_success() { return None; }
+    let info = crate::web_answer::json::<serde_json::Value>(version).await.ok()?;
+    semver::Version::parse(info["version"].as_str()?).ok()?;
+    let running = crate::web_answer::json::<Running>(running).await.ok()?;
+    if running.models.iter().any(|tag| tag_matches(model, tag) && tag.size > 0 && !tag.digest.is_empty()) {
+        return Some(());
+    }
+    let response = client.post(format!("{root}/api/show")).json(&serde_json::json!({ "model": model })).send().await.ok()?;
+    if !response.status().is_success() { return None; }
+    let shown = crate::web_answer::json::<serde_json::Value>(response).await.ok()?;
+    (shown.get("error").is_none() && shown.get("remote_host").is_none() && shown.get("remote_model").is_none()
+        && shown["details"]["format"].as_str().is_some_and(|format| !format.is_empty())
+        && shown["model_info"]["general.architecture"].as_str().is_some_and(|family| !family.is_empty())
+        && shown["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "completion")))
+        .then_some(())
 }
 
 /// A slow or nonresponsive listener is not evidence that its address is vacant. Recheck an
 /// existing listener a bounded number of times before reporting it as not ready. Never launch
 /// another server over a socket that is accepting connections.
-async fn existing_server(base_url: &str) -> Result<bool, String> {
-    if answers(base_url).await {
+async fn existing_server(base_url: &str, ollama_model: Option<&str>, cancel: &AtomicBool) -> Result<bool, String> {
+    if answers(base_url, ollama_model).await {
         return Ok(true);
     }
     let url = reqwest::Url::parse(base_url).map_err(|_| "The configured local server address is invalid.")?;
@@ -537,9 +578,24 @@ async fn existing_server(base_url: &str) -> Result<bool, String> {
         Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => Ok(false),
         Ok(Ok(socket)) => {
             drop(socket);
+            if let Some(model) = ollama_model {
+                let cancelled = async {
+                    while !cancel.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                };
+                return tokio::select! {
+                    biased;
+                    _ = cancelled => Err("The model start was cancelled.".into()),
+                    ready = ollama_model_ready(base_url, model) => match ready {
+                        Some(()) => Ok(true),
+                        None => Err(format!("A server is already listening, but Consilium could not confirm that Ollama has {model} available. It was left running. Check the model name or retry when the disk is less busy.")),
+                    },
+                };
+            }
             for _ in 0..2 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if answers(base_url).await {
+                if answers(base_url, None).await {
                     return Ok(true);
                 }
             }
@@ -1248,7 +1304,7 @@ async fn share_existing_server(entry: &crate::customai::CustomAi, key: &str, can
         let (need, reserved) = if is_ollama {
             let url = entry.base_url.trim_end_matches('/').trim_end_matches("/v1").trim_end_matches('/');
             let (tags, loaded) = tokio::join!(crate::ollama::list_models(Some(url)), crate::ollama::loaded_models(Some(url)));
-            if tags.is_err() && loaded.is_err() && !answers(&entry.base_url).await {
+            if tags.is_err() && loaded.is_err() && !answers(&entry.base_url, local_ollama_model(&entry.base_url, &entry.model)).await {
                 return Err("The existing Ollama server stopped responding during memory admission. No new server was started; retry when it recovers.".into());
             }
             let users: Vec<String> = with_power(|power| power.members.iter().filter(|(_, address)| address.as_str() == key)
@@ -1348,12 +1404,13 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool, h
     let _guard = StartingGuard(id.to_string(), cancel.clone());
     let entry = crate::customai::entry(id).ok_or("unknown local model")?;
     let base_url = entry.base_url.clone();
+    let ollama_model = local_ollama_model(&base_url, &entry.model);
     let key = endpoint_key(&base_url);
     let cancelled_note = || format!("{} was turned off while it was starting, so it stays off.", entry.name);
 
     // A healthy existing server is shared. An occupied but temporarily slow address must
     // never trigger a duplicate launcher; only a confirmed vacant socket can be started.
-    let existing = existing_server(&base_url).await;
+    let existing = existing_server(&base_url, ollama_model, &cancel).await;
     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
     if existing? {
         return share_existing_server(&entry, &key, &cancel, fallback, force, Vec::new(), headroom_mb).await;
@@ -1409,7 +1466,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool, h
 
     // Memory admission may take seconds. Recheck that nobody started an existing listener
     // meanwhile, before spawning anything ourselves.
-    let existing = existing_server(&base_url).await;
+    let existing = existing_server(&base_url, ollama_model, &cancel).await;
     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
     if existing? {
         return share_existing_server(&entry, &key, &cancel, fallback, force, freed, headroom_mb).await;
@@ -1427,7 +1484,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool, h
         tokio::time::sleep(Duration::from_secs(1)).await;
         // A listing may be from an external server that won a bind race. Inspect the owned
         // launcher after the request so an already-exited child cannot be published as its owner.
-        let ready = answers(&base_url).await;
+        let ready = answers(&base_url, ollama_model).await;
         match poll_pending(id, &cancel) {
             Pending::Cancelled(child) => {
                 if let Some(child) = child {
@@ -1441,7 +1498,7 @@ async fn turn_on_inner(id: &str, force: bool, fallback: bool, make_room: bool, h
                 if cause == StartupFailure::AddressInUse {
                     // Another process may have bound the address between our final socket
                     // check and spawn. Adopt only a genuinely answering shared endpoint.
-                    let existing = existing_server(&base_url).await;
+                    let existing = existing_server(&base_url, ollama_model, &cancel).await;
                     if cancel.load(Ordering::SeqCst) { return Err(cancelled_note()); }
                     if matches!(existing, Ok(true)) {
                         return share_existing_server(&entry, &key, &cancel, fallback, force, freed, headroom_mb).await;
@@ -1660,6 +1717,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ollama_slow_inventory_checks_one_named_model_without_loading_it() {
+        use crate::test_support::scripted_http::{ok, serve};
+        use serde_json::json;
+        let server = serve(|path, body| match path {
+            "/api/version" => ok(json!({ "version": "0.40.13" })),
+            "/api/ps" => ok(json!({ "models": [] })),
+            "/api/show" if *body == json!({ "model": "qwen2.5-coder:7b" }) => ok(json!({
+                "details": { "format": "gguf" },
+                "model_info": { "general.architecture": "qwen2" },
+                "capabilities": ["completion", "tools"]
+            })),
+            _ => (503, String::new(), "{}".into()),
+        }).await;
+        let base = format!("{}/v1", server.url);
+        let model = "qwen2.5-coder:7b";
+        assert!(existing_server(&base, Some(model), &AtomicBool::new(false)).await.unwrap());
+        let seen = server.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[0].0, "/v1/models");
+        assert_eq!(seen[3].0, "/api/show");
+        // An installed model is not a resident one. Keep the default RAM reservation when
+        // its weights cannot be listed, including reservations made by other local cards.
+        let (need, reserved) = shared_memory_plan(model, &["other:3b".into()], &[], &[], need_mb(None));
+        assert!(need > need_mb(None) && reserved > 0);
+    }
+
+    #[tokio::test]
+    async fn ollama_running_proof_is_tag_specific_and_an_unready_listener_stays_occupied() {
+        use crate::test_support::scripted_http::{ok, serve};
+        use serde_json::json;
+        let server = serve(|path, _| match path {
+            "/v1/models" => ok(json!({ "data": [{ "id": "other" }] })),
+            "/api/version" => ok(json!({ "version": "0.40.13" })),
+            "/api/ps" => ok(json!({ "models": [{ "name": "coder:latest", "size": 1234567890, "digest": "resident" }] })),
+            _ => (404, String::new(), "{}".into()),
+        }).await;
+        let base = format!("{}/v1", server.url);
+        let cancel = AtomicBool::new(false);
+        assert!(existing_server(&base, Some("coder"), &cancel).await.unwrap());
+        assert_eq!(server.requests(), 3, "no show needed for an exact resident tag");
+        assert!(existing_server(&base, Some("coder:7b"), &cancel).await.unwrap_err().contains("already listening"));
+        assert!(server.seen.lock().unwrap().iter().any(|(path, body)| path == "/api/show" && body["model"] == "coder:7b"));
+    }
+
+    #[tokio::test]
+    async fn ollama_cancelled_start_does_not_wait_for_model_details() {
+        use crate::test_support::scripted_http::serve;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let off = cancel.clone();
+        let server = serve(move |_, _| {
+            off.store(true, Ordering::SeqCst);
+            (503, String::new(), "{}".into())
+        }).await;
+        let result = existing_server(&format!("{}/v1", server.url), Some("coder"), &cancel).await;
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn ollama_health_or_unrelated_metadata_cannot_confirm_a_model() {
+        use crate::test_support::scripted_http::{ok, serve};
+        use serde_json::json;
+        let server = serve(|path, body| match path {
+            "/api/version" => ok(json!({ "version": "0.40.13" })),
+            "/api/ps" => ok(json!({ "models": [] })),
+            "/api/show" if body["model"] == "remote" => ok(json!({
+                "remote_host": "example.invalid", "details": { "format": "gguf" },
+                "model_info": { "general.architecture": "qwen2" }, "capabilities": ["completion"]
+            })),
+            _ => ok(json!({ "version": "0.40.13" })),
+        }).await;
+        for model in ["missing", "remote"] {
+            assert!(ollama_model_ready(&format!("{}/v1", server.url), model).await.is_none());
+        }
+        let unrelated = serve(|_, _| ok(json!({ "models": [] }))).await;
+        assert!(ollama_model_ready(&format!("{}/v1", unrelated.url), "coder").await.is_none());
+        assert_eq!(unrelated.requests(), 2, "no model name sent to an unrecognized listener");
+    }
+
+    #[test]
+    fn ollama_slow_probe_is_scoped_to_named_local_cards() {
+        let local = "http://127.0.0.1:11434/v1";
+        assert_eq!(local_ollama_model(local, "coder"), Some("coder"));
+        for model in ["", "model:cloud", "model:7b-cloud"] {
+            assert_eq!(local_ollama_model(local, model), None);
+        }
+        for base in ["http://192.168.1.2:11434/v1", "http://localhost:8080/v1", "http://localhost:11434/custom/v1"] {
+            assert_eq!(local_ollama_model(base, "coder"), None);
+        }
+    }
+
+    #[tokio::test]
     async fn an_existing_listener_is_rechecked_and_never_treated_as_vacant() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1681,13 +1830,13 @@ mod tests {
                 });
             }
         });
-        assert!(existing_server(&base).await.unwrap());
+        assert!(existing_server(&base, None, &AtomicBool::new(false)).await.unwrap());
         assert!(requests.load(Ordering::SeqCst) >= 2, "existing listener is probed again");
         server.abort();
         let _ = server.await;
         // Windows can report an uncertain/timed-out connection immediately after the socket
         // closes. Both a confirmed vacancy and a conservative refusal are valid here.
-        assert!(!matches!(existing_server(&base).await, Ok(true)), "a closed listener cannot be ready");
+        assert!(!matches!(existing_server(&base, None, &AtomicBool::new(false)).await, Ok(true)), "a closed listener cannot be ready");
     }
 
     #[tokio::test]
@@ -1705,7 +1854,7 @@ mod tests {
                 });
             }
         });
-        let error = existing_server(&base).await.unwrap_err();
+        let error = existing_server(&base, None, &AtomicBool::new(false)).await.unwrap_err();
         assert!(error.contains("already listening"));
         server.abort();
     }

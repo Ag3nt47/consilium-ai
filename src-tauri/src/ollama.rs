@@ -9,6 +9,8 @@ use std::time::Duration;
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A local power-on must refresh resident weights even when the disk is busy listing tags.
+pub(crate) const LOCAL_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OllamaTagModel {
@@ -66,9 +68,13 @@ async fn query_models(base_url: Option<&str>, route: &str) -> Result<Vec<OllamaT
     let url = normalize_url(base_url)?;
     let endpoint = format!("{url}/api/{route}");
 
-    let client = reqwest::Client::builder()
-        .user_agent("Consilium")
-        .timeout(PROBE_TIMEOUT)
+    let client = reqwest::Client::builder().user_agent("Consilium");
+    let client = if route == "ps" && crate::ollama_down::is_ollama_here(&url) {
+        client.no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(LOCAL_STATUS_TIMEOUT)
+    } else {
+        client.timeout(PROBE_TIMEOUT)
+    };
+    let client = client
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 

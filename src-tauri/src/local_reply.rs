@@ -21,6 +21,8 @@ use std::sync::{Mutex, OnceLock};
 const HEADING: &str = "HOW THIS REPLY IS SENT (this replaces how a box or a TASK: or BEYOND: line is written)";
 /// More lines than a reply has reason to hold; a model that loops would fill any number.
 const MAX_TASK_LINES: usize = 4;
+const CUT_OFF: &str = "[Consilium focus] This reply was cut off before it was complete, so no command or task change was taken from it.";
+const LEFT_OUT: &str = "[Consilium focus] The command in this reply holds a line of ```, which would end its box early, so it was left out.";
 
 /// What the model is told. The fields are named so that alphabetical order is also the order to
 /// write them in: the words first, then the one thing to do.
@@ -125,23 +127,56 @@ pub fn note_refusal(base_url: &str, model: &str, error: &str) {
     }
 }
 
-/// The reply as text. `ends` are the openings of lines only an invented conversation holds; a
-/// plain reply is stopped at the first one, but inside JSON a line break is written `\n`, so no
-/// stop sequence can see them. Text that is not in the shape comes back as it is.
-pub fn to_text(reply: &str, shell: &str, ends: &[String]) -> String {
+/// The reply as text, from the model called `name`. `ends` are the openings of lines only an
+/// invented conversation holds; a plain reply is stopped at the first one, but inside JSON a line
+/// break is written `\n`, so no stop sequence can see them. Text that is not in the shape comes
+/// back as it is.
+pub fn to_text(reply: &str, shell: &str, name: &str, ends: &[String]) -> String {
     let body = unfenced(reply);
     if let Ok(value) = serde_json::from_str::<Value>(body) {
-        return render(&value, shell, ends).unwrap_or_else(|| reply.to_string());
+        return render(&value, shell, name, ends).unwrap_or_else(|| reply.to_string());
     }
     match cut_off_answer(body) {
         // The reply budget ran out. What was said is kept; a command that may be missing its end
         // is never offered, just as a box with no closing fence never is.
         Some(answer) => {
-            let (answer, _) = before_invented(&answer, ends);
-            format!("{answer}\n\n[Consilium focus] This reply was cut off before it was complete, so no command or task change was taken from it.").trim().to_string()
+            let (answer, _) = before_invented(&answer, name, ends);
+            format!("{answer}\n\n{CUT_OFF}").trim().to_string()
         }
         None => reply.to_string(),
     }
+}
+
+/// Only a complete generated note can pass the speaker check. A rejected command in
+/// a shaped reply can still be followed by render's task lines and one final reason.
+pub(crate) fn own_note(text: &str, shaped: bool) -> bool {
+    let text = text.trim();
+    if text == CUT_OFF || text == LEFT_OUT {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix(LEFT_OUT).and_then(|s| s.strip_prefix("\n\n")) else { return false };
+    if !shaped { return false; }
+    let mut lines = rest.lines().enumerate();
+    while let Some((index, line)) = lines.next() {
+        if let Some(reason) = line.strip_prefix("BEYOND: ") {
+            return !reason.trim().is_empty() && lines.next().is_none();
+        }
+        let Some((verb, task)) = line.strip_prefix("TASK: ").and_then(|s| s.split_once(' ')) else { return false };
+        if index >= MAX_TASK_LINES || !matches!(verb, "take" | "done" | "blocked" | "add") || task.trim().is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn linked_notes_allow_only_a_shaped_omitted_commands_task_suffix() {
+    let tasks = format!("{LEFT_OUT}\n\nTASK: blocked #2 - no file\nBEYOND: needs access");
+    assert!(own_note(&tasks, true));
+    assert!(!own_note(&tasks, false));
+    assert!(!own_note(&format!("{tasks}\nTASK: done #2"), true));
+    assert!(!own_note(&format!("{CUT_OFF}\n\nTASK: done #2"), true));
+    assert!(!own_note(&format!("{LEFT_OUT}\n\n```bash\necho sample\n```"), true));
 }
 
 /// The answer in a reply that is still being written, for a live draft (`draft`). None until it
@@ -158,8 +193,12 @@ fn unfenced(reply: &str) -> &str {
     inside.map_or(text, str::trim)
 }
 
-/// The part of `answer` before an invented line, and whether there was one.
-fn before_invented<'a>(answer: &'a str, ends: &[String]) -> (&'a str, bool) {
+/// The part of `answer` before an invented line, and whether there was one. Nothing is left of an
+/// answer that opens with one, which `ends` cannot see: they all begin with a line break.
+pub(crate) fn before_invented<'a>(answer: &'a str, name: &str, ends: &[String]) -> (&'a str, bool) {
+    if crate::apiagent::opens_as_someone_else(name, answer) {
+        return ("", true);
+    }
     match ends.iter().filter_map(|end| answer.find(end.as_str())).min() {
         Some(at) => (answer[..at].trim(), true),
         None => (answer.trim(), false),
@@ -172,11 +211,11 @@ fn one_line(value: &Value) -> Option<String> {
 }
 
 /// None when the object is not the shape: a model may have been asked for JSON as its answer.
-fn render(value: &Value, shell: &str, ends: &[String]) -> Option<String> {
+fn render(value: &Value, shell: &str, name: &str, ends: &[String]) -> Option<String> {
     let object = value.as_object()?;
     let answer = object.get("answer")?.as_str()?;
     let command = object.get("command")?.as_str()?;
-    let (answer, invented) = before_invented(answer, ends);
+    let (answer, invented) = before_invented(answer, name, ends);
     let mut parts = vec![answer.to_string()];
     // A model that has begun to write everyone else's lines decided the rest on what it made up.
     if !invented {
@@ -227,7 +266,7 @@ fn boxed(command: &str, shell: &str, answer: &str) -> Option<String> {
     let text = format!("```{shell}\n{command}\n```");
     match runcmd::fenced_blocks(&text).as_slice() {
         [only] if only.closed && only.code == command => Some(text),
-        _ => Some("[Consilium focus] The command in this reply holds a line of ```, which would end its box early, so it was left out.".into()),
+        _ => Some(LEFT_OUT.into()),
     }
 }
 
