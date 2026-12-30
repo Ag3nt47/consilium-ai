@@ -4377,7 +4377,7 @@ checking what it would remove (list the folder first), so everything else still 
         let grant = workspace.filter(|_| chat_grant)
             .map(|workspace| crate::auto_run::TurnGrant {
                 store: self.store.clone(),
-                conversation: conversation.clone(),
+                conversation: self.conversation.clone(),
                 workspace,
             });
         Box::pin(crate::auto_run::with_turn_grant(grant, async move {
