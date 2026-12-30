@@ -17,7 +17,7 @@ A new Consilium version may bring a newer built-in engine. The newer of the two 
 ## Three ways to use it
 
 - Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use SwitchBlade automatically with local AIs**.
-- Pick **Council → Harnesses → SwitchBlade**, choose an available local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer. You don't have to wait for the Council to finish: see [Running while the Council works](#running-while-the-council-works).
+- Pick **Council → Harnesses → SwitchBlade**, choose an available local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer. See [Running while the Council works](#running-while-the-council-works).
 - Start a message to a local AI with **/switchblade** for one explicit request.
 
 | Try this | What happens |
@@ -39,7 +39,7 @@ The router runs in the desktop process on fresh local requests. It skips attachm
 
 ## Running while the Council works
 
-SwitchBlade and every other harness can be started at any time. The run joins the work in progress:
+Start a harness while the Council is working in a chat on this computer. The run joins the current turn.
 
 - The AI you chose starts at once. If it is writing an answer, the run starts right after that answer. Everyone else carries on.
 - Only that AI takes part. If it fails, no other AI takes the run over, and the other AIs are not asked to react to it.
