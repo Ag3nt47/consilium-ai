@@ -5709,6 +5709,7 @@ mod tests {
             id: pilot.into(), name: "SwitchBlade fixture".into(), base_url: "http://127.0.0.1:11434/v1".into(),
             model: "qwen-test".into(), local: true, host: None, launcher: None,
         });
+        crate::localpower::test_power(pilot, true);
         std::fs::write(dir.0.join("council.json"), format!(r#"{{"members":["{pilot}"]}}"#)).unwrap();
         let engine = Arc::new(Engine::open(&dir.0, Arc::new(Quiet), Box::new(|_| {})).unwrap()
             .with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
@@ -5718,10 +5719,17 @@ mod tests {
         crate::auto_run::set(&dir.0, &id, true).unwrap();
 
         let task = "/switchblade 2 + 3";
-        assert!(engine.run_council_harness(&id, pilot, task, None).is_err());
         let reference = "Run the Strix harness.\n\nTask\nCheck startup.";
-        assert!(engine.run_council_harness(&id, pilot, reference, Some("reference:strix")).is_err());
-        assert!(engine.run_council_harness(&id, pilot, reference, Some("app:own:strix")).is_err());
+        for (prompt, harness) in [
+            (task, None),
+            (reference, Some("reference:strix")),
+            (reference, Some("app:own:strix")),
+        ] {
+            assert_eq!(
+                engine.run_council_harness(&id, pilot, prompt, harness).unwrap_err(),
+                "Wait for the current Council turn to finish before running a harness.",
+            );
+        }
         assert_eq!(engine.store.list().len(), 1);
         let message = engine.run_council_harness(&id, pilot, task, Some("super")).unwrap();
         assert_ne!(message.conversation, id);
@@ -5749,6 +5757,7 @@ mod tests {
         drop(lock);
         let idle = engine.run_council_harness(&id, pilot, task, Some("super")).unwrap();
         assert_eq!(idle.conversation, id);
+        crate::localpower::test_power(pilot, false);
     }
 
     /// Off, a local model's request is what it always was. On, its server is asked for the shape,
