@@ -225,7 +225,7 @@ impl Link {
 
             let (read, mut write) = tokio::io::split(stream);
             let mut read = BufReader::new(read);
-            let Ok(reply) = self
+            let Ok((reply, layer)) = self
                 .authenticate_route(&peer, &key, &mut read, &mut write)
                 .await
             else {
@@ -239,7 +239,7 @@ impl Link {
             tokio::spawn(async move {
                 link.session(
                     peer,
-                    key,
+                    (key, layer),
                     read,
                     write,
                     route,

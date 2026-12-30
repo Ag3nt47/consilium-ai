@@ -15,12 +15,17 @@ fn short(job: &str) -> String {
     job.chars().filter(char::is_ascii_alphanumeric).take(8).collect()
 }
 
+/// A repair (see `repair_loop`) works in the same kind of copy, under a name of its own.
+fn repair(job: &str) -> Option<String> {
+    job.strip_prefix("repair-").map(|id| format!("repair-{}", short(id)))
+}
+
 pub fn branch(job: &str) -> String {
-    format!("consilium/night-{}", short(job))
+    format!("consilium/{}", repair(job).unwrap_or_else(|| format!("night-{}", short(job))))
 }
 
 fn root(data: &Path, job: &str) -> PathBuf {
-    data.join(FOLDER).join(short(job))
+    data.join(FOLDER).join(repair(job).unwrap_or_else(|| short(job)))
 }
 
 /// The one repository of a project folder.
@@ -90,6 +95,13 @@ pub fn back_to(copy: &Path, commit: &str) -> Result<(), String> {
     git(copy, &["clean", "--quiet", "-fd"]).map(|_| ())
 }
 
+/// `back_to`, and without the files Git ignores as well: the copy is what a fresh clone would be. The
+/// link to the project's packages stays.
+pub fn only_committed(copy: &Path, commit: &str) -> Result<(), String> {
+    git(copy, &["reset", "--quiet", "--hard", commit])?;
+    git(copy, &["clean", "--quiet", "-ffdx", "-e", "/node_modules"]).map(|_| ())
+}
+
 /// The files that differ from `base` right now, with what is not committed.
 pub fn touched(copy: &Path, base: &str) -> Result<Vec<String>, String> {
     let changed = git(copy, &["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", base])?;
@@ -137,6 +149,11 @@ pub fn deliver(project: &Path, copy: &Path, job: &str, commit: &str) -> Result<(
 /// Merges a delivered branch into what the person has checked out. With `only_onto`, only while
 /// that is still the commit the work was checked on. A conflict is backed out.
 pub fn merge(project: &Path, job: &str, title: &str, only_onto: Option<&str>) -> Result<(), String> {
+    merge_as(project, job, &format!("Night shift: {title}"), only_onto)
+}
+
+/// `merge` with the whole message of the merge.
+pub fn merge_as(project: &Path, job: &str, message: &str, only_onto: Option<&str>) -> Result<(), String> {
     let repo = repo_of(project)?;
     if git(&repo, &["symbolic-ref", "--quiet", "HEAD"]).is_err() {
         return Err("The project has no branch checked out.".into());
@@ -148,7 +165,7 @@ pub fn merge(project: &Path, job: &str, title: &str, only_onto: Option<&str>) ->
         return Err("The project has changes that are not committed. Commit them first.".into());
     }
     let branch = branch(job);
-    git(&repo, &["merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", &format!("Night shift: {title}"), &branch]).map(|_| ()).map_err(|why| {
+    git(&repo, &["merge", "--quiet", "--no-ff", "--no-gpg-sign", "-m", message, &branch]).map(|_| ()).map_err(|why| {
         let _ = git(&repo, &["merge", "--abort"]);
         format!("{branch} could not be merged, and nothing was changed. {why}")
     })

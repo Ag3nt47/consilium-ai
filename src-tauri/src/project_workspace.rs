@@ -403,6 +403,11 @@ fn same_file(left: &File, right: &File) -> Result<bool, String> {
     Ok(left == right)
 }
 
+/// Whether a preview of `requested` would be refused because of where it is (see `defence_drills`).
+pub(crate) fn leaves_project(root: &Path, requested: &Path) -> bool {
+    confined_file(root, requested).is_err()
+}
+
 fn confined_file(root: &Path, requested: &Path) -> Result<ConfinedFile, String> {
     let candidate = if requested.is_absolute() {
         requested.to_path_buf()

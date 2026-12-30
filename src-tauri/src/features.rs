@@ -202,6 +202,54 @@ pub const FLAGS: &[Flag] = &[
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance
+    Flag {
+        id: "defence_drills",
+        title: "Defence drills",
+        note: "Practises attacks on Consilium's own guards once a week and after an update, with made-up data on this computer. It says so in the chat only when one gets through.",
+        pane: "application",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "evidence_pack",
+        title: "Evidence packs",
+        note: "Lets you make a signed folder that shows what was checked in a project and what was found. It can be read and checked on a computer without a network. Nothing is sent.",
+        pane: "tools",
+        needs: "a project folder that is a Git project",
+        widens_ai: false,
+    },
+    Flag {
+        id: "link_post_quantum",
+        title: "Post-quantum link",
+        note: "Protects each session between linked computers with a second key from ML-KEM-768 and X25519, so that what is recorded today cannot be read by a quantum computer later. Turn it on on both computers; an older version still connects without it.",
+        pane: "connections",
+        needs: "a linked computer with this switch on too",
+        widens_ai: false,
+    },
+    Flag {
+        id: "repair_loop",
+        title: "Test-first repair",
+        note: "AIs repair a fault in a copy of your project: first a test that fails because of it, then the change that makes it pass. You approve the fault and the test command, and the result is a branch. A failed check in a chat offers one.",
+        pane: "tools",
+        needs: "a Git project, a command that tests it, and an AI that may edit files",
+        widens_ai: true,
+    },
+    Flag {
+        id: "change_review",
+        title: "Review every new change",
+        note: "Reads each new commit and the open work in your recent Git projects on this computer against rules, and says once in the chat what it finds. No model is asked and nothing is changed.",
+        pane: "council",
+        needs: "a project folder that is a Git project",
+        widens_ai: false,
+    },
+    Flag {
+        id: "review_readers",
+        title: "Red and blue readers",
+        note: "After each new commit two AIs read it: one looks for what could go wrong, the other checks every point. The text of the change goes to their providers. At most 12 changes a day.",
+        pane: "council",
+        needs: "Review every new change, and two AIs that can answer",
+        widens_ai: true,
+    },
     // lane: self-improvement
     #[cfg(test)]
     crate::test_support::FLAG,

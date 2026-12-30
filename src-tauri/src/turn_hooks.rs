@@ -67,6 +67,7 @@ pub const HOOKS: &[Hook] = &[
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance
+    Hook { switch: Some(crate::repair_loop::SWITCH), run: crate::repair_loop::after_answer },
     // lane: self-improvement
     #[cfg(test)]
     crate::test_support::HOOK,

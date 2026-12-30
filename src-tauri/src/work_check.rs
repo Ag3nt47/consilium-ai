@@ -200,7 +200,7 @@ pub fn evidence(output: &str) -> String {
 }
 
 /// Whether the output says the check's own program is missing, which is no fault of the change.
-fn program_missing(code: Option<i32>, output: &str) -> bool {
+pub(crate) fn program_missing(code: Option<i32>, output: &str) -> bool {
     // PowerShell wraps its error lines at the window's width, in the middle of a word if need be,
     // so the phrases are looked for with every space and line break taken out.
     let output: String = output.to_lowercase().split_whitespace().collect();
@@ -215,7 +215,7 @@ fn program_missing(code: Option<i32>, output: &str) -> bool {
 /// ran failed, so on Windows the check's own result is passed on; without this every failing check
 /// would count as passed there. What the program writes as errors is printed as plain lines, so
 /// the failing line reaches the model as the program wrote it, without PowerShell's own framing.
-fn check_script(command: &str, os: &str) -> String {
+pub(crate) fn check_script(command: &str, os: &str) -> String {
     if os != "windows" {
         return command.to_string();
     }
