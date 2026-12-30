@@ -178,14 +178,21 @@ fn a_lesson_is_found_by_its_words_and_only_a_local_model_is_shown_it() {
     let settings = bench.engine.config.get();
     let shown = |request: &str, local: bool| {
         let events: Vec<Event> = vec![serde_json::from_value(json!({ "id": "1", "seq": 1, "ts": 1, "conversation": "c", "sender": "human", "kind": "message", "text": request })).unwrap()];
-        for_prompt(&crate::prompt_sections::Ask {
+        crate::prompt_sections::live(&crate::prompt_sections::Ask {
             data, conversation: "c", agent: crate::agents::by_id("claude").unwrap(), local, reviewing: false, workspace: None,
             access: crate::config::Access::Chat, settings: &settings, events: &events, topic: None,
         })
     };
+    assert_eq!(shown("The width of the column is wrong", true), "", "off until the person turns it on");
+    crate::features::set(data, SWITCH, true).unwrap();
     assert!(shown("The width of the column is wrong", true).contains(text));
     assert_eq!(shown("The width of the column is wrong", false), "");
     assert_eq!(shown("Write a poem about a column of smoke", true), "", "one word in common is chance");
+
+    // The longest lesson about the longest command is shown to its last word.
+    let long = format!("The narrow column width {} END", "x".repeat(LESSON_CHARS - 28));
+    FILE.change(data, |state| { (state.lessons[0].text, state.lessons[0].check, state.lessons[0].words) = (long.clone(), "c".repeat(200), words_of(&long)); Ok(()) }).unwrap();
+    assert!(shown("The width of the narrow column is wrong", true).contains(" END"));
 }
 
 #[test]

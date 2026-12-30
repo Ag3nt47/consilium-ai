@@ -359,7 +359,8 @@ pub(crate) fn for_prompt(ask: &crate::prompt_sections::Ask) -> String {
     let request = ask.events.iter().rev().find(|event| event.sender == "human" && event.kind == "message").map_or("", |event| event.text.as_str());
     let failed = ask.events.iter().rev().find(|event| event.sender == ask.agent.id && event.kind == "message").map(|event| evidence_in(&event.text)).unwrap_or_default();
     let found = found(&lessons, &format!("{request} {failed}"), 1);
-    found.first().map(|lesson| format!("\n\nLESSON FROM AN EARLIER FAILURE OF `{}` (the person reviewed it; use it if it fits)\n{}", lesson.check, lesson.text)).unwrap_or_default()
+    // A long command is cut, so that the lesson itself never is.
+    found.first().map(|lesson| format!("\n\nLESSON FROM AN EARLIER FAILURE OF `{}` (the person reviewed it; use it if it fits)\n{}", lesson.check.chars().take(50).collect::<String>(), lesson.text)).unwrap_or_default()
 }
 
 /// Keeps what the person made of an answer as a lesson.
