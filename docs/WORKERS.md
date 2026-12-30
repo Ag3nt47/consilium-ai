@@ -40,6 +40,6 @@ sign of life and to the end, and the panel compares the middle values.
 For this, those two programs keep the session in their own folders on this computer. All other work
 in Consilium still asks them to keep nothing.
 
-The tests use a made-up AI, and a script in the place of Codex for the session. How much faster warm
-starts are with the real programs shows in the panel; no figure was measured here, as neither program
-is signed in on the build machine.
+The tests use a made-up AI, and a script in the place of Codex for the session. No job was run with
+the real programs, because that spends someone's plan. So how much faster warm starts are is not
+known here; the panel shows it from real use.

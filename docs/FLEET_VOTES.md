@@ -20,5 +20,6 @@ One question, two to six answers, and one ballot from one AI on each computer. C
 Votes are kept in `fleet-votes.json`, the newest 60. A restart does not lose one: ballots that still
 arrive in time count, and otherwise it ends with what it has.
 
-The packets have their own kind (`mesh_vote_v1`), which older versions drop. The whole way is tested
-on one machine with two engines; two physical computers have not been tried.
+The packets have their own kind (`mesh_vote_v1`), which older versions drop. Question and ballot
+are tested over a real link between two ends on one machine, with a made-up ballot. Two physical
+computers and a real AI's ballot have not been tried.

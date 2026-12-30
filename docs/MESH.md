@@ -59,5 +59,6 @@ computer alone.
 
 ## Not verified on hardware
 
-The rules, the reading of each system's answers and the heartbeat are tested, the link itself on one
-machine. Real batteries, heat and graphics cards on two physical computers have not been tried.
+The rules, the reading of each system's answers and one-at-a-time lending are tested, and what a
+computer says crosses a real link between two ends on one machine. An answer that moves from start
+to end between two computers has not been tried, nor have real batteries, heat and graphics cards.
