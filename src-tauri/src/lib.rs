@@ -224,6 +224,13 @@ mod provider_session;
 mod workers;
 mod mirror_journal;
 // lane: bridges-vault
+mod api_clients;
+mod gateway;
+#[cfg(test)]
+mod fake_web;
+mod messenger;
+mod vault;
+mod window_engine;
 // lane: ui-browser-spatial
 // lane: security-compliance
 mod defence_drills;
@@ -4433,6 +4440,14 @@ pub fn run() {
             workers::workers_start,
             workers::workers_view,
             // lane: bridges-vault
+            api_clients::api_clients_view,
+            api_clients::api_clients_step,
+            gateway::gateway_view,
+            gateway::gateway_step,
+            messenger::messenger_view,
+            messenger::messenger_step,
+            vault::vault_view,
+            vault::vault_step,
             // lane: ui-browser-spatial
             // lane: security-compliance
             defence_drills::defence_drills_view,

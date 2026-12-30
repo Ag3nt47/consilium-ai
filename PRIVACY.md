@@ -27,3 +27,5 @@ Only the AIs you address receive a message. Turning off update checks in Setting
 ## Credentials
 
 Consilium never sees your OpenAI, Anthropic or GitHub passwords, keys or tokens. Sign-ins happen in each provider's own tool and browser page.
+
+Three features are off until you turn them on, and use the network when they are. [Phone bridges](docs/PHONE_BRIDGES.md) send answers and the wording of requests through Telegram, Discord or your Matrix server, which can read them. The [gateway](docs/LOCAL_GATEWAY.md) gives an app you let in what you chose for it, and is reachable from the internet only while a tunnel you opened runs. [API clients](docs/API_CLIENTS.md) send the calls you approve to the server you chose. Tokens and keys for these lie encrypted in the [Secrets vault](docs/SECRETS_VAULT.md) on this computer.

@@ -68,7 +68,7 @@ fn is_placeholder(v: &str) -> bool {
 
 /// Returns `text` with secrets masked as `[REDACTED <kind>]`.
 pub fn scrub(text: &str) -> String {
-    let mut out = text.to_string();
+    let mut out = crate::vault::mask_known(text.to_string());
     for rule in rules() {
         if rule.re.is_match(&out) {
             out = rule

@@ -200,6 +200,54 @@ pub const FLAGS: &[Flag] = &[
         widens_ai: false,
     },
     // lane: bridges-vault
+    Flag {
+        id: "api_clients",
+        title: "Clients for other APIs",
+        note: "Give an OpenAPI file and get typed TypeScript or Python code for it, and a place to try its calls. Nothing is sent until you press Send.",
+        pane: "tools",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "api_calls",
+        title: "Let an AI ask to call those APIs",
+        note: "An AI may ask for one call at a time. You see the exact address and body, approve each one, and no AI sees the key.",
+        pane: "tools",
+        needs: "an API client of yours",
+        widens_ai: true,
+    },
+    Flag {
+        id: "local_gateway",
+        title: "Let other apps reach Consilium",
+        note: "A custom GPT, a connector on claude.ai or a script can use a few fixed actions with a key you make. It listens on this computer only, and runs no commands.",
+        pane: "connections",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "phone_bridges",
+        title: "Telegram, Discord and Matrix",
+        note: "Write to your AIs from your phone through a bot of your own. Only the one chat you pair is heard, and the service can read what passes through it.",
+        pane: "connections",
+        needs: "the secrets vault, for the bot's token",
+        widens_ai: false,
+    },
+    Flag {
+        id: "secrets_vault",
+        title: "Keep secrets in an encrypted vault",
+        note: "Keys and passwords are sealed in one encrypted file. Your system's own credential store holds the key to it, or a passphrase only you know.",
+        pane: "access",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "vault_release",
+        title: "Let an AI ask to use a secret",
+        note: "An AI may ask by name to run one exact command with one of your secrets. You approve each use, and no AI sees the value.",
+        pane: "access",
+        needs: "a secret of yours in the vault",
+        widens_ai: true,
+    },
     // lane: ui-browser-spatial
     // lane: security-compliance
     Flag {

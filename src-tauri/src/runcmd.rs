@@ -707,11 +707,11 @@ impl Drop for CommandRunning {
 }
 
 pub async fn run(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, String> {
-    run_script(block, cwd, scratch, false, TIMEOUT, None).await
+    run_script(block, cwd, scratch, false, TIMEOUT, None, None).await
 }
 
 pub(crate) async fn run_edited_command(block: &Block, cwd: &Path, scratch: &Path) -> Result<Outcome, String> {
-    run_script(block, cwd, scratch, true, TIMEOUT, None).await
+    run_script(block, cwd, scratch, true, TIMEOUT, None, None).await
 }
 
 /// Runs `block` for at most `limit`, and stops it with everything it started as soon as `stop`
@@ -723,8 +723,36 @@ pub(crate) async fn run_bounded(
     limit: Duration,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Outcome, String> {
-    run_script(block, cwd, scratch, false, limit, Some(stop)).await
+    run_script(block, cwd, scratch, false, limit, Some(stop), None).await
 }
+
+/// Runs a command the person approved together with one secret (see `vault::release`), which it
+/// finds in the environment variable named first. Output that was cut is not shown: the secret
+/// could stand across the cut, where masking does not find it.
+pub(crate) async fn run_with_secret(block: &Block, cwd: &Path, scratch: &Path, secret: (&str, &str)) -> Result<Outcome, String> {
+    let mut outcome = run_script(block, cwd, scratch, false, TIMEOUT, None, Some(secret)).await?;
+    if outcome.output.contains(CUT_OUTPUT) {
+        outcome.output = "(The output was too long to be checked for the secret, so it is not shown.)".into();
+    }
+    outcome.output = without(outcome.output, secret.1);
+    Ok(outcome)
+}
+
+/// `text` without `secret`, however short it is, and without the longer lines of one that has
+/// several, such as a private key printed with other line ends. `redact` leaves short values alone,
+/// because it reads everything; this is the output of the one command that had this value.
+fn without(mut text: String, secret: &str) -> String {
+    let mut parts = vec![secret, secret.trim()];
+    parts.extend(secret.lines().map(str::trim).filter(|line| line.chars().count() >= 8));
+    parts.dedup();
+    for part in parts.into_iter().filter(|part| !part.is_empty()) {
+        text = text.replace(part, "[REDACTED vault secret]");
+    }
+    text
+}
+
+/// How the note begins that part of an output was not kept.
+const CUT_OUTPUT: &str = "[Consilium kept the start and the end of this output";
 
 async fn run_script(
     block: &Block,
@@ -733,6 +761,7 @@ async fn run_script(
     edited: bool,
     limit: Duration,
     stop: Option<&tokio_util::sync::CancellationToken>,
+    secret: Option<(&str, &str)>,
 ) -> Result<Outcome, String> {
     check(block)?;
     COMMANDS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -769,6 +798,9 @@ async fn run_script(
     if let Some(path) = crate::searchpath::joined() {
         cmd.env("PATH", path);
     }
+    if let Some((name, value)) = secret {
+        cmd.env(name, value);
+    }
     let started = Instant::now();
     let result = one_shot::run(cmd, None, one_shot::Limits { time: limit, keep: one_shot::Keep::Ends(OUTPUT_KEPT), stop }).await;
     let _ = std::fs::remove_file(&file);
@@ -791,7 +823,7 @@ async fn run_script(
     let left_out = finished.stdout.left_out + finished.stderr.left_out;
     if left_out > 0 {
         // Said at the end too: what is shown of a long output is its start and its end.
-        text.push_str(&format!("\n[Consilium kept the start and the end of this output; {left_out} bytes between them were not kept]"));
+        text.push_str(&format!("\n{CUT_OUTPUT}; {left_out} bytes between them were not kept]"));
     }
     Ok(Outcome { code, output: clip(&text), elapsed, timed_out })
 }

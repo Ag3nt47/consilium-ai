@@ -53,7 +53,7 @@ function ServerForm({ form, servers, busy, onChange, onSave, onCancel }: {
         <input value={form.cwd} spellCheck={false} autoComplete="off" onChange={(event) => onChange({ ...form, cwd: event.target.value })} />
       </label>
       <div className="mcp-form-env">
-        <span>Environment variables (optional). A value may be a key: it is saved in the file and never shown here again.</span>
+        <span>Environment variables (optional). A value may be a key: it is saved in the file and never shown here again. Write vault:Name to use a secret of that name from your Secrets vault instead.</span>
         {form.env.map((variable, at) => (
           <div className="row" key={at}>
             <input value={variable.name} placeholder="NAME" aria-label="Variable name" spellCheck={false} autoComplete="off"

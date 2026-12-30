@@ -14,7 +14,7 @@ use crate::store::TokenUsage;
 use crate::web_answer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -63,6 +63,9 @@ struct Entry {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     region: Option<String>,
+    /// The key is in the secrets vault and not in this file (see `vault`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    vaulted: bool,
 }
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -75,12 +78,64 @@ pub fn init(path: PathBuf) {
 }
 
 fn load() -> HashMap<String, Entry> {
-    PATH.get().map(|path| crate::saved::read_to_show(path)).unwrap_or_default()
+    PATH.get().map(|path| opened(path, crate::saved::read_to_show(path))).unwrap_or_default()
 }
 
 /// The keys as saved, for a change that is written back: an unreadable file is not an empty one.
 fn load_to_change() -> Result<HashMap<String, Entry>, String> {
-    crate::saved::read_to_change(PATH.get().ok_or("key storage isn't ready")?)
+    let path = PATH.get().ok_or("key storage isn't ready")?;
+    Ok(opened(path, crate::saved::read_to_change(path)?))
+}
+
+/// The entries with the keys that are in the vault. One it does not open leaves its key empty.
+fn opened(path: &Path, mut all: HashMap<String, Entry>) -> HashMap<String, Entry> {
+    let data = path.parent().unwrap_or(Path::new(""));
+    // Asked once for all of them: each look at a vault that does not open takes seconds.
+    let open = all.values().any(|entry| entry.vaulted) && crate::vault::ready(data).is_ok();
+    for (id, entry) in all.iter_mut().filter(|(_, entry)| entry.vaulted) {
+        entry.key = open.then(|| crate::vault::read(data, crate::vault::PROVIDER, id).ok().flatten()).flatten().map(|key| key.to_string()).unwrap_or_default();
+    }
+    all
+}
+
+/// The entries as they go into the file: without the keys, when the person keeps those in the
+/// vault. A key is in the vault before it leaves the file.
+fn sealed(path: &Path, all: &HashMap<String, Entry>) -> Result<HashMap<String, Entry>, String> {
+    let data = path.parent().unwrap_or(Path::new(""));
+    let mut out = all.clone();
+    if crate::vault::keeps_provider_keys(data)? {
+        for (id, entry) in out.iter_mut().filter(|(_, entry)| !entry.key.is_empty()) {
+            crate::vault::put(data, crate::vault::PROVIDER, id, "", &entry.key)?;
+            (entry.key, entry.vaulted) = (String::new(), true);
+        }
+        for gone in crate::vault::names(data, crate::vault::PROVIDER).into_iter().filter(|name| !out.contains_key(name)) {
+            crate::vault::remove(data, crate::vault::PROVIDER, &gone)?;
+        }
+    } else {
+        let kept = crate::vault::names(data, crate::vault::PROVIDER);
+        for (id, entry) in out.iter_mut().filter(|(_, entry)| entry.vaulted) {
+            if entry.key.is_empty() {
+                // Deleted there, or in a vault that was set aside. It must not hold up the others.
+                if !kept.contains(id) { continue; }
+                return Err("Open the secrets vault first: a key in it could not be read.".into());
+            }
+            entry.vaulted = false;
+        }
+    }
+    Ok(out)
+}
+
+/// Writes the file again, which moves the keys to wherever the person keeps them now.
+pub(crate) fn rewrite(path: &Path) -> Result<(), String> {
+    let _g = LOCK.lock().unwrap();
+    if !path.exists() { return Ok(()); }
+    let all = opened(path, crate::saved::read_to_change(path)?);
+    write_entries(path, &all)
+}
+
+/// How many keys lie in the file as plain text.
+pub(crate) fn plain_keys(path: &Path) -> usize {
+    crate::saved::read_to_show::<HashMap<String, Entry>>(path).values().filter(|entry| !entry.key.is_empty()).count()
 }
 
 fn save(all: &HashMap<String, Entry>) -> Result<(), String> {
@@ -88,7 +143,11 @@ fn save(all: &HashMap<String, Entry>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    crate::link::write_private(path, &serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?)
+    write_entries(path, all)
+}
+
+fn write_entries(path: &Path, all: &HashMap<String, Entry>) -> Result<(), String> {
+    crate::link::write_private(path, &serde_json::to_vec_pretty(&sealed(path, all)?).map_err(|e| e.to_string())?)
 }
 
 fn key(agent: &str, provider: &Provider) -> Option<String> {
@@ -132,7 +191,7 @@ pub fn set_key(agent: &str, value: &str) -> Result<(), String> {
 pub(crate) fn azure_speech_config() -> Option<(String, String)> {
     let mut entry = load().remove(AZURE_SPEECH)?;
     let region = entry.region.take()?;
-    Some((region, entry.key))
+    (!entry.key.is_empty()).then_some((region, entry.key))
 }
 
 /// Voice providers opt in through their own Settings panel, independent of chat API keys.
@@ -239,7 +298,10 @@ fn listed_local_model(provider: &Provider, ids: &[String]) -> Option<String> {
 
 /// Sign-in check: the key is present and the provider accepts it. Returns the model in use.
 pub async fn check(agent: &str, name: &str, provider: &Provider) -> Result<String, String> {
-    let key = key(agent, provider).ok_or_else(|| format!("No {name} API key yet."))?;
+    let key = key(agent, provider).ok_or_else(|| match PATH.get().and_then(|path| crate::saved::read_to_show::<HashMap<String, Entry>>(path).remove(agent)) {
+        Some(entry) if entry.vaulted => format!("The {name} API key could not be read from the secrets vault. Open Secrets vault in the Control Room: unlock it, or give the key again if it is not there any more."),
+        _ => format!("No {name} API key yet."),
+    })?;
     let ids = models(name, provider, &key).await?;
     if provider.local && provider.family.is_empty() {
         let model = listed_local_model(provider, &ids).ok_or_else(|| {

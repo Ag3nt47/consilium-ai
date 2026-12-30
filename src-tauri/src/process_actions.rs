@@ -97,6 +97,11 @@ pub(crate) fn initialize(app: AppHandle) {
     let _ = APP.set(app);
 }
 
+/// The running app, for the parts of it that show a dialog without a command of the window.
+pub(crate) fn app() -> Option<&'static AppHandle> {
+    APP.get()
+}
+
 fn waiting() -> &'static Mutex<HashMap<String, Waiting>> {
     WAITING.get_or_init(|| Mutex::new(HashMap::new()))
 }

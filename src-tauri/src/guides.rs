@@ -169,6 +169,26 @@ pub const EXTRA: &[ExtraGuide] = &[
     ExtraGuide { switch: Some("proof_check"), name: "proofs", offers: "a mathematical proof the human can have checked by Lean or Coq", words: &["proof", "prove", "theorem", "lemma", "lean", "coq", "rocq"], phrases: &["formal verification", "formally verify"], marks: &["```lean", "```coq"], offered: |_| true, text: crate::proofs::guide },
     // lane: mesh-storage
     // lane: bridges-vault
+    ExtraGuide {
+        switch: Some(crate::api_clients::CALLS),
+        name: "api",
+        offers: "one call to an API the human set up",
+        words: &["api", "endpoint"],
+        phrases: &["api client"],
+        marks: &["```api-call"],
+        offered: |_| true,
+        text: crate::api_clients::guide,
+    },
+    ExtraGuide {
+        switch: Some(crate::vault::release::SWITCH),
+        name: "secrets",
+        offers: "running one command with a password or key of the human's that you never see",
+        words: &["secret", "password", "credential"],
+        phrases: &["api key", "access token"],
+        marks: &["```use-secret"],
+        offered: |_| true,
+        text: crate::vault::release::guide,
+    },
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement

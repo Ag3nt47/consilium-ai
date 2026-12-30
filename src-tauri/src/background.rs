@@ -60,6 +60,10 @@ pub fn start_all(engine: &Arc<Engine>) {
     // lane: mesh-storage
     crate::fleet_votes::ready(engine);
     // lane: bridges-vault
+    engine.background(crate::gateway::serve(engine.clone()));
+    engine.background(crate::messenger::serve(engine.clone()));
+    crate::window_engine::set(engine);
+    engine.background(crate::vault::open_early(engine.clone()));
     // lane: ui-browser-spatial
     // lane: security-compliance
     engine.background(crate::link::hybrid::follow_switch(engine.clone()));
@@ -77,6 +81,7 @@ pub fn stop_all() {
     crate::workers::stop_all();
     crate::peer_sync::fold_at_exit();
     // lane: bridges-vault
+    crate::gateway::stop();
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement

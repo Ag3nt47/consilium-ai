@@ -66,6 +66,8 @@ pub const ASKERS: &[Asker] = &[
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault
+    Asker { feature: crate::api_clients::CALLS, words: crate::api_clients::words, approved: crate::api_clients::approved, denied: crate::api_clients::denied },
+    Asker { feature: crate::vault::release::SWITCH, words: crate::vault::release::words, approved: crate::vault::release::approved, denied: crate::vault::release::denied },
     // lane: ui-browser-spatial
     // lane: security-compliance
     Asker { feature: crate::repair_loop::SWITCH, words: crate::repair_loop::words, approved: crate::repair_loop::approved, denied: |_, _, _| {} },

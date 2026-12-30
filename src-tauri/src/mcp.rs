@@ -1068,10 +1068,15 @@ impl Manager {
         let program = tokio::task::spawn_blocking(move || program_of(&command, &crate::searchpath::dirs(), std::env::consts::OS))
             .await
             .map_err(|error| reason(&error))??;
+        let (data, given) = (self.data.clone(), definition.env.clone());
+        // A value written as `vault:<name>` is one of the person's own secrets.
+        let env = tokio::task::spawn_blocking(move || given.iter()
+            .map(|(name, value)| Ok((name.clone(), crate::vault::resolved(&data, value)?))).collect::<Result<_, String>>())
+            .await.map_err(|error| reason(&error))??;
         let launch = Launch {
             program,
             args: definition.args.clone(),
-            env: definition.env.iter().map(|(name, value)| (name.clone(), value.clone())).collect(),
+            env,
             cwd: definition.cwd.as_ref().map(PathBuf::from),
         };
         let (connection, hello) = Connection::start(&launch, self.limits, log).await?;
