@@ -1,0 +1,142 @@
+use super::*;
+use crate::test_support::{played, temp, temp_engine};
+
+fn draft(id: &str, text: &str) -> Draft {
+    Draft { id: id.into(), title: "Run the tests".into(), keywords: vec!["Test".into(), " ci ".into()], licence: "MIT".into(), about: "a | b".into(), text: text.into() }
+}
+
+#[test]
+fn versions_are_kept_and_the_same_text_is_no_new_version() {
+    let data = temp("vault-versions");
+    save(&data.0, draft("run-tests", "Run them all.\n    cargo test"), "written").unwrap();
+    assert_eq!(save(&data.0, draft("run-tests", "Run them all.\n    cargo test\n"), "written").unwrap().version, 1);
+    let second = save(&data.0, draft("run-tests", "Run one.\r\n    cargo test one"), "written").unwrap();
+    assert_eq!((second.version, second.summary.as_str(), second.keywords.clone()), (2, "Run one.", vec!["test".to_string(), "ci".to_string()]));
+    use_version(&data.0, "run-tests", 1).unwrap();
+    assert!(text_of(&data.0, &list(&data.0)[0]).unwrap().starts_with("Run them all."));
+    assert!(use_version(&data.0, "run-tests", 7).is_err());
+    for at in 0..KEEP_VERSIONS + 2 { save(&data.0, draft("run-tests", &format!("Version text {at}")), "written").unwrap(); }
+    let skill = &list(&data.0)[0];
+    assert_eq!((skill.versions.len(), skill.version), (KEEP_VERSIONS, (KEEP_VERSIONS + 4) as u32));
+    assert_eq!(std::fs::read_dir(folder(&data.0).join("texts")).unwrap().count(), KEEP_VERSIONS);
+    remove(&data.0, "run-tests").unwrap();
+    assert!(list(&data.0).is_empty() && std::fs::read_dir(folder(&data.0).join("texts")).unwrap().count() == 0);
+}
+
+#[test]
+fn what_must_not_be_kept_is_refused() {
+    let data = temp("vault-refused");
+    let key = format!("Use the key sk-{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    assert_ne!(crate::redact::scrub(&key), key, "the example has to look like a key");
+    for (id, text) in [("../up", "x"), ("Ok!", "x"), ("-a", "x"), ("fine", ""), ("fine", key.as_str()), ("fine", &"x".repeat(MAX_TEXT + 1))] {
+        assert!(save(&data.0, draft(id, text), "written").is_err(), "{id}");
+    }
+    assert!(list(&data.0).is_empty() && !folder(&data.0).join("vault.json").exists());
+}
+
+#[test]
+fn a_text_changed_outside_is_given_to_nobody() {
+    let data = temp("vault-changed");
+    let skill = save(&data.0, draft("run-tests", "Run them all."), "written").unwrap();
+    std::fs::write(text_path(&data.0, "run-tests", 1), "Delete everything.").unwrap();
+    assert!(text_of(&data.0, &skill).unwrap_err().contains("changed outside"));
+    assert!(view(&data.0).skills[0].problem.is_some());
+    assert!(handoff(&data.0, &["vault:run-tests".into()]).is_err());
+    // Saving the true text again mends it.
+    assert_eq!(save(&data.0, draft("run-tests", "Run them all."), "written").unwrap().version, 2);
+    assert!(view(&data.0).skills[0].problem.is_none());
+}
+
+#[test]
+fn the_index_lists_what_is_in_use_and_can_be_checked_against_the_files() {
+    let data = temp("vault-index");
+    let kept = save(&data.0, draft("run-tests", "Run them all."), "written").unwrap();
+    save(&data.0, draft("old-way", "Do it by hand."), "written").unwrap();
+    with(&data.0, "old-way", |skill| { skill.retired = true; Ok(()) }).unwrap();
+    let text = std::fs::read_to_string(folder(&data.0).join("INDEX.md")).unwrap();
+    assert!(text.contains(kept.sha()) && text.contains("a \\| b") && !text.contains("old-way") && !text.contains(&data.0.display().to_string()));
+    let json: Vec<Value> = serde_json::from_slice(&std::fs::read(folder(&data.0).join("index.json")).unwrap()).unwrap();
+    assert_eq!(json.len(), 1);
+    let file = std::fs::read_to_string(text_path(&data.0, "run-tests", 1)).unwrap();
+    assert_eq!(json[0]["sha256"].as_str(), Some(sha256(&file).as_str()));
+}
+
+#[tokio::test]
+async fn the_ais_get_the_skill_that_fits_and_only_while_it_is_on() {
+    let bench = temp_engine("");
+    let engine = &bench.engine;
+    save(&engine.data, draft("run-tests", "Run them with the brass hammer."), "written").unwrap();
+    save(&engine.data, Draft { keywords: vec!["pager".into()], ..draft("pager-duty", "Ring the silver bell.") }, "written").unwrap();
+    let conv = engine.store.create("Vault").unwrap().id;
+    engine.store.append(&conv, "human", "message", vec![], "Please run the tests").unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultoff", vec!["Done."]).await;
+    assert!(!(sent[0].0.clone() + &sent[0].1).contains("brass hammer"));
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaulton", vec!["Done."]).await;
+    assert!(sent[0].1.contains("brass hammer") && !sent[0].1.contains("silver bell"));
+    let (_, sent) = crate::engine::local_answer(engine, &conv, "VaultLocal", vec!["Done."]).await;
+    assert!((sent[0].0.clone() + &sent[0].1).contains("brass hammer"));
+    with(&engine.data, "run-tests", |skill| { skill.retired = true; Ok(()) }).unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "vaultretired", vec!["Done."]).await;
+    assert!(!sent[0].1.contains("brass hammer") && sent[0].1.contains("pager-duty"), "a retired skill is given to nobody");
+}
+
+const PROPOSAL: &str = "Here is what I learned.\n```vault-skill\nid: seal-the-box\ntitle: Seal the box\nkeywords: box, seal\n---\nUse this when a box has to be sealed.\n\n    seal --all\n```";
+
+#[tokio::test]
+async fn a_proposal_is_asked_about_once_and_kept_only_after_a_yes() {
+    let bench = played(r#"{"members":["claude"]}"#, |_, events| if events.iter().any(|event| event.text.starts_with("Approved")) { "Good.".into() } else { PROPOSAL.into() });
+    let engine = &bench.engine;
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let conv = engine.store.create("Proposal").unwrap().id;
+    engine.send(&conv, "How do I seal it?", vec!["claude".into()], 1).unwrap();
+    bench.until(|events| events.iter().any(|event| event.sender == "claude")).await;
+    bench.idle(&conv).await;
+    crate::proposals::step(engine, false);
+    crate::proposals::step(engine, false);
+    let events = engine.store.load(&conv).unwrap();
+    let cards: Vec<&String> = events.iter().filter(|event| event.sender == crate::council::CONSILIUM).flat_map(|event| &event.requests).collect();
+    assert_eq!(cards.len(), 1, "{:?}", bench.texts(&conv));
+    assert!(cards[0].contains("the new skill seal-the-box") && cards[0].contains("Use this when a box has to be sealed."));
+    assert!(list(&engine.data).is_empty(), "nothing is kept before the answer");
+    engine.send(&conv, &format!("Approved: {}", cards[0]), vec![], 1).unwrap();
+    let kept = list(&engine.data);
+    assert_eq!((kept[0].id.as_str(), kept[0].origin.as_str(), kept[0].version), ("seal-the-box", "proposed", 1));
+    assert!(text_of(&engine.data, &kept[0]).unwrap().contains("    seal --all"));
+}
+
+#[test]
+fn only_a_closed_and_whole_fence_is_a_proposal() {
+    assert!(proposed(PROPOSAL).unwrap().is_ok());
+    assert!(proposed(PROPOSAL.trim_end_matches("```")).is_none());
+    assert!(proposed("```bash\nid: x\n---\n```").is_none());
+    assert!(proposed("```vault-skill\nid: BAD NAME\ntitle: x\n---\ntext\n```").unwrap().is_err());
+    assert!(guide().contains("```vault-skill"));
+}
+
+#[tokio::test]
+async fn a_handoff_reaches_the_chosen_ai_once_and_only_as_it_was_approved() {
+    let bench = played(r#"{"members":["claude","gpt"]}"#, |ai, events| format!("{ai} got {}", events.iter().filter(|event| event.text.contains("brass hammer")).count()));
+    let engine = &bench.engine;
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    save(&engine.data, draft("run-tests", "Run them with the brass hammer."), "written").unwrap();
+    let conv = engine.store.create("Handoff").unwrap().id;
+    let ids = vec!["vault:run-tests".to_string(), "tool:local-preflight".to_string(), "vault:run-tests".to_string()];
+    let made = handoff(&engine.data, &ids).unwrap();
+    assert!(made.text.matches("brass hammer").count() == 1 && made.text.contains("node scripts/local-preflight.mjs"));
+    assert!(ask_handoff(engine, &conv, &ids, "nobody").is_err() && handoff(&engine.data, &["runbook:../x".into()]).is_err() && handoff(&engine.data, &[]).is_err());
+    ask_handoff(engine, &conv, &ids, "claude").unwrap();
+    let card = engine.store.load(&conv).unwrap().pop().unwrap().requests[0].clone();
+    assert!(card.contains("to claude") && card.contains(&made.sha256[..16]));
+    // The skill became another one while the card stood there: what was approved is not there any more.
+    save(&engine.data, draft("run-tests", "Run them with the brass hammer, twice."), "written").unwrap();
+    engine.send(&conv, &format!("Approved: {card}"), vec![], 1).unwrap();
+    assert!(bench.texts(&conv).last().unwrap().contains("not the ones on the card"));
+    ask_handoff(engine, &conv, &ids, "claude").unwrap();
+    let card = engine.store.load(&conv).unwrap().pop().unwrap().requests[0].clone();
+    engine.send(&conv, &format!("Approved: {card}"), vec![], 1).unwrap();
+    bench.until(|events| events.iter().any(|event| event.sender == "claude")).await;
+    bench.idle(&conv).await;
+    let texts = bench.texts(&conv);
+    assert!(texts.iter().any(|text| text == "claude got 1") && !texts.iter().any(|text| text.starts_with("gpt got")));
+}

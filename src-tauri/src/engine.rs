@@ -764,6 +764,10 @@ impl Engine {
         };
         // The answer to something a feature asked is for Consilium itself, so it wakes no AI.
         let for_feature = crate::feature_approval::is_answer(&self.data, id, text);
+        // Nor does a command to Consilium, such as /deconstruct, that was typed at this computer.
+        let is_command = via.is_none() && source_event.is_none() && context.trigger.is_none() && context.signal_group.is_none()
+            && crate::chat_commands::find(&self.data, text).is_some();
+        let for_feature = for_feature || is_command;
         let (targets, use_local_fallback) = if for_feature { (vec![], false) } else { (targets, use_local_fallback) };
         if use_local_fallback && targets.is_empty() {
             let linked_recipient = if request_key.is_some() {
@@ -811,7 +815,7 @@ impl Engine {
         };
         if for_feature {
             self.ui.event(&event);
-            crate::feature_approval::answered(self, &event);
+            if is_command { crate::chat_commands::run(self, &event) } else { crate::feature_approval::answered(self, &event) }
             return Ok(event);
         }
         if is_linked_report(&event) && is_passive_report(&event, &self.store.load(id)?) {

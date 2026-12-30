@@ -234,7 +234,7 @@ fn small_read(path: &Path) -> Option<String> {
     (meta.len() <= 256 * 1024).then(|| std::fs::read_to_string(path).ok()).flatten()
 }
 
-fn license_name(path: &Path) -> Option<String> {
+pub(crate) fn license_name(path: &Path) -> Option<String> {
     let text = small_read(path)?;
     let head: String = text.chars().take(2000).collect();
     for (needle, name) in [

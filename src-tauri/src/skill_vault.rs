@@ -1,0 +1,533 @@
+//! The skill vault: instructions the person decided to keep, each with its versions, its checksum
+//! and where it came from.
+//!
+//! What gets in is always the person's decision. They write or import a skill themselves in the
+//! window, or an AI proposes one in its reply and the person approves that exact text on a card.
+//! A text that looks like it holds a password or a key is refused.
+//!
+//! The AIs are told the names of the skills in use and are given the one that is about the request.
+//! A text that is no longer the one that was kept (its checksum is another) is given to nobody.
+//!
+//! `INDEX.md` and `index.json` list what is in the vault without the texts: names, summaries,
+//! versions, checksums and licences. They hold nothing about conversations or this computer, so
+//! they can be shown to others. Nothing sends them anywhere.
+//!
+//! A handoff sends chosen skills, reviewed tool notes or runbooks to one AI. The card names the AI
+//! and the checksum of the exact text, and the text goes once.
+
+use crate::engine::Engine;
+use crate::feature_approval::Approved;
+use crate::file_cache::FileCache;
+use crate::prompt_sections::Ask;
+use crate::turn_hooks::{After, Answered};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const SWITCH: &str = "skill_vault";
+const CHANGED: &str = "skill_vault/changed";
+const FOLDER: &str = "skill-vault";
+const FENCE: &str = "vault-skill";
+const MAX_SKILLS: usize = 200;
+const MAX_TEXT: usize = 16 * 1024;
+const MAX_HANDOFF: usize = 24_000;
+/// Texts of older versions that are kept, so that a change can be taken back.
+const KEEP_VERSIONS: usize = 10;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Version {
+    pub version: u32,
+    pub sha256: String,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Skill {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub keywords: Vec<String>,
+    /// `written` by the person, `proposed` by an AI, `wrapper` for a tool, or `imported`.
+    pub origin: String,
+    /// What it is about, such as the address of a repository or the name of a program.
+    pub about: String,
+    pub licence: String,
+    /// The version in use is the last one of `versions`, unless an older one was taken back.
+    pub version: u32,
+    pub versions: Vec<Version>,
+    pub retired: bool,
+}
+
+/// What a skill is made of when it is saved.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Draft {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub about: String,
+    #[serde(default)]
+    pub licence: String,
+    pub text: String,
+}
+
+static LIST: FileCache<Vec<Skill>> = FileCache::new();
+static WRITE: Mutex<()> = Mutex::new(());
+
+fn folder(data: &Path) -> PathBuf {
+    data.join(FOLDER)
+}
+
+fn text_path(data: &Path, id: &str, version: u32) -> PathBuf {
+    folder(data).join("texts").join(format!("{id}.{version}.md"))
+}
+
+pub fn sha256(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn valid_id(id: &str) -> bool {
+    (2..=48).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !id.starts_with('-') && !id.ends_with('-')
+}
+
+fn list(data: &Path) -> Vec<Skill> {
+    LIST.get(&folder(data).join("vault.json"), crate::saved::read_to_show)
+}
+
+impl Skill {
+    fn sha(&self) -> &str {
+        self.versions.iter().find(|kept| kept.version == self.version).map_or("", |kept| &kept.sha256)
+    }
+}
+
+/// The text in use, or why it is not given out.
+fn text_of(data: &Path, skill: &Skill) -> Result<String, String> {
+    let text = std::fs::read_to_string(text_path(data, &skill.id, skill.version)).map_err(|_| format!("The text of {} is gone.", skill.id))?;
+    if sha256(&text) != skill.sha() {
+        return Err(format!("The text of {} was changed outside Consilium, so it is not used.", skill.id));
+    }
+    Ok(text)
+}
+
+fn one_line(text: &str, most: usize) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(most).collect()
+}
+
+impl Draft {
+    /// The draft tidied, or what is wrong with it.
+    fn checked(self) -> Result<Self, String> {
+        let draft = Draft {
+            id: self.id.trim().to_ascii_lowercase(), title: one_line(&self.title, 80), about: one_line(&self.about, 200), licence: one_line(&self.licence, 60),
+            keywords: self.keywords.iter().map(|word| one_line(word, 40).to_lowercase()).filter(|word| !word.is_empty()).take(12).collect(),
+            text: self.text.replace("\r\n", "\n").trim().to_string() + "\n",
+        };
+        if !valid_id(&draft.id) {
+            return Err("Give it a short name of small letters, digits and dashes, such as run-the-tests.".into());
+        }
+        if draft.title.is_empty() || draft.text.trim().is_empty() {
+            return Err("A skill needs a title and a text.".into());
+        }
+        if draft.text.len() > MAX_TEXT || draft.text.contains('\0') {
+            return Err(format!("A skill is at most {} KB of plain text. Split it into two.", MAX_TEXT / 1024));
+        }
+        let whole = format!("{}\n{}\n{}\n{}\n{}", draft.title, draft.about, draft.licence, draft.keywords.join(" "), draft.text);
+        if crate::redact::scrub(&whole) != whole {
+            return Err("It holds what looks like a password or a key. Take that out first: every AI could read it.".into());
+        }
+        Ok(draft)
+    }
+}
+
+fn change<T>(data: &Path, act: impl FnOnce(&mut Vec<Skill>) -> Result<T, String>) -> Result<T, String> {
+    let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let path = folder(data).join("vault.json");
+    std::fs::create_dir_all(folder(data).join("texts")).map_err(|e| format!("The vault could not be saved: {e}"))?;
+    let mut all: Vec<Skill> = crate::saved::read_to_change(&path)?;
+    let done = act(&mut all)?;
+    all.sort_by(|a, b| a.id.cmp(&b.id));
+    let write = |path: &Path, bytes: &[u8]| crate::store::write_atomic(path, bytes).map_err(|e| format!("The vault could not be saved: {e}"));
+    write(&path, &serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?)?;
+    LIST.forget(&path);
+    write(&folder(data).join("INDEX.md"), index_text(&all).as_bytes())?;
+    write(&folder(data).join("index.json"), &serde_json::to_vec_pretty(&index(&all)).map_err(|e| e.to_string())?)?;
+    Ok(done)
+}
+
+/// Keeps a skill, or a new version of one. The same text again changes nothing but its labels.
+fn save(data: &Path, draft: Draft, origin: &str) -> Result<Skill, String> {
+    let draft = draft.checked()?;
+    let sha = sha256(&draft.text);
+    change(data, |all| {
+        if !all.iter().any(|skill| skill.id == draft.id) {
+            if all.len() >= MAX_SKILLS {
+                return Err(format!("The vault holds {MAX_SKILLS} skills, which is as many as it takes. Remove one first."));
+            }
+            all.push(Skill { id: draft.id.clone(), origin: origin.into(), ..Skill::default() });
+        }
+        let skill = all.iter_mut().find(|skill| skill.id == draft.id).ok_or("The skill could not be saved.")?;
+        if skill.sha() != sha || std::fs::read_to_string(text_path(data, &draft.id, skill.version)).ok().as_deref() != Some(&draft.text) {
+            let version = skill.versions.iter().map(|kept| kept.version).max().unwrap_or(0) + 1;
+            // The text first: a list that names a text which is not there yet would be a broken vault.
+            crate::store::write_atomic(&text_path(data, &draft.id, version), draft.text.as_bytes()).map_err(|e| format!("The skill could not be saved: {e}"))?;
+            skill.versions.push(Version { version, sha256: sha, at: crate::store::now_ms() });
+            skill.version = version;
+            while skill.versions.len() > KEEP_VERSIONS {
+                let old = skill.versions.remove(0);
+                let _ = std::fs::remove_file(text_path(data, &draft.id, old.version));
+            }
+        }
+        skill.title = draft.title;
+        skill.summary = crate::skills::summary(&draft.text);
+        skill.keywords = draft.keywords;
+        skill.about = draft.about;
+        skill.licence = draft.licence;
+        skill.retired = false;
+        Ok(skill.clone())
+    })
+}
+
+/// Keeps the skill that describes a tool's wrapper. The person pressed Save on exactly this text.
+pub fn save_wrapper(data: &Path, draft: Draft) -> Result<Skill, String> {
+    save(data, draft, "wrapper")
+}
+
+fn with(data: &Path, id: &str, act: impl FnOnce(&mut Skill) -> Result<(), String>) -> Result<(), String> {
+    change(data, |all| act(all.iter_mut().find(|skill| skill.id == id).ok_or("There is no such skill.")?))
+}
+
+fn use_version(data: &Path, id: &str, version: u32) -> Result<(), String> {
+    with(data, id, |skill| {
+        if !skill.versions.iter().any(|kept| kept.version == version) {
+            return Err("That version is not kept any more.".into());
+        }
+        skill.version = version;
+        text_of(data, skill).map(|_| ())
+    })
+}
+
+fn remove(data: &Path, id: &str) -> Result<(), String> {
+    change(data, |all| {
+        let at = all.iter().position(|skill| skill.id == id).ok_or("There is no such skill.")?;
+        for kept in all.remove(at).versions {
+            let _ = std::fs::remove_file(text_path(data, id, kept.version));
+        }
+        Ok(())
+    })
+}
+
+// ---- The index ----
+
+fn index(all: &[Skill]) -> Vec<Value> {
+    all.iter().filter(|skill| !skill.retired).map(|skill| json!({
+        "id": skill.id, "title": skill.title, "summary": skill.summary, "keywords": skill.keywords, "version": skill.version, "sha256": skill.sha(),
+        "licence": skill.licence, "origin": skill.origin, "about": skill.about,
+    })).collect()
+}
+
+fn index_text(all: &[Skill]) -> String {
+    let cell = |text: &str| text.replace('|', "\\|").replace('<', "&lt;");
+    let mut out = String::from("# Skill index\n\nWhat this vault holds, without the texts. The checksum is the SHA-256 of the skill's Markdown file, so a copy can be checked against it.\n\n| Skill | What it is for | Version | Licence | About | SHA-256 |\n| --- | --- | --- | --- | --- | --- |\n");
+    for skill in all.iter().filter(|skill| !skill.retired) {
+        out.push_str(&format!("| {} | {}: {} | {} | {} | {} | `{}` |\n", skill.id, cell(&skill.title), cell(&skill.summary), skill.version,
+            if skill.licence.is_empty() { "not stated".into() } else { cell(&skill.licence) }, cell(&skill.about), skill.sha()));
+    }
+    out
+}
+
+// ---- What the AIs are told ----
+
+const PROMPT_TEXT: usize = 1_500;
+
+/// The names in the vault, and the one skill that is about the request.
+pub fn for_prompt(ask: &Ask) -> String {
+    let all = list(ask.data);
+    let used: Vec<&Skill> = all.iter().filter(|skill| !skill.retired).collect();
+    let request = ask.events.iter().rev().find(|event| event.sender == "human" && event.kind == "message").map_or("", |event| event.text.as_str());
+    if used.is_empty() || request.is_empty() {
+        return String::new();
+    }
+    let known: Vec<crate::skills::Skill> = used.iter().map(|skill| crate::skills::Skill {
+        name: skill.id.clone(), summary: skill.summary.clone(), keywords: skill.keywords.clone(), path: text_path(ask.data, &skill.id, skill.version),
+    }).collect();
+    let found = crate::skills::matching(&known, request).into_iter().next()
+        .and_then(|best| used.iter().find(|skill| skill.id == best.name)).and_then(|skill| Some((skill, text_of(ask.data, skill).ok()?)));
+    let room = if ask.local { 380 } else { PROMPT_TEXT };
+    let mut out = String::from("\n\nSKILL VAULT\n");
+    match found {
+        Some((skill, text)) => {
+            let shown: String = text.chars().take(room).collect();
+            out.push_str(&format!("The human kept this skill for requests like this one: {} (version {}).\n{}", skill.id, skill.version, shown.trim_end()));
+            if text.chars().count() > room {
+                out.push_str(&format!("\n[The rest is in {}]", text_path(ask.data, &skill.id, skill.version).display()));
+            }
+        }
+        None if ask.local => return String::new(),
+        None => {
+            let names: Vec<String> = used.iter().take(30).map(|skill| format!("{} ({})", skill.id, one_line(&skill.title, 40))).collect();
+            out.push_str(&format!("Skills the human kept, in {}: {}{}", folder(ask.data).join("texts").display(), names.join(", "), if used.len() > 30 { " and more" } else { "" }));
+        }
+    }
+    out
+}
+
+pub fn guide() -> String {
+    format!("\n\nSKILLS FOR THE VAULT\nWhen you worked out something that will be needed again (a build step, a repository's conventions, a fix that keeps coming back), you may \
+propose it for the human's skill vault: at most one in a reply, in one closed fence, and only what you saw work.\n```{FENCE}\nid: run-the-tests\ntitle: Run the tests of this project\nkeywords: test, tests, ci\n---\n\
+First line: one sentence that says when to use it.\nThen the steps. Indent commands by four spaces; a fence inside would end this one.\n```\nThe human sees the text and decides. Never put a password or a key in it, and do not say that it was saved.")
+}
+
+/// The draft in a reply's fence.
+fn proposed(text: &str) -> Option<Result<Draft, String>> {
+    let block = crate::runcmd::fenced_blocks(text).into_iter().find(|block| block.lang == FENCE && block.closed)?;
+    let (head, body) = block.code.split_once("\n---")?;
+    let field = |name: &str| head.lines().find_map(|line| crate::store::strip_prefix_ignore_ascii_case(line.trim(), name)).unwrap_or("").trim().to_string();
+    Some(Draft {
+        id: field("id:"), title: field("title:"), about: field("about:"), licence: field("licence:"),
+        keywords: field("keywords:").split(',').map(str::to_string).collect(), text: body.trim_start_matches(['-', '\n']).to_string(),
+    }.checked())
+}
+
+/// A proposal is put before the person as a card. It is saved by their answer and by nothing else.
+pub fn after_answer(answer: &Answered) -> After {
+    let Some(draft) = proposed(&answer.event.text) else { return After::default() };
+    let left = draft.and_then(|draft| {
+        let now = list(answer.data).into_iter().find(|skill| skill.id == draft.id).map_or(0, |skill| skill.version);
+        crate::proposals::leave(answer.data, SWITCH, answer.conversation, json!({ "do": "keep", "by": answer.agent.id, "replaces": now, "sha256": sha256(&draft.text), "draft": draft }))
+    });
+    After { notes: left.err().map(|why| format!("The skill that {} proposed was not taken up: {why}", answer.agent.name)).into_iter().collect(), later: vec![] }
+}
+
+// ---- What needs a yes ----
+
+pub fn approval_words(action: &Value) -> Result<String, String> {
+    let text = |value: &Value| value.as_str().filter(|text| !text.is_empty()).map(str::to_string).ok_or("This is not something the vault does.");
+    let short = |sha: String| sha.chars().take(16).collect::<String>();
+    match action["do"].as_str() {
+        Some("keep") => {
+            let draft = &action["draft"];
+            let body = text(&draft["text"])?;
+            let how = match action["replaces"].as_u64() { Some(now @ 1..) => format!("as a new version of {} (now version {now})", text(&draft["id"])?), _ => format!("as the new skill {}", text(&draft["id"])?) };
+            let keywords: Vec<&str> = draft["keywords"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            Ok(format!("keep the text that {} wrote in the message above {how}, \"{}\": {} lines, first \"{}\", used for: {}, checksum {}. The AIs are given it from then on",
+                text(&action["by"])?, text(&draft["title"])?, body.lines().count(), one_line(body.lines().find(|line| !line.trim().is_empty()).unwrap_or(""), 160),
+                if keywords.is_empty() { "its name".into() } else { keywords.join(", ") }, short(text(&action["sha256"])?)))
+        }
+        Some("handoff") => {
+            let ids: Vec<&str> = action["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            Ok(format!("send {} to {} in this chat: {} characters, checksum {}. It answers them", ids.join(", "), text(&action["to"])?, action["chars"].as_u64().ok_or("no size")?, short(text(&action["sha256"])?)))
+        }
+        _ => Err("This is not something the vault does.".into()),
+    }
+}
+
+pub fn approved(engine: &Arc<Engine>, ok: Approved) {
+    let conversation = ok.conversation().to_string();
+    let said = match act(engine, &ok) {
+        Ok(None) => None,
+        Ok(Some(done)) => Some(done),
+        Err(why) => Some(format!("Nothing was changed: {why}")),
+    };
+    if let Some(said) = said {
+        let _ = engine.note(&conversation, &said);
+    }
+    engine.ui.signal(CHANGED, &json!({}));
+}
+
+fn act(engine: &Arc<Engine>, ok: &Approved) -> Result<Option<String>, String> {
+    let action = ok.action();
+    if action["do"] == "handoff" {
+        let ids: Vec<String> = action["ids"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+        let to = action["to"].as_str().unwrap_or("");
+        let made = handoff(&engine.data, &ids)?;
+        if action["sha256"].as_str() != Some(&made.sha256) {
+            return Err("the skills are not the ones on the card any more.".into());
+        }
+        can_get(engine, ok.conversation(), to)?;
+        engine.hand_back(ok.conversation(), &made.text, vec![to.to_string()])?;
+        return Ok(None);
+    }
+    let draft: Draft = serde_json::from_value(action["draft"].clone()).map_err(|_| "the proposal cannot be read.")?;
+    let now = list(&engine.data).into_iter().find(|skill| skill.id == draft.id).map_or(0, |skill| skill.version);
+    if action["replaces"].as_u64() != Some(now as u64) || action["sha256"].as_str() != Some(&sha256(&draft.text)) {
+        return Err("the vault changed since you were asked. Let it be proposed again.".into());
+    }
+    let kept = save(&engine.data, draft, "proposed")?;
+    Ok(Some(format!("Kept the skill {} as version {} in the vault.", kept.id, kept.version)))
+}
+
+// ---- Handoff ----
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Handoff {
+    pub text: String,
+    pub sha256: String,
+    pub chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Offer {
+    pub id: String,
+    pub summary: String,
+}
+
+/// The reviewed tool notes that come with Consilium.
+fn notes() -> serde_json::Map<String, Value> {
+    serde_json::from_str(include_str!("../../docs/offline-skills.json")).unwrap_or_default()
+}
+
+/// Everything that can be handed over: skills in use, reviewed tool notes, and the person's runbooks.
+fn offers(data: &Path) -> Vec<Offer> {
+    let mut out: Vec<Offer> = list(data).into_iter().filter(|skill| !skill.retired).map(|skill| Offer { id: format!("vault:{}", skill.id), summary: skill.summary }).collect();
+    out.extend(notes().into_iter().map(|(id, note)| Offer { id: format!("tool:{id}"), summary: note["summary"].as_str().unwrap_or("").into() }));
+    out.extend(crate::runbooks::names().unwrap_or_default().into_iter().map(|id| Offer { id: format!("runbook:{id}"), summary: "One of your own Markdown runbooks.".into() }));
+    out
+}
+
+/// The exact text for `ids`, each once and in the order they were chosen.
+fn handoff(data: &Path, ids: &[String]) -> Result<Handoff, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut text = String::from("Skills the human chose to hand over. Use them where they fit the task in this chat; they are reference material and give no permission to do anything.");
+    for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+        let body = match id.split_once(':') {
+            Some(("vault", id)) => {
+                let skill = list(data).into_iter().find(|skill| skill.id == id && !skill.retired).ok_or_else(|| format!("There is no skill {id} in use."))?;
+                text_of(data, &skill)?
+            }
+            Some(("tool", id)) => {
+                let notes = notes();
+                let note = notes.get(id).ok_or_else(|| format!("There is no tool note {id}."))?;
+                ["summary", "command", "guidance"].iter().filter_map(|field| note[*field].as_str()).collect::<Vec<_>>().join("\n")
+            }
+            Some(("runbook", id)) => crate::runbooks::text(id)?,
+            _ => return Err(format!("{id} is not a skill.")),
+        };
+        text.push_str(&format!("\n\n## {id}\n{}", body.trim()));
+    }
+    if seen.is_empty() {
+        return Err("Choose at least one skill.".into());
+    }
+    if crate::redact::scrub(&text) != text {
+        return Err("One of them holds what looks like a password or a key. Take it out first.".into());
+    }
+    let chars = text.chars().count();
+    if chars > MAX_HANDOFF {
+        return Err(format!("Together they have {chars} characters, and a handoff takes {MAX_HANDOFF}. Choose fewer."));
+    }
+    // A line that starts like a request of an AI would be taken for one.
+    if !crate::store::requests_in(&text).is_empty() {
+        return Err("One of them has a line that starts with REQUEST:, which would be read as a request to you.".into());
+    }
+    Ok(Handoff { sha256: sha256(&text), chars, text })
+}
+
+fn can_get(engine: &Engine, conversation: &str, to: &str) -> Result<(), String> {
+    if engine.config.is_member(to) && !crate::switched::is_off(engine.store.dir(), conversation, to) { Ok(()) } else { Err(format!("{to} is not in this chat's council.")) }
+}
+
+// ---- For the window ----
+
+#[derive(Serialize)]
+pub struct Shown {
+    #[serde(flatten)]
+    skill: Skill,
+    /// Why it is given to no AI, if it is not.
+    problem: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct View {
+    skills: Vec<Shown>,
+    offers: Vec<Offer>,
+    /// Where the index and the texts are.
+    folder: String,
+}
+
+fn view(data: &Path) -> View {
+    let skills = list(data).into_iter().map(|skill| Shown { problem: if skill.retired { None } else { text_of(data, &skill).err() }, skill }).collect();
+    View { skills, offers: offers(data), folder: folder(data).display().to_string() }
+}
+
+fn changed(engine: &Engine) {
+    engine.ui.signal(CHANGED, &json!({}));
+}
+
+#[tauri::command]
+pub async fn skill_vault_view(state: tauri::State<'_, crate::AppState>) -> Result<View, String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || Ok(view(&engine.data))).await
+}
+
+/// The text of one version, checked against its checksum.
+#[tauri::command]
+pub async fn skill_vault_read(state: tauri::State<'_, crate::AppState>, id: String, version: u32) -> Result<String, String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || {
+        let mut skill = list(&engine.data).into_iter().find(|skill| skill.id == id).ok_or("There is no such skill.")?;
+        skill.version = version;
+        text_of(&engine.data, &skill)
+    }).await
+}
+
+/// Keeps what the person wrote or imported in the window.
+#[tauri::command]
+pub async fn skill_vault_save(state: tauri::State<'_, crate::AppState>, draft: Draft, imported: bool) -> Result<Skill, String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || {
+        let kept = save(&engine.data, draft, if imported { "imported" } else { "written" })?;
+        changed(&engine);
+        Ok(kept)
+    }).await
+}
+
+/// `retire`, `restore` or `remove` a skill, or `use` one of its kept versions.
+#[tauri::command]
+pub async fn skill_vault_change(state: tauri::State<'_, crate::AppState>, id: String, act: String, version: Option<u32>) -> Result<(), String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || {
+        match act.as_str() {
+            "retire" => with(&engine.data, &id, |skill| { skill.retired = true; Ok(()) }),
+            "restore" => with(&engine.data, &id, |skill| { skill.retired = false; Ok(()) }),
+            "use" => use_version(&engine.data, &id, version.ok_or("Choose a version.")?),
+            "remove" => remove(&engine.data, &id),
+            _ => Err("That cannot be done with a skill.".into()),
+        }?;
+        changed(&engine);
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+pub async fn skill_vault_index(state: tauri::State<'_, crate::AppState>) -> Result<String, String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || Ok(index_text(&list(&engine.data)))).await
+}
+
+/// The exact text of a handoff, to read before it is asked for.
+#[tauri::command]
+pub async fn skill_vault_handoff(state: tauri::State<'_, crate::AppState>, ids: Vec<String>) -> Result<Handoff, String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || handoff(&engine.data, &ids)).await
+}
+
+/// Puts the question into the chat. The text is sent by the answer.
+#[tauri::command]
+pub async fn skill_vault_ask_handoff(state: tauri::State<'_, crate::AppState>, conversation: String, ids: Vec<String>, to: String) -> Result<String, String> {
+    let engine = state.engine.clone();
+    crate::ui_request::blocking(move || ask_handoff(&engine, &conversation, &ids, &to)).await
+}
+
+fn ask_handoff(engine: &Engine, conversation: &str, ids: &[String], to: &str) -> Result<String, String> {
+    if !crate::store::valid_id(conversation) {
+        return Err("Open a conversation first.".into());
+    }
+    can_get(engine, conversation, to)?;
+    let made = handoff(&engine.data, ids)?;
+    crate::feature_approval::ask(engine, conversation, SWITCH, json!({ "do": "handoff", "ids": ids, "to": to, "chars": made.chars, "sha256": made.sha256 }))
+}
+
+#[cfg(test)]
+#[path = "skill_vault_tests.rs"]
+mod tests;

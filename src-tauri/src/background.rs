@@ -30,6 +30,8 @@ pub struct Watcher {
 pub const WATCHERS: &[Watcher] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
+    Watcher { name: "proposals", switch: None, every: crate::proposals::EVERY, step: crate::proposals::step },
+    Watcher { name: "new council members", switch: Some(crate::ai_onboarding::SWITCH), every: crate::ai_onboarding::EVERY, step: crate::ai_onboarding::step },
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage

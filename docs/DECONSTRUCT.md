@@ -1,0 +1,30 @@
+# Deconstruct and reassemble
+
+Off until you turn on **Deconstruct and reassemble** (Settings, Tools, or the Control Room).
+
+## In the chat
+
+| Message | What happens |
+| --- | --- |
+| `/deconstruct` | Maps the conversation's project |
+| `/deconstruct src for a rewrite in Go` | Maps one folder of it, with a goal |
+| `/deconstruct owner/name` | Maps a GitHub repository. If it is not here yet, a card asks before it is fetched |
+| `/deconstruct` with attached files | Maps those files |
+| `/deconstruct` and a command in backticks | Takes the command apart without running it |
+| `/reassemble [map] [only part, part] [for goal]` | Shows the build order, then asks whether to copy the parts |
+
+Only the project folder, repositories fetched before and attached files are read. A path to anywhere else is refused.
+
+## What a map holds
+
+Files, parts, the links between them, circles, packages from the project's own lists, packages named in the code but on no list, and the commands the project says it has. Links come from reading import lines, not from a compiler, so a file that is loaded by a name made up at run time is missed. Languages that are counted but not followed are named on the map.
+
+Reading stops at 4,000 files, 48 MB or 20 seconds, and the map then says that it is not complete. Files that hold secrets by their name are never opened. Symbolic links are not followed.
+
+The AIs of that conversation are told the map in at most 1,700 characters, also those that cannot open the files.
+
+## The copy
+
+`/reassemble` adds whatever the chosen parts lead to. The card names the new folder, the number of files, the size and a checksum of the list. The copy goes only into a folder that is not there yet. A file that changed since the map stops it. Afterwards the copy is read again and links that lead nowhere are named. `REASSEMBLY.md` in it says where the files come from, their licence, what they need and in which order to read them. Nothing is installed or run, so whether it builds is for you to try.
+
+Maps are kept in `deconstructions` in the data folder, the newest 40.
