@@ -270,6 +270,7 @@ fn same_version_in_a_different_python_installation_is_not_the_reviewed_target() 
             source: String::new(),
             detectable: true,
             install_command: None,
+            approved_singly: false,
         };
         detected(entry).unwrap().0
     };
