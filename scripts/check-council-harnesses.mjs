@@ -54,6 +54,7 @@ try {
   await pilot("SwitchBlade", switchBlade).press("Enter");
   await menu.getByRole("menuitem", { name: /Run or manage/ }).click();
   await dialog.getByRole("heading", { name: /SwitchBlade v0\.6\.1/ }).waitFor();
+  assert.ok(await dialog.getByRole("checkbox", { name: "Update SwitchBlade automatically" }).isChecked());
   assert.ok(await button("Check for updates", dialog).isEnabled());
   await button("Check for updates", dialog).click();
   const source = page.getByRole("dialog", { name: "Consilium updates" });

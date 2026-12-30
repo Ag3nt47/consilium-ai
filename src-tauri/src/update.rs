@@ -789,7 +789,7 @@ pub(crate) fn release_version(version: &str) -> Option<&str> {
 }
 
 /// Bind every download to the selected repository and version before contacting GitHub.
-fn check_release_download(repository: &str, version: &str, url: &str, digest: &str) -> Result<String, String> {
+pub(crate) fn check_release_download(repository: &str, version: &str, url: &str, digest: &str) -> Result<String, String> {
     let prefix = format!("https://github.com/{repository}/releases/download/");
     let Some(path) = url.get(prefix.len()..).filter(|_| url[..prefix.len()].eq_ignore_ascii_case(&prefix)) else {
         return Err("Updates must come from the GitHub repository selected in Settings.".into());
@@ -833,7 +833,7 @@ fn release_asset_redirect(url: &reqwest::Url) -> bool {
         && url.port().is_none() && matches!(url.host_str(), Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
 }
 
-fn release_download_client(read_timeout: Duration) -> Result<reqwest::Client, String> {
+pub(crate) fn release_download_client(read_timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("Consilium-Updater")
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

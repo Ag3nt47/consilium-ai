@@ -6029,6 +6029,8 @@ button.attachment {
 .council-section-heading { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .switchblade-version { color: var(--accent); font-size: .88em; font-weight: 500; white-space: nowrap; letter-spacing: 0; }
 .switchblade-updates { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 6px 0 12px; }
+.switchblade-updates label.toggle { display: flex; flex: 1 1 100%; flex-direction: row; align-items: center; gap: 8px; margin: 0; }
+.switchblade-updates label.toggle input { flex: none; width: auto; margin: 0; }
 .switchblade-updates small { color: var(--muted); flex: 1 1 185px; overflow-wrap: anywhere; }
 .update-repository { width: min(430px, 91vw); padding: 20px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); color: var(--text); }
 .update-repository::backdrop { background: #0008; }

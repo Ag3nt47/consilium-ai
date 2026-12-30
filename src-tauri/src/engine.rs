@@ -5766,7 +5766,8 @@ mod tests {
         assert!(!received.exists());
 
         servers.switch("notes", true).await.unwrap();
-        for _ in 0..400 {
+        // As long as a server may take to start: a busy computer needs more than a few seconds.
+        for _ in 0..crate::mcp::LIMITS.start.as_millis() / 25 {
             if servers.view().servers[0].state != Phase::Starting { break; }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

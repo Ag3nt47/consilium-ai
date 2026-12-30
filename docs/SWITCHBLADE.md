@@ -1,8 +1,18 @@
 # SwitchBlade
 
-SwitchBlade is built into Consilium for Windows, macOS and Linux. Add or turn on a local model as you normally would. It can be a custom local model. No extra binary, key, subscription, model download or update scheduler is required.
+SwitchBlade is built into Consilium for Windows, macOS and Linux. Add or turn on a local model as you normally would. It can be a custom local model. No extra program, key, subscription or model download is required.
 
-The version beside SwitchBlade comes from the running desktop engine. The **Check for updates** button in its settings checks for a Consilium release. With both automatic checks and automatic installation enabled, the app rechecks at launch, downloads a newer release and waits for active work to finish before restarting. A screen-only refresh leaves the engine version unchanged.
+## Updates
+
+SwitchBlade has its own updates, apart from Consilium's. The version beside its name is the engine that answers now.
+
+- **Where from.** Connect a GitHub repository you own in **Settings → Updates**. SwitchBlade then comes from the releases of `Local-A.I.-Super-Harness` on that same account, after your GitHub sign-in confirms that you own it. Nothing is contacted before that.
+- **When.** At launch and every hour while **Update SwitchBlade automatically** is on, and whenever you use **Check for updates** beside it. No restart is needed.
+- **What is checked.** The file must match the checksum GitHub gives for it, start as the stated version and answer a few known questions. Otherwise it is deleted.
+- **How it runs.** The newer engine is a separate program in Consilium's data folder, under `switchblade`. It gets questions and returns answers. It has no arguments beyond its mode, no environment variables, no project folder and no reason to use the network.
+- **If it fails.** The engine built into Consilium answers instead, so SwitchBlade keeps working offline and without a download.
+
+A new Consilium version may bring a newer built-in engine. The newer of the two is used.
 
 ## Three ways to use it
 
@@ -35,4 +45,4 @@ Open the work log under **Local AIs** and expand the turn. Look for the SwitchBl
 
 The [standalone project](https://github.com/Ag3nt47/Local-A.I.-Super-Harness) also offers an OpenAI-compatible proxy, a read-only project index, custom skills, a patch preview command and a comparison benchmark. Consilium embeds the same router and tools. It does not include the standalone agent's command line. It uses its own model connections, project access, memory, skill library, command approvals, edits, checks and logging. There is no second server to start or separate installation inside the app.
 
-Consilium builds the engine from the standalone project, pinned to one commit. For an engine update, change the commit of `lash` in `src-tauri/Cargo.toml` and `version()` in `src-tauri/src/super_harness/mod.rs`, run `cargo update -p lash`, update THIRD_PARTY_NOTICES.md and the version in `src/demo.ts` and `scripts/check-council-harnesses.mjs`, then run the Rust and UI tests. A test fails if the shown version and the pinned engine differ. Consilium's normal full installer and automatic update process deliver each reviewed release.
+Consilium builds the engine from the standalone project, pinned to one commit. For an engine update, change the commit of `lash` in `src-tauri/Cargo.toml` and `version()` in `src-tauri/src/super_harness/mod.rs`, run `cargo update -p lash`, update THIRD_PARTY_NOTICES.md and the version in `src/demo.ts` and `scripts/check-council-harnesses.mjs`, then run the Rust and UI tests. A test fails if the shown version and the pinned engine differ. This changes the built-in engine. Computers with a connected repository get newer SwitchBlade releases without it.

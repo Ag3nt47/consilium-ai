@@ -1,12 +1,15 @@
 //! In-process SwitchBlade. The router and its tools come from
 //! Ag3nt47/Local-A.I.-Super-Harness, pinned to a commit in Cargo.toml (see THIRD_PARTY_NOTICES.md).
 //! Consilium supplies context, tools, permissions, verification and model transport.
+pub mod updates;
+
 use lash::harness;
 
 use crate::store::Event;
 use serde::{Deserialize, Serialize};
 
-/// Version of the engine pinned in Cargo.toml. A test keeps the two in step.
+/// Version of the engine pinned in Cargo.toml, which is built in. A test keeps the two in step.
+/// A newer release that this computer installed shows in `updates::status`.
 pub(crate) const fn version() -> &'static str {
     "0.6.1"
 }
@@ -18,6 +21,20 @@ pub struct Run {
     pub added_chars: usize,
     pub direct: bool,
     pub location: Option<(u32, u32)>,
+}
+
+/// What an engine makes of a question.
+#[derive(Clone, Debug, PartialEq)]
+struct Answer {
+    route: String,
+    answer: Option<String>,
+    hint: String,
+    location: Option<(u32, u32)>,
+}
+
+fn built_in(task: &str) -> Answer {
+    let harness::Plan { route, answer, hint, location } = harness::plan(task);
+    Answer { route: route.into(), answer, hint, location }
 }
 
 pub struct Assistance {
@@ -52,7 +69,7 @@ pub fn prepare(
         return None;
     }
     let start = std::time::Instant::now();
-    let plan = harness::plan(explicit.unwrap_or(task));
+    let plan = updates::plan(explicit.unwrap_or(task));
     let hint = if plan.hint.is_empty() {
         String::new()
     } else {
@@ -60,7 +77,7 @@ pub fn prepare(
     };
     Some(Assistance {
         log: Run {
-            route: plan.route.into(),
+            route: plan.route,
             routing_us: start.elapsed().as_micros() as u64,
             added_chars: hint.chars().count(),
             direct: plan.answer.is_some(),

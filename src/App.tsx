@@ -69,7 +69,7 @@ import {
   type StagedUpdate,
   type TokenUsageReport,
   type TurnState,
-  type UpdateDownloadStatus,
+  type UpdateDownloadStatus, type SwitchbladeStatus,
   type UsageWindow,
   type ModelChoice,
   type LinkStatus,
@@ -3104,6 +3104,8 @@ export default function App() {
   const [staged, setStaged] = useState<StagedUpdate | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<UpdateDownloadStatus>({ active: false, version: "" });
   const [updating, setUpdating] = useState(false);
+  const [switchBlade, setSwitchBlade] = useState<SwitchbladeStatus | null>(null);
+  const [checkingSwitchBlade, setCheckingSwitchBlade] = useState(false);
   const [stagedUi, setStagedUi] = useState<{ version: string } | null>(null);
   const [requestingStatus, setRequestingStatus] = useState(false);
   const [requestingUpdate, setRequestingUpdate] = useState(false);
@@ -3251,6 +3253,28 @@ export default function App() {
     const t = window.setInterval(poll, downloadingUpdate ? 500 : 4000);
     return () => window.clearInterval(t);
   }, [downloadingUpdate]);
+
+  // SwitchBlade updates by itself, apart from Consilium, so its version can change while the app runs.
+  const switchBladeActive = checkingSwitchBlade || (switchBlade !== null && switchBlade.state !== "idle");
+  useEffect(() => {
+    const poll = () => api.switchbladeStatus().then(setSwitchBlade).catch(() => undefined);
+    poll();
+    const t = window.setInterval(poll, switchBladeActive ? 1000 : 15_000);
+    return () => window.clearInterval(t);
+  }, [switchBladeActive]);
+  const checkSwitchBlade = async () => {
+    // Nothing is contacted before a repository is connected, so ask for one first.
+    if (!repository) return checkNow();
+    setCheckingSwitchBlade(true);
+    try {
+      setSwitchBlade(await api.checkSwitchbladeUpdate());
+    } catch {
+      // The status says why.
+      await api.switchbladeStatus().then(setSwitchBlade).catch(() => undefined);
+    } finally {
+      setCheckingSwitchBlade(false);
+    }
+  };
 
   // Screen-only update: swap the page in place; the AIs' work carries on untouched.
   // The resume point is saved before the swap, so the new screen can reopen the same
@@ -6103,22 +6127,37 @@ export default function App() {
     agents: harnessAgents, saved: harnesses, error: harnessSaveError,
     assign: (h: Harness, agent: string) => saveHarnesses(assignPilot(harnesses, h, agent)),
   };
-  const switchBladeState: TransferState | null = updating && staged ? "installing"
-    : downloadingUpdate ? "downloading" : checkingUpdate ? "checking"
-    : staged ? "ready" : downloadError ? "failed" : null;
+  const switchBladeBusy = checkingSwitchBlade || (switchBlade && switchBlade.state !== "idle");
+  const switchBladeState: TransferState | null = switchBlade?.state === "downloading" ? "downloading"
+    : switchBladeBusy ? "checking" : switchBlade?.error ? "failed" : null;
+  const switchBladeVersion = switchBlade?.version ?? council?.super_harness_version;
   const switchBladeMark = <>
-    {council?.super_harness_version && <span className="switchblade-version"> v{council.super_harness_version}</span>}
-    <TransferMark state={switchBladeState} detail={switchBladeState === "failed" ? downloadError :
-      switchBladeState === "downloading" ? "Downloading Consilium with SwitchBlade" : undefined} />
+    {switchBladeVersion && <span className="switchblade-version"> v{switchBladeVersion}</span>}
+    <TransferMark state={switchBladeState} detail={switchBladeState === "failed" ? switchBlade?.error ?? undefined :
+      switchBladeState === "downloading" ? "Downloading SwitchBlade" : undefined} />
   </>;
   const switchBladeUpdates = <div className="switchblade-updates">
-    <button type="button" className="btn small-btn" disabled={!!updatePhase || updating}
-      title="Check for a Consilium release with the bundled SwitchBlade harness"
-      onClick={() => void checkNow()}>Check for updates</button>
-    <small role="status">{downloadingUpdate ? "Downloading Consilium with SwitchBlade…"
-      : checkingUpdate ? "Checking for updates…" : staged ? (updating ? "Installing…" : "Update ready to install.")
-      : downloadError || updateNote || (prefs.autoUpdate && (council?.auto_install_updates ?? true)
-        ? "Checks at startup and installs with Consilium when idle." : "Automatic updates are limited by your Consilium update settings.")}</small>
+    <button type="button" className="btn small-btn" disabled={!!switchBladeBusy}
+      title="Check for a newer SwitchBlade release and install it, with no restart"
+      onClick={() => void checkSwitchBlade()}>Check for updates</button>
+    <small role="status">{switchBladeState === "downloading" ? `Downloading SwitchBlade ${switchBlade?.latest ?? ""}…`
+      : switchBladeBusy ? "Checking for updates…"
+      : switchBlade?.error ? switchBlade.error
+      : !repository ? "Connect your GitHub repository in Settings → Updates to update SwitchBlade."
+      : `${switchBlade?.checked_at ? "SwitchBlade is up to date. " : ""}${council?.auto_update_switchblade ?? true
+        ? "Newer releases install by themselves, with no restart." : "Automatic SwitchBlade updates are off."}`}</small>
+    <label className="toggle">
+      <input
+        type="checkbox"
+        checked={council?.auto_update_switchblade ?? true}
+        onChange={(e) => {
+          const on = e.target.checked;
+          api.setAutoUpdateSwitchblade(on).then(() => setCouncil((c) => (c ? { ...c, auto_update_switchblade: on } : c)))
+            .catch((err) => setError(`Couldn't update setting: ${err}`));
+        }}
+      />
+      Update SwitchBlade automatically
+    </label>
   </div>;
   const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} versionMark={switchBladeMark} open={(agent) => {
     if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);

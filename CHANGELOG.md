@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.13
+
+- **SwitchBlade updates itself** — SwitchBlade now has its own updater, apart from Consilium's. With a GitHub repository connected in Settings → Updates, Consilium looks for a newer SwitchBlade release on that same account at launch and every hour, and starts using it without a restart. The download must match GitHub's checksum and answer a few known questions first. The built-in engine takes over if it ever fails. Turn it off beside SwitchBlade, where **Check for updates** now checks for SwitchBlade itself.
+
 ## 0.5.12
 
 - **SwitchBlade v0.6.1** — The built-in engine moves from 0.2.0 to 0.6.1. It answers far more questions directly: Python, JavaScript and SQLite programs, schedules, logic puzzles, planning, record sheets and word problems. Programs run in a sandbox without access to files or the network, and with time and memory limits.

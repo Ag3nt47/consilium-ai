@@ -740,6 +740,22 @@ fn set_super_harness(state: State<AppState>, on: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_auto_update_switchblade(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_auto_update_switchblade(on).map(|_| ())
+}
+
+#[tauri::command]
+fn switchblade_status() -> super_harness::updates::Status {
+    super_harness::updates::status()
+}
+
+/// Installs a newer SwitchBlade release now, whether or not that happens automatically.
+#[tauri::command]
+async fn check_switchblade_update() -> Result<super_harness::updates::Status, String> {
+    super_harness::updates::check_now(&data_dir().ok_or("no data dir")?).await
+}
+
+#[tauri::command]
 fn set_local_focus(state: State<AppState>, on: bool) -> Result<(), String> {
     state.engine.config.set_local_focus(on).map(|_| ())
 }
@@ -3899,6 +3915,8 @@ pub fn run() {
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
             cli_updates::start(app.state::<AppState>().engine.clone());
+            // Keeps SwitchBlade on its newest release, apart from Consilium's own updates.
+            super_harness::updates::start(app.state::<AppState>().engine.config.clone(), data.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
             stall::start(app.handle().clone(), app.state::<AppState>().engine.clone(), data.clone());
             // Keeps the council's local models (Ollama) loaded, so they answer without a cold start.
@@ -4170,6 +4188,9 @@ pub fn run() {
             set_auto_run_commands,
             set_local_focus,
             set_super_harness,
+            set_auto_update_switchblade,
+            switchblade_status,
+            check_switchblade_update,
             set_local_checks,
             set_project_memory,
             set_local_mode,

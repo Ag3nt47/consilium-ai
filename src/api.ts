@@ -454,6 +454,8 @@ export interface Council {
   super_harness?: boolean;
   /** Version compiled into the running native app, independent of screen updates. */
   super_harness_version?: string;
+  /** Install newer SwitchBlade releases by themselves, apart from Consilium's own updates. */
+  auto_update_switchblade?: boolean;
   /** Consilium runs the project's checks when a local AI reports its work finished (on unless turned off). */
   local_checks?: boolean;
   /** AIs get an extract of the project's memory files and can add to them (on unless turned off). */
@@ -1215,6 +1217,11 @@ const appApi = {
   setIsolateAgents: (on: boolean) => invoke<void>("set_isolate_agents", { on }),
   setAutoRunCommands: (on: boolean) => invoke<void>("set_auto_run_commands", { on }),
   setSuperHarness: (on: boolean) => invoke<void>("set_super_harness", { on }),
+  setAutoUpdateSwitchblade: (on: boolean) => invoke<void>("set_auto_update_switchblade", { on }),
+  /** The SwitchBlade that answers now, and how its own updates stand. */
+  switchbladeStatus: () => invoke<SwitchbladeStatus>("switchblade_status"),
+  /** Installs a newer SwitchBlade release now. No restart is needed. */
+  checkSwitchbladeUpdate: () => invoke<SwitchbladeStatus>("check_switchblade_update"),
   setLocalFocus: (on: boolean) => invoke<void>("set_local_focus", { on }),
   setLocalChecks: (on: boolean) => invoke<void>("set_local_checks", { on }),
   setProjectMemory: (on: boolean) => invoke<void>("set_project_memory", { on }),
@@ -1564,6 +1571,15 @@ export interface DailyWallpaper {
 export interface StagedUpdate {
   version: string;
   current: string;
+}
+
+export interface SwitchbladeStatus {
+  version: string;
+  built_in: string;
+  state: "idle" | "checking" | "downloading";
+  latest: string | null;
+  checked_at: number | null;
+  error: string | null;
 }
 
 export interface UpdateDownloadStatus {

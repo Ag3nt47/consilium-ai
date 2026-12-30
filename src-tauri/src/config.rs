@@ -96,6 +96,9 @@ pub struct Council {
     /// Apply SwitchBlade to ordinary local turns, including on existing installations.
     #[serde(default = "yes")]
     pub super_harness: bool,
+    /// Install newer SwitchBlade releases by themselves, apart from Consilium's own updates.
+    #[serde(default = "yes")]
+    pub auto_update_switchblade: bool,
     /// Supplied by the running engine for the UI. Saved settings cannot override it.
     #[serde(skip_deserializing, default = "crate::super_harness::version", skip_serializing_if = "str::is_empty")]
     pub super_harness_version: &'static str,
@@ -216,6 +219,7 @@ impl Default for Council {
             auto_update_agent_clis: true,
             local_focus: true,
             super_harness: true,
+            auto_update_switchblade: true,
             super_harness_version: crate::super_harness::version(),
             local_checks: true,
             project_memory: true,
@@ -551,6 +555,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.auto_update_agent_clis = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_auto_update_switchblade(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.auto_update_switchblade = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)
@@ -906,6 +919,9 @@ mod tests {
         assert!(Config::load(p.clone()).get().auto_update_agent_clis, "CLI updates are independent");
         Config::load(p.clone()).set_auto_update_agent_clis(false).unwrap();
         assert!(!Config::load(p.clone()).get().auto_update_agent_clis);
+        assert!(Config::load(p.clone()).get().auto_update_switchblade, "SwitchBlade updates are independent");
+        Config::load(p.clone()).set_auto_update_switchblade(false).unwrap();
+        assert!(!Config::load(p.clone()).get().auto_update_switchblade);
         let _ = std::fs::remove_file(p);
     }
 
