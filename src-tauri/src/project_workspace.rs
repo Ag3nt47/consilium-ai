@@ -2048,7 +2048,9 @@ mod tests {
         assert_eq!(current, large);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), html);
 
-        assert!(read_previewable(&root, &initial.path, true).unwrap_err().contains("8 MiB"));
+        let canonical = canonical_root(&root).unwrap();
+        let error = read_previewable(&canonical, &initial.path, true).unwrap_err();
+        assert!(error.contains("8 MiB"), "{error}");
         File::options().write(true).open(&path).unwrap().set_len(HTML_PREVIEW_LIMIT + 1).unwrap();
         assert!(preview(&conversation, &root, &initial.path).unwrap_err().contains("32 MiB"));
         assert_eq!(fetch_route(route).status(), 404);
