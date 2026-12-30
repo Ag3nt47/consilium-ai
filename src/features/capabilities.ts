@@ -2,7 +2,7 @@
 // feature's own panel all read it, so a switch turned in one place is turned in all of them.
 import { useSyncExternalStore } from "react";
 import { command, onSignal, sentence } from "./backend";
-import { demoEngine, readFeatures, type Capability } from "./capability-list.mjs";
+import { demoEngine, readFeatures, takeSwitch, type Capability } from "./capability-list.mjs";
 import { FEATURES } from "./all";
 export type { Capability } from "./capability-list.mjs";
 
@@ -44,10 +44,11 @@ export async function setCapability(id: string, on: boolean): Promise<boolean> {
   if (store.saving[id]) return false;
   change({ saving: { ...store.saving, [id]: true }, failed: without(store.failed, id) });
   try {
-    const list = readFeatures(await setFeature({ id, on }));
-    newest += 1;
-    change({ list, read: true, error: "", saving: without(store.saving, id) });
-    return list.find((entry) => entry.id === id)?.on === on;
+    const answer = readFeatures(await setFeature({ id, on }));
+    change({ list: takeSwitch(store.list, id, answer), saving: without(store.saving, id) });
+    // What else the engine has to say is read afresh, and only the newest reading counts.
+    void readCapabilities();
+    return answer.find((entry) => entry.id === id)?.on === on;
   } catch (error) {
     change({ saving: without(store.saving, id), failed: { ...store.failed, [id]: sentence(error) } });
     return false;

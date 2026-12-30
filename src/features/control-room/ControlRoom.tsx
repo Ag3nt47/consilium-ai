@@ -7,7 +7,8 @@ import { setCapability, useCapabilities, useCapability } from "../capabilities";
 import { openTile } from "../hub";
 import { Lamp, type Tone } from "../kit/Badge";
 import { WidensAsk } from "../kit/CapabilitySwitch";
-import { overWindow } from "../kit/focus";
+import { giveFocusBack, overWindow } from "../kit/focus";
+import { FeatureGuard } from "../guard";
 import { Switch } from "../kit/Switch";
 import type { FeatureContext, PanelProps } from "../registry";
 import { STATES, STATIONS, countStates, memberState, nextBox, passes, searchScore, type StateFilter, type StateKind } from "../tiles.mjs";
@@ -18,6 +19,8 @@ const FILTERS: { id: StateFilter; label: string; tone?: Tone }[] = [
   { id: "all", label: "All" }, { id: "needs", label: "Needs you", tone: "warn" }, { id: "working", label: "Working", tone: "busy" },
   { id: "on", label: "On", tone: "good" }, { id: "off", label: "Off", tone: "off" }, { id: "ready", label: "Ready", tone: "plain" },
 ];
+/** Whether a tile has a switch that is not on, so that there is nothing to open yet. */
+const resting = ({ tile, on }: ShownTile) => Boolean(tile.capability) && on !== true;
 /** Where the person was last, so the room opens as it was left. */
 let lastChosen: string | null = null;
 
@@ -46,7 +49,7 @@ function CouncilStrip({ ctx }: { ctx: FeatureContext }) {
 function Cell({ shown, chosen, stop, onChoose, onPress, onThrow }: {
   shown: ShownTile; chosen: boolean; stop: boolean; onChoose: () => void; onPress: () => void; onThrow: () => void;
 }) {
-  const { tile, state } = shown;
+  const { tile, state, on, saving } = shown;
   // A state that changes while it is looked at marks its tile once, so the eye finds what moved.
   const cell = useRef<HTMLDivElement>(null), before = useRef(state.kind);
   useEffect(() => {
@@ -66,8 +69,8 @@ function Cell({ shown, chosen, stop, onChoose, onPress, onThrow }: {
         {/* A tile that is only ready has nothing to report, and an instrument at rest is quiet. */}
         <span className={state.text === STATES.ready.word ? "visually-hidden" : "room-cell-says"}>{state.text}</span>
       </button>
-      {tile.capability && <button type="button" className="kit-throw" data-on={state.kind !== "off"} data-busy={state.text.startsWith("Switching")}
-        role="switch" aria-checked={state.kind !== "off"} aria-label={`${tile.title}: switch`} tabIndex={-1} onClick={onThrow} />}
+      {on !== null && <button type="button" className="kit-throw" data-on={on} data-busy={saving}
+        role="switch" aria-checked={on} aria-label={`${tile.title}: switch`} tabIndex={-1} onClick={onThrow} />}
     </div>
   );
 }
@@ -97,7 +100,7 @@ function Chosen({ ctx, shown, asking, setAsking }: { ctx: FeatureContext; shown:
       {(tile.panel || tile.open) && (
         <div className="kit-row"><button type="button" className="btn primary" onClick={() => openTile(tile)}>{tile.openLabel ?? "Open"}</button></div>
       )}
-      {Detail && <div className="room-chosen-detail"><Detail ctx={ctx} /></div>}
+      {Detail && <FeatureGuard what={`More about ${tile.title}`}><div className="room-chosen-detail"><Detail ctx={ctx} /></div></FeatureGuard>}
     </>
   );
 }
@@ -129,8 +132,7 @@ export function ControlRoom({ ctx, onClose }: PanelProps) {
     choose(tile.id);
     if (!entry) return;
     if (!entry.on && entry.widens_ai) {
-      setAsking(true);
-      window.requestAnimationFrame(() => room.current?.querySelector<HTMLElement>(".room-chosen .kit-approval button:last-of-type")?.focus());
+      setAsking(true); // The question takes the focus by itself.
     } else {
       setAsking(false);
       void setCapability(entry.id, !entry.on);
@@ -138,7 +140,7 @@ export function ControlRoom({ ctx, onClose }: PanelProps) {
   };
   const press = (shown: ShownTile) => {
     choose(shown.tile.id);
-    if (shown.state.kind === "off" && shown.tile.capability) return;
+    if (resting(shown)) return;
     if (shown.tile.panel || shown.tile.open) openTile(shown.tile);
   };
 
@@ -154,7 +156,7 @@ export function ControlRoom({ ctx, onClose }: PanelProps) {
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
     search.current?.focus({ preventScroll: true });
-    return () => { if (before?.isConnected) before.focus({ preventScroll: true }); };
+    return () => giveFocusBack(before);
   }, []);
   // A window opened from here may not take the focus by itself, and may leave it nowhere when it closes.
   useEffect(() => {
@@ -182,7 +184,7 @@ export function ControlRoom({ ctx, onClose }: PanelProps) {
     }
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (inSearch) {
-      if (event.key === "Enter" && current) { event.preventDefault(); if (current.state.kind === "off" && current.tile.capability) goTo(current.tile.id); else press(current); }
+      if (event.key === "Enter" && current) { event.preventDefault(); if (resting(current)) goTo(current.tile.id); else press(current); }
       if (event.key === "ArrowDown") { event.preventDefault(); goTo(current?.tile.id); }
       return;
     }

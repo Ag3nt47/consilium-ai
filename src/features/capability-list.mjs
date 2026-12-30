@@ -17,6 +17,15 @@ export function readFeatures(answer) {
   return list;
 }
 
+/**
+ * `list` with the one switch that was just turned taken from the engine's answer. Two turned at once
+ * are answered in any order, and the older answer still has the other one as it was before.
+ */
+export function takeSwitch(list, id, answer) {
+  const mine = answer.find((entry) => entry.id === id);
+  return mine ? list.map((entry) => (entry.id === id ? mine : entry)) : list;
+}
+
 /** The browser demo's own engine for the switches: it starts with every one off, and remembers clicks. */
 export function demoEngine(entries) {
   let list = readFeatures(entries).map((entry) => ({ ...entry, on: false }));

@@ -14,3 +14,4 @@ export interface Capability {
 }
 export function readFeatures(answer: unknown): Capability[];
 export function demoEngine(entries: unknown): { list(): Capability[]; set(id: string, on: boolean): Capability[] };
+export function takeSwitch(list: Capability[], id: string, answer: Capability[]): Capability[];

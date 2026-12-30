@@ -1690,6 +1690,7 @@ export function onTaskBoardChanged(fn: () => void): Promise<UnlistenFn> {
 
 export function senderName(sender: Sender, agents: AgentInfo[], via?: string | null): string {
   if (sender === "human") return via ? `You (${via})` : "You";
+  if (sender === "consilium" && !via) return "Consilium"; // What a feature asks the person itself.
   const name = agents.find((a) => a.id === sender)?.name ?? sender;
   // An AI from another linked computer is named for it, e.g. "Claude (MacBook)".
   return via ? `${name} (${via})` : name;

@@ -176,6 +176,48 @@ try {
     assert.ok(await pane.evaluate((node) => node.clientHeight) > 300, `a settings pane has room at ${width}`);
     await page.close();
   }
+  // A panel over the open window: Tab goes round inside it, and what is covered stays out of reach.
+  {
+    const page = await open("glass", "&turnfacts=1");
+    const panel = page.getByRole("dialog", { name: "Facts about each turn" });
+    await panel.locator("tbody tr").first().waitFor();
+    for (const key of ["Shift+Tab", ...Array(24).fill("Tab"), ...Array(24).fill("Shift+Tab")]) {
+      await page.keyboard.press(key);
+      assert.equal(await panel.evaluate((node) => node.contains(document.activeElement)), true, `${key} left the panel`);
+    }
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "detached" });
+    // Opened from Ctrl/Cmd+K, whose list is gone afterwards: the focus ends in the message box.
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("control room");
+    await page.keyboard.press("Enter");
+    await room(page).waitFor();
+    await page.keyboard.press("Escape");
+    await room(page).waitFor({ state: "detached" });
+    await page.waitForFunction(() => document.activeElement?.matches(".composer-row textarea"));
+    await page.close();
+  }
+
+  // In Settings: the arrow keys take the focus along the rail, and the second question is answered
+  // from the keyboard with the focus back on its switch.
+  {
+    const page = await open("glass", "&settings=1");
+    const settings = page.locator(".settings-modal");
+    await settings.locator(".settings-sections button").first().focus();
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await at(page), "AI permissions");
+    const box = settings.locator('[data-capability="sealed_run"] input'), focused = () => page.waitForFunction(() => document.activeElement?.matches('[data-capability="sealed_run"] input'));
+    await box.focus();
+    for (const [keys, on] of [[["Enter"], false], [["Shift+Tab", "Enter"], true]]) {
+      await page.keyboard.press("Space");
+      await page.waitForFunction(() => document.activeElement?.textContent === "Keep it off");
+      assert.equal(await box.isChecked(), false, "it is off while it asks");
+      for (const key of keys) await page.keyboard.press(key);
+      await focused();
+      assert.equal(await box.isChecked(), on);
+    }
+    await page.close();
+  }
   assert.deepEqual(errors, []);
   console.log("PASS: Control Room, its switches and panels, Ctrl/Cmd+K and Settings, by keyboard, in three themes and at four widths");
 } finally {

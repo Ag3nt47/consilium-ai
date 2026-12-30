@@ -3,11 +3,13 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { FEATURES } from "../all";
 import { useCapabilities } from "../capabilities";
+import { attempt } from "../guard";
 import type { FeatureContext, Tile } from "../registry";
 import { readReports, subscribeReports } from "../tile-reports";
 import { STATIONS, stationOfPane, tileState, type ShownState } from "../tiles.mjs";
 
-export interface ShownTile { tile: Tile; state: ShownState }
+/** `on` and `saving` are the engine's switch behind the tile; null when it has none, or none the engine knows. */
+export interface ShownTile { tile: Tile; state: ShownState; on: boolean | null; saving: boolean }
 // Asked for and not kept as a constant: this file is read while the features are still being collected.
 const featureTiles = (): Tile[] => FEATURES.flatMap((feature) => feature.tiles ?? []);
 
@@ -24,10 +26,10 @@ export function useRoomTiles(ctx: FeatureContext): { tiles: ShownTile[]; error: 
   const shown = useMemo(() => tiles.map((tile) => {
     const entry = switches.list.find((one) => one.id === tile.capability);
     return {
-      tile,
+      tile, on: entry?.on ?? null, saving: Boolean(entry && switches.saving[entry.id]),
       state: tileState({
         capability: tile.capability ? { on: entry?.on ?? false, saving: switches.saving[tile.capability], known: entry !== undefined } : null,
-        reported: reports[tile.id], own: tile.state?.(ctx),
+        reported: reports[tile.id], own: attempt(`The state of the tile ${tile.id}`, () => tile.state?.(ctx) ?? null, null),
       }),
     };
   }), [tiles, switches, reports, ctx]);

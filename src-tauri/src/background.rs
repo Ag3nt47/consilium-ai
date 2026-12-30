@@ -75,10 +75,14 @@ async fn watch(engine: Arc<Engine>, watcher: &'static Watcher) {
     let mut switches = crate::features::changes();
     let mut first = true;
     loop {
-        if crate::features::allows(&engine.data, watcher.switch) {
-            let (engine, step, first) = (engine.clone(), watcher.step, std::mem::take(&mut first));
-            if let Err(error) = tokio::task::spawn_blocking(move || step(&engine, first)).await {
-                eprintln!("{}: {error}", watcher.name);
+        let on = crate::features::allows(&engine.data, watcher.switch);
+        if on {
+            let (engine, step) = (engine.clone(), watcher.step);
+            match tokio::task::spawn_blocking(move || step(&engine, first)).await {
+                Ok(()) => first = false,
+                // A first look that failed has not seen what was there, so the next is a first too.
+                // Otherwise it would announce everything old as new.
+                Err(error) => eprintln!("{}: {error}", watcher.name),
             }
         } else {
             first = true;
@@ -90,7 +94,7 @@ async fn watch(engine: Arc<Engine>, watcher: &'static Watcher) {
                 _ = &mut next => break,
                 changed = switches.changed() => {
                     // Another feature's switch is no reason for a look of one that is running.
-                    if changed.is_err() || crate::features::allows(&engine.data, watcher.switch) == first {
+                    if changed.is_err() || crate::features::allows(&engine.data, watcher.switch) != on {
                         break;
                     }
                 }
@@ -155,6 +159,29 @@ mod tests {
         }
         assert_eq!(looks(2).await, [true, true], "switched on again, it starts afresh");
         running.abort();
+    }
+
+    static FLAKY_LOOKS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    static FLAKY: Watcher = Watcher {
+        name: "flaky", switch: None, every: Duration::from_millis(20),
+        step: |_, first| {
+            let mut looks = FLAKY_LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            looks.push(first);
+            assert!(looks.len() > 1, "the first look fails");
+        },
+    };
+
+    #[tokio::test]
+    async fn a_first_look_that_failed_is_made_again_as_a_first_look() {
+        let bench = temp_engine("");
+        let running = tokio::spawn(watch(bench.engine.clone(), &FLAKY));
+        let seen = || FLAKY_LOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for _ in 0..3_000 {
+            if seen().len() >= 3 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        running.abort();
+        assert_eq!(seen()[..3], [true, true, false]);
     }
 
     #[tokio::test]

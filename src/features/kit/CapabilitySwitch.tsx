@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useCapability } from "../capabilities";
 import { ApprovalRow } from "./ApprovalRow";
+import { giveFocusBack } from "./focus";
 import { Switch } from "./Switch";
 
 /**
@@ -24,8 +25,15 @@ export function CapabilitySwitch({ id, label, note }: { id: string; label?: Reac
   );
 }
 
-/** The second question for a switch that widens what the AIs may do. */
+/** The second question for a switch that widens what the AIs may do. Its safe answer gets the focus. */
 export function WidensAsk({ title, onYes, onNo }: { title: string; onYes: () => unknown; onNo: () => unknown }) {
-  return <ApprovalRow title={`Turn on “${title}”?`} approve="Turn on" deny="Keep it off" onOnce={onYes} onDeny={onNo}
-    why="This lets the AIs do something they cannot do now. You can turn it off again at any time." />;
+  const ask = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null, box = ask.current;
+    box?.querySelector<HTMLElement>(".kit-row button:last-of-type")?.focus();
+    // Answered with a button that is gone now, the focus goes back to the switch.
+    return () => { if (document.activeElement === document.body || box?.contains(document.activeElement)) giveFocusBack(before); };
+  }, []);
+  return <div ref={ask}><ApprovalRow title={`Turn on “${title}”?`} approve="Turn on" deny="Keep it off" onOnce={onYes} onDeny={onNo}
+    why="This lets the AIs do something they cannot do now. You can turn it off again at any time." /></div>;
 }

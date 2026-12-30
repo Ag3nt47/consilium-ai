@@ -929,7 +929,7 @@ fn offered(guide: Guide, ctx: &Context) -> bool {
         Guide::Control => crate::computer_control::AVAILABLE,
         Guide::Tools => terminal_capability(std::env::consts::OS, ctx.access).is_some(),
         Guide::Cards | Guide::Models | Guide::Film | Guide::Drawn | Guide::Status | Guide::Files => true,
-        Guide::Extra(at) => (crate::guides::EXTRA[at].offered)(ctx),
+        Guide::Extra(at) => crate::features::guarded(crate::guides::EXTRA[at].name, || (crate::guides::EXTRA[at].offered)(ctx)).unwrap_or(false),
     }
 }
 
@@ -947,7 +947,7 @@ fn guide_text(guide: Guide, given: &Guides) -> String {
         Guide::Windows => format!("{PROJECT_WORKSPACE_GUIDANCE}{WINDOW_BRIDGE_GUIDANCE}"),
         Guide::Control => computer_control_guidance(),
         Guide::Tools => crate::toolbox::catalog_guide(),
-        Guide::Extra(at) => (crate::guides::EXTRA[at].text)(),
+        Guide::Extra(at) => crate::features::guarded(crate::guides::EXTRA[at].name, crate::guides::EXTRA[at].text).unwrap_or_default(),
     }
 }
 

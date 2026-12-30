@@ -166,6 +166,9 @@
 .kit-table th button { padding: 0; height: 32px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .kit-table th button:hover, .kit-table th:is([aria-sort="ascending"], [aria-sort="descending"]) button { color: var(--text); }
 .kit-table th button span { display: inline-block; width: 7px; height: 7px; margin-left: 5px; }
+/* Over a figure the arrow stands before the word, so the word ends where the figures end. */
+.kit-table th[data-figure] button { display: inline-flex; flex-direction: row-reverse; align-items: center; }
+.kit-table th[data-figure] button span { margin: 0 5px 0 0; }
 .kit-table th[aria-sort="ascending"] button span { background: currentColor; clip-path: polygon(50% 10%, 100% 90%, 0 90%); }
 .kit-table th[aria-sort="descending"] button span { background: currentColor; clip-path: polygon(0 10%, 100% 10%, 50% 90%); }
 .kit-table td { padding: 6px var(--k-3) 6px 0; vertical-align: top; border-top: 1px solid var(--k-line); }

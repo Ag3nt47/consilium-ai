@@ -70,12 +70,19 @@ pub const HOOKS: &[Hook] = &[
     crate::test_support::HOOK,
 ];
 
-/// Every hook that is switched on, in the order of the table.
+/// Whether any hook is switched on, asked before anything is gathered for them.
+pub fn any(data: &Path) -> bool {
+    HOOKS.iter().any(|hook| crate::features::allows(data, hook.switch))
+}
+
+/// Every hook that is switched on, in the order of the table. One that fails is left out: the
+/// answer is posted already, and the turn has to go on.
 pub fn run(answer: &Answered) -> After {
     let mut all = After::default();
     for hook in HOOKS.iter().filter(|hook| crate::features::allows(answer.data, hook.switch)) {
-        let After { notes, later } = (hook.run)(answer);
-        all.notes.extend(notes);
+        let what = format!("what {} does after an answer", hook.switch.unwrap_or("a feature"));
+        let Some(After { notes, later }) = crate::features::guarded(&what, || (hook.run)(answer)) else { continue };
+        all.notes.extend(notes.into_iter().filter(|note| !note.trim().is_empty()));
         all.later.extend(later);
     }
     all
@@ -118,6 +125,23 @@ mod tests {
         assert_eq!((facts.len(), facts[0].kind.as_str()), (1, "answer"));
         assert_eq!((facts[0].fields["agent"].as_str(), facts[0].fields["chars"].as_u64()), (Some("claude"), Some(13)));
         assert!(!serde_json::to_string(&facts).unwrap().contains("hello"));
+    }
+
+    /// A feature with a mistake in it costs its own note and nothing else: the turn ends, the other
+    /// hooks run, and the next message is answered.
+    #[tokio::test]
+    async fn a_hook_that_fails_does_not_hold_up_the_turn() {
+        let bench = played(r#"{"members":["claude"]}"#, |_, _| "SAMPLE: break".into());
+        crate::features::set(&bench.engine.data, SAMPLE, true).unwrap();
+        crate::features::set(&bench.engine.data, "turn_facts", true).unwrap();
+        let conv = bench.engine.store.create("Broken hook").unwrap().id;
+        for answers in 1..=2 {
+            bench.engine.send(&conv, "Go on", vec!["claude".into()], 1).unwrap();
+            bench.until(|events| events.iter().filter(|event| event.sender == "claude" && event.kind == "message").count() == answers).await;
+            bench.idle(&conv).await;
+        }
+        assert!(!bench.texts(&conv).iter().any(|text| text.contains("sample hook")));
+        assert_eq!(crate::turn_facts::since(&bench.engine.data, 0).len(), 2, "the other hooks still ran");
     }
 
     /// The first AI cannot answer, so the second takes its turn, and that is one fact.

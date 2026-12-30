@@ -9,11 +9,13 @@
 //! What holds it together:
 //! - THE CARD IS THE ACTION. A feature gives the action as data and one function, `words`, that puts
 //!   all of it into words. The card shows those words. When it is approved the words are made again
-//!   from the saved data, and anything but the same words is refused.
+//!   from the saved data, and anything but the same words is refused. The mark on the card is taken
+//!   from the whole action, so a field that the words leave out cannot be changed either.
 //! - ONCE. Each question has its own mark, and its answer is written down on disk before anything
 //!   happens. A crash or a second click cannot do it again; asking again takes a new card.
-//! - HERE. Only an answer given on this computer counts as a yes. One that came over a link or from
-//!   a phone ends the question with nothing done. So does an answer a day later, or after the
+//! - HERE. Only an answer given in the app's window counts as a yes. One that came over a link, from
+//!   a phone or from the terminal command (which an AI with a shell can use as well as a person)
+//!   ends the question with nothing done. So does an answer a day later, or after the
 //!   feature was switched off.
 //!
 //! To use it: a line in `ASKERS` under your lane's anchor, then `ask(engine, conversation,
@@ -95,6 +97,8 @@ struct Asked {
     /// The request on the card, without `REQUEST:`.
     request: String,
     action: Value,
+    /// What makes the mark of this question different from that of the same one asked before.
+    salt: String,
     ts: u64,
 }
 
@@ -131,6 +135,13 @@ fn request_for(asker: &Asker, action: &Value, mark: &str) -> Result<String, Stri
         return Err("The action could not be asked about: it holds what looks like a password or a key.".into());
     }
     Ok(request)
+}
+
+/// The mark of a question: it stands for the feature, the conversation and all of the action.
+fn mark_for(feature: &str, conversation: &str, action: &Value, salt: &str) -> String {
+    use sha2::Digest;
+    let whole = serde_json::json!([salt, feature, conversation, action]).to_string();
+    sha2::Sha256::digest(whole.as_bytes()).iter().take(6).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The mark at the end of a request made by `request_for`.
@@ -193,13 +204,19 @@ pub fn ask(engine: &Engine, conversation: &str, feature: &str, action: Value) ->
             return Ok(mark.to_string());
         }
     }
-    let mark = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let salt = uuid::Uuid::new_v4().simple().to_string();
+    let mark = mark_for(feature, conversation, &action, &salt);
+    // What is read back at the answer has to be the same to the letter, which a long fraction may not be.
+    let kept = serde_json::from_str::<Value>(&action.to_string()).map_err(|e| e.to_string())?;
+    if mark_for(feature, conversation, &kept, &salt) != mark {
+        return Err("The action could not be asked about: a number in it cannot be saved exactly. Give it as text.".into());
+    }
     let request = request_for(asker, &action, &mark)?;
     let dir = folder(&engine.data);
     std::fs::create_dir_all(&dir).map_err(|e| format!("The question could not be saved: {e}"))?;
     sweep(&dir, now);
     let file = dir.join(format!("{mark}.json"));
-    let question = Asked { feature: feature.into(), conversation: conversation.into(), request: request.clone(), action, ts: now };
+    let question = Asked { feature: feature.into(), conversation: conversation.into(), request: request.clone(), action, salt, ts: now };
     crate::link::write_private(&file, &serde_json::to_vec(&question).map_err(|e| e.to_string())?)
         .map_err(|e| format!("The question could not be saved: {e}"))?;
     let card = format!("Consilium does this itself, once, if you approve. No AI has to act on it.\n\nREQUEST: {request}");
@@ -240,11 +257,19 @@ pub(crate) fn answered(engine: &Arc<Engine>, answer: &Event) {
         let _ = engine.note(&answer.conversation, "That request was answered before, so nothing more was done.");
         return;
     }
-    let Some(asker) = asker(&asked.feature) else { return };
+    let Some(asker) = asker(&asked.feature) else {
+        let _ = engine.note(&answer.conversation, "Nothing was done: this version of Consilium does not have the feature that asked.");
+        return;
+    };
     let said_yes = crate::prompt::strip_prefix_ci(answer.text.trim(), "Approved:").is_some();
     let problem = if !said_yes { None } else { refusal(engine, asker, &asked, &mark, answer) };
     match problem {
-        None if said_yes => (asker.approved)(engine, Approved { conversation: asked.conversation, action: asked.action }),
+        None if said_yes => {
+            let approved = Approved { conversation: asked.conversation, action: asked.action };
+            if crate::features::guarded("an approved action", || (asker.approved)(engine, approved)).is_none() {
+                let _ = engine.note(&answer.conversation, "The approved action failed and may be half done. Look at what it left before you ask for it again.");
+            }
+        }
         None => (asker.denied)(engine, &asked.conversation, &asked.action),
         Some(why) => {
             let _ = engine.note(&answer.conversation, &format!("Nothing was done: {why}"));
@@ -255,8 +280,8 @@ pub(crate) fn answered(engine: &Arc<Engine>, answer: &Event) {
 
 /// Why a yes does not count, if it does not.
 fn refusal(engine: &Engine, asker: &Asker, asked: &Asked, mark: &str, answer: &Event) -> Option<&'static str> {
-    if answer.via.is_some() || answer.source_event.is_some() {
-        return Some("this has to be approved on this computer. Ask for it again and answer it here.");
+    if !engine.ui.is_window() || answer.via.is_some() || answer.source_event.is_some() || answer.trigger.is_some() {
+        return Some("this has to be approved in Consilium's window on this computer. Ask for it again and answer it there.");
     }
     if !crate::features::is_on(&engine.data, asker.feature) {
         return Some("the feature that asked is switched off now.");
@@ -266,7 +291,7 @@ fn refusal(engine: &Engine, asker: &Asker, asked: &Asked, mark: &str, answer: &E
     }
     let shown = engine.store.load(&asked.conversation).is_ok_and(|events| events.iter()
         .any(|event| ours(event) && event.seq < answer.seq && event.requests.contains(&asked.request)));
-    if !shown || request_for(asker, &asked.action, mark).ok().as_ref() != Some(&asked.request) {
+    if !shown || mark_for(&asked.feature, &asked.conversation, &asked.action, &asked.salt) != mark || request_for(asker, &asked.action, mark).ok().as_ref() != Some(&asked.request) {
         return Some("what was saved is not what the card says.");
     }
     None

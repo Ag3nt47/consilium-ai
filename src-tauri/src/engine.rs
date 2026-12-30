@@ -116,6 +116,9 @@ pub trait Ui: Send + Sync + 'static {
     /// Something a panel shows has changed. `topic` is the feature's own word for it. The window
     /// passes it on as `SIGNAL`, so a feature needs no method of its own here.
     fn signal(&self, _topic: &str, _payload: &serde_json::Value) {}
+    /// Whether this is the app's window, where a click is a person's. The terminal command is not:
+    /// an AI that has a shell can type there too (see `feature_approval`).
+    fn is_window(&self) -> bool { false }
 }
 
 pub type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -4883,6 +4886,7 @@ checking what it would remove (list the folder first), so everything else still 
     }
 
     fn after_answer(&self, agent: &'static Agent, reply: &str, event: &Event, stop: &CancellationToken) -> crate::turn_hooks::After {
+        if !crate::turn_hooks::any(&self.data) { return Default::default(); }
         let workspace = self.workspace();
         crate::turn_hooks::run(&crate::turn_hooks::Answered {
             data: &self.data, store: &self.store, settings: &self.config.get(), conversation: &self.conversation,
@@ -4891,7 +4895,7 @@ checking what it would remove (list the folder first), so everything else still 
     }
 
     fn fact(&self, kind: &'static str, mut fields: serde_json::Value) {
-        fields["conversation"] = self.conversation.as_str().into();
+        if let Some(fields) = fields.as_object_mut() { fields.insert("conversation".into(), self.conversation.as_str().into()); }
         crate::turn_facts::record(&self.data, kind, fields);
     }
 

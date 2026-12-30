@@ -1,10 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { dateAndTime, num } from "../../fmt";
 import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
 import { ApprovalRow, CapabilitySwitch, DataTable, Dialog, EmptyState, Section, Tabs, type Column } from "../kit";
 import type { PanelProps } from "../registry";
-import { clearFacts, recentFacts } from "./api";
+import { MOST_FACTS, clearFacts, recentFacts } from "./api";
 import { factRows, type FactRow } from "./facts.mjs";
 
 const DAY = 86_400_000;
@@ -23,6 +23,8 @@ export function TurnFactsPanel({ ctx, onClose }: PanelProps) {
   const [span, setSpan] = useState<(typeof SPANS)[number]["id"]>("1");
   const [clearing, setClearing] = useState(false);
   const { data, error, loading, refresh } = useEngine(() => recentFacts({ from: span === "0" ? 0 : Date.now() - Number(span) * DAY }), "features", [span]);
+  // An answer is a new fact, and nothing signals one: read again when the council falls silent.
+  useEffect(() => { if (!ctx.busy) void refresh(); }, [ctx.busy, refresh]);
   const rows = useMemo(() => factRows(data ?? [], (id) => ctx.agents.find((agent) => agent.id === id)?.name ?? id), [data, ctx.agents]);
   return (
     <Dialog title="Facts about each turn" note="Counts only. No question, answer or file name is ever kept here." onClose={onClose}
@@ -34,6 +36,7 @@ export function TurnFactsPanel({ ctx, onClose }: PanelProps) {
           {error ? <p className="kit-error" role="alert">The log could not be read: {error}</p>
             : <DataTable caption="Answers by each AI" columns={COLUMNS} rows={rows} rowKey={(row) => row.id} firstSort={{ column: "answers", direction: "descending" }}
               empty={loading && !data ? "Reading the log…" : <EmptyState title={on ? "Nothing in this time." : "The log is off."}>{on ? "The next answer in any conversation is counted here." : "Turn it on above, and each answer from then on is counted."}</EmptyState>} />}
+          {(data?.length ?? 0) >= MOST_FACTS && <p className="kit-note">These are the newest {num(MOST_FACTS)} facts. Older ones in this time are kept but not counted here.</p>}
         </Tabs>
       </Section>
       {clearing && <ApprovalRow title="Delete every fact kept so far?" why="They cannot be brought back. The switch stays as it is." risk="high" approve="Delete" deny="Keep them"

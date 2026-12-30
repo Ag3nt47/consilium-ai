@@ -3,6 +3,7 @@
 import type { ComponentType } from "react";
 import { FEATURES } from "./all";
 import { useCapabilities } from "./capabilities";
+import { FeatureGuard, attempt } from "./guard";
 import { useFeatureContext, useOpenPanels } from "./hub";
 import { CapabilitySwitch } from "./kit/CapabilitySwitch";
 import { Section } from "./kit/Section";
@@ -10,15 +11,15 @@ import type { PanelProps, SettingsPane, SlotName } from "./registry";
 
 export function FeatureSlot({ name }: { name: SlotName }) {
   const ctx = useFeatureContext();
-  const entries = FEATURES.flatMap((feature) => feature.slots?.[name] ?? []).filter((entry) => entry.when?.(ctx) ?? true);
+  const entries = FEATURES.flatMap((feature) => feature.slots?.[name] ?? []).filter((entry) => attempt(`The button ${entry.id}`, () => entry.when?.(ctx) ?? true, false));
   if (!entries.length) return null;
   const className = name === "council-links" ? "link" : name.startsWith("topbar") ? "btn ghost compact-action"
     : name === "composer-actions" ? "btn small-btn" : name === "usage-actions" ? "btn ghost" : "btn wide feature-slot-button";
   return (
     <>
       {entries.map((entry) => {
-        if (entry.render) return <entry.render key={entry.id} ctx={ctx} />;
-        const badge = entry.badge?.(ctx), pressed = entry.pressed?.(ctx);
+        if (entry.render) return <FeatureGuard key={entry.id} what={`The part ${entry.id}`}><entry.render ctx={ctx} /></FeatureGuard>;
+        const badge = attempt(`The count on ${entry.id}`, () => entry.badge?.(ctx), null), pressed = attempt(`The state of ${entry.id}`, () => entry.pressed?.(ctx), undefined);
         return (
           <button key={entry.id} type="button" className={pressed ? `${className} on` : className} title={entry.title}
             aria-pressed={pressed} onClick={() => entry.run?.(ctx)}>
@@ -30,6 +31,7 @@ export function FeatureSlot({ name }: { name: SlotName }) {
   );
 }
 
+const BROKEN = <p className="kit-error" role="alert">This part could not be shown. The rest of Settings works as usual.</p>;
 const PANES: readonly string[] = ["appearance", "access", "council", "tools", "voice-packs", "model-packs", "connections", "application"];
 
 /**
@@ -47,7 +49,7 @@ export function FeatureSettings({ pane }: { pane: SettingsPane }) {
   if (!own.length && !switches.length) return null;
   return (
     <div className="feature-settings">
-      {own.map(({ render: Part }, index) => <Part key={index} ctx={ctx} />)}
+      {own.map(({ render: Part }, index) => <FeatureGuard key={index} what="A part of Settings" broken={BROKEN}><Part ctx={ctx} /></FeatureGuard>)}
       {switches.length > 0 && (
         <Section title="Optional capabilities" note="Each one is off until you turn it on, and is kept on this computer.">
           {switches.map((entry) => <CapabilitySwitch key={entry.id} id={entry.id} />)}
@@ -65,7 +67,7 @@ export function FeatureSettingsPanes() {
       {panes.map(({ id, title, render: Part }) => (
         <section key={id} className="settings-pane" tabIndex={0} aria-labelledby={`settings-${id}`}>
           <h3 id={`settings-${id}`}>{title}</h3>
-          <Part ctx={ctx} />
+          <FeatureGuard what={title} broken={BROKEN}><Part ctx={ctx} /></FeatureGuard>
         </section>
       ))}
     </>
@@ -75,7 +77,11 @@ export function FeatureSettingsPanes() {
 function Opened({ from }: { from: "panels" | "drawers" }) {
   const ctx = useFeatureContext(), open = useOpenPanels();
   const known: Record<string, ComponentType<PanelProps>> = Object.assign({}, ...FEATURES.map((feature) => feature[from] ?? {}));
-  return <>{open.map((name) => { const Panel = known[name]; return Panel ? <Panel key={name} ctx={ctx} onClose={() => ctx.close(name)} /> : null; })}</>;
+  return <>{open.map((name) => { const Panel = known[name]; return Panel ? (
+    <FeatureGuard key={name} what={`The panel ${name}`} onBroken={(why) => { ctx.close(name); ctx.fail(`That panel stopped working and was closed: ${why}`); }}>
+      <Panel ctx={ctx} onClose={() => ctx.close(name)} />
+    </FeatureGuard>
+  ) : null; })}</>;
 }
 export const FeaturePanels = () => <Opened from="panels" />;
 export const FeatureDrawers = () => <Opened from="drawers" />;

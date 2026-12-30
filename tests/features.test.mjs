@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, existsSync } from "node:fs";
 import test from "node:test";
-import { demoEngine, readFeatures } from "../src/features/capability-list.mjs";
+import { demoEngine, readFeatures, takeSwitch } from "../src/features/capability-list.mjs";
 import { SIGNAL_EVENT, createSignalBus } from "../src/features/signal-bus.mjs";
 import { STATES, STATIONS, countStates, memberState, nextBox, passes, searchScore, stationOfPane, tileState } from "../src/features/tiles.mjs";
 import { mergeCommands, tileCommands } from "../src/features/palette.mjs";
@@ -34,6 +34,15 @@ test("the demo's switches start off, round-trip, and refuse a name that is not t
   assert.deepEqual(engine.list().map((entry) => entry.on), [true, false]);
   assert.equal(engine.set("a", "yes")[0].on, false);
   assert.throws(() => engine.set("nothing", true), /no switch called nothing/);
+});
+
+test("two switches turned at once are both shown as the engine has them, in whatever order it answers", () => {
+  const list = (a, b) => readFeatures([{ id: "a", on: a }, { id: "b", on: b }]);
+  // The engine saved a, then b; the answer about a, from before b was saved, arrives last.
+  const shown = takeSwitch(takeSwitch(list(false, false), "b", list(true, true)), "a", list(true, false));
+  assert.deepEqual(shown.map((entry) => entry.on), [true, true]);
+  assert.deepEqual(takeSwitch(shown, "gone", []), shown);
+  assert.match(read("../src/features/capabilities.ts"), /change\(\{ list: takeSwitch\(store\.list, id, answer\)[^\n]*\n[^\n]*\n\s*void readCapabilities\(\)/);
 });
 
 test("the front end speaks the engine's own names for the switches and the signal", () => {
@@ -254,11 +263,41 @@ test("every feature is found by its folder and names itself after it", () => {
     assert.equal(/\n  id: "([^"]+)"/.exec(text)?.[1], name);
     assert.doesNotMatch(text, /from "\.\.\/all"/, `${name} would be read before it exists`);
     tiles.push(...[...text.matchAll(/id: "([\w-]+)", station:/g)].map((found) => found[1]));
-    panels.push(...[...text.matchAll(/\n  (?:panels|drawers): \{([^}]*)\}/g)].flatMap((found) => [...found[1].matchAll(/"([\w-]+)":/g)].map((one) => one[1])));
+    panels.push(...[...text.matchAll(/\n  (?:panels|drawers): \{([^}]*)\}/g)].flatMap((found) => [...found[1].matchAll(/(?:^|,)\s*"?([\w-]+)"?:/g)].map((one) => one[1])));
     for (const [, station] of text.matchAll(/station: "(\w+)"/g)) assert.ok(STATIONS.some((one) => one.id === station), `${name}: ${station}`);
   }
   assert.equal(new Set(tiles).size, tiles.length, "no two tiles share an id");
   assert.equal(new Set(panels).size, panels.length, "no two panels share a name");
+});
+
+test("what the front end says about a switch is what the engine has", () => {
+  const folder = new URL("../src/features/", import.meta.url);
+  const engine = new Map([...read("../src-tauri/src/features.rs").split("pub const FLAGS")[1].split("\n];")[0]
+    .matchAll(/Flag \{\s*id: "(\w+)",\s*title: "((?:[^"\\]|\\.)*)",\s*note: "((?:[^"\\]|\\.)*)",\s*pane: "([\w-]+)",\s*needs: "((?:[^"\\]|\\.)*)",\s*widens_ai: (true|false),?\s*\}/g)]
+    .map(([, id, title, note, pane, needs, widens]) => [id, { title, note, pane, needs, widens }]));
+  assert.ok(engine.has("turn_facts"));
+  for (const name of readdirSync(folder).filter((one) => existsSync(new URL(`${one}/feature.tsx`, folder)))) {
+    const text = read(`../src/features/${name}/feature.tsx`);
+    for (const [, id] of text.matchAll(/\bcapability: "(\w+)"/g)) assert.ok(engine.has(id), `${name}: the engine has no switch ${id}, so its tile would stay off for ever`);
+    const demo = /\n  capabilities: \[([\s\S]*?)\n  \]/.exec(text)?.[1] ?? "";
+    for (const [entry, id] of demo.matchAll(/\{[^{}]*?\bid: "(\w+)"[^{}]*\}/g)) {
+      const own = engine.get(id);
+      assert.ok(own, `${name}: the engine has no switch ${id}`);
+      const says = (field) => new RegExp(`\\b${field}: "((?:[^"\\\\]|\\\\.)*)"`).exec(entry)?.[1];
+      for (const field of ["title", "note", "pane", "needs"]) assert.equal(says(field), own[field], `${name}: ${id}.${field}`);
+      assert.equal(/widens_ai: (true|false)/.exec(entry)?.[1], own.widens, `${name}: ${id} must say in the demo too whether it widens what the AIs may do`);
+    }
+  }
+});
+
+test("a feature that throws is kept away from the rest of the window", () => {
+  const slots = read("../src/features/Slots.tsx"), hub = read("../src/features/hub.ts");
+  for (const part of ["<entry.render ", "<Part ctx", "<Panel ctx"]) {
+    for (const before of slots.split(part).slice(0, -1)) assert.match(before.slice(-260), /<FeatureGuard [^\n]*(?:\n\s*)?$/, `${part}...> stands in a guard`);
+  }
+  assert.doesNotMatch(slots, /filter\(\(entry\) => entry\.when/);
+  assert.match(hub, /attempt\(`Starting /);
+  assert.match(read("../src/features/control-room/room-tiles.ts"), /attempt\([^\n]*tile\.state\?\.\(ctx\)/);
 });
 
 test("a tile of the core runs a command or opens a window that App.tsx has", () => {

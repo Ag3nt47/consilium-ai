@@ -8,8 +8,9 @@
 //! computer: nothing here is put into a prompt, sent to a linked computer or added to an export.
 //!
 //! NO FREE TEXT. A value is a number, a yes or no, an id, or one word of a declared list, and
-//! `record` drops a fact that is anything else. A prompt, a reply, an error message or a file name
-//! can therefore not end up here, whatever a caller passes.
+//! `record` drops a fact that is anything else. A sentence can therefore not end up here, whatever a
+//! caller passes. An id is any one word without spaces, so it is up to the caller that an `Id` field
+//! gets an id, and never a file name, an address or a word from a message.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,7 +74,7 @@ pub struct Fact {
 }
 
 fn is_id(text: &str) -> bool {
-    !text.is_empty() && text.len() <= ID_CHARS && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/@+".contains(c))
+    !text.is_empty() && text.len() <= ID_CHARS && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/+".contains(c))
 }
 
 fn fits(shape: Shape, value: &Value) -> bool {
@@ -213,7 +214,7 @@ mod tests {
         clear(&data.0).unwrap();
     }
 
-    /// The promise of the log: whatever a caller passes, no words of a person or an AI are kept.
+    /// The promise of the log: whatever a caller passes, no sentence of a person or an AI is kept.
     #[test]
     fn free_text_is_never_kept() {
         const TEST: &[Kind] = &[Kind { name: "t", fields: &[
@@ -222,7 +223,7 @@ mod tests {
         assert_eq!(refused(TEST, "t", &json!({ "n": 1.5, "b": true, "id": "qwen3:8b", "why": "limit" })), None);
         for bad in [
             json!({ "id": "two words" }), json!({ "id": "" }), json!({ "id": "x".repeat(81) }), json!({ "id": "line\nbreak" }),
-            json!({ "why": "the server said no" }), json!({ "n": "12" }), json!({ "b": "yes" }), json!({ "id": ["a"] }),
+            json!({ "why": "the server said no" }), json!({ "n": "12" }), json!({ "b": "yes" }), json!({ "id": ["a"] }), json!({ "id": "name@place" }),
             json!({ "id": { "a": 1 } }), json!({ "note": "hello" }), json!("hello"), json!(null),
         ] {
             assert!(refused(TEST, "t", &bad).is_some(), "{bad}");

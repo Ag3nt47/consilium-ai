@@ -108,7 +108,8 @@ fn gather(sections: &[Section], place: Place, ask: &Ask) -> String {
         if most == 0 || !crate::features::allows(ask.data, section.switch) {
             continue;
         }
-        let text = (section.text)(&ask);
+        let what = format!("the {} section of the instructions", section.name);
+        let Some(text) = crate::features::guarded(&what, || (section.text)(&ask)) else { continue };
         let text = clamped(&text, most);
         let long = text.chars().count();
         if text.trim().is_empty() || long > left {
@@ -204,6 +205,18 @@ mod tests {
         assert_eq!(gather(&table, Place::Live, &asked).len(), 7_500, "three fit, the fourth does not");
         assert_eq!(gather(&table, Place::Live, &Ask { local: true, ..asked }).len(), 1_100, "b is not for local models, d does not fit");
         assert_eq!(gather(&table, Place::System, &asked), "");
+    }
+
+    /// An AI is asked all the same when a feature cannot say its part.
+    #[test]
+    fn a_section_that_fails_is_left_out() {
+        let table = [
+            Section { name: "broken", place: Place::Live, switch: None, max_chars: 50, local_chars: 0, text: |_| panic!("a mistake") },
+            Section { name: "good", place: Place::Live, switch: None, max_chars: 50, local_chars: 0, text: |_| "\n\nGOOD".into() },
+        ];
+        let data = temp("sections-broken");
+        let settings = Council::default();
+        assert_eq!(gather(&table, Place::Live, &ask(&data.0, &settings, &[])), "\n\nGOOD");
     }
 
     #[test]

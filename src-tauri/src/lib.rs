@@ -357,6 +357,7 @@ impl engine::Ui for Window {
     fn signal(&self, topic: &str, payload: &serde_json::Value) {
         let _ = self.0.emit(engine::SIGNAL, engine::Signal { topic, payload });
     }
+    fn is_window(&self) -> bool { true }
 }
 
 const EVENT: &str = "consilium://event";

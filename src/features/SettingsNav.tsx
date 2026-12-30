@@ -105,7 +105,10 @@ export function SettingsNav({ onClose }: { onClose: () => void }) {
     const step = event.key === "ArrowDown" ? 1 : -1;
     if (query.trim()) { setAt((now) => Math.max(0, Math.min(found.length - 1, now + step))); return; }
     const to = panes[Math.max(0, Math.min(panes.length - 1, panes.findIndex((pane) => pane.id === shown) + step))];
-    if (to) chooseSettingsPane(to.id);
+    if (!to) return;
+    chooseSettingsPane(to.id);
+    // From a name in the rail the focus goes along; from the search box it stays, to go on typing.
+    if (event.target !== search.current) rail.current?.querySelectorAll<HTMLElement>(".settings-sections button")[panes.indexOf(to)]?.focus();
   };
   useEffect(() => { rail.current?.querySelector('[data-at="true"]')?.scrollIntoView({ block: "nearest" }); }, [at, found]);
 

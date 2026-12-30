@@ -2,6 +2,7 @@
 // panel reads it from here, so none of them needs a prop or a line in App.tsx.
 import { useEffect, useSyncExternalStore } from "react";
 import { FEATURES } from "./all";
+import { attempt } from "./guard";
 import { mergeCommands, tileCommands } from "./palette.mjs";
 import type { FeatureContext, PaletteCommand, Tile, WindowFacts } from "./registry";
 import { chooseSettingsPane } from "./settings-pane";
@@ -98,12 +99,12 @@ export function useFeatureHub(next: HubInput) {
     tellAll();
   });
   useEffect(() => {
-    const stops = FEATURES.map((feature) => feature.start?.());
+    const stops = FEATURES.map((feature) => attempt(`Starting ${feature.id}`, () => feature.start?.(), undefined));
     if (!next.inApp) {
       const params = new URLSearchParams(window.location.search);
       for (const { demoOpen } of FEATURES) if (demoOpen && params.get(demoOpen.param) === "1") actions.open(demoOpen.panel);
     }
-    return () => { for (const stop of stops) stop?.(); };
+    return () => { for (const stop of stops) attempt("Stopping a feature", () => stop?.(), undefined); };
     // Once, for as long as the window is open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -113,5 +114,5 @@ export function useFeatureHub(next: HubInput) {
 /** The window's commands with the features' among them, as they are at this moment. */
 function withFeatures(own: readonly PaletteCommand[]) {
   return mergeCommands(own, [roomCommand], FEATURES.flatMap((feature) =>
-    [...tileCommands(feature.tiles ?? [], openTile), ...(feature.palette?.(context) ?? [])]));
+    [...tileCommands(feature.tiles ?? [], openTile), ...attempt(`The commands of ${feature.id}`, () => feature.palette?.(context) ?? [], [])]));
 }

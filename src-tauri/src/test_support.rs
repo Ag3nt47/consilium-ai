@@ -32,11 +32,15 @@ pub(crate) fn temp(name: &str) -> Folder {
 
 /// A window that shows nothing and remembers what it was signalled.
 #[derive(Default)]
-pub(crate) struct Quiet(Mutex<Vec<(String, serde_json::Value)>>);
+pub(crate) struct Quiet {
+    signals: Mutex<Vec<(String, serde_json::Value)>>,
+    /// Stands for the terminal command, which is not the window.
+    pub terminal: std::sync::atomic::AtomicBool,
+}
 
 impl Quiet {
     pub(crate) fn signals(&self) -> Vec<(String, serde_json::Value)> {
-        self.0.lock().unwrap().clone()
+        self.signals.lock().unwrap().clone()
     }
 }
 
@@ -45,7 +49,10 @@ impl Ui for Quiet {
     fn turn(&self, _turn: TurnState) {}
     fn activity(&self, _activity: &AgentActivity) {}
     fn signal(&self, topic: &str, payload: &serde_json::Value) {
-        self.0.lock().unwrap().push((topic.into(), payload.clone()));
+        self.signals.lock().unwrap().push((topic.into(), payload.clone()));
+    }
+    fn is_window(&self) -> bool {
+        !self.terminal.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -153,6 +160,7 @@ pub(crate) const HOOK: Hook = Hook {
         if !answer.event.text.starts_with("SAMPLE:") {
             return After::default();
         }
+        assert!(!answer.event.text.contains("break"), "the sample hook has a mistake in it");
         After {
             notes: vec![format!("The sample hook read {}.", answer.agent.id)],
             later: vec![Box::pin(async { vec!["The sample hook finished.".to_string()] })],
@@ -196,6 +204,7 @@ pub(crate) const ASKER: Asker = Asker {
         Some(folder) => Ok(format!("tidy the folder {folder}")),
     },
     approved: |_, approved: Approved| {
+        assert!(tidy(approved.action()) != "break", "the sample feature fails while it acts");
         ASKED.lock().unwrap().push((approved.conversation().into(), format!("approved {}", tidy(approved.action()))));
     },
     denied: |_, conversation, action| ASKED.lock().unwrap().push((conversation.into(), format!("denied {}", tidy(action)))),

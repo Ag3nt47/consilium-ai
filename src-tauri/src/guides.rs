@@ -225,12 +225,19 @@ impl Guides {
     /// These, and the guides of optional features that are switched on: in full where the
     /// conversation calls for them, or where the person wants `everything` explained.
     pub fn with_extras(mut self, data: &std::path::Path, events: &[Event], everything: bool) -> Self {
-        for (at, extra) in EXTRA.iter().enumerate().filter(|(_, extra)| crate::features::allows(data, extra.switch)) {
-            self.1.push(at);
-            if everything || events.iter().any(|event| called_for(extra, event)) {
-                self.0.push(Guide::Extra(at));
+        self.1.extend((0..EXTRA.len()).filter(|at| crate::features::allows(data, EXTRA[*at].switch)));
+        let mut wanted: Vec<usize> = if everything { self.1.clone() } else { Vec::new() };
+        for event in events.iter().filter(|event| event.kind == "message") {
+            if wanted.len() == self.1.len() {
+                break;
             }
+            // In small letters once for all of them: a long conversation is read on every answer.
+            let lower = if event.sender == "human" { event.text.to_lowercase() } else { String::new() };
+            wanted.extend(self.1.iter().copied().filter(|at| !wanted.contains(at) && called_for(&EXTRA[*at], &event.text, &lower)).collect::<Vec<_>>());
         }
+        // In the order of the table, whatever the conversation came to first.
+        wanted.sort_unstable();
+        self.0.extend(wanted.into_iter().map(Guide::Extra));
         self
     }
 
@@ -284,19 +291,11 @@ Never guess a format from memory.{}",
     }
 }
 
-/// As `for_conversation` decides it for the guides above.
-fn called_for(extra: &ExtraGuide, event: &Event) -> bool {
-    if event.kind != "message" {
-        return false;
-    }
-    if extra.marks.iter().any(|mark| event.text.contains(mark)) {
-        return true;
-    }
-    if event.sender != "human" {
-        return false;
-    }
-    let lower = event.text.to_lowercase();
-    extra.phrases.iter().any(|phrase| lower.contains(phrase))
+/// As `for_conversation` decides it for the guides above. `lower` is what the human said in small
+/// letters, and empty for an AI's message, whose own words do not count.
+fn called_for(extra: &ExtraGuide, text: &str, lower: &str) -> bool {
+    extra.marks.iter().any(|mark| text.contains(mark))
+        || extra.phrases.iter().any(|phrase| lower.contains(phrase))
         || lower.split(|c: char| !c.is_alphanumeric())
             .any(|said| extra.words.iter().any(|word| said.strip_prefix(word).is_some_and(|rest| matches!(rest, "" | "s"))))
 }

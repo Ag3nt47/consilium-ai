@@ -16,7 +16,9 @@ async function demoFacts(): Promise<Fact[]> {
   return demo;
 }
 
-/** The newest facts at or after `from` (milliseconds since 1970), oldest first, at most 500. */
+/** As many as the engine gives at once (`SHOWN` in turn_facts.rs). */
+export const MOST_FACTS = 500;
+/** The newest facts at or after `from` (milliseconds since 1970), oldest first, at most `MOST_FACTS`. */
 export const recentFacts = command<{ from: number }, Fact[]>("turn_facts_recent", async ({ from }) => (await demoFacts()).filter((fact) => fact.ts >= from));
 /** Deletes the whole log. */
 export const clearFacts = command<object, void>("turn_facts_clear", () => { demo = []; });

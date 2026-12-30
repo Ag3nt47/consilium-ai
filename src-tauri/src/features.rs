@@ -32,7 +32,8 @@ pub struct Flag {
     pub title: &'static str,
     /// What turning it on does, in plain words.
     pub note: &'static str,
-    /// The pane of Settings that shows it.
+    /// The pane of Settings that shows it: appearance, access, council, tools, voice-packs,
+    /// model-packs, connections or application.
     pub pane: &'static str,
     /// What has to be there before it can work, in plain words. Empty when nothing is.
     pub needs: &'static str,
@@ -129,6 +130,23 @@ pub fn set(data: &Path, id: &str, on: bool) -> Result<Vec<Row>, String> {
     Ok(list(data))
 }
 
+/// How long a feature may keep an answer waiting before it is named on the error output.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Runs a feature's own code in the middle of ordinary work. An error in it that would end the
+/// thread ends only this step: the answer an AI just gave, or the instructions of the next one,
+/// goes on without it. None then. A step that takes long is named, so that it is found.
+pub fn guarded<T>(what: &str, work: impl FnOnce() -> T) -> Option<T> {
+    let started = std::time::Instant::now();
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    if done.is_err() {
+        eprintln!("consilium: {what} failed and was left out");
+    } else if started.elapsed() > SLOW {
+        eprintln!("consilium: {what} held up a turn for {} ms", started.elapsed().as_millis());
+    }
+    done.ok()
+}
+
 /// Tells when any switch was changed, for work that waits a long time between two looks.
 pub fn changes() -> watch::Receiver<u64> {
     CHANGES.subscribe()
@@ -159,6 +177,12 @@ mod tests {
     use super::*;
     use crate::test_support::{temp, temp_engine, SAMPLE};
 
+    #[test]
+    fn a_feature_that_fails_is_left_out_and_nothing_else_stops() {
+        assert_eq!(guarded("a test", || 3), Some(3));
+        assert_eq!(guarded("a test", || -> u8 { panic!("a feature's own mistake") }), None);
+    }
+
     /// The rule for every feature, now and later: nothing is on until the person says so.
     #[test]
     fn every_switch_is_off_until_the_person_turns_it_on() {
@@ -174,7 +198,10 @@ mod tests {
         for (at, flag) in FLAGS.iter().enumerate() {
             assert!(!flag.id.is_empty() && flag.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'), "{}", flag.id);
             assert!(FLAGS[..at].iter().all(|other| other.id != flag.id), "{} is there twice", flag.id);
-            assert!(!flag.title.is_empty() && !flag.note.is_empty() && !flag.pane.is_empty(), "{}", flag.id);
+            assert!(!flag.title.is_empty() && !flag.note.is_empty(), "{}", flag.id);
+            // The panes Settings has (src/features/Slots.tsx). One it does not know would put the
+            // switch in the last pane, where nobody looks for it.
+            assert!(["appearance", "access", "council", "tools", "voice-packs", "model-packs", "connections", "application"].contains(&flag.pane), "{}: {}", flag.id, flag.pane);
         }
     }
 

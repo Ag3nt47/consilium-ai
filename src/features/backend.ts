@@ -52,21 +52,23 @@ export function useSignal<Payload = unknown>(topic: string, hear: (payload: Payl
 
 /**
  * An answer of the engine that is read again when it signals `topic`. A slow old answer never
- * replaces a newer one, and a failed read keeps what was there and says why.
+ * replaces a newer one, and a failed read keeps what was there and says why. When `deps` change it
+ * is another question (another conversation, say), so the answer to the old one is gone at once.
  */
 export function useEngine<Result>(read: () => Promise<Result>, topic?: string, deps: readonly unknown[] = []) {
-  const [found, setFound] = useState<{ data: Result | null; error: string; loading: boolean }>({ data: null, error: "", loading: true });
+  const [found, setFound] = useState<{ of: unknown; data: Result | null; error: string; loading: boolean }>({ of: null, data: null, error: "", loading: true });
   const newest = useRef(0);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const ask = useCallback(read, deps);
   const refresh = useCallback(async () => {
     const mine = ++newest.current;
-    setFound((now) => ({ ...now, loading: true }));
+    const kept = (now: typeof found) => (now.of === ask ? now : { data: null, error: "" });
+    setFound((now) => ({ ...kept(now), of: ask, loading: true }));
     try {
       const data = await ask();
-      if (mine === newest.current) setFound({ data, error: "", loading: false });
+      if (mine === newest.current) setFound({ of: ask, data, error: "", loading: false });
     } catch (error) {
-      if (mine === newest.current) setFound((now) => ({ ...now, error: sentence(error), loading: false }));
+      if (mine === newest.current) setFound((now) => ({ data: now.data, of: ask, error: sentence(error), loading: false }));
     }
   }, [ask]);
   useEffect(() => {
@@ -74,7 +76,8 @@ export function useEngine<Result>(read: () => Promise<Result>, topic?: string, d
     const stop = topic ? onSignal(topic, () => void refresh()) : undefined;
     return () => { newest.current += 1; stop?.(); };
   }, [refresh, topic]);
-  return { ...found, refresh };
+  const { data, error, loading } = found.of === ask ? found : { data: null, error: "", loading: true };
+  return { data, error, loading, refresh };
 }
 
 /** What went wrong, as a person reads it: the engine sends plain sentences, a thrown Error adds its name. */

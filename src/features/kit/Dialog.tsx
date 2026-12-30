@@ -1,6 +1,6 @@
 import { useId, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { overWindow, useHeldFocus } from "./focus";
+import { keepTab, overWindow, useHeldFocus } from "./focus";
 
 export type DialogSize = "narrow" | "normal" | "wide" | "full";
 
@@ -28,7 +28,7 @@ export function Dialog({ title, note, size = "normal", actions, footer, classNam
     <div className="modal-backdrop kit-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div ref={panel} className={`modal kit kit-dialog ${className}`} data-size={size} role="dialog" aria-modal="true" tabIndex={-1}
         aria-labelledby={`${id}-title`} aria-describedby={note ? `${id}-note` : undefined}
-        onKeyDown={(event) => { if (event.key === "Escape" && !event.defaultPrevented) { event.stopPropagation(); onClose(); } }}>
+        onKeyDown={(event) => { if (event.key === "Escape" && !event.defaultPrevented) { event.stopPropagation(); onClose(); } else keepTab(event); }}>
         <header className="kit-dialog-head">
           <div className="kit-dialog-title">
             <h2 id={`${id}-title`}>{title}</h2>
