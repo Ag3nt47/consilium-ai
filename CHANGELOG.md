@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Windows Firewall** — PeerLink settings can save permission for local connections and discovery on private networks with one Windows administrator approval. The rules persist across restarts and in-place updates and can be removed from the same settings.
+
 ## 0.6.1
 
 - **Auto-run in linked chats** — A computer can now run command boxes in a chat that another computer owns. Choose a project folder there, turn on Auto-run and approve Full capacity for that chat. Commands that need review still wait for you.
