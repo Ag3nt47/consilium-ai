@@ -1423,8 +1423,9 @@ const appApi = {
   setAiOn: (conversation: string, agent: string, on: boolean) => invoke<string[]>("set_ai_on", { conversation, agent, on }),
   setLinkedAiOn: (conversation: string, peerNode: string, agent: string, on: boolean) => invoke<void>("set_linked_ai_on", { conversation, peerNode, agent, on }),
   linkedAiSwitches: (conversation: string) => invoke<LinkedAiSwitchState[]>("linked_ai_switches", { conversation }),
-  setChatAutoRun: (conversation: string, on: boolean) => invoke<boolean>("set_chat_auto_run", { conversation, on }),
-  chatAutoRun: (conversation: string) => invoke<boolean>("chat_auto_run", { conversation }),
+  setChatAutoRun: (conversation: string, on: boolean, fullCapacityWorkspace?: string) =>
+    invoke<{ on: boolean; full_capacity: boolean }>("set_chat_auto_run", { conversation, on, fullCapacityWorkspace }),
+  chatAutoRun: (conversation: string) => invoke<{ on: boolean; full_capacity: boolean }>("chat_auto_run", { conversation }),
   /** Replays pending ordinary local requests after an Auto-run wake-up race. */
   recheckChatAutoRun: (conversation: string) => invoke<void>("recheck_chat_auto_run", { conversation }),
   switchedOff: (conversation: string) => invoke<string[]>("switched_off", { conversation }),

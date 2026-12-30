@@ -98,7 +98,17 @@ impl Retained {
         }
     }
 }
-pub(super) fn lock(data: &Path) -> Result<fs::File, String> {
+pub(super) struct ProfileLock(fs::File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A process spawned during the check can briefly inherit the file.
+        // Unlock before closing so the inherited handle cannot extend the lock.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock(data: &Path) -> Result<ProfileLock, String> {
     let dir = root(data);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = fs::OpenOptions::new()
@@ -110,7 +120,20 @@ pub(super) fn lock(data: &Path) -> Result<fs::File, String> {
         .map_err(|e| e.to_string())?;
     file.try_lock()
         .map_err(|_| "GitHub updates are busy. Try again when the check finishes.")?;
-    Ok(file)
+    Ok(ProfileLock(file))
+}
+
+#[cfg(test)]
+#[test]
+fn closing_the_profile_lock_releases_it_while_a_duplicate_is_open() {
+    let data = crate::test_support::temp("github-update-lock");
+    let held = lock(&data.0).unwrap();
+    let inherited = held.0.try_clone().unwrap();
+    assert!(lock(&data.0).is_err());
+
+    drop(held);
+    assert!(lock(&data.0).is_ok());
+    drop(inherited);
 }
 impl Settings {
     pub fn load(data: &Path) -> Result<Self, String> {

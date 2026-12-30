@@ -5712,6 +5712,36 @@ mod tests {
     }
 
     #[test]
+    fn auto_run_project_access_is_approved_separately_on_each_linked_computer() {
+        let root = std::env::temp_dir().join(format!("peer-auto-run-{}", uuid::Uuid::new_v4()));
+        let (owner_dir, peer_dir) = (root.join("owner"), root.join("peer"));
+        let owner = Sync::new(Arc::new(Store::new(owner_dir.join("chats")).unwrap()), &owner_dir);
+        let peer = Sync::new(Arc::new(Store::new(peer_dir.join("chats")).unwrap()), &peer_dir);
+        let owner_project = owner_dir.join("project");
+        let peer_project = peer_dir.join("project");
+        std::fs::create_dir_all(&owner_project).unwrap();
+        std::fs::create_dir_all(&peer_project).unwrap();
+
+        let chat = owner.store.create("Shared project").unwrap().id;
+        owner.store.set_workspace(&chat, owner_project.to_str()).unwrap();
+        crate::auto_run::set_with_project(owner.store.dir(), &chat, true, Some(owner_project.canonicalize().unwrap())).unwrap();
+        let message = owner.store.append(&chat, "human", "message", vec![], "hello").unwrap();
+        let message = packet("node-a", "shared-project", owner.outgoing(&message).unwrap());
+        let mirror = peer.file(&message, "Owner").unwrap().unwrap().conversation;
+        assert!(peer.store.saved_workspace(&mirror).unwrap().is_none());
+        assert!(!crate::auto_run::is_on(peer.store.dir(), &mirror));
+
+        peer.store.set_workspace(&mirror, peer_project.to_str()).unwrap();
+        assert!(!crate::auto_run::status(peer.store.dir(), &mirror, Some(&peer_project)).full_capacity);
+        crate::auto_run::set_with_project(peer.store.dir(), &mirror, true, Some(peer_project.canonicalize().unwrap())).unwrap();
+        assert!(crate::auto_run::status(peer.store.dir(), &mirror, Some(&peer_project)).full_capacity);
+        assert!(!crate::auto_run::status(peer.store.dir(), &mirror, Some(&owner_project)).full_capacity);
+        crate::auto_run::set(owner.store.dir(), &chat, false).unwrap();
+        assert!(crate::auto_run::status(peer.store.dir(), &mirror, Some(&peer_project)).full_capacity);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_deleted_mirror_stays_deleted_when_late_messages_arrive() {
         let root = std::env::temp_dir().join(format!("peer-sync-deleted-mirror-{}", uuid::Uuid::new_v4()));
         let (a_dir, b_dir) = (root.join("a"), root.join("b"));

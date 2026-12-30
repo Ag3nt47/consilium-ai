@@ -526,7 +526,10 @@ server or agent skill you don't have, look for it yourself (web search, GitHub, 
 winget, MCP registries) without asking; reading, searching and comparing need no approval. Prefer official, \
 maintained, widely used sources; check the publisher, licence, recent releases and install scripts first. \
 Project-local dependencies inside the project (npm install, cargo add, pip into the project's venv) are ordinary \
-work. Installing anything onto the computer itself (global npm/pip/cargo/go/gem installs, brew, winget, scoop, \
+work. For pip, use the selected project folder as the tool's working directory. Create `.venv` in a separate \
+tool call, then run `.venv/bin/python -m pip install ...` on macOS or Linux, or `.venv\\Scripts\\python.exe -m pip install ...` \
+on Windows. The guard verifies the environment before the install tool call, so do not combine setup and pip or prepend a `cd`. \
+Installing anything onto the computer itself (global npm/pip/cargo/go/gem installs, brew, winget, scoop, \
 choco, apt and similar, gh extensions, MCP servers or skills registered with an AI, curl|sh installers) needs one \
 exact request first, in this form: `REQUEST: Install <tool> from <source> to <purpose>? INSTALL_COMMAND_JSON: \
 <JSON string containing the exact command>`. Pin a version when you can and prefer flags that skip install \

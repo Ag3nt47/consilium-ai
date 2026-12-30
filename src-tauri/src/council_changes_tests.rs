@@ -111,7 +111,7 @@ async fn a_command_that_runs_in_the_app_is_looked_at_before_and_after() {
     let shell = if cfg!(windows) { "powershell" } else { "sh" };
     let event = engine.store.append(&conv, "claude", "message", vec![], &format!("Now this.\n```{shell}\necho hello > made.txt\n```")).unwrap();
     let claim = crate::runcmd::take(&engine.store.load(&conv).unwrap(), &event.id, 0).unwrap();
-    crate::run_claimed_block(engine, &conv, 0, claim, &folder.0, false).await.unwrap();
+    crate::run_claimed_block(engine, &conv, 0, claim, &folder.0, false, None).await.unwrap();
     let kept = records(&engine.store.files_dir(&conv));
     assert_eq!(kept.len(), 1);
     assert_eq!((kept[0].1.command.as_str(), kept[0].1.agent.as_str(), kept[0].1.files), ("echo hello > made.txt", "claude", 1));

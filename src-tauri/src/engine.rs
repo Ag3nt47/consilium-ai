@@ -2419,7 +2419,7 @@ impl Engine {
                 && engine.store.load(&conv).is_ok_and(|events| crate::runcmd::recheck_edited_command(&events, &claim.0, index).is_ok())
                 && !crate::runcmd::was_started(&engine.data.join("run-started"), &conv, &claim.0.id, index);
             if eligible {
-                if let Err(why) = crate::run_claimed_block(&engine, &conv, index, claim, &cwd, edited).await {
+                if let Err(why) = crate::run_claimed_block(&engine, &conv, index, claim, &cwd, edited, None).await {
                     let _ = engine.note(&conv, &format!("Cloud-reviewed command did not finish: {why}"));
                 }
             } else {
@@ -4045,6 +4045,13 @@ impl council::Host for RealHost {
         let temporary = folder.as_ref().is_some_and(|(_, automatic)| *automatic);
         let workspace = folder.map(|(path, _)| path.display().to_string());
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
+        let local_process = !agents::is_api(agents::effective_kind(agent));
+        let can_use_grant = !reviewing && !temporary && !self.harness_turn
+            && !crate::night_shift::is_job(&self.data, conv);
+        let project_grant = workspace.as_deref().filter(|_| can_use_grant)
+            .and_then(|path| crate::auto_run::active_project(&self.store, conv, Path::new(path)));
+        let chat_grant = local_process && configured_access != Access::Unrestricted && project_grant.is_some();
+        let configured_access = if chat_grant { Access::Unrestricted } else { configured_access };
         let access = agents::effective_access(
             agent.id,
             if workspace.is_none() { Access::Chat } else if reviewing {
@@ -4283,7 +4290,11 @@ impl council::Host for RealHost {
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
         let saved_grants = settings.saved_grants.clone();
-        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing {
+        let linked_project_auto_run = project_grant.is_some() && crate::peer_sync::is_mirror(conv);
+        if linked_project_auto_run {
+            system.push_str("\n\nAuto-run with Full capacity is on for this project. Eligible new command boxes you write on this computer run here. Commands that need review wait for native approval.");
+        }
+        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing && !chat_grant && !linked_project_auto_run {
             if crate::peer_sync::is_mirror(conv) {
                 system.push_str("\n\nGlobal Always run is on. This linked mirror's command boxes wait for native review on their originating computer. The owner can authorize exact cloud reviews of local AI proposals; wait for the native result. Install and administrator actions require human approval.");
             } else {
@@ -4309,8 +4320,8 @@ checking what it would remove (list the folder first), so everything else still 
         }
         let mut ws_path = workspace.as_ref().map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
-        // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
-        // folder rather than running unrestricted where isolation was asked for.
+        // A chat grant requires its isolated copy when isolation is enabled. Account-wide
+        // Full capacity retains its existing fallback to Edit in the original folder.
         let mut access = access;
         // A night-shift job already has a copy of its own, and its work has to end up in that one.
         if access == Access::Unrestricted && settings.isolate_agents && !crate::night_shift::is_job(&self.data, conv) {
@@ -4322,6 +4333,9 @@ checking what it would remove (list the folder first), so everything else still 
                         ws_path = Some(iso.dir);
                     }
                     Ok(None) => {}
+                    Err(e) if chat_grant => return Box::pin(async move {
+                        Err(format!("Couldn't prepare an isolated copy for this chat's Full capacity: {e}"))
+                    }),
                     Err(e) => {
                         access = Access::Edit;
                         system.push_str(&format!(
@@ -4343,7 +4357,6 @@ checking what it would remove (list the folder first), so everything else still 
         let ui = self.ui.clone();
         let conversation = self.conversation.clone();
         let id = agent.id.to_string();
-        let local_process = !agents::is_api(agents::effective_kind(agent));
         let agent_slot_dir = self.agent_slot_dir.clone();
         let agent_slot_limit = self.agent_slot_limit;
         let started_at = store::now_ms();
@@ -4381,7 +4394,13 @@ checking what it would remove (list the folder first), so everything else still 
         let title = self.store.meta(conv).ok().map(|m| m.title).unwrap_or_default();
         let label = if title.trim().is_empty() { agent.name.to_string() } else { format!("{} in {}", agent.name, title.trim()) };
         let events = Arc::new(events);
-        Box::pin(async move {
+        let grant = project_grant.filter(|_| chat_grant)
+            .map(|project| crate::auto_run::TurnGrant {
+                store: self.store.clone(),
+                conversation: self.conversation.clone(),
+                project,
+            });
+        Box::pin(crate::auto_run::with_turn_grant(grant, async move {
             // Linked computers see this answer in progress until it ends, however it ends.
             let _working = crate::link::working(&label);
             let (workload, task_note) = workload_host.wait_for_work(agent, &events, &cancel).await?;
@@ -4587,8 +4606,7 @@ checking what it would remove (list the folder first), so everything else still 
                             elevated_commands.clone(),
                             chosen_model.as_deref(),
                             local_window,
-                        ))
-                        .await;
+                        )).await;
                         match second {
                             Ok(mut second) => {
                                 second.usage = store::usage_of_both(first.usage, second.usage);
@@ -4878,7 +4896,7 @@ checking what it would remove (list the folder first), so everything else still 
                 check_handoff,
                 maintenance,
             })
-        })
+        }))
     }
 
     fn event(&self, e: &Event) {
@@ -6855,6 +6873,80 @@ mod tests {
         fn event(&self, _e: &Event) {}
         fn turn(&self, _t: TurnState) {}
         fn activity(&self, _activity: &AgentActivity) {}
+    }
+
+    #[test]
+    fn auto_run_revocation_holds_queued_cloud_boxes_even_with_global_always_run() {
+        let dir = std::env::temp_dir().join(format!("auto-run-queued-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let chat = engine.store.create("Queued boxes").unwrap().id;
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
+        let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
+        let check = |mode| crate::check_automatic_box(&engine, &chat, &event, &block, &mode, false);
+
+        crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
+        assert!(check(crate::AutomaticRun::Chat).is_ok());
+        engine.config.set_access("gpt", Access::Unrestricted).unwrap();
+        engine.config.set_auto_run_commands(true).unwrap();
+        crate::auto_run::set(engine.store.dir(), &chat, false).unwrap();
+        assert!(check(crate::AutomaticRun::Chat).is_err());
+        assert!(check(crate::AutomaticRun::Global).is_ok());
+        engine.config.set_auto_run_commands(false).unwrap();
+        assert!(check(crate::AutomaticRun::Global).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn linked_auto_run_requires_the_originating_computers_project_grant() {
+        let dir = std::env::temp_dir().join(format!("linked-auto-run-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let chat = engine.store.create("Linked boxes").unwrap().id;
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
+        let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
+        let check = |event: &Event, block: &crate::runcmd::Block, mode: &crate::AutomaticRun| {
+            crate::check_automatic_box(&engine, &chat, event, block, mode, true)
+        };
+        use crate::AutomaticRun::{Chat, Global, LinkedChat};
+        let project = dir.join("project");
+        std::fs::create_dir(&project).unwrap();
+        engine.store.set_workspace(&chat, project.to_str()).unwrap();
+        let active_grant = |path: &Path| {
+            crate::auto_run::active_project(&engine.store, &chat, &path.canonicalize().unwrap())
+        };
+
+        crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
+        assert!(active_grant(&project).is_none());
+
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        let queued = LinkedChat(active_grant(&project).unwrap());
+        assert!(check(&event, &block, &queued).is_ok());
+        assert!(check(&event, &block, &Chat).is_err());
+        assert!(check(&event, &block, &Global).is_err());
+        let mut imported = event.clone();
+        imported.source_event = Some("ev:other/event".into());
+        assert!(check(&imported, &block, &queued).is_err());
+
+        let mut protected = block.clone();
+        protected.code = "npm install --global tool".into();
+        assert!(check(&event, &protected, &queued).is_err());
+
+        let replacement = dir.join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        engine.store.set_workspace(&chat, replacement.to_str()).unwrap();
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(replacement.canonicalize().unwrap())).unwrap();
+        assert!(check(&event, &block, &queued).is_err(), "a new grant cannot move an already queued box");
+        let new_box = LinkedChat(active_grant(&replacement).unwrap());
+        assert!(check(&event, &block, &new_box).is_ok());
+
+        engine.store.set_workspace(&chat, None).unwrap();
+        assert!(check(&event, &block, &new_box).is_err());
+        engine.store.set_workspace(&chat, project.to_str()).unwrap();
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        assert!(check(&event, &block, &queued).is_err(), "a new grant for the original folder cannot restart the box");
+        assert!(check(&event, &block, &LinkedChat(active_grant(&project).unwrap())).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
