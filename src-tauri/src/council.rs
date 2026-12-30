@@ -335,6 +335,9 @@ struct Shared {
     stop_record_pending: AtomicBool,
     stop_record_retry: tokio::sync::Mutex<()>,
     wake: Notify,
+    /// Held for reading by whoever still has a model to switch off after its last answer. The turn
+    /// ends when nobody holds it.
+    settling: tokio::sync::RwLock<()>,
     #[cfg(test)]
     before_worker_exit: Mutex<Option<WorkerExitGate>>,
 }
@@ -544,6 +547,7 @@ impl Council {
             stop_record_pending: AtomicBool::new(false),
             stop_record_retry: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
+            settling: tokio::sync::RwLock::new(()),
             #[cfg(test)]
             before_worker_exit: Mutex::new(None),
         });
@@ -831,6 +835,7 @@ impl Council {
             }
             n.await;
         }
+        drop(shared.settling.write().await);
         let st = shared.state.lock().unwrap();
         if shared.turn.rounds > 1 && !shared.cancel.is_cancelled() {
             let note = if st.paused {
@@ -1082,7 +1087,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
             s.host.ask(agent, n, rounds, events, mine)
         };
         let (result, needs_project_folder, _workload, _maintenance, check_handoff) = match request.await {
-            Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance, completed.check_handoff),
+            Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance, completed.check_handoff.map(Arc::new)),
             Err(error) => (Err(error), false, None, None, None),
         };
         // A malformed review response must be inert before WAIT/PASS parsing and before the
@@ -1240,7 +1245,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                 // Share one answer, after the board records its decision. The saved
                 // answer stays inert if interrupted before the receipt is written.
                 let checked_note = if checked && !s.cancel.is_cancelled() && !cloud_review && !specialist {
-                    let update = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref());
+                    let update = update_tasks(&s, agent, &public_reply, &ev, &check_handoff).await;
                     let remote = match update.checked_recipient {
                         Some(id) if deferred.contains(&id) => { to.push(id); None }
                         Some(id) if prompt::checked_remote_owner(&public_reply, &id) => Some(id),
@@ -1263,7 +1268,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                         note_as(&s, &id, &note);
                     }
                     if !checked {
-                        let update = s.host.tasks(agent, &public_reply, &ev, check_handoff.as_ref());
+                        let update = update_tasks(&s, agent, &public_reply, &ev, &check_handoff).await;
                         if let Some(note) = update.note {
                             if let Ok(e) = s.store.append_note_about(&s.turn.conversation, CONSILIUM, &note, task_context) {
                                 s.host.event(&e);
@@ -1466,7 +1471,8 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
         if outcome == AnswerOutcome::Finished && !s.host.cloud_review_only()
             && s.host.resolve_agent(&id).is_some_and(|a| !agents::is_local(a))
             && !s.host.cloud_below_threshold(&id, now_ms()) {
-            switch_off_idle_locals(&s, &id);
+            let by = id.clone();
+            aside(&s, move |s| switch_off_idle_locals(s, &by)).await;
         }
         #[cfg(test)]
         {
@@ -1643,6 +1649,26 @@ fn move_dispatches(st: &mut State, s: &Shared, from: &str, to: &str) {
     }
 }
 
+/// Runs a step that waits for a lock, a disk or a process where waiting holds up nobody else. On
+/// the threads that carry the answers it would stop every other conversation as well.
+async fn aside<T: Send + 'static>(s: &Arc<Shared>, step: impl FnOnce(&Shared) -> T + Send + 'static) -> T {
+    let shared = s.clone();
+    match tokio::task::spawn_blocking(move || step(&shared)).await {
+        Ok(done) => done,
+        // A failure in the step is one of this turn, as when it ran here.
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // The app is ending, and this turn with it.
+        Err(_) => std::future::pending().await,
+    }
+}
+
+async fn update_tasks(
+    s: &Arc<Shared>, agent: &'static Agent, reply: &str, event: &Event, check: &Option<Arc<crate::tasks::CheckHandoff>>,
+) -> crate::tasks::TaskUpdate {
+    let (reply, event, check) = (reply.to_string(), event.clone(), check.clone());
+    aside(s, move |s| s.host.tasks(agent, &reply, &event, check.as_deref())).await
+}
+
 fn power_name(s: &Shared, id: &str) -> String {
     s.host.resolve_agent(id).map_or_else(|| id.to_string(), |a| a.name.to_string())
 }
@@ -1713,7 +1739,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: Option<String>, candidates: V
         if stop.is_cancelled() || s.host.local_powered_off(a.id)
             || crate::switched::is_chat_off(s.store.dir(), &s.turn.conversation, a.id) {
             drop(starting);
-            s.host.power_off_local(a.id);
+            aside(&s, |s| s.host.power_off_local(a.id)).await;
             break;
         }
         confirm_rule_books(&s, a);
@@ -1741,7 +1767,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: Option<String>, candidates: V
         };
         if let Some(c) = recovered {
             drop(starting);
-            if s.host.power_off_local(a.id) {
+            if aside(&s, |s| s.host.power_off_local(a.id)).await {
                 note_as(&s, CONSILIUM, &format!("{} can answer again, so Consilium switched {} back off.", c.name, a.name));
             }
             if direct {
@@ -1756,6 +1782,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: Option<String>, candidates: V
                 |failed| format!("{} is on and is taking {}'s turn.", a.name, power_name(&s, failed)),
             );
             note_as(&s, CONSILIUM, &note);
+            let _settling = s.settling.read().await;
             worker(s.clone(), a.id.to_string(), None).await;
             drop(starting);
             let cloud_back = {
@@ -1763,7 +1790,7 @@ async fn power_on_stand_in(s: Arc<Shared>, failed: Option<String>, candidates: V
                 let now = now_ms();
                 s.turn.members.iter().filter_map(|m| s.host.resolve_agent(m)).any(|c| cloud_ready(&s, &st.policy_blocked, c, now))
             };
-            if cloud_back && s.host.power_off_local(a.id) {
+            if cloud_back && aside(&s, |s| s.host.power_off_local(a.id)).await {
                 note_as(&s, CONSILIUM, &format!("A cloud AI can answer again, so Consilium switched {} back off.", a.name));
             }
             return;
@@ -2293,6 +2320,63 @@ mod tests {
         let next = crate::task_reservations::reserve(&host.dir, |_| Ok(vec![host.claim()]))
             .unwrap().expect("processed reply released its lease");
         drop(next);
+        std::fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    /// Updating the board and switching a model off wait for locks and processes. One thread carries
+    /// every answer here, so a step that waited on it would find that nothing else moves meanwhile.
+    #[tokio::test]
+    async fn waiting_for_the_board_or_a_model_holds_up_no_other_answer() {
+        struct Waits {
+            inner: Fake,
+            beats: Arc<std::sync::atomic::AtomicUsize>,
+            moved: Mutex<Vec<(&'static str, bool)>>,
+        }
+        impl Waits {
+            fn wait(&self, what: &'static str) {
+                let before = self.beats.load(std::sync::atomic::Ordering::SeqCst);
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                let moved = loop {
+                    if self.beats.load(std::sync::atomic::Ordering::SeqCst) > before + 2 { break true; }
+                    if std::time::Instant::now() > until { break false; }
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                self.moved.lock().unwrap().push((what, moved));
+            }
+        }
+        impl Host for Waits {
+            fn ask(&self, agent: &'static Agent, n: u32, rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> Reply {
+                self.inner.ask(agent, n, rounds, events, cancel)
+            }
+            fn event(&self, _: &Event) {}
+            fn thinking(&self, _: Vec<String>, _: u32) {}
+            fn installed(&self, _: &'static Agent) -> bool { true }
+            fn remember(&self, _: &'static Agent, _: &str) -> Option<String> { None }
+            fn auto_power(&self) -> &crate::auto_power::Registry { self.inner.auto_power() }
+            fn tasks(&self, _: &'static Agent, _: &str, _: &Event, _: Option<&crate::tasks::CheckHandoff>) -> crate::tasks::TaskUpdate {
+                self.wait("board");
+                crate::tasks::TaskUpdate::default()
+            }
+            fn power_off_local(&self, id: &str) -> bool {
+                self.wait("model");
+                self.inner.auto_power.release_if_idle(id)
+            }
+        }
+        let (store, conversation) = setup();
+        let beats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let beating = beats.clone();
+        let heart = tokio::spawn(async move {
+            loop {
+                beating.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let host = Arc::new(Waits { inner: fake(|_, _, _| Ok("Done.".into())), beats, moved: Mutex::default() });
+        host.inner.auto_power.claim("qwen");
+        let turn = Turn { conversation, targets: ids(&["gpt"]), rounds: 1, members: ids(&["gpt"]) };
+        tokio::time::timeout(HANG_LIMIT, run(turn, store.clone(), Arc::new(Bench::new()), host.clone(), CancellationToken::new())).await.unwrap();
+        heart.abort();
+        assert_eq!(*host.moved.lock().unwrap(), [("board", true), ("model", true)]);
         std::fs::remove_dir_all(store.dir()).unwrap();
     }
 
