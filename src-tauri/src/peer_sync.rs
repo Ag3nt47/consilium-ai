@@ -451,6 +451,14 @@ struct OwnerApprovalSnapshot {
     reviews: Vec<RemoteReviewItem>,
 }
 
+impl OwnerApprovalSnapshot {
+    /// Auto-run covers ordinary requests independently of task rounds. Recheck the review
+    /// setting on every poll because toggling Auto-continue leaves the journal unchanged.
+    fn scheduled(&self, auto_continue: bool) -> (&[crate::autocontinue::RemoteApprovalRequest], Option<&[RemoteReviewItem]>) {
+        (&self.requests, auto_continue.then_some(self.reviews.as_slice()))
+    }
+}
+
 #[derive(Clone)]
 struct RemoteReviewItem {
     item: crate::cloud_review::Item,
@@ -4389,7 +4397,8 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                     // Only the owner of an Auto-run conversation can offer a peer's exact
                     // pending requests for approval. Retry while connected, without changing
                     // the peer's saved setting or treating an intent as a decision receipt.
-                    if engine.config.get().auto_continue && !connected.is_empty() {
+                    if !connected.is_empty() {
+                        let auto_continue = engine.config.get().auto_continue;
                         let mut active = HashSet::new();
                         let mut pending_retries = HashSet::new();
                         for meta in engine.store.list().into_iter().filter(|meta| {
@@ -4410,17 +4419,18 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                                 });
                             }
                             if let Some(saved) = owner_approvals.get(&meta.id).filter(|saved| s.store.log_len(&meta.id) == saved.log_len) {
+                                let (requests, reviews) = saved.scheduled(auto_continue);
                                 for node in &connected {
                                     let key = (meta.id.clone(), node.clone());
                                     let cursor = review_positions.get(&key).copied().unwrap_or(0);
-                                    if let Some(payload) = s.owner_review_packet(&meta.id, node, &saved.reviews, now, cursor) {
+                                    if let Some(payload) = reviews.and_then(|items| s.owner_review_packet(&meta.id, node, items, now, cursor)) {
                                         if let Some(pairing) = link.pairing_binding(node) {
                                             if link.send_bound_chat(node, &pairing, payload, true).is_ok() {
                                                 review_positions.insert(key, cursor.wrapping_add(1));
                                             }
                                         }
                                     }
-                                    if let Some(payload) = s.owner_approval_packet(&meta.id, node, &saved.requests, now) {
+                                    if let Some(payload) = s.owner_approval_packet(&meta.id, node, requests, now) {
                                         let Some(references) = payload.get("text").and_then(Value::as_str).map(str::to_owned) else { continue };
                                         let key = (meta.id.clone(), node.clone());
                                         pending_retries.insert(key.clone());
@@ -4436,7 +4446,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         }
                         owner_approvals.retain(|conversation, _| active.contains(conversation));
                         approval_retries.retain(|key, _| pending_retries.contains(key));
-                        review_positions.retain(|(conversation, node), _| active.contains(conversation) && connected.contains(node));
+                        review_positions.retain(|(conversation, node), _| auto_continue && active.contains(conversation) && connected.contains(node));
                     } else { owner_approvals.clear(); approval_retries.clear(); review_positions.clear(); }
                     let _ = s.poll_board_sync(link);
                     let models = crate::customai::local_model_capabilities();
@@ -7250,7 +7260,8 @@ mod tests {
         let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
         let request = origin.store.append(&mirror, "peeronlyqwen", "message", vec![], "REQUEST: Review the exact patch?").unwrap();
         let command = origin.store.append(&mirror, "peeronlyqwen", "message", vec![], &format!("```{shell}\ngit status\n```" )).unwrap();
-        let cloud = origin.store.append(&mirror, "gpt", "message", vec![], "REQUEST: Cloud request?").unwrap();
+        let cloud = origin.store.append(&mirror, "gpt", "message", vec![],
+            "REQUEST: [HUMAN_ONLY] Publish?\nREQUEST: Cloud request?\nREQUEST: Install? INSTALL_COMMAND_JSON: \"x\"\nREQUEST: Elevate? ELEVATED_COMMAND_JSON: \"x\"").unwrap();
         for event in [&request, &command, &cloud] {
             let contribution = serde_json::json!({"owner":"node-owner", "conversation":conv, "title":"Local review",
                 "id":event.id, "sender":event.sender, "kind":"message", "text":event.text});
@@ -7259,15 +7270,28 @@ mod tests {
         let now = crate::store::now_ms() + crate::autocontinue::AUTO_RUN_DELAY_SECS * 1000;
         let events = owner.store.load(&conv).unwrap();
         let requests = crate::autocontinue::remote_approval_candidates(&events, now);
-        let candidates = remote_review_candidates(&events, &requests, now);
-        assert!(owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).is_none());
+        let saved = OwnerApprovalSnapshot {
+            log_len: owner.store.log_len(&conv), updated: now, retracted: owner.store.retracted(&conv),
+            reviews: remote_review_candidates(&events, &requests, now), requests,
+        };
+        let (requests, paused_reviews) = saved.scheduled(false);
+        assert!(paused_reviews.is_none(), "Auto-continue off must withhold local-model reviews");
+        assert!(owner.owner_approval_packet(&conv, "node-source", requests, now).is_none());
+        assert!(owner.owner_review_packet(&conv, "node-source", saved.scheduled(true).1.unwrap(), now, 0).is_none());
         crate::auto_run::set(owner.store.dir(), &conv, true).unwrap();
-        assert!(owner.owner_review_packet(&conv, "unrelated", &candidates, now, 0).is_none());
-        let proposed_request = owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).unwrap();
-        let proposed_command = owner.owner_review_packet(&conv, "node-source", &candidates, now, 1).unwrap();
-        let cloud_approval = owner.owner_approval_packet(&conv, "node-source", &requests, now).unwrap();
+        crate::held::hold(owner.store.dir(), &conv, false).unwrap();
+        assert!(owner.owner_approval_packet(&conv, "node-source", requests, now).is_none());
+        crate::held::let_go(owner.store.dir(), &conv).unwrap();
+        let cloud_approval = owner.owner_approval_packet(&conv, "node-source", requests, now).unwrap();
         let cloud_refs: Vec<(String, usize)> = serde_json::from_str(cloud_approval["text"].as_str().unwrap()).unwrap();
-        assert_eq!(cloud_refs, vec![(format!("ev:node-source/{}", cloud.id), 0)]);
+        assert_eq!(cloud_refs, vec![(format!("ev:node-source/{}", cloud.id), 1)]);
+        // Re-enable automatic task rounds without changing the conversation snapshot.
+        let (requests, reviews) = saved.scheduled(true);
+        let candidates = reviews.unwrap();
+        assert_eq!(owner.owner_approval_packet(&conv, "node-source", requests, now).unwrap()["text"], cloud_approval["text"]);
+        assert!(owner.owner_review_packet(&conv, "unrelated", candidates, now, 0).is_none());
+        let proposed_request = owner.owner_review_packet(&conv, "node-source", candidates, now, 0).unwrap();
+        let proposed_command = owner.owner_review_packet(&conv, "node-source", candidates, now, 1).unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         assert!(origin.owner_review.set(Box::new(move |conversation, item| seen.lock().unwrap().push((conversation.to_owned(), item.clone())))).is_ok());
@@ -7320,7 +7344,7 @@ mod tests {
             command_permit.expires_ms);
         assert!(!crate::runcmd::handled(&origin.store.load(&mirror).unwrap(), &command.id, 0));
         crate::auto_run::set(owner.store.dir(), &conv, false).unwrap();
-        assert!(owner.owner_review_packet(&conv, "node-source", &candidates, now, 0).is_none());
+        assert!(owner.owner_review_packet(&conv, "node-source", candidates, now, 0).is_none());
         let revoke = owner.owner_review_revoke_packet(&conv, "node-source", now + 1).unwrap();
         let revoke_packet = packet("node-owner", "revoke", revoke.clone());
         assert!(is_pair_bound_control(&revoke_packet));

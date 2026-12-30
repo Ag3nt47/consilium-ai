@@ -172,6 +172,27 @@ test("replacing one pending request with another changes the Auto-run wake key",
   assert.notEqual(second, first, "request B must trigger a fresh effect after request A resolves");
 });
 
+test("with Auto-continue off the owner still shows and rechecks its ordinary cloud requests", () => {
+  const events = [
+    reply("cloud", 1, 'REQUEST: Continue?\nREQUEST: [HUMAN_ONLY] Publish?\nREQUEST: Install? INSTALL_COMMAND_JSON: "x"\nREQUEST: Elevate? ELEVATED_COMMAND_JSON: "x"'),
+    { ...reply("local", 2, "REQUEST: Review this?"), sender: "qwen" },
+    { ...reply("remote", 3, "REQUEST: Continue there?"), via: "peer" },
+  ];
+  const unanswered = pendingRequests(events, answeredRequests(events), 0);
+  const members = [{ id: "claude" }, { id: "qwen", local_model: true }];
+  const state = app.slice(app.indexOf("const autoReviews ="), app.indexOf("const autoApprovalKeys ="));
+  const check = (meta, auto_continue, chatAutoRun = true) => runInNewContext(
+    `${state}\n[autoApproves, autoReviews, autoApprovalWakeKey]`,
+    { meta, council: { auto_continue }, chatAutoRun, events, unanswered, offHere: [], members,
+      localAutoApprovalSignature, useMemo: (read) => read() },
+  );
+  assert.deepEqual(Array.from(check({}, false)), [true, false, "cloud:0"]);
+  assert.deepEqual(Array.from(check({}, false, false)), [false, false, ""]);
+  assert.deepEqual(Array.from(check(undefined, false)), [false, false, ""]);
+  assert.deepEqual(Array.from(check({ mirrored_at: 0 }, false)), [false, false, ""]);
+  assert.deepEqual(Array.from(check({ mirrored_at: 1 }, true)), [true, true, "cloud:0\nlocal:0"]);
+});
+
 test("the Auto-run wake key ignores human, mirrored, switched-off and human-only requests", () => {
   const ordinary = reply("ordinary", 2, "REQUEST: approve A?");
   const mirrored = { ...reply("mirrored", 3, "REQUEST: approve B?"), via: "peer" };
