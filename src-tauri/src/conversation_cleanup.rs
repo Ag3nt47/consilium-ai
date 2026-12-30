@@ -668,6 +668,7 @@ impl CleanupOperation {
             return Ok(deleted);
         }
         let deleted = store.delete_many(&self.ids)?;
+        if let Some(data) = store.dir().parent() { self.ids.iter().for_each(|id| crate::oscillation::forget(data, id)); }
         // Commit separately so a failed receipt write never overwrites the immutable IDs.
         store::write_atomic(&self.snapshot.with_extension("done"), COMPLETED)
             .map_err(|error| format!("Could not save the conversation cleanup receipt: {error}"))?;

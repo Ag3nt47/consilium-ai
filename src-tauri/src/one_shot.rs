@@ -149,13 +149,15 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn read(mut pipe: impl AsyncRead + Unpin + Send + 'static, keep: Keep, too_much: Arc<Notify>) -> Self {
+    fn read(mut pipe: impl AsyncRead + Unpin + Send + 'static, keep: Keep, too_much: Arc<Notify>, from: crate::live_runs::From) -> Self {
         let kept = Arc::new(Mutex::new(Some(Kept::new(keep))));
         let shared = kept.clone();
         let stops = matches!(keep, Keep::Whole(_));
+        let live = crate::live_runs::current_box();
         let reader = tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
             while let Ok(read @ 1..) = pipe.read(&mut chunk).await {
+                if let Some(live) = &live { live.output(from, &chunk[..read]); }
                 let fits = shared.lock().unwrap().as_mut().is_none_or(|kept| kept.add(&chunk[..read]));
                 if stops && !fits {
                     too_much.notify_one();
@@ -197,6 +199,7 @@ pub(crate) async fn run_with_permit<P>(
         cmd.spawn()?
     };
     let pid = child.id();
+    if let Some(live) = crate::live_runs::current_box() { live.started(pid); }
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         // Beside the rest: a program that never reads must not hold up its own time limit.
         tokio::spawn(async move {
@@ -205,8 +208,8 @@ pub(crate) async fn run_with_permit<P>(
         });
     }
     let too_much = Arc::new(Notify::new());
-    let mut stdout = Pipe::read(child.stdout.take().expect("stdout is piped"), limits.keep, too_much.clone());
-    let mut stderr = Pipe::read(child.stderr.take().expect("stderr is piped"), limits.keep, too_much.clone());
+    let mut stdout = Pipe::read(child.stdout.take().expect("stdout is piped"), limits.keep, too_much.clone(), crate::live_runs::From::Out);
+    let mut stderr = Pipe::read(child.stderr.take().expect("stderr is piped"), limits.keep, too_much.clone(), crate::live_runs::From::Err);
     let stopped = async {
         match limits.stop {
             Some(stop) => stop.cancelled().await,

@@ -1,0 +1,5 @@
+.isolation-settings { display: grid; gap: var(--k-3); }
+.isolation-settings label.isolation-field { display: grid; gap: var(--k-1); max-width: 30rem; }
+.isolation-patch { max-height: 40vh; overflow: auto; margin: 0; padding: var(--k-3); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); background: var(--k-well); font: var(--k-type-2)/1.5 var(--mono, monospace); white-space: pre; }
+.isolation-settings select { min-height: 32px; padding: 0 var(--k-2); border: 1px solid var(--k-edge); border-radius: var(--k-corner-small); background: var(--k-well); color: var(--text); font: inherit; }
+.isolation-settings select option { background: var(--k-surface); }

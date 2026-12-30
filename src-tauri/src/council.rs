@@ -813,6 +813,16 @@ impl Council {
         true
     }
 
+    /// The person restarts `id`: what `stop_agent` did for the rest of this turn is undone. The AI
+    /// is asked again by the message that follows. False while its stopped answer is still being
+    /// put away: a message that joins the turn at that moment would not reach it.
+    pub fn take_back(&self, id: &str) -> bool {
+        let mut st = self.shared.state.lock().unwrap();
+        if st.live.contains(id) { return false; }
+        if st.stopped.remove(id) { st.own_cancel.remove(id); }
+        true
+    }
+
     /// Runs the turn to its end.
     pub async fn run(&self) {
         let shared = self.shared.clone();
@@ -1098,7 +1108,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         } else {
             s.host.ask(agent, n, rounds, events, mine)
         };
-        let (result, needs_project_folder, _workload, _maintenance, check_handoff) = match request.await {
+        let (result, needs_project_folder, _workload, _maintenance, check_handoff) = match crate::live_runs::turn(s.store.dir(), &s.turn.conversation, &id, request).await {
             Ok(completed) => (completed.reply, completed.needs_project_folder, completed.workload, completed.maintenance, completed.check_handoff.map(Arc::new)),
             Err(error) => (Err(error), false, None, None, None),
         };

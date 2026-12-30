@@ -654,7 +654,7 @@ fn auto_runnable_with_local_git_review(block: &Block, hold_local_git: bool) -> b
 
 /// Whether a script asks for administrator rights or installs software. Those need the person's
 /// approval of the exact command, so neither auto-run nor a linked computer's box may start one.
-fn needs_exact_approval(code: &str) -> bool {
+pub(crate) fn needs_exact_approval(code: &str) -> bool {
     // A command split over lines (`npm \` then `install -g x`) is read as the one command it is.
     let code = strip_prompts(code).replace("\r\n", "\n").replace("\\\n", " ").replace("`\n", " ");
     let lower = code.to_ascii_lowercase();
@@ -804,12 +804,17 @@ async fn run_script(
         cmd.env(name, value);
     }
     let started = Instant::now();
-    let result = one_shot::run(cmd, None, one_shot::Limits { time: limit, keep: one_shot::Keep::Ends(OUTPUT_KEPT), stop }).await;
+    let live = crate::live_runs::current_box();
+    if let Some(live) = &live { live.command(&block.code); }
+    let stop = stop.or(live.as_ref().map(|live| &live.stop));
+    let result = one_shot::run(crate::isolation::dress(cmd, &file), None, one_shot::Limits { time: limit, keep: one_shot::Keep::Ends(OUTPUT_KEPT), stop }).await;
     let _ = std::fs::remove_file(&file);
     let elapsed = started.elapsed();
     let finished = result.map_err(|e| format!("couldn't start {}: {e}", plan.program))?;
     let (code, timed_out) = match finished.end {
         End::Exited(status) => (status.code(), false),
+        // The person ended a box: the AI is told, with what it printed until then.
+        End::Stopped if live.is_some() => (None, false),
         End::Stopped => return Err("stopped".into()),
         End::OutOfTime | End::TooMuch => (None, true),
     };
@@ -827,6 +832,7 @@ async fn run_script(
         // Said at the end too: what is shown of a long output is its start and its end.
         text.push_str(&format!("\n{CUT_OUTPUT}; {left_out} bytes between them were not kept]"));
     }
+    if finished.end == End::Stopped { text.push_str("\n[The person stopped this command before it ended.]"); }
     Ok(Outcome { code, output: clip(&text), elapsed, timed_out })
 }
 

@@ -2389,6 +2389,8 @@ impl Engine {
         if decision.invite.workspace.is_none() || decision.invite.workspace.as_deref() != cwd.to_str() {
             return hold("A project folder is required and must remain the same throughout cloud command review.");
         }
+        // Another AI's approval is not the person's click.
+        if let Err(why) = crate::command_guard::hold(self, conv, item.index, &claim.0, &claim.1, &cwd) { return hold(&why); }
         let note = outcome_note(&decision, action, false, &decision.response.reason);
         if !self.commit_cloud_review(conv, through, &note, Some(reviewer), None, item, Some(item))? {
             self.schedule_auto_run_recheck(conv);
@@ -3415,6 +3417,44 @@ don't repeat changes that are already made.",
     pub fn stop_agents(&self, agents: &[String]) -> usize {
         let councils: Vec<_> = self.running.lock().unwrap().values().map(|running| running.council.clone()).collect();
         councils.iter().map(|council| agents.iter().filter(|agent| council.stop_agent(agent)).count()).sum()
+    }
+
+    /// Ends one AI's answer in progress in one conversation.
+    pub fn stop_agent_in(&self, conversation: &str, agent: &str) -> bool {
+        let council = self.running.lock().unwrap().get(conversation).map(|running| running.council.clone());
+        council.is_some_and(|council| council.stop_agent(agent))
+    }
+
+    /// Asks `agents` again after the person ended their answers: in the turn that still runs, or in
+    /// a new one as soon as that has ended.
+    pub(crate) async fn ask_again(self: &Arc<Self>, conversation: &str, agents: &[String], text: &str) -> Result<Event, String> {
+        let live = self.running.lock().unwrap().get(conversation).map(|running| (running.council.clone(), running.turn.clone()));
+        if let Some((council, _)) = &live {
+            // The program is gone before the council has filed what became of it.
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !agents.iter().all(|agent| council.take_back(agent)) {
+                if std::time::Instant::now() >= until { return Err("The answer before has not ended, so nobody was asked again.".into()); }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let e = self.store.append(conversation, council::CONSILIUM, "system", agents.to_vec(), text)?;
+        self.ui.event(&e);
+        if let Some((council, turn)) = live {
+            if matches!(self.join_turn(&council, conversation, &turn, &e, agents), JoinResult::Joined) { return Ok(e); }
+        }
+        for _ in 0..200 {
+            {
+                let mut running = self.running.lock().unwrap();
+                if !running.contains_key(conversation) {
+                    if let Some(lock) = self.store.try_turn_lock(conversation) {
+                        self.begin(&mut running, Pending::for_event(conversation, agents.to_vec(), 1, &e), Arc::new(lock), e.seq)?;
+                        return Ok(e);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err("The turn before has not ended, so nobody was asked again.".into())
     }
 
     /// A note from Consilium itself, which the human and the AIs see.

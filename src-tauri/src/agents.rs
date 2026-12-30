@@ -1570,7 +1570,7 @@ async fn run_at_with_usage(
     crate::provider_session::apply(kind, &mut plan);
     // Antigravity in a real project folder: the next process starts as soon as this one is done
     // (see `take_spare`). Not for Chat, whose folder is this run's own temporary one.
-    let warm_args = (kind == Kind::Antigravity && access != Access::Chat).then(|| plan.args.clone());
+    let warm_args = (kind == Kind::Antigravity && access != Access::Chat && !crate::isolation::turns_on()).then(|| plan.args.clone());
     let result = async {
         if kind == Kind::ClaudeCode {
             let mut options = std::fs::OpenOptions::new();
@@ -1684,17 +1684,22 @@ async fn execute(
     if kind == Kind::ClaudeCode && plan.input.is_empty() {
         return Err(format!("{} received an empty prompt", tool_name(kind)));
     }
-    let spare = if kind == Kind::Antigravity { take_spare(path, dir, &plan.args) } else { None };
+    let spare = if kind == Kind::Antigravity && !crate::isolation::turns_on() { take_spare(path, dir, &plan.args) } else { None };
+    let mut guard = crate::command_guard::Armed::new(kind, access, path, dir, reply_file);
     let mut child = match spare {
         Some(c) => c,
         None => {
             let mut cmd = command(path);
             cmd.current_dir(dir).stdin(Stdio::piped()).args(&plan.args);
+            if let Some(guard) = &guard { guard.arm(&mut cmd); }
+            let mut cmd = crate::isolation::around_turn(cmd, access, dir).await?;
             cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", path.display()))?
         }
     };
     let pid = child.id();
     let _registered = crate::reaper::Registered::new(pid);
+    let live = crate::live_runs::current();
+    if let Some(live) = &live { live.started(pid); }
     let mut watchdog = RunDeadline::new(std::time::Instant::now(), timeout);
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
@@ -1770,6 +1775,7 @@ async fn execute(
         if access == Access::Read && kind == Kind::Antigravity && streamed_command(kind, line).is_some() {
             return Err("Consilium stopped a command because Antigravity has read-only access.".into());
         }
+        if let Some(live) = &live { live.provider_line(kind, line, streamed_command(kind, line).as_deref()); }
         if matches!(access, Access::Own | Access::Unrestricted) {
             if let Some(raw_command) = streamed_command(kind, line) {
                 let normalized = normalize_codex_command(kind, &raw_command);
@@ -1825,7 +1831,8 @@ async fn execute(
                         ));
                     }
                 }
-                if let Some(part) = destructive_part(command) {
+                let part = match guard.as_mut() { Some(guard) => guard.watch(command), None => destructive_part(command) };
+                if let Some(part) = part {
                     return Err(format!(
                         "safety stop: blocked a high-risk command from {}: {}\nTriggered by: {}\nREQUEST: Review the command and run it yourself only if its destructive effect is intended.",
                         tool_name(kind),
@@ -1982,6 +1989,8 @@ async fn execute(
     }
     drop(chunk_rx);
     let stdout = String::from_utf8_lossy(&out_kept.take()).to_string();
+    // A command Consilium itself refused before it ran is no reason to throw the answer away.
+    let stdout = guard.as_ref().map_or_else(|| stdout.clone(), |guard| guard.without_own_refusals(&stdout));
     let stderr = String::from_utf8_lossy(&err_kept.take()).to_string();
 
     let succeeded = status.as_ref().is_some_and(std::process::ExitStatus::success);
@@ -3116,7 +3125,7 @@ fn destructive_command(command: &str) -> bool {
 
 /// The first shell segment that trips the brake, so the stop message can name it even when the
 /// full command is longer than the activity-detail limit.
-fn destructive_part(command: &str) -> Option<String> {
+pub(crate) fn destructive_part(command: &str) -> Option<String> {
     shell_segments(&without_inert_heredocs(command))
         .into_iter()
         .find(|segment| destructive_segment(segment.clone()))

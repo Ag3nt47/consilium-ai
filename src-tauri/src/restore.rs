@@ -109,6 +109,10 @@ impl Index {
         let theirs = folder.join("index");
         if theirs.exists() {
             std::fs::copy(&theirs, &ours).map_err(|e| format!("couldn't prepare a restore point: {e}"))?;
+            // Git reads a file again when it is as new as the index. A copy made now would look newer
+            // than a change of a moment ago, and that change would be missed.
+            let time = std::fs::metadata(&theirs).and_then(|about| about.modified());
+            time.and_then(|time| std::fs::File::options().write(true).open(&ours)?.set_modified(time)).map_err(|e| format!("couldn't prepare a restore point: {e}"))?;
         }
         Ok(Self(ours))
     }
@@ -206,7 +210,7 @@ pub(crate) fn fits(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn take_one(repo: &Path, name: &str) -> Result<Point, String> {
+pub(crate) fn take_one(repo: &Path, name: &str) -> Result<Point, String> {
     fits(repo)?;
     let (index, tree) = written(repo)?;
     let endings = endings(repo, &index.0)?;

@@ -1,0 +1,134 @@
+use super::*;
+use crate::test_support::{temp, temp_engine};
+
+fn on(data: &Path) {
+    crate::features::set(data, SWITCH, true).unwrap();
+}
+
+fn spec(data: &Path, project: &Path) -> Spec {
+    Spec { data: data.into(), project: project.into(), conversation: "c1".into(), agent: "claude".into(), program: "claude-code".into(), copy: "1".into(), said: data.join("said-now") }
+}
+
+fn question(command: &str, cwd: &Path) -> String {
+    serde_json::json!({ "tool_name": "Bash", "cwd": cwd, "tool_input": { "command": command } }).to_string()
+}
+
+#[test]
+fn the_hook_refuses_before_the_command_and_says_why() {
+    let folder = temp("guard");
+    let (data, project) = (folder.0.join("data"), folder.0.join("app"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    on(&data);
+    let spec = spec(&data, &project);
+    assert_eq!(answer(&spec, &question("npm test", &project)), Ok(()));
+    assert!(asked(&data, "claude-code").is_some(), "the program is proven to ask");
+    let why = answer(&spec, &question("rm -rf ~", &project)).unwrap_err();
+    assert!(why.contains("your home folder") && why.contains("Nothing was run"), "{why}");
+    let kept = refusals(&data);
+    assert_eq!((kept.len(), kept[0].at.as_str(), kept[0].part.as_str()), (1, "hook", "rm -rf ~"));
+    // Whatever it cannot read is refused, never let through.
+    for broken in ["", "{}", "not json", r#"{"tool_input":{}}"#] {
+        assert!(answer(&spec, broken).is_err(), "{broken:?}");
+    }
+    crate::features::set(&data, SWITCH, false).unwrap();
+    assert_eq!(answer(&spec, &question("rm -rf ~", &project)), Ok(()), "off means as before");
+}
+
+#[test]
+fn a_refused_command_is_kept_without_its_secrets() {
+    let folder = temp("guard-secret");
+    on(&folder.0);
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let _ = answer(&spec(&folder.0, &folder.0), &question(&format!("GH_TOKEN={token} gh repo delete me/app --yes"), &folder.0));
+    let text = std::fs::read_to_string(log(&folder.0)).unwrap();
+    assert!(text.contains("gh repo delete") && !text.contains(&token), "{text}");
+}
+
+fn armed(data: &Path, work: &Path, proven: bool) -> Armed {
+    let mut spec = spec(data, work);
+    spec.said = work.join("judged.jsonl");
+    Armed { kind: Kind::ClaudeCode, spec, file: work.join("judge.json"), exe: Some("/opt/it's/consilium".into()), proven }
+}
+
+/// The stream shows a command at the moment the program asks about it. When the hook refused it the
+/// turn goes on; without the hook's word the turn ends, as it always did.
+#[test]
+fn the_stream_brake_stands_behind_the_hook() {
+    let folder = temp("guard-stream");
+    on(&folder.0);
+    let mut unproven = armed(&folder.0, &folder.0, false);
+    assert_eq!(unproven.watch("npm test"), None);
+    assert_eq!(unproven.watch("rm -rf ~"), Some("rm -rf ~".into()));
+    let mut silent = armed(&folder.0, &folder.0, true);
+    assert_eq!(silent.watch("rm -rf ~/Documents"), Some("rm -rf ~/Documents".into()), "a proven hook that says nothing this time is not trusted");
+    let _ = answer(&silent.spec.clone(), &question("rm -rf ~/Desktop", &folder.0));
+    assert_eq!(silent.watch("rm -rf ~/Desktop"), None);
+    // The hook knows the folder a command runs in, the stream does not.
+    let elsewhere = folder.0.join("scratch/deep");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let here = "find . -type f -exec rm {} +";
+    assert_eq!(silent.watch(here), Some(here.into()), "in the project folder it would delete everything");
+    assert_eq!(answer(&silent.spec.clone(), &question(here, &elsewhere)), Ok(()));
+    assert_eq!(silent.watch(here), None);
+    assert!(silent.refused().iter().all(|line| line["why"].is_string()), "what may run is not among the refusals");
+    // One answer in this run is proof enough that the program asks.
+    let mut new = armed(&folder.0, &folder.0, false);
+    assert_eq!(new.watch("rm -rf ~/Desktop"), None);
+}
+
+/// Claude Code reports a refused command as a denied tool, for which an answer is thrown away.
+#[test]
+fn an_answer_after_a_refusal_is_kept_and_other_denials_still_count() {
+    let folder = temp("guard-denials");
+    on(&folder.0);
+    let guard = armed(&folder.0, &folder.0, true);
+    let _ = answer(&guard.spec, &question("rm -rf ~", &folder.0));
+    let result = |command: &str| serde_json::json!({ "type": "result", "result": "Done another way.", "permission_denials": [{ "tool_name": "Bash", "tool_input": { "command": command } }] }).to_string();
+    let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap()["permission_denials"].as_array().unwrap().len();
+    assert_eq!(read(guard.without_own_refusals(&result("rm -rf ~"))), 0);
+    assert_eq!(read(guard.without_own_refusals(&result("something else"))), 1);
+}
+
+/// The fingerprint is Codex's own (0.180): another text or another order of it is not trusted, and
+/// the hook would silently not run.
+#[test]
+fn the_programs_are_given_the_hook_in_their_own_form() {
+    let command = "/bin/x --judge-command || exit 2";
+    let codex = codex_setting(command);
+    assert!(codex.contains("trusted_hash=\"sha256:2cad8730e732b12c3467f6d040d31a8c4fe78e89727f8b05215bce893713028c\""), "{codex}");
+    let mut cmd = tokio::process::Command::new("claude");
+    let folder = temp("guard-arm");
+    armed(&folder.0, &folder.0, false).arm(&mut cmd);
+    let args: Vec<String> = cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    assert_eq!(args[0], "--settings");
+    let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+    let hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+    assert!(hook.ends_with(&format!("{WORKER_ARG} || exit 2")), "{hook}");
+    if !windows() { assert_eq!(hook, r"'/opt/it'\''s/consilium' --judge-command || exit 2"); }
+    assert!(folder.0.join("judge.json").is_file());
+    assert_eq!(cmd.as_std().get_envs().find(|(name, _)| *name == SPEC).unwrap().1.unwrap(), folder.0.join("judge.json"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_box_that_would_destroy_waits_for_a_click_and_the_chat_is_told_once() {
+    let bench = temp_engine("");
+    let engine = &bench.engine;
+    let project = temp("guard-box");
+    let conversation = engine.store.create("Boxes").unwrap().id;
+    let lang = if windows() { "powershell" } else { "bash" };
+    let text = format!("```{lang}\nrm -r ~\n```\n```{lang}\necho hello\n```");
+    let event = engine.store.append(&conversation, "claude", "message", vec![], &text).unwrap();
+    let blocks = runcmd::fenced_blocks(&text);
+    let held = || hold(engine, &conversation, 0, &event, &blocks[0], &project.0);
+    assert_eq!(held(), Ok(()), "off means as before");
+    assert_eq!(warning(engine, &conversation, &event.id, 0, &project.0), None);
+    on(&engine.data);
+    assert!(held().is_err() && held().is_err());
+    assert_eq!(hold(engine, &conversation, 1, &event, &blocks[1], &project.0), Ok(()));
+    let notes: Vec<String> = bench.texts(&conversation).into_iter().filter(|text| text.contains("left command box 1")).collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let page = warning(engine, &conversation, &event.id, 0, &project.0).unwrap();
+    assert!(page.contains("rm -r ~") && page.contains("your home folder"), "{page}");
+    assert_eq!(warning(engine, &conversation, &event.id, 1, &project.0), None);
+}

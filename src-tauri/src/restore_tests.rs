@@ -158,3 +158,17 @@ fn line_endings_come_back_as_they_were_where_git_converts_them() {
     assert_eq!((raw("old.txt"), raw("windows.txt")), ("old\n".into(), "one\r\ntwo\r\n".into()));
     assert_eq!((raw("src/app.txt"), raw("notes/new file.txt")), ("one\ntwo, not saved to Git\n".into(), "never added\n".into()));
 }
+
+/// An edit in the same moment as the last `git add`, of the same length: only the times tell it.
+#[test]
+fn an_edit_made_right_after_staging_is_not_missed() {
+    let folder = project();
+    let file = folder.0.join("old.txt");
+    for round in 0..40 {
+        write(&file, &format!("a{round:02}"));
+        git(&folder.0, &["add", "old.txt"]).unwrap();
+        write(&file, &format!("b{round:02}"));
+        let points = take(&folder.0, "race").unwrap();
+        assert_eq!(git(&folder.0, &["show", &format!("{}:old.txt", points[0].commit)]).unwrap(), format!("b{round:02}"));
+    }
+}

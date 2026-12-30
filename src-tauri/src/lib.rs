@@ -198,6 +198,11 @@ mod turn_hooks;
 // New modules go under the lane they belong to, one per line, so that work done side by side
 // does not touch the same line.
 // lane: safety-exec
+mod command_guard;
+mod freeze;
+mod isolation;
+mod live_runs;
+mod oscillation;
 // lane: deconstruct-agents
 mod chat_commands;
 mod deconstruct;
@@ -1315,6 +1320,7 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
             mission::forget(&engine.data, &id);
             night_shift::forget_conversation(&engine.data, &id);
             own_files::forget_conversation(&engine.data, &id);
+            oscillation::forget(&engine.data, &id);
         }
         deleted
     }).await
@@ -2510,7 +2516,12 @@ fn broadcast_host_resources() -> Result<(), String> {
 /// sends the output to that AI as the human's message. The command text is read from the stored
 /// message, never taken from the screen, and each block runs at most once.
 #[tauri::command]
-async fn run_command(state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+async fn run_command(window: tauri::Webview, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
+    let harm = command_guard::warning(&state.engine, &id, &event_id, index, &command_workspace(&state.engine, &id)?);
+    let pages: Vec<String> = harm.into_iter().chain(isolation::warning(&state.engine, &id, &event_id, index)).collect();
+    if !pages.is_empty() && !confirm_pages(&window, "Look at this command first", "Run it anyway", pages).await {
+        return Err("You cancelled it. The command did not run.".into());
+    }
     state.engine.let_go(&id);
     run_block(state.engine.clone(), &id, &event_id, index, false).await
 }
@@ -2848,6 +2859,7 @@ async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, 
     }
     let events = engine.store.load(id)?;
     let claim = runcmd::take(&events, event_id, index)?;
+    if automatic { command_guard::hold(&engine, id, index, &claim.0, &claim.1, &command_workspace(&engine, id)?)?; }
     // A local model may have been switched or powered off while this box was queued. Recheck the
     // current policy immediately before execution, including delayed startup catch-up.
     let cwd = command_workspace(&engine, id)?;
@@ -2896,18 +2908,22 @@ async fn run_claimed_block(
 ) -> Result<Event, String> {
     let scratch = engine.data.join("run");
     runcmd::check(&block)?;
+    let cage = isolation::prepare(engine, id, &block, cwd).await?;
+    let code = block.code.clone();
     // Durable receipt before anything starts: a crash mid-run can't lead to a second run.
     runcmd::mark_started(&engine.data.join("run-started"), id, &event.id, index)?;
     command_outcomes::run_and_record(
         guard,
         || async {
             let seen = council_changes::before(engine, cwd).await;
-            let outcome = if edited {
-                runcmd::run_edited_command(&block, cwd, &scratch).await
-            } else {
-                runcmd::run(&block, cwd, &scratch).await
-            };
-            council_changes::after(engine, id, &event.id, index, &event.sender, &block.code, seen).await;
+            let outcome = live_runs::command_box(&engine.data, id, &event.sender, cage.run(engine, id, &event.sender, cwd, |cwd| async move {
+                if edited {
+                    runcmd::run_edited_command(&block, &cwd, &scratch).await
+                } else {
+                    runcmd::run(&block, &cwd, &scratch).await
+                }
+            })).await;
+            council_changes::after(engine, id, &event.id, index, &event.sender, &code, seen).await;
             outcome
         },
         |outcome| {
@@ -4398,6 +4414,19 @@ pub fn run() {
             turn_facts::turn_facts_clear,
             // The commands of new features go under their lane, one per line.
             // lane: safety-exec
+            command_guard::command_guard_view,
+            command_guard::command_guard_try,
+            command_guard::command_guard_clear,
+            freeze::freeze_act,
+            freeze::freeze_still,
+            live_runs::live_runs_view,
+            oscillation::oscillation_view,
+            oscillation::oscillation_back,
+            isolation::isolation_view,
+            isolation::isolation_check,
+            isolation::isolation_save,
+            isolation::isolation_patch,
+            isolation::isolation_settle,
             // lane: deconstruct-agents
             deconstruct::deconstruct_list,
             deconstruct::deconstruct_read,
