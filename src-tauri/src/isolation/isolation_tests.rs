@@ -187,6 +187,43 @@ async fn a_box_runs_behind_the_sandbox_that_is_here_or_not_at_all() {
     }
 }
 
+/// What starts an AI's own program, with a shell in its place: only with the switch, only for an AI
+/// that may change files, and never without the wall it promises.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ais_program_can_write_only_its_project_when_that_is_on() {
+    use crate::config::Access;
+    let bench = temp_engine("");
+    let data = &bench.engine.data;
+    // Not in the temporary folder, which stays open to these programs.
+    let home = dirs::home_dir().unwrap().join(format!(".consilium-test-{}", uuid::Uuid::new_v4()));
+    struct Gone(PathBuf);
+    impl Drop for Gone { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _gone = Gone(home.clone());
+    let project = home.join("app");
+    repository(&project);
+    let store = data.join("conversations");
+    let shell = || {
+        let mut cmd = crate::agents::command(Path::new("sh"));
+        cmd.args(["-c", "echo x > made; echo x > ../escaped; mv .git moved; echo x > .git/hooks/post-commit; exit 5"]).current_dir(&project);
+        cmd
+    };
+    let started = |access| crate::live_runs::turn(&store, "c", "claude", around_turn(shell(), access, &project));
+    let same = |cmd: tokio::process::Command| cmd.as_std().get_program() == "sh";
+    assert!(same(started(Access::Unrestricted).await.unwrap()), "off means as before");
+    crate::features::set(data, TURNS, true).unwrap();
+    assert!(same(started(Access::Read).await.unwrap()), "an AI that only reads starts as before");
+    match started(Access::Unrestricted).await {
+        Ok(mut cmd) => {
+            assert!(cmd.as_std().get_program() != "sh");
+            let done = cmd.stdin(std::process::Stdio::null()).output().await.unwrap();
+            assert_eq!(done.status.code(), Some(5), "{}", String::from_utf8_lossy(&done.stderr));
+            assert!(project.join("made").is_file() && !home.join("escaped").exists());
+            assert!(!project.join("moved").exists() && !project.join(".git/hooks/post-commit").exists());
+        }
+        Err(why) => assert!(why.contains("none that works") && why.contains("Turn that off"), "{why}"),
+    }
+}
+
 /// Every wall of this computer, tested for real. Slow and different on each computer, so it is run by
 /// hand: `CONSILIUM_TEST_IMAGE=... cargo test --lib every_wall -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
@@ -209,10 +246,11 @@ async fn every_wall_of_this_computer() {
             for other in DOWN.into_iter().filter(|other| *other > rung) { note(&bench.engine.data, &settings, other, &Err("not this time".into())); }
             // The bench keeps its data under the temporary folder, where a cage has one of its own.
             let _ = std::fs::remove_file(project.join("by-box"));
-            let done = run(&bench.engine, "uname -r; echo x > by-box; echo x > ../escaped; exit 4", &project).await.unwrap();
+            let done = run(&bench.engine, "uname -r; echo x > by-box; echo x > ../escaped; mv .git moved; mkdir -p .git/hooks; echo x > .git/hooks/post-commit; exit 4", &project).await.unwrap();
             println!("{}", done.output);
             assert_eq!(done.code, Some(4), "{rung:?}");
             assert!(project.join("by-box").is_file() && !home.join("escaped").exists(), "{rung:?}");
+            assert!(!project.join("moved").exists() && !project.join(".git/hooks/post-commit").exists(), "{rung:?}: Git would run it later, outside");
         }
     }
     std::fs::remove_dir_all(&home).unwrap();

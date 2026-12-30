@@ -67,8 +67,10 @@ fn the_stream_brake_stands_behind_the_hook() {
     // The hook knows the folder a command runs in, the stream does not.
     let elsewhere = folder.0.join("scratch/deep");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    assert_eq!(answer(&silent.spec.clone(), &question("rm -r ../deep/*", &elsewhere)), Ok(()));
-    assert_eq!(silent.watch("rm -r ../deep/*"), None);
+    let here = "find . -type f -exec rm {} +";
+    assert_eq!(silent.watch(here), Some(here.into()), "in the project folder it would delete everything");
+    assert_eq!(answer(&silent.spec.clone(), &question(here, &elsewhere)), Ok(()));
+    assert_eq!(silent.watch(here), None);
     assert!(silent.refused().iter().all(|line| line["why"].is_string()), "what may run is not among the refusals");
     // One answer in this run is proof enough that the program asks.
     let mut new = armed(&folder.0, &folder.0, false);
