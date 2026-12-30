@@ -2656,6 +2656,9 @@ fn elevated_words(words: Vec<String>) -> bool {
             .position(|arg| arg == "/c")
             .is_some_and(|index| elevated_command(&args[index + 1..].join(" ")));
     }
+    if program == "eval" {
+        return elevated_command(&args.join(" "));
+    }
     false
 }
 
@@ -3242,14 +3245,21 @@ fn shell_segments(command: &str) -> Vec<String> {
     split_shell_segments(command, false)
 }
 
-/// Splits a command into shell segments outside single/double quotes. When
+/// Splits a command into shell segments outside single/double quotes, skipping `#`
+/// comments and extracting executed `$(...)` and backtick command substitutions. When
 /// `split_pipes_and_bg` is true, single `|` and `&` (outside `>&` / `<&` redirections)
 /// also split segments so pipelines and `cmd1 & cmd2` chains check each stage.
 pub(crate) fn split_shell_segments(command: &str, split_pipes_and_bg: bool) -> Vec<String> {
+    split_shell_segments_depth(command, split_pipes_and_bg, 0)
+}
+
+fn split_shell_segments_depth(command: &str, split_pipes_and_bg: bool, depth: usize) -> Vec<String> {
     let mut out = Vec::new();
+    let mut nested = Vec::new();
     let mut current = String::new();
     let mut quote = None;
     let mut prev_redirect = false;
+    let mut at_word_start = true;
     let push_segment = |out: &mut Vec<String>, current: &mut String| {
         if !current.trim().is_empty() {
             out.push(current.trim().to_string());
@@ -3266,23 +3276,70 @@ pub(crate) fn split_shell_segments(command: &str, split_pipes_and_bg: bool) -> V
                 if let Some(next) = chars.next() {
                     current.push(next);
                 }
+            } else if q == '"' && depth < 8 {
+                if ch == '$' && chars.peek() == Some(&'(') {
+                    if let Some(body) = read_command_sub(&mut chars, &mut current) {
+                        nested.push(body);
+                    }
+                } else if ch == '`' {
+                    if let Some(body) = read_backtick_sub(&mut chars, &mut current) {
+                        nested.push(body);
+                    }
+                }
             }
             prev_redirect = false;
+            at_word_start = false;
             continue;
         }
         match ch {
+            '#' if at_word_start => {
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+                prev_redirect = false;
+            }
+            '\\' => {
+                current.push(ch);
+                if matches!(chars.peek(), Some('\\' | '\'' | '"')) {
+                    current.push(chars.next().unwrap());
+                }
+                prev_redirect = false;
+                at_word_start = false;
+            }
             '\'' | '"' => {
                 quote = Some(ch);
                 current.push(ch);
                 prev_redirect = false;
+                at_word_start = false;
+            }
+            '$' if depth < 8 && chars.peek() == Some(&'(') => {
+                current.push('$');
+                if let Some(body) = read_command_sub(&mut chars, &mut current) {
+                    nested.push(body);
+                }
+                prev_redirect = false;
+                at_word_start = false;
+            }
+            '`' if depth < 8 => {
+                current.push('`');
+                if let Some(body) = read_backtick_sub(&mut chars, &mut current) {
+                    nested.push(body);
+                }
+                prev_redirect = false;
+                at_word_start = false;
             }
             ';' | '\n' => {
                 push_segment(&mut out, &mut current);
                 prev_redirect = false;
+                at_word_start = true;
             }
             '|' if split_pipes_and_bg => {
                 push_segment(&mut out, &mut current);
                 prev_redirect = false;
+                at_word_start = true;
             }
             '&' if split_pipes_and_bg && !prev_redirect => {
                 if chars.peek() == Some(&'&') {
@@ -3290,24 +3347,138 @@ pub(crate) fn split_shell_segments(command: &str, split_pipes_and_bg: bool) -> V
                 }
                 push_segment(&mut out, &mut current);
                 prev_redirect = false;
+                at_word_start = true;
             }
             '&' | '|' if chars.peek() == Some(&ch) => {
                 chars.next();
                 push_segment(&mut out, &mut current);
                 prev_redirect = false;
+                at_word_start = true;
             }
             '>' | '<' => {
                 current.push(ch);
                 prev_redirect = true;
+                at_word_start = true;
             }
             _ => {
+                at_word_start = ch.is_whitespace() || matches!(ch, '(' | ')' | '{' | '}');
                 current.push(ch);
                 prev_redirect = false;
             }
         }
     }
     push_segment(&mut out, &mut current);
+    for sub in nested {
+        out.extend(split_shell_segments_depth(&sub, split_pipes_and_bg, depth + 1));
+    }
     out
+}
+
+fn read_command_sub(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) -> Option<String> {
+    let mut probe = chars.clone();
+    if probe.next() != Some('(') {
+        return None;
+    }
+    let mut outer = String::from("(");
+    let mut inner = String::new();
+    let mut depth = 1usize;
+    let mut quote = None;
+    let mut at_word_start = true;
+    while let Some(ch) = probe.next() {
+        outer.push(ch);
+        if let Some(q) = quote {
+            inner.push(ch);
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' && q == '"' {
+                if let Some(next) = probe.next() {
+                    outer.push(next);
+                    inner.push(next);
+                }
+            }
+            at_word_start = false;
+            continue;
+        }
+        match ch {
+            '#' if at_word_start => {
+                inner.push('#');
+                while let Some(&next) = probe.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    let c = probe.next().unwrap();
+                    outer.push(c);
+                    inner.push(c);
+                }
+            }
+            '\\' => {
+                inner.push(ch);
+                if matches!(probe.peek(), Some('\\' | '\'' | '"' | '(' | ')')) {
+                    let next = probe.next().unwrap();
+                    outer.push(next);
+                    inner.push(next);
+                }
+                at_word_start = false;
+            }
+            '\'' | '"' => {
+                quote = Some(ch);
+                inner.push(ch);
+                at_word_start = false;
+            }
+            '(' => {
+                depth += 1;
+                inner.push('(');
+                at_word_start = true;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    *chars = probe;
+                    out.push_str(&outer);
+                    return Some(inner);
+                }
+                inner.push(')');
+                at_word_start = true;
+            }
+            _ => {
+                at_word_start = ch.is_whitespace() || matches!(ch, ';' | '&' | '|');
+                inner.push(ch);
+            }
+        }
+    }
+    None
+}
+
+fn read_backtick_sub(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) -> Option<String> {
+    let mut probe = chars.clone();
+    let mut outer = String::new();
+    let mut inner = String::new();
+    while let Some(ch) = probe.next() {
+        outer.push(ch);
+        if ch == '`' {
+            *chars = probe;
+            out.push_str(&outer);
+            return Some(inner);
+        }
+        if ch == '\\' {
+            if let Some(next) = probe.next() {
+                outer.push(next);
+                if !matches!(next, '\\' | '`') {
+                    inner.push('\\');
+                }
+                inner.push(next);
+            }
+        } else {
+            inner.push(ch);
+        }
+    }
+    None
 }
 
 fn destructive_segment(segment: String) -> bool {
@@ -4525,6 +4696,10 @@ mod plan_tests {
         }
         assert!(elevated_command("bash <<'E'\nsudo ls /\nE"));
         assert!(elevated_command("python3 - <<'E'\nprint(1)\nE\nsudo ls /"));
+        assert!(elevated_command("# don't stop here\nsudo ls /"));
+        assert!(elevated_command("echo it\\'s fine; sudo ls /"));
+        assert!(elevated_command("echo \"$(\nsudo ls /\n)\""));
+        assert!(elevated_command("eval 'true; sudo ls /'"));
     }
 
     #[test]

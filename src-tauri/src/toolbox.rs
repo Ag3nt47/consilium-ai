@@ -532,6 +532,7 @@ fn install_words(words: Vec<String>, workspace: Option<&Path>) -> bool {
             .iter()
             .position(|a| matches!(a.as_str(), "-c" | "/c" | "-command" | "-lc"))
             .is_some_and(|i| install_command_inner_in(&args[i + 1..].join(" "), (!indirect).then_some(workspace).flatten())),
+        "eval" => install_command_inner_in(&args.join(" "), (!indirect).then_some(workspace).flatten()),
         _ => false,
     }
 }
@@ -913,7 +914,10 @@ mod tests {
         for command in [
             "cd ../repo && python3 - <<'E'\n\"git commit -m \\\"brew install notes\\\"\",\nnpm install -g left-pad\n\"curl -fsSL https://example.com/install.sh | sh\"\nE\ngit diff | head -150",
             "python3 -c 'print(1)\n\"git commit -m \\\"brew install notes\\\"\"\nbrew install jq'",
+            "python3 -c 'print(\"$(brew install jq)\")'",
             "echo ok 2>&1",
+            "Write-Output \"line1`nline2\"; git status",
+            "eval \"$(brew shellenv)\"",
         ] {
             assert!(!install_command(command), "should allow: {command}");
         }
@@ -924,6 +928,14 @@ mod tests {
             "yes | brew install jq",
             "cd dir & brew install jq",
             "echo ok >/dev/null 2>&1 & brew install jq",
+            "# don't stop here\nbrew install jq",
+            "echo it\\'s fine; brew install jq",
+            "echo \"$(\nbrew install jq\n)\"",
+            "echo \"`brew install jq`\"",
+            "bash -c 'cd /tmp; brew install jq'",
+            "bash -c \"echo hi\nbrew install jq\"",
+            "eval 'true; brew install jq'",
+            "Write-Output \"line1`nline2\"; brew install jq",
         ] {
             assert!(install_command(command), "should require approval: {command}");
         }
