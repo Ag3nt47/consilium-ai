@@ -123,6 +123,19 @@ async fn offline_only_never_asks_a_cloud_ai_even_when_it_is_named() {
     assert!(alone.texts(&conv).is_empty());
 }
 
+/// One AI cannot vote with itself. The message goes out, and the list of decisions says why.
+#[tokio::test]
+async fn a_vote_with_one_ai_is_an_ordinary_question_and_says_so() {
+    let bench = played(r#"{"members":["claude"]}"#, |_, _| "Four.".into());
+    on(&bench);
+    let conv = bench.engine.store.create("Alone").unwrap().id;
+    set_preset(&bench.engine, &conv, Some(Preset::Consensus)).unwrap();
+    bench.engine.send(&conv, "What is two and two?", vec!["claude".into()], 1).unwrap();
+    bench.idle(&conv).await;
+    assert!(FILE.read(&bench.engine.data).rounds.is_empty());
+    assert!(crate::decisions::all(&bench.engine.data).last().unwrap().why.contains("two AIs that answer"));
+}
+
 #[tokio::test]
 async fn a_local_draft_is_checked_by_one_cloud_ai() {
     let id = local("drafter");
@@ -188,6 +201,35 @@ async fn used_up() -> String {
     url
 }
 
+const KEY: &str = "CONSILIUM_TEST_HANDOFF_KEY";
+
+fn made(id: &str, base_url: String, local: bool) -> String {
+    std::env::set_var(KEY, "test");
+    crate::localpower::test_power(id, true);
+    let ai = crate::customai::CustomAi { id: id.into(), name: format!("The {id}"), base_url, model: "test-model".into(), local, host: None, launcher: None };
+    if local { crate::customai::test_member(ai).id.to_string() } else { crate::customai::test_cloud_member(ai, KEY).id.to_string() }
+}
+
+/// A provider says over HTTP that the plan is used up, and the model on this computer takes the
+/// turn. It must be told to answer the new request, not the last one it was asked itself.
+#[tokio::test]
+async fn a_local_model_that_takes_over_answers_the_request_it_took_over() {
+    let (url, sent) = crate::engine::model_server(vec!["OK.", "Green."]).await;
+    let (near, tired) = (made("handnear", url, true), made("handtired", used_up().await, false));
+    let bench = crate::test_support::temp_engine(&format!(r#"{{"members":["{tired}","{near}"]}}"#));
+    let conv = bench.engine.store.create("Handoff").unwrap().id;
+    bench.engine.send(&conv, "The workshop lamp is green. Answer with OK.", vec![near.clone()], 1).unwrap();
+    bench.idle(&conv).await;
+    bench.engine.send(&conv, "What colour is the lamp?", vec![tired], 1).unwrap();
+    bench.idle(&conv).await;
+    assert_eq!(bench.texts(&conv).last().unwrap(), "Green.", "{:?}", bench.texts(&conv));
+    let sent = sent.lock().unwrap();
+    let last = sent.last().unwrap()["messages"][1]["content"].as_str().unwrap();
+    let job = last.split("FOCUS (from Consilium").nth(1).expect("a local model gets its focus");
+    assert!(job.contains("What colour is the lamp?") && !job.contains("Answer with OK"), "{job}");
+    assert!(last.contains("The workshop lamp is green"), "and it knows the conversation");
+}
+
 /// The real thing, over HTTP and with a real model: a cloud AI that has used up its plan hands the
 /// request to the model on this computer, which knows the conversation; a chat that is offline only
 /// asks nobody else; and a draft is checked by the second model.
@@ -201,14 +243,7 @@ async fn used_up() -> String {
 async fn real_models_take_over_and_check() {
     let Ok(servers) = std::env::var("CONSILIUM_EVAL") else { return };
     let url = |id: &str| servers.split(',').filter_map(|entry| entry.split_once('=')).find(|(name, _)| *name == id).unwrap().1.to_string();
-    const KEY: &str = "CONSILIUM_TEST_HANDOFF_KEY";
-    std::env::set_var(KEY, "test");
-    let member = |id: &str, base_url: String, local: bool| {
-        let made = crate::customai::CustomAi { id: id.into(), name: id.into(), base_url, model: "test-model".into(), local, host: None, launcher: None };
-        crate::localpower::test_power(id, true);
-        if local { crate::customai::test_member(made).id.to_string() } else { crate::customai::test_cloud_member(made, KEY).id.to_string() }
-    };
-    let (near, tired, checker) = (member("nearby", url("large"), true), member("tiredcloud", used_up().await, false), member("checkercloud", url("large"), false));
+    let (near, tired, checker) = (made("nearby", url("large"), true), made("tiredcloud", used_up().await, false), made("checkercloud", url("large"), false));
     let settle = async |bench: &Bench, conv: &str| {
         for _ in 0..3_000 {
             if !bench.engine.busy(conv) { return }
@@ -248,14 +283,4 @@ async fn real_models_take_over_and_check() {
     }
     println!("AUDIT {:#?}\n{:#?}", answers(&bench, &conv), FILE.read(&bench.engine.data).over);
     assert_eq!(answers(&bench, &conv).pop().unwrap().0, checker);
-
-    set_preset(&bench.engine, &conv, Some(Preset::Consensus)).unwrap();
-    bench.engine.send(&conv, "What is 6 * 7? Answer with the number.", vec![checker.clone(), near.clone()], 1).unwrap();
-    settle(&bench, &conv).await;
-    for _ in 0..3_000 {
-        step(&bench.engine, false);
-        if !FILE.read(&bench.engine.data).rounds.contains_key(&conv) { break }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    println!("CONSENSUS {:#?}", FILE.read(&bench.engine.data).over.last());
 }

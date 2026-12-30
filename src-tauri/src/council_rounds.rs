@@ -161,6 +161,8 @@ pub(crate) fn after_tiers(engine: &Arc<Engine>, conversation: &str, text: &str, 
     if preset == Some(Preset::Consensus) {
         if targets.len() > 1 {
             begin(engine, open(What::Consensus, targets.clone(), None));
+        } else {
+            crate::decisions::add(&engine.data, engine.ui.as_ref(), "preset", conversation, &targets, "A vote needs two AIs that answer. Only one was asked, so this message went out as usual.", None);
         }
         return targets;
     }

@@ -55,13 +55,18 @@ each AI, and the panel says how many before you start.
   on this computer is ready, nothing is sent and you are told.
 - **Local draft, cloud check**: a model on this computer answers, and one cloud AI checks the answer
   once. The panel counts how many drafts passed as they were.
-- **Vote on the answer**: everyone answers, then everyone names the right answer. More than half is a
+- **Vote on the answer**: everyone asked answers, then names the right answer. Beside cloud AIs, models
+  on this computer stand by as always and do not vote. More than half is a
   consensus. Anything else is said to be none.
 
 A round is two ordinary turns, so Stop, access levels and limits hold. It never takes a third.
 
 ## Checked with real models
 
-`council_rounds::tests::real_models_take_over_and_check` runs all three ways, and a handover from a
-provider that answers "usage limit" to a model on this computer, over HTTP with real models. It needs
-two model servers; the command is above the test.
+`council_rounds::tests::real_models_take_over_and_check` runs offline only, a draft with its check, and
+a handover from a provider that answers "usage limit" to a model on this computer, over HTTP with real models. It needs
+two model servers; the command is above the test. Its first run found a fault, fixed since: a local
+model that took over a turn was told to answer the last request it had been sent itself, not the one
+it took over. With the fix it answered the new question from what the conversation had said before.
+The small model that checked a draft gave no clear verdict, and the round said so. Voting and rounds of ideas were tested with made-up AIs
+only: two real small models did not finish a vote on this slow machine.
