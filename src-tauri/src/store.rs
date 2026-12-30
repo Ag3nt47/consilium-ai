@@ -1714,6 +1714,9 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
     }
 }
 
+#[path = "log_pages.rs"]
+pub(crate) mod log_pages;
+
 #[cfg(test)]
 #[path = "store_open_file_limit_tests.rs"]
 mod open_file_limit_tests;

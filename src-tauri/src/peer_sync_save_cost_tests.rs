@@ -1,7 +1,8 @@
-//! What `Sync::save` costs as `mirrors.json` grows. Every save writes the whole file, and filing
-//! one message from a linked computer saves twice: the pending marker before the message is
-//! written to the conversation, and the filed marker after. Nothing is checked here; it is the
-//! measurement behind the open row in `docs/UPGRADE_STATUS.md`.
+//! What `Sync::save` costs as `mirrors.json` grows. Filing one message from a linked computer saves
+//! twice: the pending marker before the message is written to the conversation, and the filed
+//! marker after. Each is a line in the journal (`mirror_journal`); a change to anything but the
+//! journaled sets writes the whole file. Nothing is checked here; `docs/MIRROR_STORAGE.md` has the
+//! figures.
 
 use super::*;
 use std::time::{Duration, Instant};
@@ -53,6 +54,7 @@ fn the_cost_of_saving_mirrors_on_a_large_sample() {
             }
             b.save(&mirrors).unwrap();
         }
+        assert!(b.fold_mirrors(Duration::ZERO));
         let size = std::fs::metadata(&b.path).unwrap().len();
 
         // A save with nothing changed: the whole state is still written out as text to compare.
@@ -62,7 +64,15 @@ fn the_cost_of_saving_mirrors_on_a_large_sample() {
             b.save(&mirrors).unwrap();
             started.elapsed()
         }).collect());
-        // A save after one id was added: that, and the whole file written and put in place.
+        // A save after a new mirror was made: the whole file written and put in place.
+        let checkpoint = middle((0..7).map(|n| {
+            let mut mirrors = b.mirrors.lock().unwrap();
+            mirrors.map.insert(format!("{node}/new-{n}"), format!("mirror-{n}"));
+            let started = Instant::now();
+            b.save(&mirrors).unwrap();
+            started.elapsed()
+        }).collect());
+        // A save after one id was added: a line in the journal.
         let changed = middle((0..7).map(|_| {
             let mut mirrors = b.mirrors.lock().unwrap();
             mirrors.filed.insert(uuid::Uuid::new_v4().to_string());
@@ -88,7 +98,7 @@ fn the_cost_of_saving_mirrors_on_a_large_sample() {
         };
         println!(
             "{messages} messages filed from linked computers: mirrors.json is {:.1} MB; a save with nothing changed {unchanged:.1?}, \
-             with one id added {changed:.1?}; filing one more message {filing:.1?}, whole-file writes in it: {rewrites}",
+             with a new mirror {checkpoint:.1?}, with one id added {changed:.1?}; filing one more message {filing:.1?}, whole-file writes in it: {rewrites}",
             size as f64 / 1e6,
         );
         let _ = std::fs::remove_dir_all(root);

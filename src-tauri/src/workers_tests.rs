@@ -1,0 +1,302 @@
+use super::*;
+use crate::test_support::{temp_engine, Bench};
+
+const LOOK: Duration = Duration::from_millis(20);
+const COUNCIL: &str = r#"{"members":["claude"],"access":{"claude":"edit"}}"#;
+
+/// What the made-up AI was given, by job title, so tests beside each other do not mix.
+static ASKED: Mutex<Vec<(PathBuf, String, Option<String>)>> = Mutex::new(Vec::new());
+
+/// An AI that answers by what its step says.
+fn made_up(ask: Ask) -> Asking {
+    let tries = {
+        let mut asked = ASKED.lock().unwrap();
+        asked.push((ask.folder.clone(), ask.prompt.clone(), ask.session.clone()));
+        asked.iter().filter(|(folder, ..)| *folder == ask.folder).count()
+    };
+    Box::pin(async move {
+        assert!(ask.system.contains("Nobody is watching"));
+        let now = ask.prompt.rsplit("DO THIS NOW:").next().unwrap().to_string();
+        if now.contains("stuck") && !(now.contains("stuck once") && tries > 1) {
+            ask.stop.cancelled().await;
+            return (Err("stopped".into()), None);
+        }
+        (ask.beat)(agents::ActivitySignal { kind: "reading".into(), label: "Reading".into(), detail: String::new(), progress: None });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if now.contains("fail") { return (Err(format!("the program broke with ghp_{}", "A1b2".repeat(10))), None); }
+        if now.contains("blocked") && !now.contains("THE PERSON ADDS") { return (Ok("BLOCKED: which colour?".into()), None); }
+        (Ok(format!("result of{now}")), Some("0199a213-81c0-7800-8aa1-bbab2a035a53".into()))
+    })
+}
+
+struct Set {
+    bench: Bench,
+    conversation: String,
+    folder: PathBuf,
+}
+
+fn set_up(council: &str) -> Set {
+    let bench = temp_engine(council);
+    crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
+    let conversation = bench.engine.store.create("Plans").unwrap().id;
+    let folder = crate::working_folder(&bench.engine.store, &conversation, None).unwrap().0;
+    Set { bench, conversation, folder }
+}
+
+impl Set {
+    fn job(&self, steps: &[&str]) -> Wanted {
+        Wanted {
+            title: "Tidy".into(), agent: "claude".into(), conversation: self.conversation.clone(),
+            steps: steps.iter().map(|step| step.to_string()).collect(), edit: true, stall_minutes: 3, after_restart: false,
+        }
+    }
+
+    fn begin(&self, steps: &[&str]) -> String {
+        let id = start(&self.bench.engine, self.job(steps)).unwrap().id;
+        self.go();
+        id
+    }
+
+    fn go(&self) {
+        step_with(&self.bench.engine, false, LOOK, made_up);
+    }
+
+    /// Waits until nothing runs, and gives the job back.
+    async fn rest(&self, id: &str) -> Job {
+        let path = path_of(&self.bench.engine.data, id).unwrap();
+        for _ in 0..2_000 {
+            if !running().contains_key(&path) { return load(&self.bench.engine.data, id).unwrap(); }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the job never came to rest");
+    }
+
+    fn asked(&self) -> Vec<(String, Option<String>)> {
+        ASKED.lock().unwrap().iter().filter(|(folder, ..)| *folder == self.folder).map(|(_, prompt, session)| (prompt.clone(), session.clone())).collect()
+    }
+
+    /// Makes the last sign of life old, as if minutes had gone by.
+    async fn let_it_hang(&self, id: &str) {
+        let path = path_of(&self.bench.engine.data, id).unwrap();
+        for _ in 0..400 {
+            if load(&self.bench.engine.data, id).unwrap().next().is_some_and(|at| load(&self.bench.engine.data, id).unwrap().steps[at].tries.last().is_some_and(|one| one.end == End::Working)) { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(LOOK).await;
+        running().get(&path).unwrap().beat.store(1, Ordering::SeqCst);
+    }
+
+    fn skip_the_wait(&self, id: &str) {
+        change(&self.bench.engine, id, |job| { assert!(job.not_before > crate::store::now_ms()); job.not_before = 0; Ok(()) }).unwrap();
+        self.go();
+    }
+}
+
+#[tokio::test]
+async fn steps_run_in_order_and_later_ones_start_warm() {
+    let set = set_up(COUNCIL);
+    let id = set.begin(&["look at it", "change it", "check it"]);
+    let job = set.rest(&id).await;
+    assert_eq!((job.status, job.steps.iter().filter(|step| step.result.is_some()).count()), (Status::Done, 3));
+    assert_eq!(job.steps.iter().map(|step| step.tries[0].warm).collect::<Vec<_>>(), [false, true, true]);
+    assert!(job.steps.iter().all(|step| step.tries[0].first_ms.is_some() && step.tries[0].took_ms.is_some()));
+    let asked = set.asked();
+    assert!(asked[0].1.is_none() && asked[1].1.is_some());
+    assert!(!asked[1].0.contains("result of"), "a warm start does not read the work before it again");
+    let told = set.bench.texts(&set.conversation);
+    assert!(told.len() == 1 && told[0].contains("finished the job \"Tidy\"") && told[0].contains("check it"), "{told:?}");
+    assert!(set.bench.ui.signals().iter().any(|(topic, _)| topic == "workers/changed"));
+}
+
+#[tokio::test]
+async fn a_worker_that_hangs_is_ended_and_tried_again_from_cold() {
+    let set = set_up(COUNCIL);
+    let id = set.begin(&["look at it", "stuck once"]);
+    // The first step has answered by the time the second hangs: it is not done again.
+    for _ in 0..400 { if load(&set.bench.engine.data, &id).unwrap().steps[0].result.is_some() { break; } tokio::time::sleep(Duration::from_millis(5)).await; }
+    // This AI answers the second question it is asked, so make that one hang as well.
+    let job = set.rest(&id).await;
+    assert_eq!(job.status, Status::Done);
+
+    let set = set_up(COUNCIL);
+    let id = set.begin(&["stuck once"]);
+    set.let_it_hang(&id).await;
+    let job = set.rest(&id).await;
+    assert_eq!((job.status, job.steps[0].tries[0].end, job.steps[0].tries[0].first_ms), (Status::Queued, End::Stalled, None));
+    assert!(job.note.contains("no sign of life for 3 minutes"), "{}", job.note);
+    set.go();
+    assert_eq!(set.asked().len(), 1, "it waits before it tries again");
+    set.skip_the_wait(&id);
+    let job = set.rest(&id).await;
+    assert_eq!((job.status, job.steps[0].tries.len(), job.steps[0].tries[1].warm), (Status::Done, 2, false));
+    assert!(set.asked()[1].0.contains("An earlier try at this step was cut off."));
+}
+
+#[tokio::test]
+async fn three_tries_and_then_the_person() {
+    let set = set_up(COUNCIL);
+    let id = set.begin(&["look at it", "fail"]);
+    for turn in 1..TRIES {
+        assert_eq!(set.rest(&id).await.status, Status::Queued, "try {turn}");
+        set.skip_the_wait(&id);
+    }
+    let job = set.rest(&id).await;
+    assert_eq!((job.status, job.steps[1].tries.len()), (Status::NeedsYou, TRIES));
+    assert!(job.note.contains("the program broke") && !job.note.contains("A1b2A1b2"), "secrets are not kept: {}", job.note);
+    set.go();
+    assert_eq!(set.asked().len(), 1 + TRIES, "nothing more happens by itself");
+    assert!(set.bench.texts(&set.conversation).last().unwrap().contains("needs you"));
+    let asked = set.asked();
+    assert!(asked.last().unwrap().0.contains("result of"), "a cold start is told what the steps before it brought");
+    act(&set.bench.engine, &id, Act::GoOn, "").unwrap();
+    set.go();
+    let job = set.rest(&id).await;
+    assert_eq!((job.steps[1].tries.len(), job.steps[1].counted, job.steps[0].tries.len()), (TRIES + 1, 1, 1), "the finished step stays finished");
+}
+
+#[tokio::test]
+async fn a_restart_keeps_what_is_done_and_asks_before_it_goes_on() {
+    for by_itself in [false, true] {
+        let set = set_up(COUNCIL);
+        let mut wanted = set.job(&["look at it", "change it"]);
+        wanted.after_restart = by_itself;
+        let id = start(&set.bench.engine, wanted).unwrap().id;
+        // What a hard stop in the middle of the second step leaves on disk.
+        change(&set.bench.engine, &id, |job| {
+            job.status = Status::Running;
+            job.steps[0].result = Some("done before".into());
+            job.session = Some("0199a213-81c0-7800-8aa1-bbab2a035a53".into());
+            job.steps[1].counted = 1;
+            job.steps[1].tries.push(Try { at: 1, warm: true, end: End::Working, first_ms: None, took_ms: None });
+            Ok(())
+        }).unwrap();
+        step_with(&set.bench.engine, true, LOOK, made_up);
+        let job = load(&set.bench.engine.data, &id).unwrap();
+        assert_eq!(job.steps[1].tries[0].end, End::CutOff);
+        assert_eq!(job.status, if by_itself { Status::Queued } else { Status::Paused });
+        if !by_itself {
+            set.go();
+            assert!(set.asked().is_empty(), "it waits for the person");
+            assert!(set.bench.texts(&set.conversation)[0].contains("was cut off when Consilium closed"));
+            act(&set.bench.engine, &id, Act::GoOn, "").unwrap();
+        }
+        set.go();
+        let job = set.rest(&id).await;
+        assert_eq!((job.status, job.steps[0].result.as_deref(), set.asked().len()), (Status::Done, Some("done before"), 1));
+        assert!(set.asked()[0].1.is_some(), "it goes on with the session it had");
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_crashes_every_time_does_not_try_for_ever() {
+    let set = set_up(COUNCIL);
+    let mut wanted = set.job(&["look at it"]);
+    wanted.after_restart = true;
+    let id = start(&set.bench.engine, wanted).unwrap().id;
+    for _ in 0..TRIES {
+        change(&set.bench.engine, &id, |job| { job.status = Status::Running; Ok(()) }).unwrap();
+        assert!(matches!(begin_step(&set.bench.engine, &id).unwrap(), Next::Run { .. }));
+        step_with(&set.bench.engine, true, LOOK, made_up);
+    }
+    set.go();
+    let job = set.rest(&id).await;
+    assert_eq!(job.status, Status::NeedsYou);
+    assert!(set.asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_worker_that_cannot_go_on_asks_the_person_and_gets_the_answer() {
+    let set = set_up(COUNCIL);
+    let id = set.begin(&["blocked"]);
+    let job = set.rest(&id).await;
+    assert_eq!((job.status, job.note.as_str()), (Status::NeedsYou, "Step 1: which colour?"));
+    act(&set.bench.engine, &id, Act::GoOn, "Blue.").unwrap();
+    set.go();
+    let job = set.rest(&id).await;
+    assert_eq!(job.status, Status::Done);
+    assert!(job.steps[0].text.ends_with("THE PERSON ADDS: Blue."));
+}
+
+#[tokio::test]
+async fn pause_stop_and_the_switch_end_the_run_at_once() {
+    let set = set_up(COUNCIL);
+    let id = set.begin(&["stuck"]);
+    assert!(act(&set.bench.engine, &id, Act::Delete, "").is_err());
+    act(&set.bench.engine, &id, Act::Pause, "").unwrap();
+    let job = set.rest(&id).await;
+    assert_eq!(job.status, Status::Paused);
+    assert!(job.steps[0].tries.iter().all(|one| one.end == End::CutOff));
+    act(&set.bench.engine, &id, Act::GoOn, "").unwrap();
+    set.go();
+    crate::features::set(&set.bench.engine.data, SWITCH, false).unwrap();
+    let job = set.rest(&id).await;
+    assert_eq!((job.status, job.note.as_str()), (Status::Paused, "Workers were switched off."));
+    assert!(act(&set.bench.engine, &id, Act::GoOn, "").is_err());
+    act(&set.bench.engine, &id, Act::Stop, "").unwrap();
+    assert!(act(&set.bench.engine, &id, Act::GoOn, "").is_err());
+    act(&set.bench.engine, &id, Act::Delete, "").unwrap();
+    assert!(all(&set.bench.engine.data).0.is_empty());
+}
+
+#[tokio::test]
+async fn a_worker_never_gets_more_than_the_person_gave_that_ai() {
+    let chat = set_up(r#"{"members":["claude"],"access":{"claude":"chat"}}"#);
+    assert!(start(&chat.bench.engine, chat.job(&["look"])).is_err());
+    let read = set_up(r#"{"members":["claude"],"access":{"claude":"read"}}"#);
+    assert!(start(&read.bench.engine, read.job(&["change it"])).is_err());
+    let mut look = read.job(&["look"]);
+    look.edit = false;
+    assert_eq!(start(&read.bench.engine, look).unwrap().access, Access::Read);
+    let everything = set_up(r#"{"members":["claude"],"access":{"claude":"unrestricted"}}"#);
+    let job = start(&everything.bench.engine, everything.job(&["change it"])).unwrap();
+    assert_eq!(job.access, Access::Edit, "a worker runs unwatched, so it never gets the commands");
+    // Taken away in Settings after it started.
+    everything.bench.engine.config.set_access("claude", Access::Chat).unwrap();
+    everything.go();
+    assert_eq!(everything.rest(&job.id).await.status, Status::NeedsYou);
+    assert!(everything.asked().is_empty());
+}
+
+#[tokio::test]
+async fn jobs_that_write_in_one_folder_take_turns_and_a_damaged_file_is_left_alone() {
+    let set = set_up(COUNCIL);
+    let (first, second) = (set.begin(&["stuck"]), start(&set.bench.engine, set.job(&["look"])).unwrap().id);
+    set.go();
+    assert_eq!(load(&set.bench.engine.data, &second).unwrap().status, Status::Queued);
+    act(&set.bench.engine, &first, Act::Stop, "").unwrap();
+    set.rest(&first).await;
+    set.go();
+    assert_eq!(set.rest(&second).await.status, Status::Done);
+    let broken = path_of(&set.bench.engine.data, &first).unwrap();
+    std::fs::write(&broken, b"{\"id\":").unwrap();
+    let (jobs, damaged) = all(&set.bench.engine.data);
+    assert_eq!((jobs.len(), damaged), (1, 1));
+    set.go();
+    assert_eq!(std::fs::read(&broken).unwrap(), b"{\"id\":");
+}
+
+/// The whole way with a real program: a script that stands for Codex and really keeps a session.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_real_program_goes_on_with_its_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = crate::test_support::temp("worker-program");
+    let program = folder.0.join("codex");
+    std::fs::write(&program, r#"#!/bin/sh
+cat > /dev/null
+out=""; resumed=no; previous=""
+for word in "$@"; do
+  [ "$previous" = "-o" ] && out="$word"
+  [ "$previous" = "resume" ] && resumed="$word"
+  previous="$word"
+done
+printf '{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}\n'
+printf 'resumed %s' "$resumed" > "$out"
+"#).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = || agents::run_at(&program, agents::Kind::Codex, Access::Read, Some(&folder.0), "s", "p", Box::leak(Box::new(CancellationToken::new())), Duration::from_secs(20));
+    let (first, session) = crate::provider_session::kept(None, run()).await;
+    assert_eq!(first.unwrap(), "resumed no");
+    let (second, _) = crate::provider_session::kept(session, run()).await;
+    assert_eq!(second.unwrap(), "resumed 0199a213-81c0-7800-8aa1-bbab2a035a53");
+}

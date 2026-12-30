@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::mirror_journal::{Journaled, MirrorFile};
 use crate::peer_protocol::{PacketKind, PeerPacket};
 use crate::signal_chat::signal_text::native_command_receipt_ref;
 use crate::store::{Event, Store};
@@ -125,7 +126,7 @@ struct Mirrors {
     map: HashMap<String, String>,
     /// Packet ids already filed, so re-reading the inbox at startup files nothing twice.
     #[serde(default)]
-    filed: HashSet<String>,
+    filed: Journaled,
     /// This computer's conversations whose earlier messages have been sent to linked computers.
     #[serde(default)]
     backfilled: HashSet<String>,
@@ -151,7 +152,7 @@ struct Mirrors {
     chat_legacy_matches: HashMap<String, String>,
     /// Relays confirmed by a source-bearing journal write, unlike old pre-write filed markers.
     #[serde(default)]
-    chat_relayed: HashSet<String>,
+    chat_relayed: Journaled,
     /// Expected sender/body fingerprints for local mirror events, written with their pending IDs.
     #[serde(default)]
     chat_fingerprints: HashMap<String, String>,
@@ -168,6 +169,20 @@ struct Mirrors {
     owner_review_permits: HashMap<String, Vec<OwnerReviewPermit>>,
     #[serde(default)]
     owner_review_cutoffs: HashMap<String, OwnerReviewCutoff>,
+}
+
+/// The two sets that grow with every message go to the journal beside `mirrors.json`.
+impl crate::mirror_journal::Kept for Mirrors {
+    fn sets(&self) -> Vec<(&'static str, &Journaled)> {
+        vec![("filed", &self.filed), ("chat_relayed", &self.chat_relayed)]
+    }
+    fn set_mut(&mut self, name: &str) -> Option<&mut Journaled> {
+        match name {
+            "filed" => Some(&mut self.filed),
+            "chat_relayed" => Some(&mut self.chat_relayed),
+            _ => None,
+        }
+    }
 }
 
 const LINKED_SWITCH_KIND: &str = "linked_ai_switch_v1";
@@ -226,6 +241,8 @@ const NETWORK_TASKS_ACK_KIND: &str = "network_tasks_v2_ack";
 const NETWORK_TASKS_REJECTED: &str = "The peer rejected this task-board cycle and will retry.";
 const BOARD_PACKET_BYTES: usize = 256 * 1024;
 const MAX_BOARD_CHUNKS: usize = 1024;
+/// How long no message has to arrive before the journal of `mirrors.json` is folded into it.
+const FOLD_QUIET: std::time::Duration = std::time::Duration::from_secs(10);
 const BOARD_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Even a continuously busy chat queue must make bounded progress on the task board. One board
 /// page may join that queue after this wait; the next page waits again, so a large board cannot
@@ -294,10 +311,10 @@ pub struct Sync {
     store: Arc<Store>,
     lan_notes: crate::lan_notes::Inbox,
     path: PathBuf,
-    /// Last durable `mirrors.json` bytes. Reconciliation revisits unchanged checkpoints often;
-    /// comparing in memory prevents a full rewrite (and Defender scan) for those no-op saves.
-    mirror_snapshot: Mutex<Vec<u8>>,
-    /// Why the mirrors could not be read. Until then nothing is filed or saved (`read_mirrors`).
+    /// `mirrors.json` and its journal. Reconciliation revisits unchanged checkpoints often; it
+    /// compares in memory, so those saves write nothing.
+    mirror_file: MirrorFile,
+    /// Why the mirrors could not be read. Until then nothing is filed or saved.
     unreadable: Option<String>,
     mirrors: Mutex<Mirrors>,
     /// Identity reads serve synchronous UI requests and must not wait for history filing,
@@ -796,11 +813,13 @@ type SyncNote = Box<dyn Fn(&str, &str) + Send + std::marker::Sync>;
 impl Sync {
     pub fn new(store: Arc<Store>, link_dir: &Path) -> Self {
         let path = link_dir.join("mirrors.json");
-        let (mirrors, mirror_snapshot, unreadable) = match read_mirrors(&path) {
-            Ok((mirrors, bytes)) => (mirrors, bytes, None),
+        // Starting this anew would file every shared conversation a second time, so when it cannot
+        // be read nothing is filed or saved, and the person is told why.
+        let (mirrors, mirror_file, unreadable) = match MirrorFile::open::<Mirrors>(&path) {
+            Ok((mirrors, file)) => (mirrors, file, None),
             Err(why) => {
                 crate::saved::problem(&path, &why);
-                (Mirrors::default(), Vec::new(), Some(why))
+                (Mirrors::default(), MirrorFile::closed(&path), Some(why))
             }
         };
         let mirror_origins = mirrors.map.iter().map(|(key, local)| {
@@ -813,7 +832,7 @@ impl Sync {
             store,
             lan_notes: crate::lan_notes::Inbox::open(link_dir),
             path,
-            mirror_snapshot: Mutex::new(mirror_snapshot),
+            mirror_file,
             unreadable,
             mirrors: Mutex::new(mirrors),
             mirror_origins: RwLock::new(mirror_origins),
@@ -3682,6 +3701,10 @@ impl Sync {
             }
             return Ok(None);
         }
+        if shared.kind == crate::fleet_votes::KIND {
+            if self.take_control_once(packet)? { crate::fleet_votes::take(packet, &shared.text); }
+            return Ok(None);
+        }
         if shared.kind == crate::peer_model::REQUEST_KIND {
             if self.take_control_once(packet)? { crate::peer_model::take_request(packet, &shared.text); }
             return Ok(None);
@@ -4020,30 +4043,27 @@ impl Sync {
     }
     fn save(&self, m: &Mirrors) -> Result<(), String> {
         if let Some(why) = &self.unreadable { return Err(why.clone()); }
-        let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-        let mut snapshot = self.mirror_snapshot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *snapshot == bytes { return Ok(()); }
-        crate::store::write_atomic(&self.path, &bytes).map_err(|e| e.to_string())?;
-        *snapshot = bytes;
-        Ok(())
+        self.mirror_file.save(m)
+    }
+
+    /// Puts what the journal holds into `mirrors.json` once it has been quiet for `quiet`, so that
+    /// an earlier release finds everything there. It waits for nobody: a later look does it.
+    fn fold_mirrors(&self, quiet: std::time::Duration) -> bool {
+        if self.unreadable.is_some() { return true; }
+        let Ok(mirrors) = self.mirrors.try_lock() else { return false };
+        if let Err(why) = self.mirror_file.fold(&*mirrors, quiet) {
+            eprintln!("[consilium] mirrors.json: {why}");
+        }
+        true
     }
 }
 
-/// The record of which conversation here belongs to which one on a linked computer. Starting it
-/// anew would file every shared conversation a second time, so when it cannot be read nothing is
-/// filed or saved, and the person is told why.
-fn read_mirrors(path: &Path) -> Result<(Mirrors, Vec<u8>), String> {
-    let mut tries = 0;
-    loop {
-        let failed = |why: &str| format!("Sync with linked computers is paused: {} {why} It was left as it is. Restart Consilium to try again.", path.display());
-        match std::fs::read(path) {
-            Ok(bytes) => return serde_json::from_slice(&bytes).map(|mirrors| (mirrors, bytes))
-                .map_err(|_| failed("is damaged, or was saved by a later version.")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Mirrors::default(), Vec::new())),
-            // Another program can hold the file for a moment, a virus scanner for one.
-            Err(_) if tries < 10 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(50)); }
-            Err(error) => return Err(failed(&format!("could not be read ({}).", error.kind()))),
-        }
+/// Called once as the app ends. A message that is being filed at that moment has half a second.
+pub(crate) fn fold_at_exit() {
+    let Some(sync) = SYNC.get() else { return };
+    for _ in 0..20 {
+        if sync.fold_mirrors(std::time::Duration::ZERO) { return; }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -4460,6 +4480,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                 }
                 // One worker publishes lifecycle changes in order, including a disconnect.
                 reconcile::poll_reconnect_status(sync, link);
+                let _ = tokio::task::spawn_blocking(move || sync.fold_mirrors(FOLD_QUIET)).await;
             }
             tokio::time::sleep(BOARD_POLL_EVERY).await;
         }
@@ -5067,6 +5088,10 @@ fn valid_model_capability(capability: &crate::customai::ModelCapability) -> bool
 #[cfg(test)]
 #[path = "peer_sync_save_cost_tests.rs"]
 mod save_cost_tests;
+
+#[cfg(test)]
+#[path = "peer_sync_journal_tests.rs"]
+mod journal_tests;
 
 #[cfg(test)]
 mod tests {

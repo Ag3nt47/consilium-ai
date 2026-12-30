@@ -59,6 +59,11 @@ pub const KINDS: &[Kind] = &[
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage
+    // An answer of a local AI was moved to a linked computer (see `mesh`).
+    Kind { name: "mesh_move", fields: &[
+        ("agent", Shape::Id), ("node", Shape::Id), ("why", Shape::One(&["battery", "saver", "heat", "busy"])),
+        ("worked", Shape::YesNo), ("ms", Shape::Number),
+    ] },
     // lane: bridges-vault
     // lane: ui-browser-spatial
     // lane: security-compliance
