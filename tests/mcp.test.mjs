@@ -215,7 +215,7 @@ test("the window, the commands, the demo and the back end name the same things",
   }
 });
 
-test("a server is the person's choice, and a call runs unasked only where every command box does", () => {
+test("a server is the person's choice, and a call runs unasked only with chat Auto-run", () => {
   const rust = read("src-tauri/src/mcp.rs");
   const client = read("src-tauri/src/mcp_client.rs");
   const lib = read("src-tauri/src/lib.rs");
@@ -244,9 +244,10 @@ test("a server is the person's choice, and a call runs unasked only where every 
   assert.doesNotMatch(rust + client, /Command::new|std::process::Command|runcmd::run|shell_for|sh -c|cmd \/C/);
   // The server gets a cleared environment with a short list put back, then its own.
   assert.match(client, /command\.env_clear\(\);/);
-  // Auto-run: the call is made unasked only inside the branch that runs every command box of a
-  // cloud AI's fresh message in a chat with Auto-run on, and never for a local model or in a night-shift job, where nobody is watching.
-  assert.match(lib, /if auto_run::is_on\(engine\.store\.dir\(\), &e\.conversation\) && engine\.config\.is_member\(&e\.sender\) \{[\s\S]*?let night = night_shift::is_job\([\s\S]*?if !local && !night \{\n\s+mcp::run_unasked\(engine\.clone\(\), e\);\n\s+\}\n\s+run_in_turn\(engine, e, all\);\n\s+return;/);
+  // Automatic tool calls are limited to cloud AIs in owner chats with Auto-run outside Night Shift.
+  assert.equal(lib.match(/mcp::run_unasked\(/g).length, 1);
+  assert.match(lib, /if auto_run::is_on\(engine\.store\.dir\(\), &e\.conversation\) && engine\.config\.is_member\(&e\.sender\) \{[\s\S]*?let night = night_shift::is_job\([\s\S]*?if !local && !night && !mirror \{\n\s+mcp::run_unasked\(engine\.clone\(\), e\);\n\s+\}/);
+  assert.match(rust, /if !approved && \(engine\.held\(conversation\)[\s\S]*?!crate::auto_run::is_on\(engine\.store\.dir\(\), conversation\)[\s\S]*?mark_started\(&engine\.data, conversation, event_id, index\)\?;/);
   assert.equal(lib.match(/mcp::run_unasked\(/g).length, 1);
   // The result goes back as a command's result does, to the AI that asked.
   assert.match(rust, /engine\.send_command_result\(conversation, &text, vec!\[event\.sender\.clone\(\)\], &event\.id\)/);
@@ -311,7 +312,7 @@ test("the documentation quotes the limits and the words the code uses", () => {
   // The page says plainly what is not supported and what was not verified.
   for (const words of [
     "Servers reached over HTTP or SSE | **No.**", "Resources, prompts, sampling, roots, elicitation | **No.**",
-    "**a local\n  model's tool call always waits for Run**", "**A tool call always waits for Run under Always run.**",
+    "Local models' tool calls always wait for Run.", "**A tool call always waits for Run under Always run.**",
     "There is no \"always allow\" for a tool or a server.", "- **Windows and macOS.**", "- **A real model making a call.**", "- **The installed app.**",
   ]) {
     assert.ok(doc.includes(words), words);

@@ -1220,7 +1220,7 @@ function CommandBox({ event, fence, index, actions, reveal, writing, output, net
               )}
               {actions.autoRunChat && !actions.chatAutoRun && (
                 <button type="button" className="btn small-btn autorun-chat" disabled={running} onClick={() => actions.autoRunChat?.(event.id, index)}
-                  title="Run every command box in this chat without asking, after a warning. Only this chat; new chats start with it off.">
+                  title="Run eligible command boxes automatically in this chat, after a warning.">
                   Auto-run this chat
                 </button>
               )}
@@ -5199,34 +5199,43 @@ export default function App() {
   // sends the output to the AI that suggested it. Deny tells that AI not to run it.
   // "Auto-run this chat": on only in chats where the human accepted its warning (auto_run.rs).
   const [chatAutoRun, setChatAutoRunState] = useState(false);
+  const [chatFullCapacity, setChatFullCapacity] = useState(false);
+  const autoRunProject = meta?.workspace;
   // The chat whose auto-run setting has arrived. Until it matches `current` the request tray stays
   // hidden, so switching into an auto-run chat never flashes the tray open before it minimizes.
   const [chatAutoRunFor, setChatAutoRunFor] = useState<string | null>(null);
   // The box that asked for auto-run, or `{}` when it was asked from the composer with no box waiting.
   // `anchor` is the composer button it was asked from, so the warning can open out of that button.
-  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId?: string; index?: number; anchor?: { right: number; top: number } } | null>(null);
+  const [autoRunAsk, setAutoRunAsk] = useState<{ eventId?: string; index?: number; anchor?: { right: number; top: number }; fullCapacityWorkspace?: string } | null>(null);
   const autoRunPlace = autoRunAsk?.anchor
     ? autoRunBoxPlace(autoRunAsk.anchor, { width: window.innerWidth, height: window.innerHeight })
     : null;
   useEffect(() => {
     setChatAutoRunState(false);
+    setChatFullCapacity(false);
     setChatAutoRunFor(null);
     setAutoRunAsk(null);
     if (!current) return;
     let live = true;
     api.chatAutoRun(current)
-      .then((on) => { if (live) setChatAutoRunState(on); })
+      .then(({ on, full_capacity }) => {
+        if (!live) return;
+        setChatAutoRunState(on);
+        setChatFullCapacity(full_capacity);
+      })
       .catch(() => {})
       .finally(() => { if (live) setChatAutoRunFor(current); });
     return () => { live = false; };
-  }, [current]);
+  }, [current, autoRunProject]);
   const confirmAutoRun = () => {
     const ask = autoRunAsk;
     setAutoRunAsk(null);
     if (!current || !ask) return;
-    api.setChatAutoRun(current, true)
-      .then((on) => {
+    api.setChatAutoRun(current, true, ask.fullCapacityWorkspace)
+      .then(({ on, full_capacity }) => {
+        if (current !== currentRef.current) return;
         setChatAutoRunState(on);
+        setChatFullCapacity(full_capacity);
         if (ask.eventId !== undefined && ask.index !== undefined) commandActions.run(ask.eventId, ask.index);
       })
       .catch((err) => setError(`Couldn't turn on auto-run: ${err}`));
@@ -5234,7 +5243,11 @@ export default function App() {
   const stopAutoRun = () => {
     if (!current) return;
     api.setChatAutoRun(current, false)
-      .then((on) => setChatAutoRunState(on))
+      .then(({ on, full_capacity }) => {
+        if (current !== currentRef.current) return;
+        setChatAutoRunState(on);
+        setChatFullCapacity(full_capacity);
+      })
       .catch((err) => setError(`Couldn't turn off auto-run: ${err}`));
   };
   const [manualCommandRuns, setManualCommandRuns] = useState<ManualRun[]>([]);
@@ -5883,8 +5896,8 @@ export default function App() {
       }
       const ok = confirm(
         `Full capacity: every AI becomes Unrestricted in ${folder} and any conversation's own project folder. ` +
-          "They can run native shell commands, install software and change files there without asking first. " +
-          "Administrator/root elevation still requires a fresh REQUEST for one exact command and the normal OS prompt.\n\nContinue?",
+          "They can run native shell commands, change files and install project dependencies there without asking first. " +
+          "Administrator commands and installs outside the project require exact approval.\n\nContinue?",
       );
       if (!ok) return;
       await api.setDefaultWorkspace(folder);
@@ -6899,16 +6912,40 @@ export default function App() {
           >
             <div className={`autorun-root${autoRunPlace && autoRunPlace.link !== null ? " linked" : ""}`}>
             <div className="autorun-dialog">
-              <h3>Turn on Auto-run and auto-approve?</h3>
+              <h3>{chatAutoRun ? "Auto-run and auto-approve settings" : "Turn on Auto-run and auto-approve?"}</h3>
               <p>
-                Cloud AI command boxes in this chat will run right away, including commands that delete files,
-                rewrite git history, install software or need admin rights. Active local AIs can automatically run
-                ordinary commands; risky commands, Git pushes and branch switches, installs and administrator actions wait for review.
+                In chats this computer owns, eligible cloud command boxes can run automatically, including commands that delete files or rewrite Git history.
+                Software installs outside the project and administrator actions wait for review.
+                For active local AIs, risky commands, Git pushes and branch switches also wait for review.
               </p>
               <p>
-                With auto-continue enabled, Consilium also approves ordinary REQUEST prompts for you
-                after the AI turn. This setting applies only to this chat on this computer.
+                With auto-continue enabled, the computer that owns the chat can approve ordinary REQUEST prompts after the AI turn.
+                In linked chats, eligible new command boxes can run on the computer that wrote them when Full capacity is enabled there. Commands that require review wait there.
               </p>
+              {autoRunProject ? (
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={autoRunAsk.fullCapacityWorkspace === autoRunProject}
+                    onChange={(e) => setAutoRunAsk({ ...autoRunAsk, fullCapacityWorkspace: e.target.checked ? autoRunProject : undefined })}
+                  />
+                  <span>
+                    Full capacity for this chat
+                    <small>Give this chat's AIs unrestricted file and shell access on this computer, starting in {autoRunProject}.</small>
+                    <small>Open this chat on a linked computer to select its project folder and grant access there.</small>
+                  </span>
+                </label>
+              ) : (
+                <p>
+                  Full capacity requires a project folder for this chat on this computer.
+                  Each linked computer needs its own approval.{" "}
+                  <button type="button" className="link choose-project" onClick={() => {
+                    setAutoRunAsk(null);
+                    void chooseFolder();
+                  }}>Choose project folder</button>
+                  {" "}Then reopen Auto-run to review access.
+                </p>
+              )}
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
                 reads, and eligible commands can run without you seeing them first. Only this chat is affected: every new chat
@@ -6917,7 +6954,7 @@ export default function App() {
               <div className="autorun-buttons">
                 <button type="button" className="btn deny" onClick={() => setAutoRunAsk(null)}>Cancel</button>
                 <button type="button" className="btn approve" onClick={confirmAutoRun}>
-                  {autoRunAsk.eventId !== undefined ? "Turn on and run this box" : "Turn on auto-run"}
+                  {chatAutoRun ? "Save" : autoRunAsk.eventId !== undefined ? "Turn on and run this box" : "Turn on auto-run"}
                 </button>
               </div>
             </div>
@@ -7172,6 +7209,22 @@ export default function App() {
               <span>{oneUpdate.label}</span>
             </button>
             </UpdateMenu>
+            {current && chatAutoRun && (
+              <button
+                type="button"
+                className="btn small"
+                onClick={(event) => {
+                  const button = event.currentTarget.getBoundingClientRect();
+                  setAutoRunAsk({
+                    anchor: { right: button.right, top: button.top },
+                    fullCapacityWorkspace: chatFullCapacity ? autoRunProject ?? undefined : undefined,
+                  });
+                }}
+                title="Change this chat's Full capacity setting"
+              >
+                {chatFullCapacity ? "Full capacity on" : "Auto-run settings"}
+              </button>
+            )}
             {current && chatAutoRun && (
               <button
                 type="button"
