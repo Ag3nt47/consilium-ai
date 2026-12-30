@@ -1,6 +1,11 @@
 use super::*;
 use crate::test_support::temp_engine;
 
+thread_local! {
+    /// The engine that packets reach in a test. The one of the process belongs to the window.
+    pub(super) static HERE: std::cell::RefCell<Option<Arc<Engine>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn voters(names: &[&str]) -> Vec<Voter> {
     names.iter().map(|name| Voter { node: format!("node-{name}"), name: name.to_string() }).collect()
 }
@@ -154,8 +159,7 @@ fn a_linked_computer_cannot_line_up_votes_without_end() {
 async fn a_ballot_from_the_link_reaches_its_vote() {
     let bench = temp_engine("");
     crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
-    // The only test that sets it: it stands for the engine of the whole process.
-    ready(&bench.engine);
+    HERE.with(|here| *here.borrow_mut() = Some(bench.engine.clone()));
     let vote = begin(&bench.engine, "Ship?", &["Yes".into(), "No".into()], voters(&["here", "there"]), None, crate::store::now_ms()).unwrap();
     let dir = crate::test_support::temp("vote-packets");
     let sync = crate::peer_sync::Sync::new(Arc::new(crate::store::Store::new(dir.0.join("conversations")).unwrap()), &dir.0);
@@ -168,6 +172,7 @@ async fn a_ballot_from_the_link_reaches_its_vote() {
     let saved: Vec<Vote> = crate::saved::read_to_show(&bench.engine.data.join(FILE));
     assert_eq!(saved[0].ballots.iter().map(|one| (one.node.as_str(), one.choice)).collect::<Vec<_>>(), [("node-there", Some(1))]);
     assert!(sync.file(&packet, "Other computer").unwrap().is_none());
+    HERE.with(|here| here.borrow_mut().take());
 }
 
 /// Two linked computers over real, sealed connections on this machine: the heartbeat tells that the

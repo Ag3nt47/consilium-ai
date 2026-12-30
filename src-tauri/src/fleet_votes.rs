@@ -32,7 +32,9 @@ struct Place<'a>(&'a AtomicUsize);
 
 impl<'a> Place<'a> {
     fn take(waiting: &'a AtomicUsize) -> Option<Self> {
-        waiting.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |now| (now < MOST_WAITING).then_some(now + 1)).ok().map(|_| Place(waiting))
+        let place = Place(waiting);
+        // Dropped again at once when it was one too many.
+        (waiting.fetch_add(1, Ordering::SeqCst) < MOST_WAITING).then_some(place)
     }
 }
 
@@ -158,6 +160,12 @@ pub fn ready(engine: &Arc<Engine>) {
     let _ = ENGINE.set(Arc::downgrade(engine));
 }
 
+fn engine() -> Option<Arc<Engine>> {
+    #[cfg(test)]
+    if let Some(engine) = tests::HERE.with(|here| here.borrow().clone()) { return Some(engine); }
+    ENGINE.get().and_then(Weak::upgrade)
+}
+
 fn change<T>(data: &Path, work: impl FnOnce(&mut Vec<Vote>) -> T) -> Result<T, String> {
     let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let path = data.join(FILE);
@@ -264,7 +272,7 @@ fn envelope(wire: &Wire) -> Result<serde_json::Value, String> {
 /// A vote packet from a linked computer. The link checked who sent it and `peer_sync` that it is
 /// new. Whatever is wrong with it, it is dropped here: an error would hold up every other packet.
 pub fn take(packet: &PeerPacket, text: &str) {
-    let Some(engine) = ENGINE.get().and_then(Weak::upgrade) else { return };
+    let Some(engine) = engine() else { return };
     let Ok(wire) = serde_json::from_str::<Wire>(text) else { return };
     if let Some((question, options, vote, closes_at)) = heard(&engine, &packet.node_id, wire, crate::store::now_ms()) {
         let (host, from) = (engine.clone(), packet.node_id.clone());
