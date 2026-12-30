@@ -806,12 +806,13 @@ impl Council {
     }
 
     /// The person restarts `id`: what `stop_agent` did for the rest of this turn is undone. The AI
-    /// is asked again by the message that follows.
-    pub fn take_back(&self, id: &str) {
+    /// is asked again by the message that follows. False while its stopped answer is still being
+    /// put away: a message that joins the turn at that moment would not reach it.
+    pub fn take_back(&self, id: &str) -> bool {
         let mut st = self.shared.state.lock().unwrap();
-        if !st.live.contains(id) && st.stopped.remove(id) {
-            st.own_cancel.remove(id);
-        }
+        if st.live.contains(id) { return false; }
+        if st.stopped.remove(id) { st.own_cancel.remove(id); }
+        true
     }
 
     /// Runs the turn to its end.

@@ -47,9 +47,14 @@ async fn a_kill_ends_a_program_that_had_left_its_group() {
 /// Interrupt, kill and restart in real turns with made-up AIs, one of which never ends by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_ai_is_ended_and_asked_again() {
-    static ASKED: AtomicUsize = AtomicUsize::new(0);
-    let bench = played(r#"{"members":["claude"]}"#, |_, events| {
-        let first = ASKED.fetch_add(1, Ordering::SeqCst) == 0;
+    // Several times: the restart falls at another moment of the turn's end each time.
+    for _ in 0..12 { ended_and_asked_again().await; }
+}
+
+async fn ended_and_asked_again() {
+    let asked = AtomicUsize::new(0);
+    let bench = played(r#"{"members":["claude"]}"#, move |_, events| {
+        let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
         if first { std::thread::sleep(Duration::from_millis(1500)); }
         if events.iter().any(|event| event.text.starts_with("Restarted")) { "again".into() } else { "too late".into() }
     });

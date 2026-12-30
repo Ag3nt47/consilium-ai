@@ -3398,11 +3398,18 @@ don't repeat changes that are already made.",
     /// Asks `agents` again after the person ended their answers: in the turn that still runs, or in
     /// a new one as soon as that has ended.
     pub(crate) async fn ask_again(self: &Arc<Self>, conversation: &str, agents: &[String], text: &str) -> Result<Event, String> {
+        let live = self.running.lock().unwrap().get(conversation).map(|running| (running.council.clone(), running.turn.clone()));
+        if let Some((council, _)) = &live {
+            // The program is gone before the council has filed what became of it.
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !agents.iter().all(|agent| council.take_back(agent)) {
+                if std::time::Instant::now() >= until { return Err("The answer before has not ended, so nobody was asked again.".into()); }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         let e = self.store.append(conversation, council::CONSILIUM, "system", agents.to_vec(), text)?;
         self.ui.event(&e);
-        let live = self.running.lock().unwrap().get(conversation).map(|running| (running.council.clone(), running.turn.clone()));
         if let Some((council, turn)) = live {
-            for agent in agents { council.take_back(agent); }
             if matches!(self.join_turn(&council, conversation, &turn, &e, agents), JoinResult::Joined) { return Ok(e); }
         }
         for _ in 0..200 {
