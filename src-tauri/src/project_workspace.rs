@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
+const HTML_PREVIEW_LIMIT: u64 = 32 * 1024 * 1024;
 const ASSET_LIMIT: u64 = 12 * 1024 * 1024;
 const MODEL_LIMIT: u64 = 32 * 1024 * 1024;
 const SITE_SCAN_LIMIT: usize = 512;
@@ -305,6 +306,8 @@ pub struct Preview {
     pub kind: String,
     /// Editable text or a data URL. For HTML, `url` is a tokenized protocol route for its assets.
     pub content: String,
+    /// Large HTML is served over the preview protocol without sending its source over IPC.
+    pub source_omitted: bool,
     pub url: Option<String>,
     /// Hash of this file's bytes. Unlike `revision`, this excludes nearby HTML assets and is
     /// therefore suitable for optimistic concurrency checks while a human is editing.
@@ -1109,9 +1112,9 @@ fn valid_workspace_revision(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn site_revision(root: &Path, bytes: &[u8]) -> String {
+fn site_revision(root: &Path, file_revision: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(bytes);
+    hasher.update(file_revision.as_bytes());
     let mut entries = vec![(root.to_path_buf(), 0usize)];
     let mut found = Vec::new();
     while let Some((directory, depth)) = entries.pop() {
@@ -1263,12 +1266,16 @@ fn preview_from_bytes(
             "This file has no extension for a workspace renderer to claim.".to_string()
         })?;
     let relative = relative(root, file);
+    let size = bytes.len() as u64;
+    let source_omitted = kind == "html" && size > TEXT_LIMIT;
+    let file_revision = revision(&bytes);
     let (content, url) = match kind {
-        "html" => (
-            String::from_utf8(bytes.clone())
-                .map_err(|_| "The HTML file is not valid UTF-8.".to_string())?,
-            Some(preview_route(token, &relative)),
-        ),
+        "html" => {
+            let html = std::str::from_utf8(&bytes)
+                .map_err(|_| "The HTML file is not valid UTF-8.".to_string())?;
+            let content = if source_omitted { String::new() } else { html.to_owned() };
+            (content, Some(preview_route(token, &relative)))
+        }
         "image" | "svg" => (
             format!(
                 "data:{};base64,{}",
@@ -1282,12 +1289,12 @@ fn preview_from_bytes(
             Some(preview_route(token, &relative)),
         ),
         _ => (
-            String::from_utf8(bytes.clone())
-                .map_err(|_| "The project file is not valid UTF-8 text.".to_string())?,
+            std::str::from_utf8(&bytes)
+                .map_err(|_| "The project file is not valid UTF-8 text.".to_string())?
+                .to_owned(),
             None,
         ),
     };
-    let file_revision = revision(&bytes);
     Ok(Preview {
         name: file
             .file_name()
@@ -1297,16 +1304,17 @@ fn preview_from_bytes(
         path: relative,
         kind: kind.into(),
         content,
+        source_omitted,
         url,
         revision: if kind == "html" {
-            site_revision(root, &bytes)
+            site_revision(root, &file_revision)
         } else if extension(file) == "gltf" {
             gltf_revision(root, file, &bytes)
         } else {
             file_revision.clone()
         },
         file_revision,
-        size: bytes.len() as u64,
+        size,
     })
 }
 
@@ -1442,12 +1450,20 @@ fn read_previewable(root: &Path, requested: &str, linked: bool) -> Result<(PathB
         .or_else(|| (!extension(&opened.path).is_empty()).then_some("module"))
         .ok_or_else(|| "This file has no extension for a workspace renderer to claim.".to_string())?;
     let limit = match kind {
+        "html" => HTML_PREVIEW_LIMIT,
         "image" | "svg" => ASSET_LIMIT,
         "model" | "step" | "module" => MODEL_LIMIT,
         _ => TEXT_LIMIT,
     };
     let limit = if linked { limit.min(SYNC_FILE_LIMIT) } else { limit };
     if opened.size > limit {
+        if kind == "html" {
+            return Err(format!(
+                "This HTML file is {} bytes. The Workspace preview limit is {} MiB. Use smaller embedded assets or move them into separate project files.",
+                opened.size,
+                limit / (1024 * 1024),
+            ));
+        }
         return Err(format!(
             "This {kind} file is too large for the workspace preview."
         ));
@@ -1595,6 +1611,10 @@ pub fn save(
         return Err(
             "Only HTML and Markdown/book files are editable in Project Workspace v2.".into(),
         );
+    }
+    if kind == "html" && opened.size > TEXT_LIMIT {
+        return preview_in_root(&token, &root, requested, false)
+            .map(|current| SaveResult::Conflict { current });
     }
     let current = bounded_read(opened.file, TEXT_LIMIT)?;
     if revision(&current) != base_revision {
@@ -1869,6 +1889,8 @@ fn serve_protocol(
             let kind = preview_kind(&file).or_else(|| (!extension(&file).is_empty()).then_some("module"));
             let limit = if linked {
                 SYNC_FILE_LIMIT
+            } else if kind == Some("html") {
+                HTML_PREVIEW_LIMIT
             } else if matches!(kind, Some("model" | "step" | "module")) {
                 MODEL_LIMIT
             } else {
@@ -1989,10 +2011,47 @@ mod tests {
         assert_eq!(first.kind, "html");
         assert_eq!(first.url, second.url);
         assert_eq!(first.path, "site/index.html");
+        assert!(!first.source_omitted);
         assert!(first.content.contains("<!doctype html>"));
         let markdown = preview(&conversation, &root, "notes.md").unwrap();
         assert_eq!(markdown.kind, "markdown");
         assert!(markdown.content.contains("# Safe"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_html_renders_without_loading_the_editor_and_preserves_a_stale_draft() {
+        let _serial = isolated_roots();
+        let root = fixture();
+        let conversation = conversation();
+        let initial = preview(&conversation, &root, "site/index.html").unwrap();
+        let html = format!("<!doctype html><img src=\"/assets/logo.png\"><!--{}-->", "x".repeat(ASSET_LIMIT as usize));
+        let path = root.join(&initial.path);
+        std::fs::write(&path, &html).unwrap();
+
+        let large = preview(&conversation, &root, &initial.path).unwrap();
+        assert!(large.source_omitted);
+        assert!(large.content.is_empty());
+        assert_eq!(large.size, html.len() as u64);
+        assert_ne!(large.file_revision, initial.file_revision);
+        let route = large.url.as_deref().unwrap();
+        let served = fetch_route(route);
+        assert_eq!(served.status(), 200);
+        assert_eq!(served.headers()["content-security-policy"], HTML_CSP);
+        assert!(served.body().ends_with(b"-->"));
+        let token = route.split('/').next().unwrap();
+        let rewritten = format!("<img src=\"/{token}/assets/logo.png\">");
+        assert!(served.body().windows(rewritten.len()).any(|part| part == rewritten.as_bytes()));
+
+        let result = save_fixture(&conversation, &root, &initial.path, "<p>Draft</p>", &initial.file_revision).unwrap();
+        let SaveResult::Conflict { current } = result else { panic!("the on-disk change must win admission") };
+        assert_eq!(current, large);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), html);
+
+        assert!(read_previewable(&root, &initial.path, true).unwrap_err().contains("8 MiB"));
+        File::options().write(true).open(&path).unwrap().set_len(HTML_PREVIEW_LIMIT + 1).unwrap();
+        assert!(preview(&conversation, &root, &initial.path).unwrap_err().contains("32 MiB"));
+        assert_eq!(fetch_route(route).status(), 404);
         std::fs::remove_dir_all(root).unwrap();
     }
 
