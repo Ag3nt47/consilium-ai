@@ -4809,10 +4809,11 @@ export default function App() {
       const message = await api.runCouncilHarness(current, agent, prompt, harnessId);
       if (message.conversation !== current) {
         ownSendRef.current = false;
-        void refreshList().catch(() => undefined);
+        const list = await refreshList().catch(() => null);
         if (current === currentRef.current) {
           // The user just submitted the harness dialog, which closes after this call returns.
-          if (mayInterrupt({ ...heldWork.current(), dialogOpen: false, editingOther: false })) {
+          if (list?.some((chat) => chat.id === message.conversation) &&
+              mayInterrupt({ ...heldWork.current(), dialogOpen: false, editingOther: false })) {
             setCurrent(message.conversation);
           } else {
             const notice = "Harness started in a new chat. Open it from the conversation list.";

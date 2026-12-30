@@ -17,7 +17,7 @@ A new Consilium version may bring a newer built-in engine. The newer of the two 
 ## Three ways to use it
 
 - Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use SwitchBlade automatically with local AIs**.
-- Pick **Council → Harnesses → SwitchBlade**, choose an available local AI and run a task. If a Council turn is active, Consilium opens a new chat with the same project folder. This works with automatic help off. The assigned pilot is saved on this computer.
+- Pick **Council → Harnesses → SwitchBlade**, choose an available local AI and run a task. If a Council turn is active, Consilium opens a new chat with the same project folder. Both chats may edit files in that folder. This works with automatic help off. The assigned pilot is saved on this computer.
 - Start a message to a local AI with **/switchblade** for one explicit request.
 
 | Try this | What happens |

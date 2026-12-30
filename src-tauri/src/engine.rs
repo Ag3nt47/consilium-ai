@@ -551,8 +551,8 @@ impl Engine {
         self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback, request_key, &peers)
     }
 
-    /// Give the selected pilot a dedicated turn. Built-in workflows can start a new conversation
-    /// when the current conversation's turn is already owned by another worker.
+    /// Give the selected pilot a dedicated turn. If another worker owns the current turn,
+    /// start an eligible harness in its own conversation.
     pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str, harness_id: Option<&str>) -> Result<Event, String> {
         let prompt = prompt.trim();
         if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
@@ -594,10 +594,20 @@ impl Engine {
         let (run_id, lock) = match reserved {
             Some(lock) => (origin.id, lock),
             None => {
+                let adapter = harness_id.and_then(|id| id.strip_prefix("app:"))
+                    .and_then(|id| id.split_once(':')).map(|(_, adapter)| adapter);
+                if matches!(adapter, Some("artex" | "strix" | "decepticon" | "pent-agi")) {
+                    return Err(busy.into());
+                }
                 let name = match harness_id {
                     Some("super") if prompt.starts_with("/switchblade ") => "SwitchBlade",
                     Some("game") if prompt.starts_with("Run the Game Development harness.\n\n") => "Game Development",
                     Some("code") if prompt.starts_with("Run the Code Analysis harness.\n\n") => "Code Analysis",
+                    Some(harness) if harness.starts_with("custom:") || harness.starts_with("app:") => {
+                        prompt.lines().next().and_then(|line| line.strip_prefix("Run the "))
+                            .and_then(|line| line.strip_suffix(" harness.")).filter(|name| !name.trim().is_empty())
+                            .ok_or("The harness is missing its name.")?
+                    }
                     _ => return Err(busy.into()),
                 };
                 let private_pilot = agents::by_id(agent).is_some_and(|pilot| {
@@ -605,7 +615,7 @@ impl Engine {
                         || pilot.provider.and_then(|provider| provider.prefer.first())
                             .is_some_and(|model| crate::red_team::private_marker(model).is_some())
                 });
-                if self.held(id) || private_pilot {
+                if private_pilot {
                     return Err(busy.into());
                 }
                 let chat = self.store.create_with_workspace(name, origin.workspace)?;
@@ -5709,6 +5719,9 @@ mod tests {
 
         let task = "/switchblade 2 + 3";
         assert!(engine.run_council_harness(&id, pilot, task, None).is_err());
+        let reference = "Run the Strix harness.\n\nTask\nCheck startup.";
+        assert!(engine.run_council_harness(&id, pilot, reference, Some("reference:strix")).is_err());
+        assert!(engine.run_council_harness(&id, pilot, reference, Some("app:own:strix")).is_err());
         assert_eq!(engine.store.list().len(), 1);
         let message = engine.run_council_harness(&id, pilot, task, Some("super")).unwrap();
         assert_ne!(message.conversation, id);
@@ -5721,6 +5734,18 @@ mod tests {
         assert!(!crate::auto_run::is_on(&dir.0, &child.id));
         let pending = engine.journal.pending_checked(&child.id).unwrap().unwrap();
         assert_eq!(pending.harness_agent.as_deref(), Some(pilot));
+        crate::held::hold(&dir.0, &id, false).unwrap();
+        for (harness, title) in [("custom:smoke", "Smoke test"), ("app:built-in:blender", "Blender")] {
+            let prompt = format!("Run the {title} harness.\n\nTask\nCheck startup.");
+            let event = engine.run_council_harness(&id, pilot, &prompt, Some(harness)).unwrap();
+            assert_ne!(event.conversation, id);
+            assert_eq!(event.to, [pilot]);
+            let chat = engine.store.meta(&event.conversation).unwrap();
+            assert_eq!(chat.title, title);
+            assert_eq!(chat.workspace, workspace);
+        }
+        assert!(engine.held(&id));
+        assert!(engine.store.load(&id).unwrap().is_empty());
         drop(lock);
         let idle = engine.run_council_harness(&id, pilot, task, Some("super")).unwrap();
         assert_eq!(idle.conversation, id);
@@ -7089,7 +7114,7 @@ mod tests {
         assert!(!app.bench.measured_exhausted("gpt", store::now_ms()));
         assert!(app.automatic_members(&conv, &candidates).is_empty());
 
-        app.run_council_harness(&conv, "gpt", "Review this file").unwrap();
+        app.run_council_harness(&conv, "gpt", "Review this file", None).unwrap();
         until_idle(&[&app, &other], &conv).await;
         let events = app.store.load(&conv).unwrap();
         assert_eq!(
@@ -7108,7 +7133,7 @@ mod tests {
         assert!(app.bench.measured_exhausted("gpt", now));
         assert!(app.bench.until("gpt", now).is_none(), "no separate cooldown");
 
-        let error = app.run_council_harness(&conv, "gpt", "Review this file")
+        let error = app.run_council_harness(&conv, "gpt", "Review this file", None)
             .expect_err("an exhausted runner must be rejected");
         assert!(error.contains("unavailable"));
         assert!(app.store.load(&conv).unwrap().is_empty());
@@ -7119,8 +7144,8 @@ mod tests {
     async fn council_harness_rejects_busy_and_unavailable_runs_without_posting() {
         let (app, other, dir) = pair(1);
         let conv = app.store.create("Harness checks").unwrap().id;
-        let run = |agent: &str| app.run_council_harness(&conv, agent, "Review this file");
-        assert!(app.run_council_harness(&conv, "gpt", "   ").is_err());
+        let run = |agent: &str| app.run_council_harness(&conv, agent, "Review this file", None);
+        assert!(app.run_council_harness(&conv, "gpt", "   ", None).is_err());
         assert!(run("gemini").is_err(), "a non-member cannot run a harness");
         let lock = other.store.try_turn_lock(&conv).unwrap();
         assert!(run("gpt").is_err(), "do not join the other process's turn");
@@ -7143,7 +7168,7 @@ mod tests {
         crate::held::hold(app.store.dir(), &conv, false).unwrap();
         let literals = "@org/pkg, @react-three/fiber, @tauri-apps/api and person@gpt.test."; // consilium-allow-secret-scan (reserved test domain with AI handle)
         let event = app.run_council_harness(&conv, "claude",
-            &format!("Review @gpt, @all, @everyone-peer, @unknown-peer, {literals}")).unwrap();
+            &format!("Review @gpt, @all, @everyone-peer, @unknown-peer, {literals}"), None).unwrap();
         assert_eq!(event.to, ["claude"]);
         assert!(event.text.starts_with("@claude Review "));
         assert!(event.text.ends_with(literals));
@@ -7182,7 +7207,7 @@ mod tests {
         };
         let first = open(Box::new(drop));
         let conv = first.store.create("Harness restart").unwrap().id;
-        first.run_council_harness(&conv, "gpt", "Check the save flow").unwrap();
+        first.run_council_harness(&conv, "gpt", "Check the save flow", None).unwrap();
         drop(first); // The request was persisted but the worker never ran.
         let resumed = open(Box::new(|task| { tokio::spawn(task); }));
         resumed.resume_interrupted(Some(&conv));

@@ -112,6 +112,8 @@ test("Add and the Council hover tree open the harness runner without using the c
   assert.match(dialog, /catalogItem && draftPicker\(catalogItem\)/);
   assert.match(dialog, /cards = references\.filter/);
   assert.match(dialog, /catalogItem && add\(catalogItem\)/);
+  assert.match(dialog, /selected\.kind !== "reference" && !referenceApp && !runner\?\.red_team/);
+  assert.match(dialog, /Both chats may edit files in the same project folder/);
   const picker = read("PilotPicker.tsx");
   assert.match(picker, /menu\.assign\(harness, agent\)/);
   assert.match(picker, /PILOT_ACTION = "Choose Pilot Ai"/);
@@ -121,7 +123,8 @@ test("Add and the Council hover tree open the harness runner without using the c
   assert.match(picker, /option\("", "No pilot assigned"\)/);
   const launch = ui.slice(ui.indexOf("async function launchHarness"), ui.indexOf("async function requestStatus"));
   assert.match(launch, /api\.runCouncilHarness\(current, agent, prompt, harnessId\)/);
-  assert.match(launch, /if \(mayInterrupt\(\{ \.\.\.heldWork\.current\(\), dialogOpen: false, editingOther: false \}\)\) \{\s*setCurrent\(message\.conversation\)/);
+  assert.match(launch, /await refreshList\(\)/);
+  assert.match(launch, /mayInterrupt\(\{ \.\.\.heldWork\.current\(\), dialogOpen: false, editingOther: false \}\)\) \{\s*setCurrent\(message\.conversation\)/);
   assert.doesNotMatch(launch, /composerTargets|setDraft|setPending|api\.send\(/);
   assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt, harnessId \}\)/);
 });

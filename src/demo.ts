@@ -1441,7 +1441,7 @@ export const demoApi = {
   saveApproval: async () => ({ ...demoCouncilForApprovals }),
   forgetApproval: async () => ({ ...demoCouncilForApprovals }),
   appHarness: async (): Promise<HarnessView> => demoHarness(),
-  runCouncilHarness: async (id: string, agent: string, prompt: string) =>
+  runCouncilHarness: async (id: string, agent: string, prompt: string, _harnessId?: string) =>
     demoLive.say("human", `@${agent} ${prompt}`, "message", [agent], id),
   refreshAppHarness: async (): Promise<HarnessView> => demoHarness(),
   openAppHarnessFolder: async () => { throw new Error("The adapters folder opens in the app, not the demo"); },
