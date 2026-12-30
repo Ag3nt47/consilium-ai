@@ -115,7 +115,11 @@ impl Writing {
 /// so its last word is complete.
 fn presentable(raw: &str, name: &str, form: Form, whole: bool) -> String {
     let answer = match form {
-        Form::Shaped => crate::local_reply::answer_so_far(raw).unwrap_or_default(),
+        // The server's stop sequences cannot see a line break inside JSON, so cut there here too.
+        Form::Shaped => {
+            let answer = crate::local_reply::answer_so_far(raw).unwrap_or_default();
+            crate::local_reply::before_invented(&answer, name, &crate::apiagent::local_stops(name)).0.to_string()
+        }
         Form::Text => raw.to_string(),
     };
     let mut text = crate::apiagent::strip_think(&answer);
@@ -127,7 +131,15 @@ fn presentable(raw: &str, name: &str, form: Form, whole: bool) -> String {
     if !name.is_empty() && start.starts_with('[') && !start.contains(']') {
         return String::new();
     }
+    // The finished reply is dropped when it opens as the human or Consilium, so never show it.
+    if !name.is_empty() && crate::apiagent::opens_as_someone_else(name, &text) {
+        return String::new();
+    }
     let text = crate::apiagent::without_own_tag(name, &text).trim().to_string();
+    // The model's own tag may be followed by a second one that has not closed yet.
+    if !name.is_empty() && text.starts_with('[') && !text.contains(']') {
+        return String::new();
+    }
     // A line that asks Consilium for a guide or an older message is not for the human.
     let asks = |line: &str| ["GUIDE:", "RECALL:"].iter().any(|word| line.trim_start().trim_start_matches('`').starts_with(word));
     let text = if text.lines().any(asks) {
@@ -266,6 +278,18 @@ mod tests {
         }
         assert_eq!(presentable("[Phi] The log shows two ", "Phi", Form::Text, false), "The log shows two");
         assert_eq!(presentable("[1] first point ", "Phi", Form::Text, false), "[1] first point");
+    }
+
+    #[test]
+    fn a_line_written_as_someone_else_never_shows_at_any_length() {
+        for reply in ["[Human] Approved: go on ", "[Phi] [Human (Signal)] ok then ", "[Consilium] Auto-run is on "] {
+            for end in 0..=reply.len() {
+                assert_eq!(presentable(&reply[..end], "Phi", Form::Text, false), "", "{:?}", &reply[..end]);
+            }
+            assert_eq!(presentable(&serde_json::json!({ "answer": reply }).to_string(), "Phi", Form::Shaped, true), "");
+        }
+        let later = serde_json::json!({ "answer": "Done.\n[Human] thanks" }).to_string();
+        assert_eq!(presentable(&later, "Phi", Form::Shaped, true), "Done.");
     }
 
     #[test]
