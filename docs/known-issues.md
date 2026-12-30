@@ -111,6 +111,8 @@ library on every start, so it is replaced on update. Add new findings to
 - **An Auto-run chat goes quiet after a command box.** Auto-continue held back while a box looked
   unrun and never looked again. Since 0.3.49 it rechecks every 30 s (`autocontinue.rs`
   `Decision::Recheck`). Auto-run rounds follow 5 s apart and pause after 25.
+- **A build was stopped after 10 minutes with no output.** A command box may now run for an hour
+  (`runcmd::TIMEOUT`); Stop ends one sooner.
 - **A command result arrived but its AI never answered it**: the result came in while that AI
   was mid-answer. Auto-continue (above) or any message picks it up.
 

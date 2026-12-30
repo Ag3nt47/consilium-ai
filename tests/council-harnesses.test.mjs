@@ -122,6 +122,9 @@ test("Add and the Council hover tree open the harness runner without using the c
   const launch = ui.slice(ui.indexOf("async function launchHarness"), ui.indexOf("async function requestStatus"));
   assert.match(launch, /api\.runCouncilHarness\(current, agent, prompt\)/);
   assert.doesNotMatch(launch, /composerTargets|setDraft|setPending|api\.send\(/);
+  // A run joins the turn at work, so neither the dialog nor the launch waits for an idle chat.
+  assert.doesNotMatch(launch, /busy/);
+  assert.doesNotMatch(dialog, /Wait for the current turn/);
   assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt \}\)/);
 });
 

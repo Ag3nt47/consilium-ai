@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 use crate::one_shot::{self, End};
 use crate::store::Event;
 
-/// Longest a command may run before it is stopped.
-const TIMEOUT: Duration = Duration::from_secs(600);
+/// Longest a command may run before it is stopped. A game or release build often needs more than
+/// ten minutes; the person can end a box sooner with Stop (`live_runs`).
+const TIMEOUT: Duration = Duration::from_secs(3600);
 /// Output kept for the AI; longer output keeps its start and end.
 const MAX_OUTPUT: usize = 12_000;
 /// Bytes kept of each of a command's two outputs, so one that prints without end does not fill the
@@ -1626,7 +1627,7 @@ mod unknown_outcome_tests {
     #[test]
     fn a_saved_report_with_no_output_is_handled() {
         let r = reference("ev", 0);
-        let report = format!("Ran command from Claude's message (stopped after 10 minutes without finishing, 600.0 s):\n(no output)\n{r}");
+        let report = format!("Ran command from Claude's message (stopped after 60 minutes without finishing, 3600.0 s):\n(no output)\n{r}");
         assert!(handled_in(
             [("human", "message", report.as_str())],
             &r,

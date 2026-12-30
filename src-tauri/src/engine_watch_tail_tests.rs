@@ -63,7 +63,7 @@ fn line_of(conversation: &str, seq: u64, sender: &str, kind: &str, to: &[&str], 
         id: uuid::Uuid::new_v4().to_string(), seq, ts: store::now_ms(), conversation: conversation.into(),
         sender: sender.into(), kind: kind.into(), to: to.iter().map(|id| id.to_string()).collect(), text: text.into(),
         requests: vec![], add_ai: vec![], seen: vec![], usage: None, attachments: vec![], via: None, source_event: None,
-        trigger: None, signal_group: None,
+        trigger: None, signal_group: None, harness: false,
     };
     let mut line = serde_json::to_vec(&event).unwrap();
     line.push(b'\n');
