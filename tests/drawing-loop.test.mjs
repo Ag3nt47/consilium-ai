@@ -69,9 +69,9 @@ test("a workspace pane nobody can see does not read its file", () => {
   assert.match(workspace, /\[conversation, eco, idle, onObserved/, "it reads again when it is back in view");
 });
 
-test("the three update checks read their files away from the window's thread", () => {
+test("update checks and installed tool discovery run away from the window's thread", () => {
   const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-  for (const name of ["update_available", "offline_update_status", "ui_update_available"]) {
+  for (const name of ["update_available", "offline_update_status", "ui_update_available", "tool_catalog"]) {
     assert.match(lib, new RegExp(`async fn ${name}\\(\\) -> Result<[^{]+\\{\\s+ui_request::blocking\\(`), name);
   }
 });

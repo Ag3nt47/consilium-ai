@@ -869,7 +869,7 @@ function demoScorecard(id: string | null, from: number): ScorecardReport {
 
 /** The App harness list as a Mac with Blender, ffmpeg and one adapter of the person's own would show it. */
 function demoHarness(): HarnessView {
-  const rule = "\nTo drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 10 minutes. An app not listed is not installed.";
+  const rule = "\nTo drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 60 minutes. An app not listed is not installed.";
   const blender = "/Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 1 --python {script}";
   const ffmpeg = "/opt/homebrew/bin/ffmpeg -hide_banner -nostdin -n -i {input} {output}";
   const graphviz = "/opt/homebrew/bin/dot -Tsvg {input} -o {output}";
@@ -1405,7 +1405,7 @@ export const demoApi = {
     const load = Object.entries(demoWindowFiles).find(([file]) => file.endsWith(`/${name}`))?.[1];
     if (!load) throw new Error(`The demo has no file at ${path}.`);
     const content = await load();
-    return { path, name, workspace_root: expectedWorkspace, kind: "html" as const, content, url: null, file_revision: "demo", revision: "demo", size: content.length };
+    return { path, name, workspace_root: expectedWorkspace, kind: "html" as const, content, source_omitted: false, url: null, file_revision: "demo", revision: "demo", size: content.length };
   },
   tasksStagePlan: async (_id: string, plan: string, priority: TaskPriority) => {
     const titles = plan.split(/\r?\n/).map((line) => line
@@ -1494,6 +1494,7 @@ export const demoApi = {
     { name: "AnonRouter", source: "https://anonrouter.ai", about: "privacy router for AI model APIs", installed: null, detectable: false, install_command: "pip3 install --user anonrouter-confidential==0.1.3.post1" },
     { name: "REA (Reverse Engineer Anything)", source: "https://github.com/morluto/rea", about: "reverse-engineering MCP server", installed: "/usr/local/bin/rea", detectable: true, install_command: "npm install --global --ignore-scripts rea-agents@6.9.0" },
     { name: "Ghidra", source: "https://github.com/NationalSecurityAgency/ghidra", about: "decompiler REA uses for native programs", installed: null, detectable: true, install_command: null },
+    { name: "Cisco Skill Scanner", source: "https://github.com/cisco-ai-defense/skill-scanner", about: "optional scanner for agent skill folders", installed: null, detectable: true, install_command: "pip3 install --user cisco-ai-skill-scanner==2.3.4", approved_singly: true },
   ],
   cliStatus: async () => ({ installed: true, path: "~/.local/bin/consilium", command: "consilium chat", note: "" }),
   installCli: async () => ({ installed: true, path: "~/.local/bin/consilium", command: "consilium chat", note: "" }),
@@ -1610,8 +1611,9 @@ export const demoApi = {
   sessionSafetyStatus: async () => null,
   sessionSafetyRestore: async () => "Demo: restored session safety snapshot",
   // Calls the app gained after demo mode was written; harmless no-ops in the browser preview.
-  chatAutoRun: async () => false,
-  setChatAutoRun: async (_c: string, on: boolean) => on,
+  chatAutoRun: async () => ({ on: false, full_capacity: false }),
+  setChatAutoRun: async (_c: string, on: boolean, fullCapacityWorkspace?: string) =>
+    ({ on, full_capacity: on && !!fullCapacityWorkspace }),
   recheckChatAutoRun: async (_conversation: string) => undefined,
   switchedOff: async () => [] as string[],
   setAiOn: async () => [] as string[],

@@ -345,7 +345,7 @@ For a computer with only ffmpeg it reads:
 ```text
 Apps on this computer you can drive:
 - ffmpeg 6.1.1 (command line): convert and compress media; cut, join and resize; pull out frames or sound. `/usr/local/bin/ffmpeg -hide_banner -nostdin -n -i {input} {output}`; no script: an option goes before the path it applies to. Caution: A long encode can use every processor core.
-To drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 10 minutes. An app not listed is not installed.
+To drive one, even with tools of your own: write the script to a file in the project folder, show it, say where the result will be written, and run the form in a command box with real paths for the {placeholders}; the person approves it like any command. A box stops after 60 minutes. An app not listed is not installed.
 ```
 
 Each app's full line carries its marks: `untested` for a command form that was not run when the adapter

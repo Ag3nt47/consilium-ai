@@ -59,8 +59,8 @@ test("the night never pushes, and its commands are held to the stricter rule", (
   const shift = read("src-tauri/src/night_shift.rs");
   assert.doesNotMatch(copy + shift, /"push"|"publish"/);
   assert.match(copy, /"remote", "remove"/);
-  assert.match(read("src-tauri/src/lib.rs"), /local_auto_run_policy\(local \|\| night, false, false, b\)/);
-  assert.match(read("src-tauri/src/lib.rs"), /if !local && !night \{\s*mcp::run_unasked/);
+  assert.match(read("src-tauri/src/lib.rs"), /chat_auto_run_box_policy\(local \|\| night, false, false, block\)/);
+  assert.match(read("src-tauri/src/lib.rs"), /if !local && !night && !mirror \{\s*mcp::run_unasked/);
 });
 
 test("every night command the window calls exists", () => {

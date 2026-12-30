@@ -7,6 +7,11 @@ export function catalogInstallText(tool: CatalogTool): string {
   return `Install from the tool catalog: ${tool.name}. Run this exact command once, check the tool works, and record it with a REMEMBER: line. INSTALL_COMMAND_JSON: ${JSON.stringify(tool.install_command)}`;
 }
 
+/** What "Install all tools" covers: tools not yet installed, minus those approved one at a time. */
+export function installAllTools(tools: readonly CatalogTool[]): CatalogTool[] {
+  return tools.filter((tool) => !tool.installed && !tool.approved_singly);
+}
+
 function askText(tool: CatalogTool): string {
   return `Please install ${tool.name} (${tool.source}) from the tool catalog. Find the official, pinned install command for this computer and ask me with an INSTALL_COMMAND_JSON request.`;
 }
@@ -68,7 +73,7 @@ export function ToolsSettings({
       .then(() => setNote(`Sent to ${ais.find((a) => a.id === to)?.name ?? to} about ${name}. Watch the chat for the result.`))
       .catch((e) => setNote(`Couldn't send it: ${e}`));
 
-  const uninstalled = tools?.filter((t) => !t.installed) ?? [];
+  const uninstalled = installAllTools(tools ?? []);
   const installAll = () => {
     if (!uninstalled.length || !to) return;
     const names = uninstalled.map((t) => t.name).join(", ");
@@ -100,7 +105,7 @@ export function ToolsSettings({
         <button
           className="btn small-btn"
           disabled={!to || !uninstalled.length}
-          title={uninstalled.length ? `Request installation of all ${uninstalled.length} uninstalled catalog tools` : "All catalog tools are already installed"}
+          title={uninstalled.length ? `Request installation of all ${uninstalled.length} uninstalled catalog tools` : "Nothing left for Install all: optional tools install from their own buttons"}
           onClick={installAll}
         >
           Install all tools ({uninstalled.length})
@@ -123,6 +128,11 @@ export function ToolsSettings({
                 >
                   {tool.installed ? "Installed" : tool.detectable ? "Not installed" : "Unknown"}
                 </span>
+                {tool.approved_singly && (
+                  <span className="muted small" title="Install all tools leaves this out: it installs only from its own button">
+                    Optional · approved by itself
+                  </span>
+                )}
                 {tool.install_command ? (
                   <button
                     className="btn small-btn"

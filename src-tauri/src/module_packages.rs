@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PACKAGE_VERSION: u32 = 1;
@@ -26,11 +27,17 @@ const MAX_PUBLISHERS: usize = 128;
 pub(crate) const PACKAGE_META_FILE: &str = ".package.json";
 const TRUSTED_PUBLISHERS_FILE: &str = "trusted-publishers.json";
 
+// Serialize automatic installs with manual changes to the target and the trust store.
+static WRITE: Mutex<()> = Mutex::new(());
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledModulePackage {
     pub publisher_id: String,
     pub key_id: String,
+    /// Old installs have no proof of which public key the key ID referred to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     pub algorithm: String,
     pub manifest_sha256: String,
     pub installed_version: String,
@@ -120,6 +127,7 @@ pub fn module_publisher_add(
     public_key: String,
     note: String,
 ) -> Result<Vec<TrustedPublisher>, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = modules::directory()?;
     add_publisher_in(
         &dir.join(TRUSTED_PUBLISHERS_FILE),
@@ -135,6 +143,7 @@ pub fn module_publisher_remove(
     publisher_id: String,
     key_id: String,
 ) -> Result<Vec<TrustedPublisher>, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = modules::directory()?;
     remove_publisher_in(&dir.join(TRUSTED_PUBLISHERS_FILE), &publisher_id, &key_id)
 }
@@ -151,6 +160,7 @@ pub fn install_module_package(
     allow_replace: bool,
     expected: InspectedPackageExpectation,
 ) -> Result<ModuleCatalog, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = modules::directory()?;
     install_package_in(
         &dir,
@@ -164,6 +174,7 @@ pub fn install_module_package(
 
 #[tauri::command]
 pub fn remove_module(id: String) -> Result<ModuleCatalog, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = modules::directory()?;
     remove_module_in(&dir, &id).map(modules::with_builtin_modules)
 }
@@ -284,16 +295,12 @@ pub(crate) fn read_installed_metadata(
 pub(crate) fn verified_installed_metadata(
     module_dir: &Path,
     manifest_version: &str,
+    manifest: &[u8],
 ) -> Result<Option<InstalledModulePackage>, String> {
     let Some(metadata) = read_installed_metadata(module_dir)? else {
         return Ok(None);
     };
-    let manifest = read_regular_bytes(
-        &module_dir.join(MANIFEST),
-        MAX_MANIFEST_BYTES as u64,
-        MANIFEST,
-    )?;
-    let digest = sha256_hex(&manifest);
+    let digest = sha256_hex(manifest);
     if metadata.algorithm != ALGORITHM
         || metadata.manifest_sha256 != digest
         || metadata.installed_version != manifest_version
@@ -769,6 +776,14 @@ fn classify_existing(
     }
 }
 
+fn verifies(entry: &TrustedPublisher, digest: &str, signature: &[u8; 64]) -> Result<bool, String> {
+    let raw_key = decode_public_key_32(&entry.public_key)?;
+    let message = canonical_signing_message(&entry.publisher_id, &entry.key_id, digest);
+    Ok(UnparsedPublicKey::new(&ED25519, &raw_key)
+        .verify(message.as_bytes(), signature)
+        .is_ok())
+}
+
 fn inspect_and_prepare(
     modules_dir: &Path,
     store_path: &Path,
@@ -826,12 +841,7 @@ fn inspect_and_prepare(
             )),
         ),
         Some(entry) => {
-            let raw_key = decode_public_key_32(&entry.public_key)?;
-            let message =
-                canonical_signing_message(&pkg.publisher_id, &pkg.key_id, &pkg.manifest_sha256);
-            let verified = UnparsedPublicKey::new(&ED25519, &raw_key)
-                .verify(message.as_bytes(), &signature)
-                .is_ok();
+            let verified = verifies(&entry, &pkg.manifest_sha256, &signature)?;
             let err = if verified {
                 None
             } else {
@@ -867,6 +877,7 @@ fn inspect_and_prepare(
     let meta = InstalledModulePackage {
         publisher_id: pkg.publisher_id.clone(),
         key_id: pkg.key_id.clone(),
+        signature: Some(STANDARD.encode(signature)),
         algorithm: pkg.algorithm.clone(),
         manifest_sha256: pkg.manifest_sha256.clone(),
         installed_version: module.version.clone(),
@@ -920,6 +931,154 @@ fn inspect_package_in(
     inspect_and_prepare(modules_dir, store_path, package_path).map(|prepared| prepared.inspection)
 }
 
+/// Revalidate the installed manifest and its retained signature against today's trust store.
+/// A publisher can remove a key and reuse its ID. A match on those IDs alone is insufficient.
+pub(crate) fn signed_modules(
+    modules_dir: &Path,
+) -> Result<Vec<(modules::InstalledModule, String)>, String> {
+    let publishers = list_publishers_in(&modules_dir.join(TRUSTED_PUBLISHERS_FILE))?;
+    if publishers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut signed = Vec::new();
+    for module in modules::manifest_catalog_in(modules_dir)?.modules {
+        let Some(meta) = &module.package else {
+            continue;
+        };
+        let Some(entry) = publishers
+            .iter()
+            .find(|p| p.publisher_id == meta.publisher_id && p.key_id == meta.key_id)
+        else {
+            continue;
+        };
+        let Some(signature) = meta
+            .signature
+            .as_deref()
+            .and_then(|s| decode_signature_64(s).ok())
+        else {
+            continue;
+        };
+        if verifies(entry, &meta.manifest_sha256, &signature)? {
+            signed.push((module, entry.fingerprint.clone()));
+        }
+    }
+    Ok(signed)
+}
+
+/// Automatic updates may change content. New actions, connectors, file access or renderer
+/// associations need a manual review in Modules.
+fn within_scope(old: &modules::InstalledModule, new: &modules::InstalledModule) -> bool {
+    // Removing an adapter can also remove its source-only launch restrictions.
+    if old.connector.as_ref().map(|c| &c.adapter) != new.connector.as_ref().map(|c| &c.adapter) {
+        return false;
+    }
+    new.actions.iter().all(|next| {
+        old.actions
+            .iter()
+            .any(|prev| prev.id == next.id && prev.files == next.files)
+    }) && new.renderers.iter().all(|next| {
+        old.renderers.iter().any(|prev| {
+            prev.id == next.id
+                && prev.format == next.format
+                && next
+                    .extensions
+                    .iter()
+                    .all(|ext| prev.extensions.contains(ext))
+        })
+    })
+}
+
+/// Reuse the manual installer's digest, signature, SemVer and target checks and staged swap.
+pub(crate) fn install_update(
+    modules_dir: &Path,
+    package: &Path,
+    id: &str,
+    installed_version: &str,
+    fingerprint: &str,
+    release_version: &str,
+) -> Result<(), String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let store = modules_dir.join(TRUSTED_PUBLISHERS_FILE);
+    let prepared = inspect_and_prepare(modules_dir, &store, package)?;
+    let next = &prepared.inspection;
+    if !next.can_install {
+        return Err(next
+            .block_reason
+            .clone()
+            .unwrap_or_else(|| "Invalid module package.".into()));
+    }
+    let (old, _) = signed_modules(modules_dir)?
+        .into_iter()
+        .find(|(m, key)| m.id == id && m.version == installed_version && key == fingerprint)
+        .ok_or("The installed module or trusted signing key changed. Check again.")?;
+    let meta = old
+        .package
+        .as_ref()
+        .ok_or("Missing installed package metadata.")?;
+    if next.module_id != id
+        || next.module_version != release_version
+        || next.install_action != "update"
+        || next.publisher_id != meta.publisher_id
+        || next.key_id != meta.key_id
+        || next.key_fingerprint.as_deref() != Some(fingerprint)
+        || next.existing_manifest_sha256.as_ref() != Some(&meta.manifest_sha256)
+    {
+        return Err("Expected a newer release of this module signed by the same key.".into());
+    }
+    let new = modules::validate_manifest_bytes(prepared.manifest_json.as_bytes())?;
+    if !within_scope(&old, &new) {
+        return Err("This release changes module permissions. Review it in Modules.".into());
+    }
+    check_update_folder(&modules_dir.join(id), meta)?;
+    install_package_in_with_hook(
+        modules_dir,
+        &store,
+        package,
+        true,
+        &expectation_for(next),
+        Some(meta),
+        || {},
+    )
+    .map(|_| ())
+}
+
+/// The two signed files are the only files an unattended swap may replace.
+fn check_update_folder(dir: &Path, expected: &InstalledModulePackage) -> Result<(), String> {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Err("Expected an ordinary module folder.".into());
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        if name != MANIFEST && name != PACKAGE_META_FILE {
+            return Err(
+                "The module folder contains additional files. Review it in Modules.".into(),
+            );
+        }
+    }
+    let bytes = read_regular_bytes(&dir.join(MANIFEST), MAX_MANIFEST_BYTES as u64, MANIFEST)?;
+    if verified_installed_metadata(dir, &expected.installed_version, &bytes)?.as_ref()
+        != Some(expected)
+    {
+        return Err("The module signature or metadata changed. Check again.".into());
+    }
+    Ok(())
+}
+
+fn expectation_for(inspection: &ModulePackageInspection) -> InspectedPackageExpectation {
+    InspectedPackageExpectation {
+        module_id: inspection.module_id.clone(),
+        module_version: inspection.module_version.clone(),
+        publisher_id: inspection.publisher_id.clone(),
+        key_id: inspection.key_id.clone(),
+        key_fingerprint: inspection.key_fingerprint.clone().unwrap_or_default(),
+        manifest_sha256: inspection.manifest_sha256.clone(),
+        install_action: inspection.install_action.clone(),
+        existing_version: inspection.existing_version.clone(),
+        existing_publisher_id: inspection.existing_publisher_id.clone(),
+        existing_manifest_sha256: inspection.existing_manifest_sha256.clone(),
+    }
+}
+
 fn install_package_in(
     modules_dir: &Path,
     store_path: &Path,
@@ -933,6 +1092,7 @@ fn install_package_in(
         package_path,
         allow_replace,
         expected,
+        None,
         || {},
     )
 }
@@ -943,6 +1103,7 @@ fn install_package_in_with_hook(
     package_path: &Path,
     allow_replace: bool,
     expected: &InspectedPackageExpectation,
+    automatic: Option<&InstalledModulePackage>,
     before_target_commit: impl FnOnce(),
 ) -> Result<ModuleCatalog, String> {
     let prepared = inspect_and_prepare(modules_dir, store_path, package_path)?;
@@ -1065,7 +1226,22 @@ fn install_package_in_with_hook(
             return Err("Refusing to replace a non-directory module path.".into());
         }
         let backup = modules_dir.join(format!(".backup-{}", uuid::Uuid::new_v4()));
-        backup_warning = replace_module_dir(&staging, &target, &backup)?;
+        backup_warning = replace_module_dir(&staging, &target, &backup, || {
+            if let Some(previous) = automatic {
+                // Check the actual directory we would discard. Changes made while staging
+                // must roll back, including changes outside the manifest itself.
+                check_update_folder(&backup, previous)?;
+                check_update_folder(&staging, &prepared.meta)?;
+                let publishers = list_publishers_in(store_path)?;
+                let trusted = publishers.iter().find(|p| {
+                    p.publisher_id == expected.publisher_id && p.key_id == expected.key_id
+                });
+                if trusted.map(|p| &p.fingerprint) != Some(&expected.key_fingerprint) {
+                    return Err("The trusted signing key changed. Check again.".into());
+                }
+            }
+            Ok(())
+        })?;
     } else if let Err(error) = fs::rename(&staging, &target) {
         let _ = fs::remove_dir_all(&staging);
         return Err(format!("Failed to install staged module: {error}"));
@@ -1082,11 +1258,13 @@ fn replace_module_dir(
     staging: &Path,
     target: &Path,
     backup: &Path,
+    validate_swap: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
     replace_module_dir_with(
         staging,
         target,
         backup,
+        validate_swap,
         |from, to| fs::rename(from, to),
         |dir| fs::remove_dir_all(dir),
     )
@@ -1096,6 +1274,7 @@ fn replace_module_dir_with(
     staging: &Path,
     target: &Path,
     backup: &Path,
+    validate_swap: impl FnOnce() -> Result<(), String>,
     mut rename_dir: impl FnMut(&Path, &Path) -> io::Result<()>,
     mut remove_dir: impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<Option<String>, String> {
@@ -1105,7 +1284,9 @@ fn replace_module_dir_with(
             "Failed to move existing module aside before update: {error}"
         ));
     }
-    if let Err(install_error) = rename_dir(staging, target) {
+    let install =
+        validate_swap().and_then(|()| rename_dir(staging, target).map_err(|e| e.to_string()));
+    if let Err(install_error) = install {
         let rollback_result = rename_dir(backup, target);
         let _ = remove_dir(staging);
         return match rollback_result {
@@ -1204,19 +1385,156 @@ mod tests {
         fs::write(path, serde_json::to_vec_pretty(&pkg).unwrap()).unwrap();
     }
 
-    fn expectation_for(inspection: &ModulePackageInspection) -> InspectedPackageExpectation {
-        InspectedPackageExpectation {
-            module_id: inspection.module_id.clone(),
-            module_version: inspection.module_version.clone(),
-            publisher_id: inspection.publisher_id.clone(),
-            key_id: inspection.key_id.clone(),
-            key_fingerprint: inspection.key_fingerprint.clone().unwrap_or_default(),
-            manifest_sha256: inspection.manifest_sha256.clone(),
-            install_action: inspection.install_action.clone(),
-            existing_version: inspection.existing_version.clone(),
-            existing_publisher_id: inspection.existing_publisher_id.clone(),
-            existing_manifest_sha256: inspection.existing_manifest_sha256.clone(),
+    #[test]
+    fn automatic_updates_require_the_same_module_key_and_permissions() {
+        let root = crate::test_support::temp("github-module");
+        let dir = root.0.join("modules");
+        let store = dir.join(TRUSTED_PUBLISHERS_FILE);
+        let package = root.0.join("package.json");
+        let (key, public) = generate_keypair();
+        let (other, other_public) = generate_keypair();
+        add_publisher_in(&store, "pub-a", "key", &public, "").unwrap();
+        add_publisher_in(&store, "pub-a", "other", &other_public, "").unwrap();
+        let original = manifest_json("demo", "1.0.0");
+        write_signed_package(&package, &key, "pub-a", "key", &original);
+        let inspected = inspect_package_in(&dir, &store, &package).unwrap();
+        install_package_in(&dir, &store, &package, false, &expectation_for(&inspected)).unwrap();
+        let fingerprint = inspected.key_fingerprint.unwrap();
+        let update =
+            |version: &str| install_update(&dir, &package, "demo", "1.0.0", &fingerprint, version);
+        assert!(update("1.0.0").is_err());
+        let newer = manifest_json("demo", "1.1.0");
+        for manifest in [
+            manifest_json("different", "1.1.0"),
+            manifest_json("demo", "1.0.1"),
+            newer.replace("\"prompt\":", "\"files\": {}, \"prompt\":"),
+            newer.replace("\"review\"", "\"new-action\""),
+        ] {
+            write_signed_package(&package, &key, "pub-a", "key", &manifest);
+            assert!(update("1.1.0").is_err());
         }
+        write_signed_package(&package, &other, "pub-a", "other", &newer);
+        assert!(update("1.1.0").is_err());
+        write_signed_package(&package, &other, "pub-a", "key", &newer);
+        assert!(update("1.1.0").is_err());
+        remove_publisher_in(&store, "pub-a", "key").unwrap();
+        add_publisher_in(&store, "pub-a", "key", &other_public, "").unwrap();
+        assert!(signed_modules(&dir).unwrap().is_empty());
+        assert!(update("1.1.0").is_err());
+        remove_publisher_in(&store, "pub-a", "key").unwrap();
+        add_publisher_in(&store, "pub-a", "key", &public, "").unwrap();
+        let manifest = dir.join("demo").join(MANIFEST);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
+        assert!(!dir.join("different").exists());
+        write_signed_package(&package, &key, "pub-a", "key", &newer);
+        let extra = dir.join("demo").join("local.txt");
+        fs::write(&extra, "keep").unwrap();
+        assert!(update("1.1.0").is_err());
+        assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
+        fs::remove_file(extra).unwrap();
+        update("1.1.0").unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), newer);
+        assert_eq!(signed_modules(&dir).unwrap()[0].1, fingerprint);
+        let mut legacy = read_installed_metadata(&dir.join("demo")).unwrap().unwrap();
+        legacy.signature = None;
+        fs::write(
+            dir.join("demo").join(PACKAGE_META_FILE),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        assert!(signed_modules(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn automatic_scope_preserves_angerona_guard_and_declared_actions() {
+        let root = crate::test_support::temp("github-module-scope");
+        let dir = root.0.join("modules");
+        let store = dir.join(TRUSTED_PUBLISHERS_FILE);
+        let package = root.0.join("angerona.consilium-module.json");
+        let (key, public) = generate_keypair();
+        add_publisher_in(&store, "pub-a", "key", &public, "").unwrap();
+        let manifest = include_str!("../../examples/modules/angerona/module.json");
+        write_signed_package(&package, &key, "pub-a", "key", manifest);
+        let inspected = inspect_package_in(&dir, &store, &package).unwrap();
+        install_package_in(&dir, &store, &package, false, &expectation_for(&inspected)).unwrap();
+
+        let (mut old, _) = signed_modules(&dir).unwrap().pop().unwrap();
+        let mut new = modules::validate_manifest_bytes(manifest.as_bytes()).unwrap();
+        assert!(old.actions.iter().any(|action| action.id == "open"));
+        let source = old.connector.as_mut().unwrap();
+        source.installed = true;
+        source.executable = None;
+        assert!(source.angerona_source_only());
+        new.version = "1.0.0".into();
+        assert!(within_scope(&old, &new));
+        new.connector.as_mut().unwrap().adapter = "jarvis".into();
+        assert!(!within_scope(&old, &new));
+        new.connector = None;
+        new.actions.retain(|action| action.id == "inspect-status");
+        assert!(!within_scope(&old, &new));
+    }
+
+    #[test]
+    fn automatic_swap_preserves_local_files_and_requires_unchanged_signatures_and_trust() {
+        let root = crate::test_support::temp("github-module-swap");
+        let dir = root.0.join("modules");
+        let store = dir.join(TRUSTED_PUBLISHERS_FILE);
+        let package = root.0.join("demo.consilium-module.json");
+        let (key, public) = generate_keypair();
+        add_publisher_in(&store, "pub-a", "key", &public, "").unwrap();
+        let original = manifest_json("demo", "1.0.0");
+        write_signed_package(&package, &key, "pub-a", "key", &original);
+        let inspected = inspect_package_in(&dir, &store, &package).unwrap();
+        install_package_in(&dir, &store, &package, false, &expectation_for(&inspected)).unwrap();
+        let target = dir.join("demo");
+        let previous = read_installed_metadata(&target).unwrap().unwrap();
+        write_signed_package(
+            &package,
+            &key,
+            "pub-a",
+            "key",
+            &manifest_json("demo", "2.0.0"),
+        );
+        let update = inspect_package_in(&dir, &store, &package).unwrap();
+        let attempt = |change: &dyn Fn()| {
+            let err = install_package_in_with_hook(
+                &dir,
+                &store,
+                &package,
+                true,
+                &expectation_for(&update),
+                Some(&previous),
+                change,
+            )
+            .unwrap_err();
+            assert!(err.contains("restored the previous module"), "{err}");
+            assert_eq!(fs::read_to_string(target.join(MANIFEST)).unwrap(), original);
+        };
+
+        let extra = target.join("local.txt");
+        attempt(&|| fs::write(&extra, "keep").unwrap());
+        assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
+        fs::remove_file(extra).unwrap();
+
+        let metadata = target.join(PACKAGE_META_FILE);
+        let mut changed = previous.clone();
+        changed.signature = None;
+        attempt(&|| fs::write(&metadata, serde_json::to_vec(&changed).unwrap()).unwrap());
+        assert_eq!(read_installed_metadata(&target).unwrap(), Some(changed));
+        fs::write(&metadata, serde_json::to_vec(&previous).unwrap()).unwrap();
+
+        attempt(&|| {
+            let staging = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(".staging-"))
+                .unwrap();
+            fs::write(staging.path().join(MANIFEST), "changed").unwrap();
+        });
+        attempt(&|| {
+            remove_publisher_in(&store, "pub-a", "key").unwrap();
+        });
+        assert!(signed_modules(&dir).unwrap().is_empty());
     }
 
     #[test]
@@ -1724,6 +2042,7 @@ mod tests {
             &package_v2,
             true,
             &expected,
+            None,
             || fs::write(&target_manifest, &changed_manifest).unwrap(),
         )
         .unwrap_err();
@@ -1894,6 +2213,7 @@ mod tests {
         let legacy_meta = InstalledModulePackage {
             publisher_id: "pub-a".into(),
             key_id: "k1".into(),
+            signature: None,
             algorithm: ALGORITHM.into(),
             manifest_sha256: sha256_hex(legacy_manifest.as_bytes()),
             installed_version: "legacy-custom".into(),
@@ -1948,6 +2268,7 @@ mod tests {
             &staging,
             &target,
             &backup,
+            || Ok(()),
             |from, _| {
                 assert_eq!(from, target);
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "busy"))
@@ -1969,6 +2290,7 @@ mod tests {
             &staging,
             &target,
             &backup,
+            || Ok(()),
             |from, to| {
                 calls.push((from.to_path_buf(), to.to_path_buf()));
                 if from == staging && to == target {
@@ -2001,6 +2323,7 @@ mod tests {
             &staging,
             &target,
             &backup,
+            || Ok(()),
             |from, to| {
                 if from == staging && to == target {
                     Err(io::Error::other("swap failed"))
@@ -2027,6 +2350,7 @@ mod tests {
             &staging,
             &target,
             &backup,
+            || Ok(()),
             |_, _| Ok(()),
             |dir| {
                 assert_eq!(dir, backup);

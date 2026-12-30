@@ -11,6 +11,7 @@
 //   node scripts/clean.mjs --data     App-data upkeep: old session-safety snapshots and stray temporary files
 //   node scripts/clean.mjs --long-run Everything a council needs to keep running for days: safe clean, --worktrees, --data
 //   node scripts/clean.mjs --post-update Idle checkout output and configured Cargo builds
+//   node scripts/clean.mjs --watch-start Run the same narrow cleanup each time the desktop app starts
 //   node scripts/clean.mjs --report   Health report: free disk, long conversations, worktrees; deletes nothing
 //   node scripts/clean.mjs --if-due 2 Do nothing unless the last --if-due run was 2 days ago or the disk is nearly full (for the schedule)
 //   node scripts/clean.mjs --notify   After a run that mattered, post a summary in the newest conversation for every linked computer
@@ -19,7 +20,7 @@
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -948,9 +949,30 @@ export function runCleanup(opts = {}) {
   return { reason: reason ?? "post-update", result, freeBefore, freeAfter, repeat };
 }
 
-// Direct CLI invocation
-if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
-  const argv = process.argv.slice(2);
+// announce_update rewrites this file on every desktop start, even within the same
+// version. Watch one file, including its first creation after a fresh install.
+// No repository code is launched by the GUI. Run this helper from a trusted copy.
+export function watchAppStarts(run, { dataDir = DATA, interval = 2000 } = {}) {
+  const file = join(dataDir, "last-version.txt");
+  let last;
+  try { last = lstatSync(file, { bigint: true }).mtimeNs; } catch { /* First launch. */ }
+  function onChange() {
+    try {
+      const info = lstatSync(file, { bigint: true });
+      if (!info.isFile() || info.nlink !== 1n || info.size > 80n || info.mtimeNs === last) return;
+      // A truncate/write sequence may briefly leave an empty marker.
+      if (!observedVersion(dataDir, "last-version.txt")) return;
+      last = info.mtimeNs;
+      run();
+    } catch (error) {
+      if (error.code !== "ENOENT") console.warn("Startup cleanup skipped", error.message);
+    }
+  }
+  watchFile(file, { interval, bigint: true }, onChange);
+  return () => unwatchFile(file, onChange);
+}
+
+function main(argv) {
   const args = new Set(argv);
   if (args.has("--help") || args.has("-h")) {
     console.log(`Usage: node scripts/clean.mjs [options]
@@ -969,6 +991,8 @@ Options:
               three days, unless another worktree links to it
   --post-update  Remove ignored build/test output idle for an hour and Cargo
                  profiles idle for a day (only combine with --dry-run)
+  --watch-start  Watch for desktop starts and run the post-update checks on each
+                 start. Keep this process running. Only combine with --dry-run.
   --report    Health report (disk, long conversations, worktrees); deletes nothing
   --if-due N  Run only when the last --if-due run was N or more days ago, or sooner when
               the disk is nearly full, and log to clean.log in the Consilium data folder
@@ -990,6 +1014,13 @@ is kept. Conversations and task boards are never touched.
   }
 
   const dryRun = args.has("--dry-run");
+  if (args.has("--watch-start")) {
+    if (argv.some((arg) => arg !== "--watch-start" && arg !== "--dry-run")) {
+      console.error("--watch-start only accepts --dry-run");
+      process.exit(2);
+    }
+    return watchAppStarts(() => runClean({ dryRun, postUpdate: true }));
+  }
   if (args.has("--post-update")) {
     if (argv.some((arg) => arg !== "--post-update" && arg !== "--dry-run")) {
       console.error("--post-update only accepts --dry-run");
@@ -1033,4 +1064,8 @@ is kept. Conversations and task boards are never touched.
       console.log(failure ? `Could not post the summary in the chat: ${failure}` : "Posted a summary in the newest conversation.");
     }
   }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  main(process.argv.slice(2));
 }

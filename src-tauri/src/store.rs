@@ -55,7 +55,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_synced_with(path, data, replace_file)
 }
 
-fn write_synced_with(
+pub(crate) fn write_synced_with(
     path: &Path, data: &[u8], replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -157,6 +157,10 @@ pub struct Event {
     /// Exact incoming Signal group recorded by the authenticated listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_group: Option<String>,
+    /// The human ran a harness with this message: the AI it is for answers it by itself, also
+    /// while the council is busy with something else (see `resume::Dispatch::is_harness`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub harness: bool,
 }
 
 #[derive(Default)]
@@ -773,7 +777,7 @@ impl Store {
     pub fn set_workspace(&self, id: &str, folder: Option<&str>) -> Result<ConversationMeta, String> {
         let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta_locked(id)?;
-        meta.workspace = match folder {
+        let workspace = match folder {
             None => None,
             Some(f) => {
                 let p = std::fs::canonicalize(f).map_err(|_| format!("{f} doesn't exist"))?;
@@ -783,6 +787,10 @@ impl Store {
                 Some(p.display().to_string())
             }
         };
+        if meta.workspace != workspace {
+            crate::auto_run::clear_project(&self.dir, id)?;
+            meta.workspace = workspace;
+        }
         self.write_meta(&meta)?;
         Ok(meta)
     }
@@ -1151,6 +1159,17 @@ impl Store {
         self.append_full(
             id, "human", "message", to, text, None, attachments, vec![],
             via.map(String::from), false, source_event.map(String::from), None, context,
+        )
+    }
+
+    /// The human's request to run a harness with `agent`, marked as one in the same journal write.
+    pub(crate) fn append_harness_run(&self, id: &str, agent: &str, text: &str) -> Result<Event, String> {
+        Self::check(id)?;
+        let text = &crate::redact::scrub(text);
+        let _lock = self.lock_event_append(id)?;
+        self.append_event_locked(
+            id, "human", "message", vec![agent.into()], text, None, vec![], vec![],
+            None, false, None, None, DeliveryContext::default(), true,
         )
     }
 
@@ -1531,6 +1550,27 @@ impl Store {
         timestamp: Option<u64>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
+        self.append_event_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_event_locked(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        usage: Option<TokenUsage>,
+        attachments: Vec<crate::attach::Attachment>,
+        seen: Vec<String>,
+        via: Option<String>,
+        foreign: bool,
+        source_event: Option<String>,
+        timestamp: Option<u64>,
+        context: DeliveryContext,
+        harness: bool,
+    ) -> Result<Event, String> {
         if !self.conversation_exists(id) {
             return Err("no such conversation".into());
         }
@@ -1557,6 +1597,7 @@ impl Store {
             source_event,
             trigger: context.trigger,
             signal_group: context.signal_group,
+            harness,
         };
         let line = serde_json::to_vec(&event).map_err(|e| e.to_string())?;
         crate::saved::append_line(&self.log_path(id), &line).map_err(|e| format!("The message could not be saved: {e}"))?;

@@ -287,7 +287,7 @@ pub struct Engine {
     pub journal: Arc<Journal>,
     pub memory: Arc<Memory>,
     /// Seeded once when the engine opens; answers only refresh the index they actually need.
-    skill_library: PathBuf,
+    pub(crate) skill_library: PathBuf,
     pub bench: Arc<Bench>,
     pub(crate) usage_refresh: tokio::sync::Mutex<Option<crate::usage::Snapshot>>,
     pub ui: Arc<dyn Ui>,
@@ -551,8 +551,9 @@ impl Engine {
         self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback, request_key, &peers)
     }
 
-    /// Reserve an idle, locally owned conversation before posting. A regular send may join
-    /// another turn or wake a standby AI, neither of which honours the selected runner.
+    /// Runs a harness with the AI the human chose for it. While the council is working the run
+    /// joins it and nobody waits; otherwise it starts a turn. Either way only that AI takes part
+    /// (see `resume::Dispatch::is_harness`).
     pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
         let prompt = prompt.trim();
         if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
@@ -565,15 +566,6 @@ impl Engine {
             return Err("Run this harness on the computer that owns the conversation.".into());
         }
         self.store.meta(id)?;
-        let busy = "Wait for the current Council turn to finish before running a harness.";
-        // Stop can leave its late-message cursor in the journal after releasing the worker.
-        // Retire it through normal recovery, so we never absorb unrelated work into this run.
-        if let Some(saved) = self.journal.pending_checked(id).map_err(|e| e.to_string())? {
-            if !saved.stopped || !self.try_stopped_late_scan(id, &saved.turn, None)? {
-                return Err(busy.into());
-            }
-        }
-        let lock = self.store.try_turn_lock(id).ok_or(busy)?;
         // The human picked this AI, so only a used-up plan rules it out, not the backup threshold.
         if !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), id, agent)
             || !ranked_provider_ready(&self.bench, agent, 0, store::now_ms()) || !self.is_available(agent)
@@ -587,16 +579,13 @@ impl Engine {
         crate::held::let_go(self.store.dir(), id)?;
         let event = {
             let mut mine = self.mine.lock().unwrap();
-            let event = self.store.append_with_attachments(id, targets.clone(), &text, vec![])?;
+            let event = self.store.append_harness_run(id, agent, &text)?;
             mine.insert(event.id.clone());
             event
         };
         let _ = crate::waiting::clear_agents(self.store.dir(), id, &targets);
         self.ui.event(&event);
-        let mut pending = Pending::for_event(id, targets, 1, &event);
-        pending.harness_agent = Some(agent.to_owned());
-        self.begin(&mut self.running.lock().unwrap(), pending, Arc::new(lock), event.seq)?;
-        Ok(event)
+        self.admit(event, targets, 1, false)
     }
 
     pub fn send_via(
@@ -740,6 +729,18 @@ impl Engine {
             self.from_linked(id, &event, &|| true);
             return Ok(event);
         }
+        if targets.is_empty() && attachments.is_empty() && context.trigger.is_none()
+            && context.signal_group.is_none() && crate::web_panes::is_site_share(text.trim())
+        {
+            let event = {
+                let mut mine = self.mine.lock().unwrap();
+                let event = self.store.append_human_with_context(id, targets, text.trim(), attachments, via, source_event, context)?;
+                mine.insert(event.id.clone());
+                event
+            };
+            self.ui.event(&event);
+            return Ok(event);
+        }
         if via.is_none() {
             // The human is at this computer, so it should be the one that answers Signal.
             crate::link::note_local_activity();
@@ -845,6 +846,13 @@ impl Engine {
         let dispatch = Dispatch::from(&event);
         let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
             && dispatch.comes_from_signal(&self.store.load(id)?);
+        self.admit(event, targets, rounds, require_saved)
+    }
+
+    /// Hands a saved message to its AIs: it joins the turn that is running, or starts one.
+    fn admit(self: &Arc<Self>, event: Event, targets: Vec<String>, rounds: u32, require_saved: bool) -> Result<Event, String> {
+        let id = event.conversation.clone();
+        let id = id.as_str();
         let mut tried: Option<String> = None;
         let mut admission_retries = 0u64;
         let mut first_refused: Option<std::time::Instant> = None;
@@ -989,7 +997,10 @@ impl Engine {
     /// `join` and an AI's as `heard`. Otherwise this computer's council members answer it in a
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
-        if is_linked_report(event) {
+        if is_linked_report(event) || (event.sender == "human" && event.kind == "message"
+            && event.to.is_empty() && event.attachments.is_empty() && event.trigger.is_none()
+            && event.signal_group.is_none() && crate::web_panes::is_site_share(&event.text))
+        {
             return;
         }
         if event.sender == "human" && crate::held::lets_go(event.trigger.as_deref(), &event.text) {
@@ -2408,7 +2419,7 @@ impl Engine {
                 && engine.store.load(&conv).is_ok_and(|events| crate::runcmd::recheck_edited_command(&events, &claim.0, index).is_ok())
                 && !crate::runcmd::was_started(&engine.data.join("run-started"), &conv, &claim.0.id, index);
             if eligible {
-                if let Err(why) = crate::run_claimed_block(&engine, &conv, index, claim, &cwd, edited).await {
+                if let Err(why) = crate::run_claimed_block(&engine, &conv, index, claim, &cwd, edited, None).await {
                     let _ = engine.note(&conv, &format!("Cloud-reviewed command did not finish: {why}"));
                 }
             } else {
@@ -2498,7 +2509,8 @@ impl Engine {
                     if queue.is_empty() {
                         pending.targets.push(target.clone());
                         queue.push_back(dispatch.clone());
-                    } else if (signal || queue.iter().any(|waiting| waiting.comes_from_signal(events)))
+                    } else if (signal || dispatch.is_harness()
+                        || queue.iter().any(|waiting| waiting.is_harness() || waiting.comes_from_signal(events)))
                         && !queue.contains(&dispatch)
                     {
                         queue.push_back(dispatch.clone());
@@ -3963,6 +3975,26 @@ fn gemini_needs_folder(id: &str, lowered_from: Option<Access>, error: &str) -> b
         && error == "Antigravity denied a tool call. Denied actions include read_file."
 }
 
+/// A temporary chat directory gives file access, but it is not a grant to work in
+/// an existing project. Only handle the specific denials from a capped turn here.
+fn temporary_folder_denial(id: &str, lowered_from: Option<Access>, error: &str) -> Option<String> {
+    let configured = lowered_from.filter(|a| matches!(a, Access::Own | Access::Unrestricted))?;
+    let action = match (id, error) {
+        ("claude", "Claude Code denied a tool call. Access mode is Edit. Denied tools include Glob.") => "File search was blocked",
+        ("claude", "Claude Code denied a tool call. Access mode is Edit. Denied tools include Grep.") => "Text search was blocked",
+        ("claude", "Claude Code denied a tool call. Access mode is Edit. Denied tools include Read.") => "File reading was blocked",
+        ("gemini", "Antigravity denied a tool call. Denied actions include command."
+            | "Antigravity denied a tool call. Denied actions include run_command."
+            | "Antigravity denied a tool call. Denied actions include run_terminal_command.") => "The command was blocked",
+        _ => return None,
+    };
+    Some(format!(
+        "{action}. This chat has only a temporary folder on the computer running this AI, so access was limited to Edit instead of {}. \
+On that computer, choose + Add project folder and resend your request.",
+        access_name(configured)
+    ))
+}
+
 /// Adds the reason to a tool denial that only happened because access was lowered to Chat.
 fn explain_lowered_access(error: String, lowered_from: Option<Access>) -> String {
     match lowered_from {
@@ -4014,6 +4046,12 @@ impl council::Host for RealHost {
         host.ask(agent, answer, rounds, events, cancel)
     }
 
+    fn ask_harness(&self, agent: &'static Agent, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        let mut host = self.clone();
+        host.harness_turn = true;
+        host.ask(agent, 1, 1, events, cancel)
+    }
+
     fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, mut events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
         // Imported offline messages retain their original time but necessarily have later local
         // sequence numbers. Give every AI the same chronological transcript the window shows.
@@ -4027,6 +4065,13 @@ impl council::Host for RealHost {
         let temporary = folder.as_ref().is_some_and(|(_, automatic)| *automatic);
         let workspace = folder.map(|(path, _)| path.display().to_string());
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
+        let local_process = !agents::is_api(agents::effective_kind(agent));
+        let can_use_grant = !reviewing && !temporary && !self.harness_turn
+            && !crate::night_shift::is_job(&self.data, conv);
+        let project_grant = workspace.as_deref().filter(|_| can_use_grant)
+            .and_then(|path| crate::auto_run::active_project(&self.store, conv, Path::new(path)));
+        let chat_grant = local_process && configured_access != Access::Unrestricted && project_grant.is_some();
+        let configured_access = if chat_grant { Access::Unrestricted } else { configured_access };
         let access = agents::effective_access(
             agent.id,
             if workspace.is_none() { Access::Chat } else if reviewing {
@@ -4040,6 +4085,8 @@ impl council::Host for RealHost {
         // Without a project folder every AI runs at Chat, whatever access it is set to. Say so,
         // to the AI and in any denial, rather than letting a higher setting fail silently.
         let lowered_from = (workspace.is_none() && configured_access != Access::Chat).then_some(configured_access);
+        let temporary_lowered_from = (temporary && !reviewing && access == Access::Edit && configured_access != access)
+            .then_some(configured_access);
         let review_lowered_from = (reviewing && workspace.is_some() && configured_access != access).then_some(configured_access);
         // The model choice is read after admission, immediately before dispatch.
         // Keep project notes and shared memory compact for local models' smaller context windows.
@@ -4265,7 +4312,11 @@ impl council::Host for RealHost {
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
         let saved_grants = settings.saved_grants.clone();
-        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing {
+        let linked_project_auto_run = project_grant.is_some() && crate::peer_sync::is_mirror(conv);
+        if linked_project_auto_run {
+            system.push_str("\n\nAuto-run with Full capacity is on for this project. Eligible new command boxes you write on this computer run here. Commands that need review wait for native approval.");
+        }
+        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing && !chat_grant && !linked_project_auto_run {
             if crate::peer_sync::is_mirror(conv) {
                 system.push_str("\n\nGlobal Always run is on. This linked mirror's command boxes wait for native review on their originating computer. The owner can authorize exact cloud reviews of local AI proposals; wait for the native result. Install and administrator actions require human approval.");
             } else {
@@ -4291,8 +4342,8 @@ checking what it would remove (list the folder first), so everything else still 
         }
         let mut ws_path = workspace.as_ref().map(PathBuf::from);
         // Full capacity with isolated copies on: the AI works in its own worktree of each repo.
-        // A copy that can't be prepared fails safe: the AI is held to Edit access in the real
-        // folder rather than running unrestricted where isolation was asked for.
+        // A chat grant requires its isolated copy when isolation is enabled. Account-wide
+        // Full capacity retains its existing fallback to Edit in the original folder.
         let mut access = access;
         // A night-shift job already has a copy of its own, and its work has to end up in that one.
         if access == Access::Unrestricted && settings.isolate_agents && !crate::night_shift::is_job(&self.data, conv) {
@@ -4304,6 +4355,9 @@ checking what it would remove (list the folder first), so everything else still 
                         ws_path = Some(iso.dir);
                     }
                     Ok(None) => {}
+                    Err(e) if chat_grant => return Box::pin(async move {
+                        Err(format!("Couldn't prepare an isolated copy for this chat's Full capacity: {e}"))
+                    }),
                     Err(e) => {
                         access = Access::Edit;
                         system.push_str(&format!(
@@ -4325,7 +4379,6 @@ checking what it would remove (list the folder first), so everything else still 
         let ui = self.ui.clone();
         let conversation = self.conversation.clone();
         let id = agent.id.to_string();
-        let local_process = !agents::is_api(agents::effective_kind(agent));
         let agent_slot_dir = self.agent_slot_dir.clone();
         let agent_slot_limit = self.agent_slot_limit;
         let started_at = store::now_ms();
@@ -4363,7 +4416,13 @@ checking what it would remove (list the folder first), so everything else still 
         let title = self.store.meta(conv).ok().map(|m| m.title).unwrap_or_default();
         let label = if title.trim().is_empty() { agent.name.to_string() } else { format!("{} in {}", agent.name, title.trim()) };
         let events = Arc::new(events);
-        Box::pin(async move {
+        let grant = project_grant.filter(|_| chat_grant)
+            .map(|project| crate::auto_run::TurnGrant {
+                store: self.store.clone(),
+                conversation: self.conversation.clone(),
+                project,
+            });
+        Box::pin(crate::auto_run::with_turn_grant(grant, async move {
             // Linked computers see this answer in progress until it ends, however it ends.
             let _working = crate::link::working(&label);
             let (workload, task_note) = workload_host.wait_for_work(agent, &events, &cancel).await?;
@@ -4456,7 +4515,8 @@ checking what it would remove (list the folder first), so everything else still 
                 // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
                 // need an explicit folder grant outside the project; Codex can already read it.
                 let (kept, folder, short) = (events.clone(), conversation_files.clone(), settings.short_history);
-                let transcript = tokio::task::spawn_blocking(move || prompt::cli_transcript(&kept, agent.id, &folder, short))
+                let started = data.join("run-started");
+                let transcript = tokio::task::spawn_blocking(move || prompt::cli_transcript(&kept, agent.id, &folder, short, &started))
                     .await.map_err(|e| e.to_string())?;
                 let offload_dir = crate::offload::dir(&conversation_files);
                 if offload_dir.is_dir()
@@ -4568,8 +4628,7 @@ checking what it would remove (list the folder first), so everything else still 
                             elevated_commands.clone(),
                             chosen_model.as_deref(),
                             local_window,
-                        ))
-                        .await;
+                        )).await;
                         match second {
                             Ok(mut second) => {
                                 second.usage = store::usage_of_both(first.usage, second.usage);
@@ -4577,7 +4636,8 @@ checking what it would remove (list the folder first), so everything else still 
                                 Ok(second)
                             }
                             Err(error) if error == "stopped" || said.is_empty()
-                                || gemini_needs_folder(agent.id, lowered_from, &error) => Err(error),
+                                || gemini_needs_folder(agent.id, lowered_from, &error)
+                                || temporary_folder_denial(agent.id, temporary_lowered_from, &error).is_some() => Err(error),
                             Err(_) => {
                                 first.text = said;
                                 Ok(first)
@@ -4589,8 +4649,12 @@ checking what it would remove (list the folder first), so everything else still 
                 failed => failed,
             };
             // Classify before adding display text, including a denial on a guide/recall follow-up.
-            let needs_project_folder = reply.as_ref().is_err_and(|error| gemini_needs_folder(agent.id, lowered_from, error));
-            let reply = reply.map_err(|error| explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from));
+            let folder_help = reply.as_ref().err().and_then(|error| temporary_folder_denial(agent.id, temporary_lowered_from, error));
+            let needs_project_folder = folder_help.is_some()
+                || reply.as_ref().is_err_and(|error| gemini_needs_folder(agent.id, lowered_from, error));
+            let reply = reply.map_err(|error| folder_help.unwrap_or_else(||
+                explain_review_access(explain_lowered_access(error, lowered_from), review_lowered_from)
+            ));
             // Stopped here, so what Consilium does with the reply afterwards is not counted as
             // the AI's time.
             let cloud_turn = cloud_turn.map(crate::cloud_turn_log::Clock::stop);
@@ -4653,7 +4717,7 @@ checking what it would remove (list the folder first), so everything else still 
                             work_log.checked(None);
                             let mut first = first;
                             if let Some(note) = crate::work_check::passed_note(&passed) {
-                                first.text = format!("{}\n\n{note}", first.text.trim_end());
+                                first.text = crate::work_check::with_note(&first.text, &note);
                             }
                             Ok(first)
                         }
@@ -4666,10 +4730,9 @@ checking what it would remove (list the folder first), so everything else still 
                                 let handoff = task_note.check_handoff(focus, &first.text, workload_host.store.dir());
                                 let task = handoff.number();
                                 check_handoff = (!TaskNote::outside_the_board(focus, &[&first.text])).then_some(handoff);
-                                first.text = format!(
-                                    "{}\n\n{note}\n\n{}",
-                                    crate::work_check::hold_done(first.text.trim_end()),
-                                    crate::local_focus::check_gave_up(&check, times, &evidence, task)
+                                first.text = crate::work_check::with_note(
+                                    &crate::work_check::hold_done(&first.text),
+                                    &format!("{note}\n\n{}", crate::local_focus::check_gave_up(&check, times, &evidence, task)),
                                 );
                                 Ok(first)
                             } else {
@@ -4707,7 +4770,7 @@ checking what it would remove (list the folder first), so everything else still 
                                     );
                                     let fixed_text = if fixed.text == first.text { String::new() } else { fixed.text.trim().to_string() };
                                     fixed.text = if fixed_text.is_empty() {
-                                        format!("{}\n\n{note}", crate::work_check::hold_done(first.text.trim_end()))
+                                        crate::work_check::with_note(&crate::work_check::hold_done(&first.text), &note)
                                     } else {
                                         format!("{note}\n\n{}", crate::work_check::hold_done(&fixed_text))
                                     };
@@ -4859,7 +4922,7 @@ checking what it would remove (list the folder first), so everything else still 
                 check_handoff,
                 maintenance,
             })
-        })
+        }))
     }
 
     fn event(&self, e: &Event) {
@@ -6839,6 +6902,80 @@ mod tests {
     }
 
     #[test]
+    fn auto_run_revocation_holds_queued_cloud_boxes_even_with_global_always_run() {
+        let dir = std::env::temp_dir().join(format!("auto-run-queued-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let chat = engine.store.create("Queued boxes").unwrap().id;
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
+        let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
+        let check = |mode| crate::check_automatic_box(&engine, &chat, &event, &block, &mode, false);
+
+        crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
+        assert!(check(crate::AutomaticRun::Chat).is_ok());
+        engine.config.set_access("gpt", Access::Unrestricted).unwrap();
+        engine.config.set_auto_run_commands(true).unwrap();
+        crate::auto_run::set(engine.store.dir(), &chat, false).unwrap();
+        assert!(check(crate::AutomaticRun::Chat).is_err());
+        assert!(check(crate::AutomaticRun::Global).is_ok());
+        engine.config.set_auto_run_commands(false).unwrap();
+        assert!(check(crate::AutomaticRun::Global).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn linked_auto_run_requires_the_originating_computers_project_grant() {
+        let dir = std::env::temp_dir().join(format!("linked-auto-run-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let chat = engine.store.create("Linked boxes").unwrap().id;
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
+        let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
+        let check = |event: &Event, block: &crate::runcmd::Block, mode: &crate::AutomaticRun| {
+            crate::check_automatic_box(&engine, &chat, event, block, mode, true)
+        };
+        use crate::AutomaticRun::{Chat, Global, LinkedChat};
+        let project = dir.join("project");
+        std::fs::create_dir(&project).unwrap();
+        engine.store.set_workspace(&chat, project.to_str()).unwrap();
+        let active_grant = |path: &Path| {
+            crate::auto_run::active_project(&engine.store, &chat, &path.canonicalize().unwrap())
+        };
+
+        crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
+        assert!(active_grant(&project).is_none());
+
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        let queued = LinkedChat(active_grant(&project).unwrap());
+        assert!(check(&event, &block, &queued).is_ok());
+        assert!(check(&event, &block, &Chat).is_err());
+        assert!(check(&event, &block, &Global).is_err());
+        let mut imported = event.clone();
+        imported.source_event = Some("ev:other/event".into());
+        assert!(check(&imported, &block, &queued).is_err());
+
+        let mut protected = block.clone();
+        protected.code = "npm install --global tool".into();
+        assert!(check(&event, &protected, &queued).is_err());
+
+        let replacement = dir.join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        engine.store.set_workspace(&chat, replacement.to_str()).unwrap();
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(replacement.canonicalize().unwrap())).unwrap();
+        assert!(check(&event, &block, &queued).is_err(), "a new grant cannot move an already queued box");
+        let new_box = LinkedChat(active_grant(&replacement).unwrap());
+        assert!(check(&event, &block, &new_box).is_ok());
+
+        engine.store.set_workspace(&chat, None).unwrap();
+        assert!(check(&event, &block, &new_box).is_err());
+        engine.store.set_workspace(&chat, project.to_str()).unwrap();
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        assert!(check(&event, &block, &queued).is_err(), "a new grant for the original folder cannot restart the box");
+        assert!(check(&event, &block, &LinkedChat(active_grant(&project).unwrap())).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_linked_human_source_is_durable_before_the_window_observes_it() {
         #[derive(Default)]
         struct SourceCheck {
@@ -7047,20 +7184,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn council_harness_rejects_busy_and_unavailable_runs_without_posting() {
-        let (app, other, dir) = pair(1);
+    async fn council_harness_rejects_unavailable_runs_without_posting() {
+        let (app, _other, dir) = pair(1);
         let conv = app.store.create("Harness checks").unwrap().id;
         let run = |agent: &str| app.run_council_harness(&conv, agent, "Review this file");
         assert!(app.run_council_harness(&conv, "gpt", "   ").is_err());
         assert!(run("gemini").is_err(), "a non-member cannot run a harness");
-        let lock = other.store.try_turn_lock(&conv).unwrap();
-        assert!(run("gpt").is_err(), "do not join the other process's turn");
-        drop(lock);
         crate::switched::set(app.store.dir(), &conv, "claude", false).unwrap();
         assert!(run("claude").is_err());
         app.bench.bench("gpt", store::now_ms() + 60_000, true);
         assert!(run("gpt").is_err());
         assert!(app.store.load(&conv).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_runs_in_a_busy_chat_without_waiting_for_the_turn() {
+        let host = GateEcho::new();
+        let (app, other, dir) = pair_with_test_host(host.clone());
+        let conv = app.store.create("Harness in a busy chat").unwrap().id;
+        app.send(&conv, "A long job", vec!["gpt".into()], 1).unwrap();
+        host.entered.notified().await;
+
+        // GPT is still writing. Claude runs the harness meanwhile, and a second run for GPT waits
+        // only for GPT's own answer. An ordinary message after it doesn't replace it.
+        let run = app.run_council_harness(&conv, "claude", "Review this file").unwrap();
+        let queued = app.run_council_harness(&conv, "gpt", "Check the tests").unwrap();
+        app.send(&conv, "@gpt and the docs", vec!["gpt".into()], 1).unwrap();
+        let answer = |trigger: &str| app.store.load(&conv).unwrap().into_iter()
+            .find(|e| e.sender != "human" && e.kind == "message" && e.trigger.as_deref() == Some(trigger));
+        let started = std::time::Instant::now();
+        while answer(&run.id).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the run waited for the turn");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(answer(&run.id).unwrap().sender, "claude");
+        assert!(app.busy(&conv), "GPT's first answer is still being written");
+        assert!(answer(&queued.id).is_none());
+
+        host.release.notify_one();
+        until_idle(&[&app, &other], &conv).await;
+        assert_eq!(answer(&queued.id).unwrap().sender, "gpt");
+        let events = app.store.load(&conv).unwrap();
+        let said = |agent: &str| events.iter().filter(|e| e.sender == agent && e.kind == "message").count();
+        assert_eq!((said("claude"), said("gpt"), said("gemini")), (1, 3, 0));
+        assert!(app.journal.pending_checked(&conv).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_is_picked_up_by_the_process_running_the_chat() {
+        let (app, other, dir) = pair(1);
+        let conv = app.store.create("Harness across processes").unwrap().id;
+        let lock = other.store.try_turn_lock(&conv).unwrap();
+        let run = app.run_council_harness(&conv, "gpt", "Review this file").unwrap();
+        // The other process finds the saved message, still marked as a run for GPT alone.
+        let (found, _) = other.sent_elsewhere(&conv, 0);
+        let pending = other.pending_for_messages(&conv, &found, 1);
+        assert_eq!(pending.targets, ["gpt"]);
+        assert_eq!(pending.dispatches["gpt"], std::collections::VecDeque::from([Dispatch::from(&run)]));
+        assert!(pending.dispatches["gpt"][0].is_harness());
+        drop(lock);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -8645,6 +8829,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn sharing_a_workspace_site_keeps_waiting_ais_asleep() {
+        let (app, _term, dir) = pair(1);
+        let conv = app.store.create("workspace site share").unwrap().id;
+        crate::waiting::set_ci(app.store.dir(), &conv, "gpt", "abcdef123456").unwrap();
+        let text = "WORKSPACE: open https://github.com/";
+
+        let local = app.send(&conv, text, vec![], 1).unwrap();
+        assert_eq!(local.text, text);
+        assert!(local.to.is_empty());
+        app.from_linked(&conv, &local, &|| panic!("a site share cannot start a linked turn"));
+        let linked = app.send_via_source(&conv, text, vec![], vec![], 1, Some("peer"), Some("ev:peer/site")).unwrap();
+        assert_eq!(linked.source_event.as_deref(), Some("ev:peer/site"));
+        app.from_linked(&conv, &linked, &|| panic!("a site share cannot start a linked turn"));
+        assert!(app.store.is_waiting(&conv, "gpt"));
+        assert!(!app.busy(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_matching_ci_note_wakes_only_its_durable_waiter() {
         let (app, term, dir) = pair(1);
         let conv = app.store.create("ci waiter").unwrap().id;
@@ -9623,6 +9826,27 @@ mod tests {
                       "Antigravity denied a tool call. Denied actions include read_file. Additional error"] {
             assert!(!gemini_needs_folder("gemini", Some(Access::Edit), other));
         }
+    }
+
+    #[test]
+    fn only_matching_temporary_edit_denials_ask_for_a_local_project() {
+        let glob = "Claude Code denied a tool call. Access mode is Edit. Denied tools include Glob.";
+        let command = "Antigravity denied a tool call. Denied actions include command.";
+        for (id, denial, other) in [("claude", glob, command), ("gemini", command, glob)] {
+            for access in [Access::Unrestricted, Access::Own] {
+                let note = temporary_folder_denial(id, Some(access), denial).unwrap();
+                assert!(note.contains("temporary folder on the computer running this AI") && note.contains("limited to Edit"));
+                assert!(note.contains(access_name(access)) && note.contains("+ Add project folder"));
+                assert!(note.contains("resend your request"));
+                assert!(temporary_folder_denial(id, Some(access), other).is_none());
+                assert!(temporary_folder_denial(id, Some(access), &format!("{denial} More text")).is_none());
+            }
+            for intentional in [None, Some(Access::Chat), Some(Access::Read), Some(Access::Edit)] {
+                assert!(temporary_folder_denial(id, intentional, denial).is_none());
+            }
+        }
+        assert!(temporary_folder_denial("claude", Some(Access::Own), &glob.replace("Glob.", "Glob, Write.")).is_none());
+        assert!(temporary_folder_denial("gemini", Some(Access::Own), &command.replace("command.", "command, read_file.")).is_none());
     }
 
     #[test]

@@ -38,7 +38,19 @@ const agents = ids.map((id, index) => ({...sample, id, name:names[index], compan
     model:{label:"Test model",remaining_percent:61,shared:false,windows:[{label:"Model allowance",remaining_percent:61}]}
   } : {remaining_percent:74, windows}
 }));
-window.fixture = {count, ids, settings:[], commands:[], on:false, failEnable:false, forecastCalls:0};
+window.fixture = {count, ids, settings:[], commands:[], on:false, fullCapacityWorkspace:null, failEnable:false, forecastCalls:0};
+const noProject = new URLSearchParams(location.search).has("no_project");
+if (noProject) {
+  const list = demoApi.list;
+  const projects = new Map();
+  window.fixture.picks = 0;
+  demoApi.list = async () => (await list()).map(chat => ({...chat, workspace:projects.get(chat.id) ?? null}));
+  demoApi.pickFolder = async () => ++window.fixture.picks === 1 ? null : "/projects/local-game";
+  demoApi.setWorkspace = async (id, folder) => {
+    projects.set(id, folder);
+    return (await demoApi.list()).find(chat => chat.id === id);
+  };
+}
 if (new URLSearchParams(location.search).has("linked")) {
   window.fixture.switches = [];
   demoApi.linkedAiSwitches = async () => ids.map((agent, index) => ({
@@ -52,16 +64,17 @@ demoApi.listModels = async (id) => id === "gpt"
   : id === "claude" ? [{id:"fable",name:"Fable"},{id:"opus",name:"Opus"},{id:"sonnet",name:"Sonnet"},{id:"haiku",name:"Haiku"}] : [];
 demoApi.setModel = async (id, model) => { agents.find(agent => agent.id === id).model = model; };
 demoApi.usage = async () => Object.fromEntries(agents.map(agent => [agent.id, agent.usage]));
-demoApi.getCouncil = async () => ({members:ids,access:{},default_workspace:"/projects",default_access:"edit",auto_run_commands:false,auto_continue:autoContinue});
+demoApi.getCouncil = async () => ({members:ids,access:{},default_workspace:noProject ? null : "/projects",default_access:"edit",auto_run_commands:false,auto_continue:autoContinue});
 demoApi.load = async () => [];
 demoApi.running = async () => [];
 demoApi.runningCommands = async () => [];
-demoApi.chatAutoRun = async () => window.fixture.on;
-demoApi.setChatAutoRun = async (conversation,on) => {
-  window.fixture.settings.push({conversation,on});
+demoApi.chatAutoRun = async () => ({on:window.fixture.on, full_capacity:!!window.fixture.fullCapacityWorkspace});
+demoApi.setChatAutoRun = async (conversation,on,fullCapacityWorkspace) => {
+  window.fixture.settings.push({conversation,on,fullCapacityWorkspace});
   if (on && window.fixture.failEnable) throw Error("fixture enable rejected");
   window.fixture.on = on;
-  return on;
+  window.fixture.fullCapacityWorkspace = on ? fullCapacityWorkspace ?? null : null;
+  return demoApi.chatAutoRun();
 };
 demoApi.runCommand = async (...args) => {window.fixture.commands.push(args); return "fixture-only";};
 demoApi.resetForecast = async () => {
@@ -306,9 +319,9 @@ async function key(key, windowsVirtualKeyCode, text) {
   await page.call("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...event, text });
   await page.call("Input.dispatchKeyEvent", { type: "keyUp", ...event });
 }
-async function navigate(width,height,count,autoContinue=true,linked=false) {
+async function navigate(width,height,count,autoContinue=true,linked=false,noProject=false) {
   await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
-  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}${linked?"&linked":""}`});
+  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}${linked?"&linked":""}${noProject?"&no_project":""}`});
   await until(`window.fixture?.forecastCalls > 0 && document.querySelectorAll('.agent-list .agent').length === ${count} && document.querySelector('.autorun-off') && document.querySelectorAll('.agent-gpt .usage-row').length === 4`);
   await evaluate("document.fonts.ready");
   await delay(180);
@@ -677,7 +690,7 @@ try {
     await click(".autorun-off");
     await until("document.querySelector('.autorun-overlay[role=dialog]')");
     const dialog=await evaluate("document.querySelector('.autorun-dialog').textContent");
-    assert.ok(dialog.includes("run right away")&&dialog.includes("delete files")&&dialog.includes("rewrite git history"),"destructive-command warning remains present");
+    assert.match(dialog,/run automatically.+delete files.+rewrite Git history/,"destructive-command warning remains present");
     assert.ok(dialog.includes("ordinary REQUEST")&&dialog.includes("auto-continue enabled"),"ordinary-request approval and its prerequisite are explained");
     assert.equal(await evaluate("document.querySelector('.autorun-dialog .approve').textContent.trim()"),"Turn on auto-run");
     await capture("autorun-warning-empty-conversation");
@@ -692,6 +705,7 @@ try {
     await click(".autorun-dialog .approve");await until("document.querySelector('.autorun-toggle')");
     const metrics=await evaluate("({settings:window.fixture.settings,commands:window.fixture.commands,on:window.fixture.on,dialog:!!document.querySelector('.autorun-overlay'),off:!!document.querySelector('.autorun-off')})");
     assert.equal(metrics.settings.length,1);assert.equal(metrics.settings[0].on,true);assert.ok(metrics.settings[0].conversation);
+    assert.equal(metrics.settings[0].fullCapacityWorkspace,undefined);
     assert.deepEqual(metrics.commands,[]);assert.equal(metrics.on,true);assert.equal(metrics.dialog,false);assert.equal(metrics.off,false);
     assert.equal(await evaluate("document.querySelector('.autorun-toggle').getAttribute('aria-pressed')"),"true");
     assert.ok((await evaluate("document.querySelector('.autorun-toggle').textContent")).includes("auto-approve on"));
@@ -721,6 +735,71 @@ try {
     assert.ok(metrics.text.includes("auto-approve paused"));assert.ok(metrics.title.includes("auto-continue is off"));
     assert.equal(metrics.pressed,"true");assert.equal(metrics.on,true);assert.deepEqual(metrics.commands,[]);
     await capture("autorun-auto-approve-paused");return metrics;
+  });
+  await check("autorun-linked-chat-can-choose-a-local-project-without-granting-access", async () => {
+    await navigate(1000, 700, 4, true, true, true);
+    for (const pick of [1, 2]) {
+      await click(".autorun-off");
+      await until("document.querySelector('.autorun-dialog')");
+      const warning = await evaluate("document.querySelector('.autorun-dialog').textContent");
+      assert.match(warning, /Full capacity.*project folder.*this computer/i);
+      assert.equal(await evaluate("!!document.querySelector('.autorun-dialog input[type=checkbox]')"), false);
+      await click(".autorun-dialog .choose-project");
+      await until(`window.fixture.picks === ${pick} && !document.querySelector('.autorun-dialog')`);
+    }
+    await until("document.querySelector('.folder[title=\"/projects/local-game\"]') && document.querySelector('.autorun-off')");
+    await click(".autorun-off");
+    await until("document.querySelector('.autorun-dialog input[type=checkbox]')");
+    assert.equal(await evaluate("document.querySelector('.autorun-dialog input[type=checkbox]').checked"), false);
+    assert.deepEqual(await evaluate("[window.fixture.settings, window.fixture.commands, window.fixture.fullCapacityWorkspace]"), [[], [], null]);
+    await click(".autorun-dialog .deny");
+  });
+  await check("autorun-full-capacity-needs-an-explicit-project-grant", async () => {
+    await navigate(1000, 700, 4);
+    const settings = `button[title="Change this chat's Full capacity setting"]`;
+    const checkbox = '.autorun-dialog input[type="checkbox"]';
+    const checked = `document.querySelector(${literal(checkbox)})?.checked`;
+    const settingsText = `document.querySelector(${literal(settings)})?.textContent.trim()`;
+
+    await click(".autorun-off");
+    await until(`${checked} === false`);
+    await click(".autorun-dialog .approve");
+    await until(`${settingsText} === 'Auto-run settings'`);
+
+    await click(settings);
+    await click(checkbox);
+    assert.equal(await evaluate("window.fixture.fullCapacityWorkspace"), null);
+    await click(".autorun-dialog .approve");
+    await until(`${settingsText} === 'Full capacity on'`);
+
+    await click(settings);
+    await until(checked);
+    await click(checkbox);
+    await click(".autorun-dialog .approve");
+    await until(`${settingsText} === 'Auto-run settings'`);
+    assert.equal(await evaluate("!!document.querySelector('.autorun-toggle')"), true);
+
+    await click(settings);
+    await click(checkbox);
+    await click(".autorun-dialog .approve");
+    await until(`${settingsText} === 'Full capacity on'`);
+    await click(".autorun-toggle");
+    await until("document.querySelector('.autorun-off')");
+    await click(".autorun-off");
+    await until(`${checked} === false`);
+
+    const {changes, commands, fullCapacityWorkspace} = await evaluate(`({
+      changes: window.fixture.settings,
+      commands: window.fixture.commands,
+      fullCapacityWorkspace: window.fixture.fullCapacityWorkspace,
+    })`);
+    assert.equal(new Set(changes.map(change => change.conversation)).size, 1);
+    assert.deepEqual(changes.map(change => [change.on, change.fullCapacityWorkspace]), [
+      [true, undefined], [true, "/projects/image-service"], [true, undefined], [true, "/projects/image-service"], [false, undefined],
+    ]);
+    assert.equal(fullCapacityWorkspace, null);
+    assert.deepEqual(commands, []);
+    await click(".autorun-dialog .deny");
   });
   await check("fresh-profile-update-button-opens-an-empty-repository-dialog", async () => {
     await navigate(1000,700,4);

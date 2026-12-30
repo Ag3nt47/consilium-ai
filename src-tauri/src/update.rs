@@ -22,6 +22,9 @@ use std::time::Duration;
 mod windows;
 #[path = "release_stage.rs"]
 pub(crate) mod release_stage;
+#[cfg(not(target_os = "macos"))]
+#[path = "stale_downloads.rs"]
+mod stale_downloads;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Staged {
@@ -2163,16 +2166,25 @@ pub fn start_install(data: &Path) -> Result<Staged, String> {
 /// nothing while a download is active. A DMG work folder whose mount point is still in use keeps
 /// that mount point, since only an empty folder is removed there. Returns what was removed.
 pub fn sweep_stale(data: &Path) -> Vec<PathBuf> {
+    sweep_stale_at(data, download_state(), std::time::SystemTime::now())
+}
+
+fn sweep_stale_at(data: &Path, state: &Mutex<DownloadState>, _now: std::time::SystemTime) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     let update_dir = data.join("update");
-    if !update_dir.is_dir() {
+    let Ok(profile) = data.canonicalize() else { return removed };
+    if !data.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        || crate::chat_workspace::plain(&profile.join("update"), true).is_err()
+    {
         return removed;
     }
     // Held for the whole sweep, so a download that starts meanwhile waits until it ends.
-    let Ok(downloads) = download_state().lock() else { return removed };
+    let Ok(downloads) = state.lock() else { return removed };
     if downloads.active > 0 {
         return removed;
     }
+    #[cfg(not(target_os = "macos"))]
+    stale_downloads::sweep(&profile, _now, &mut removed);
     fn remove(removed: &mut Vec<PathBuf>, path: PathBuf) {
         let gone = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
         if gone.is_ok() {

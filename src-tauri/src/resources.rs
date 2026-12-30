@@ -84,7 +84,7 @@ impl HostResources {
 }
 
 /// Samples disk space for the volume containing `target_path`, or the root/system disk.
-fn sample_disk(target_path: Option<&Path>) -> (u64, u64) {
+pub(crate) fn sample_disk(target_path: Option<&Path>) -> (u64, u64) {
     sample_disk_with(Disks::new_with_refreshed_list(), target_path)
 }
 

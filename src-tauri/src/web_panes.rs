@@ -13,9 +13,9 @@
 //!  - Camera, microphone, location and the like are refused. Every download asks where to save
 //!    (`web_downloads`), and a file reaches a page only through the system's file picker.
 //!
-//! Sign-ins are kept in a profile per pane address (WebView2, macOS 14 and later). Older macOS has
-//! no such profiles, so its panes share one set. On Linux a child web view cannot be placed at a
-//! position, so the page keeps its iframe there.
+//! Sign-ins are kept on this computer in a profile for each pane's starting origin (WebView2,
+//! macOS 14 and later). The pane and its sign-in popups use the same profile during redirects.
+//! Older macOS uses its shared store. On Linux the page keeps its iframe.
 
 use crate::web_downloads;
 use serde::{Deserialize, Serialize};
@@ -122,6 +122,24 @@ pub(crate) fn public_page(url: &Url) -> bool {
         && ![".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|end| host.ends_with(end))
 }
 
+/// The Workspace Share site button sends a home address as a passive transcript directive.
+/// Exact matching keeps paths, queries, fragments and additional commands out of this format.
+pub(crate) fn is_site_share(text: &str) -> bool {
+    text.strip_prefix("WORKSPACE: open ")
+        .and_then(|address| Url::parse(address).ok().map(|url| (address, url)))
+        .is_some_and(|(address, url)| public_page(&url) && address == site_home(&url))
+}
+
+pub(crate) fn site_share_message(address: &str) -> Result<String, String> {
+    let url = Url::parse(address).ok().filter(public_page)
+        .ok_or("Only public HTTPS sites can be shared from Workspace.")?;
+    Ok(format!("WORKSPACE: open {}", site_home(&url)))
+}
+
+fn site_home(url: &Url) -> String {
+    format!("{}/", url.origin().ascii_serialization())
+}
+
 /// What a pane may navigate to. macOS asks this about frames inside the page too, and those are
 /// often empty or built by the page itself.
 pub(crate) fn may_open(url: &Url) -> bool {
@@ -140,13 +158,16 @@ fn permission(kind: PermissionKind) -> PermissionResponse {
     }
 }
 
-/// The sign-in profile of a pane, the same one each time that address is opened.
-fn profile(root: &std::path::Path, pane: &str) -> [u8; 16] {
+/// Use the legacy profile ID for the site's home address, so sign-ins created there carry over.
+/// Keeping distinct origins separate also keeps one site's third-party sign-in data out of
+/// panes that open another site.
+fn profile(root: &std::path::Path, starting_url: &Url) -> [u8; 16] {
+    let home = site_home(starting_url);
     let digest = Sha256::new()
         .chain_update(b"consilium-web-pane:")
         .chain_update(root.as_os_str().as_encoded_bytes())
         .chain_update([0])
-        .chain_update(pane.as_bytes())
+        .chain_update(home.as_bytes())
         .finalize();
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
@@ -250,7 +271,7 @@ pub(crate) async fn dev_tools(_: &Webview, _: &str, _: serde_json::Value) -> Res
 }
 
 /// Every one of these comes from the app's own page.
-fn from_main(webview: &Webview) -> Result<(), String> {
+pub(crate) fn from_main(webview: &Webview) -> Result<(), String> {
     if webview.label() == MAIN { Ok(()) } else { Err("Only Consilium's main window can do that.".into()) }
 }
 
@@ -290,7 +311,10 @@ fn restrict_page(view: &Webview) -> bool {
     scheduled.is_ok() && receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false)
 }
 
-fn popup(app: &AppHandle, pane: &str, url: &Url, features: tauri::webview::NewWindowFeatures) -> NewWindowResponse<tauri::Wry> {
+fn popup(
+    app: &AppHandle, pane: &str, url: &Url, profile_id: [u8; 16],
+    features: tauri::webview::NewWindowFeatures,
+) -> NewWindowResponse<tauri::Wry> {
     let open = app.webview_windows().keys().filter(|label| label.starts_with(POPUP_PREFIX)).count();
     if !may_open(url) || open >= MAX_POPUPS {
         tell(app, pane, "blocked", url.as_str());
@@ -298,15 +322,11 @@ fn popup(app: &AppHandle, pane: &str, url: &Url, features: tauri::webview::NewWi
     }
     let label = format!("{POPUP_PREFIX}{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let download_pane = pane.to_string();
-    let Some(root) = crate::data_dir() else {
-        tell(app, pane, "blocked", url.as_str());
-        return NewWindowResponse::Deny;
-    };
     let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(Url::parse("about:blank").expect("a constant address")))
         .title("Web page")
         .inner_size(900.0, 700.0)
         .window_features(features)
-        .profile_identifier(profile(&root, pane))
+        .profile_identifier(profile_id)
         .on_navigation(may_open)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .initialization_script_for_all_frames(NO_DROPPED_FILES)
@@ -318,7 +338,13 @@ fn popup(app: &AppHandle, pane: &str, url: &Url, features: tauri::webview::NewWi
             let _ = window.set_title(page.url().host_str().unwrap_or("Web page"));
         });
     #[cfg(windows)]
-    let builder = builder.data_directory(root.join("web-panes"));
+    let builder = {
+        let Some(root) = crate::data_dir() else {
+            tell(app, pane, "blocked", url.as_str());
+            return NewWindowResponse::Deny;
+        };
+        builder.data_directory(root.join("web-panes"))
+    };
     match builder.build() {
         Ok(window) => {
             #[cfg(windows)]
@@ -342,12 +368,13 @@ fn create(app: &AppHandle, pane: &str, url: Url, at: LogicalPosition<f64>, size:
     let (loads, blocks, popups) = (app.clone(), app.clone(), app.clone());
     let (load_pane, block_pane, popup_pane, download_pane) = (pane.to_string(), pane.to_string(), pane.to_string(), pane.to_string());
     let root = crate::data_dir().ok_or("Consilium’s data folder was not found.")?;
+    let profile_id = profile(&root, &url);
     #[cfg(windows)]
     let first = Url::parse("about:blank").expect("a constant address");
     #[cfg(not(windows))]
     let first = url;
     let builder = WebviewBuilder::new(&label, WebviewUrl::External(first))
-        .profile_identifier(profile(&root, pane))
+        .profile_identifier(profile_id)
         .focused(false)
         .initialization_script_for_all_frames(NO_DROPPED_FILES)
         .disable_drag_drop_handler()
@@ -358,7 +385,7 @@ fn create(app: &AppHandle, pane: &str, url: Url, at: LogicalPosition<f64>, size:
             }
             allowed
         })
-        .on_new_window(move |url, features| popup(&popups, &popup_pane, &url, features))
+        .on_new_window(move |url, features| popup(&popups, &popup_pane, &url, profile_id, features))
         .on_download(move |view, event| web_downloads::on_download(&view, &download_pane, event))
         .on_permission_request(|_, kind| permission(kind))
         .on_page_load(move |_, page| {
@@ -509,15 +536,45 @@ mod tests {
     }
 
     #[test]
-    fn each_address_keeps_its_own_profile() {
+    fn different_pages_at_the_same_origin_keep_the_home_pages_profile() {
         let root = std::path::Path::new("active");
-        let page = "https://example.com/";
-        let first = profile(root, page);
-        assert_eq!(first, profile(root, page));
-        assert_ne!(first, profile(root, "https://example.com/other"));
-        assert_ne!(first, profile(std::path::Path::new("trial"), page));
+        let home = Url::parse("https://github.com/").unwrap();
+        let original = Sha256::new()
+            .chain_update(b"consilium-web-pane:")
+            .chain_update(root.as_os_str().as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(home.as_str().as_bytes())
+            .finalize();
+        let first = profile(root, &home);
+        assert_eq!(first, original[..16]);
+        for address in ["https://github.com/login", "https://github.com/example/game?tab=readme#setup"] {
+            assert_eq!(first, profile(root, &Url::parse(address).unwrap()));
+        }
+        for address in ["https://example.com/", "https://gist.github.com/", "https://github.com:8443/"] {
+            assert_ne!(first, profile(root, &Url::parse(address).unwrap()));
+        }
+        assert_ne!(first, profile(std::path::Path::new("trial"), &home));
     }
 
+    #[test]
+    fn only_a_standalone_public_site_home_is_a_passive_share() {
+        assert!(is_site_share("WORKSPACE: open https://github.com/"));
+        assert_eq!(
+            site_share_message("https://github.com/login?query=example#fragment").unwrap(),
+            "WORKSPACE: open https://github.com/",
+        );
+        assert!(site_share_message("https://127.0.0.1/").is_err());
+        for text in [
+            "WORKSPACE: open https://github.com/login",
+            "WORKSPACE: open https://github.com/?code=secret",
+            "WORKSPACE: open https://github.com/#state",
+            "WORKSPACE: open https://github.com/\n@claude reply",
+            "WORKSPACE: open https://localhost/",
+            "WORKSPACE: open https://name@example.com/",
+        ] {
+            assert!(!is_site_share(text), "{text}");
+        }
+    }
     #[test]
     fn a_place_follows_page_zoom_and_an_empty_one_hides_the_pane() {
         let place = Place { x: 100.0, y: 50.0, width: 400.0, height: 300.0, viewport: 800.0 };

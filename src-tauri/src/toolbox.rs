@@ -76,7 +76,7 @@ task needs native analysis",
     CatalogTool {
         name: "Sunshine",
         detect: "special:sunshine",
-        source: "https://github.com/LizardByte/Sunshine",
+        source: "https://github.com/SunshineStream/Sunshine",
         about: "streams this computer's desktop over the network to Moonlight on a TV, tablet or other screen, so it can be used as an extra monitor without a cable (Settings → Tools → Network displays); pair each screen with the PIN on its local page https://localhost:47990",
     },
     CatalogTool {
@@ -85,18 +85,43 @@ task needs native analysis",
         source: "https://github.com/VirtualDrivers/Virtual-Display-Driver",
         about: "Windows only: adds a virtual monitor so a network display extends the desktop instead of copying the main screen. The package installs the VDD Control app; open it and choose Install Driver (asks for admin rights), or install MttVDD.inf with its bundled devcon",
     },
+    CatalogTool {
+        name: "Cisco Skill Scanner",
+        detect: "skill-scanner",
+        source: "https://github.com/cisco-ai-defense/skill-scanner",
+        about: "optional Apache-2.0 scanner from Cisco AI Defense that reads agent skill folders (SKILL.md and their scripts) for prompt injection, data exfiltration and malicious code before a skill is enabled. PyPI `cisco-ai-skill-scanner`; needs Python 3.11 to 3.14; command `skill-scanner`. Run its offline analyzers by default: its LLM and cloud analyzers send skill text to an outside service and need the human's approval and their own key. A clean report is not proof a skill is safe",
+    },
+    CatalogTool {
+        name: "Cisco MCP Scanner",
+        detect: "mcp-scanner",
+        source: "https://github.com/cisco-ai-defense/mcp-scanner",
+        about: "optional Apache-2.0 scanner from Cisco AI Defense that checks MCP servers and their tool descriptions for hidden instructions and other threats before a server is registered with an AI. PyPI `cisco-ai-mcp-scanner`; needs Python 3.11.4 or newer; command `mcp-scanner`. Use its local YARA analyzer by default: its API and LLM analyzers send tool descriptions to an outside service and need the human's approval and their own key. A clean report is not proof a server is safe",
+    },
+    CatalogTool {
+        name: "Sandbox Runtime",
+        detect: "srt",
+        source: "https://github.com/anthropics/sandbox-runtime",
+        about: "optional Apache-2.0 command sandbox from Anthropic (`srt`) that runs one command with file and network limits enforced by the operating system: sandbox-exec on macOS, bubblewrap on Linux, a dedicated local account and firewall rules on Windows. npm `@anthropic-ai/sandbox-runtime`; needs Node 22.12 or newer. On Windows the package alone does nothing until its one-time `windows-install` step, which asks for admin rights, adds a local account and firewall rules, and needs its own elevated-command request",
+    },
 ];
 
 /// The exact, pinned install command for a catalog tool on `os`, when one is known. Tools without
-/// one are installed by asking an AI to find the right command and REQUEST it.
-fn install_for(name: &str, os: &str) -> Option<String> {
+/// one are installed by asking an AI to find the right command and REQUEST it. `python` finds an
+/// interpreter for the packages that need a newer Python than plain `pip3` may belong to; without
+/// one there is no command, so the page offers that same "ask an AI" route.
+fn install_for(name: &str, os: &str, python: &dyn Fn(PythonRange) -> Option<PathBuf>) -> Option<String> {
     let windows = os == "windows";
+    let pip = if windows { "pip" } else { "pip3" };
     match name {
-        "AnonRouter" => Some(format!(
-            "{} install --user anonrouter-confidential==0.1.3.post1",
-            if windows { "pip" } else { "pip3" }
-        )),
+        "AnonRouter" => Some(format!("{pip} install --user anonrouter-confidential==0.1.3.post1")),
         "REA (Reverse Engineer Anything)" => Some("npm install --global --ignore-scripts rea-agents@6.9.0".into()),
+        "Cisco Skill Scanner" => {
+            pip_with(&python(((3, 11, 0), Some((3, 15, 0))))?, windows, "cisco-ai-skill-scanner==2.3.4")
+        }
+        "Cisco MCP Scanner" => pip_with(&python(((3, 11, 4), None))?, windows, "cisco-ai-mcp-scanner==4.8.9"),
+        "Sandbox Runtime" => {
+            Some("npm install --global --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.84".into())
+        }
         "Sunshine" if windows => {
             Some("winget install --id LizardByte.Sunshine --exact --version 2026.914.233613 --source winget".into())
         }
@@ -105,6 +130,189 @@ fn install_for(name: &str, os: &str) -> Option<String> {
         ),
         _ => None,
     }
+}
+
+type PythonVersion = (u32, u32, u32);
+/// The lowest version a package accepts, and the first one it no longer does.
+type PythonRange = (PythonVersion, Option<PythonVersion>);
+
+/// `<python> -m pip install --user <package>` for a shell. `None` for a path a shell could read as
+/// more than a path. Windows paths use `/`, which PowerShell and Git Bash both accept.
+fn pip_with(python: &Path, windows: bool, package: &str) -> Option<String> {
+    let mut path = python.to_str()?.to_string();
+    if windows {
+        path = path.replace('\\', "/");
+    }
+    if !path.chars().all(|c| c.is_alphanumeric() || " /._-+:".contains(c)) {
+        return None;
+    }
+    let program = match (path.contains(' '), windows) {
+        (false, _) => path,
+        (true, false) => format!("\"{path}\""),
+        (true, true) => format!("& \"{path}\""),
+    };
+    Some(format!("{program} -m pip install --user {package}"))
+}
+
+/// Python programs in `dirs_`, the ones a plain `python3` or `python` would start first.
+fn python_candidates(os: &str, dirs_: &[PathBuf]) -> Vec<PathBuf> {
+    let suffix = if os == "windows" { ".exe" } else { "" };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for name in ["python3", "python", "python3.13", "python3.12", "python3.14", "python3.11"] {
+        for dir in dirs_ {
+            // Starting these can open an installer instead of Python: Apple's developer tools
+            // stub, the Microsoft Store alias and the Python install manager's own aliases.
+            let stub = match os {
+                "macos" => dir == Path::new("/usr/bin"),
+                "windows" => {
+                    let dir = dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                    let dir = dir.trim_end_matches('/');
+                    dir.ends_with("/microsoft/windowsapps") || dir.ends_with("/python/bin")
+                }
+                _ => false,
+            };
+            let path = dir.join(format!("{name}{suffix}"));
+            if !stub && path.is_file() && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn python_in(
+    range: PythonRange,
+    candidates: &[PathBuf],
+    version: &dyn Fn(&Path) -> Option<PythonVersion>,
+) -> Option<PathBuf> {
+    let (min, below) = range;
+    candidates
+        .iter()
+        .find(|path| version(path).is_some_and(|v| v >= min && below.is_none_or(|limit| v < limit)))
+        .cloned()
+}
+
+/// What a Python said when it was asked, kept until its file changes.
+#[derive(Clone, Copy)]
+enum Asked {
+    /// Its version, or `None` when it cannot take `pip install --user`.
+    Answered(Option<PythonVersion>),
+    /// It did not answer, perhaps because the computer was busy.
+    Failed(std::time::Instant),
+}
+
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+type PythonKey = (PathBuf, Option<std::time::SystemTime>);
+
+fn python_key(path: &Path) -> PythonKey {
+    (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok())
+}
+
+fn asked_pythons() -> std::sync::MutexGuard<'static, std::collections::HashMap<PythonKey, Asked>> {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PythonKey, Asked>>> =
+        std::sync::OnceLock::new();
+    ASKED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The version of a Python that was asked before. Starts nothing.
+fn known_python(path: &Path) -> Option<PythonVersion> {
+    match asked_pythons().get(&python_key(path)) {
+        Some(Asked::Answered(version)) => *version,
+        _ => None,
+    }
+}
+
+/// The version of a Python that can take `pip install --user`: it has pip, is not a virtual
+/// environment, and is not one Homebrew or a Linux distribution keeps to itself. Starts each
+/// program once. One that did not answer is asked again after a minute.
+fn user_install_python(path: &Path) -> Option<PythonVersion> {
+    let key = python_key(path);
+    let seen = asked_pythons().get(&key).copied();
+    match seen {
+        Some(Asked::Answered(version)) => return version,
+        Some(Asked::Failed(at)) if at.elapsed() < ASK_AGAIN => return None,
+        _ => {}
+    }
+    // Not under the lock: a slow Python must not hold up a prompt that only reads.
+    let answer = ask_python(path);
+    let asked = match answer {
+        Some(version) => Asked::Answered(version),
+        None => Asked::Failed(std::time::Instant::now()),
+    };
+    asked_pythons().insert(key, asked);
+    answer.flatten()
+}
+
+/// `None` when it gave no answer; `Some(None)` when it answered but is not suitable.
+fn ask_python(path: &Path) -> Option<Option<PythonVersion>> {
+    const ASK: &str = "import sys,os,sysconfig,importlib.util as u;\
+print(*sys.version_info[:3],int(u.find_spec('pip') is not None and sys.prefix==sys.base_prefix and \
+not os.path.exists(os.path.join(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED'))))";
+    let mut command = std::process::Command::new(path);
+    command.args(["-I", "-c", ASK]);
+    first_line(command, std::time::Duration::from_secs(5)).map(|line| python_answer(&line))
+}
+
+/// The first line a program prints, if it prints one and ends well within `budget`. It never waits
+/// for the end of the output, which a process the program started can hold open after it has gone.
+fn first_line(mut command: std::process::Command, budget: std::time::Duration) -> Option<String> {
+    use std::{io::{BufRead, BufReader, Read}, process::Stdio, time::{Duration, Instant}};
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let deadline = Instant::now() + budget;
+    let mut child = command.spawn().ok()?;
+    let (send, answer) = std::sync::mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(stdout.take(256)).read_line(&mut line);
+            let _ = send.send(read.ok().filter(|count| *count > 0).map(|_| line));
+        });
+    }
+    let line = answer.recv_timeout(budget).ok().flatten();
+    while line.is_some() {
+        match child.try_wait() {
+            Ok(Some(status)) => return line.filter(|_| status.success()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn python_answer(text: &str) -> Option<PythonVersion> {
+    let numbers: Vec<u32> = text.split_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    match numbers[..] {
+        [major, minor, patch, 1] => Some((major, minor, patch)),
+        _ => None,
+    }
+}
+
+/// Leaves out paths that cannot be written in a command, such as `Program Files (x86)`, so that
+/// one of them does not hide a usable Python further on.
+fn writable(candidates: Vec<PathBuf>, windows: bool) -> Vec<PathBuf> {
+    candidates.into_iter().filter(|path| pip_with(path, windows, "").is_some()).collect()
+}
+
+/// `install_for` on this computer. `version` decides whether a Python may be started to ask it.
+fn install_here(name: &str, dirs_: &[PathBuf], version: &dyn Fn(&Path) -> Option<PythonVersion>) -> Option<String> {
+    let os = std::env::consts::OS;
+    install_for(name, os, &|range| {
+        python_in(range, &writable(python_candidates(os, dirs_), os == "windows"), version)
+    })
+}
+
+/// Optional downloads the human approves one at a time: the page's "Install all" leaves them out,
+/// so each is installed only from its own Install button or its own request.
+fn approved_singly(name: &str) -> bool {
+    matches!(name, "Cisco Skill Scanner" | "Cisco MCP Scanner" | "Sandbox Runtime")
 }
 
 /// A catalog tool as the Settings → Tools page shows it.
@@ -118,6 +326,8 @@ pub struct CatalogEntry {
     /// Whether `installed` could be determined at all.
     pub detectable: bool,
     pub install_command: Option<String>,
+    /// Left out of "Install all": installed only by its own approval.
+    pub approved_singly: bool,
 }
 
 fn detect(tool: &CatalogTool, dirs_: &[PathBuf]) -> Option<PathBuf> {
@@ -136,10 +346,21 @@ fn detect(tool: &CatalogTool, dirs_: &[PathBuf]) -> Option<PathBuf> {
     }
 }
 
-/// Every catalog tool with its install state and pinned install command on this computer.
+/// Every catalog tool with its install state and pinned install command on this computer. Starts
+/// no program: prompts and the background update check read this. A tool that needs a particular
+/// Python has a command only once `catalog_checked` has found one.
 pub fn catalog() -> Vec<CatalogEntry> {
+    catalog_with(&known_python)
+}
+
+/// `catalog`, asking the Pythons on this computer for their versions. This can take seconds the
+/// first time, so it is only for the human's Tools page and the install they click there.
+pub fn catalog_checked() -> Vec<CatalogEntry> {
+    catalog_with(&user_install_python)
+}
+
+fn catalog_with(version: &dyn Fn(&Path) -> Option<PythonVersion>) -> Vec<CatalogEntry> {
     let dirs_ = search_dirs();
-    let os = std::env::consts::OS;
     CATALOG
         .iter()
         .map(|tool| CatalogEntry {
@@ -148,7 +369,8 @@ pub fn catalog() -> Vec<CatalogEntry> {
             about: tool.about.into(),
             installed: detect(tool, &dirs_).map(|p| p.display().to_string()),
             detectable: !tool.detect.is_empty(),
-            install_command: install_for(tool.name, os),
+            install_command: install_here(tool.name, &dirs_, version),
+            approved_singly: approved_singly(tool.name),
         })
         .collect()
 }
@@ -163,14 +385,14 @@ pub fn catalog_install_grant(text: &str) -> Option<String> {
     let rest = text.trim().strip_prefix(CATALOG_INSTALL_PREFIX)?;
     let (_, encoded) = rest.rsplit_once(INSTALL_COMMAND_MARKER)?;
     let command: String = serde_json::from_str(encoded.trim()).ok()?;
-    catalog()
-        .into_iter()
-        .any(|entry| entry.install_command.as_deref() == Some(command.as_str()))
-        .then_some(command)
+    let pinned = |entries: Vec<CatalogEntry>| {
+        entries.iter().any(|entry| entry.install_command.as_deref() == Some(command.as_str()))
+    };
+    // The page has already asked, unless Consilium restarted since.
+    (pinned(catalog()) || pinned(catalog_checked())).then_some(command)
 }
 
 fn catalog_note(dirs_: &[PathBuf]) -> String {
-    let os = std::env::consts::OS;
     let lines: Vec<String> = CATALOG
         .iter()
         .map(|tool| {
@@ -179,7 +401,7 @@ fn catalog_note(dirs_: &[PathBuf]) -> String {
                 None if tool.detect.is_empty() => "install state unknown".to_string(),
                 None => "not installed".to_string(),
             };
-            let install = install_for(tool.name, os)
+            let install = install_here(tool.name, dirs_, &known_python)
                 .map(|c| format!(" Install command: `{c}`."))
                 .unwrap_or_default();
             format!("- {} ({}, {state}): {}.{install}", tool.name, tool.source, tool.about)
@@ -210,7 +432,11 @@ fn search_dirs() -> Vec<PathBuf> {
         dirs_.extend(subdirs(&PathBuf::from(appdata).join("Python")).into_iter().map(|d| d.join("Scripts")));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        dirs_.push(PathBuf::from(local).join("Microsoft").join("WindowsApps"));
+        let local = PathBuf::from(local);
+        dirs_.push(local.join("Microsoft").join("WindowsApps"));
+        // Python from python.org and from the Python install manager, often not on PATH.
+        dirs_.extend(subdirs(&local.join("Programs").join("Python")));
+        dirs_.extend(subdirs(&local.join("Python")));
     }
     dirs_
 }
@@ -300,7 +526,10 @@ server or agent skill you don't have, look for it yourself (web search, GitHub, 
 winget, MCP registries) without asking; reading, searching and comparing need no approval. Prefer official, \
 maintained, widely used sources; check the publisher, licence, recent releases and install scripts first. \
 Project-local dependencies inside the project (npm install, cargo add, pip into the project's venv) are ordinary \
-work. Installing anything onto the computer itself (global npm/pip/cargo/go/gem installs, brew, winget, scoop, \
+work. For pip, use the selected project folder as the tool's working directory. Create `.venv` in a separate \
+tool call, then run `.venv/bin/python -m pip install ...` on macOS or Linux, or `.venv\\Scripts\\python.exe -m pip install ...` \
+on Windows. The guard verifies the environment before the install tool call, so do not combine setup and pip or prepend a `cd`. \
+Installing anything onto the computer itself (global npm/pip/cargo/go/gem installs, brew, winget, scoop, \
 choco, apt and similar, gh extensions, MCP servers or skills registered with an AI, curl|sh installers) needs one \
 exact request first, in this form: `REQUEST: Install <tool> from <source> to <purpose>? INSTALL_COMMAND_JSON: \
 <JSON string containing the exact command>`. Pin a version when you can and prefer flags that skip install \
@@ -1003,6 +1232,167 @@ mod tests {
         assert!(catalog_install_grant(&msg("npm install --global rea-agents")).is_none());
         assert!(catalog_install_grant(&format!("please {}", msg(rea))).is_none());
         assert!(catalog().iter().all(|entry| entry.name != "Zero Breach Toolkit"));
+    }
+
+    #[test]
+    fn scanners_and_the_sandbox_are_pinned_optional_downloads_approved_one_at_a_time() {
+        let sandbox = "npm install --global --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.84";
+        let entries = catalog_checked();
+        for (name, package) in [
+            ("Cisco Skill Scanner", "cisco-ai-skill-scanner==2.3.4"),
+            ("Cisco MCP Scanner", "cisco-ai-mcp-scanner==4.8.9"),
+            ("Sandbox Runtime", "@anthropic-ai/sandbox-runtime@0.0.84"),
+        ] {
+            let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+            assert!(entry.approved_singly && entry.detectable, "{name}");
+            // The Install button's message grants exactly this command and nothing looser. A
+            // computer without a suitable Python has no command for the scanners.
+            let Some(command) = entry.install_command.clone() else {
+                assert_ne!(name, "Sandbox Runtime");
+                continue;
+            };
+            assert!(command.ends_with(package), "{command}");
+            assert!(install_command(&command), "the install guard must see: {command}");
+            let msg = |c: &str| format!("{CATALOG_INSTALL_PREFIX} {name}. {INSTALL_COMMAND_MARKER} {}", serde_json::to_string(c).unwrap());
+            assert_eq!(catalog_install_grant(&msg(&command)), Some(command.clone()));
+            let unpinned = command.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '=' | '@'));
+            assert!(catalog_install_grant(&msg(unpinned)).is_none(), "{name}");
+        }
+        for os in ["windows", "macos", "linux"] {
+            assert_eq!(install_for("Sandbox Runtime", os, &|_| None).as_deref(), Some(sandbox));
+        }
+        // Tools that were already in the catalog still go with "Install all".
+        assert_eq!(entries.iter().filter(|entry| entry.approved_singly).count(), 3);
+        let root = std::env::temp_dir().join(format!("consilium-catalog-scanners-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(root.join(exe("mcp-scanner")), "").unwrap();
+        let find = |name: &str| detect(CATALOG.iter().find(|t| t.name == name).unwrap(), std::slice::from_ref(&root));
+        assert_eq!(find("Cisco MCP Scanner"), Some(root.join(exe("mcp-scanner"))));
+        assert_eq!(find("Cisco Skill Scanner"), None);
+        assert_eq!(find("Sandbox Runtime"), None);
+        let note = catalog_note(std::slice::from_ref(&root));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(note.contains("Sandbox Runtime (https://github.com/anthropics/sandbox-runtime, not installed)"));
+        assert!(note.contains("needs its own elevated-command request"));
+    }
+
+    #[test]
+    fn scanners_install_with_a_python_new_enough_or_offer_no_command() {
+        let old = PathBuf::from("/usr/local/bin/python3");
+        let good = PathBuf::from("/Users/me/.local/opt/python-3.11/bin/python3.11");
+        let new = PathBuf::from("/opt/python3.15");
+        let command = |name: &str, found: &[(&PathBuf, PythonVersion)]| {
+            let paths: Vec<PathBuf> = found.iter().map(|(path, _)| (*path).clone()).collect();
+            let version = |path: &Path| found.iter().find(|(p, _)| p.as_path() == path).map(|(_, v)| *v);
+            install_for(name, "macos", &|range| python_in(range, &paths, &version))
+        };
+        let (skill, mcp) = ("Cisco Skill Scanner", "Cisco MCP Scanner");
+        // The older Python that plain `pip3` belongs to is passed over.
+        let both = [(&old, (3, 9, 6)), (&good, (3, 11, 10))];
+        let run = "/Users/me/.local/opt/python-3.11/bin/python3.11 -m pip install --user";
+        assert_eq!(command(skill, &both), Some(format!("{run} cisco-ai-skill-scanner==2.3.4")));
+        assert_eq!(command(mcp, &both), Some(format!("{run} cisco-ai-mcp-scanner==4.8.9")));
+        // Nothing suitable: no button that can only fail.
+        for found in [&[][..], &[(&old, (3, 9, 6))][..]] {
+            assert_eq!(command(skill, found), None);
+            assert_eq!(command(mcp, found), None);
+        }
+        // Each scanner's own limits.
+        assert!(command(skill, &[(&good, (3, 11, 3))]).is_some());
+        assert_eq!(command(mcp, &[(&good, (3, 11, 3))]), None);
+        assert_eq!(command(skill, &[(&new, (3, 15, 0))]), None);
+        assert!(command(mcp, &[(&new, (3, 15, 0))]).is_some());
+    }
+
+    #[test]
+    fn python_paths_become_commands_the_install_guard_still_sees() {
+        for (path, windows, expected) in [
+            (r"C:\Py\python.exe", true, "C:/Py/python.exe -m pip install --user x==1"),
+            (r"C:\Users\A B\python.exe", true, r#"& "C:/Users/A B/python.exe" -m pip install --user x==1"#),
+            ("/opt/my tools/python3.12", false, r#""/opt/my tools/python3.12" -m pip install --user x==1"#),
+        ] {
+            let command = pip_with(Path::new(path), windows, "x==1").unwrap();
+            assert_eq!(command, expected);
+            assert!(install_command(&command), "{command}");
+        }
+        for path in ["/tmp/a;b/python3", "/tmp/$(x)/python3", "/tmp/a\"b/python3", "/tmp/a&b/python3", "/tmp/a\\b/python3"] {
+            assert_eq!(pip_with(Path::new(path), false, "x==1"), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_python_whose_path_cannot_be_in_a_command_does_not_hide_the_next_one() {
+        let x86 = PathBuf::from(r"C:\Program Files (x86)\Python312\python.exe");
+        let good = PathBuf::from(r"C:\Program Files\Python313\python.exe");
+        let found = python_in(((3, 11, 0), None), &writable(vec![x86, good.clone()], true), &|_| Some((3, 12, 0)));
+        assert_eq!(found, Some(good));
+    }
+
+    #[test]
+    fn asking_a_python_keeps_its_time_limit_and_reading_the_catalog_starts_none() {
+        use std::time::{Duration, Instant};
+        let run = |windows: &str, unix: &str, budget: u64| {
+            let (shell, flag, script) =
+                if std::path::MAIN_SEPARATOR == '\\' { ("cmd", "/c", windows) } else { ("sh", "-c", unix) };
+            let mut command = std::process::Command::new(shell);
+            command.args([flag, script]);
+            let started = Instant::now();
+            (first_line(command, Duration::from_millis(budget)), started.elapsed())
+        };
+        // A process left behind keeps the output open for about 20 seconds in both.
+        let (line, took) = run("echo 3 12 10 1& start /b ping -n 21 127.0.0.1", "echo 3 12 10 1; sleep 20 &", 10_000);
+        assert_eq!(line.as_deref().and_then(python_answer), Some((3, 12, 10)));
+        assert!(took < Duration::from_secs(12), "{took:?}");
+        let (line, took) = run("start /b ping -n 21 127.0.0.1 1>&2", "sleep 20 &", 300);
+        assert_eq!(line, None);
+        assert!(took < Duration::from_secs(8), "{took:?}");
+
+        let path = std::env::temp_dir().join(format!("consilium-asked-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "").unwrap();
+        let key = python_key(&path);
+        // Reading leaves an unknown Python unasked; asking remembers that it gave no answer.
+        assert_eq!(known_python(&path), None);
+        assert!(!asked_pythons().contains_key(&key));
+        assert_eq!(user_install_python(&path), None);
+        let failed_at = |key: &PythonKey| match asked_pythons().get(key) {
+            Some(Asked::Failed(at)) => Some(*at),
+            _ => None,
+        };
+        let first = failed_at(&key).unwrap();
+        assert_eq!(user_install_python(&path), None);
+        assert_eq!(failed_at(&key), Some(first), "not asked again within the minute");
+        if let Some(old) = Instant::now().checked_sub(ASK_AGAIN) {
+            asked_pythons().insert(key.clone(), Asked::Failed(old));
+            assert_eq!(user_install_python(&path), None);
+            assert_ne!(failed_at(&key), Some(old), "asked again after a minute");
+        }
+        asked_pythons().insert(key, Asked::Answered(Some((3, 12, 1))));
+        assert_eq!((known_python(&path), user_install_python(&path)), (Some((3, 12, 1)), Some((3, 12, 1))));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn python_search_skips_installer_stubs_and_pythons_that_refuse_user_installs() {
+        assert_eq!(python_answer("3 12 10 1\n"), Some((3, 12, 10)));
+        for refused in ["3 12 10 0\n", "", "Python was not found", "3 12"] {
+            assert_eq!(python_answer(refused), None, "{refused}");
+        }
+        let root = std::env::temp_dir().join(format!("consilium-python-{}", uuid::Uuid::new_v4()));
+        let dirs_: Vec<PathBuf> =
+            ["Microsoft/WindowsApps", "Python/bin", "Python/pythoncore-3.14-64"].iter().map(|d| root.join(d)).collect();
+        for dir in &dirs_ {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("python.exe"), "").unwrap();
+        }
+        let found = python_candidates("windows", &dirs_);
+        let apple = python_candidates("macos", &[PathBuf::from("/usr/bin")]);
+        // A file that is not a program is no Python, and asking it does not fail the catalog.
+        let broken = user_install_python(&dirs_[2].join("python.exe"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, [dirs_[2].join("python.exe")]);
+        assert!(apple.is_empty());
+        assert_eq!(broken, None);
     }
 
     #[test]

@@ -3,6 +3,15 @@ use crate::test_support::played;
 
 const CHECK: &str = "cargo test --quiet";
 
+#[test]
+fn a_passing_check_before_an_unfinished_block_has_no_failure_evidence() {
+    let reply = "Done.\n```text\nexample";
+    let passed = crate::work_check::with_note(reply, "[Consilium check] passed: sample");
+    assert!(evidence_in(&passed).is_empty());
+    let failed = crate::work_check::with_note(reply, &crate::work_check::failed_note(CHECK, "one\ntwo"));
+    assert_eq!(evidence_in(&failed), "one / two");
+}
+
 fn local(id: &str) -> String {
     crate::localpower::test_power(id, true);
     crate::customai::test_member(crate::customai::CustomAi {

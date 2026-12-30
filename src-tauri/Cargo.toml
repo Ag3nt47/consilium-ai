@@ -1,6 +1,6 @@
 [package]
 name = "consilium"
-version = "0.6.0"
+version = "0.6.1"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"
@@ -31,6 +31,7 @@ uuid = { version = "1", features = ["v4"] }
 dirs = "7"
 regex = "1"
 semver = "1"
+httpdate = "1.0.3"
 hmac = "0.13"
 sha2 = "0.11"
 base64 = "0.22"

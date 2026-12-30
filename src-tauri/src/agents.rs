@@ -1044,6 +1044,11 @@ pub fn plan(kind: Kind, access: Access, workdir: &Path, reply_file: &Path, syste
     plan_with_files(kind, access, workdir, reply_file, system, prompt, &crate::attach::Files::default())
 }
 
+/// These providers have native file tools but no shell grant in Edit mode.
+pub(crate) fn file_only_edit(kind: Kind, access: Access) -> bool {
+    access == Access::Edit && matches!(kind, Kind::ClaudeCode | Kind::Antigravity)
+}
+
 /// `plan`, letting the AI open the conversation's attached files and any non-Chat supplemental
 /// read folders: Codex gets the pictures on its command line; Claude Code, Antigravity and the
 /// Gemini CLI may read the folders. (Claude Code, otherwise without tools in "chat", gets its
@@ -1059,6 +1064,15 @@ pub fn plan_with_files(
 ) -> Plan {
     let mut args: Vec<OsString> = Vec::new();
     let dir = files.dir.as_ref();
+    // Use the final access and folder, including a downgrade from Own or Full capacity.
+    // Keep this out of the CLI arguments and leave an empty input empty.
+    let scope = if files.automatic_workspace && file_only_edit(kind, access) && !prompt.is_empty() {
+        "[Consilium] This turn has Edit access in a temporary folder. Use relative paths inside it \
+and read attachments only at their listed paths. Keep Glob and other searches inside this folder. \
+Do not run shell commands. If you need an existing project, ask the human to choose + Add project folder on the computer running this AI.\n\n"
+    } else {
+        ""
+    };
     // Chat access may read explicit attachments, but must not gain supplemental file access.
     let extra_dirs = if access == Access::Chat { &[][..] } else { files.extra_dirs.as_slice() };
     let mut push = |a: &str| args.push(a.into());
@@ -1131,7 +1145,7 @@ pub fn plan_with_files(
             // command-line limit. Keep their system role, but pass only a per-run file path.
             args.push("--append-system-prompt-file".into());
             args.push(reply_file.with_file_name("system-prompt.txt").into_os_string());
-            prompt.to_string()
+            format!("{scope}{prompt}")
         }
         Kind::GeminiCli => {
             push("-p");
@@ -1197,7 +1211,7 @@ pub fn plan_with_files(
             push("");
             let message = serde_json::json!({
                 "event": "user",
-                "message": { "content": format!("{system}\n\n{prompt}") }
+                "message": { "content": format!("{system}\n\n{scope}{prompt}") }
             });
             format!("{message}\n")
         }
@@ -1569,8 +1583,9 @@ async fn run_at_with_usage(
     }
     crate::provider_session::apply(kind, &mut plan);
     // Antigravity in a real project folder: the next process starts as soon as this one is done
-    // (see `take_spare`). Not for Chat, whose folder is this run's own temporary one.
-    let warm_args = (kind == Kind::Antigravity && access != Access::Chat && !crate::isolation::turns_on()).then(|| plan.args.clone());
+    // (see `take_spare`). A per-chat grant applies only to an admitted turn.
+    let warm_args = (kind == Kind::Antigravity && access != Access::Chat
+        && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access)).then(|| plan.args.clone());
     let result = async {
         if kind == Kind::ClaudeCode {
             let mut options = std::fs::OpenOptions::new();
@@ -1684,7 +1699,9 @@ async fn execute(
     if kind == Kind::ClaudeCode && plan.input.is_empty() {
         return Err(format!("{} received an empty prompt", tool_name(kind)));
     }
-    let spare = if kind == Kind::Antigravity && !crate::isolation::turns_on() { take_spare(path, dir, &plan.args) } else { None };
+    let spare = if kind == Kind::Antigravity && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access) {
+        take_spare(path, dir, &plan.args)
+    } else { None };
     let mut guard = crate::command_guard::Armed::new(kind, access, path, dir, reply_file);
     let mut child = match spare {
         Some(c) => c,
@@ -1693,6 +1710,7 @@ async fn execute(
             cmd.current_dir(dir).stdin(Stdio::piped()).args(&plan.args);
             if let Some(guard) = &guard { guard.arm(&mut cmd); }
             let mut cmd = crate::isolation::around_turn(cmd, access, dir).await?;
+            crate::auto_run::check_cli_launch(access)?;
             cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", path.display()))?
         }
     };
@@ -1998,7 +2016,7 @@ async fn execute(
     let model = reply_model(kind, &stdout);
     let reply = match kind {
         Kind::Codex => std::fs::read_to_string(reply_file).unwrap_or_default(),
-        Kind::ClaudeCode => claude_reply(&stdout, &stderr, succeeded, access)?,
+        Kind::ClaudeCode => claude_reply_with_guard(&stdout, &stderr, succeeded, access, guard.as_ref())?,
         Kind::GeminiCli => match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
             Ok(v) => {
                 if let Some(msg) = v["error"]["message"].as_str() {
@@ -3766,6 +3784,11 @@ fn antigravity_denial_message(denials: &[serde_json::Value]) -> String {
         .filter(|name| matches!(*name, "command" | "run_command" | "run_terminal_command"
             | "read_file" | "write_file" | "edit_file" | "list_directory" | "search_files"))
         .collect();
+    // A mixed denial must not look like one recoverable command or read denial.
+    // Keep unrecognised provider labels and arguments out of the conversation.
+    if !names.is_empty() && names.len() != denials.len() {
+        names.push("unknown action");
+    }
     names.sort_unstable();
     names.dedup();
     if names.is_empty() {
@@ -3869,13 +3892,126 @@ fn claude_denial_message(access: Access, denials: &[serde_json::Value]) -> Strin
     format!("{CLAUDE_TOOL_DENIED} Access mode is {mode}. Denied tools include {tools}.")
 }
 
+/// Why Claude Code denied the calls listed in its result, from the `permission_denied` events in the
+/// same stream. Those events quote the command, so they only choose between fixed sentences.
+fn claude_denial_reason(stdout: &str, denials: &[serde_json::Value]) -> Option<String> {
+    let reasons: std::collections::HashMap<String, &'static str> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "system" && event["subtype"] == "permission_denied")
+        .filter_map(|event| {
+            let detail = event["decision_reason"].as_str().unwrap_or_default();
+            let reason = match event["decision_reason_type"].as_str()? {
+                "safetyCheck" if detail.starts_with("Dangerous rm") => {
+                    "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode."
+                }
+                "safetyCheck" => "Claude Code's own safety check stopped it. It applies in every access mode.",
+                "hook" => "A Claude Code hook on this computer stopped it.",
+                "rule" => "A permission rule in Claude Code's settings stopped it.",
+                _ => return None,
+            };
+            Some((event["tool_use_id"].as_str()?.to_string(), reason))
+        })
+        .collect();
+    let known: Vec<&'static str> = denials
+        .iter()
+        .filter_map(|denial| reasons.get(denial["tool_use_id"].as_str()?).copied())
+        .collect();
+    let first = *known.first()?;
+    // Several different reasons would need a sentence each to stay accurate, so none is given.
+    if known.iter().any(|reason| *reason != first) {
+        return None;
+    }
+    // Don't let the reason for one call stand for another that came without one.
+    Some(if known.len() == denials.len() {
+        first.to_string()
+    } else {
+        format!("For {} of the {} denied calls: {first}", known.len(), denials.len())
+    })
+}
+
+#[derive(Default)]
+struct HookState {
+    linked_error: bool,
+    unlinked_error: bool,
+    armed_without_judgements: bool,
+}
+
+#[cfg(test)]
 fn claude_reply(stdout: &str, stderr: &str, succeeded: bool, access: Access) -> Result<String, String> {
+    claude_reply_with_hook_state(stdout, stderr, succeeded, access, HookState::default())
+}
+
+fn claude_reply_with_guard(
+    stdout: &str,
+    stderr: &str,
+    succeeded: bool,
+    access: Access,
+    guard: Option<&crate::command_guard::Armed>,
+) -> Result<String, String> {
+    let (linked_error, unlinked_error) = guard.map_or((false, false), |g| {
+        let denial_ids: Vec<String> = claude_result(stdout)
+            .and_then(|r| r["permission_denials"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|d| d["tool_use_id"].as_str().filter(|id| !id.is_empty()).map(str::to_string))
+            .collect();
+        let refs: Vec<&str> = denial_ids.iter().map(String::as_str).collect();
+        g.hook_error_states(&refs)
+    });
+    let armed_without_judgements = guard.is_some_and(|g| g.armed() && !g.has_judgements());
+    claude_reply_with_hook_state(
+        stdout,
+        stderr,
+        succeeded,
+        access,
+        HookState { linked_error, unlinked_error, armed_without_judgements },
+    )
+}
+
+fn claude_reply_with_hook_state(
+    stdout: &str,
+    stderr: &str,
+    succeeded: bool,
+    access: Access,
+    hook_state: HookState,
+) -> Result<String, String> {
     let Some(result) = claude_result(stdout) else {
         return Ok(String::new());
     };
     let text = result["result"].as_str().unwrap_or_default().to_string();
     if let Some(denials) = result["permission_denials"].as_array().filter(|actions| !actions.is_empty()) {
-        let note = claude_denial_message(access, denials);
+        let mut note = claude_denial_message(access, denials);
+        let shell_denied = denials
+            .iter()
+            .any(|denial| matches!(denial["tool_name"].as_str(), Some("Bash" | "PowerShell")));
+        let reason = claude_denial_reason(stdout, denials);
+        if let Some(reason) = &reason {
+            note = format!("{note} {reason}");
+        }
+        if shell_denied {
+            if hook_state.linked_error {
+                let linked_note = if reason.is_some() {
+                    "Consilium's command-judge hook could not judge it."
+                } else {
+                    "Consilium's command-judge hook could not judge it, so it stopped it."
+                };
+                note = format!("{note} {linked_note}");
+            } else if hook_state.armed_without_judgements
+                && !hook_state.unlinked_error
+                && reason.as_deref().is_some_and(|r| r.contains("Claude Code hook"))
+            {
+                note = format!("{note} Consilium's command-judge hook recorded no decision for it.");
+            }
+            if hook_state.unlinked_error {
+                let unlinked_note = if reason.is_some() || hook_state.linked_error {
+                    "Consilium's command-judge hook also recorded an unlinked error in this turn."
+                } else {
+                    "Consilium's command-judge hook could not judge a command, so it stopped it."
+                };
+                note = format!("{note} {unlinked_note}");
+            }
+        }
         // A blocked file read doesn't make the rest of the answer unsafe, so keep that answer
         // with a note. Any other denied tool, an error, or a reply with command boxes (which could
         // retry the denied action through the human's terminal) still discards the reply.
@@ -4693,6 +4829,39 @@ mod plan_tests {
     }
 
     #[test]
+    fn automatic_edit_limits_search_and_shell_guidance_to_file_only_clis() {
+        let plan_for = |kind, access, automatic_workspace, prompt| {
+            let files = crate::attach::Files {
+                automatic_workspace,
+                dir: Some(PathBuf::from("attachments")),
+                ..Default::default()
+            };
+            plan_with_files(kind, access, Path::new("work"), Path::new("reply"), "SYS", prompt, &files)
+        };
+        for kind in [Kind::ClaudeCode, Kind::Antigravity] {
+            let p = plan_for(kind, Access::Edit, true, "QUESTION");
+            let args: Vec<_> = p.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(has(&args, &["--add-dir", "attachments"]));
+            assert!(!args.iter().any(|a| a == "--settings" || a.contains("skip-permissions")));
+            let input = if kind == Kind::Antigravity {
+                let message: serde_json::Value = serde_json::from_str(&p.input).unwrap();
+                message["message"]["content"].as_str().unwrap().to_owned()
+            } else {
+                assert!(has(&args, &["--tools", "Read,Grep,Glob,Edit,Write"]));
+                p.input
+            };
+            assert!(input.contains("relative paths") && input.contains("attachments only at their listed paths"));
+            assert!(input.contains("Keep Glob and other searches inside this folder"));
+            assert!(input.contains("Do not run shell commands") && input.contains("+ Add project folder"));
+            assert!(input.ends_with("QUESTION"));
+            assert!(!plan_for(kind, Access::Edit, false, "P").input.contains("+ Add project folder"));
+            assert!(!plan_for(kind, Access::Read, true, "P").input.contains("+ Add project folder"));
+        }
+        assert!(plan_for(Kind::ClaudeCode, Access::Edit, true, "").input.is_empty());
+        assert_eq!(plan_for(Kind::Codex, Access::Edit, true, "P").input, "SYS\n\nP");
+    }
+
+    #[test]
     fn antigravity_automatic_folders_keep_workspace_modes_without_outside_path_grants() {
         for (access, mode) in [(Access::Chat, "plan"), (Access::Read, "plan"), (Access::Edit, "accept-edits")] {
             for attached in [false, true] {
@@ -4765,6 +4934,74 @@ mod plan_tests {
     }
 
     #[test]
+    fn claude_denials_explain_known_stream_reasons() {
+        let event = |id: &str, kind: &str, reason: &str| {
+            serde_json::json!({
+                "type": "system",
+                "subtype": "permission_denied",
+                "tool_use_id": id,
+                "decision_reason_type": kind,
+                "decision_reason": reason,
+            })
+            .to_string()
+        };
+        let result = serde_json::json!({
+            "type": "result",
+            "is_error": false,
+            "result": "ok",
+            "permission_denials": [
+                {"tool_name": "Bash", "tool_use_id": "a"},
+                {"tool_name": "Bash", "tool_use_id": "b"},
+            ],
+        })
+        .to_string();
+        let reply = |events: &[String]| {
+            let stdout = if events.is_empty() {
+                result.clone()
+            } else {
+                format!("{}\n{result}", events.join("\n"))
+            };
+            claude_reply(&stdout, "", true, Access::Unrestricted).unwrap_err()
+        };
+        let plain = format!("{CLAUDE_TOOL_DENIED} Access mode is Unrestricted. Denied tools include Bash.");
+        let removal = event("a", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        let second = event("b", "safetyCheck", "Dangerous rm operation on possibly-empty variable path: private path");
+        let delete = "Claude Code's own safety check stopped a delete command (rm or rmdir). It applies in every access mode.";
+        assert_eq!(reply(&[removal.clone(), second]), format!("{plain} {delete}"));
+        assert_eq!(
+            reply(&[event("a", "safetyCheck", "private reason"), event("b", "safetyCheck", "private reason")]),
+            format!("{plain} Claude Code's own safety check stopped it. It applies in every access mode.")
+        );
+        // One call's reason must not stand for the other, which came without one.
+        assert_eq!(reply(std::slice::from_ref(&removal)), format!("{plain} For 1 of the 2 denied calls: {delete}"));
+        // Unknown kinds, other calls and mixed reasons add nothing.
+        assert_eq!(reply(&[event("a", "private kind", "private reason")]), plain);
+        assert_eq!(reply(&[event("other", "safetyCheck", "Dangerous rm")]), plain);
+        assert_eq!(reply(&[removal.clone(), event("b", "hook", "private hook")]), plain);
+
+        // Per-call denial reasons stay visible even when a command-judge hook error also occurred.
+        let hook_event = event("a", "hook", "PreToolUse hook blocked");
+        let hook_stdout = format!("{hook_event}\n{result}");
+        assert_eq!(
+            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, HookState { linked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: A Claude Code hook on this computer stopped it. Consilium's command-judge hook could not judge it.")
+        );
+        let rm_stdout = format!("{removal}\n{result}");
+        assert_eq!(
+            claude_reply_with_hook_state(&rm_stdout, "", true, Access::Unrestricted, HookState { unlinked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: {delete} Consilium's command-judge hook also recorded an unlinked error in this turn.")
+        );
+        assert_eq!(
+            claude_reply_with_hook_state(&result, "", true, Access::Unrestricted, HookState { unlinked_error: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} Consilium's command-judge hook could not judge a command, so it stopped it.")
+        );
+        assert_eq!(
+            claude_reply_with_hook_state(&hook_stdout, "", true, Access::Unrestricted, HookState { armed_without_judgements: true, ..Default::default() }).unwrap_err(),
+            format!("{plain} For 1 of the 2 denied calls: A Claude Code hook on this computer stopped it. Consilium's command-judge hook recorded no decision for it.")
+        );
+    }
+
+    #[test]
     fn antigravity_denial_diagnostics_expose_only_known_action_names() {
         let value = serde_json::json!({
             "event": "result",
@@ -4781,7 +5018,10 @@ mod plan_tests {
             }
         }).to_string();
         assert_eq!(antigravity_reply(&value, true).unwrap_err(),
-            "Antigravity denied a tool call. Denied actions include command, read_file.");
+            "Antigravity denied a tool call. Denied actions include command, read_file, unknown action.");
+        let mixed = r#"{"event":"result","result":{"denied_actions":[{"action":"command"},{"action":"private_label"}]}}"#;
+        assert_eq!(antigravity_reply(mixed, true).unwrap_err(),
+            "Antigravity denied a tool call. Denied actions include command, unknown action.");
         assert_eq!(antigravity_denial_message(&[serde_json::json!({"action":"unknown_private_label"})]),
             ANTIGRAVITY_TOOL_DENIED);
     }
@@ -6370,6 +6610,46 @@ printf '{"type":"turn.completed"}\n'"#;
         let p = fake(script);
         assert!(run(p.clone(), vec!["synthetic grant".into()]).await.is_err());
         assert_eq!(launches(&p), 1);
+    }
+
+    #[tokio::test]
+    async fn renewing_a_revoked_full_capacity_grant_cannot_start_a_cli_retry() {
+        let path = fake(r#"project="$(dirname "$0")"
+printf 'launch\n' >> "$project/count"
+cat >/dev/null
+printf '[]' > "$project/chats/revoked.json"
+mv "$project/chats/revoked.json" "$project/chats/auto-run.json"
+mv "$project/chats/reapproved.json" "$project/chats/auto-run.json"
+printf '{"type":"thread.started"}\n{"type":"turn.started"}\n'
+echo 'ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Tls' >&2
+exit 1"#);
+        let project = path.parent().unwrap().canonicalize().unwrap();
+        let store = Arc::new(crate::store::Store::new(project.join("chats")).unwrap());
+        let conversation = store.create("Test project").unwrap().id;
+        store.set_workspace(&conversation, project.to_str()).unwrap();
+        let authorize = || crate::auto_run::set_with_project(store.dir(), &conversation, true, Some(project.clone())).unwrap();
+        authorize();
+        let approval = crate::auto_run::active_project(&store, &conversation, &project).unwrap();
+        let state = store.dir().join("auto-run.json");
+        let original = std::fs::read(&state).unwrap();
+        crate::auto_run::set(store.dir(), &conversation, false).unwrap();
+        authorize();
+        let renewed = crate::auto_run::active_project(&store, &conversation, &project).unwrap();
+        std::fs::rename(&state, store.dir().join("reapproved.json")).unwrap();
+        std::fs::write(state, original).unwrap();
+        let grant = crate::auto_run::TurnGrant { store: store.clone(), conversation: conversation.clone(), project: approval };
+        let files = crate::attach::Files::default();
+        let cancel = CancellationToken::new();
+
+        let error = crate::auto_run::with_turn_grant(Some(grant), run_observed_at(
+            &path, Kind::Codex, Access::Unrestricted, Some(&project), "system", "prompt",
+            &files, &cancel, None, Vec::new(), None,
+        )).await.expect_err("a revoked grant must prevent a retry");
+
+        assert!(error.contains("Full capacity for this chat was revoked"), "{error}");
+        assert!(renewed.is_current(&store, &conversation), "the CLI fixture must restore a fresh approval");
+        assert_eq!(std::fs::read_to_string(project.join("count")).unwrap(), "launch\n");
+        let _ = std::fs::remove_dir_all(project);
     }
 
     #[tokio::test]

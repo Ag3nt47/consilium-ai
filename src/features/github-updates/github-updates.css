@@ -1,0 +1,25 @@
+.gh-updates {
+  display: flex;
+  flex-direction: column;
+  gap: var(--k-5);
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.gh-update {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--k-2);
+  padding: var(--k-3);
+  background: var(--k-surface);
+  border: 1px solid var(--k-line);
+  border-radius: var(--k-corner);
+}
+.gh-update .kit-row > strong { flex: 1 1 180px; }
+.gh-update code { font-size: var(--k-type-2); color: var(--k-dim); }
+.gh-source { display: flex; flex-wrap: wrap; gap: var(--k-2); align-items: end; }
+.gh-source label { display: grid; flex: 1 1 200px; min-width: 0; gap: var(--k-1); }
+.gh-source input { min-width: 0; }
+.gh-source p { flex-basis: 100%; }

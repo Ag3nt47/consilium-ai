@@ -79,7 +79,7 @@ pub(crate) const MAX_RESTARTS: u32 = 3;
 /// how much of a link or a resource address is.
 const MAX_ADDRESS_CHARS: usize = 200;
 
-/// The waits and sizes the app uses. A call has the command box's ten minutes.
+/// The waits and sizes the app uses. A call has ten minutes.
 pub(crate) const LIMITS: Limits = Limits {
     start: Duration::from_secs(60),
     list: Duration::from_secs(20),
@@ -1685,6 +1685,12 @@ async fn run_checked(engine: &Arc<Engine>, conversation: &str, event_id: &str, i
     }
     manager.check(&call)?;
     let _claim = Claim::take(format!("{event_id}#{index}"))?;
+    if !approved && (engine.held(conversation)
+        || !crate::auto_run::is_on(engine.store.dir(), conversation)
+        || !engine.config.is_member(&event.sender))
+    {
+        return Err("current Auto-run settings require review of this tool call".into());
+    }
     mark_started(&engine.data, conversation, event_id, index)?;
     let outcome = manager.call(&call).await;
     let text = report(&crate::prompt::label(&event.sender), &call, &outcome, event_id, index);
@@ -1711,9 +1717,8 @@ pub(crate) fn deny_call(engine: &Arc<Engine>, conversation: &str, event_id: &str
     engine.send_with(conversation, &text, vec![], vec![event.sender.clone()], 1)
 }
 
-/// The tool calls of a fresh message that are made without a click. The caller decides
-/// whether that is so: it calls this only where every command box of the same message runs
-/// unasked. Each call is checked and recorded exactly as an approved one is.
+/// Dispatches the eligible tool calls from a fresh message in an Auto-run chat.
+/// Each call is checked and recorded before it runs.
 pub(crate) fn run_unasked(engine: Arc<Engine>, event: &Event) {
     let calls: Vec<usize> = crate::runcmd::fenced_blocks(&event.text).iter().enumerate().filter(|(_, block)| is_call(block)).map(|(index, _)| index).collect();
     if calls.is_empty() {

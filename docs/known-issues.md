@@ -28,6 +28,17 @@ library on every start, so it is replaced on update. Add new findings to
   `cmd /c "agy --input-format stream-json --output-format stream-json --print-timeout 0s --settings {...} --add-dir <dir> -p "" < msg.json"`
   with `msg.json` = `{"event":"user","message":{"content":"..."}}` written without a BOM.
 
+## Claude Code
+- **"Claude Code denied a tool call. Access mode is Unrestricted. Denied tools include Bash."**
+  Claude Code runs its own safety checks (including `Dangerous rm` on `rm`/`rmdir` with variable or
+  wildcard paths) as well as any user hooks or settings rules even with
+  `--dangerously-skip-permissions`. Because a council turn has nobody to answer interactive prompts,
+  the call is denied and the reply is discarded. Delete a literal absolute path, or write
+  `"${d:?}"/*`, which stops when the variable is empty, rather than switching the check off. If
+  Consilium's command-judge hook fails to parse or judge a command, it fails closed (exit 2) and
+  reports that hook failure explicitly. Code: `agents.rs` `claude_denial_reason`, `claude_reply`;
+  `command_guard/mod.rs` `worker_run`, `Armed`.
+
 ## Local models (Ollama: Qwen, Llama, Phi, DeepSeek)
 - **HTTP 500 “Context size has been exceeded” in a long council chat.** Some llama.cpp versions
   omit the numeric context limit from this refusal. Since the next release, Consilium recognizes
@@ -111,6 +122,8 @@ library on every start, so it is replaced on update. Add new findings to
 - **An Auto-run chat goes quiet after a command box.** Auto-continue held back while a box looked
   unrun and never looked again. Since 0.3.49 it rechecks every 30 s (`autocontinue.rs`
   `Decision::Recheck`). Auto-run rounds follow 5 s apart and pause after 25.
+- **A build was stopped after 10 minutes with no output.** A command box may now run for an hour
+  (`runcmd::TIMEOUT`); Stop ends one sooner.
 - **A command result arrived but its AI never answered it**: the result came in while that AI
   was mid-answer. Auto-continue (above) or any message picks it up.
 

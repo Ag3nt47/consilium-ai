@@ -35,6 +35,8 @@ export interface CatalogTool {
   installed: string | null;
   detectable: boolean;
   install_command: string | null;
+  /** Left out of "Install all": installed only from its own button. */
+  approved_singly?: boolean;
 }
 
 /** Optional files accepted by one installed module action. */
@@ -76,6 +78,8 @@ export interface ProjectWorkspacePreview {
   kind: "html" | "markdown" | "mermaid" | "model" | "step" | "module" | "image" | "svg" | "code";
   /** Editable text or a data URL. For HTML, `url` is a tokenized route appended to Tauri's platform-specific protocol origin. */
   content: string;
+  /** Large HTML renders through the protocol without loading its source in the editor. */
+  source_omitted: boolean;
   url: string | null;
   /** Hash of this file alone, used to reject saves over a newer AI or external edit. */
   file_revision: string;
@@ -1276,6 +1280,8 @@ const appApi = {
     invoke<void>("project_workspace_release_html_draft", { previewToken, draftId }),
   projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
+  projectWorkspaceShareSite: (id: string, address: string) =>
+    invoke<void>("project_workspace_share_site", { id, address }),
   projectWorkspaceModuleGuard: (name: string) =>
     invoke<{ supported: boolean; ready: boolean }>("project_workspace_module_guard", { name }),
   projectWorkspaceModuleSource: (name: string, document: string) =>
@@ -1417,8 +1423,9 @@ const appApi = {
   setAiOn: (conversation: string, agent: string, on: boolean) => invoke<string[]>("set_ai_on", { conversation, agent, on }),
   setLinkedAiOn: (conversation: string, peerNode: string, agent: string, on: boolean) => invoke<void>("set_linked_ai_on", { conversation, peerNode, agent, on }),
   linkedAiSwitches: (conversation: string) => invoke<LinkedAiSwitchState[]>("linked_ai_switches", { conversation }),
-  setChatAutoRun: (conversation: string, on: boolean) => invoke<boolean>("set_chat_auto_run", { conversation, on }),
-  chatAutoRun: (conversation: string) => invoke<boolean>("chat_auto_run", { conversation }),
+  setChatAutoRun: (conversation: string, on: boolean, fullCapacityWorkspace?: string) =>
+    invoke<{ on: boolean; full_capacity: boolean }>("set_chat_auto_run", { conversation, on, fullCapacityWorkspace }),
+  chatAutoRun: (conversation: string) => invoke<{ on: boolean; full_capacity: boolean }>("chat_auto_run", { conversation }),
   /** Replays pending ordinary local requests after an Auto-run wake-up race. */
   recheckChatAutoRun: (conversation: string) => invoke<void>("recheck_chat_auto_run", { conversation }),
   switchedOff: (conversation: string) => invoke<string[]>("switched_off", { conversation }),

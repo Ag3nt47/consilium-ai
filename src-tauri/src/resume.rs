@@ -31,6 +31,9 @@ pub struct Dispatch {
     /// was sent from the desktop and a later desktop request has already arrived.
     #[serde(default)]
     recovered: bool,
+    /// The human ran a harness with this request (see `is_harness`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    harness: bool,
 }
 
 impl From<&crate::store::Event> for Dispatch {
@@ -38,13 +41,20 @@ impl From<&crate::store::Event> for Dispatch {
         let peer_receipt = event.sender == "human" && event.via.is_some()
             && event.source_event.is_some() && event.trigger.is_some()
             && crate::signal_chat::signal_text::command_outcome(event).is_some();
-        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false }
+        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false, harness: event.harness }
     }
 }
 
 impl Dispatch {
     pub(crate) fn is_peer_receipt(&self) -> bool {
         self.peer_receipt
+    }
+
+    /// A harness runs with the one AI the human chose for it. It joins a busy council without
+    /// waiting for it: a request of its own that no later message replaces and no other AI takes
+    /// over, and that gives the other AIs nothing to answer.
+    pub(crate) fn is_harness(&self) -> bool {
+        self.harness
     }
 
     pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
@@ -67,7 +77,7 @@ impl Dispatch {
     }
 
     fn has_scoped_history(&self, events: &[crate::store::Event]) -> bool {
-        self.recovered || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
+        self.recovered || self.harness || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
     }
 
     pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
@@ -132,7 +142,8 @@ pub struct Pending {
     /// A standby-card activation before normal task ownership/dispatch is recomputed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fallback_activation: Option<String>,
-    /// A harness is assigned to one AI. Keep that limit when rebuilding its Council on restart.
+    /// Written by 0.6.0 and earlier, whose harness runs had a turn of their own, and still kept to
+    /// when such a turn resumes. A run is now marked on its own request (`Dispatch::is_harness`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) harness_agent: Option<String>,
     /// Dispatches already admitted in this turn, including ones that have left the queue.
@@ -313,6 +324,24 @@ impl Pending {
                     continue;
                 }
                 recovered |= self.insert_dispatch(agent, &dispatch);
+            }
+        }
+        // A run can finish just before a restart, on either side of its queue save.
+        // A target added solely for that run has no ordinary answer to give on resume.
+        if previous.is_none() && !recovering_stopped {
+            let runs: HashSet<_> = events.iter().filter(|e| e.seq >= start && e.harness)
+                .map(|e| e.id.as_str()).collect();
+            if !runs.is_empty() {
+                self.dispatches.retain(|agent, queue| {
+                    queue.retain(|d| !d.is_harness() || !answered.contains(&(agent.as_str(), d.id.as_str())));
+                    !queue.is_empty()
+                });
+                self.targets.retain(|agent| {
+                    self.dispatches.contains_key(agent) || self.extra.contains_key(agent)
+                        || !self.recorded_dispatches.get(agent).is_some_and(|recorded| {
+                            !recorded.is_empty() && recorded.iter().all(|id| runs.contains(id.as_str()))
+                        })
+                });
             }
         }
         recovered
@@ -820,6 +849,39 @@ mod tests {
     }
 
     #[test]
+    fn restart_keeps_the_discussion_and_unfinished_runs_but_retires_a_finished_harness_guest() {
+        let dir = std::env::temp_dir().join(format!("consilium-harness-resume-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::new(dir.clone()).unwrap();
+        let conversation = store.create("Harness recovery").unwrap().id;
+        let ask = store.append(&conversation, "human", "message", vec!["gpt".into()], "Review the invoice").unwrap();
+        let done = store.append_harness_run(&conversation, "claude", "Check the margins").unwrap();
+        let waiting = store.append_harness_run(&conversation, "gemini", "Check the totals").unwrap();
+        let path = dir.join("turns.json");
+        let journal = Journal::load(path.clone());
+        let mut pending = Pending::for_event(&conversation, vec!["gpt".into()], 2, &ask);
+        journal.begin(pending.clone());
+        pending.insert_dispatch("claude", &Dispatch::from(&done));
+        pending.insert_dispatch("gemini", &Dispatch::from(&waiting));
+        journal.dispatches(&conversation, &pending.turn, &pending.dispatches).unwrap();
+        store.append_answer_with_trigger(&conversation, "claude", vec![], "Margins checked", None,
+            vec![done.id.clone()], Some(done.id)).unwrap();
+        let events = store.load(&conversation).unwrap();
+        for saved in [false, true] {
+            if saved {
+                pending.dispatches.remove("claude");
+                journal.dispatches(&conversation, &pending.turn, &pending.dispatches).unwrap();
+            }
+            let mut resumed = Journal::load(path.clone()).pending(&conversation).unwrap();
+            resumed.recover_dispatches(&events, None, |_, _, _| true);
+            assert_eq!(resumed.targets, ["gpt", "gemini"]);
+            assert!(!resumed.dispatches.contains_key("claude"));
+            assert_eq!(resumed.dispatches["gemini"].front(), Some(&Dispatch::from(&waiting)));
+            assert_eq!(resumed.dispatches["gpt"].front(), Some(&Dispatch::from(&ask)));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn position_survives_a_restart_and_finished_turns_are_forgotten() {
         let path = temp();
         let j = Journal::load(path.clone());
@@ -1068,7 +1130,7 @@ mod tests {
         let path = temp();
         let journal = Journal::load(path.clone());
         let mut pending = Pending::new("active", vec!["gpt".into()], 1);
-        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false };
+        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false, harness: false };
         pending.dispatches.insert("gpt".into(), VecDeque::from([receipt]));
         journal.begin(pending.clone());
         let legacy = serde_json::from_str::<HashMap<String, Pending>>(&std::fs::read_to_string(&path).unwrap()).unwrap();
