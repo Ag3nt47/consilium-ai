@@ -40,6 +40,10 @@ const agents = ids.map((id, index) => ({...sample, id, name:names[index], compan
 }));
 window.fixture = {count, ids, settings:[], commands:[], on:false, fullCapacityWorkspace:null, failEnable:false, forecastCalls:0};
 const noProject = new URLSearchParams(location.search).has("no_project");
+if (new URLSearchParams(location.search).has("mirror")) {
+  const list = demoApi.list;
+  demoApi.list = async () => (await list()).map(chat => ({...chat, mirrored_at: 1}));
+}
 if (noProject) {
   const list = demoApi.list;
   const projects = new Map();
@@ -283,8 +287,8 @@ async function evaluate(expression) {
   if(result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
   return result.result.value;
 }
-async function until(expression) {
-  for(let step=0;step<250;step++) {
+async function until(expression, attempts=250) {
+  for(let step=0;step<attempts;step++) {
     if(await evaluate(`!!(${expression})`)) return;
     await delay(40);
   }
@@ -319,9 +323,9 @@ async function key(key, windowsVirtualKeyCode, text) {
   await page.call("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...event, text });
   await page.call("Input.dispatchKeyEvent", { type: "keyUp", ...event });
 }
-async function navigate(width,height,count,autoContinue=true,linked=false,noProject=false) {
+async function navigate(width,height,count,autoContinue=true,linked=false,noProject=false,mirror=false) {
   await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
-  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}${linked?"&linked":""}${noProject?"&no_project":""}`});
+  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}${linked?"&linked":""}${noProject?"&no_project":""}${mirror?"&mirror":""}`});
   await until(`window.fixture?.forecastCalls > 0 && document.querySelectorAll('.agent-list .agent').length === ${count} && document.querySelector('.autorun-off') && document.querySelectorAll('.agent-gpt .usage-row').length === 4`);
   await evaluate("document.fonts.ready");
   await delay(180);
@@ -364,10 +368,12 @@ try {
   await check("low-memory approval stays inside Add AI and restores power-button focus", async () => {
     await page.call("Page.navigate", {url:origin + localPowerFixturePath});
     const add = '[aria-label="Add an AI, device or harness"]';
-    const button = '[aria-label="Turn On Fixture model"]';
-    const poweredOn = '[aria-label="Turn Off Fixture model"]';
+    // The same model may also be present in a collapsed council section.
+    const button = '[aria-labelledby="add-ai-title"] [aria-label="Turn On Fixture model"]';
+    const poweredOn = '[aria-labelledby="add-ai-title"] [aria-label="Turn Off Fixture model"]';
     const warning = "[role=alertdialog]";
-    await until(`document.querySelector(${literal(add)})`);
+    // On a cold Vite cache the first demo imports can outlast the interaction timeout.
+    await until(`document.querySelector(${literal(add)})`, 1500);
     await click(add);
     await until("document.querySelector('.add-choice')");
     await click(".add-choice");
@@ -446,7 +452,7 @@ try {
 
   await check("voice-mic-switches-modes-without-sending-the-draft",async()=>{
     await page.call("Page.navigate",{url:origin+voiceFixturePath});
-    await until("document.querySelector('.composer-row .voice-toggle:not(:disabled)')");
+    await until("document.querySelector('.composer-row .voice-toggle:not(:disabled)')", 1500);
     const initial=await evaluate(`(() => {
       const mic=document.querySelector('.voice-toggle');
       return {
@@ -541,6 +547,9 @@ try {
             lastRow:box(lastRow),lastRowVisible:lastRow.checkVisibility(),overflowY:getComputedStyle(list).overflowY,
             scrollTop:list.scrollTop,scrollHeight:list.scrollHeight,clientHeight:list.clientHeight,
             footer:box(document.querySelector('.sidebar-foot')),offButton:box(document.querySelector('.autorun-off')),
+            footerLabels:[...document.querySelectorAll('.sidebar-actions button')].map(button=>({
+              text:button.textContent.trim(),fits:button.scrollWidth<=button.clientWidth+1
+            })),
             documentWidth:document.documentElement.scrollWidth,viewportWidth:innerWidth,viewportHeight:innerHeight};
         })()`);
         await writeFile(join(output,label+"-natural-metrics.json"),JSON.stringify(metrics,null,2)+"\n");
@@ -549,6 +558,7 @@ try {
         assert.ok(metrics.scrollTop>0,"council can actually scroll");
         assert.ok(metrics.lastRowVisible&&metrics.lastRow.top>=metrics.list.top-1&&metrics.lastRow.bottom<=metrics.list.bottom+1,"last unavailable usage row can be scrolled fully into view");
         assert.ok(metrics.footer.top>=metrics.sidebar.top&&metrics.footer.bottom<=metrics.sidebar.bottom+1,"PC pressure, Add, and Settings stay inside sidebar");
+        assert.deepEqual(metrics.footerLabels.filter(label=>label.fits).map(label=>label.text),["Add","Modules","Settings"]);
         assert.ok(metrics.offButton.top>=0&&metrics.offButton.bottom<=metrics.viewportHeight&&metrics.offButton.left>=0&&metrics.offButton.right<=metrics.viewportWidth,"Auto-run off control stays on screen");
         assert.equal(metrics.documentWidth,width);
         await capture(label+"-scroll-bottom");
@@ -691,7 +701,9 @@ try {
     await until("document.querySelector('.autorun-overlay[role=dialog]')");
     const dialog=await evaluate("document.querySelector('.autorun-dialog').textContent");
     assert.match(dialog,/run automatically.+delete files.+rewrite Git history/,"destructive-command warning remains present");
-    assert.ok(dialog.includes("ordinary REQUEST")&&dialog.includes("auto-continue enabled"),"ordinary-request approval and its prerequisite are explained");
+    assert.match(dialog,/computer that owns the chat.+ordinary cloud AI requests.+connected computers/);
+    assert.match(dialog,/Auto-continue can stay off.+local AI proposals still need Auto-continue/);
+    assert.match(dialog,/Human-only, installation and administrator requests need your approval/);
     assert.equal(await evaluate("document.querySelector('.autorun-dialog .approve').textContent.trim()"),"Turn on auto-run");
     await capture("autorun-warning-empty-conversation");
     await click(".autorun-dialog .deny");
@@ -727,15 +739,23 @@ try {
     assert.equal(metrics.on,false);assert.equal(metrics.onButton,false);assert.equal(metrics.dialog,false);assert.equal(metrics.error,true);
     await capture("autorun-enable-failure");return metrics;
   });
-  await navigate(1000,700,4,false);
-  await check("autorun-auto-approve-paused-when-auto-continue-off",async()=>{
-    await click(".autorun-off");await until("document.querySelector('.autorun-overlay')");
-    await click(".autorun-dialog .approve");await until("document.querySelector('.autorun-toggle')");
-    const metrics=await evaluate("({text:document.querySelector('.autorun-toggle').textContent.trim(),title:document.querySelector('.autorun-toggle').title,pressed:document.querySelector('.autorun-toggle').getAttribute('aria-pressed'),on:window.fixture.on,commands:window.fixture.commands})");
-    assert.ok(metrics.text.includes("auto-approve paused"));assert.ok(metrics.title.includes("auto-continue is off"));
-    assert.equal(metrics.pressed,"true");assert.equal(metrics.on,true);assert.deepEqual(metrics.commands,[]);
-    await capture("autorun-auto-approve-paused");return metrics;
-  });
+  for (const [name,autoContinue,mirror] of [
+    ["owner-without-auto-continue",false,false],
+    ["mirror-without-auto-continue",false,true],
+    ["mirror-with-auto-continue",true,true],
+  ]) {
+    await navigate(1000,700,4,autoContinue,true,false,mirror);
+    await check("autorun-"+name,async()=>{
+      await click(".autorun-off");await until("document.querySelector('.autorun-overlay')");
+      await click(".autorun-dialog .approve");await until("document.querySelector('.autorun-toggle')");
+      const metrics=await evaluate("({text:document.querySelector('.autorun-toggle').textContent.trim(),title:document.querySelector('.autorun-toggle').title,pressed:document.querySelector('.autorun-toggle').getAttribute('aria-pressed'),on:window.fixture.on,commands:window.fixture.commands})");
+      assert.ok(metrics.text.includes(mirror ? "Auto-run on here" : "auto-approve on"));
+      assert.ok(metrics.title.includes(mirror ? "owns this chat" : "ordinary cloud AI requests"));
+      assert.doesNotMatch(metrics.text,/paused/);
+      assert.equal(metrics.pressed,"true");assert.equal(metrics.on,true);assert.deepEqual(metrics.commands,[]);
+      await capture("autorun-"+name);return metrics;
+    });
+  }
   await check("autorun-linked-chat-can-choose-a-local-project-without-granting-access", async () => {
     await navigate(1000, 700, 4, true, true, true);
     for (const pick of [1, 2]) {
@@ -889,6 +909,10 @@ try {
       await until(shown);
       await move(away);
       await until("!" + shown);
+      // Closing the hover panel can move the scroll container. Hit the visible control.
+      await evaluate("document.querySelector('" + toggle + "').scrollIntoView({block:'center',behavior:'instant'})");
+      await move(await center(toggle));
+      await until(shown);
       await mouseClick(await center(toggle));
       await move(away);
       await until("document.querySelector('" + toggle + "[aria-pressed=true]')");
