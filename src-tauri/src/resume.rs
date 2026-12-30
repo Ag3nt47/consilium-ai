@@ -31,6 +31,9 @@ pub struct Dispatch {
     /// was sent from the desktop and a later desktop request has already arrived.
     #[serde(default)]
     recovered: bool,
+    /// The human ran a harness with this request (see `is_harness`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    harness: bool,
 }
 
 impl From<&crate::store::Event> for Dispatch {
@@ -38,13 +41,20 @@ impl From<&crate::store::Event> for Dispatch {
         let peer_receipt = event.sender == "human" && event.via.is_some()
             && event.source_event.is_some() && event.trigger.is_some()
             && crate::signal_chat::signal_text::command_outcome(event).is_some();
-        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false }
+        Self { id: event.id.clone(), seq: event.seq, peer_receipt, recovered: false, harness: event.harness }
     }
 }
 
 impl Dispatch {
     pub(crate) fn is_peer_receipt(&self) -> bool {
         self.peer_receipt
+    }
+
+    /// A harness runs with the one AI the human chose for it. It joins a busy council without
+    /// waiting for it: a request of its own that no later message replaces and no other AI takes
+    /// over, and that gives the other AIs nothing to answer.
+    pub(crate) fn is_harness(&self) -> bool {
+        self.harness
     }
 
     pub(crate) fn requires_exact_reply(&self, events: &[crate::store::Event]) -> bool {
@@ -67,7 +77,7 @@ impl Dispatch {
     }
 
     fn has_scoped_history(&self, events: &[crate::store::Event]) -> bool {
-        self.recovered || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
+        self.recovered || self.harness || self.comes_from_signal(events) || crate::cloud_review::invitation_for_dispatch(events, &self.id)
     }
 
     pub(crate) fn comes_from_signal(&self, events: &[crate::store::Event]) -> bool {
@@ -132,7 +142,8 @@ pub struct Pending {
     /// A standby-card activation before normal task ownership/dispatch is recomputed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fallback_activation: Option<String>,
-    /// A harness is assigned to one AI. Keep that limit when rebuilding its Council on restart.
+    /// Written by 0.6.0 and earlier, whose harness runs had a turn of their own, and still kept to
+    /// when such a turn resumes. A run is now marked on its own request (`Dispatch::is_harness`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) harness_agent: Option<String>,
     /// Dispatches already admitted in this turn, including ones that have left the queue.
@@ -1068,7 +1079,7 @@ mod tests {
         let path = temp();
         let journal = Journal::load(path.clone());
         let mut pending = Pending::new("active", vec!["gpt".into()], 1);
-        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false };
+        let receipt = Dispatch { id: "receipt".into(), seq: 21, peer_receipt: true, recovered: false, harness: false };
         pending.dispatches.insert("gpt".into(), VecDeque::from([receipt]));
         journal.begin(pending.clone());
         let legacy = serde_json::from_str::<HashMap<String, Pending>>(&std::fs::read_to_string(&path).unwrap()).unwrap();

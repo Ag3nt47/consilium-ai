@@ -574,7 +574,7 @@ mod tests {
         Event {
             id: uuid::Uuid::new_v4().to_string(), seq: 0, ts, conversation: String::new(), sender: sender.into(), kind: kind.into(),
             to: to.iter().map(|id| id.to_string()).collect(), text: text.into(), requests: vec![], add_ai: vec![], seen: vec![], usage,
-            attachments: vec![], via: None, source_event: None, trigger: None, signal_group: None,
+            attachments: vec![], via: None, source_event: None, trigger: None, signal_group: None, harness: false,
         }
     }
 

@@ -551,8 +551,9 @@ impl Engine {
         self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback, request_key, &peers)
     }
 
-    /// Reserve an idle, locally owned conversation before posting. A regular send may join
-    /// another turn or wake a standby AI, neither of which honours the selected runner.
+    /// Runs a harness with the AI the human chose for it. While the council is working the run
+    /// joins it and nobody waits; otherwise it starts a turn. Either way only that AI takes part
+    /// (see `resume::Dispatch::is_harness`).
     pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
         let prompt = prompt.trim();
         if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
@@ -565,15 +566,6 @@ impl Engine {
             return Err("Run this harness on the computer that owns the conversation.".into());
         }
         self.store.meta(id)?;
-        let busy = "Wait for the current Council turn to finish before running a harness.";
-        // Stop can leave its late-message cursor in the journal after releasing the worker.
-        // Retire it through normal recovery, so we never absorb unrelated work into this run.
-        if let Some(saved) = self.journal.pending_checked(id).map_err(|e| e.to_string())? {
-            if !saved.stopped || !self.try_stopped_late_scan(id, &saved.turn, None)? {
-                return Err(busy.into());
-            }
-        }
-        let lock = self.store.try_turn_lock(id).ok_or(busy)?;
         // The human picked this AI, so only a used-up plan rules it out, not the backup threshold.
         if !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), id, agent)
             || !ranked_provider_ready(&self.bench, agent, 0, store::now_ms()) || !self.is_available(agent)
@@ -587,16 +579,13 @@ impl Engine {
         crate::held::let_go(self.store.dir(), id)?;
         let event = {
             let mut mine = self.mine.lock().unwrap();
-            let event = self.store.append_with_attachments(id, targets.clone(), &text, vec![])?;
+            let event = self.store.append_harness_run(id, agent, &text)?;
             mine.insert(event.id.clone());
             event
         };
         let _ = crate::waiting::clear_agents(self.store.dir(), id, &targets);
         self.ui.event(&event);
-        let mut pending = Pending::for_event(id, targets, 1, &event);
-        pending.harness_agent = Some(agent.to_owned());
-        self.begin(&mut self.running.lock().unwrap(), pending, Arc::new(lock), event.seq)?;
-        Ok(event)
+        self.admit(event, targets, 1, false)
     }
 
     pub fn send_via(
@@ -845,6 +834,13 @@ impl Engine {
         let dispatch = Dispatch::from(&event);
         let require_saved = !targets.is_empty() && dispatch.is_peer_receipt()
             && dispatch.comes_from_signal(&self.store.load(id)?);
+        self.admit(event, targets, rounds, require_saved)
+    }
+
+    /// Hands a saved message to its AIs: it joins the turn that is running, or starts one.
+    fn admit(self: &Arc<Self>, event: Event, targets: Vec<String>, rounds: u32, require_saved: bool) -> Result<Event, String> {
+        let id = event.conversation.clone();
+        let id = id.as_str();
         let mut tried: Option<String> = None;
         let mut admission_retries = 0u64;
         let mut first_refused: Option<std::time::Instant> = None;
@@ -2498,7 +2494,8 @@ impl Engine {
                     if queue.is_empty() {
                         pending.targets.push(target.clone());
                         queue.push_back(dispatch.clone());
-                    } else if (signal || queue.iter().any(|waiting| waiting.comes_from_signal(events)))
+                    } else if (signal || dispatch.is_harness()
+                        || queue.iter().any(|waiting| waiting.is_harness() || waiting.comes_from_signal(events)))
                         && !queue.contains(&dispatch)
                     {
                         queue.push_back(dispatch.clone());
@@ -4012,6 +4009,12 @@ impl council::Host for RealHost {
         let mut host = self.clone();
         host.review_dispatch = true;
         host.ask(agent, answer, rounds, events, cancel)
+    }
+
+    fn ask_harness(&self, agent: &'static Agent, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        let mut host = self.clone();
+        host.harness_turn = true;
+        host.ask(agent, 1, 1, events, cancel)
     }
 
     fn ask(&self, agent: &'static Agent, answer: u32, rounds: u32, mut events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
@@ -7048,20 +7051,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn council_harness_rejects_busy_and_unavailable_runs_without_posting() {
-        let (app, other, dir) = pair(1);
+    async fn council_harness_rejects_unavailable_runs_without_posting() {
+        let (app, _other, dir) = pair(1);
         let conv = app.store.create("Harness checks").unwrap().id;
         let run = |agent: &str| app.run_council_harness(&conv, agent, "Review this file");
         assert!(app.run_council_harness(&conv, "gpt", "   ").is_err());
         assert!(run("gemini").is_err(), "a non-member cannot run a harness");
-        let lock = other.store.try_turn_lock(&conv).unwrap();
-        assert!(run("gpt").is_err(), "do not join the other process's turn");
-        drop(lock);
         crate::switched::set(app.store.dir(), &conv, "claude", false).unwrap();
         assert!(run("claude").is_err());
         app.bench.bench("gpt", store::now_ms() + 60_000, true);
         assert!(run("gpt").is_err());
         assert!(app.store.load(&conv).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_runs_in_a_busy_chat_without_waiting_for_the_turn() {
+        let host = GateEcho::new();
+        let (app, other, dir) = pair_with_test_host(host.clone());
+        let conv = app.store.create("Harness in a busy chat").unwrap().id;
+        app.send(&conv, "A long job", vec!["gpt".into()], 1).unwrap();
+        host.entered.notified().await;
+
+        // GPT is still writing. Claude runs the harness meanwhile, and a second run for GPT waits
+        // only for GPT's own answer. An ordinary message after it doesn't replace it.
+        let run = app.run_council_harness(&conv, "claude", "Review this file").unwrap();
+        let queued = app.run_council_harness(&conv, "gpt", "Check the tests").unwrap();
+        app.send(&conv, "@gpt and the docs", vec!["gpt".into()], 1).unwrap();
+        let answer = |trigger: &str| app.store.load(&conv).unwrap().into_iter()
+            .find(|e| e.sender != "human" && e.kind == "message" && e.trigger.as_deref() == Some(trigger));
+        let started = std::time::Instant::now();
+        while answer(&run.id).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the run waited for the turn");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(answer(&run.id).unwrap().sender, "claude");
+        assert!(app.busy(&conv), "GPT's first answer is still being written");
+        assert!(answer(&queued.id).is_none());
+
+        host.release.notify_one();
+        until_idle(&[&app, &other], &conv).await;
+        assert_eq!(answer(&queued.id).unwrap().sender, "gpt");
+        let events = app.store.load(&conv).unwrap();
+        let said = |agent: &str| events.iter().filter(|e| e.sender == agent && e.kind == "message").count();
+        assert_eq!((said("claude"), said("gpt"), said("gemini")), (1, 3, 0));
+        assert!(app.journal.pending_checked(&conv).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_is_picked_up_by_the_process_running_the_chat() {
+        let (app, other, dir) = pair(1);
+        let conv = app.store.create("Harness across processes").unwrap().id;
+        let lock = other.store.try_turn_lock(&conv).unwrap();
+        let run = app.run_council_harness(&conv, "gpt", "Review this file").unwrap();
+        // The other process finds the saved message, still marked as a run for GPT alone.
+        let (found, _) = other.sent_elsewhere(&conv, 0);
+        let pending = other.pending_for_messages(&conv, &found, 1);
+        assert_eq!(pending.targets, ["gpt"]);
+        assert_eq!(pending.dispatches["gpt"], std::collections::VecDeque::from([Dispatch::from(&run)]));
+        assert!(pending.dispatches["gpt"][0].is_harness());
+        drop(lock);
         let _ = std::fs::remove_dir_all(dir);
     }
 

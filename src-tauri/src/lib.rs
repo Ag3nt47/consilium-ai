@@ -591,6 +591,7 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
+            harness: false,
         };
         assert!(super::should_auto_run_event(&local, now));
         local.via = Some("Lukes-MBP".into());
@@ -625,7 +626,7 @@ mod tests {
             kind: "message".into(), to: vec![],
             text: commands.iter().map(|command| format!("```{shell}\n{command}\n```")).collect::<Vec<_>>().join("\n"),
             requests: vec![], add_ai: vec![], seen: vec![], usage: None, attachments: vec![], via: None,
-            source_event: None, trigger: None, signal_group: None,
+            source_event: None, trigger: None, signal_group: None, harness: false,
         };
         let events = vec![
             message("off", "localoff", &["git status"]),
