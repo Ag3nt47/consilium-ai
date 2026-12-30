@@ -6,6 +6,7 @@
 use crate::one_shot::{self, End};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -63,20 +64,50 @@ pub fn parse_github(input: &str) -> Result<(String, String), String> {
     Ok((owner.to_string(), name.to_string()))
 }
 
-fn repos_dir() -> Result<PathBuf, String> {
-    crate::data_dir().map(|d| d.join("repos")).ok_or_else(|| "No data folder".to_string())
+const MANAGED: &str = "github-repos";
+
+fn key(owner: &str, name: &str) -> String {
+    format!("{owner}__{name}").to_ascii_lowercase()
+}
+
+fn commit_id(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn current(base: &Path) -> Option<(PathBuf, String)> {
+    let commit = fs::read_to_string(base.join("current")).ok()?;
+    if !commit_id(&commit) {
+        return None;
+    }
+    let path = base.join(&commit);
+    (fs::symlink_metadata(&path).ok()?.is_dir() && fs::symlink_metadata(path.join(".git")).ok()?.is_dir())
+        .then_some((path, commit))
+}
+
+pub(crate) fn checkout(data: &Path, owner: &str, name: &str) -> Option<PathBuf> {
+    current(&data.join(MANAGED).join(key(owner, name))).map(|(path, _)| path)
+        .or_else(|| {
+            let legacy = data.join("repos").join(format!("{owner}__{name}"));
+            fs::symlink_metadata(legacy.join(".git")).ok()?.is_dir().then_some(legacy)
+        })
 }
 
 fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     let mut cmd = Command::new("git");
     if let Some(d) = dir {
         cmd.arg("-C").arg(d);
+    } else {
+        cmd.current_dir(std::env::temp_dir());
+    }
+    for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().to_ascii_uppercase().starts_with("GIT_")) {
+        cmd.env_remove(name);
     }
     cmd.args([
         "-c", "core.hooksPath=/dev/null",
         "-c", "core.symlinks=false",
-        "-c", "protocol.file.allow=never",
-        "-c", "protocol.ext.allow=never",
+        "-c", "protocol.allow=never",
+        "-c", "protocol.https.allow=always",
+        "-c", "http.followRedirects=false",
         "-c", "submodule.recurse=false",
         "-c", "credential.helper=",
     ])
@@ -84,7 +115,8 @@ fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GCM_INTERACTIVE", "never")
     .env("GIT_LFS_SKIP_SMUDGE", "1")
-    .env("GIT_CONFIG_NOSYSTEM", "1");
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_CONFIG_GLOBAL", "");
     let limits = one_shot::Limits { time: CLONE_TIMEOUT, keep: one_shot::ANSWER, stop: None };
     let out = one_shot::run_blocking(cmd, limits).map_err(|e| format!("git not available: {e}"))?;
     match out.end {
@@ -95,25 +127,113 @@ fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     }
 }
 
-/// Clones (or refreshes) the repo into the data folder and inspects it.
-pub fn ingest(url: &str) -> Result<RepoReport, String> {
-    let (owner, name) = parse_github(url)?;
-    let dest = repos_dir()?.join(format!("{owner}__{name}"));
-    if dest.join(".git").is_dir() {
-        // A fresh copy each time: simpler and safer than merging into a tree we don't trust.
-        std::fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
+fn remote_commit(output: &str) -> Result<&str, String> {
+    output.lines()
+        .find_map(|line| line.strip_suffix("\tHEAD").filter(|id| commit_id(id)))
+        .ok_or_else(|| "GitHub has no readable default branch for this repository.".into())
+}
+
+fn refresh(data: &Path, owner: &str, name: &str, allowed: impl Fn() -> bool) -> Result<Option<(PathBuf, String, bool)>, String> {
+    if !allowed() {
+        return Ok(None);
     }
-    std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-    let remote = format!("https://github.com/{owner}/{name}.git");
-    let dest_s = dest.to_string_lossy().to_string();
-    run_git(
-        &["clone", "--depth", "1", "--single-branch", "--no-recurse-submodules", "--", &remote, &dest_s],
-        None,
-    )?;
-    let mut report = inspect(&dest);
+    let slug = format!("{owner}/{name}");
+    if !crate::update_source::valid(&slug) {
+        return Err("Use a public GitHub repository link.".into());
+    }
+    let base = data.join(MANAGED).join(key(owner, name));
+    fs::create_dir_all(&base).map_err(|error| error.to_string())?;
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(base.join("refresh.lock")).map_err(|error| error.to_string())?;
+    lock.lock().map_err(|error| error.to_string())?;
+    if !allowed() {
+        return Ok(None);
+    }
+    let remote = format!("https://github.com/{slug}.git");
+    let head = run_git(&["ls-remote", "--exit-code", "--", &remote, "HEAD"], None)?;
+    let commit = remote_commit(&head)?;
+    if let Some((path, installed)) = current(&base).filter(|(_, installed)| installed == commit) {
+        return Ok(Some((path, installed, false)));
+    }
+    let temporary = base.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+    let result = (|| {
+        run_git(
+            &["clone", "--depth", "1", "--single-branch", "--no-recurse-submodules", "--template=", "--", &remote, temporary.to_str().ok_or("The data folder path is not UTF-8.")?],
+            None,
+        )?;
+        // The branch can move during the download. Record the commit that was actually checked out.
+        let checked_out = run_git(&["rev-parse", "--verify", "HEAD"], Some(&temporary))?;
+        if !commit_id(&checked_out) {
+            return Err("The downloaded repository has no valid commit.".into());
+        }
+        if !allowed() {
+            return Ok(None);
+        }
+        publish_snapshot(&base, &temporary, &checked_out).map(|(path, id)| Some((path, id, true)))
+    })();
+    let _ = fs::remove_dir_all(&temporary);
+    result
+}
+
+fn publish_snapshot(base: &Path, staged: &Path, commit: &str) -> Result<(PathBuf, String), String> {
+    if !commit_id(commit) || !fs::symlink_metadata(staged.join(".git")).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("The downloaded repository is incomplete.".into());
+    }
+    let snapshot = base.join(commit);
+    if !snapshot.exists() {
+        fs::rename(staged, &snapshot).map_err(|error| error.to_string())?;
+    }
+    if !fs::symlink_metadata(&snapshot).is_ok_and(|metadata| metadata.is_dir())
+        || !fs::symlink_metadata(snapshot.join(".git")).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("The managed snapshot folder is incomplete.".into());
+    }
+    crate::store::write_synced_with(&base.join("current"), commit.as_bytes(), crate::store::rename_into_place)
+        .map_err(|error| error.to_string())?;
+    Ok((snapshot, commit.to_owned()))
+}
+
+/// Download and inspect an app-owned snapshot. Project worktrees and older snapshots are separate.
+pub fn ingest(data: &Path, url: &str) -> Result<RepoReport, String> {
+    let (owner, name) = parse_github(url)?;
+    let (path, commit, _) = refresh(data, &owner, &name, || true)?.ok_or("The repository was not downloaded.")?;
+    let mut report = inspect(&path);
     report.slug = format!("{owner}/{name}");
-    report.commit = run_git(&["rev-parse", "--short", "HEAD"], Some(&dest)).ok();
+    report.commit = Some(commit[..12].to_owned());
     Ok(report)
+}
+
+pub(crate) fn followed(data: &Path) -> Vec<(String, String)> {
+    let mut repos = std::collections::BTreeMap::new();
+    for folder in ["repos", MANAGED] {
+        for entry in fs::read_dir(data.join(folder)).into_iter().flatten().flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let filename = entry.file_name();
+            let Some((owner, name)) = filename.to_str().and_then(|value| value.split_once("__")) else { continue };
+            let slug = format!("{owner}/{name}");
+            if !crate::update_source::valid(&slug) {
+                continue;
+            }
+            let path = entry.path();
+            let tracked = if folder == MANAGED {
+                current(&path).is_some()
+            } else {
+                // Old inspector clones used a flat folder. Require the matching, literal origin.
+                let config = path.join(".git/config");
+                config.to_str().and_then(|config| run_git(&["config", "--no-includes", "--file", config, "--get", "remote.origin.url"], None).ok())
+                    .is_some_and(|origin| origin.eq_ignore_ascii_case(&format!("https://github.com/{slug}.git")))
+            };
+            if tracked {
+                repos.insert(slug.to_ascii_lowercase(), (owner.to_owned(), name.to_owned()));
+            }
+        }
+    }
+    repos.into_values().collect()
+}
+
+pub(crate) fn refresh_followed(data: &Path, owner: &str, name: &str, allowed: impl Fn() -> bool) -> Result<bool, String> {
+    refresh(data, owner, name, allowed).map(|snapshot| snapshot.is_some_and(|(_, _, changed)| changed))
 }
 
 fn language(ext: &str) -> Option<&'static str> {
@@ -282,6 +402,25 @@ mod tests {
         assert!(parse_github("https://github.com/../b").is_err());
         assert!(parse_github("https://github.com/a/b/tree/main").is_err());
         assert!(parse_github("https://github.com/-a/b").is_err());
+    }
+
+    #[test]
+    fn incomplete_downloads_leave_the_current_snapshot_available() {
+        let data = crate::test_support::temp("github-snapshot");
+        let managed = data.0.join(MANAGED).join("octo__cat");
+        let download = managed.join(".staging-test");
+        let first = "1".repeat(40);
+        let second = "2".repeat(40);
+        fs::create_dir_all(download.join(".git")).unwrap();
+        let (original, _) = publish_snapshot(&managed, &download, &first).unwrap();
+        assert!(publish_snapshot(&managed, &download, &second).is_err());
+        assert_eq!(checkout(&data.0, "Octo", "cat"), Some(original.clone()));
+        fs::create_dir_all(download.join(".git")).unwrap();
+        let (updated, _) = publish_snapshot(&managed, &download, &second).unwrap();
+        assert_eq!(checkout(&data.0, "octo", "cat"), Some(updated));
+        assert!(original.is_dir());
+        assert_eq!(remote_commit(&format!("{second}\tHEAD")).unwrap(), second);
+        assert!(remote_commit("missing\tHEAD").is_err());
     }
 
     #[test]

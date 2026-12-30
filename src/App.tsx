@@ -3075,6 +3075,8 @@ export default function App() {
       window.removeEventListener("online", loadSource);
     };
   }, []);
+  const [githubContentStatus, setGitHubContentStatus] = useState("");
+  const [checkingGitHubContent, setCheckingGitHubContent] = useState(false);
   const [updateNote, setUpdateNote] = useState<string>("");
   const [toast, setToast] = useState<string | null>(null);
   const [reconnectSync, setReconnectSync] = useState<Record<string, ReconnectSyncStatus>>({});
@@ -8040,6 +8042,30 @@ export default function App() {
             <p className="muted small">
               Checks publisher releases for recognized standalone and npm CLI installations. Desktop-bundled and other managed tools keep their owner's updates.
             </p>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={council?.auto_update_github_content ?? true}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  api
+                    .setAutoUpdateGitHubContent(on)
+                    .then(() => setCouncil((c) => (c ? { ...c, auto_update_github_content: on } : c)))
+                    .catch((err) => setError(`Couldn't update setting: ${err}`));
+                }}
+              />
+              Refresh linked GitHub skills and repo snapshots at startup and every 30 minutes
+            </label>
+            <div className="row wrap">
+              <button className="btn ghost" disabled={!IN_APP || checkingGitHubContent} onClick={() => {
+                setCheckingGitHubContent(true);
+                setGitHubContentStatus("");
+                void api.checkGitHubContent().then(setGitHubContentStatus)
+                  .catch((err) => setGitHubContentStatus(String(err)))
+                  .finally(() => setCheckingGitHubContent(false));
+              }}>{checkingGitHubContent ? "Checking downloads…" : "Check GitHub downloads now"}</button>
+              {githubContentStatus && <span className="muted small" role="status">{githubContentStatus}</span>}
+            </div>
             <div className="row">
               <button title="Check GitHub for a newer Consilium release now" className="btn ghost" onClick={checkNow}>
                 Check GitHub now

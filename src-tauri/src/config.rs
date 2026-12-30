@@ -88,6 +88,9 @@ pub struct Council {
     /// Automatically maintain the selected publisher-managed CLI installations when idle.
     #[serde(default = "yes")]
     pub auto_update_agent_clis: bool,
+    /// Refresh GitHub-backed content in Consilium’s own data folder.
+    #[serde(default = "yes")]
+    pub auto_update_github_content: bool,
     /// Local models get short instructions, the current request restated last, and a check that
     /// sends a drifting reply back once (see `local_focus`). On by default, including for
     /// existing installs.
@@ -217,6 +220,7 @@ impl Default for Council {
             auto_run_commands: false,
             auto_install_updates: true,
             auto_update_agent_clis: true,
+            auto_update_github_content: true,
             local_focus: true,
             super_harness: true,
             auto_update_switchblade: true,
@@ -555,6 +559,15 @@ impl Config {
         let mut c = self.current();
         let mut next = c.clone();
         next.auto_update_agent_clis = on;
+        self.save(&next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    pub fn set_auto_update_github_content(&self, on: bool) -> Result<Council, String> {
+        let mut c = self.current();
+        let mut next = c.clone();
+        next.auto_update_github_content = on;
         self.save(&next)?;
         *c = next.clone();
         Ok(next)
@@ -919,6 +932,9 @@ mod tests {
         assert!(Config::load(p.clone()).get().auto_update_agent_clis, "CLI updates are independent");
         Config::load(p.clone()).set_auto_update_agent_clis(false).unwrap();
         assert!(!Config::load(p.clone()).get().auto_update_agent_clis);
+        assert!(Config::load(p.clone()).get().auto_update_github_content);
+        Config::load(p.clone()).set_auto_update_github_content(false).unwrap();
+        assert!(!Config::load(p.clone()).get().auto_update_github_content);
         assert!(Config::load(p.clone()).get().auto_update_switchblade, "SwitchBlade updates are independent");
         Config::load(p.clone()).set_auto_update_switchblade(false).unwrap();
         assert!(!Config::load(p.clone()).get().auto_update_switchblade);

@@ -80,7 +80,7 @@ export function RepoDrawer({ onClose, onAsk }: { onClose: () => void; onAsk: (te
         </button>
       </div>
       <p className="muted small">
-        Makes a shallow copy in Consilium's private folder. None of the repo's scripts, hooks or installers run.
+        Keeps a read-only copy in Consilium’s private folder. Manage automatic refreshes in Settings → Updates.
       </p>
       <form
         className="repo-form"

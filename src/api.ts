@@ -448,6 +448,7 @@ export interface Council {
   auto_install_updates?: boolean;
   /** Keep recognized publisher-managed AI CLIs current and restart when idle. */
   auto_update_agent_clis?: boolean;
+  auto_update_github_content?: boolean;
   /** Local models get short instructions and a check that keeps them on the request (on unless turned off). */
   local_focus?: boolean;
   /** Run the built-in SwitchBlade on ordinary local turns by default. */
@@ -1248,6 +1249,8 @@ const appApi = {
   /** Deletes the log of how long cloud AIs took. Call only after the human confirmed it. */
   clearCloudTurnLog: () => invoke<void>("clear_cloud_turn_log"),
   setAutoInstallUpdates: (on: boolean) => invoke<void>("set_auto_install_updates", { on }),
+  checkGitHubContent: () => invoke<string>("check_github_content"),
+  setAutoUpdateGitHubContent: (on: boolean) => invoke<void>("set_auto_update_github_content", { on }),
   setAutoUpdateAgentClis: (on: boolean) => invoke<void>("set_auto_update_agent_clis", { on }),
   /** True once after a linked computer announced it is updating: check GitHub now. */
   releaseCheckRequested: () => invoke<boolean>("release_check_requested"),

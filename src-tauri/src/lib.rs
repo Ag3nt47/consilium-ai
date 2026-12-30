@@ -118,6 +118,7 @@ mod reaper;
 mod recall;
 mod restart;
 mod repo;
+mod github_updates;
 mod runcmd;
 mod search;
 mod mission;
@@ -1966,6 +1967,16 @@ fn set_auto_update_agent_clis(state: State<AppState>, on: bool) -> Result<(), St
     state.engine.config.set_auto_update_agent_clis(on).map(|_| ())
 }
 
+#[tauri::command]
+fn set_auto_update_github_content(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.engine.config.set_auto_update_github_content(on).map(|_| ())
+}
+
+#[tauri::command]
+async fn check_github_content(state: State<'_, AppState>) -> Result<String, String> {
+    github_updates::check(&state.engine, true).await
+}
+
 /// Status of the most recent session safety snapshot.
 #[tauri::command]
 fn session_safety_status() -> Option<safety::SafetyLedger> {
@@ -2956,8 +2967,9 @@ async fn run_claimed_block(
 
 /// Clones a public GitHub repo into a private folder (running none of its code) and inspects it.
 #[tauri::command]
-async fn ingest_repo(url: String) -> Result<repo::RepoReport, String> {
-    tauri::async_runtime::spawn_blocking(move || repo::ingest(&url))
+async fn ingest_repo(state: State<'_, AppState>, url: String) -> Result<repo::RepoReport, String> {
+    let data = state.engine.data.clone();
+    tauri::async_runtime::spawn_blocking(move || repo::ingest(&data, &url))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -4026,6 +4038,7 @@ pub fn run() {
             // Installs newer builds by itself and restarts, unless turned off in Settings.
             start_auto_install(app.handle().clone(), app.state::<AppState>().engine.clone());
             cli_updates::start(app.state::<AppState>().engine.clone());
+            github_updates::start(app.state::<AppState>().engine.clone());
             // Keeps SwitchBlade on its newest release, apart from Consilium's own updates.
             super_harness::updates::start(app.state::<AppState>().engine.config.clone(), data.clone());
             // Restarts the app if it freezes (a lock that stays taken, a stalled runtime).
@@ -4329,6 +4342,9 @@ pub fn run() {
             clear_cloud_turn_log,
             set_auto_install_updates,
             set_auto_update_agent_clis,
+            set_auto_update_github_content,
+            check_github_content,
+            github_updates::preview_github_skill,
             stress_test_link,
             release_check_requested,
             offline_update_status,

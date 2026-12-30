@@ -1,6 +1,6 @@
 import { command } from "../backend";
 
-export interface Skill { id: string; title: string; summary: string; keywords: string[]; origin: string; about: string; licence: string; version: number; versions: { version: number; sha256: string; at: number }[]; retired: boolean; problem: string | null }
+export interface Skill { id: string; title: string; summary: string; keywords: string[]; origin: string; about: string; licence: string; version: number; versions: { version: number; sha256: string; at: number }[]; retired: boolean; problem: string | null; github?: { url: string; version: number } }
 export interface VaultView { skills: Skill[]; offers: { id: string; summary: string }[]; folder: string }
 export interface Draft { id: string; title: string; keywords: string[]; about: string; licence: string; text: string }
 export interface Handoff { text: string; sha256: string; chars: number }
@@ -29,7 +29,10 @@ export const vaultView = command<object, VaultView>("skill_vault_view", () => ({
   offers: [...skills.filter((skill) => !skill.retired).map((skill) => ({ id: `vault:${skill.id}`, summary: skill.summary })), { id: "tool:local-preflight", summary: "Check a selected file scope before escalating an edit." }],
 }));
 export const readSkill = command<{ id: string; version: number }, string>("skill_vault_read", ({ id, version: number }) => texts[`${id} ${number}`] ?? "");
-export const saveSkill = command<{ draft: Draft; imported: boolean }, Skill>("skill_vault_save", ({ draft, imported }) => {
+export const previewGitHubSkill = command<{ url: string }, string>("preview_github_skill", () => {
+  throw new Error("Open the desktop app to download a GitHub skill.");
+});
+export const saveSkill = command<{ draft: Draft; imported: boolean; github?: string }, Skill>("skill_vault_save", ({ draft, imported }) => {
   if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(draft.id)) throw new Error("Give it a short name of small letters, digits and dashes, such as run-the-tests.");
   const old = skills.find((item) => item.id === draft.id), number = (old?.versions[old.versions.length - 1]?.version ?? 0) + 1;
   texts[`${draft.id} ${number}`] = draft.text;
