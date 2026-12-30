@@ -570,6 +570,12 @@ fn review(asked: &Prepared, copy: &Path) -> Result<Vec<String>, String> {
     Ok(pages)
 }
 
+/// What the command judge has against the commands of a rehearsal, while it is switched on.
+fn cautions(data: &Path, asked: &Prepared, copy: &Path) -> Vec<String> {
+    [Some(&asked.change).filter(|block| !is_patch(block)), asked.check.as_ref()].into_iter().flatten()
+        .filter_map(|block| crate::command_guard::caution(data, block, copy)).collect()
+}
+
 type State<'a> = tauri::State<'a, crate::AppState>;
 
 fn project(engine: &crate::engine::Engine, conversation: &str) -> Option<PathBuf> {
@@ -612,7 +618,8 @@ pub async fn rehearsal_run(window: tauri::Webview, state: State<'_>, ticket: Str
     let engine = state.engine.clone();
     let home = home_of(&engine.data, &ticket)?;
     let asked = with(&PREPARED, |all| all.remove(&ticket)).filter(|one| one.made.elapsed() < WAITS).ok_or("That rehearsal ran already, or has waited too long. Get it ready again.")?;
-    let pages = review(&asked, &home.join("copy"))?;
+    let mut pages = review(&asked, &home.join("copy"))?;
+    pages.splice(0..0, cautions(&engine.data, &asked, &home.join("copy")));
     if !pages.is_empty() && !crate::confirm_pages(&window, "Rehearse this on a copy?", "Run on the copy", pages).await {
         return Ok(None);
     }

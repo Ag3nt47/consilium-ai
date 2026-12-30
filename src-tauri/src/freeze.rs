@@ -101,8 +101,8 @@ fn finish_off(family: &[Process]) -> usize {
 }
 
 /// The runs an action is about: one box, one AI, or everything in a conversation or everywhere.
-fn chosen(conversation: Option<&str>, agent: Option<&str>, run: Option<u64>) -> Vec<Arc<Run>> {
-    live_runs::all().into_iter().filter(|live| !live.ended())
+fn chosen(data: &std::path::Path, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>) -> Vec<Arc<Run>> {
+    live_runs::all().into_iter().filter(|live| live.data == data && !live.ended())
         .filter(|live| conversation.is_none_or(|id| live.conversation == id))
         .filter(|live| run.is_none_or(|id| live.id == id) && agent.is_none_or(|id| live.agent == id && live.what == What::Turn))
         .collect()
@@ -120,7 +120,7 @@ async fn gone(runs: &[Arc<Run>], within: Duration) -> bool {
 /// `agent` or `run` for one, neither for all; without `conversation`, in every conversation.
 pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>, action: Action) -> Result<Done, String> {
     if action == Action::Restart && run.is_some() { return Err("A command box runs once. Ask the AI for a new one.".into()); }
-    let mut runs = chosen(conversation, agent, run);
+    let mut runs = chosen(&engine.data, conversation, agent, run);
     // Only its own panel can tell a worker's job from the try it is at: ended here, it would be tried again.
     if run.is_some() && runs.iter().any(|run| run.what == What::Beside) { return Err("This is background work. End it in its own panel, or end everything here.".into()); }
     // A box cannot be started again, so a restart of the AIs leaves it at work.
@@ -154,7 +154,7 @@ pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option
     }
     if agent.is_none() && run.is_none() {
         let mut everywhere: Vec<String> = match conversation { Some(id) => vec![id.into()], None => engine.running_ids() };
-        if action != Action::Restart { everywhere.extend(runs.iter().map(|run| run.conversation.clone())); }
+        if action != Action::Restart { everywhere.extend(runs.iter().map(|run| run.conversation.clone()).filter(|id| !id.is_empty())); }
         everywhere.sort();
         everywhere.dedup();
         for id in &everywhere {

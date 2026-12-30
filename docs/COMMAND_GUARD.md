@@ -25,6 +25,7 @@ read to its end.
 | Gemini CLI | Not judged. It offers no safe way to add a hook for one start. The panel says so. |
 | A command box on auto-run, or approved by another AI | Before it is taken. It then waits for you. |
 | A command box you click | A second question names what it would do. You can still run it. |
+| A command that uses a secret, or is rehearsed on a copy | The system's own dialog says first what it would do. You can still allow it. |
 
 The older brake that reads the stream stays behind the hook. Until a program has asked once, there is
 no proof that its hook works, and a command it should have refused ends the turn as well.
@@ -32,7 +33,8 @@ no proof that its hook works, and a command it should have refused ends the turn
 ## What it keeps
 
 Refused commands, with secrets masked, in `command-guard/refused.jsonl` in the data folder (the
-last 200). The panel shows them and can clear them. Nothing is sent anywhere.
+last 200). The panel shows them and can clear them. Deleting a conversation deletes those from it.
+Nothing is sent anywhere.
 
 ## Limits
 

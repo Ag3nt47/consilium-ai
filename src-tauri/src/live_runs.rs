@@ -132,7 +132,8 @@ pub async fn command_box<T>(data: &Path, conversation: &str, agent: &str, work: 
     within(data.into(), conversation, agent, What::Box, CancellationToken::new(), work).await
 }
 
-/// Runs an AI's work beside the conversation, which `stop` ends.
+/// Runs an AI's work beside the conversation, which `stop` ends. `conversation` is empty for work
+/// that belongs to none, such as a measurement.
 pub async fn beside<T>(data: &Path, conversation: &str, agent: &str, stop: &CancellationToken, work: impl Future<Output = T>) -> T {
     within(data.into(), conversation, agent, What::Beside, stop.clone(), work).await
 }
@@ -335,6 +336,12 @@ pub async fn serve(engine: Arc<crate::engine::Engine>) {
         engine.ui.signal("terminal_watch/changed", &serde_json::json!({}));
         tokio::time::sleep(EVERY).await;
     }
+}
+
+/// The conversation was deleted: what its finished runs printed goes with it.
+pub(crate) fn forget_conversation(data: &Path, conversation: &str) {
+    runs().retain(|run| run.data != data || run.conversation != conversation || !run.ended());
+    changed(data);
 }
 
 fn forget(data: &Path) {

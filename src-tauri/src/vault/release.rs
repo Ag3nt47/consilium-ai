@@ -119,13 +119,28 @@ pub fn approved(engine: &Arc<Engine>, approved: Approved) {
             Ok(folder) => folder,
             Err(why) => { let _ = engine2.note(&conversation, &format!("The command with the secret did not run: {why}")); return; }
         };
-        let pages = review(&wanted, &folder.to_string_lossy());
+        let pages = pages(&engine2.data, &wanted, &folder);
         if !crate::window_engine::confirm("Use a secret in this command?", "Run once", pages).await {
             let _ = engine2.note(&conversation, "The command with the secret did not run: it was not confirmed in the system's dialog.");
             return;
         }
         run(&engine2, approved, &folder).await;
     });
+}
+
+/// The system's dialog: what the command judge has against it first, then the command itself.
+fn pages(data: &std::path::Path, wanted: &Use, folder: &std::path::Path) -> Vec<String> {
+    let mut pages: Vec<String> = crate::command_guard::caution(data, &block(wanted), folder).into_iter().collect();
+    pages.extend(review(wanted, &folder.to_string_lossy()));
+    if let (true, Some(last)) = (crate::features::is_on(data, crate::isolation::BOXES), pages.last_mut()) {
+        last.push_str("\n\nIt runs directly on this computer and not behind a wall, as command boxes do.");
+    }
+    pages
+}
+
+#[cfg(test)]
+pub(super) fn pages_of(data: &std::path::Path, command: &str) -> Vec<String> {
+    pages(data, &Use { secret: "Deploy token".into(), variable: "DEPLOY_TOKEN".into(), shell: "bash".into(), command: command.into() }, data)
 }
 
 fn review(wanted: &Use, folder: &str) -> Vec<String> {

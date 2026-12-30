@@ -316,3 +316,15 @@ fn the_ais_are_told_names_only() {
     assert!(told.contains("\"Deploy token\"") && !told.contains("saffron"));
     assert!(release::for_prompt(&ask(Some("what is the weather"))).is_empty());
 }
+
+#[test]
+fn the_dialog_says_first_what_a_command_would_destroy_and_where_it_runs() {
+    let folder = temp("vault-pages");
+    let pages = |command: &str| release::pages_of(&folder.0, command);
+    assert_eq!(pages("rm -r ~").len(), 1, "the command judge is off");
+    assert!(!pages("ls")[0].contains("behind a wall"));
+    for switch in [crate::command_guard::SWITCH, crate::isolation::BOXES] { crate::features::set(&folder.0, switch, true).unwrap(); }
+    let shown = pages("rm -r ~");
+    assert!(shown.len() == 2 && shown[0].contains("your home folder") && shown[1].contains("\"Deploy token\""), "{shown:?}");
+    assert!(pages("ls").len() == 1 && pages("ls")[0].contains("not behind a wall"));
+}

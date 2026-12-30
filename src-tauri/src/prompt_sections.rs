@@ -73,28 +73,22 @@ pub struct Section {
 const CLOUD_BUDGET: usize = 8_000;
 const LOCAL_BUDGET: usize = 1_200;
 
+/// In the order in which they get room: with everything switched on they do not all fit. What keeps
+/// work from being lost comes first, then what the person set up for exactly this, then what was
+/// looked up for the question, and last what is only good to know.
 pub const SECTIONS: &[Section] = &[
-    // lane: safety-exec
-    // lane: deconstruct-agents
     Section { name: "project-map", place: Place::System, switch: Some(crate::deconstruct::SWITCH), max_chars: 2_300, local_chars: 600, text: crate::deconstruct::for_prompt },
-    Section { name: "skill-vault", place: Place::Live, switch: Some(crate::skill_vault::SWITCH), max_chars: 1_900, local_chars: 600, text: crate::skill_vault::for_prompt },
-    Section { name: "agent-shed", place: Place::Live, switch: Some(crate::agent_shed::SWITCH), max_chars: 1_600, local_chars: 600, text: crate::agent_shed::for_prompt },
     Section { name: "onboarding", place: Place::System, switch: Some(crate::ai_onboarding::SWITCH), max_chars: 700, local_chars: 600, text: crate::ai_onboarding::coaching },
-    Section { name: "briefing", place: Place::Live, switch: Some(crate::ai_onboarding::SWITCH), max_chars: 2_200, local_chars: 600, text: crate::ai_onboarding::briefing },
-    // lane: routing-eval
-    Section { name: "measured-record", place: Place::Live, switch: Some(crate::self_profile::SWITCH), max_chars: 700, local_chars: 400, text: crate::self_profile::for_prompt },
+    Section { name: "files-of-other-work", place: Place::Live, switch: Some(crate::file_claims::SWITCH), max_chars: 1_600, local_chars: 500, text: crate::file_claims::for_prompt },
     Section { name: "mentor-lesson", place: Place::Live, switch: Some(crate::mentor::SWITCH), max_chars: 1, local_chars: 560, text: crate::mentor::for_prompt },
-    // lane: retrieval-proofs
+    Section { name: "vault-names", place: Place::Live, switch: Some(crate::vault::release::SWITCH), max_chars: 1_800, local_chars: 600, text: crate::vault::release::for_prompt },
+    Section { name: "api-clients", place: Place::Live, switch: Some(crate::api_clients::CALLS), max_chars: 1_800, local_chars: 600, text: crate::api_clients::for_prompt },
     Section { name: "library-project", place: Place::Live, switch: Some("library_passages"), max_chars: 2_500, local_chars: 600, text: crate::library::project_section },
     Section { name: "library-vault", place: Place::Live, switch: Some("library_passages"), max_chars: 2_000, local_chars: 600, text: crate::library::vault_section },
-    // lane: mesh-storage
-    // lane: bridges-vault
-    Section { name: "api-clients", place: Place::Live, switch: Some(crate::api_clients::CALLS), max_chars: 1_800, local_chars: 600, text: crate::api_clients::for_prompt },
-    Section { name: "vault-names", place: Place::Live, switch: Some(crate::vault::release::SWITCH), max_chars: 1_800, local_chars: 600, text: crate::vault::release::for_prompt },
-    // lane: ui-browser-spatial
-    // lane: security-compliance
-    // lane: self-improvement
-    Section { name: "files-of-other-work", place: Place::Live, switch: Some(crate::file_claims::SWITCH), max_chars: 1_600, local_chars: 500, text: crate::file_claims::for_prompt },
+    Section { name: "skill-vault", place: Place::Live, switch: Some(crate::skill_vault::SWITCH), max_chars: 1_900, local_chars: 600, text: crate::skill_vault::for_prompt },
+    Section { name: "agent-shed", place: Place::Live, switch: Some(crate::agent_shed::SWITCH), max_chars: 1_600, local_chars: 600, text: crate::agent_shed::for_prompt },
+    Section { name: "briefing", place: Place::Live, switch: Some(crate::ai_onboarding::SWITCH), max_chars: 2_200, local_chars: 600, text: crate::ai_onboarding::briefing },
+    Section { name: "measured-record", place: Place::Live, switch: Some(crate::self_profile::SWITCH), max_chars: 700, local_chars: 400, text: crate::self_profile::for_prompt },
     #[cfg(test)]
     crate::test_support::SYSTEM_SECTION,
     #[cfg(test)]
@@ -217,6 +211,17 @@ mod tests {
         assert_eq!(gather(&table, Place::Live, &asked).len(), 7_500, "three fit, the fourth does not");
         assert_eq!(gather(&table, Place::Live, &Ask { local: true, ..asked }).len(), 1_100, "b is not for local models, d does not fit");
         assert_eq!(gather(&table, Place::System, &asked), "");
+    }
+
+    /// With everything on, the sections that keep work from being lost are never the ones left out.
+    #[test]
+    fn what_keeps_work_safe_gets_room_first() {
+        let live: Vec<&Section> = SECTIONS.iter().filter(|section| section.place == Place::Live).collect();
+        assert_eq!(live[0].name, "files-of-other-work");
+        let before = |name: &str| live.iter().take_while(|section| section.name != name).map(|section| section.max_chars).sum::<usize>();
+        for name in ["mentor-lesson", "vault-names", "api-clients"] {
+            assert!(before(name) < CLOUD_BUDGET / 2, "{name}");
+        }
     }
 
     /// An AI is asked all the same when a feature cannot say its part.

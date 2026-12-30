@@ -124,6 +124,13 @@ fn began(workspace: &Path, asked_ms: u64) -> (String, bool) {
     (base.unwrap_or_else(|| work_check::LAST_COMMIT.into()), changed)
 }
 
+/// Whether the newest work in a conversation is checked here. Its files are read then too, so
+/// `repair_feedback` leaves them alone: the same fault would go back twice.
+pub(crate) fn takes_care_of(data: &Path, conversation: &str) -> bool {
+    crate::features::is_on(data, SWITCH) && (FILE.read(data).waiting.contains_key(conversation)
+        || RUNNING.lock().unwrap_or_else(|e| e.into_inner()).contains(&(data.to_path_buf(), conversation.to_string())))
+}
+
 fn folder(engine: &Engine, conversation: &str) -> Option<PathBuf> {
     crate::working_folder(&engine.store, conversation, engine.config.get().default_workspace.clone()).ok().map(|(path, _)| path)
 }

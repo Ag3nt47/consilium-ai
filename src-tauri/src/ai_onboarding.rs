@@ -251,7 +251,7 @@ async fn onboard(engine: &Arc<Engine>, id: &str) -> Result<Profile, String> {
             // Each question costs something, so switching it off ends it here.
             if !crate::features::is_on(&engine.data, SWITCH) { return Err("Onboarding was switched off.".into()); }
             let token = CancellationToken::new();
-            match tokio::time::timeout(PATIENCE, agents::run_with_usage(agent, Access::Chat, None, &system, &prompt, &token)).await {
+            match tokio::time::timeout(PATIENCE, crate::live_runs::beside(&engine.data, "", agent.id, &token, agents::run_with_usage(agent, Access::Chat, None, &system, &prompt, &token))).await {
                 Ok(Ok(reply)) => { bench.clear(agent.id); crate::limits::used(&engine.data, agent.id, reply.usage); Ok(reply.text) }
                 Ok(Err(why)) => {
                     let now = crate::store::now_ms();

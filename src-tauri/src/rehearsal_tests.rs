@@ -149,6 +149,11 @@ fn what_would_reach_past_the_copy_is_refused_and_a_command_is_shown_whole() {
     assert_eq!(refused(&block("ls src"), &project.0), Ok(()));
     let shown = review(&asked(&project, block("echo the-change"), Some("echo the-check")), Path::new("/copy")).unwrap();
     assert_eq!(shown.len(), 2);
+    let data = temp("rehearsal-caution");
+    let harmful = asked(&project, block("rm -r ~"), Some("ls"));
+    assert!(cautions(&data.0, &harmful, Path::new("/copy")).is_empty());
+    crate::features::set(&data.0, crate::command_guard::SWITCH, true).unwrap();
+    assert_eq!(cautions(&data.0, &harmful, Path::new("/copy")).len(), 1, "the command judge speaks first");
     assert!(shown[0].contains("the-change") && shown[0].contains("/copy") && shown[0].contains("runs as you") && shown[1].contains("the-check"));
 }
 

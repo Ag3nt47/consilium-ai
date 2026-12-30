@@ -263,7 +263,6 @@ async fn apply(
         let result = operation.finish(&store);
         for id in operation.ids() {
             crate::project_workspace::revoke_conversation(id);
-            if result.is_ok() { crate::own_files::forget_conversation(&data, id); }
         }
         let count = result?;
         Ok((count, operation.ids))
@@ -668,7 +667,8 @@ impl CleanupOperation {
             return Ok(deleted);
         }
         let deleted = store.delete_many(&self.ids)?;
-        if let Some(data) = store.dir().parent() { self.ids.iter().for_each(|id| crate::oscillation::forget(data, id)); }
+        // Before the receipt: after a crash here the next attempt does it again.
+        if let Some(data) = store.dir().parent() { self.ids.iter().for_each(|id| crate::own_files::forget_conversation(data, id)); }
         // Commit separately so a failed receipt write never overwrites the immutable IDs.
         store::write_atomic(&self.snapshot.with_extension("done"), COMPLETED)
             .map_err(|error| format!("Could not save the conversation cleanup receipt: {error}"))?;

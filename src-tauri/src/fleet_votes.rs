@@ -234,7 +234,7 @@ fn voter(engine: &Engine) -> Option<&'static Agent> {
 async fn ask_ai(data: std::path::PathBuf, agent: &'static Agent, system: String, prompt: String, limit: Duration) -> Result<String, String> {
     let stop = CancellationToken::new();
     let _ends = stop.clone().drop_guard();
-    let reply = tokio::time::timeout(limit, agents::run_with_usage(agent, Access::Chat, None, &system, &prompt, &stop)).await
+    let reply = tokio::time::timeout(limit, crate::live_runs::beside(&data, "", agent.id, &stop, agents::run_with_usage(agent, Access::Chat, None, &system, &prompt, &stop))).await
         .map_err(|_| "it did not answer in time".to_string())??;
     crate::limits::used(&data, agent.id, reply.usage);
     Ok(reply.text)

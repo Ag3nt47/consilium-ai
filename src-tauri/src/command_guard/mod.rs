@@ -6,6 +6,8 @@
 //! - A program without such a hook reports a command as it starts it. That is read in
 //!   `agents::execute`, which ends the turn. It is later, and it is what stands behind the hook too.
 //! - A command box is judged before auto-run takes it, and before a click runs it.
+//! - A command with a secret, and one rehearsed on a copy, is judged before the system's own dialog
+//!   asks about it (`caution`).
 //!
 //! This is a reader, not a wall: a program can do harm that no reading of its command line shows.
 //! What a command can reach at all is the isolation ladder's business.
@@ -112,6 +114,16 @@ fn keep(data: &Path, refusal: &Refusal) {
         std::fs::OpenOptions::new().create(true).append(true).open(log(data))?.write_all(line.as_bytes())
     };
     if let Err(error) = write() { eprintln!("consilium: couldn't note a refused command: {error}"); }
+}
+
+/// The conversation was deleted: the commands refused in it go with it.
+pub(crate) fn forget_conversation(data: &Path, conversation: &str) {
+    TOLD.lock().unwrap_or_else(|error| error.into_inner()).retain(|(told, _), _| told != conversation);
+    let kept = refusals(data);
+    if !kept.iter().any(|refusal| refusal.conversation == conversation) { return; }
+    let lines: String = kept.iter().filter(|refusal| refusal.conversation != conversation)
+        .filter_map(|refusal| serde_json::to_string(refusal).ok()).map(|line| line + "\n").collect();
+    if let Err(error) = crate::store::write_atomic(&log(data), lines.as_bytes()) { eprintln!("consilium: refused commands of a deleted chat were kept: {error}"); }
 }
 
 // ---------------------------------------------------------------- the hook
@@ -352,8 +364,19 @@ pub fn after_answer(answer: &crate::turn_hooks::Answered) -> crate::turn_hooks::
 
 // ---------------------------------------------------------------- command boxes
 
+/// What is said before a command runs that an AI wrote outside a command box, once the person has
+/// approved it: one with a secret, or one rehearsed on a copy. None when nothing speaks against it.
+pub fn caution(data: &Path, block: &runcmd::Block, cwd: &Path) -> Option<String> {
+    let found = block_finding(data, block, cwd).filter(|found| found.level == Level::Stop)?;
+    Some(format!("This command can do damage that cannot be undone: {}.\n\nThe part that does it:\n{}\n\nFolder: {}", found.why, found.part, cwd.display()))
+}
+
 fn box_finding(engine: &Engine, block: &runcmd::Block, cwd: &Path) -> Option<Finding> {
-    if !crate::features::is_on(&engine.data, SWITCH) { return None; }
+    block_finding(&engine.data, block, cwd)
+}
+
+fn block_finding(data: &Path, block: &runcmd::Block, cwd: &Path) -> Option<Finding> {
+    if !crate::features::is_on(data, SWITCH) { return None; }
     let dialect = match runcmd::shell_for(&block.lang)? {
         runcmd::Shell::Posix | runcmd::Shell::Zsh => Dialect::Posix,
         runcmd::Shell::Pwsh => Dialect::Pwsh,

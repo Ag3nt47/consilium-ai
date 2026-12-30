@@ -7,8 +7,8 @@
 //! answered), once with the exact lines, and once more if
 //! other faults are left after that. Then the person is told and it stops.
 //!
-//! A mission and the night shift check their work at the end by themselves; this is for the
-//! ordinary conversation.
+//! A mission and the night shift check their work at the end by themselves, and so does "Check a
+//! cloud AI's work" where it runs; this is for every other conversation.
 
 use crate::engine::Engine;
 use crate::turn_hooks::{After, Answered};
@@ -63,7 +63,7 @@ fn written(project: &Path, since: u64) -> Result<BTreeSet<String>, String> {
 }
 
 fn one(engine: &Arc<Engine>, conversation: &str, look: &Look) -> Result<(), String> {
-    if engine.held(conversation) || crate::peer_sync::is_mirror(conversation) || crate::night_shift::is_job(&engine.data, conversation)
+    if engine.held(conversation) || crate::preflight::takes_care_of(&engine.data, conversation) || crate::peer_sync::is_mirror(conversation) || crate::night_shift::is_job(&engine.data, conversation)
         || crate::mission::active(&engine.data, conversation).is_some() {
         return Ok(());
     }

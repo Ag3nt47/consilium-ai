@@ -34,7 +34,9 @@ write a `use-secret` box: the secret's name, one environment variable, a shell a
 single line. You see exactly that on a request card. After you approve it, your system's own dialog
 shows it again with the folder it runs in. Then it runs once. The output goes back to the AI with
 the value masked, and output too long to be checked is not shown at all. Administrator commands are
-refused here.
+refused here. With the [command judge](COMMAND_GUARD.md) on, the dialog names first what the command
+could destroy. The command runs directly on this computer and not behind the
+[isolation](ISOLATION.md) that command boxes get; the dialog says so while that is on.
 
 The command can do anything with the value, also send it away. The switch of the vault has to be on as well. Masking does not find a
 value that the command changed first (encoded, reversed). Approve only a command whose destination you know.

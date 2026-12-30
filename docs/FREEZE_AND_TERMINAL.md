@@ -13,6 +13,8 @@ The tile **Freeze controls** in the Control Room, also from the live terminal. T
 
 Background work (workers, specialists and the AIs asked by a trial or a proposed update) is ended by Interrupt all and Kill all, and a worker's job
 then waits until you let it go on. One job alone is ended in its own panel. A restart leaves it at work.
+A mentor's answer belongs to its chat in the same way. A measurement, an onboarding and a linked vote
+belong to no chat: the panel counts them, and only the button for every conversation ends them there.
 
 Each works on one AI, or on all in the chat. Kill also works on every chat at once. After an
 interrupt or kill of all, nothing starts there until you write or approve something. A turn that

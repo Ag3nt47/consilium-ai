@@ -64,3 +64,26 @@ async fn a_fault_is_not_handed_to_an_ai_that_may_not_change_files() {
     one(&bench.engine, &conv, &Look { agent: "claude".into(), workspace: folder.0.to_string_lossy().into_owned() }).unwrap();
     assert_eq!(bench.engine.store.load(&conv).unwrap().len(), 1);
 }
+
+/// "Check a cloud AI's work" reads the same files, so only one of the two sends a fault back.
+#[tokio::test]
+async fn a_fault_that_the_checks_will_find_is_not_handed_back_twice() {
+    let folder = project(&[("data.json", "{}\n")]);
+    let bench = crate::test_support::played(r#"{"members":["claude"],"default_access":"edit"}"#, |_, _| "Done.".into());
+    let engine = &bench.engine;
+    let conv = engine.store.create("Work").unwrap().id;
+    engine.store.set_workspace(&conv, Some(&folder.0.to_string_lossy())).unwrap();
+    crate::features::set(&engine.data, crate::preflight::SWITCH, true).unwrap();
+    crate::auto_run::set(engine.store.dir(), &conv, true).unwrap();
+    engine.send(&conv, "Change the data", vec!["claude".into()], 1).unwrap();
+    bench.until(|events| events.iter().any(|event| event.sender == "claude" && event.kind == "message")).await;
+    bench.idle(&conv).await;
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(folder.0.join("data.json"), "{ \"a\": \n").unwrap();
+    let look = Look { agent: "claude".into(), workspace: folder.0.to_string_lossy().into_owned() };
+    one(engine, &conv, &look).unwrap();
+    assert!(!bench.texts(&conv).iter().any(|text| text.contains("found faults")), "the checks have it");
+    crate::features::set(&engine.data, crate::preflight::SWITCH, false).unwrap();
+    one(engine, &conv, &look).unwrap();
+    assert!(bench.texts(&conv).iter().any(|text| text.contains("found faults")), "without them it goes back from here");
+}

@@ -131,3 +131,14 @@ printf done > "$out"
     assert_eq!(work.await.unwrap().unwrap(), "done");
     assert_eq!(texts(&run), ["npm test", "3 passed"]);
 }
+
+#[tokio::test]
+async fn a_deleted_conversation_takes_its_terminal_along() {
+    let data = temp("live-deleted");
+    on(&data.0);
+    for conversation in ["live-gone", "live-kept"] {
+        command_box(&data.0, conversation, "claude", async { current().unwrap().command("echo hello") }).await;
+    }
+    forget_conversation(&data.0, "live-gone");
+    assert_eq!((rows(Some("live-gone"), true).len(), rows(Some("live-kept"), true).len()), (0, 1));
+}

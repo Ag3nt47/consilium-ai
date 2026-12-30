@@ -14,6 +14,8 @@ Then Consilium says that the check still fails.
 
 - By itself this happens only in a chat with Auto-run on. A command that Auto-run would hold for you
   is never used as a check. In any other chat a button runs the checks once, after showing them.
+- Where these checks run, "Hand faults back to the AI" leaves that chat to them. They read the same
+  files, and one fault goes back once.
 - Work in an AI's own copy of the project is not checked here, because it is not in the folder yet.
 
 ## Help from a mentor

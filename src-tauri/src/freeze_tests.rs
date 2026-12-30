@@ -34,8 +34,8 @@ async fn a_kill_ends_a_program_that_had_left_its_group() {
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert_ne!(processes()[&stray].1, chosen(Some("freeze-kill"), None, None)[0].pid().unwrap(), "it is in another group");
-    let id = chosen(Some("freeze-kill"), None, None)[0].id;
+    assert_ne!(processes()[&stray].1, chosen(&bench.engine.data, Some("freeze-kill"), None, None)[0].pid().unwrap(), "it is in another group");
+    let id = chosen(&bench.engine.data, Some("freeze-kill"), None, None)[0].id;
     let done = act(&bench.engine, None, None, Some(id), Action::Kill).await.unwrap();
     assert_eq!(done.ended, 1);
     assert!(done.forced >= 1, "{done:?}");
@@ -61,7 +61,7 @@ async fn ended_and_asked_again() {
     let conversation = bench.engine.store.create("Freeze").unwrap().id;
     bench.engine.send(&conversation, "Go", vec!["claude".into()], 1).unwrap();
     let until = Instant::now() + Duration::from_secs(20);
-    while chosen(Some(&conversation), Some("claude"), None).is_empty() { assert!(Instant::now() < until); tokio::time::sleep(Duration::from_millis(10)).await; }
+    while chosen(&bench.engine.data, Some(&conversation), Some("claude"), None).is_empty() { assert!(Instant::now() < until); tokio::time::sleep(Duration::from_millis(10)).await; }
     let done = act(&bench.engine, Some(&conversation), Some("claude"), None, Action::Restart).await.unwrap();
     assert_eq!((done.ended, done.asked_again), (1, 1));
     bench.until(|events| events.iter().any(|event| event.text == "again")).await;
@@ -73,4 +73,24 @@ async fn ended_and_asked_again() {
     act(&bench.engine, Some(&conversation), None, None, Action::Kill).await.unwrap();
     assert!(bench.engine.held(&conversation), "all of them stay stopped until the person goes on");
     assert!(act(&bench.engine, Some(&conversation), None, Some(1), Action::Restart).await.is_err(), "a box runs once");
+}
+
+/// A measurement or a vote asks an AI for no conversation. "Everywhere" ends it, and one
+/// conversation's own stop does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_of_no_conversation_is_ended_with_everything() {
+    let bench = crate::test_support::temp_engine("");
+    let conversation = bench.engine.store.create("Here").unwrap().id;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let work = tokio::spawn({
+        let (data, stop) = (bench.engine.data.clone(), stop.clone());
+        async move { live_runs::beside(&data, "", "gpt", &stop, stop.cancelled()).await }
+    });
+    let until = Instant::now() + Duration::from_secs(20);
+    while chosen(&bench.engine.data, None, None, None).is_empty() { assert!(Instant::now() < until); tokio::time::sleep(Duration::from_millis(10)).await; }
+    act(&bench.engine, Some(&conversation), None, None, Action::Interrupt).await.unwrap();
+    assert!(!stop.is_cancelled());
+    let done = act(&bench.engine, None, None, None, Action::Interrupt).await.unwrap();
+    assert_eq!((done.ended, stop.is_cancelled()), (1, true));
+    work.await.unwrap();
 }

@@ -95,8 +95,15 @@ impl LineLog {
     }
 }
 
-/// What the measuring features kept of a conversation's words goes when the person deletes it.
+/// What features kept of a conversation outside its own files goes when the person deletes it,
+/// alone or with all others. Work the person started in a panel (a repair, a worker's job, a map)
+/// stays there until they remove it in that panel.
 pub(crate) fn forget_conversation(data: &Path, conversation: &str) {
+    crate::mission::forget(data, conversation);
+    crate::night_shift::forget_conversation(data, conversation);
+    crate::oscillation::forget(data, conversation);
+    crate::command_guard::forget_conversation(data, conversation);
+    crate::live_runs::forget_conversation(data, conversation);
     crate::council_rounds::forget_conversation(data, conversation);
     crate::mentor::forget_conversation(data, conversation);
     crate::preflight::forget_conversation(data, conversation);

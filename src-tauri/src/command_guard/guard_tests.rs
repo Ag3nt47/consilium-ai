@@ -132,3 +132,29 @@ async fn a_box_that_would_destroy_waits_for_a_click_and_the_chat_is_told_once() 
     assert!(page.contains("rm -r ~") && page.contains("your home folder"), "{page}");
     assert_eq!(warning(engine, &conversation, &event.id, 1, &project.0), None);
 }
+
+/// Alone or with all others: what was refused in a deleted conversation is not kept, and what was
+/// refused elsewhere is.
+#[test]
+fn deleting_a_conversation_deletes_what_was_refused_in_it() {
+    let bench = temp_engine("");
+    let (data, store) = (&bench.engine.data, &bench.engine.store);
+    let ids: Vec<String> = ["One", "Two"].map(|title| store.create(title).unwrap().id).into();
+    let refused = |conversation: &str| Refusal { ts: 1, conversation: conversation.into(), agent: "claude".into(), why: "w".into(), part: "rm -rf ~".into(), at: "hook".into(), reference: None };
+    for id in ids.iter().map(String::as_str).chain(["elsewhere"]) { keep(data, &refused(id)); }
+    crate::own_files::forget_conversation(data, &ids[0]);
+    assert_eq!(refusals(data).iter().map(|one| one.conversation.as_str()).collect::<Vec<_>>(), [ids[1].as_str(), "elsewhere"]);
+    let mut all = crate::conversation_cleanup::CleanupOperation::open(store, "node-one", "8f05e46a-d379-496b-aca8-1b48f3afad37").unwrap();
+    all.finish(store).unwrap();
+    assert_eq!(refusals(data), [refused("elsewhere")]);
+}
+
+#[test]
+fn a_command_outside_a_box_is_judged_too_while_it_is_on() {
+    let folder = temp("guard-caution");
+    let block = |code: &str| runcmd::Block { lang: "bash".into(), code: code.into(), closed: true };
+    assert_eq!(caution(&folder.0, &block("rm -r ~"), &folder.0), None, "off");
+    on(&folder.0);
+    assert!(caution(&folder.0, &block("rm -r ~"), &folder.0).unwrap().contains("your home folder"));
+    assert_eq!(caution(&folder.0, &block("ls"), &folder.0), None);
+}

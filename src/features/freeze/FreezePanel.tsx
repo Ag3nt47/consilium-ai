@@ -21,6 +21,7 @@ export function FreezePanel({ ctx, onClose }: PanelProps) {
   const rows = useMemo(() => freezeRows(members, here, data?.off ?? []), [members, here, data]);
   const boxes = here.filter((run) => run.what === "box");
   const beside = here.filter((run) => run.what === "beside").length;
+  const loose = runs.filter((run) => run.conversation === "").length;
   const others = runs.length - here.length;
   const act = async (action: FreezeAction, target: { agent?: string; run?: number; everywhere?: boolean; name?: string }) => {
     setBusy(`${action}-${target.agent ?? target.run ?? "all"}`);
@@ -63,7 +64,8 @@ export function FreezePanel({ ctx, onClose }: PanelProps) {
           {others > 0 && <button type="button" className="btn ghost" disabled={busy !== ""} onClick={() => void act("kill", { everywhere: true })}>Kill all, in every conversation ({others} more)</button>}
         </div>
         <p className="kit-note">Interrupt ends the answers. Kill also ends every program they started, one by one if it must. After either of these on all, the AIs wait here until you write or approve something.</p>
-        {beside > 0 && <p className="kit-note">Background work here: {beside} (workers and specialists). Interrupt all and Kill all end it too. One job alone is ended in its own panel.</p>}
+        {beside > 0 && <p className="kit-note">Background work here: {beside} (an AI working beside the chat, such as a worker, a specialist or a mentor). Interrupt all and Kill all end it too. One job alone is ended in its own panel.</p>}
+        {loose > 0 && <p className="kit-note">Background work of no conversation: {loose} (such as a measurement or a vote). Only the button for every conversation ends it here.</p>}
         {said && <p className={said.bad ? "kit-error" : "kit-note"} role={said.bad ? "alert" : "status"}>{said.text}</p>}
         {error && <p className="kit-error" role="alert">What is running could not be read: {error}</p>}
       </Section>

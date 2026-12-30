@@ -336,7 +336,8 @@ async fn one(engine: &Engine, agent: &'static Agent, task: &Task, way: Way, run:
     let _busy = crate::auto_power::global().busy(agent.id);
     let files = crate::attach::Files::default();
     let ask = async |system: &str, prompt: &str| {
-        agents::run_with_files_observed(agent, crate::config::Access::Chat, None, system, prompt, &files, stop, None, Vec::new(), model.as_deref(), window).await
+        let work = agents::run_with_files_observed(agent, crate::config::Access::Chat, None, system, prompt, &files, stop, None, Vec::new(), model.as_deref(), window);
+        crate::live_runs::beside(&engine.data, "", agent.id, stop, work).await
     };
     let started = Instant::now();
     let first = ask(&system, &transcript).await?;

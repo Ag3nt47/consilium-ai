@@ -42,7 +42,7 @@ function Terminal({ run, name, now, elsewhere, fail }: { run: LiveRun; name: str
   return (
     <section className="terminal" aria-label={title}>
       <header>
-        <strong>{title}</strong>{elsewhere && <span className="kit-note">another conversation</span>}
+        <strong>{title}</strong>{elsewhere && <span className="kit-note">{run.conversation ? "another conversation" : "no conversation"}</span>}
         <Badge tone={running ? "busy" : "off"} mark>{running ? howLong(now - run.started) : "Ended"}</Badge>
         {running && run.what !== "beside" && <button type="button" className="btn ghost small-btn" onClick={() => void freeze({ conversation: run.conversation, agent: run.what === "turn" ? run.agent : null, run: run.what === "box" ? run.id : null, action: "interrupt" }).catch((reason) => fail(sentence(reason)))}
           aria-label={`Interrupt ${title}`}>Interrupt</button>}
