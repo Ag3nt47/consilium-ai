@@ -76,6 +76,8 @@ struct Saved {
     /// Project, then branch, then the commit it was reviewed up to.
     seen: BTreeMap<String, BTreeMap<String, String>>,
     reviews: Vec<Review>,
+    /// When two AIs were last asked by themselves, for the limit of a day.
+    asked: Vec<u64>,
 }
 
 static WRITE: Mutex<()> = Mutex::new(());
@@ -106,11 +108,22 @@ pub fn set_reading(data: &Path, id: &str, reading: Reading) -> Result<(), String
         .ok_or_else(|| "That review is no longer kept.".into())
 }
 
+/// Whether two AIs may be asked once more without a click, and if so counts it. The count is kept
+/// apart from the reviews, which can be cleared.
+pub fn may_ask(data: &Path, most: usize) -> bool {
+    edit(data, |all| {
+        all.asked.retain(|at| now_ms().saturating_sub(*at) < 24 * 60 * 60 * 1000);
+        let may = all.asked.len() < most;
+        if may { all.asked.push(now_ms()); }
+        may
+    }).unwrap_or(false)
+}
+
 /// Reads something from a repository. None of its hooks or helpers run.
 pub fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = std::process::Command::new("git");
     command.arg("-C").arg(repo)
-        .args(["--literal-pathspecs", "-c", "core.quotePath=false", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]).args(args)
+        .args(["--literal-pathspecs", "-c", "core.quotePath=false", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"]).args(args)
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C").env_remove("GIT_DIR").env_remove("GIT_INDEX_FILE").env_remove("GIT_WORK_TREE");
     let done = one_shot::run_blocking(command, Limits { time: GIT_TIME, keep: Keep::Whole(DIFF), stop: None }).map_err(|e| format!("Git could not be run: {e}"))?;
     match done.end {
@@ -122,6 +135,9 @@ pub fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 const PLAIN: [&str; 6] = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0", "--src-prefix=a/"];
+
+/// A merge as what it brought into the branch. Otherwise Git shows it in a form of its own, or not at all.
+const FIRST_PARENT: [&str; 2] = ["-m", "--first-parent"];
 
 fn diff_args<'a>(command: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
     [&[command][..], &PLAIN, &["--dst-prefix=b/"], rest].concat()
@@ -162,7 +178,8 @@ pub fn parse_diff(diff: &str) -> Vec<File> {
             old_name = name(raw, "a/");
         } else if let (Some(raw), Some(file)) = (line.strip_prefix("+++ "), files.last_mut()) {
             let new = name(raw, "b/");
-            file.path = if new == "/dev/null" { old_name.clone() } else { new };
+            file.gone = new == "/dev/null";
+            file.path = if file.gone { old_name.clone() } else { new };
         } else if let Some(hunk) = line.strip_prefix("@@ ") {
             let count = |part: Option<&str>| {
                 let (start, count) = part?.get(1..)?.split_once(',').unwrap_or((part?.get(1..)?, "1"));
@@ -185,7 +202,7 @@ fn as_new(repo: &Path, path: &str) -> Option<File> {
         return Some(File { path: path.into(), ..Default::default() });
     }
     let text = String::from_utf8_lossy(&bytes);
-    Some(File { path: path.into(), added: text.lines().enumerate().map(|(at, line)| (at + 1, line.to_string())).collect(), removed: vec![] })
+    Some(File { path: path.into(), added: text.lines().enumerate().map(|(at, line)| (at + 1, line.to_string())).collect(), ..Default::default() })
 }
 
 /// The work that is not committed: what differs from the last commit, and files Git does not know.
@@ -245,7 +262,7 @@ fn head(repo: &Path) -> Result<String, String> {
 
 fn review_commit(data: &Path, repo: &Path, commit: &str) -> Review {
     let title = git(repo, &["show", "--no-patch", "--format=%s", commit]).unwrap_or_default();
-    let read = git(repo, &diff_args("show", &["--format=", commit, "--"])).map(|diff| (parse_diff(&diff), vec![]));
+    let read = git(repo, &diff_args("show", &[&FIRST_PARENT[..], &["--format=", commit, "--"]].concat())).map(|diff| (parse_diff(&diff), vec![]));
     finished(data, repo, What::Commit, commit.into(), title.trim().into(), read)
 }
 
@@ -266,19 +283,36 @@ pub fn whole(data: &Path, repo: &Path) -> Result<Review, String> {
     Ok(finished(data, repo, What::Whole, head, "The whole project".into(), everything(repo)))
 }
 
-/// The change a review is about, as the text of a patch.
+/// A patch without the files that usually hold secrets, and how many were left out.
+fn without_private(patch: &str) -> (String, usize) {
+    let mut left_out = 0;
+    // In a hunk every line begins with a sign, so this begins a file wherever it stands.
+    let kept = format!("\n{patch}").split("\ndiff --git ").enumerate().filter(|(at, part)| {
+        let private = *at > 0 && parse_diff(&format!("diff --git {part}")).first().is_some_and(|file| project_rules::private(&file.path));
+        left_out += usize::from(private);
+        !private
+    }).map(|(_, part)| part.to_string()).collect::<Vec<_>>().join("\ndiff --git ");
+    (kept.trim_start_matches('\n').to_string(), left_out)
+}
+
+/// The change a review is about, as the text of a patch for other eyes: without files that usually
+/// hold secrets, which it says.
 pub fn patch(review: &Review) -> Result<String, String> {
     let repo = Path::new(&review.project);
+    let told = |(text, left_out): (String, usize)| if left_out > 0 && !text.trim().is_empty() { format!("(Not shown: {left_out} changed files that usually hold secrets.)\n{text}") } else { text };
     let args = ["--no-ext-diff", "--no-textconv", "--no-color", "--unified=6"];
     match review.what {
-        What::Commit => git(repo, &[&["show", "--format="][..], &args, &[&review.commit, "--"]].concat()),
+        What::Commit => git(repo, &[&["show", "--format="][..], &FIRST_PARENT, &args, &[&review.commit, "--"]].concat()).map(|text| told(without_private(&text))),
         What::Open => {
-            let mut text = git(repo, &[&["diff"][..], &args, &["HEAD", "--"]].concat())?;
-            for file in open_work(repo)?.0.iter().filter(|file| git(repo, &["ls-files", "--error-unmatch", "--", &file.path]).is_err()) {
+            let (mut text, mut left_out) = without_private(&git(repo, &[&["diff"][..], &args, &["HEAD", "--"]].concat())?);
+            let new = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+            for path in new.split('\0').filter(|path| !path.is_empty()).take(NEW_FILES) {
+                if project_rules::private(path) { left_out += 1; continue; }
+                let Some(file) = as_new(repo, path) else { continue };
                 text.push_str(&format!("\n--- /dev/null\n+++ b/{}\n", file.path));
                 for (_, line) in &file.added { text.push('+'); text.push_str(line); text.push('\n'); }
             }
-            Ok(text)
+            Ok(told((text, left_out)))
         }
         What::Whole => Err("A whole project is too much to read at once. Choose a commit or the open work.".into()),
     }
@@ -337,6 +371,9 @@ fn look(engine: &Arc<Engine>, repo: &Path, conversation: &str, first: bool) -> R
     let (key, branch) = (repo.to_string_lossy().into_owned(), git(repo, &["symbolic-ref", "--short", "--quiet", "HEAD"]).map(|name| name.trim().to_string()).unwrap_or_default());
     let seen = crate::saved::read_to_change::<Saved>(&engine.data.join(FILE))?.seen.remove(&key).unwrap_or_default();
     let mut fresh = Vec::new();
+    // Said while it was open work, a finding is not said again when it is committed.
+    let open_before: Vec<Finding> = reviews(&engine.data).into_iter().filter(|review| review.project == key && review.what == What::Open).flat_map(|review| review.findings).collect();
+    let same = |a: &Finding, b: &Finding| (&a.rule, &a.path, &a.excerpt) == (&b.rule, &b.path, &b.excerpt);
     if seen.get(&branch) != Some(&now) {
         // A branch met for the first time was begun from one that is known, or it is old.
         let from = seen.get(&branch).filter(|from| git(repo, &["cat-file", "-e", &format!("{from}^{{commit}}")]).is_ok()).cloned()
@@ -347,6 +384,10 @@ fn look(engine: &Arc<Engine>, repo: &Path, conversation: &str, first: bool) -> R
             let mut commits: Vec<&str> = commits.lines().filter(|commit| !known.contains(*commit)).collect();
             commits.reverse();
             fresh.extend(commits.into_iter().map(|commit| review_commit(&engine.data, repo, commit)));
+            let all: usize = git(repo, &["rev-list", "--no-merges", "--count", &format!("{from}..{now}")])?.trim().parse().unwrap_or(0);
+            if let Some(oldest) = fresh.first_mut().filter(|_| all > COMMITS) {
+                oldest.problems.push(format!("{all} commits came at once. The {} before this one were not reviewed; review the whole project to see what they left.", all - COMMITS));
+            }
         }
         let (kept, branch, now) = (fresh.clone(), branch.clone(), now.clone());
         edit(&engine.data, |all| {
@@ -356,23 +397,19 @@ fn look(engine: &Arc<Engine>, repo: &Path, conversation: &str, first: bool) -> R
     }
     let committed = fresh.len();
     if let Some(open) = settled(engine, repo, first)? {
-        let before = edit(&engine.data, |all| {
-            let mine = |review: &Review| review.project == key && review.what == What::Open;
-            let before: Vec<Finding> = all.reviews.iter().filter(|review| mine(review)).flat_map(|review| review.findings.clone()).collect();
-            all.reviews.retain(|review| !mine(review));
+        edit(&engine.data, |all| {
+            all.reviews.retain(|review| !(review.project == key && review.what == What::Open));
             // No open work is nothing to list.
             if open.files > 0 { all.reviews.push(open.clone()); }
-            before
         })?;
-        // Said once: a finding that was there at the last review is known.
-        let same = |a: &Finding, b: &Finding| (&a.rule, &a.path, &a.excerpt) == (&b.rule, &b.path, &b.excerpt);
-        let new: Vec<Finding> = open.findings.iter().filter(|finding| !before.iter().any(|old| same(old, finding))).cloned().collect();
-        fresh.push(Review { findings: new, ..open });
+        fresh.push(open);
     }
     if fresh.is_empty() { return Ok(()); }
     engine.ui.signal(CHANGED, &serde_json::json!({ "project": key }));
     if first { return Ok(()); }
-    if let Some(text) = note(&fresh) {
+    // Said once: a finding that was there at the last review of the open work is known.
+    let new: Vec<Review> = fresh.iter().cloned().map(|mut review| { review.findings.retain(|finding| !open_before.iter().any(|old| same(old, finding))); review }).collect();
+    if let Some(text) = note(&new) {
         engine.note(conversation, &text)?;
     }
     if crate::features::is_on(&engine.data, crate::review_readers::SWITCH) {
@@ -501,9 +538,7 @@ pub async fn change_review_now(state: tauri::State<'_, crate::AppState>, convers
 pub async fn change_review_rule(state: tauri::State<'_, crate::AppState>, id: String, on: bool) -> Result<(), String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
-        let mut own = project_rules::own(&engine.data)?;
-        if on { own.off.remove(&id); } else { own.off.insert(id); }
-        project_rules::save_own(&engine.data, &own)?;
+        project_rules::switch(&engine.data, id, on)?;
         engine.ui.signal(CHANGED, &serde_json::json!({}));
         Ok(())
     }).await

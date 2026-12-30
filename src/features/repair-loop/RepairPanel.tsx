@@ -2,7 +2,8 @@ import { useId, useState } from "react";
 import { dateAndTime } from "../../fmt";
 import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
-import { ApprovalRow, Badge, CapabilitySwitch, Dialog, EmptyState, Section } from "../kit";
+import { Badge, CapabilitySwitch, Dialog, EmptyState, Section } from "../kit";
+import { Question } from "../change-review/Question";
 import type { FeatureContext, PanelProps } from "../registry";
 import { askRepair, forgetRepair, mergeRepair, repairPatch, repairView, stopRepair, type View } from "./api";
 import { atWork, runs, stateOf, type Repair } from "./repairs.mjs";
@@ -20,9 +21,9 @@ function Ask({ view, ctx, on }: { view: View | null; ctx: FeatureContext; on: bo
     } catch (reason) { setProblem(sentence(reason)); } finally { setBusy(false); }
   }
   return (
-    <Section title="Ask for a repair" note="You then approve it in the chat, with the exact fault, project and command. Your own files are not touched.">
+    <Section title="Ask for a repair" note="You then approve it in the chat, with the exact fault, project and command. The work is done in a copy that has only what is committed; your own files are not touched.">
       <div className="guard-form">
-        <label>What is wrong<input value={fault} maxLength={500} onChange={(event) => setFault(event.target.value)} placeholder="The total is wrong when a basket is empty" /></label>
+        <label>What is wrong<input value={fault} maxLength={400} onChange={(event) => setFault(event.target.value)} placeholder="The total is wrong when a basket is empty" /></label>
         <label>The command that runs your tests<input value={command} list={list} spellCheck={false} onChange={(event) => setOwn(event.target.value)} /></label>
         <datalist id={list}>{view?.commands.map((one) => <option key={one} value={one} />)}</datalist>
         <label>Tries at the test, and again at the repair<select value={tries} onChange={(event) => setTries(Number(event.target.value))}>{[1, 2, 3, 4, 5].map((count) => <option key={count}>{count}</option>)}</select></label>
@@ -60,8 +61,8 @@ function OneRepair({ repair, ctx, refresh }: { repair: Repair; ctx: FeatureConte
           {repair.state === "ready" && <button type="button" className="btn primary" onClick={() => setAsking("merge")}>Merge it</button>}
           <button type="button" className="btn ghost" onClick={() => setAsking("forget")}>Remove</button></>}
       </div>}
-      {asking === "merge" && <ApprovalRow title="Merge this repair into your project?" exact={repair.branch} why="Look at the change first. It becomes a commit on the branch you are on." approve="Merge" deny="Not now" onOnce={done(mergeRepair)} onDeny={() => setAsking(null)} />}
-      {asking === "forget" && <ApprovalRow title="Remove this repair?" exact={repair.branch} risk="high" why={repair.state === "ready" ? "It was not merged. Its branch is deleted, and the change with it." : "Its copy and its branch are deleted."} approve="Remove" deny="Keep it" onOnce={done(forgetRepair)} onDeny={() => setAsking(null)} />}
+      {asking === "merge" && <Question title="Merge this repair into your project?" exact={repair.branch} why="Look at the change first. It becomes a commit on the branch you are on." approve="Merge" deny="Not now" onOnce={done(mergeRepair)} onDeny={() => setAsking(null)} />}
+      {asking === "forget" && <Question title="Remove this repair?" exact={repair.branch} risk="high" why={repair.state === "ready" ? "It was not merged. Its branch is deleted, and the change with it." : "It is taken off this list, and its branch is deleted unless it is merged."} approve="Remove" deny="Keep it" onOnce={done(forgetRepair)} onDeny={() => setAsking(null)} />}
     </div>
   );
 }
@@ -84,7 +85,7 @@ export function RepairPanel({ ctx, onClose }: PanelProps) {
             return <li key={one.id}><button type="button" aria-current={one.id === repair.id} onClick={() => setChosen(one.id)}><strong>{one.fault}</strong><small>{dateAndTime(one.started)}</small><Badge tone={state.tone} mark>{state.text}</Badge></button></li>;
           })}</ul>
           <OneRepair key={repair.id} repair={repair} ctx={ctx} refresh={refresh} />
-        </div> : <EmptyState title="No repair yet.">When a check that Consilium ran in a chat fails, it offers one there too.</EmptyState>}
+        </div> : <EmptyState title="No repair yet.">When a check that Consilium ran in a chat fails, it offers one there too, once that work is committed.</EmptyState>}
       </Section>
     </Dialog>
   );

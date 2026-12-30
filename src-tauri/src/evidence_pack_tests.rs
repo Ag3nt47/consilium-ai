@@ -11,6 +11,10 @@ fn json_of(path: &Path, name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(path.join(name)).unwrap()).unwrap()
 }
 
+fn hash_in(path: &Path, name: &str) -> String {
+    json_of(path, MANIFEST)["files"].as_array().unwrap().iter().find(|file| file["path"] == name).unwrap()["sha256"].as_str().unwrap().to_string()
+}
+
 #[test]
 fn a_pack_says_what_was_found_and_nothing_private() {
     let (data, repo) = (temp("evidence"), project());
@@ -59,7 +63,10 @@ fn packs_name_the_one_before_and_a_copy_is_never_written_over() {
     let second = made(&data.0, &repo.0);
     assert_eq!(json_of(&second, MANIFEST)["previous"], before);
     let id = second.file_name().unwrap().to_str().unwrap();
+    // Looking at the folder on a Mac leaves this, which is no change of the pack.
+    std::fs::write(second.join(".DS_Store"), "x").unwrap();
     let copy = copy_to(&data.0, id, &out.0).unwrap();
+    assert!(!copy.join(".DS_Store").exists());
     assert!(check(&copy, None).unwrap().good);
     assert!(copy_to(&data.0, id, &out.0).unwrap_err().contains("already"));
     std::fs::write(second.join("review.json"), "{}").unwrap();
@@ -97,8 +104,16 @@ fn the_script_in_the_pack_agrees() {
     let Ok(done) = run() else { eprintln!("python3 is not here, so the script was not tried"); return };
     let said = String::from_utf8_lossy(&done.stdout).into_owned();
     if !done.status.success() && said.is_empty() { eprintln!("python3 does not run here, so the script was not tried"); return; }
-    assert!(done.status.success() && said.contains(&fingerprint(&data.0).unwrap()), "{said}");
+    // 2: the files are good, and there is no openssl here that can check the signature.
+    let unsigned = done.status.code() == Some(2) && said.contains("NOT CHECKED");
+    assert!((done.status.success() && said.contains("Signature: good") || unsigned) && said.contains(&fingerprint(&data.0).unwrap()), "{said}");
     std::fs::write(path.join("review.json"), "{}").unwrap();
     let done = run().unwrap();
-    assert!(!done.status.success() && String::from_utf8_lossy(&done.stdout).contains("changed: review.json"));
+    assert!(done.status.code() == Some(1) && String::from_utf8_lossy(&done.stdout).contains("changed: review.json"));
+    if unsigned { return; }
+    // Everything fits again but the signature: the hashes were written anew.
+    let manifest = std::fs::read_to_string(path.join(MANIFEST)).unwrap().replace(&hash_in(&path, "review.json"), &hash(b"{}"));
+    std::fs::write(path.join(MANIFEST), manifest).unwrap();
+    let said = String::from_utf8_lossy(&run().unwrap().stdout).into_owned();
+    assert!(said.contains("the signature does not fit") && !said.contains("changed:"), "{said}");
 }

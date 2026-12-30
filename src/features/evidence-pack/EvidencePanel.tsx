@@ -2,7 +2,8 @@ import { useState } from "react";
 import { dateAndTime, num } from "../../fmt";
 import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
-import { ApprovalRow, Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Section, type Column } from "../kit";
+import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Section, type Column } from "../kit";
+import { Question } from "../change-review/Question";
 import type { PanelProps } from "../registry";
 import { checkPack, copyPack, makePack, packView, pickFolder, removePack } from "./api";
 import { checkedText, findingsText, grouped, type Checked, type Pack } from "./packs.mjs";
@@ -46,7 +47,7 @@ export function EvidencePanel({ ctx, onClose }: PanelProps) {
         {checked.faults.length > 0 && <ul>{checked.faults.map((fault) => <li key={fault}>{fault}</li>)}</ul>}
         {checked.signer && <code>Signed by {grouped(checked.signer)}</code>}
       </div>}
-      {removing && <ApprovalRow title="Remove this pack from this computer?" exact={removing.id} risk="high" why="Copies elsewhere stay. The next pack still names the one before it." approve="Remove" deny="Keep it"
+      {removing && <Question title="Remove this pack from this computer?" exact={removing.id} risk="high" why="Copies elsewhere stay. The next pack still names the one before it." approve="Remove" deny="Keep it"
         onOnce={async () => { await removePack({ id: removing.id }).catch((reason) => { throw new Error(sentence(reason)); }); setRemoving(null); await refresh(); }} onDeny={() => setRemoving(null)} />}
       <Section title="Packs on this computer">
         <DataTable caption="Evidence packs" columns={columns} rows={data?.packs ?? []} rowKey={(pack) => pack.id} height="40vh"

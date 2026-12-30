@@ -3,6 +3,7 @@ import { dateAndTime, num } from "../../fmt";
 import { sentence, useEngine } from "../backend";
 import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Section, Switch, Tabs, type Column } from "../kit";
 import type { FeatureContext, PanelProps } from "../registry";
+import { Question } from "./Question";
 import { beginReading, clearReviews, reviewNow, reviewView, saveOwnRules, setRule, stopReading, type Rule, type View } from "./api";
 import { SEVERITIES, place, reading, size, verdict, what, type Review } from "./findings.mjs";
 
@@ -14,7 +15,7 @@ function Readers({ review, view, ctx, act, busy }: { review: Review; view: View;
   const said = reading(review, view.reading), running = view.reading.includes(review.id), found = review.reading;
   const name = (id: string) => ctx.agents.find((agent) => agent.id === id)?.name ?? id;
   return (
-    <Section title="Red and blue readers" note={found ? `${name(found.red)} attacked this change and ${name(found.blue)} defended it.${found.cut ? " It was too long, so its end was not read." : ""}` : "One AI looks for what could go wrong, a second one checks each point. The text of the change is sent to both, with secrets masked, and uses their plans."}
+    <Section title="Red and blue readers" note={found ? `${name(found.red)} attacked this change and ${name(found.blue)} defended it.${found.cut ? " It was too long, so its end was not read." : ""}` : "One AI looks for what could go wrong, a second one checks each point. The text of the change is sent to both, with secrets masked and without files that usually hold them, and uses their plans."}
       actions={running ? <button type="button" className="btn ghost" onClick={() => void act(() => stopReading({ id: review.id }))}>Stop</button>
         : review.what !== "whole" && <button type="button" className="btn ghost" disabled={busy} onClick={() => void act(() => beginReading({ id: review.id }))}>{found ? "Read again" : "Ask two AIs"}</button>}>
       {said && <Badge tone={said.tone} mark>{said.text}</Badge>}
@@ -72,7 +73,7 @@ export function ChangeReviewPanel({ ctx, onClose }: PanelProps) {
   const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("reviews");
   const [chosen, setChosen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState("");
+  const [problem, setProblem] = useState(""), [clearing, setClearing] = useState(false);
   const { data, error, refresh } = useEngine(() => reviewView({ conversation: ctx.conversation }), "change_review/*", [ctx.conversation]);
   const act: Act = async (work) => {
     setBusy(true); setProblem("");
@@ -89,12 +90,14 @@ export function ChangeReviewPanel({ ctx, onClose }: PanelProps) {
   ];
   return (
     <Dialog title="Change review" note="Rules read your changes on this computer. They only find; nothing is changed or blocked." size="wide" onClose={onClose}
-      footer={<><button type="button" className="btn ghost" disabled={busy || !reviews.length} onClick={() => void act(() => clearReviews())}>Clear the list</button>
+      footer={<><button type="button" className="btn ghost" disabled={busy || clearing || !reviews.length} onClick={() => setClearing(true)}>Clear the list</button>
         <button type="button" className="btn ghost" disabled={busy || !data?.projects.length} title={data?.why_none ?? undefined} onClick={() => void now("open")}>Review open work</button>
         <button type="button" className="btn primary" disabled={busy || !data?.projects.length} title={data?.why_none ?? undefined} onClick={() => void now("whole")}>Review whole project</button></>}>
       <CapabilitySwitch id="change_review" />
       <CapabilitySwitch id="review_readers" />
       {(problem || error) && <p className="kit-error" role="alert">{problem || `The reviews could not be read: ${error}`}</p>}
+      {clearing && <Question title="Clear the list of reviews?" exact={`${reviews.length} ${reviews.length === 1 ? "review" : "reviews"}, of every project`} risk="high" why="What two AIs said about them goes too, and later evidence packs will not have them. Nothing old is reviewed again." approve="Clear" deny="Keep them"
+        onOnce={async () => { await act(() => clearReviews()); setClearing(false); }} onDeny={() => setClearing(false)} />}
       {data?.problems.map((one) => <p key={one} className="kit-error">{one}</p>)}
       <Tabs label="Change review" tabs={TABS} value={tab} onChange={setTab}>
         {!data ? <p className="kit-note">Reading…</p>

@@ -32,6 +32,8 @@ const SIGNATURE: &str = "MANIFEST.sig";
 const PUBLIC: &str = "PUBLIC_KEY.pem";
 /// What every Ed25519 public key begins with in this form (RFC 8410).
 const PEM_START: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+/// What a system's own file window leaves in a folder that was looked at. It says nothing.
+const LEFT_BEHIND: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 const MOST_FILE: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -144,7 +146,7 @@ pub fn check(folder: &Path, ours: Option<&str>) -> Result<Checked, String> {
     }
     for found in std::fs::read_dir(folder).map_err(|e| e.to_string())?.flatten() {
         let name = found.file_name().to_string_lossy().into_owned();
-        if ![MANIFEST, SIGNATURE, PUBLIC].contains(&name.as_str()) && !manifest.files.iter().any(|entry| entry.path == name) {
+        if ![MANIFEST, SIGNATURE, PUBLIC].contains(&name.as_str()) && !LEFT_BEHIND.contains(&name.as_str()) && !manifest.files.iter().any(|entry| entry.path == name) {
             faults.push(format!("{name} is not part of the pack."));
         }
     }
@@ -312,7 +314,7 @@ fn copy_to(data: &Path, id: &str, folder: &Path) -> Result<PathBuf, String> {
     if !found.good { return Err(format!("This pack was changed since it was made, so it was not copied: {}", found.faults.join(" "))); }
     let to = folder.join(format!("consilium-evidence-{id}"));
     std::fs::create_dir(&to).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { "A copy of this pack is there already.".to_string() } else { format!("The copy could not be made: {e}") })?;
-    let done = std::fs::read_dir(&from).and_then(|all| all.flatten().try_for_each(|file| std::fs::copy(file.path(), to.join(file.file_name())).map(|_| ())));
+    let done = std::fs::read_dir(&from).and_then(|all| all.flatten().filter(|file| !LEFT_BEHIND.iter().any(|left| file.file_name() == *left)).try_for_each(|file| std::fs::copy(file.path(), to.join(file.file_name())).map(|_| ())));
     if let Err(e) = done { let _ = std::fs::remove_dir_all(&to); return Err(format!("The copy could not be made: {e}")); }
     let copied = check(&to, None)?;
     if copied.good { Ok(to) } else { Err(format!("The copy is not like the pack: {}", copied.faults.join(" "))) }

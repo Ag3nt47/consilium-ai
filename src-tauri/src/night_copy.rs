@@ -95,6 +95,13 @@ pub fn back_to(copy: &Path, commit: &str) -> Result<(), String> {
     git(copy, &["clean", "--quiet", "-fd"]).map(|_| ())
 }
 
+/// `back_to`, and without the files Git ignores as well: the copy is what a fresh clone would be. The
+/// link to the project's packages stays.
+pub fn only_committed(copy: &Path, commit: &str) -> Result<(), String> {
+    git(copy, &["reset", "--quiet", "--hard", commit])?;
+    git(copy, &["clean", "--quiet", "-ffdx", "-e", "/node_modules"]).map(|_| ())
+}
+
 /// The files that differ from `base` right now, with what is not committed.
 pub fn touched(copy: &Path, base: &str) -> Result<Vec<String>, String> {
     let changed = git(copy, &["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", base])?;

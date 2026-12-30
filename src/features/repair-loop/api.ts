@@ -11,7 +11,7 @@ let demo: Repair[] = [
       { ts: at, text: "The project as it is: the command passes, so a test for the fault is needed.", passed: true, output: "12 passing" },
       { ts: at + 90_000, text: "Test, try 1: the command fails with tests/basket.test.js.", passed: false, output: "12 passing\n1 failing\n  basket: an empty basket costs 0\n  expected 0, got NaN" },
       { ts: at + 300_000, text: "Try 1: the command passes with the change in src/basket.js.", passed: true, output: "13 passing" },
-      { ts: at + 380_000, text: "Run once more to be sure: it passes.", passed: true, output: "13 passing" },
+      { ts: at + 380_000, text: "Run once more with nothing but the committed files: it passes.", passed: true, output: "13 passing" },
     ] },
   { id: "demo-2", project: "/home/you/lantern", fault: "The clock is an hour off in summer", command: "npm test", tries: 2, state: "gave_up", home: "demo", conversation: "demo-repair-2", started: at - 9_000_000, ended: at - 8_000_000, base: "91be03d2aa417e", branch: "consilium/repair-demo-2", why: "No test failed because of this fault after 2 tries, so there was nothing to prove a repair with.", files: [], steps: [
     { ts: at - 9_000_000, text: "The project as it is: the command passes, so a test for the fault is needed.", passed: true, output: "12 passing" },

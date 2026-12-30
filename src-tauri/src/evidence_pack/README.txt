@@ -19,7 +19,8 @@ To check it:
 
   python3 verify.py
 
-or by hand, with openssl 3.0 or later:
+It ends with 0 when all is good, 1 when not, and 2 when there is no openssl 3.0 or later to check the
+signature with (LibreSSL, which macOS brings, cannot). Then check it elsewhere. By hand:
 
   openssl pkeyutl -verify -pubin -inkey PUBLIC_KEY.pem -rawin -in MANIFEST.json -sigfile MANIFEST.sig
 

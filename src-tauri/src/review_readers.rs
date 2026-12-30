@@ -4,7 +4,8 @@
 //! It is defensive reading of the person's own project. Both get the text of the change and nothing
 //! else: their conversation has no project folder, so they cannot open or change a file there, and
 //! what they write is read as a list of points and never carried out. The change is sent to the
-//! providers of the two AIs, like any message, with secrets masked. That costs tokens, so it is
+//! providers of the two AIs, like any message, with secrets masked and without files that usually
+//! hold them. That costs tokens, so it is
 //! done by itself only while the switch is on and only so often a day; otherwise on a click.
 
 use crate::change_review::{self, Review};
@@ -195,9 +196,7 @@ async fn read(engine: &Arc<Engine>, review: Review, mut reading: Reading, patch:
 
 /// The same without a click, for a new commit. Why it was not done is only of interest to a developer.
 pub fn begin_by_itself(engine: &Arc<Engine>, review: &Review, conversation: &str) {
-    let day = now_ms().saturating_sub(24 * 60 * 60 * 1000);
-    let today = change_review::reviews(&engine.data).iter().filter_map(|review| review.reading.as_ref()).filter(|reading| reading.by_itself && reading.ts > day).count();
-    if today >= A_DAY || review.added + review.removed == 0 { return; }
+    if review.added + review.removed == 0 || !change_review::may_ask(&engine.data, A_DAY) { return; }
     if let Err(why) = begin(engine, review, Some(conversation)) { eprintln!("review readers: {why}"); }
 }
 

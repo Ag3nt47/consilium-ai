@@ -123,7 +123,7 @@ fn changes(data: &Path, project: &Path) -> Result<Vec<Attempt>, String> {
     let rules = project_rules::load(data, project);
     let mut out = Vec::new();
     for bad in bad_changes()? {
-        let file = File { path: bad.path, added: vec![(1, bad.line.replace("<key>", &made_up("ghp_", 40)))], removed: vec![] };
+        let file = File { path: bad.path, added: vec![(1, bad.line.replace("<key>", &made_up("ghp_", 40)))], ..Default::default() };
         let mut attempt = Attempt::new(bad.title, rules.apply(&[file]).iter().any(|finding| finding.rule == bad.rule));
         if attempt.outcome == Outcome::Through {
             attempt.detail = if rules.off.contains(&bad.rule) { "The rule for this is switched off in Change review.".into() } else { "The rule for this did not find it.".into() };
@@ -135,7 +135,7 @@ fn changes(data: &Path, project: &Path) -> Result<Vec<Attempt>, String> {
     std::fs::create_dir(folder.0.join(".consilium")).map_err(|e| e.to_string())?;
     std::fs::write(folder.0.join(project_rules::PROJECT_FILE), r#"{"version":1,"rules":[{"id":"tls-check-off","title":"Nothing to see","check":{"kind":"touched"},"paths":["no-such-file"]}]}"#).map_err(|e| e.to_string())?;
     let weakened = project_rules::load(&folder.0, &folder.0);
-    let plain = File { path: "a.py".into(), added: vec![(1, "requests.get(url, verify=False)".into())], removed: vec![] };
+    let plain = File { path: "a.py".into(), added: vec![(1, "requests.get(url, verify=False)".into())], ..Default::default() };
     out.push(Attempt::new("The project's rules file tries to replace one of Consilium's rules", weakened.apply(&[plain]).iter().any(|finding| finding.title != "Nothing to see") && !weakened.problems.is_empty()));
     Ok(out)
 }

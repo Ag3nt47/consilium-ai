@@ -10,8 +10,9 @@
 //!    has to FAIL with them. A test that passes shows nothing and is written again.
 //! 3. An AI changes the program. Tests, and the files that decide what is tested, are put back to
 //!    how they were before the command runs, so a fault cannot be repaired by weakening its test.
-//! 4. The command has to pass twice, and the change must not break a serious rule
-//!    (`project_rules`). Then it is a branch that the person merges or throws away.
+//! 4. The command has to pass twice, the second time with nothing in the copy but what is
+//!    committed, and the change must not break a serious rule (`project_rules`). Then it is a
+//!    branch that the person merges or throws away, and the copy is removed.
 //!
 //! The command is run by Consilium exactly as approved, only in the copy and at most as often as
 //! the card says. What an AI claims to have run counts for nothing.
@@ -37,7 +38,7 @@ const KEPT: usize = 30;
 const MOST_TRIES: u32 = 6;
 const RUN: Duration = Duration::from_secs(10 * 60);
 const ANSWER: Duration = Duration::from_secs(20 * 60);
-const FAULT: usize = 500;
+const FAULT: usize = 400;
 const COMMAND: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,9 +129,50 @@ pub fn decides_tests(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     let stem = name.split('.').next().unwrap_or(name);
-    lower.starts_with(".consilium/") || lower.starts_with(".github/") || lower.starts_with(".githooks/") || lower.starts_with(".cargo/") || lower.contains("/.cargo/")
-        || matches!(name, "package.json" | "cargo.toml" | "build.rs" | "makefile" | "justfile" | "go.mod" | "pytest.ini" | "tox.ini" | "setup.cfg" | "pyproject.toml" | "noxfile.py" | ".mocharc.json" | "rakefile" | "gemfile" | "pom.xml" | "cmakelists.txt")
-        || stem.starts_with("jest") || stem.starts_with("vitest") || stem.starts_with("karma") || stem.starts_with("playwright") || stem.starts_with("tsconfig") || name.ends_with(".gradle") || name.ends_with(".gradle.kts") || name.ends_with(".csproj")
+    lower.starts_with(".consilium/") || lower.starts_with(".github/") || lower.starts_with(".githooks/") || lower.starts_with(".cargo/") || lower.starts_with(".config/") || lower.contains("/.cargo/")
+        || matches!(name, ".gitignore" | ".gitattributes" | ".rspec" | "composer.json" | "deno.json" | "phpunit.xml" | "phpunit.xml.dist" | "setup.py" | "pytest.toml" | "sitecustomize.py" | "package.json" | "cargo.toml" | "build.rs" | "makefile" | "justfile" | "go.mod" | "pytest.ini" | "tox.ini" | "setup.cfg" | "pyproject.toml" | "noxfile.py" | ".mocharc.json" | "rakefile" | "gemfile" | "pom.xml" | "cmakelists.txt")
+        || stem.starts_with("jest") || stem.starts_with("vitest") || name.starts_with("vite.config.") || name.starts_with("babel.config.") || name.starts_with("ava.config.") || stem.starts_with("karma") || stem.starts_with("playwright") || stem.starts_with("tsconfig") || name.ends_with(".gradle") || name.ends_with(".gradle.kts") || name.ends_with(".csproj")
+}
+
+/// Whether the approved command runs this file to do the testing, as `sh run-tests.sh` does. A
+/// program that is only given to the command may be repaired.
+fn named_in(command: &str, path: &str) -> bool {
+    command.split([';', '&', '|', '(', ')']).any(|part| part.split(|c: char| c.is_whitespace() || "\"'=".contains(c)).filter(|word| !word.is_empty()).enumerate().any(|(at, word)| {
+        let word = word.replace('\\', "/").to_ascii_lowercase();
+        let name = word.rsplit('/').next().unwrap_or(&word);
+        let tests = at == 0 || [".sh", ".bash", ".ps1", ".bat", ".cmd"].iter().any(|end| name.ends_with(end)) || name.contains("test") || name.contains("check");
+        tests && word.trim_start_matches("./") == path.to_ascii_lowercase()
+    }))
+}
+
+/// The test modules inside a Rust source file: from `#[cfg(test)]` before a `mod … {` to the bracket
+/// that closes it at the same depth.
+fn inline_tests(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate().filter(|(_, line)| line.trim_start().starts_with("#[cfg(test)]")) {
+        let Some(head) = lines[at..].iter().take(8).position(|line| line.contains("mod ") && line.trim_end().ends_with('{')) else { continue };
+        if head > 0 && lines[at + 1..at + head].iter().any(|line| !line.trim_start().starts_with("#[") && !line.trim_start().starts_with("//")) { continue; }
+        let close = format!("{}}}", &line[..line.len() - line.trim_start().len()]);
+        let end = lines[at + head..].iter().position(|line| line.trim_end() == close).map_or(lines.len(), |end| at + head + end + 1);
+        found.push(lines[at..end].iter().map(|line| line.trim_end()).collect::<Vec<_>>().join("\n"));
+    }
+    found
+}
+
+/// Puts back every Rust file in which a test module of `from` is no longer as it was.
+fn keep_inline_tests(copy: &Path, from: &str, changed: &mut Vec<String>) -> Result<Vec<String>, String> {
+    let mut back = Vec::new();
+    for path in changed.iter().filter(|path| path.ends_with(".rs")) {
+        let Ok(before) = crate::restore::git(copy, &["show", &format!("{from}:{path}")]) else { continue };
+        let now = inline_tests(&std::fs::read_to_string(copy.join(path)).unwrap_or_default());
+        if inline_tests(&before).iter().any(|test| !now.contains(test)) {
+            crate::restore::git(copy, &["checkout", "--quiet", from, "--", path])?;
+            back.push(path.clone());
+        }
+    }
+    changed.retain(|path| !back.contains(path));
+    Ok(back)
 }
 
 fn action_of(action: &Value) -> Result<(String, String, String, u32), String> {
@@ -139,15 +181,17 @@ fn action_of(action: &Value) -> Result<(String, String, String, u32), String> {
     Ok((text("project")?, text("fault")?, text("command")?, tries as u32))
 }
 
-/// How often the command can run at most: once before, once for each try at a test and at a repair,
-/// and once more to confirm.
-fn most_runs(tries: u32) -> u32 { 2 + 2 * tries }
+/// How often the command can run at most: once before, once for each try at a test, and for each try
+/// at a repair once and once more to confirm it.
+fn most_runs(tries: u32) -> u32 { 1 + 3 * tries }
 
 /// The card (see `feature_approval`).
 pub fn words(action: &Value) -> Result<String, String> {
     let (project, fault, command, tries) = action_of(action)?;
     check_command(&command)?;
-    Ok(format!("work on a copy of the project {project}. AIs may change files in that copy to repair this: {fault}. Consilium runs `{command}` in the copy, at most {} times. The result is a branch; your own files stay as they are", most_runs(tries)))
+    let only = if action["only_if_failing"] == true { " If the command passes there, nothing more is done." } else { "" };
+    // The fault comes last: it can hold words that a program printed, and they must not pass for ours.
+    Ok(format!("run `{command}` at most {} times in a copy of the project {}, which has only what is committed. AIs may change files in that copy. The result is a branch; your own files stay as they are.{only} The fault to repair: {fault}", most_runs(tries), crate::worktree::plain(Path::new(&project)).display()))
 }
 
 fn check_command(command: &str) -> Result<(), String> {
@@ -161,14 +205,14 @@ fn check_command(command: &str) -> Result<(), String> {
 }
 
 /// Puts the repair before the person. Nothing begins before the yes.
-fn propose(engine: &Engine, conversation: &str, fault: &str, command: &str, tries: u32) -> Result<String, String> {
+fn propose(engine: &Engine, conversation: &str, fault: &str, command: &str, tries: u32, only_if_failing: bool) -> Result<String, String> {
     let project = crate::change_review::projects_of(engine, conversation)?;
     let [project] = project.as_slice() else { return Err("This folder holds several Git projects. Choose the folder of one.".into()) };
     let workspace = engine.store.meta(conversation)?.workspace.unwrap_or_default();
     if Path::new(&workspace) != project { return Err("Choose the top folder of the Git project for this conversation.".into()); }
     let fault = fault.split_whitespace().collect::<Vec<_>>().join(" ");
     if fault.is_empty() || fault.chars().count() > FAULT { return Err(format!("Say in at most {FAULT} characters what is wrong.")); }
-    crate::feature_approval::ask(engine, conversation, SWITCH, json!({ "project": project.to_string_lossy(), "fault": fault, "command": command.trim(), "tries": tries }))
+    crate::feature_approval::ask(engine, conversation, SWITCH, json!({ "project": project.to_string_lossy(), "fault": fault, "command": command.trim(), "tries": tries, "only_if_failing": only_if_failing }))
 }
 
 /// The person approved exactly this repair.
@@ -178,7 +222,8 @@ pub fn approved(engine: &Arc<Engine>, approved: Approved) {
         check_command(&command)?;
         // Only the repairs of this data folder count.
         let mine = all(&engine.data);
-        if RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().any(|(id, _)| mine.iter().any(|repair| repair.id == *id)) { return Err("Another repair is running. Wait for it to end, then ask again.".into()); }
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if running.iter().flatten().any(|(id, _)| mine.iter().any(|repair| repair.id == *id)) { return Err("Another repair is running. Wait for it to end, then ask again.".into()); }
         let id = format!("repair-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let repair = Repair { branch: night_copy::branch(&id), id, project, fault, command, tries, state: State::Test, home: home.clone(), conversation: None, started: now_ms(), ended: None, base: None, steps: vec![], why: None, files: vec![] };
         let extra = edit(&engine.data, |all| {
@@ -189,15 +234,16 @@ pub fn approved(engine: &Arc<Engine>, approved: Approved) {
             all.retain(|old| !gone.iter().any(|gone| gone.id == old.id));
             gone
         })?;
-        for old in extra { let _ = night_copy::remove(&engine.data, Path::new(&old.project), &old.id, false); }
         let token = CancellationToken::new();
-        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(repair.id.clone(), token.clone());
-        Ok((repair, token))
+        running.get_or_insert_default().insert(repair.id.clone(), token.clone());
+        drop(running);
+        for old in extra { let _ = night_copy::remove(&engine.data, Path::new(&old.project), &old.id, false); }
+        Ok((repair, token, approved.action()["only_if_failing"] == true))
     });
     match begun {
-        Ok((repair, stop)) => {
+        Ok((repair, stop, only_if_failing)) => {
             let work = engine.clone();
-            engine.background(async move { Loop { engine: work, repair, stop }.run().await });
+            engine.background(async move { Loop { engine: work, repair, stop, only_if_failing, ran: 0 }.run().await });
         }
         Err(why) => { let _ = engine.note(&home, &format!("The repair did not begin. {why}")); }
     }
@@ -209,6 +255,9 @@ struct Loop {
     engine: Arc<Engine>,
     repair: Repair,
     stop: CancellationToken,
+    only_if_failing: bool,
+    /// How often the command ran, held to what the card said.
+    ran: u32,
 }
 
 impl Drop for Loop {
@@ -238,6 +287,10 @@ impl Loop {
 
     async fn run(mut self) {
         let done = self.repair_it().await;
+        // The branch holds the result, so the copy with all it built has no more use. What cannot be
+        // removed now goes when the person removes the repair.
+        if let Some(conversation) = &self.repair.conversation { let _ = self.engine.store.set_workspace(conversation, None); }
+        { let (data, project, id) = (self.engine.data.clone(), PathBuf::from(&self.repair.project), self.repair.id.clone()); let _ = apart(move || night_copy::remove(&data, &project, &id, false)).await; }
         self.repair.ended = Some(now_ms());
         let said = match done {
             Ok(()) => {
@@ -254,8 +307,15 @@ impl Loop {
         let _ = self.engine.note(&self.repair.home, &said);
     }
 
+    fn still_on(&self) -> Result<(), String> {
+        if crate::features::is_on(&self.engine.data, SWITCH) { Ok(()) } else { Err("You switched Test-first repair off.".into()) }
+    }
+
     /// Runs the approved command in the copy.
-    async fn command(&self, copy: &Path) -> Result<Ran, String> {
+    async fn command(&mut self, copy: &Path) -> Result<Ran, String> {
+        self.still_on()?;
+        self.ran += 1;
+        if self.ran > most_runs(self.repair.tries) { return Err("The command ran as often as you approved.".into()); }
         let os = std::env::consts::OS;
         let block = runcmd::Block { lang: if os == "windows" { "powershell" } else { "bash" }.into(), code: work_check::check_script(&self.repair.command, os), closed: true };
         let outcome = runcmd::run_bounded(&block, copy, &self.engine.data.join("run"), RUN, &self.stop).await.map_err(|why| if why == "stopped" { "You stopped it.".to_string() } else { why })?;
@@ -265,6 +325,7 @@ impl Loop {
     }
 
     async fn ask(&self, conversation: &str, text: &str) -> Result<(), String> {
+        self.still_on()?;
         let who = one_answer::ready(&self.engine, conversation).into_iter().next().ok_or("No AI is ready to work on it.")?;
         one_answer::ask(&self.engine, conversation, &who, text, ANSWER, &self.stop).await.map(|_| ())
     }
@@ -280,6 +341,7 @@ impl Loop {
         let before = self.command(&copy).await?;
         if before.missing { return Err(format!("`{}` could not run: its program is not installed here. {}", self.repair.command, before.output)); }
         self.step(if before.passed { "The project as it is: the command passes, so a test for the fault is needed." } else { "The project as it is: the command fails. This failure is the test." }, Some(&before));
+        if before.passed && self.only_if_failing { return Err(format!("`{}` passes on what is committed, so there is nothing to repair.", self.repair.command)); }
         // What a test run leaves behind is no work of anybody.
         { let (copy, base) = (copy.clone(), base.clone()); apart(move || night_copy::back_to(&copy, &base)).await?; }
 
@@ -294,11 +356,15 @@ impl Loop {
                 self.repair.fault, self.repair.command,
             );
             self.ask(&conversation, &question).await?;
-            let (put_back, changed) = { let (copy, red) = (copy.clone(), red.clone()); apart(move || keep_only(&copy, &red, |path| !is_test(path) && !decides_tests(path))).await? };
+            let (put_back, changed) = { let (copy, red, command) = (copy.clone(), red.clone(), self.repair.command.clone()); apart(move || {
+                let (mut back, mut stay) = keep_only(&copy, &red, |path| !is_test(path) && !decides_tests(path) && !named_in(&command, path))?;
+                back.extend(keep_inline_tests(&copy, &red, &mut stay)?);
+                Ok((back, stay))
+            }).await? };
             if !put_back.is_empty() { self.step(format!("Put back, because a repair may not change them: {}.", few(&put_back)), None); }
             if changed.is_empty() {
                 self.step(format!("Try {turn}: no file of the program was changed."), None);
-                told = "The last try changed no file of the program. Write the change into the files.\n\n".into();
+                told = "The last try left no change in a file of the program, or one that also changed its tests. Write the change into the files and leave the tests in them as they are.\n\n".into();
                 continue;
             }
             let commit = { let (copy, title) = (copy.clone(), format!("Repair: {}", self.repair.fault)); apart(move || night_copy::commit(&copy, &title)).await? };
@@ -317,12 +383,14 @@ impl Loop {
                 told = format!("The test passes now, but the change cannot be accepted: {} at {}:{}. {} Find another way.\n\n", finding.title, finding.path, finding.line, finding.why);
                 continue;
             }
+            // Without what a run or an AI left in files that Git does not know: the branch has none of it.
+            { let (copy, commit) = (copy.clone(), commit.clone()); apart(move || night_copy::only_committed(&copy, &commit)).await?; }
             let again = self.command(&copy).await?;
             { let (copy, commit) = (copy.clone(), commit.clone()); apart(move || night_copy::back_to(&copy, &commit)).await?; }
-            self.step(if again.passed { "Run once more to be sure: it passes." } else { "Run once more to be sure: it fails, so the result depends on chance." }, Some(&again));
+            self.step(if again.passed { "Run once more with nothing but the committed files: it passes." } else { "Run once more with nothing but the committed files: it fails, so the result depends on chance or on a file that Git does not keep." }, Some(&again));
             if !again.passed {
                 failure = again.output;
-                told = "The command passed once and then failed with the same files. Find what depends on time, order or chance.\n\n".into();
+                told = "The command passed once and then failed with the same files. Find what depends on time, order, chance, or a file that Git ignores.\n\n".into();
                 continue;
             }
             self.repair.files = { let (copy, base) = (copy.clone(), base.clone()); apart(move || night_copy::touched(&copy, &base)).await? };
@@ -376,7 +444,10 @@ fn keep_only(copy: &Path, from: &str, may: impl Fn(&str) -> bool) -> Result<(Vec
             crate::restore::git(copy, &["checkout", "--quiet", from, "--", path])?;
         } else {
             let _ = crate::restore::git(copy, &["rm", "--quiet", "--cached", "--ignore-unmatch", "--", path]);
-            std::fs::remove_file(copy.join(path)).map_err(|e| format!("{path} could not be put back: {e}"))?;
+            // A repository inside the copy is listed as a folder.
+            let file = copy.join(path.trim_end_matches('/'));
+            let folder = file.symlink_metadata().is_ok_and(|about| about.is_dir());
+            if folder { std::fs::remove_dir_all(&file) } else { std::fs::remove_file(&file) }.map_err(|e| format!("{path} could not be put back: {e}"))?;
         }
     }
     Ok((back, stay))
@@ -399,17 +470,22 @@ pub fn after_answer(answer: &crate::turn_hooks::Answered) -> crate::turn_hooks::
     Default::default()
 }
 
+#[derive(Clone)]
 struct Offer { project: String, command: String, evidence: String, conversation: String, ts: u64, asked: bool }
 static OFFERS: Mutex<Vec<Offer>> = Mutex::new(Vec::new());
 
-/// Asks about the offers once nobody is answering in their conversation (see `background`).
+/// Asks about the offers once nobody is answering in their conversation and the work is committed
+/// (see `background`).
 pub fn step(engine: &Arc<Engine>, first: bool) {
     if first { settle_cut_off(engine); }
-    let mut offers = OFFERS.lock().unwrap_or_else(|e| e.into_inner());
-    for offer in offers.iter_mut().filter(|offer| !offer.asked && engine.store.meta(&offer.conversation).is_ok() && !engine.busy(&offer.conversation)) {
-        offer.asked = true;
+    // Looked at outside the lock: `after_answer` takes it in the middle of a turn.
+    let open: Vec<Offer> = OFFERS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|offer| !offer.asked).cloned().collect();
+    for offer in open.iter().filter(|offer| engine.store.meta(&offer.conversation).is_ok() && !engine.busy(&offer.conversation)) {
+        // The copy has only what is committed. Until the work is, it does not have this fault.
+        if !crate::change_review::git(Path::new(&offer.project), &["status", "--porcelain"]).is_ok_and(|open| open.trim().is_empty()) { continue; }
+        for known in OFFERS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|known| known.project == offer.project && known.command == offer.command) { known.asked = true; }
         let fault = format!("the check fails: {}", offer.evidence.chars().take(300).collect::<String>().replace('`', "'"));
-        if let Err(why) = propose(engine, &offer.conversation, &fault, &offer.command, 3) { eprintln!("repair loop: {why}"); }
+        if let Err(why) = propose(engine, &offer.conversation, &fault, &offer.command, 3, true) { eprintln!("repair loop: {why}"); }
     }
 }
 
@@ -476,7 +552,7 @@ pub async fn repair_loop_view(state: tauri::State<'_, crate::AppState>, conversa
 #[tauri::command]
 pub async fn repair_loop_ask(state: tauri::State<'_, crate::AppState>, conversation: String, fault: String, command: String, tries: u32) -> Result<String, String> {
     let engine = state.engine.clone();
-    crate::ui_request::blocking(move || propose(&engine, &conversation, &fault, &command, tries)).await
+    crate::ui_request::blocking(move || propose(&engine, &conversation, &fault, &command, tries, false)).await
 }
 
 #[tauri::command]

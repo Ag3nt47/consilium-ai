@@ -10,7 +10,8 @@ files as CycloneDX 1.5. It holds no chat and no full path of your computer, and 
 File names and short lines of code with findings are in it, so choose who gets one.
 
 Packages are read from `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `poetry.lock`,
-`uv.lock`, `go.sum` and pinned lines of `requirements.txt`. Other lock files are named as missing.
+`uv.lock`, `go.sum` and pinned lines of `requirements.txt`; how many of its lines have no exact version
+is said. Other lock files are named as missing.
 Known weaknesses of packages are not looked up, because that needs a network.
 
 ## Checking one
@@ -20,7 +21,9 @@ with a key this computer makes for this alone and never puts in a pack.
 
 - In Consilium: **Check a folder…**
 - Without it: `python3 verify.py` in the folder. The signature part needs openssl 3.0 or later; when
-  that is absent the script says the signature was not checked.
+  that is absent (macOS brings LibreSSL, which cannot do it) the script says the signature was not checked
+  and ends with 2 instead of 0. Without the signature, matching files prove little: somebody could have
+  written the manifest anew.
 
 Compare the fingerprint with the one shown in the Consilium that made the pack, over another way than
 the pack itself. Anybody can sign with a key of their own.

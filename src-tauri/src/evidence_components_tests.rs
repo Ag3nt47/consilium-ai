@@ -21,7 +21,7 @@ fn each_kind_of_lock_file_gives_its_packages_and_nothing_made_up() {
     assert_eq!(found.components[0].hash, Some(("SHA-256", sum)));
     assert_eq!(found.components[2].hash, Some(("SHA-512", "07".repeat(64))));
     assert_eq!(found.read.len(), 5);
-    assert_eq!(found.problems, ["yarn.lock is of a kind that is not read here, so its packages are missing."]);
+    assert_eq!(found.problems, ["requirements.txt: 1 without an exact version, so not listed.", "yarn.lock is of a kind that is not read here, so its packages are missing."]);
 
     let bom = cyclone(&found, "mine", "abc", "3e671687-395b-41f5-a30f-a58921a69b79", "2026-01-01T00:00:00Z");
     assert_eq!((bom["bomFormat"].as_str(), bom["specVersion"].as_str(), bom["components"].as_array().unwrap().len()), (Some("CycloneDX"), Some("1.5"), 6));

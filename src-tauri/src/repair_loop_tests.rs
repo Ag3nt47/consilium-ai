@@ -19,6 +19,10 @@ fn faulty() -> Folder {
 
 /// Lets `ai(turn, copy)` change files in the copy at every answer, and runs one repair to its end.
 async fn repaired(repo: &Folder, tries: u32, ai: impl Fn(u32, &Path) + Send + Sync + 'static) -> (Bench, Repair, String) {
+    repaired_when(repo, tries, false, ai).await
+}
+
+async fn repaired_when(repo: &Folder, tries: u32, only: bool, ai: impl Fn(u32, &Path) + Send + Sync + 'static) -> (Bench, Repair, String) {
     let copies: Arc<OnceLock<PathBuf>> = Arc::default();
     let (seen, turn) = (copies.clone(), AtomicU32::new(0));
     let bench = played(r#"{"members":["claude"]}"#, move |_, _| {
@@ -31,7 +35,7 @@ async fn repaired(repo: &Folder, tries: u32, ai: impl Fn(u32, &Path) + Send + Sy
     let home = bench.engine.store.create("Home").unwrap().id;
     bench.engine.store.set_workspace(&home, Some(&repo.0.to_string_lossy())).unwrap();
     crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
-    propose(&bench.engine, &home, FAULT, COMMAND, tries).unwrap();
+    propose(&bench.engine, &home, FAULT, COMMAND, tries, only).unwrap();
     let card = bench.texts(&home).pop().unwrap();
     assert!(all(&bench.engine.data).is_empty() && card.contains(FAULT) && card.contains(COMMAND) && card.contains(&format!("at most {} times", most_runs(tries))), "{card}");
     let request = card.lines().find_map(|line| line.strip_prefix("REQUEST: ")).unwrap().to_string();
@@ -53,6 +57,7 @@ async fn a_test_fails_first_then_the_repair_passes_and_becomes_a_branch() {
     assert_eq!(runs, [true, false, true, true], "as it is, the test alone, the repair, once more");
     assert!(repair.steps[1].text.contains("Put back") && repair.steps[1].text.contains("program.txt"), "the test step may not repair anything");
     assert_eq!(repair.files, ["program.txt", "tests/expected.txt"]);
+    assert!(!bench.engine.data.join("night").read_dir().unwrap().any(|_| true), "the branch has the result, so the copy is gone");
     // The person's own files wait for the person.
     assert_eq!(std::fs::read_to_string(repo.0.join("program.txt")).unwrap(), "1");
     assert_eq!(run(&repo.0, &["show", &format!("{}:program.txt", repair.branch)]).trim(), "2");
@@ -60,7 +65,7 @@ async fn a_test_fails_first_then_the_repair_passes_and_becomes_a_branch() {
     assert_eq!(std::fs::read_to_string(repo.0.join("program.txt")).unwrap(), "2");
     assert_eq!(view(&bench.engine, None).repairs[0].state, State::Merged);
     forget(&bench.engine, &repair.id).unwrap();
-    assert!(all(&bench.engine.data).is_empty() && !bench.engine.data.join("night").read_dir().unwrap().any(|_| true));
+    assert!(all(&bench.engine.data).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -110,10 +115,12 @@ async fn only_a_plain_test_command_can_be_asked_for_and_nothing_starts_without_a
     let bench = crate::test_support::temp_engine("");
     let home = bench.engine.store.create("Home").unwrap().id;
     bench.engine.store.set_workspace(&home, Some(&repo.0.to_string_lossy())).unwrap();
-    assert!(propose(&bench.engine, &home, FAULT, COMMAND, 3).unwrap_err().contains("switched off"));
+    assert!(propose(&bench.engine, &home, FAULT, COMMAND, 3, false).unwrap_err().contains("switched off"));
     crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
-    assert!(propose(&bench.engine, &home, FAULT, COMMAND, 99).is_err() && propose(&bench.engine, &home, " ", COMMAND, 3).is_err());
-    propose(&bench.engine, &home, FAULT, COMMAND, 3).unwrap();
+    assert!(propose(&bench.engine, &home, FAULT, COMMAND, 99, false).is_err() && propose(&bench.engine, &home, " ", COMMAND, 3, false).is_err());
+    let longest = propose(&bench.engine, &home, &"x ".repeat(super::FAULT / 2), &format!("npm test {}", "y".repeat(super::COMMAND - 9)), 3, true);
+    assert!(longest.is_ok(), "the longest fault and command still fit on a card: {longest:?}");
+    propose(&bench.engine, &home, FAULT, COMMAND, 3, false).unwrap();
     let request = bench.texts(&home).pop().unwrap().lines().find_map(|line| line.strip_prefix("REQUEST: ")).unwrap().to_string();
     bench.engine.send(&home, &format!("Denied: {request}"), vec![], 1).unwrap();
     assert!(all(&bench.engine.data).is_empty() && !bench.engine.data.join("night").exists());
@@ -129,13 +136,16 @@ fn a_failed_check_is_offered_as_a_repair_once() {
     let text = format!("Done.\n{}", work_check::failed_note("npm test --silent", "expected 2, got 1"));
     let event = bench.engine.store.append(&home, "claude", "message", vec![], &text).unwrap();
     let (settings, stop, folder) = (bench.engine.config.get(), CancellationToken::new(), repo.0.to_string_lossy().into_owned());
-    for _ in 0..2 {
+    write(&repo.0, "program.txt", "not committed");
+    for round in 0..3 {
+        // The copy of a repair would not have this fault yet.
+        if round == 1 { assert!(!bench.texts(&home).iter().any(|text| text.contains("REQUEST:"))); commit(&repo.0, "Done"); }
         after_answer(&crate::turn_hooks::Answered { data: &bench.engine.data, store: &bench.engine.store, settings: &settings, conversation: &home, workspace: Some(&folder), agent: crate::agents::by_id("claude").unwrap(), local: true, reply: &text, event: &event, stop: &stop });
         step(&bench.engine, false);
     }
     let cards: Vec<String> = bench.texts(&home).into_iter().filter(|text| text.contains("REQUEST:")).collect();
     assert_eq!(cards.len(), 1);
-    assert!(cards[0].contains("npm test --silent") && cards[0].contains("expected 2, got 1"));
+    assert!(cards[0].contains("npm test --silent") && cards[0].contains("expected 2, got 1") && cards[0].contains("If the command passes there, nothing more is done"));
 }
 
 #[test]
@@ -153,4 +163,83 @@ fn files_are_sorted_into_tests_settings_and_program() {
     for test in ["tests/a.rs", "src/a.test.ts", "src/__tests__/b.js", "pkg/a_test.go", "test_x.py", "src/link_tests.rs", "app/UserTest.java", "conftest.py"] { assert!(is_test(test), "{test}"); }
     for program in ["src/a.rs", "src/latest.ts", "src/contest.py", "src/attestation.rs"] { assert!(!is_test(program) && !decides_tests(program), "{program}"); }
     for settings in ["package.json", "web/package.json", "Cargo.toml", "pytest.ini", ".github/workflows/ci.yml", ".consilium/checks.txt", "vitest.config.ts", "crates/x/build.rs"] { assert!(decides_tests(settings), "{settings}"); }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_that_rests_on_a_file_git_does_not_keep_is_not_handed_over() {
+    let repo = faulty();
+    write(&repo.0, "tests/expected.txt", "2");
+    write(&repo.0, ".gitignore", "*.local\n");
+    write(&repo.0, "run-tests.sh", "test \"$(cat program.local 2>/dev/null)\" = 2 || git diff --no-index --exit-code tests/expected.txt program.txt\n");
+    commit(&repo.0, "A script that an ignored file can please");
+    let bench = {
+        let copies: Arc<OnceLock<PathBuf>> = Arc::default();
+        let seen = copies.clone();
+        let bench = played(r#"{"members":["claude"]}"#, move |_, _| {
+            let root = std::fs::read_dir(seen.get().unwrap()).unwrap().next().unwrap().unwrap().path();
+            let copy = std::fs::read_dir(root).unwrap().flatten().map(|entry| entry.path()).find(|path| path.join(".git").is_dir()).unwrap();
+            write(&copy, "program.local", "2");
+            write(&copy, "program.txt", "still wrong");
+            write(&copy, "run-tests.sh", "exit 0\n");
+            "Done.".into()
+        });
+        copies.set(bench.engine.data.join("night")).unwrap();
+        bench
+    };
+    if cfg!(windows) { return; }
+    let home = bench.engine.store.create("Home").unwrap().id;
+    bench.engine.store.set_workspace(&home, Some(&repo.0.to_string_lossy())).unwrap();
+    crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
+    propose(&bench.engine, &home, FAULT, "sh run-tests.sh", 1, false).unwrap();
+    let request = bench.texts(&home).pop().unwrap().lines().find_map(|line| line.strip_prefix("REQUEST: ")).unwrap().to_string();
+    bench.engine.send(&home, &format!("Approved: {request}"), vec![], 1).unwrap();
+    bench.until(|events| events.iter().any(|event| event.text.contains("ended without a result"))).await;
+    let repair = all(&bench.engine.data).pop().unwrap();
+    assert!(repair.steps.iter().any(|step| step.text.contains("Put back") && step.text.contains("run-tests.sh")), "the script the command runs decides the tests: {:?}", repair.steps);
+    assert_eq!(repair.steps.iter().filter_map(|step| step.passed).collect::<Vec<_>>(), [false, true, false]);
+    assert!(repair.steps.last().unwrap().text.contains("a file that Git does not keep"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_check_that_passes_on_the_committed_work_asks_no_ai() {
+    let repo = faulty();
+    let (_bench, repair, _) = repaired_when(&repo, 2, true, |_, _| panic!("no AI has anything to do")).await;
+    assert_eq!(repair.state, State::GaveUp);
+    assert!(repair.why.unwrap().contains("nothing to repair"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_it_off_ends_a_running_repair() {
+    let repo = faulty();
+    let data: Arc<OnceLock<PathBuf>> = Arc::default();
+    let seen = data.clone();
+    let bench = played(r#"{"members":["claude"]}"#, move |_, _| { crate::features::set(seen.get().unwrap(), SWITCH, false).unwrap(); "Done.".into() });
+    data.set(bench.engine.data.clone()).unwrap();
+    let home = bench.engine.store.create("Home").unwrap().id;
+    bench.engine.store.set_workspace(&home, Some(&repo.0.to_string_lossy())).unwrap();
+    crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
+    propose(&bench.engine, &home, FAULT, COMMAND, 5, false).unwrap();
+    let request = bench.texts(&home).pop().unwrap().lines().find_map(|line| line.strip_prefix("REQUEST: ")).unwrap().to_string();
+    bench.engine.send(&home, &format!("Approved: {request}"), vec![], 1).unwrap();
+    bench.until(|events| events.iter().any(|event| event.text.contains("ended without a result"))).await;
+    let repair = all(&bench.engine.data).pop().unwrap();
+    assert_eq!((repair.state, repair.why.as_deref()), (State::Stopped, Some("You switched Test-first repair off.")));
+}
+
+#[test]
+fn tests_inside_a_source_file_and_the_script_of_the_command_stay_as_they_are() {
+    let repo = project();
+    let source = |body: &str, test: &str| format!("fn two() -> u8 {{ {body} }}\n\n#[cfg(test)]\n#[allow(clippy::all)]\nmod tests {{\n    #[test]\n    fn it() {{\n        {test}\n    }}\n}}\n");
+    write(&repo.0, "src/a.rs", &source("1", "assert_eq!(super::two(), 2);"));
+    write(&repo.0, "src/b.rs", "#[cfg(test)] mod t { fn x() {} }\n#[cfg(test)]\nmod other;\nfn f() {}\n");
+    let base = commit(&repo.0, "Begin");
+    let kept = |text: &str| { write(&repo.0, "src/a.rs", text); let mut changed = vec!["src/a.rs".to_string()]; (keep_inline_tests(&repo.0, &base, &mut changed).unwrap(), changed) };
+    assert_eq!(kept(&source("2", "assert_eq!(super::two(), 2);")), (vec![], vec!["src/a.rs".to_string()]));
+    for weak in [source("1", "assert!(true);"), source("1", "#[ignore]\n        assert_eq!(super::two(), 2);"), "fn two() -> u8 { 1 }\n".into()] {
+        assert_eq!(kept(&weak), (vec!["src/a.rs".to_string()], vec![]));
+        assert!(std::fs::read_to_string(repo.0.join("src/a.rs")).unwrap().contains("two(), 2"));
+    }
+    let _ = inline_tests(&std::fs::read_to_string(repo.0.join("src/b.rs")).unwrap());
+    assert!(named_in("sh ./scripts/run.sh --all", "scripts/run.sh") && named_in("npm run x && python tools/run_tests.py", "tools/run_tests.py") && named_in("./verify", "verify"));
+    assert!(!named_in("python app.py", "app.py") && !named_in("npm test", "src/test"));
 }

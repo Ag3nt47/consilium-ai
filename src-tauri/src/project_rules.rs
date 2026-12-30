@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// Files that usually hold secrets. The rule of this id says which.
+const PRIVATE_FILE: &str = "private-file";
 const OWN_FILE: &str = "project-rules.json";
 /// Where a project keeps rules of its own.
 pub const PROJECT_FILE: &str = ".consilium/rules.json";
@@ -106,6 +108,8 @@ pub struct File {
     /// New lines with their numbers in the new file.
     pub added: Vec<(usize, String)>,
     pub removed: Vec<String>,
+    /// The change took the file away.
+    pub gone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,6 +199,10 @@ fn ready(rule: &Rule) -> Result<Ready, String> {
     if rule.title.trim().is_empty() || rule.title.chars().count() > 120 || rule.why.chars().count() > 400 || rule.control.chars().count() > 80 {
         return Err(named("its title is missing, or a text is too long".into()));
     }
+    // These are said in the chat, so none may look like a message of its own.
+    if [&rule.title, &rule.why, &rule.control].iter().any(|text| text.chars().any(char::is_control)) {
+        return Err(named("its texts have to be on one line".into()));
+    }
     let (pattern, unless, without) = match &rule.check {
         Check::Added { pattern, unless, without } => (Some(regex(pattern).map_err(named)?), unless.as_deref().map(regex).transpose().map_err(named)?, globs(without).map_err(named)?),
         Check::Removed { pattern } => (Some(regex(pattern).map_err(named)?), None, vec![]),
@@ -234,6 +242,13 @@ fn built_in() -> &'static RuleSet {
     SET.get_or_init(|| parse(include_str!("project_rules/built_in.json")).expect("Consilium's own rules can be read"))
 }
 
+/// Whether a file of this name usually holds secrets, also when the rule for it is switched off.
+pub fn private(path: &str) -> bool {
+    static RULE: OnceLock<Option<Ready>> = OnceLock::new();
+    RULE.get_or_init(|| built_in().rules.iter().find(|rule| rule.id == PRIVATE_FILE).and_then(|rule| ready(rule).ok()))
+        .as_ref().is_some_and(|rule| Rules::any(&rule.paths, path) && !Rules::any(&rule.except, path))
+}
+
 /// The person's own part, as saved. A file that cannot be read is an error and stays as it is.
 pub fn own(data: &Path) -> Result<Own, String> {
     let path = data.join(OWN_FILE);
@@ -244,8 +259,19 @@ pub fn own(data: &Path) -> Result<Own, String> {
 
 /// Replaces the person's rules and keeps what is switched off. A damaged file is set aside first.
 pub fn replace_own(data: &Path, rules: Vec<Rule>) -> Result<(), String> {
+    let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     let mut own: Own = crate::saved::read_to_change(&data.join(OWN_FILE))?;
     own.rules = rules;
+    save_own(data, &own)
+}
+
+static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Switches one rule on or off. One change at a time, so that two quick clicks both count.
+pub fn switch(data: &Path, id: String, on: bool) -> Result<(), String> {
+    let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut own = own(data)?;
+    if on { own.off.remove(&id); } else { own.off.insert(id); }
     save_own(data, &own)
 }
 
@@ -265,6 +291,8 @@ pub fn load(data: &Path, project: &Path) -> Rules {
     origins.extend(own.rules.iter().map(|rule| (rule.clone(), Origin::Yours)));
     let file = project.join(PROJECT_FILE);
     match std::fs::symlink_metadata(&file) {
+        // Without a project there is no such file, and not the one of the folder Consilium runs in.
+        _ if project.as_os_str().is_empty() => {}
         Err(_) => {}
         Ok(meta) if !meta.is_file() || meta.len() > 500_000 => problems.push(format!("{PROJECT_FILE} was not used: it is not a plain file of a sensible size")),
         Ok(_) => match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|text| parse(&text)) {
@@ -340,7 +368,8 @@ impl Rules {
             }
             let mut hits: Vec<(&str, usize, String)> = Vec::new();
             match &ready.rule.check {
-                Check::Touched => hits.extend(about.iter().map(|file| (file.path.as_str(), 0, String::new()))),
+                // A file with secrets that was taken out is the remedy, not the fault.
+                Check::Touched => hits.extend(about.iter().filter(|file| !(file.gone && ready.rule.id == PRIVATE_FILE)).map(|file| (file.path.as_str(), 0, String::new()))),
                 Check::Size { lines, .. } => {
                     let added: usize = about.iter().map(|file| file.added.len()).sum();
                     if added >= *lines {

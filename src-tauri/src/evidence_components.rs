@@ -68,6 +68,11 @@ fn pinned(text: &str) -> Vec<Component> {
     }).filter(|component| !component.name.is_empty() && !component.version.is_empty()).collect()
 }
 
+/// The packages of a requirements.txt that have no exact version.
+fn loose(text: &str) -> usize {
+    text.lines().map(str::trim).filter(|line| line.starts_with(|c: char| c.is_ascii_alphanumeric()) && !line.contains("==")).count()
+}
+
 /// Reads the lock files among `paths` (from the top of the project, with `/`).
 pub fn read<'a>(project: &Path, paths: impl Iterator<Item = &'a str>) -> Found {
     let mut found = Found { components: vec![], read: vec![], problems: vec![] };
@@ -90,7 +95,11 @@ pub fn read<'a>(project: &Path, paths: impl Iterator<Item = &'a str>) -> Found {
             "Cargo.lock" => Ok(packages(&text, "cargo")),
             "poetry.lock" | "uv.lock" => Ok(packages(&text, "pypi")),
             "go.sum" => Ok(go(&text)),
-            "requirements.txt" => Ok(pinned(&text)),
+            "requirements.txt" => {
+                let loose = loose(&text);
+                if loose > 0 { found.problems.push(format!("{path}: {loose} without an exact version, so not listed.")); }
+                Ok(pinned(&text))
+            }
             _ => npm(&text),
         });
         match listed {

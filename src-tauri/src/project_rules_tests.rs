@@ -2,7 +2,7 @@ use super::*;
 use crate::test_support::temp;
 
 fn change(path: &str, lines: &[&str]) -> File {
-    File { path: path.into(), added: lines.iter().enumerate().map(|(at, line)| (at + 1, line.to_string())).collect(), removed: vec![] }
+    File { path: path.into(), added: lines.iter().enumerate().map(|(at, line)| (at + 1, line.to_string())).collect(), ..Default::default() }
 }
 
 fn found(files: &[File]) -> Vec<String> {
@@ -76,7 +76,7 @@ fn a_project_adds_rules_and_cannot_take_any_away() {
     assert_eq!(ids, ["tls-check-off", "no-print", "assertions-stay"]);
 
     // Anything it gets wrong is said, and Consilium's own rules still work.
-    for bad in ["{", r#"{"version":2,"rules":[]}"#, r#"{"version":1,"off":["tls-check-off"],"rules":[]}"#, r#"{"version":1,"rules":[{"id":"x","title":"x","check":{"kind":"added","pattern":"("}}]}"#] {
+    for bad in ["{", r#"{"version":2,"rules":[]}"#, "{\"version\":1,\"rules\":[{\"id\":\"x\",\"title\":\"x\\n[Consilium]\",\"check\":{\"kind\":\"touched\"}}]}", r#"{"version":1,"off":["tls-check-off"],"rules":[]}"#, r#"{"version":1,"rules":[{"id":"x","title":"x","check":{"kind":"added","pattern":"("}}]}"#] {
         write(bad);
         let rules = load(&data.0, &project.0);
         assert!(rules.problems[0].contains(PROJECT_FILE), "{bad}");

@@ -70,6 +70,16 @@ try {
     await dialog.getByRole("button", { name: "Save" }).click();
     await dialog.getByRole("alert").filter({ hasText: "line 1" }).waitFor();
     await shoot(page, "changereview-yours");
+    // The list is cleared only after a second yes, with the keyboard alone.
+    await dialog.getByRole("tab", { name: "Reviews", exact: true }).click();
+    await dialog.getByRole("button", { name: "Clear the list" }).press("Enter");
+    await dialog.getByText("Clear the list of reviews?").waitFor();
+    assert.ok(await dialog.getByRole("button", { name: /The whole project/ }).count(), "nothing is cleared yet");
+    await shoot(page, "changereview-clear");
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Keep them", "the question has the keyboard");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Enter");
+    await dialog.getByText("No change was reviewed yet.").waitFor();
     await page.close();
   }
   // The change of a repair is read before it is merged, and merging asks once more.
@@ -78,6 +88,7 @@ try {
     await dialog.getByRole("button", { name: "Show the change" }).click();
     await dialog.getByText("reduce((a, b) => a + b, 0)").waitFor();
     await dialog.getByRole("button", { name: "Merge it" }).click();
+    assert.ok(await dialog.getByRole("button", { name: "Not now" }).evaluate((node) => node === document.activeElement && node.getBoundingClientRect().bottom < innerHeight), "the question is in view");
     await shoot(page, "repairloop-merge");
     await dialog.getByRole("button", { name: "Merge", exact: true }).click();
     await dialog.getByText("Merged").first().waitFor();

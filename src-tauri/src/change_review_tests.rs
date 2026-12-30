@@ -157,3 +157,74 @@ fn what_could_not_be_read_is_said() {
     let review = review_open(&bench.engine.data, &repo.0).unwrap();
     assert!(review.problems.iter().any(|p| p.contains("huge.txt")) && review.problems.iter().any(|p| p.contains("rules.json")), "{:?}", review.problems);
 }
+
+#[test]
+fn work_that_was_reported_open_is_not_reported_again_when_it_is_committed() {
+    let repo = project();
+    let (bench, conversation) = bench_on(&repo.0);
+    step(&bench.engine, true);
+    write(&repo.0, "new.py", BAD);
+    for _ in 0..2 { step(&bench.engine, false); }
+    assert_eq!(bench.texts(&conversation).len(), 1);
+    commit(&repo.0, "Fetch the page");
+    for _ in 0..2 { step(&bench.engine, false); }
+    assert_eq!(bench.texts(&conversation).len(), 1);
+    let kept = reviews(&bench.engine.data);
+    assert_eq!((kept.len(), kept[0].what, kept[0].findings.len()), (1, What::Commit, 1), "the review of the commit still has it");
+}
+
+#[test]
+fn many_commits_at_once_say_which_were_not_read_and_a_merge_is_read_as_what_it_brought() {
+    let repo = project();
+    let (bench, _) = bench_on(&repo.0);
+    step(&bench.engine, true);
+    for at in 0..COMMITS + 2 { write(&repo.0, "a.txt", &format!("{at}\n")); commit(&repo.0, &format!("Number {at}")); }
+    step(&bench.engine, false);
+    let kept = reviews(&bench.engine.data);
+    assert_eq!((kept.len(), kept[0].title.as_str()), (COMMITS, "Number 2"));
+    assert!(kept[0].problems[0].contains("The 2 before this one were not reviewed") && kept[1].problems.is_empty(), "{:?}", kept[0].problems);
+
+    run(&repo.0, &["checkout", "--quiet", "-b", "side"]);
+    write(&repo.0, "side.py", BAD);
+    commit(&repo.0, "Side");
+    run(&repo.0, &["checkout", "--quiet", "main"]);
+    write(&repo.0, "b.txt", "b\n");
+    commit(&repo.0, "Main");
+    run(&repo.0, &["merge", "--quiet", "--no-ff", "-m", "Merge", "side"]);
+    let merge = review_commit(&bench.engine.data, &repo.0, &head(&repo.0).unwrap());
+    assert_eq!((merge.files, merge.findings.len()), (1, 1));
+    assert!(patch(&merge).unwrap().contains("verify=False"));
+}
+
+#[test]
+fn a_file_with_secrets_is_left_out_of_what_others_read_and_taking_it_out_is_no_fault() {
+    let repo = project();
+    write(&repo.0, "config/.env", "PLAIN=abc-not-a-known-kind\n");
+    write(&repo.0, "a.py", "x = 1\n");
+    let bad = commit(&repo.0, "Add");
+    let data = temp("review-data");
+    let review = review_commit(&data.0, &repo.0, &bad);
+    assert_eq!(review.findings[0].rule, "private-file");
+    let shown = patch(&review).unwrap();
+    assert!(shown.contains("+x = 1") && shown.contains("1 changed files") && !shown.contains("abc-not") && !shown.contains(".env"), "{shown}");
+    write(&repo.0, "key.pem", "abc-not-tracked\n");
+    write(&repo.0, "config/.env", "PLAIN=abc-not-changed\n");
+    write(&repo.0, "new.py", "y = 2\n");
+    let shown = patch(&review_open(&data.0, &repo.0).unwrap()).unwrap();
+    assert!(shown.contains("+y = 2") && !shown.contains("abc-not"), "{shown}");
+    std::fs::remove_file(repo.0.join("key.pem")).unwrap();
+    std::fs::remove_file(repo.0.join("config/.env")).unwrap();
+    let mended = commit(&repo.0, "Take it out");
+    assert!(review_commit(&data.0, &repo.0, &mended).findings.is_empty());
+    assert!(patch(&review).unwrap().contains("+x = 1"));
+}
+
+#[test]
+fn the_limit_of_a_day_outlasts_the_list() {
+    let data = temp("review-data");
+    assert!(may_ask(&data.0, 2) && may_ask(&data.0, 2) && !may_ask(&data.0, 2));
+    edit(&data.0, |all| all.reviews.clear()).unwrap();
+    assert!(!may_ask(&data.0, 2));
+    edit(&data.0, |all| for at in &mut all.asked { *at -= 25 * 60 * 60 * 1000; }).unwrap();
+    assert!(may_ask(&data.0, 2));
+}
