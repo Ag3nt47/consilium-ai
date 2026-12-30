@@ -31,12 +31,13 @@ pub(crate) fn configure(allow: Option<bool>) -> Result<RuleState, String> {
         .flat_map(u16::to_le_bytes)
         .collect();
     let path_data = STANDARD.encode(path_bytes);
-    let id = Sha256::digest(exe.to_string_lossy().to_lowercase());
+    let digest = Sha256::digest(exe.to_string_lossy().to_lowercase());
+    let id = crate::watchdog::hex_encode(&digest);
     let script = |action| {
         format!(
         "$action = '{action}'\n\
          $program = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{path_data}'))\n\
-         $rulePrefix = 'Consilium-PeerLink-{id:x}'\n\
+         $rulePrefix = 'Consilium-PeerLink-{id}'\n\
          $linkPort = {}\n{}",
         crate::link::PORT,
         include_str!("link_firewall.ps1"),
