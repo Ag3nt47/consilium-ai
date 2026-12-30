@@ -287,7 +287,7 @@ pub struct Engine {
     pub journal: Arc<Journal>,
     pub memory: Arc<Memory>,
     /// Seeded once when the engine opens; answers only refresh the index they actually need.
-    skill_library: PathBuf,
+    pub(crate) skill_library: PathBuf,
     pub bench: Arc<Bench>,
     pub(crate) usage_refresh: tokio::sync::Mutex<Option<crate::usage::Snapshot>>,
     pub ui: Arc<dyn Ui>,

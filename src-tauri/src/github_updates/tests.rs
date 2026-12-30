@@ -142,7 +142,8 @@ async fn startup_waits_for_inventory_and_honours_pause_after_contention() {
     let data = &data.0;
     let guard = BUSY.lock().await;
     let profile = inventory::lock(data).unwrap();
-    let request = schedule(data, false);
+    let library = data.join("skills");
+    let request = schedule(data, &library, false);
     tokio::pin!(request);
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut request)

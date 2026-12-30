@@ -114,6 +114,7 @@ async fn newer_files_on_hold_do_not_starve_an_eligible_stable_release() {
     assert_eq!(entry.row.installed, "2.0.0");
     let settings = Settings::load(data).unwrap();
     let saved = &settings.links["project:test"];
+    assert_eq!(entry.row.location, saved.location);
     assert_eq!(fs::read_to_string(&saved.location).unwrap(), "safe");
     assert_eq!(saved.revision, format!("sha256:{}", hash("safe")));
 }
@@ -427,7 +428,7 @@ async fn prompt_uses_only_approved_skill_text_and_can_restore_it() {
         })
     };
     let entry = || {
-        let item = content::installed(data).unwrap().pop().unwrap();
+        let item = content::skills(data, &data.join("skills")).pop().unwrap();
         let mut link = source("SKILL.md");
         link.signer.clone_from(&item.identity);
         Entry::new(
@@ -487,6 +488,6 @@ async fn prompt_uses_only_approved_skill_text_and_can_restore_it() {
     .await
     .unwrap();
     assert!(prompt().contains("New instructions."));
-    content::restore(data, &content::installed(data).unwrap()[0], 1).unwrap();
+    content::restore(data, &content::skills(data, &data.join("skills"))[0], 1).unwrap();
     assert!(prompt().contains("Original instructions."));
 }

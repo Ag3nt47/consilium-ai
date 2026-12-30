@@ -171,20 +171,12 @@ impl Check<'_> {
                 return Err("The managed file is missing or changed. No verified replacement is ready. Local edits were left alone.".into());
             }
             if row.wait_until > 0 {
-                let path = if intact {
-                    format!(" Current managed file at {}", source.location)
-                } else {
-                    String::new()
-                };
                 row.note(
                     "waiting",
-                    format!("Checksum only. Waiting 72 hours before accepting this file.{path}"),
+                    "Checksum only. Waiting 72 hours before accepting this file.",
                 );
             } else if row.kind == "project" {
-                row.note(
-                    "current",
-                    format!("Current managed file at {}", source.location),
-                );
+                row.note("current", "The managed download is up to date.");
             } else {
                 row.note("current", "No newer stable release.");
             }

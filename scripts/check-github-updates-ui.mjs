@@ -51,6 +51,11 @@ try {
         before: "Old instructions", after: "New instructions", previous: 1 },
       { ...common, kind: "tool", id: "tool:example", name: "Unsigned", token: "file-one" },
       { ...common, kind: "tool", id: "tool:archive", name: "Archive", token: "archive-one", reveal_only: true },
+      { kind: "module", id: "status:modules", name: "Installed modules", state: "error",
+        message: "Module updates stopped. Cannot read publisher list." },
+      { ...common, kind: "module", id: "module:notes", name: "Notes", state: "unlinked", repo: "" },
+      { ...common, kind: "project", id: "project:guide", name: "Guide", path: "guide.zip",
+        state: "error", message: "Offline", location: "github-updates/example/guide.zip" },
       { ...common, kind: "project", id: "project:demo", name: "Delayed", state: "waiting",
         wait_version: "v2.0.0", wait_until: 1900000000, replaced: true },
     ] };
@@ -61,6 +66,11 @@ try {
   const click = (item, name) => row(item).getByRole("button", { name, exact: true }).click();
   await row("Delayed").getByText(/72-hour wait restarted/).waitFor();
   assert.equal(await row("Delayed").getByRole("button").count(), 0);
+  await row("Installed modules").getByText(/Module updates stopped/).waitFor();
+  assert.equal(await row("Installed modules").getByRole("button").count(), 0);
+  await row("Notes").getByRole("button", { name: "Link GitHub source" }).waitFor();
+  await row("Guide").getByText("github-updates/example/guide.zip").waitFor();
+  await row("Guide").getByRole("button", { name: "Unlink" }).waitFor();
   await click("Test skill", "Review update");
   await row("Test skill").locator("td.sbs-gone").filter({ hasText: "Old instructions" }).waitFor();
   await row("Test skill").locator("td.sbs-come").filter({ hasText: "New instructions" }).waitFor();
@@ -79,7 +89,7 @@ try {
     { id: "tool:archive", action: "approve", token: "archive-one", previous: 0 },
   ]);
   assert.deepEqual(errors, []);
-  console.log("GitHub updates panel passed review, restore, skip, archive and hold checks.");
+  console.log("GitHub updates panel passed review, restore, skip, archive, hold, module error and saved location checks.");
 } finally {
   await browser?.close();
   await server.close();
