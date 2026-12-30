@@ -1278,6 +1278,8 @@ const appApi = {
     invoke<void>("project_workspace_release_html_draft", { previewToken, draftId }),
   projectWorkspaceShare: (id: string, path: string, expectedWorkspace: string) =>
     invoke<number>("project_workspace_share", { id, path, expectedWorkspace }),
+  projectWorkspaceShareSite: (id: string, address: string) =>
+    invoke<void>("project_workspace_share_site", { id, address }),
   projectWorkspaceModuleGuard: (name: string) =>
     invoke<{ supported: boolean; ready: boolean }>("project_workspace_module_guard", { name }),
   projectWorkspaceModuleSource: (name: string, document: string) =>
