@@ -35,6 +35,8 @@ export interface CatalogTool {
   installed: string | null;
   detectable: boolean;
   install_command: string | null;
+  /** Left out of "Install all": installed only from its own button. */
+  approved_singly?: boolean;
 }
 
 /** Optional files accepted by one installed module action. */
