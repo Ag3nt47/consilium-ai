@@ -40,7 +40,7 @@ fn the_cages_close_what_they_say_they_close() {
     assert!(!line.contains("/keys"));
 
     let line = words(&cages::micro_vm(Path::new("virtme-run"), Path::new("bwrap"), &cage, &inner(), false, "6.1", &[("HOME", "/h".into())]));
-    assert!(line.starts_with("bwrap ") && line.contains("--dev-bind /dev/kvm") && line.contains(&format!("--rwdir={at}/app")) && line.contains("export HOME='/h'; "), "{line}");
+    assert!(line.starts_with("bwrap ") && line.contains("--dev-bind /dev/kvm") && line.contains(&format!("--rwdir={at}/app")) && line.contains("export HOME='/h'; ") && line.contains(&format!("--rodir={}", cage.script.as_ref().unwrap().parent().unwrap().display())), "{line}");
     assert!(!line.contains("--net user") && !line.contains("--share-net"));
 }
 
@@ -184,7 +184,12 @@ async fn every_wall_of_this_computer() {
             if way == Way::Copy { continue; }
             note(&bench.engine.data, &settings, rung, &Ok(way));
             for other in DOWN.into_iter().filter(|other| *other > rung) { note(&bench.engine.data, &settings, other, &Err("not this time".into())); }
-            println!("{}", run(&bench.engine, "uname -r; id -u; echo x > by-box; ls ~/.ssh ~/.claude 2>&1 | head -2; exit 4", &project).await.unwrap().output);
+            // The bench keeps its data under the temporary folder, where a cage has one of its own.
+            let _ = std::fs::remove_file(project.join("by-box"));
+            let done = run(&bench.engine, "uname -r; echo x > by-box; echo x > ../escaped; exit 4", &project).await.unwrap();
+            println!("{}", done.output);
+            assert_eq!(done.code, Some(4), "{rung:?}");
+            assert!(project.join("by-box").is_file() && !home.join("escaped").exists(), "{rung:?}");
         }
     }
     std::fs::remove_dir_all(&home).unwrap();

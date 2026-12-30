@@ -145,6 +145,8 @@ pub fn micro_vm(virtme: &Path, bwrap: &Path, cage: &Cage, inner: &Line, emulate:
     if emulate { args.push(os("--disable-kvm")); }
     if cage.network { args.extend(["--net", "user"].map(os)); }
     for folder in &cage.write { args.push(format!("--rwdir={}", folder.display()).into()); }
+    // The machine puts an empty /tmp over this computer's, and the script may lie in there.
+    if let Some(folder) = cage.script.as_deref().and_then(Path::parent) { args.push(format!("--rodir={}", folder.display()).into()); }
     args.extend([os("--script-sh"), script.into()]);
     // The machine program needs its own temporary folder and the virtualisation device. The
     // network rule is the machine's: without `--net` it has no network card at all.
