@@ -27,7 +27,7 @@ fn publisher(name: &str) -> Option<(&'static str, &'static str)> {
         "Ghidra" => ("ghidra", "NationalSecurityAgency/ghidra"),
         "JADX" => ("jadx", "skylot/jadx"),
         "Strata Local AI" => ("strata", "Niko1221/Strata"),
-        "Sunshine" => ("sunshine", "LizardByte/Sunshine"),
+        "Sunshine" => ("sunshine", "SunshineStream/Sunshine"),
         "Virtual Display Driver" => ("virtual-display", "VirtualDrivers/Virtual-Display-Driver"),
         _ => return None,
     })

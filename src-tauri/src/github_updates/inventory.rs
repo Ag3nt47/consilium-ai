@@ -141,7 +141,8 @@ pub(super) fn catalogue_pin(id: &str) -> Result<(u64, u64), String> {
         "ghidra" => (173228436, 11298292),
         "jadx" => (8859474, 118523),
         "strata" => (1385946301, 86886444),
-        "sunshine" => (438803890, 84790584),
+        // LizardByte transferred this repository to SunshineStream in November 2026.
+        "sunshine" => (438803890, 96252163),
         "virtual-display" => (704889202, 190232074),
         _ => return Err("No trusted publisher for this catalogue item.".into()),
     })

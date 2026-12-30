@@ -14,6 +14,31 @@ fn tool(name: &str, installed: &str) -> Tool {
 }
 
 #[test]
+fn sunshine_uses_the_transferred_repository_in_tools_and_updates() {
+    let (id, repo) = publisher("Sunshine").unwrap();
+    assert_eq!(repo, "SunshineStream/Sunshine");
+    assert_eq!(
+        crate::github_updates::inventory::catalogue_pin(id).unwrap(),
+        (438803890, 96252163)
+    );
+    let entry = crate::toolbox::catalog()
+        .into_iter()
+        .find(|entry| entry.name == "Sunshine")
+        .unwrap();
+    assert_eq!(entry.source, format!("https://github.com/{repo}"));
+    let capabilities: serde_json::Value =
+        serde_json::from_str(include_str!("../../../capabilities/default.json")).unwrap();
+    let opener = capabilities["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["identifier"] == "opener:allow-open-url")
+        .unwrap();
+    let allowed = opener["allow"].as_array().unwrap();
+    assert!(allowed.iter().any(|rule| rule["url"] == entry.source));
+}
+
+#[test]
 fn publisher_tags_compare_numerically_and_reject_other_channels() {
     for (id, tag, installed) in [
         ("ghidra", "Ghidra_12.2_build", "12.2.0"),

@@ -76,7 +76,7 @@ task needs native analysis",
     CatalogTool {
         name: "Sunshine",
         detect: "special:sunshine",
-        source: "https://github.com/LizardByte/Sunshine",
+        source: "https://github.com/SunshineStream/Sunshine",
         about: "streams this computer's desktop over the network to Moonlight on a TV, tablet or other screen, so it can be used as an extra monitor without a cable (Settings → Tools → Network displays); pair each screen with the PIN on its local page https://localhost:47990",
     },
     CatalogTool {
