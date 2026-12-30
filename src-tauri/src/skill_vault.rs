@@ -49,6 +49,10 @@ pub struct Version {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Skill {
     pub id: String,
+    /// Stable across edits and restores. Reusing a deleted name creates a new instance.
+    /// Older vaults keep the empty identity until that skill is removed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) instance: String,
     pub title: String,
     pub summary: String,
     pub keywords: Vec<String>,
@@ -236,7 +240,10 @@ fn save_matching(data: &Path, draft: Draft, origin: &str, replaces: Option<u64>)
             if all.len() >= MAX_SKILLS {
                 return Err(format!("The vault holds {MAX_SKILLS} skills, which is as many as it takes. Remove one first."));
             }
-            all.push(Skill { id: draft.id.clone(), origin: origin.into(), ..Skill::default() });
+            all.push(Skill {
+                id: draft.id.clone(), instance: uuid::Uuid::new_v4().to_string(),
+                origin: origin.into(), ..Skill::default()
+            });
         }
         let skill = all.iter_mut().find(|skill| skill.id == draft.id).ok_or("The skill could not be saved.")?;
         if text_of(data, skill).as_deref() != Ok(draft.text.as_str()) {
@@ -287,7 +294,7 @@ pub(crate) enum Revision<'a> {
 }
 
 /// Compare under the same lock used by edits, retirement, removal and the vault's version picker.
-pub(crate) fn revise(data: &Path, id: &str, version: &str, text: &str, revision: Revision<'_>) -> Result<(), String> {
+pub(crate) fn revise(data: &Path, id: &str, instance: &str, version: &str, text: &str, revision: Revision<'_>) -> Result<(), String> {
     if !valid_id(id) {
         return Err("Invalid skill name.".into());
     }
@@ -295,7 +302,7 @@ pub(crate) fn revise(data: &Path, id: &str, version: &str, text: &str, revision:
         if !crate::features::is_on(data, SWITCH) {
             return Err("The skill vault is switched off.".into());
         }
-        if skill.retired || skill.version.to_string() != version || text_of(data, skill)? != text {
+        if skill.retired || skill.instance != instance || skill.version.to_string() != version || text_of(data, skill)? != text {
             return Err("The skill changed since review. Check again.".into());
         }
         match revision {

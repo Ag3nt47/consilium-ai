@@ -291,7 +291,7 @@ pub(super) fn scan(data: &Path, settings: &Settings) -> Result<Vec<Entry>, Strin
         entries.push(Entry::new(row, Local::Tool(tool), Some(link)));
     }
     for item in content::installed(data)? {
-        let id = format!("{}:{}", item.kind, item.id);
+        let id = item.update_id();
         let link = settings.links.get(&id).cloned();
         let row = Row {
             id,
@@ -327,6 +327,20 @@ pub(super) async fn inventory(data: &Path, settings: &Settings) -> Result<Vec<En
     tokio::task::spawn_blocking(move || scan(&dir, &sources))
         .await
         .map_err(|e| e.to_string())?
+}
+
+fn forget_previous_instances(settings: &mut Settings, id: &str) {
+    let Some((base, _)) = id.rsplit_once(':') else {
+        return;
+    };
+    if !base.starts_with("skill:") {
+        return;
+    }
+    // Re-linking a reused name must not accumulate unreachable source slots.
+    let prefix = format!("{base}:");
+    let obsolete = |key: &str| key == base || (key != id && key.starts_with(&prefix));
+    settings.links.retain(|key, _| !obsolete(key));
+    settings.skipped.retain(|key, _| !obsolete(key));
 }
 
 pub(super) async fn link(
@@ -365,6 +379,7 @@ pub(super) async fn link(
     } else {
         validate_path(&kind, &path)?;
         let pin = remote::Github::new()?.identify(&repo, None).await?;
+        forget_previous_instances(settings, &id);
         if settings.links.len() >= 256 && !settings.links.contains_key(&id) {
             return Err("Too many update sources.".into());
         }
@@ -382,4 +397,26 @@ pub(super) async fn link(
     settings.skipped.remove(&id);
     settings.handled.remove(&id);
     settings.save(data)
+}
+
+#[test]
+fn relinking_reclaims_only_the_reused_vault_name() {
+    let mut settings = Settings::default();
+    for key in [
+        "skill:job",
+        "skill:job:old",
+        "skill:job:new",
+        "skill:jobs:old",
+        "module:job",
+    ] {
+        settings.links.insert(key.into(), Link::default());
+        settings.skipped.insert(key.into(), "skip".into());
+    }
+    forget_previous_instances(&mut settings, "skill:job:new");
+    for key in ["skill:job", "skill:job:old"] {
+        assert!(!settings.links.contains_key(key) && !settings.skipped.contains_key(key));
+    }
+    for key in ["skill:job:new", "skill:jobs:old", "module:job"] {
+        assert!(settings.links.contains_key(key) && settings.skipped.contains_key(key));
+    }
 }

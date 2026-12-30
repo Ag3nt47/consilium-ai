@@ -15,6 +15,18 @@ pub(super) struct Item {
     pub previous: Option<(u32, String)>,
 }
 
+impl Item {
+    pub(super) fn update_id(&self) -> String {
+        // The row ID also binds link forms, skip choices and restore approvals.
+        // Modules, runbooks and vault entries predating instance IDs keep their keys.
+        if self.kind == "skill" && !self.identity.is_empty() {
+            format!("skill:{}:{}", self.id, self.identity)
+        } else {
+            format!("{}:{}", self.kind, self.id)
+        }
+    }
+}
+
 pub(super) fn installed(data: &Path) -> Result<Vec<Item>, String> {
     let mut items: Vec<_> = module_packages::signed_modules(&data.join("modules"))?
         .into_iter()
@@ -43,7 +55,7 @@ pub(super) fn installed(data: &Path) -> Result<Vec<Item>, String> {
                 id: skill.id,
                 name: skill.title,
                 version: skill.version.to_string(),
-                identity: String::new(),
+                identity: skill.instance,
                 text: Some(text),
             });
         }
@@ -84,7 +96,14 @@ fn revise(data: &Path, item: &Item, revision: skill_vault::Revision<'_>) -> Resu
     if item.id.starts_with(runbooks::PREFIX) && !skill_vault::valid_id(&item.id) {
         return runbooks::revise(data, item, current, revision);
     }
-    skill_vault::revise(data, &item.id, &item.version, current, revision)
+    skill_vault::revise(
+        data,
+        &item.id,
+        &item.identity,
+        &item.version,
+        current,
+        revision,
+    )
 }
 
 pub(super) fn apply_skill(data: &Path, item: &Item, text: &str) -> Result<(), String> {
@@ -122,6 +141,30 @@ mod tests {
 
     fn current(data: &Path) -> Item {
         installed(data).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn only_the_linked_vault_instance_can_find_its_source() {
+        use super::super::inventory::{Link, Settings};
+        let original = temp("linked-skill");
+        let replacement = temp("replacement-skill");
+        for data in [&original.0, &replacement.0] {
+            seed(data);
+            features::set(data, skill_vault::SWITCH, true).unwrap();
+        }
+        let item = current(&original.0);
+        let mut settings = Settings::default();
+        settings.links.insert(item.update_id(), Link::default());
+        apply_skill(&original.0, &item, "New instructions.\n").unwrap();
+        assert!(settings
+            .links
+            .contains_key(&current(&original.0).update_id()));
+        let mut other = current(&replacement.0);
+        assert_eq!(other.id, item.id);
+        assert_eq!(other.text, item.text);
+        assert!(!settings.links.contains_key(&other.update_id()));
+        other.identity.clear();
+        assert_eq!(other.update_id(), "skill:run-tests");
     }
 
     #[test]

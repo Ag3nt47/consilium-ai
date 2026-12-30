@@ -54,9 +54,33 @@ fn an_intervening_edit_invalidates_the_card_and_the_review() {
     let reviewed = text_of(data, &first).unwrap();
     let edited = save(data, draft("run-tests", "Local edit."), "written").unwrap();
     assert!(save_matching(data, draft("run-tests", "Proposal."), "proposed", Some(1)).is_err());
-    assert!(revise(data, "run-tests", "1", &reviewed, Revision::Approved("Reviewed update.\n")).is_err());
+    assert!(revise(data, "run-tests", &first.instance, "1", &reviewed, Revision::Approved("Reviewed update.\n")).is_err());
     assert_eq!(list(data), vec![edited]);
     assert_eq!(text_of(data, &list(data)[0]).unwrap(), "Local edit.\n");
+}
+
+#[test]
+fn identical_recreation_cannot_authorize_an_old_update_or_restore() {
+    let data = temp("vault-same-text");
+    let data = &data.0;
+    crate::features::set(data, SWITCH, true).unwrap();
+    let id = "run-tests";
+    let create = || {
+        let first = save(data, draft(id, "Original."), "written").unwrap();
+        let current = save(data, draft(id, "Active."), "written").unwrap();
+        assert!(!first.instance.is_empty());
+        assert_eq!(first.instance, current.instance);
+        current
+    };
+    let old = create();
+    remove(data, id).unwrap();
+    let new = create();
+    assert_ne!(old.instance, new.instance);
+    let digest = &old.previous().unwrap().sha256;
+    assert!(revise(data, id, &old.instance, "2", "Active.\n", Revision::Restore(1, digest)).is_err());
+    assert!(revise(data, id, &old.instance, "2", "Active.\n", Revision::Approved("Update.\n")).is_err());
+    assert_eq!(list(data), vec![new.clone()]);
+    revise(data, id, &new.instance, "2", "Active.\n", Revision::Restore(1, digest)).unwrap();
 }
 
 #[test]
@@ -73,9 +97,9 @@ fn restore_rechecks_the_previous_digest_after_a_skill_is_recreated() {
     save(data, draft(id, "Replacement."), "written").unwrap();
     let recreated = save(data, draft(id, "Active."), "written").unwrap();
     assert_eq!(recreated.version, reviewed.version);
-    assert!(revise(data, id, "2", &current, Revision::Restore(1, old_digest)).is_err());
+    assert!(revise(data, id, &recreated.instance, "2", &current, Revision::Restore(1, old_digest)).is_err());
     assert_eq!(list(data), vec![recreated.clone()]);
-    revise(data, id, "2", &current, Revision::Restore(1, &recreated.previous().unwrap().sha256)).unwrap();
+    revise(data, id, &recreated.instance, "2", &current, Revision::Restore(1, &recreated.previous().unwrap().sha256)).unwrap();
     assert_eq!(text_of(data, &list(data)[0]).unwrap(), "Replacement.\n");
 }
 

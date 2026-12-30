@@ -428,15 +428,17 @@ async fn prompt_uses_only_approved_skill_text_and_can_restore_it() {
     };
     let entry = || {
         let item = content::installed(data).unwrap().pop().unwrap();
+        let mut link = source("SKILL.md");
+        link.signer.clone_from(&item.identity);
         Entry::new(
             Row {
-                id: "skill:run-tests".into(),
+                id: item.update_id(),
                 kind: "skill".into(),
                 installed: item.version.clone(),
                 ..Default::default()
             },
             Local::Content(item),
-            Some(source("SKILL.md")),
+            Some(link),
         )
     };
     let mut settings = Settings::default();
