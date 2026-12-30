@@ -1242,16 +1242,17 @@ fn gltf_revision(root: &Path, file: &Path, bytes: &[u8]) -> String {
         .collect()
 }
 
-fn bounded_read(mut file: File, limit: u64) -> Result<Vec<u8>, String> {
+// An oversized file is a conflict during a save recheck and an error during a preview.
+fn read_within_limit(file: File, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Couldn't read the project file: {error}"))?;
-    if bytes.len() as u64 > limit {
-        return Err("The project file is too large for the workspace preview.".into());
-    }
-    Ok(bytes)
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+fn bounded_read(file: File, limit: u64) -> Result<Vec<u8>, String> {
+    read_within_limit(file, limit)
+        .map_err(|error| format!("Couldn't read the project file: {error}"))?
+        .ok_or_else(|| "The project file is too large for the workspace preview.".to_string())
 }
 
 fn preview_from_bytes(
@@ -1517,10 +1518,13 @@ fn replace_if_revision_with(
     for attempt in 0..5u64 {
         // A Windows sharing violation can make replacement retryable. Recheck immediately before
         // every attempt so an edit made during that wait becomes a conflict instead of being lost.
-        let still_current = std::fs::read(file)
-            .map(|current| revision(&current) == expected)
-            .map_err(|error| format!("Couldn't recheck the project file before saving: {error}"))?;
-        if !still_current {
+        let current = File::open(file)
+            .and_then(|handle| read_within_limit(handle, TEXT_LIMIT))
+            .map_err(|error| {
+                let _ = std::fs::remove_file(temporary);
+                format!("Couldn't recheck the project file before saving: {error}")
+            })?;
+        if !current.is_some_and(|bytes| revision(&bytes) == expected) {
             let _ = std::fs::remove_file(temporary);
             return Ok(false);
         }
@@ -2868,6 +2872,46 @@ mod tests {
         for root in [first, second, profile] {
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn save_rechecks_respect_the_editor_limit_and_clean_up_on_read_errors() {
+        let root = fixture();
+        let file = root.join("site/index.html");
+        let temporary = root.join("staged.tmp");
+        let mut html = vec![b'x'; TEXT_LIMIT as usize];
+        std::fs::write(&file, &html).unwrap();
+        std::fs::write(&temporary, "draft").unwrap();
+        let expected = revision(&html);
+        let mut attempts = 0;
+        let saved = replace_if_revision_with(&temporary, &file, &expected, |_, _| {
+            attempts += 1;
+            html.push(b'y');
+            std::fs::write(&file, &html).unwrap();
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap();
+        assert!(!saved);
+        assert_eq!(attempts, 1);
+        assert!(!temporary.exists());
+        assert_eq!(std::fs::read(&file).unwrap(), html);
+
+        // Even a matching hash cannot authorize replacement above the editor limit.
+        std::fs::write(&temporary, "draft").unwrap();
+        assert!(!replace_if_revision_with(&temporary, &file, &revision(&html), |_, _| {
+            panic!("oversized HTML must remain preview-only")
+        })
+        .unwrap());
+        assert!(!temporary.exists());
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&temporary, "draft").unwrap();
+        assert!(replace_if_revision_with(&temporary, &file, &expected, |_, _| {
+            panic!("a missing file must not be replaced")
+        })
+        .is_err());
+        assert!(!temporary.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
