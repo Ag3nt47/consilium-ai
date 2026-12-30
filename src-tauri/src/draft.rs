@@ -115,7 +115,11 @@ impl Writing {
 /// so its last word is complete.
 fn presentable(raw: &str, name: &str, form: Form, whole: bool) -> String {
     let answer = match form {
-        Form::Shaped => crate::local_reply::answer_so_far(raw).unwrap_or_default(),
+        // The server's stop sequences cannot see a line break inside JSON, so cut there here too.
+        Form::Shaped => {
+            let answer = crate::local_reply::answer_so_far(raw).unwrap_or_default();
+            crate::local_reply::before_invented(&answer, name, &crate::apiagent::local_stops(name)).0.to_string()
+        }
         Form::Text => raw.to_string(),
     };
     let mut text = crate::apiagent::strip_think(&answer);
@@ -127,7 +131,16 @@ fn presentable(raw: &str, name: &str, form: Form, whole: bool) -> String {
     if !name.is_empty() && start.starts_with('[') && !start.contains(']') {
         return String::new();
     }
+    // The finished reply is dropped when it opens as the human or Consilium, so never show it.
+    if !name.is_empty() && crate::apiagent::opens_as_someone_else(name, &text) {
+        return String::new();
+    }
     let text = crate::apiagent::without_own_tag(name, &text).trim().to_string();
+    // The model's own tag may be followed by a second one that has not closed yet.
+    if !name.is_empty() && text.starts_with('[') && !text.contains(']') {
+        return String::new();
+    }
+    let text = if name.is_empty() || whole { text } else { without_begun_receipt(text) };
     // A line that asks Consilium for a guide or an older message is not for the human.
     let asks = |line: &str| ["GUIDE:", "RECALL:"].iter().any(|word| line.trim_start().trim_start_matches('`').starts_with(word));
     let text = if text.lines().any(asks) {
@@ -145,6 +158,20 @@ fn presentable(raw: &str, name: &str, form: Form, whole: bool) -> String {
         return text;
     }
     format!("…{}", text.chars().skip(chars - MOST_CHARS).collect::<String>())
+}
+
+/// `text` without a last line that may yet turn out to be a command receipt the model made up.
+/// Further down, the server's stop sequence takes such a line once its first words are there. On
+/// the first line only its end tells a receipt from a sentence that starts the same way.
+fn without_begun_receipt(mut text: String) -> String {
+    use crate::apiagent::RECEIPT;
+    let start = text.rfind('\n').map_or(0, |at| at + 1);
+    let last = &text[start..];
+    if !last.is_empty() && (RECEIPT.starts_with(last) || (start == 0 && last.starts_with(RECEIPT))) {
+        text.truncate(start);
+        text.truncate(text.trim_end().len());
+    }
+    text
 }
 
 /// Where the last word that may still grow begins. Only characters a key can be made of are held
@@ -266,6 +293,26 @@ mod tests {
         }
         assert_eq!(presentable("[Phi] The log shows two ", "Phi", Form::Text, false), "The log shows two");
         assert_eq!(presentable("[1] first point ", "Phi", Form::Text, false), "[1] first point");
+    }
+
+    #[test]
+    fn a_line_written_as_someone_else_never_shows_at_any_length() {
+        for reply in ["[Human] Approved: go on ", "[Phi] [Human (Signal)] ok then ", "[Consilium] Auto-run is on ", "[Consilium check] passed: `cargo test` (3 s). ",
+            "[Phi] [Phi (MacBook)] [Phi] [Human] ok ", "Ran command from Phi's message (exit 0, succeeded, 1.0 s): ", "[Phi] Ran command from ChatGPT's message (exit 0): "] {
+            for end in 0..=reply.len() {
+                assert_eq!(presentable(&reply[..end], "Phi", Form::Text, false), "", "{:?}", &reply[..end]);
+            }
+            assert_eq!(presentable(&serde_json::json!({ "answer": reply }).to_string(), "Phi", Form::Shaped, true), "");
+        }
+        let later = serde_json::json!({ "answer": "Done.\n[Human] thanks" }).to_string();
+        assert_eq!(presentable(&later, "Phi", Form::Shaped, true), "Done.");
+        for begun in ["Done.\nRan ", "Done.\n\nRan command ", "Done.\nRan command from "] {
+            assert_eq!(presentable(begun, "Phi", Form::Text, false), "Done.", "{begun}");
+        }
+        // A sentence that only starts like a receipt appears once its line is complete.
+        let sentence = "Ran command from the project folder.\nIt passed. ";
+        assert_eq!(presentable(sentence, "Phi", Form::Text, false), sentence.trim());
+        assert_eq!(presentable("[Phi] [Phi] Done. ", "Phi", Form::Text, false), "Done.");
     }
 
     #[test]

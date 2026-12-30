@@ -4717,7 +4717,7 @@ checking what it would remove (list the folder first), so everything else still 
                             work_log.checked(None);
                             let mut first = first;
                             if let Some(note) = crate::work_check::passed_note(&passed) {
-                                first.text = format!("{}\n\n{note}", first.text.trim_end());
+                                first.text = crate::work_check::with_note(&first.text, &note);
                             }
                             Ok(first)
                         }
@@ -4730,10 +4730,9 @@ checking what it would remove (list the folder first), so everything else still 
                                 let handoff = task_note.check_handoff(focus, &first.text, workload_host.store.dir());
                                 let task = handoff.number();
                                 check_handoff = (!TaskNote::outside_the_board(focus, &[&first.text])).then_some(handoff);
-                                first.text = format!(
-                                    "{}\n\n{note}\n\n{}",
-                                    crate::work_check::hold_done(first.text.trim_end()),
-                                    crate::local_focus::check_gave_up(&check, times, &evidence, task)
+                                first.text = crate::work_check::with_note(
+                                    &crate::work_check::hold_done(&first.text),
+                                    &format!("{note}\n\n{}", crate::local_focus::check_gave_up(&check, times, &evidence, task)),
                                 );
                                 Ok(first)
                             } else {
@@ -4771,7 +4770,7 @@ checking what it would remove (list the folder first), so everything else still 
                                     );
                                     let fixed_text = if fixed.text == first.text { String::new() } else { fixed.text.trim().to_string() };
                                     fixed.text = if fixed_text.is_empty() {
-                                        format!("{}\n\n{note}", crate::work_check::hold_done(first.text.trim_end()))
+                                        crate::work_check::with_note(&crate::work_check::hold_done(&first.text), &note)
                                     } else {
                                         format!("{note}\n\n{}", crate::work_check::hold_done(&fixed_text))
                                     };
