@@ -200,6 +200,13 @@ mod turn_hooks;
 // does not touch the same line.
 // lane: safety-exec
 // lane: deconstruct-agents
+mod chat_commands;
+mod deconstruct;
+mod proposals;
+mod skill_vault;
+mod tool_wrapper;
+mod agent_shed;
+mod ai_onboarding;
 // lane: routing-eval
 // lane: retrieval-proofs
 // lane: mesh-storage
@@ -4349,6 +4356,31 @@ pub fn run() {
             // The commands of new features go under their lane, one per line.
             // lane: safety-exec
             // lane: deconstruct-agents
+            deconstruct::deconstruct_list,
+            deconstruct::deconstruct_read,
+            deconstruct::deconstruct_run,
+            deconstruct::deconstruct_command,
+            deconstruct::deconstruct_plan,
+            deconstruct::deconstruct_ask_copy,
+            deconstruct::deconstruct_forget,
+            skill_vault::skill_vault_view,
+            skill_vault::skill_vault_read,
+            skill_vault::skill_vault_save,
+            skill_vault::skill_vault_change,
+            skill_vault::skill_vault_index,
+            skill_vault::skill_vault_handoff,
+            skill_vault::skill_vault_ask_handoff,
+            tool_wrapper::tool_wrapper_view,
+            tool_wrapper::tool_wrapper_ask,
+            tool_wrapper::tool_wrapper_read_project,
+            tool_wrapper::tool_wrapper_files,
+            tool_wrapper::tool_wrapper_save,
+            tool_wrapper::tool_wrapper_forget,
+            agent_shed::agent_shed_view,
+            agent_shed::agent_shed_ask,
+            ai_onboarding::ai_onboarding_view,
+            ai_onboarding::ai_onboarding_start,
+            ai_onboarding::ai_onboarding_change,
             // lane: routing-eval
             // lane: retrieval-proofs
             // lane: mesh-storage

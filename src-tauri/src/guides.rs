@@ -155,6 +155,14 @@ pub struct ExtraGuide {
 pub const EXTRA: &[ExtraGuide] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
+    ExtraGuide {
+        switch: Some(crate::skill_vault::SWITCH), name: "vault", offers: "proposing a skill you worked out for the human to keep",
+        words: &["skill", "runbook"], phrases: &["remember how"], marks: &["```vault-skill"], offered: |_| true, text: crate::skill_vault::guide,
+    },
+    ExtraGuide {
+        switch: Some(crate::agent_shed::SWITCH), name: "shed", offers: "proposing a specialised agent for the human's Agent Shed",
+        words: &["agent", "agents", "specialist"], phrases: &["agent shed"], marks: &["```agent-proposal"], offered: |_| true, text: crate::agent_shed::guide,
+    },
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage

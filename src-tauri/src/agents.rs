@@ -331,7 +331,7 @@ pub fn effective_kind(agent: &Agent) -> Kind {
     }
 }
 
-fn is_executable(p: &Path) -> bool {
+pub(crate) fn is_executable(p: &Path) -> bool {
     match std::fs::metadata(p) {
         Ok(m) if m.is_file() => {
             #[cfg(unix)]

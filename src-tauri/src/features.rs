@@ -52,6 +52,46 @@ pub const FLAGS: &[Flag] = &[
     },
     // lane: safety-exec
     // lane: deconstruct-agents
+    Flag {
+        id: "deconstruct",
+        title: "Deconstruct and reassemble",
+        note: "Adds /deconstruct and /reassemble: a map of a project's parts, links and packages, and a copy of chosen parts once you approve it. The AIs of that chat are told the map, also those that cannot open the files themselves.",
+        pane: "tools",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "skill_vault",
+        title: "Skill vault",
+        note: "Keeps instructions you approved, with versions and checksums. The AIs are given the one that fits a request, and can propose new ones for you to approve.",
+        pane: "tools",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "tool_wrappers",
+        title: "Tool wrappers",
+        note: "Makes a small script around a command line tool that passes on only the options you choose. Reading a program's help runs it once with --help and once with --version, and asks you first.",
+        pane: "tools",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "agent_shed",
+        title: "Agent Shed",
+        note: "Keeps specialised agents the council can give work to. The AIs can propose agents, and every change to the shed waits for your approval.",
+        pane: "council",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "ai_onboarding",
+        title: "Get to know a new AI",
+        note: "Notices an AI that joins the council. When you start it, asks that AI a few short questions that can be checked, and then gives it a briefing that fits what it can hold.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage

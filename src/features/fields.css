@@ -1,0 +1,19 @@
+/* Labelled fields, cards and long lists inside a panel of the design kit. */
+.fields { display: grid; gap: var(--k-3); margin: var(--k-3) 0; }
+.fields-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--k-3); align-items: end; }
+.fields label:not(.fields-check) { display: grid; gap: var(--k-1); font-size: var(--k-type-2); color: var(--k-dim); }
+.fields :is(input:not([type="checkbox"]), textarea, select) {
+  width: 100%; min-width: 0; padding: var(--k-2) var(--k-3); font: inherit; font-size: var(--k-type-3); color: var(--text);
+  background: var(--k-well); border: 1px solid var(--k-line); border-radius: var(--k-corner-small);
+}
+.fields textarea { font-family: var(--k-figures); resize: vertical; }
+.fields-check { display: flex; gap: var(--k-2); align-items: baseline; padding: var(--k-1) 0; font-size: var(--k-type-3); overflow-wrap: anywhere; }
+.fields-checks { max-height: 34vh; overflow: auto; padding: var(--k-2) var(--k-3); background: var(--k-well); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); }
+.fields-card { margin: var(--k-3) 0; padding: var(--k-3) var(--k-4); background: var(--k-raised); border: 1px solid var(--k-line); border-radius: var(--k-corner-small); }
+.kit-dialog-body > .fields-card { margin: 0; }
+.fields-row > [role="group"] { align-self: start; }
+.fields-card h5 { display: flex; flex-wrap: wrap; gap: var(--k-2); align-items: center; margin: 0 0 var(--k-1); font-size: var(--k-type-4); overflow-wrap: anywhere; }
+.fields-card p { margin: var(--k-1) 0; overflow-wrap: anywhere; }
+.fields-card .kit-row { margin-top: var(--k-2); }
+.fields-list { margin: var(--k-1) 0; padding-left: var(--k-5); overflow-wrap: anywhere; }
+.fields-text { max-height: 40vh; overflow: auto; white-space: pre-wrap; }

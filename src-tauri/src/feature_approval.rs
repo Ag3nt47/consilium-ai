@@ -58,6 +58,10 @@ pub struct Asker {
 pub const ASKERS: &[Asker] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
+    Asker { feature: crate::deconstruct::SWITCH, words: crate::deconstruct::approval_words, approved: crate::deconstruct::approved, denied: |_, _, _| {} },
+    Asker { feature: crate::skill_vault::SWITCH, words: crate::skill_vault::approval_words, approved: crate::skill_vault::approved, denied: |_, _, _| {} },
+    Asker { feature: crate::tool_wrapper::SWITCH, words: crate::tool_wrapper::approval_words, approved: crate::tool_wrapper::approved, denied: |_, _, _| {} },
+    Asker { feature: crate::agent_shed::SWITCH, words: crate::agent_shed::approval_words, approved: crate::agent_shed::approved, denied: |_, _, _| {} },
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage

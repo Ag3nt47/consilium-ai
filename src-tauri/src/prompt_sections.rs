@@ -76,6 +76,11 @@ const LOCAL_BUDGET: usize = 1_200;
 pub const SECTIONS: &[Section] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
+    Section { name: "project-map", place: Place::System, switch: Some(crate::deconstruct::SWITCH), max_chars: 2_300, local_chars: 600, text: crate::deconstruct::for_prompt },
+    Section { name: "skill-vault", place: Place::Live, switch: Some(crate::skill_vault::SWITCH), max_chars: 1_900, local_chars: 600, text: crate::skill_vault::for_prompt },
+    Section { name: "agent-shed", place: Place::Live, switch: Some(crate::agent_shed::SWITCH), max_chars: 1_600, local_chars: 600, text: crate::agent_shed::for_prompt },
+    Section { name: "onboarding", place: Place::System, switch: Some(crate::ai_onboarding::SWITCH), max_chars: 700, local_chars: 600, text: crate::ai_onboarding::coaching },
+    Section { name: "briefing", place: Place::Live, switch: Some(crate::ai_onboarding::SWITCH), max_chars: 2_200, local_chars: 600, text: crate::ai_onboarding::briefing },
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage

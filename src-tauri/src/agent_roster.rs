@@ -82,6 +82,21 @@ fn blueprints() -> Vec<Blueprint> {
         .expect("bundled specialist blueprints")
 }
 
+/// The built-in roles, and with a data folder also those of the Agent Shed.
+pub(crate) fn offered(data: Option<&Path>) -> Vec<Blueprint> {
+    let mut all = blueprints();
+    all.extend(data.map(crate::agent_shed::active).unwrap_or_default());
+    all
+}
+
+pub(crate) fn built_in(role: &str) -> bool {
+    blueprints().iter().any(|blueprint| blueprint.role.eq_ignore_ascii_case(role))
+}
+
+pub(crate) fn check(blueprint: &Blueprint) -> Result<(), String> {
+    blueprint.validate()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpecialistStatus {
@@ -275,7 +290,7 @@ impl AgentPoolManager {
         }
         Ok(RosterSnapshot {
             limits: state.saved.limits.clone(),
-            blueprints: blueprints(),
+            blueprints: offered(self.path.parent()),
             specialists: state.saved.specialists.clone(),
         })
     }
@@ -990,10 +1005,10 @@ pub(crate) async fn delegate(
         }
         let request = request?;
         let workspace = conversation_workspace(&engine, conversation)?;
-        let blueprint = blueprints()
+        let blueprint = offered(Some(&engine.data))
             .into_iter()
             .find(|blueprint| blueprint.role.eq_ignore_ascii_case(request.role.trim()))
-            .ok_or("Use one of the built-in specialist roles.")?;
+            .ok_or("Use one of the built-in specialist roles, or one that is in use in the Agent Shed.")?;
         let provider = choose_provider(
             &engine,
             conversation,
