@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { supportedSourceExtensions } from "../scripts/source-outline.mjs";
+import { textOutlineExtensions } from "../scripts/text-outline.mjs";
 import type { OutlineReply, OutlineRequest } from "./source-outline.worker";
+
+const ACCEPT = [...supportedSourceExtensions, ...textOutlineExtensions].join(",");
 
 export default function SourceOutline({ copyText }: { copyText: (text: string) => Promise<void> }) {
   const worker = useRef<Worker | null>(null);
@@ -86,9 +90,9 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
 
   return (
     <details className="small">
-      <summary>JavaScript and TypeScript outline</summary>
-      <p className="muted small">List symbols and line ranges from a file up to 1 MiB. Copy the outline into a task or chat.</p>
-      <input type="file" aria-label="Source file" accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.mts,.cts"
+      <summary>Source outline</summary>
+      <p className="muted small">List symbols and line ranges from a file up to 1 MiB: JavaScript, TypeScript, Rust, Python, Go, Java, Kotlin, C#, Swift, C, C++, PHP, CSS, shell, PowerShell, TOML and Markdown. Copy the outline into a task or chat.</p>
+      <input type="file" aria-label="Source file" accept={ACCEPT}
         disabled={running} onChange={(event) => {
           worker.current?.terminate();
           worker.current = null;
@@ -98,7 +102,7 @@ export default function SourceOutline({ copyText }: { copyText: (text: string) =
           clear();
         }} />
       <div className="row wrap gap-sm">
-        <input aria-label="Top-level function" placeholder="Top-level function (optional)" value={scope}
+        <input aria-label="Top-level function" placeholder="Function or type to look inside (optional)" value={scope}
           disabled={running} onChange={(event) => { setScope(event.target.value); clear(); }} />
         <input aria-label="Symbol filter" placeholder="Symbol filter (optional)" value={filter}
           disabled={running} onChange={(event) => { setFilter(event.target.value); clear(); }} />

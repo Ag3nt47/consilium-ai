@@ -8,7 +8,7 @@ export function sourceParser() {
   return require("typescript-ast");
 }
 
-function readSource(file) {
+export function readSource(file) {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
