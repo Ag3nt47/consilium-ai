@@ -2259,11 +2259,15 @@ mod tests {
         let local = preview_scoped(&data, &conversation, Some(&project), "site/index.html", || Ok(project.clone())).unwrap();
         let local_route = local.url.as_deref().unwrap();
         let main = "site/index.html";
-        let bundle = || vec![SyncFile { path: main.into(), bytes: b"<p>Linked copy</p>".to_vec() }];
+        let html = format!("<p>Linked copy</p><!--{}-->", "x".repeat(3_300_000));
+        let bundle = || vec![SyncFile { path: main.into(), bytes: html.as_bytes().to_vec() }];
         let revision = full_revision(&bundle());
         let transfer = &revision[..32];
         let linked_path = store_linked_bundle(&data, &conversation, transfer, "peer-a", main, &revision, bundle()).unwrap();
         let linked = preview_linked(&data, &store, &conversation, &linked_path).unwrap();
+        assert!(linked.source_omitted);
+        assert!(linked.content.is_empty());
+        assert_eq!(linked.size, html.len() as u64);
         let linked_route = linked.url.as_deref().unwrap();
         let token = linked_route.split('/').next().unwrap();
         let fetch = |route: &str| fetch_persisted_route(&data, &store, &config, route);
