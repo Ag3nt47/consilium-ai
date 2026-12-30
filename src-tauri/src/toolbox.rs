@@ -192,46 +192,99 @@ fn python_in(
         .cloned()
 }
 
-/// The version of a Python that can take `pip install --user`: it has pip, is not a virtual
-/// environment, and is not one Homebrew or a Linux distribution keeps to itself. Each program is
-/// started once and remembered until its file changes, because every prompt lists the catalog.
-fn user_install_python(path: &Path) -> Option<PythonVersion> {
-    use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::SystemTime};
-    type Seen = HashMap<(PathBuf, Option<SystemTime>), Option<PythonVersion>>;
-    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
-    let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
-    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    *seen.entry(key).or_insert_with(|| ask_python(path))
+/// What a Python said when it was asked, kept until its file changes.
+#[derive(Clone, Copy)]
+enum Asked {
+    /// Its version, or `None` when it cannot take `pip install --user`.
+    Answered(Option<PythonVersion>),
+    /// It did not answer, perhaps because the computer was busy.
+    Failed(std::time::Instant),
 }
 
-fn ask_python(path: &Path) -> Option<PythonVersion> {
-    use std::{io::Read, process::{Command, Stdio}, time::{Duration, Instant}};
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+type PythonKey = (PathBuf, Option<std::time::SystemTime>);
+
+fn python_key(path: &Path) -> PythonKey {
+    (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok())
+}
+
+fn asked_pythons() -> std::sync::MutexGuard<'static, std::collections::HashMap<PythonKey, Asked>> {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PythonKey, Asked>>> =
+        std::sync::OnceLock::new();
+    ASKED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The version of a Python that was asked before. Starts nothing.
+fn known_python(path: &Path) -> Option<PythonVersion> {
+    match asked_pythons().get(&python_key(path)) {
+        Some(Asked::Answered(version)) => *version,
+        _ => None,
+    }
+}
+
+/// The version of a Python that can take `pip install --user`: it has pip, is not a virtual
+/// environment, and is not one Homebrew or a Linux distribution keeps to itself. Starts each
+/// program once. One that did not answer is asked again after a minute.
+fn user_install_python(path: &Path) -> Option<PythonVersion> {
+    let key = python_key(path);
+    let seen = asked_pythons().get(&key).copied();
+    match seen {
+        Some(Asked::Answered(version)) => return version,
+        Some(Asked::Failed(at)) if at.elapsed() < ASK_AGAIN => return None,
+        _ => {}
+    }
+    // Not under the lock: a slow Python must not hold up a prompt that only reads.
+    let answer = ask_python(path);
+    let asked = match answer {
+        Some(version) => Asked::Answered(version),
+        None => Asked::Failed(std::time::Instant::now()),
+    };
+    asked_pythons().insert(key, asked);
+    answer.flatten()
+}
+
+/// `None` when it gave no answer; `Some(None)` when it answered but is not suitable.
+fn ask_python(path: &Path) -> Option<Option<PythonVersion>> {
     const ASK: &str = "import sys,os,sysconfig,importlib.util as u;\
 print(*sys.version_info[:3],int(u.find_spec('pip') is not None and sys.prefix==sys.base_prefix and \
 not os.path.exists(os.path.join(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED'))))";
-    let mut command = Command::new(path);
-    command.args(["-I", "-c", ASK]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut command = std::process::Command::new(path);
+    command.args(["-I", "-c", ASK]);
+    first_line(command, std::time::Duration::from_secs(5)).map(|line| python_answer(&line))
+}
+
+/// The first line a program prints, if it prints one and ends well within `budget`. It never waits
+/// for the end of the output, which a process the program started can hold open after it has gone.
+fn first_line(mut command: std::process::Command, budget: std::time::Duration) -> Option<String> {
+    use std::{io::{BufRead, BufReader, Read}, process::Stdio, time::{Duration, Instant}};
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    let deadline = Instant::now() + budget;
     let mut child = command.spawn().ok()?;
-    let started = Instant::now();
-    let status = loop {
+    let (send, answer) = std::sync::mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(stdout.take(256)).read_line(&mut line);
+            let _ = send.send(read.ok().filter(|count| *count > 0).map(|_| line));
+        });
+    }
+    let line = answer.recv_timeout(budget).ok().flatten();
+    while line.is_some() {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+            Ok(Some(status)) => return line.filter(|_| status.success()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => break,
         }
-    };
-    let mut text = String::new();
-    child.stdout.take()?.read_to_string(&mut text).ok()?;
-    if status.success() { python_answer(&text) } else { None }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 fn python_answer(text: &str) -> Option<PythonVersion> {
@@ -242,10 +295,18 @@ fn python_answer(text: &str) -> Option<PythonVersion> {
     }
 }
 
-/// `install_for` on this computer.
-fn install_here(name: &str, dirs_: &[PathBuf]) -> Option<String> {
+/// Leaves out paths that cannot be written in a command, such as `Program Files (x86)`, so that
+/// one of them does not hide a usable Python further on.
+fn writable(candidates: Vec<PathBuf>, windows: bool) -> Vec<PathBuf> {
+    candidates.into_iter().filter(|path| pip_with(path, windows, "").is_some()).collect()
+}
+
+/// `install_for` on this computer. `version` decides whether a Python may be started to ask it.
+fn install_here(name: &str, dirs_: &[PathBuf], version: &dyn Fn(&Path) -> Option<PythonVersion>) -> Option<String> {
     let os = std::env::consts::OS;
-    install_for(name, os, &|range| python_in(range, &python_candidates(os, dirs_), &user_install_python))
+    install_for(name, os, &|range| {
+        python_in(range, &writable(python_candidates(os, dirs_), os == "windows"), version)
+    })
 }
 
 /// Optional downloads the human approves one at a time: the page's "Install all" leaves them out,
@@ -285,8 +346,20 @@ fn detect(tool: &CatalogTool, dirs_: &[PathBuf]) -> Option<PathBuf> {
     }
 }
 
-/// Every catalog tool with its install state and pinned install command on this computer.
+/// Every catalog tool with its install state and pinned install command on this computer. Starts
+/// no program: prompts and the background update check read this. A tool that needs a particular
+/// Python has a command only once `catalog_checked` has found one.
 pub fn catalog() -> Vec<CatalogEntry> {
+    catalog_with(&known_python)
+}
+
+/// `catalog`, asking the Pythons on this computer for their versions. This can take seconds the
+/// first time, so it is only for the human's Tools page and the install they click there.
+pub fn catalog_checked() -> Vec<CatalogEntry> {
+    catalog_with(&user_install_python)
+}
+
+fn catalog_with(version: &dyn Fn(&Path) -> Option<PythonVersion>) -> Vec<CatalogEntry> {
     let dirs_ = search_dirs();
     CATALOG
         .iter()
@@ -296,7 +369,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             about: tool.about.into(),
             installed: detect(tool, &dirs_).map(|p| p.display().to_string()),
             detectable: !tool.detect.is_empty(),
-            install_command: install_here(tool.name, &dirs_),
+            install_command: install_here(tool.name, &dirs_, version),
             approved_singly: approved_singly(tool.name),
         })
         .collect()
@@ -312,10 +385,11 @@ pub fn catalog_install_grant(text: &str) -> Option<String> {
     let rest = text.trim().strip_prefix(CATALOG_INSTALL_PREFIX)?;
     let (_, encoded) = rest.rsplit_once(INSTALL_COMMAND_MARKER)?;
     let command: String = serde_json::from_str(encoded.trim()).ok()?;
-    catalog()
-        .into_iter()
-        .any(|entry| entry.install_command.as_deref() == Some(command.as_str()))
-        .then_some(command)
+    let pinned = |entries: Vec<CatalogEntry>| {
+        entries.iter().any(|entry| entry.install_command.as_deref() == Some(command.as_str()))
+    };
+    // The page has already asked, unless Consilium restarted since.
+    (pinned(catalog()) || pinned(catalog_checked())).then_some(command)
 }
 
 fn catalog_note(dirs_: &[PathBuf]) -> String {
@@ -327,7 +401,7 @@ fn catalog_note(dirs_: &[PathBuf]) -> String {
                 None if tool.detect.is_empty() => "install state unknown".to_string(),
                 None => "not installed".to_string(),
             };
-            let install = install_here(tool.name, dirs_)
+            let install = install_here(tool.name, dirs_, &known_python)
                 .map(|c| format!(" Install command: `{c}`."))
                 .unwrap_or_default();
             format!("- {} ({}, {state}): {}.{install}", tool.name, tool.source, tool.about)
@@ -1160,7 +1234,7 @@ mod tests {
     #[test]
     fn scanners_and_the_sandbox_are_pinned_optional_downloads_approved_one_at_a_time() {
         let sandbox = "npm install --global --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.84";
-        let entries = catalog();
+        let entries = catalog_checked();
         for (name, package) in [
             ("Cisco Skill Scanner", "cisco-ai-skill-scanner==2.3.4"),
             ("Cisco MCP Scanner", "cisco-ai-mcp-scanner==4.8.9"),
@@ -1242,6 +1316,57 @@ mod tests {
         for path in ["/tmp/a;b/python3", "/tmp/$(x)/python3", "/tmp/a\"b/python3", "/tmp/a&b/python3", "/tmp/a\\b/python3"] {
             assert_eq!(pip_with(Path::new(path), false, "x==1"), None, "{path}");
         }
+    }
+
+    #[test]
+    fn a_python_whose_path_cannot_be_in_a_command_does_not_hide_the_next_one() {
+        let x86 = PathBuf::from(r"C:\Program Files (x86)\Python312\python.exe");
+        let good = PathBuf::from(r"C:\Program Files\Python313\python.exe");
+        let found = python_in(((3, 11, 0), None), &writable(vec![x86, good.clone()], true), &|_| Some((3, 12, 0)));
+        assert_eq!(found, Some(good));
+    }
+
+    #[test]
+    fn asking_a_python_keeps_its_time_limit_and_reading_the_catalog_starts_none() {
+        use std::time::{Duration, Instant};
+        let run = |windows: &str, unix: &str, budget: u64| {
+            let (shell, flag, script) =
+                if std::path::MAIN_SEPARATOR == '\\' { ("cmd", "/c", windows) } else { ("sh", "-c", unix) };
+            let mut command = std::process::Command::new(shell);
+            command.args([flag, script]);
+            let started = Instant::now();
+            (first_line(command, Duration::from_millis(budget)), started.elapsed())
+        };
+        // A process left behind keeps the output open for about 20 seconds in both.
+        let (line, took) = run("echo 3 12 10 1& start /b ping -n 21 127.0.0.1", "echo 3 12 10 1; sleep 20 &", 10_000);
+        assert_eq!(line.as_deref().and_then(python_answer), Some((3, 12, 10)));
+        assert!(took < Duration::from_secs(12), "{took:?}");
+        let (line, took) = run("start /b ping -n 21 127.0.0.1 1>&2", "sleep 20 &", 300);
+        assert_eq!(line, None);
+        assert!(took < Duration::from_secs(8), "{took:?}");
+
+        let path = std::env::temp_dir().join(format!("consilium-asked-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "").unwrap();
+        let key = python_key(&path);
+        // Reading leaves an unknown Python unasked; asking remembers that it gave no answer.
+        assert_eq!(known_python(&path), None);
+        assert!(!asked_pythons().contains_key(&key));
+        assert_eq!(user_install_python(&path), None);
+        let failed_at = |key: &PythonKey| match asked_pythons().get(key) {
+            Some(Asked::Failed(at)) => Some(*at),
+            _ => None,
+        };
+        let first = failed_at(&key).unwrap();
+        assert_eq!(user_install_python(&path), None);
+        assert_eq!(failed_at(&key), Some(first), "not asked again within the minute");
+        if let Some(old) = Instant::now().checked_sub(ASK_AGAIN) {
+            asked_pythons().insert(key.clone(), Asked::Failed(old));
+            assert_eq!(user_install_python(&path), None);
+            assert_ne!(failed_at(&key), Some(old), "asked again after a minute");
+        }
+        asked_pythons().insert(key, Asked::Answered(Some((3, 12, 1))));
+        assert_eq!((known_python(&path), user_install_python(&path)), (Some((3, 12, 1)), Some((3, 12, 1))));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
