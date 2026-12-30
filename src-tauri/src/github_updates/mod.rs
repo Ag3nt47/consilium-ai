@@ -563,7 +563,7 @@ fn begin(
 ) -> Result<
     (
         tokio::sync::MutexGuard<'static, ()>,
-        std::fs::File,
+        inventory::ProfileLock,
         Settings,
     ),
     String,
