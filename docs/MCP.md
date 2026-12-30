@@ -223,11 +223,9 @@ command either.
 **Auto-run.** Other tool calls follow the command boxes' own rule.
 Consilium has two settings that run command boxes without a click:
 
-- **Auto-run in a conversation.** For an AI in the council that is not a local model, every
-  command box of a fresh message runs unasked. This is the one setting under which every command
-  runs without asking, so in exactly this case a tool call runs unasked too. For a local model,
-  Auto-run still holds risky, publishing, install and administrator boxes for review, so **a local
-  model's tool call always waits for Run**, with Auto-run on or off.
+- **Auto-run in a conversation.** Eligible cloud AI command boxes and tool calls in fresh messages
+  run automatically while Auto-run is on. Software installs outside the project and administrator
+  commands wait for review. Local models' tool calls always wait for Run.
 - **Always run** (the setting for every conversation). It holds back boxes that install software,
   need administrator rights or could do lasting damage, so it does not make every command run.
   **A tool call always waits for Run under Always run.**

@@ -4027,6 +4027,12 @@ impl council::Host for RealHost {
         let temporary = folder.as_ref().is_some_and(|(_, automatic)| *automatic);
         let workspace = folder.map(|(path, _)| path.display().to_string());
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
+        let chat_grant = !reviewing && !temporary && !self.harness_turn
+            && configured_access != Access::Unrestricted
+            && crate::auto_run::status(self.store.dir(), conv, workspace.as_deref().map(Path::new)).full_capacity
+            && self.store.saved_workspace(conv).is_ok_and(|selected| selected == workspace)
+            && !crate::night_shift::is_job(&self.data, conv);
+        let configured_access = if chat_grant { Access::Unrestricted } else { configured_access };
         let access = agents::effective_access(
             agent.id,
             if workspace.is_none() { Access::Chat } else if reviewing {
@@ -4265,7 +4271,7 @@ impl council::Host for RealHost {
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
         let saved_grants = settings.saved_grants.clone();
-        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing {
+        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing && !chat_grant {
             if crate::peer_sync::is_mirror(conv) {
                 system.push_str("\n\nGlobal Always run is on. This linked mirror's command boxes wait for native review on their originating computer. The owner can authorize exact cloud reviews of local AI proposals; wait for the native result. Install and administrator actions require human approval.");
             } else {
@@ -6836,6 +6842,28 @@ mod tests {
         fn event(&self, _e: &Event) {}
         fn turn(&self, _t: TurnState) {}
         fn activity(&self, _activity: &AgentActivity) {}
+    }
+
+    #[test]
+    fn auto_run_revocation_holds_queued_cloud_boxes_even_with_global_always_run() {
+        let dir = std::env::temp_dir().join(format!("auto-run-queued-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let chat = engine.store.create("Queued boxes").unwrap().id;
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
+        let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
+        let check = |mode| crate::check_automatic_box(&engine, &chat, &event, &block, mode);
+
+        crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
+        assert!(check(crate::AutomaticRun::Chat).is_ok());
+        engine.config.set_access("gpt", Access::Unrestricted).unwrap();
+        engine.config.set_auto_run_commands(true).unwrap();
+        crate::auto_run::set(engine.store.dir(), &chat, false).unwrap();
+        assert!(check(crate::AutomaticRun::Chat).is_err());
+        assert!(check(crate::AutomaticRun::Global).is_ok());
+        engine.config.set_auto_run_commands(false).unwrap();
+        assert!(check(crate::AutomaticRun::Global).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

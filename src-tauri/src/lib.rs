@@ -281,6 +281,7 @@ mod update_proposal;
 use config::Access;
 use engine::{Engine, TurnState};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use store::{ConversationMeta, Event};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -602,16 +603,20 @@ mod tests {
     }
 
     #[test]
-    fn local_auto_run_policy_holds_off_models_and_risky_boxes() {
+    fn chat_auto_run_policy_holds_off_local_models_and_protected_boxes() {
         let native = if cfg!(windows) { "powershell" } else { "bash" };
         let block = |code: &str| crate::runcmd::Block { lang: native.into(), code: code.into(), closed: true };
-        assert!(super::local_auto_run_policy(true, false, false, &block("git status")));
-        assert!(!super::local_auto_run_policy(true, true, false, &block("git status")));
-        assert!(!super::local_auto_run_policy(true, false, true, &block("git status")), "previously stored invalid local batches wait for review");
+        assert!(super::chat_auto_run_box_policy(true, false, false, &block("git status")));
+        assert!(!super::chat_auto_run_box_policy(true, true, false, &block("git status")));
+        assert!(!super::chat_auto_run_box_policy(true, false, true, &block("git status")), "previously stored invalid local batches wait for review");
         assert!(super::invalid_local_batch(&[block("git status"), block("git commit")]));
-        for code in ["git push origin task", "git -C repo push origin task", "rm -rf build", "npm install --global tool"] {
-            assert!(!super::local_auto_run_policy(true, false, false, &block(code)));
-            assert!(super::local_auto_run_policy(false, true, true, &block(code)), "cloud policy is unaffected");
+        for code in ["git push origin task", "git -C repo push origin task", "rm -rf build"] {
+            assert!(!super::chat_auto_run_box_policy(true, false, false, &block(code)));
+            assert!(super::chat_auto_run_box_policy(false, true, true, &block(code)));
+        }
+        for code in ["npm install --global tool", "sudo whoami", "Start-Process -Verb RunAs cmd.exe"] {
+            assert!(!super::chat_auto_run_box_policy(true, false, false, &block(code)));
+            assert!(!super::chat_auto_run_box_policy(false, false, false, &block(code)));
         }
     }
 
@@ -632,9 +637,10 @@ mod tests {
             message("push", "local", &["git push origin work"]),
             message("single", "local", &["git status"]),
             message("cloud-push", "cloud", &["git push origin work"]),
+            message("cloud-install", "cloud", &["npm install --global tool"]),
         ];
         let picks = crate::autocontinue::waiting_boxes_where(&events, 0, now, 100, |event, blocks, block| {
-            super::local_auto_run_policy(event.sender.starts_with("local"), event.sender == "localoff", super::invalid_local_batch(blocks), block)
+            super::chat_auto_run_box_policy(event.sender.starts_with("local"), event.sender == "localoff", super::invalid_local_batch(blocks), block)
         });
         assert_eq!(picks, vec![("single".to_string(), 0), ("cloud-push".to_string(), 0)]);
     }
@@ -785,26 +791,56 @@ fn linked_ai_switches(conversation: String) -> Vec<peer_sync::LinkedSwitchView> 
 
 /// "Auto-run this chat" on or off for one conversation (after the warning). A note tells the AIs.
 #[tauri::command]
-fn set_chat_auto_run(state: State<AppState>, conversation: String, on: bool) -> Result<bool, String> {
-    let now = auto_run::set(state.engine.store.dir(), &conversation, on)?;
+fn set_chat_auto_run(window: tauri::Webview, state: State<AppState>, conversation: String, on: bool, full_capacity_workspace: Option<String>) -> Result<auto_run::Status, String> {
+    let engine = &state.engine;
+    let dir = engine.store.dir();
+    let (was_on, now, full_capacity) = {
+        let _lock = project_workspace::lock_edits(&engine.data)?;
+        let project = if let Some(requested) = full_capacity_workspace.filter(|_| on) {
+            if window.label() != "main" {
+                return Err("Grant Full capacity in the main Consilium window.".into());
+            }
+            let selected = engine.store.saved_workspace(&conversation)?;
+            let folder = Path::new(&requested);
+            if selected.as_deref() != Some(requested.as_str()) || !folder.is_absolute() || !folder.is_dir() {
+                return Err("Select this chat's project folder again before granting Full capacity.".into());
+            }
+            if night_shift::is_job(&engine.data, &conversation) {
+                return Err("Night Shift jobs use their own access limits.".into());
+            }
+            Some(folder.canonicalize().map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let was_on = auto_run::is_on(dir, &conversation);
+        let full_capacity = project.is_some();
+        let now = auto_run::set_with_project(dir, &conversation, on, project)?;
+        (was_on, now, full_capacity)
+    };
     if !now { peer_sync::revoke_owner_review(&conversation); }
-    let text = if now {
-        "Auto-run is on in this chat. Cloud AI command boxes run automatically. Local AIs must be active in this chat; risky, install, administrator and Git-publishing commands from them wait for review. The human can turn Auto-run off with the red badge."
+    let text = if full_capacity {
+        "Auto-run is on with Full capacity for this chat's project on this computer. Native administrator commands and installations outside the project still require exact approval."
+    } else if now && was_on {
+        "Auto-run is on with the access levels from Settings."
+    } else if now {
+        "Auto-run is on in this chat. Install and administrator commands wait for review. Local AIs must be active, and their risky and Git-publishing commands also wait for review. The human can turn Auto-run off with the red badge."
     } else {
         "Auto-run is off in this chat: command boxes wait for the human's Run click again."
     };
     let _ = state.engine.note(&conversation, text);
-    if now {
+    if now && !was_on {
         state.engine.let_go(&conversation);
         catch_up_chat_auto_run(state.engine.clone(), conversation.clone());
     }
-    Ok(now)
+    Ok(auto_run::Status { on: now, full_capacity })
 }
 
 /// Whether "Auto-run this chat" is on for `conversation`.
 #[tauri::command]
-fn chat_auto_run(state: State<AppState>, conversation: String) -> bool {
-    auto_run::is_on(state.engine.store.dir(), &conversation)
+fn chat_auto_run(state: State<AppState>, conversation: String) -> auto_run::Status {
+    let store = &state.engine.store;
+    let workspace = store.saved_workspace(&conversation).ok().flatten();
+    auto_run::status(store.dir(), &conversation, workspace.as_deref().map(Path::new))
 }
 
 /// Gives an already-enabled Auto-run chat another chance to approve an ordinary request.
@@ -2535,7 +2571,7 @@ async fn run_command(window: tauri::Webview, state: State<'_, AppState>, id: Str
         return Err("You cancelled it. The command did not run.".into());
     }
     state.engine.let_go(&id);
-    run_block(state.engine.clone(), &id, &event_id, index, false).await
+    run_block(state.engine.clone(), &id, &event_id, index, None).await
 }
 
 /// Opens the native window picker for one stored request from this computer's AI.
@@ -2625,7 +2661,7 @@ async fn run_linked_command(
         return Err("the command folder changed; review the command again before running it".into());
     }
     engine.let_go(&id);
-    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, false).await.map(Some)
+    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, false, None).await.map(Some)
 }
 
 /// A manual edit keeps the original command identity. Only the native confirmation can
@@ -2666,7 +2702,7 @@ async fn run_edited_command(
         return Err("the command folder changed; review the edit again before running it".into());
     }
     engine.let_go(&id);
-    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true).await.map(Some)
+    run_claimed_block(&engine, &id, index, (source, block, guard), &cwd, true, None).await.map(Some)
 }
 
 /// Where Aurelia's scene bus is and the token to greet it with, when Aurelia is running on
@@ -2695,9 +2731,12 @@ fn should_auto_run_event(e: &Event, now_ms: u64) -> bool {
         && now_ms.saturating_sub(e.ts) <= 120_000
 }
 
-/// Local models' risky commands and publishing wait for review in every automatic execution mode.
-fn local_auto_run_policy(local: bool, off: bool, invalid_batch: bool, block: &runcmd::Block) -> bool {
-    !local || !off && !invalid_batch && runcmd::local_auto_runnable(block)
+/// Installs and elevation wait for human review. Local AIs and Night Shift have additional limits.
+fn chat_auto_run_box_policy(strict: bool, off: bool, invalid_batch: bool, block: &runcmd::Block) -> bool {
+    if strict {
+        return !off && !invalid_batch && runcmd::local_auto_runnable(block);
+    }
+    !runcmd::needs_exact_approval(&block.code)
 }
 
 fn invalid_local_batch(blocks: &[runcmd::Block]) -> bool {
@@ -2708,12 +2747,16 @@ fn local_auto_run_allowed(engine: &Engine, event: &Event, blocks: &[runcmd::Bloc
     let local = agents::is_local_id(&event.sender);
     let off = local && (!engine.config.is_member(&event.sender)
         || crate::switched::is_off(engine.store.dir(), &event.conversation, &event.sender));
-    local_auto_run_policy(local || night_shift::is_job(&engine.data, &event.conversation), off, local && invalid_local_batch(blocks), block)
+    chat_auto_run_box_policy(local || night_shift::is_job(&engine.data, &event.conversation), off, local && invalid_local_batch(blocks), block)
 }
 
-/// Full-capacity AI run without a Run click, one after another, each reporting back as Run does.
-/// Boxes that need admin rights, install software or that Consilium refuses still wait for the
-/// human (`runcmd::auto_runnable`).
+#[derive(Clone, Copy)]
+enum AutomaticRun {
+    Chat,
+    Global,
+}
+
+/// Run the eligible command boxes, each reporting back as a manual Run would.
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
     if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) || engine.held(&e.conversation) {
         return;
@@ -2735,20 +2778,22 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
     if auto_run::is_on(engine.store.dir(), &e.conversation) && engine.config.is_member(&e.sender) {
         // Nobody is watching a night shift: there, every AI is held to what a local model is.
         let night = night_shift::is_job(&engine.data, &e.conversation);
-        let all: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| b.closed && runcmd::check(b).is_ok() && local_auto_run_policy(local || night, false, false, b)).map(|(i, _)| i).collect();
-        if local || night {
-            let held = blocks.iter().filter(|block| runcmd::check(block).is_ok() && !runcmd::local_auto_runnable(block)).count();
-            if held > 0 {
-                let _ = engine.note(&e.conversation, &format!("Auto-run held {held} command box(es) from {} for review. Run them only after reviewing the action.", prompt::label(&e.sender)));
+        let mut all = Vec::new();
+        let mut held = 0;
+        for (index, block) in blocks.iter().enumerate().filter(|(_, block)| runcmd::check(block).is_ok()) {
+            if chat_auto_run_box_policy(local || night, false, false, block) {
+                all.push(index);
+            } else {
+                held += 1;
             }
         }
-        // This is the one setting under which every command box of a message runs unasked (a
-        // cloud AI the person added, in a chat with Auto-run on), so a tool call does too. A
-        // local model's risky boxes wait even here, and so do all of its tool calls.
+        if held > 0 {
+            let _ = engine.note(&e.conversation, &format!("Auto-run held {held} command box(es) from {} for review.", prompt::label(&e.sender)));
+        }
         if !local && !night {
             mcp::run_unasked(engine.clone(), e);
         }
-        run_in_turn(engine, e, all);
+        run_in_turn(engine, e, all, AutomaticRun::Chat);
         return;
     }
     let config = engine.config.get();
@@ -2770,18 +2815,18 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
             );
         }
     }
-    run_in_turn(engine, e, runnable);
+    run_in_turn(engine, e, runnable, AutomaticRun::Global);
 }
 
 /// Runs the chosen command boxes of `e` one after another, each reporting back as Run does.
-fn run_in_turn(engine: Arc<Engine>, e: &Event, runnable: Vec<usize>) {
+fn run_in_turn(engine: Arc<Engine>, e: &Event, runnable: Vec<usize>, automatic: AutomaticRun) {
     if runnable.is_empty() {
         return;
     }
     let (conversation, event_id) = (e.conversation.clone(), e.id.clone());
     tauri::async_runtime::spawn(async move {
         for index in runnable {
-            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, true).await {
+            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(automatic)).await {
                 eprintln!("consilium: always-run skipped {event_id}#{index}: {err}");
             }
         }
@@ -2838,7 +2883,7 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
             if !crate::auto_run::is_on(engine.store.dir(), &conversation) {
                 return;
             }
-            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, true).await {
+            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(AutomaticRun::Chat)).await {
                 eprintln!("consilium: auto-run catch-up skipped {event_id}#{index}: {err}");
             }
         }
@@ -2865,24 +2910,39 @@ fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
     }
 }
 
-async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, automatic: bool) -> Result<Event, String> {
-    if automatic && engine.held(id) {
+fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd::Block, mode: AutomaticRun) -> Result<(), String> {
+    if peer_sync::is_mirror(id) || event.via.is_some() || event.source_event.is_some() {
+        return Err("linked command boxes need native review".into());
+    }
+    if engine.held(id) {
         return Err("the person stopped the AIs in this chat; the box waits for a click".into());
     }
+    let enabled = match mode {
+        AutomaticRun::Chat => auto_run::is_on(engine.store.dir(), id),
+        AutomaticRun::Global => {
+            let config = engine.config.get();
+            config.auto_run_commands
+                && config.access.get(&event.sender).copied().unwrap_or(config.default_access) == Access::Unrestricted
+                && runcmd::auto_runnable(block)
+        }
+    };
+    if !enabled || !engine.config.is_member(&event.sender)
+        || !local_auto_run_allowed(engine, event, &runcmd::fenced_blocks(&event.text), block)
+    {
+        return Err("current Auto-run settings require review of this command box".into());
+    }
+    Ok(())
+}
+
+async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, automatic: Option<AutomaticRun>) -> Result<Event, String> {
     let events = engine.store.load(id)?;
     let claim = runcmd::take(&events, event_id, index)?;
-    if automatic { command_guard::hold(&engine, id, index, &claim.0, &claim.1, &command_workspace(&engine, id)?)?; }
-    // A local model may have been switched or powered off while this box was queued. Recheck the
-    // current policy immediately before execution, including delayed startup catch-up.
     let cwd = command_workspace(&engine, id)?;
-    if automatic && agents::is_local_id(&claim.0.sender) {
-        let enabled = crate::auto_run::is_on(engine.store.dir(), id)
-            || engine.config.get().auto_run_commands && engine.config.access(&claim.0.sender) == Access::Unrestricted;
-        if !enabled || !local_auto_run_allowed(&engine, &claim.0, &runcmd::fenced_blocks(&claim.0.text), &claim.1) {
-            return Err("local command box is held for review or its AI is switched off".into());
-        }
+    if let Some(mode) = automatic {
+        check_automatic_box(&engine, id, &claim.0, &claim.1, mode)?;
+        command_guard::hold(&engine, id, index, &claim.0, &claim.1, &cwd)?;
     }
-    run_claimed_block(&engine, id, index, claim, &cwd, false).await
+    run_claimed_block(&engine, id, index, claim, &cwd, false, automatic).await
 }
 
 /// The second value distinguishes Consilium's temporary workspace from an
@@ -2917,17 +2977,24 @@ async fn run_claimed_block(
     (event, block, guard): (Event, runcmd::Block, runcmd::RunGuard),
     cwd: &std::path::Path,
     edited: bool,
+    automatic: Option<AutomaticRun>,
 ) -> Result<Event, String> {
     let scratch = engine.data.join("run");
     runcmd::check(&block)?;
     let cage = isolation::prepare(engine, id, &block, cwd).await?;
+    let seen = council_changes::before(engine, cwd).await;
+    if let Some(mode) = automatic {
+        check_automatic_box(engine, id, &event, &block, mode)?;
+        if command_workspace(engine, id)? != cwd {
+            return Err("the project folder changed while preparing the command box".into());
+        }
+    }
     let code = block.code.clone();
     // Durable receipt before anything starts: a crash mid-run can't lead to a second run.
     runcmd::mark_started(&engine.data.join("run-started"), id, &event.id, index)?;
     command_outcomes::run_and_record(
         guard,
         || async {
-            let seen = council_changes::before(engine, cwd).await;
             let outcome = live_runs::command_box(&engine.data, id, &event.sender, cage.run(engine, id, &event.sender, cwd, |cwd| async move {
                 if edited {
                     runcmd::run_edited_command(&block, &cwd, &scratch).await

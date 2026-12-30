@@ -773,7 +773,7 @@ impl Store {
     pub fn set_workspace(&self, id: &str, folder: Option<&str>) -> Result<ConversationMeta, String> {
         let _lock = self.lock_metadata(id)?;
         let mut meta = self.meta_locked(id)?;
-        meta.workspace = match folder {
+        let workspace = match folder {
             None => None,
             Some(f) => {
                 let p = std::fs::canonicalize(f).map_err(|_| format!("{f} doesn't exist"))?;
@@ -783,6 +783,10 @@ impl Store {
                 Some(p.display().to_string())
             }
         };
+        if meta.workspace != workspace {
+            crate::auto_run::clear_project(&self.dir, id)?;
+            meta.workspace = workspace;
+        }
         self.write_meta(&meta)?;
         Ok(meta)
     }

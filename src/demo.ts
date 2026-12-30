@@ -1610,8 +1610,9 @@ export const demoApi = {
   sessionSafetyStatus: async () => null,
   sessionSafetyRestore: async () => "Demo: restored session safety snapshot",
   // Calls the app gained after demo mode was written; harmless no-ops in the browser preview.
-  chatAutoRun: async () => false,
-  setChatAutoRun: async (_c: string, on: boolean) => on,
+  chatAutoRun: async () => ({ on: false, full_capacity: false }),
+  setChatAutoRun: async (_c: string, on: boolean, fullCapacityWorkspace?: string) =>
+    ({ on, full_capacity: on && !!fullCapacityWorkspace }),
   recheckChatAutoRun: async (_conversation: string) => undefined,
   switchedOff: async () => [] as string[],
   setAiOn: async () => [] as string[],
