@@ -1445,6 +1445,17 @@ code {
   background: white;
 }
 
+.project-workspace-preview[data-kind="html"] {
+  display: flex;
+  flex-direction: column;
+}
+
+.project-workspace-preview[data-kind="html"] > iframe {
+  flex: 1 1 0;
+  min-height: 0;
+  height: auto;
+}
+
 /* What the workspace shows keeps its own colours: the app's theme stops at the workspace's own
    frame. A page that has both a light and a dark palette is told which to use by the Preview
    button in the workspace's header (preview-scheme.mjs); without a choice it gets this

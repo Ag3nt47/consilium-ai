@@ -67,7 +67,7 @@ function Get-PhysicalCandidate([string]$Address) {
     $candidates = foreach ($local in Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop) {
         $adapter = $adapters[[int]$local.InterfaceIndex]
         if ($null -eq $adapter -or -not $adapter.HardwareInterface -or
-            $adapter.Status -eq 'Disabled' -or (Test-TunnelName ($adapter.Name + ' ' + $adapter.InterfaceDescription))) {
+            $adapter.Status -ne 'Up' -or (Test-TunnelName ($adapter.Name + ' ' + $adapter.InterfaceDescription))) {
             continue
         }
         if (Test-SameSubnet $local.IPAddress $Address ([int]$local.PrefixLength)) {
@@ -275,6 +275,30 @@ function Invoke-SelfTest {
         throw 'Self-test failed to extract the selected route from Find-NetRoute.'
     }
 
+    # Windows keeps a disconnected adapter's last address, so a matching subnet alone is not a link.
+    & {
+        function Get-NetIPAddress {
+            [CmdletBinding()]
+            param([string]$AddressFamily)
+            [pscustomobject]@{ InterfaceIndex = 13; IPAddress = '192.168.4.163'; PrefixLength = 24 }
+            [pscustomobject]@{ InterfaceIndex = 23; IPAddress = '192.168.4.164'; PrefixLength = 24 }
+        }
+        function Get-NetAdapter {
+            [CmdletBinding()]
+            param([switch]$IncludeHidden)
+            [pscustomobject]@{ ifIndex = 13; Name = 'Wi-Fi'; InterfaceDescription = 'Fixture wireless'; HardwareInterface = $true; Status = 'Disconnected' }
+            [pscustomobject]@{ ifIndex = 23; Name = 'Ethernet'; InterfaceDescription = 'Fixture wired'; HardwareInterface = $true; Status = $wiredStatus }
+        }
+        $wiredStatus = 'Up'
+        $chosen = @(Get-PhysicalCandidate '192.168.4.90')
+        if ($chosen.Count -ne 1 -or $chosen[0].InterfaceIndex -ne 23) {
+            throw 'Self-test chose a disconnected adapter over the connected one.'
+        }
+        $wiredStatus = 'Disconnected'
+        if (@(Get-PhysicalCandidate '192.168.4.90').Count -ne 0) {
+            throw 'Self-test offered a repair with no connected adapter.'
+        }
+    }
     $folder = Join-Path ([IO.Path]::GetTempPath()) "consilium-mesh-test-$([guid]::NewGuid())"
     $StateFile = Join-Path $folder 'repair.json'
     $fixture = @{ RoutePresent = $false; PermitRemoval = $false }

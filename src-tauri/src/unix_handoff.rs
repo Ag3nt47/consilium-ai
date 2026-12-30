@@ -10,7 +10,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const WORKER_ARG: &str = "--unix-handoff-worker";
-const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+/// Before it reports ready, the helper hashes the installed and the new executable, which takes over
+/// ten seconds on a busy Mac. A helper that fails exits, and that is noticed at once.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(30);
 const EXIT_LIMIT: Duration = Duration::from_secs(60);
 const RECORD_LIMIT: u64 = 64 * 1024;
 

@@ -1405,7 +1405,7 @@ export const demoApi = {
     const load = Object.entries(demoWindowFiles).find(([file]) => file.endsWith(`/${name}`))?.[1];
     if (!load) throw new Error(`The demo has no file at ${path}.`);
     const content = await load();
-    return { path, name, workspace_root: expectedWorkspace, kind: "html" as const, content, url: null, file_revision: "demo", revision: "demo", size: content.length };
+    return { path, name, workspace_root: expectedWorkspace, kind: "html" as const, content, source_omitted: false, url: null, file_revision: "demo", revision: "demo", size: content.length };
   },
   tasksStagePlan: async (_id: string, plan: string, priority: TaskPriority) => {
     const titles = plan.split(/\r?\n/).map((line) => line
