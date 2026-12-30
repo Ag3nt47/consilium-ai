@@ -16,9 +16,11 @@
 .screen-top { position: absolute; inset: 0; }
 .screen-stage[data-view="difference"] .screen-top { mix-blend-mode: difference; }
 .screen-fit { position: relative; width: 100%; overflow: hidden; }
-.screen-fit iframe { position: absolute; left: 0; top: 0; border: 0; color-scheme: light; background: Canvas; transform-origin: 0 0; }
+.screen-fit iframe { position: absolute; left: 0; top: 0; border: 0; color-scheme: light; background: Canvas; transform-origin: 0 0; pointer-events: none; }
+/* A link in the page would lead out to the network, so the page is only looked at. */
 .screen-catch { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; background: none; cursor: crosshair; }
 .screen-mark { position: absolute; display: grid; place-items: center; width: 22px; height: 22px; margin: -11px 0 0 -11px; border: 2px solid var(--k-well); border-radius: 50%; background: var(--k-warn); color: var(--k-well); font: 700 var(--k-type-2) var(--k-figures); pointer-events: none; }
+.screen-spot { position: absolute; width: 29px; height: 29px; margin: -15px 0 0 -15px; pointer-events: none; background: linear-gradient(var(--k-warn), var(--k-warn)) center / 3px 100% no-repeat, linear-gradient(var(--k-warn), var(--k-warn)) center / 100% 3px no-repeat; outline: 2px solid var(--k-well); }
 .screen-beside { display: grid; grid-template-columns: 1fr 1fr; gap: var(--k-4); }
 .screen-beside figure { margin: 0; min-width: 0; }
 .screen-beside figcaption { margin-top: var(--k-1); color: var(--k-dim); font-size: var(--k-type-2); }

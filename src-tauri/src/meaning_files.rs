@@ -10,6 +10,7 @@
 
 use super::{embed, hash, lock, record_size, Config, EmbedError, Embedder, Index, Key, Manners, Message, FORM};
 use crate::library::{Asked, ByMeaning, ModelState, Take};
+use crate::library_files::Print;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,10 @@ impl Files {
         kept.index.as_mut().filter(|index| index.owner() == owner).map(look)
     }
 
+    fn full(&self, index: &Index) -> bool {
+        index.size() + BATCH * record_size(index.dims()) > self.cap
+    }
+
     fn write(&self, index: &Index) -> Result<(), String> {
         std::fs::create_dir_all(&self.folder).and_then(|()| crate::store::write_atomic(&self.file(), &index.to_bytes()))
             .map_err(|error| format!("The vectors of the files could not be saved: {error}"))
@@ -117,7 +122,7 @@ impl Files {
         let mut added = 0;
         for batch in missing.chunks(BATCH) {
             let started = Instant::now();
-            if self.with(&owner, |index| index.size() + BATCH * record_size(index.dims()) > self.cap).unwrap_or(true) || !self.polite(stop).await {
+            if self.with(&owner, |index| self.full(index)).unwrap_or(true) || !self.polite(stop).await {
                 break;
             }
             let texts: Vec<String> = batch.iter().map(|take| format!("{opening}{}", take.text)).collect();
@@ -178,6 +183,16 @@ impl ByMeaning for Files {
             lock(&self.kept).problem = done.as_ref().err().cloned().unwrap_or_default();
             done
         })
+    }
+
+    fn unknown(&self, passages: &[(Key, Print)]) -> HashSet<Key> {
+        let Some((_, _, owner)) = self.model() else { return HashSet::new() };
+        self.with(&owner, |index| {
+            if self.full(index) {
+                return HashSet::new();
+            }
+            passages.iter().filter(|(key, print)| !index.has(key, print)).map(|(key, _)| *key).collect()
+        }).unwrap_or_else(|| passages.iter().map(|(key, _)| *key).collect())
     }
 
     fn keep_only(&self, folder: Key, passages: &HashSet<Key>) {

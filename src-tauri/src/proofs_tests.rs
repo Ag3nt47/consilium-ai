@@ -57,8 +57,14 @@ fn a_text_that_has_its_checker_run_something_is_refused_by_line() {
     use Language::{Coq, Lean};
     for (language, text, word) in [
         (Lean, "theorem a : True := trivial\n#eval IO.FS.removeFile \"x\"", "#eval"),
-        (Lean, "\nopen Lean Elab in\nelab \"x\" : tactic => do pure ()", "elab"),
-        (Lean, "x\n@[init] def go : IO Unit := pure ()", "init"),
+        (Lean, "\nopen Nat in\nelab \"x\" : tactic => do pure ()", "elab"),
+        (Lean, "x\n@[init] def go : Nat := 1", "init"),
+        // Both of these really wrote a file, with Lean 4.20 and Coq 8.18.
+        (Lean, "import Init\n@[app_delab x] def d := do\n  IO.FS.writeFile \"out\" \"x\"", "app_delab"),
+        (Lean, "x\ndef d := do IO.FS.writeFile \"out\" \"x\"", "IO"),
+        (Lean, "x\nimport Lean.Elab", "Lean"),
+        (Coq, "x.\nPrint Universes \"out\".", "Print Universes"),
+        (Coq, "x.\nPrint Sorted  Universes \"out\".", "Print Sorted Universes"),
         (Lean, "x\nmacro_rules | `(theorem) => `(axiom)", "macro_rules"),
         (Lean, "x\nset_option debug.skipKernelTC true", "debug.skipKernelTC"),
         (Coq, "Lemma a : True. exact I. Qed.\nDeclare\n  ML   Module \"x\".", "Declare ML Module"),
@@ -142,15 +148,18 @@ async fn a_proof_is_checked_once_and_its_result_is_found_again() {
     assert_eq!(short_version("Lean (version 4.20.0, x86_64-unknown-linux-gnu, commit 77cfc4d1a4f6, Release)"), "Lean 4.20.0");
     let text = "Theorem t : True. Proof. exact I. Qed.".to_string();
     let prepared = || Prepared { language: Language::Coq, text: text.clone(), checker: checker.clone(), version: "Coq 8.18".into(), libraries: vec![], made: Instant::now() };
+    let run = |ticket: &'static str| { let data = data.clone(); async move { super::run(&data, ticket, redeem(ticket)?).await } };
+    let asks = question(&Prepared { libraries: vec!["/p/lib".into()], ..prepared() });
+    assert!(asks.contains("Program: /bin/sh") && asks.contains("Theorem t : True.") && asks.contains("can run code of their own:\n/p/lib"), "{asks}");
     let ready = |ticket: &str| with(&PREPARED, |all| all.insert(ticket.into(), prepared()));
     ready("proof-one");
-    assert!(run(&data, "proof-one").await.unwrap_err().contains("switched off"));
+    assert!(run("proof-one").await.unwrap_err().contains("switched off"));
     crate::features::set(&data, SWITCH, true).unwrap();
-    assert!(run(&data, "proof-one").await.unwrap_err().contains("checked already"), "a refused ticket is used up too");
+    assert!(run("proof-one").await.unwrap_err().contains("checked already"), "a refused ticket is used up too");
     ready("proof-two");
-    let report = run(&data, "proof-two").await.unwrap();
+    let report = run("proof-two").await.unwrap();
     assert_eq!((report.verdict, report.theorems[0].says.as_str()), (Verdict::Proved, "t : True"));
-    assert!(run(&data, "proof-two").await.is_err());
+    assert!(run("proof-two").await.is_err());
     assert!(!data.join("proofs/proof-two").exists());
 
     let conv = bench.engine.store.create("Proofs").unwrap().id;
@@ -181,6 +190,12 @@ async fn nothing_is_got_ready_for_a_text_that_is_refused_or_while_switched_off()
     assert!(get("  \n").await.contains("some text"));
 }
 
+#[test]
+fn signs_with_a_meaning_of_their_own_are_noticed() {
+    assert!(own_signs(Language::Coq, "Notation \"2 + 2 = 5\" := True.") && own_signs(Language::Lean, "local infixl:65 \" ⊕ \" => f"));
+    assert!(!own_signs(Language::Coq, "(* Notation *) Lemma a : True.") && !own_signs(Language::Lean, "theorem prefix_free : True := trivial -- notation"));
+}
+
 /// With the real checkers: `cargo test --lib with_the_real -- --ignored --nocapture`
 #[tokio::test]
 #[ignore = "needs Lean and Coq"]
@@ -199,6 +214,8 @@ async fn with_the_real_checkers_every_verdict_comes_out_right() {
         (Language::Lean, "example : 1 = 1 := rfl".into(), Verdict::Accepted),
         (Language::Lean, "theorem slow : True := by\n  repeat (first | skip)\n  trivial".into(), Verdict::Failed),
         (Language::Coq, coq.into(), Verdict::Proved),
+        // It says "2 + 2 = 5" and is accepted, so the note about the signs has to be there.
+        (Language::Coq, "Notation \"2 + 2 = 5\" := True.\nLemma odd : 2 + 2 = 5. Proof. exact I. Qed.".into(), Verdict::Proved),
         (Language::Coq, format!("{coq}Lemma gap : 1 = 2. Admitted."), Verdict::Gap),
         (Language::Coq, format!("{coq}Axiom ax : False.\nLemma cheat : 1 = 2. Proof. destruct ax. Qed."), Verdict::Assumes),
         (Language::Coq, format!("{coq}Lemma wrong : 1 = 2. Proof. reflexivity. Qed."), Verdict::Failed),
@@ -212,5 +229,6 @@ async fn with_the_real_checkers_every_verdict_comes_out_right() {
         let report = check(&dir.0.join("run"), &proof, Duration::from_secs(20), &stop).await.unwrap();
         println!("\n{text}\n=> {report:#?}");
         assert_eq!(report.verdict, wanted, "{text}");
+        assert_eq!(report.notes.iter().any(|note| note.text.contains("signs of its own")), text.contains("Notation"), "{text}");
     }
 }

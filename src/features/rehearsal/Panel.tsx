@@ -92,7 +92,7 @@ function Outcome({ ctx, report, all, open, refresh }: { ctx: FeatureContext; rep
       <div className="kit-row">
         <button type="button" className="btn primary" onClick={() => { ctx.offerDraft(reportText(report)); ctx.toast("The outcome is in the message box."); }}>Put in the message</button>
         {report.applied ? <Badge tone="good" mark>In the project</Badge>
-          : report.files.length > 0 && <button type="button" className="btn ghost" disabled={busy} onClick={() => void act(() => takeOver({ id: report.id }))}>Make these changes in the project</button>}
+          : report.files.length > 0 && !report.links_made && <button type="button" className="btn ghost" disabled={busy} onClick={() => void act(() => takeOver({ id: report.id }))}>Make these changes in the project</button>}
         <button type="button" className="btn ghost" disabled={busy} onClick={() => void act(() => forget({ id: report.id }))}>Delete this rehearsal</button>
       </div>
     </Section>

@@ -152,13 +152,15 @@ async fn answer(data: &Path, request: Request) -> Response {
     match request.wanted {
         Wanted::Folders => {}
         Wanted::Search { query } => {
+            let mut found: Vec<(usize, Passage)> = Vec::new();
             for (name, root) in shared.into_iter().take(MAX_FOLDERS) {
-                if let Ok(found) = crate::library::search_there(&root, &query, 8).await {
-                    response.hits.extend(found.into_iter().map(|hit| passage(&name, hit)));
+                if let Ok(hits) = crate::library::search_there(&root, &query, 8).await {
+                    found.extend(hits.into_iter().enumerate().map(|(rank, hit)| (rank, passage(&name, hit))));
                 }
             }
             // The best of each folder first, so that a long list of one does not hide another.
-            response.hits.truncate(MAX_HITS);
+            found.sort_by_key(|(rank, _)| *rank);
+            response.hits = found.into_iter().map(|(_, hit)| hit).take(MAX_HITS).collect();
         }
         Wanted::Files { folder } => match shared.into_iter().find(|(name, _)| *name == folder) {
             None => response.error = Some("That folder is not ticked for linked computers there.".into()),
@@ -314,6 +316,8 @@ fn merge(answers: Vec<(String, Vec<Passage>)>, most: usize) -> Vec<Merged> {
                     one.older.push(before);
                     one.older.extend(same);
                     (one.text, one.heading, one.how) = (hit.text.clone(), hit.heading.clone(), hit.how);
+                    // The old text no longer stands for this result.
+                    prints.retain(|_, known| *known != at);
                     prints.insert(print, at);
                 }
                 None => {

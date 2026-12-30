@@ -28,7 +28,10 @@ test("a proof is listed by its theorem, not by its imports", () => {
   assert.equal(heading(""), "");
 });
 
-test("a proof is checked by its ticket, once, and the AIs are told not to claim a check", () => {
-  assert.match(rust, /async fn run\(data: &Path, ticket: &str\)[^{]*\{\n\s+let proof = with\(&PREPARED, \|all\| all\.remove\(ticket\)\)/);
+test("a proof is checked by its ticket, once, after a yes in the system's own dialog, and the AIs are told not to claim a check", () => {
+  assert.match(rust, /fn redeem\(ticket: &str\)[^{]*\{\n\s+with\(&PREPARED, \|all\| all\.remove\(ticket\)\)/);
+  const command = rust.slice(rust.indexOf("pub async fn proofs_run("), rust.indexOf("pub async fn proofs_stop("));
+  const [redeem, ask, run] = ["redeem(&ticket)?", "confirm_pages(", "run(&engine.data"].map((part) => command.indexOf(part));
+  assert.ok(redeem > 0 && redeem < ask && ask < run);
   assert.match(rust, /never say a proof was checked unless the human gives you the result/);
 });

@@ -4,7 +4,7 @@ Sends a screenshot or mock-up to the AI you choose with a request to rebuild it 
 
 1. Choose or drop a picture and say at what size it was taken. Nothing is sent before you press Send. The picture then goes to that AI as an ordinary attachment.
 2. The AI answers in the chat. The panel shows its page over the picture, beside it, or only what differs.
-3. Click a place that is wrong and say what is wrong there. The marks go to the AI with their position in the page's own pixels.
+3. Click a place that is wrong, or go there with the arrow keys and press Enter, and say what is wrong there. The marks go to the AI with their position in the page's own pixels.
 
 The page is shown without scripts and without any connection, whatever it contains. "Copy the page" gives you its text.
 

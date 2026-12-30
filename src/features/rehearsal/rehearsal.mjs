@@ -31,6 +31,7 @@ export function limits(report) {
     `The copy had ${some(report.copied, "file")}${report.history ? " and the Git history" : " and no Git history"}.`,
     report.links > 0 && `${some(report.links, "link")} ${report.links === 1 ? "was" : "were"} left out.`,
     report.ignored > 0 && `${some(report.ignored, "file or folder that Git ignores", "files or folders that Git ignores")} ${report.ignored === 1 ? "was" : "were"} made too.`,
+    report.links_made > 0 && `The change made ${some(report.links_made, "link")}, which cannot be taken over from here.`,
     report.beyond > 0 && `${some(report.beyond, "more changed file is", "more changed files are")} not listed.`,
   ].filter(Boolean).join(" ");
 }

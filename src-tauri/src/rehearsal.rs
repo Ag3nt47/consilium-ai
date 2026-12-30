@@ -12,7 +12,7 @@
 //! passed off as harmless. The copy has the project's Git history but none of its remotes, so a push
 //! has nowhere to go.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -178,8 +178,12 @@ pub struct Report {
     ignored: usize,
     /// How many more files changed than are listed.
     beyond: usize,
-    /// Files of the REAL project that changed while the rehearsal ran.
+    /// Files of the REAL project that changed while the rehearsal ran: all that the change touched
+    /// too, and the first of the others.
     outside: Vec<String>,
+    /// Links the change made. They are not looked into, so such an outcome is not taken over.
+    #[serde(default)]
+    links_made: usize,
     history: bool,
     links: usize,
     copied: usize,
@@ -252,8 +256,8 @@ fn refused(block: &Block, workspace: &Path) -> Result<(), String> {
     if ["sudo", "pkexec", "doas", "runas"].iter().any(|word| lower.split(|c: char| !c.is_alphanumeric()).any(|part| part == *word)) {
         return Err("A rehearsal does not ask for administrator rights: they reach the whole computer, not only the copy.".into());
     }
-    let real = crate::worktree::plain(workspace).to_string_lossy().to_lowercase();
-    if real.len() > 3 && (lower.contains(&real) || lower.replace('\\', "/").contains(&real.replace('\\', "/"))) {
+    let names = [Some(workspace.to_path_buf()), workspace.canonicalize().ok()].into_iter().flatten().map(|path| crate::worktree::plain(&path).to_string_lossy().to_lowercase());
+    if names.into_iter().any(|real| real.len() > 3 && (lower.contains(&real) || lower.replace('\\', "/").contains(&real.replace('\\', "/")))) {
         return Err("The command names the real project's folder, so it would change that and not the copy. Use paths inside the project.".into());
     }
     Ok(())
@@ -294,7 +298,7 @@ async fn rehearse_in(home: &Path, copy: &Path, id: &str, asked: &Prepared, step:
     let (real, was, history) = tokio::task::spawn_blocking(move || {
         let real = list(&root, everything)?;
         let history = copy_project(&root, &real, &to)?;
-        let was = Listing { files: real.files.keys().filter_map(|path| Some((path.clone(), seen(&to.join(path))?))).collect(), ..Listing::default() };
+        let was = Listing { links: 0, files: real.files.keys().filter_map(|path| Some((path.clone(), seen(&to.join(path))?))).collect(), ..Listing::default() };
         Ok::<_, String>((real, was, history))
     }).await.map_err(blocking("the copy could not be made"))??;
     let stopped = || if stop.is_cancelled() { Err("stopped".to_string()) } else { Ok(()) };
@@ -309,7 +313,9 @@ async fn rehearse_in(home: &Path, copy: &Path, id: &str, asked: &Prepared, step:
         let (root, copy) = (asked.workspace.clone(), copy.to_path_buf());
         was = tokio::task::spawn_blocking(move || {
             let mut was = was;
-            for (path, kind) in differences(&was, &copy, &list(&copy, everything)?) {
+            let now = list(&copy, everything)?;
+            was.links = now.links;
+            for (path, kind) in differences(&was, &copy, &now) {
                 if kind == Kind::Added {
                     let _ = std::fs::remove_file(copy.join(&path));
                 } else {
@@ -326,8 +332,10 @@ async fn rehearse_in(home: &Path, copy: &Path, id: &str, asked: &Prepared, step:
     stopped()?;
     step("compare");
     let (root, from, at) = (asked.workspace.clone(), copy.to_path_buf(), home.to_path_buf());
-    let (files, beyond, ignored) = tokio::task::spawn_blocking(move || {
-        let mut found = differences(&was, &from, &list(&from, everything)?);
+    let (files, beyond, ignored, links_made) = tokio::task::spawn_blocking(move || {
+        let now = list(&from, everything)?;
+        let links_made = now.links.saturating_sub(was.links);
+        let mut found = differences(&was, &from, &now);
         // Written again with the same content is not a change.
         found.retain(|(path, kind)| *kind != Kind::Changed || !same_bytes(&root.join(path), &from.join(path)));
         let beyond = found.len().saturating_sub(MAX_CHANGED);
@@ -343,7 +351,7 @@ async fn rehearse_in(home: &Path, copy: &Path, id: &str, asked: &Prepared, step:
         let ignored = if history && !everything {
             git(&from, &["status", "--porcelain", "-z", "--ignored"]).map(|out| out.split('\0').filter(|line| line.starts_with("!! ")).count()).unwrap_or(0)
         } else { 0 };
-        Ok::<_, String>((files, beyond, ignored))
+        Ok::<_, String>((files, beyond, ignored, links_made))
     }).await.map_err(blocking("the copy could not be compared"))??;
     let mut after = None;
     if let Some(check) = &asked.check {
@@ -354,13 +362,15 @@ async fn rehearse_in(home: &Path, copy: &Path, id: &str, asked: &Prepared, step:
     let root = asked.workspace.clone();
     let links = real.links;
     let copied = real.files.len();
+    let touched: HashSet<String> = files.iter().map(|file| file.path.clone()).collect();
     let outside = tokio::task::spawn_blocking(move || {
         let now = list(&root, everything).unwrap_or_default();
-        differences(&real, &root, &now).into_iter().map(|(path, _)| path).take(50).collect::<Vec<_>>()
+        let (both, others): (Vec<_>, Vec<_>) = differences(&real, &root, &now).into_iter().map(|(path, _)| path).partition(|path| touched.contains(path));
+        both.into_iter().chain(others.into_iter().take(50)).collect::<Vec<_>>()
     }).await.map_err(blocking("the project could not be looked at again"))?;
     let report = Report {
         id: id.into(), at_ms: crate::store::now_ms(), workspace: asked.workspace.clone(), lang: asked.change.lang.clone(), code: asked.change.code.clone(),
-        check: asked.check.as_ref().map(|check| check.code.clone()).unwrap_or_default(), change, before, after, files, ignored, beyond, outside, history, links, copied, applied: false,
+        check: asked.check.as_ref().map(|check| check.code.clone()).unwrap_or_default(), change, before, after, files, ignored, beyond, outside, links_made, history, links, copied, applied: false,
     };
     save(home, &report)?;
     Ok(report)
@@ -389,7 +399,13 @@ fn kept(data: &Path, workspace: &Path) -> Vec<Report> {
     for entry in std::fs::read_dir(data.join(FOLDER)).into_iter().flatten().flatten() {
         let id = entry.file_name().to_string_lossy().into_owned();
         match read(data, &id) {
-            Ok(report) => all.push(report),
+            Ok(report) => {
+                // A copy that something still held open could not be deleted at the end.
+                if !running.contains(&id) && entry.path().join("copy").exists() {
+                    let _ = std::fs::remove_dir_all(entry.path().join("copy"));
+                }
+                all.push(report);
+            }
             Err(_) if uuid::Uuid::parse_str(&id).is_ok() && !running.contains(&id) => { let _ = std::fs::remove_dir_all(entry.path()); }
             Err(_) => {}
         }
@@ -429,9 +445,13 @@ fn blocked(home: &Path, report: &Report) -> Option<String> {
     if report.beyond > 0 {
         return Some("Too many files changed to take them over from here.".into());
     }
+    if report.links_made > 0 {
+        return Some("The change made links, and those cannot be taken over from here. Run it in the project itself.".into());
+    }
     let moved: Vec<&str> = report.files.iter().filter(|file| {
         let real = report.workspace.join(&file.path);
-        !inside(&report.workspace, &file.path) || match file.kind {
+        // What was edited while the rehearsal ran is not in its outcome, and would be lost.
+        report.outside.contains(&file.path) || !inside(&report.workspace, &file.path) || match file.kind {
             Kind::Added => real.symlink_metadata().is_ok(),
             _ => !same_bytes(&real, &home.join("before").join(&file.path)),
         }
@@ -522,7 +542,7 @@ fn prepare(data: &Path, workspace: &Path, change: Block, check: &str, everything
         refused(check, workspace).map_err(|why| format!("The check: {why}"))?;
     }
     let listing = list(workspace, everything)?;
-    let risk = (!is_patch(&change)).then(|| runcmd::risky(&change.code)).flatten();
+    let risk = (!is_patch(&change)).then(|| runcmd::risky(&change.code)).flatten().or_else(|| check.as_ref().and_then(|check| runcmd::risky(&check.code)));
     let ticket = uuid::Uuid::new_v4().to_string();
     with(&PREPARED, |all| {
         all.retain(|_, one| one.made.elapsed() < WAITS);
@@ -624,6 +644,9 @@ pub async fn rehearsal_take_over(window: tauri::Webview, state: State<'_>, id: S
         return Err("This is allowed in Consilium's main window.".into());
     }
     let engine = state.engine.clone();
+    if !crate::features::is_on(&engine.data, SWITCH) {
+        return Err("Rehearsing on a copy is switched off.".into());
+    }
     let report = read(&engine.data, &id)?;
     if let Some(why) = blocked(&home_of(&engine.data, &id)?, &report) {
         return Err(why);

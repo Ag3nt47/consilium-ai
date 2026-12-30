@@ -26,6 +26,10 @@ async fn passages_are_learned_once_found_by_their_topic_and_kept_over_a_restart(
     assert_eq!(files.take_in([7; 16], all(), &stop).await.unwrap(), 0, "known already");
     assert_eq!(files.take_in([8; 16], vec![take(4, "another trail")], &stop).await.unwrap(), 1);
     assert_eq!(files.nearest([7; 16], "a hike", 1).await.unwrap(), [[1; 16]], "another folder's passages are not given");
+    let known = |n: u8| ([n; 16], [n; 8]);
+    assert_eq!(files.unknown(&[known(1), known(9), ([2; 16], [0; 8])]), HashSet::from([[9; 16], [2; 16]]), "a new one and a changed one");
+    let full = Files { cap: files.state().bytes as usize, ..Files::new(&data.0, config.clone(), POLITE) };
+    assert!(full.state().kept == 4 && full.unknown(&[known(9)]).is_empty(), "no room, so nothing is read for it");
     let asked = server.requests();
     assert_eq!(files.like([7; 16], &[[1; 16]], 9).first(), Some(&[2; 16]));
     assert_eq!(server.requests(), asked, "likeness is worked out from what is known");

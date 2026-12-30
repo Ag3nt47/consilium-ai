@@ -130,6 +130,10 @@ pub fn read(root: &Path, relative: &str) -> Option<String> {
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
+    // Git still names the files of a folder that was replaced by a link to somewhere else.
+    if !path.parent()?.canonicalize().ok()?.starts_with(root.canonicalize().ok()?) {
+        return None;
+    }
     let bytes = std::fs::read(&path).ok()?;
     if bytes.iter().take(8_192).any(|byte| *byte == 0) {
         return None;
@@ -634,6 +638,21 @@ mod tests {
         let shown = read(&data.0, "deploy.md").unwrap();
         assert!(!shown.contains(&key) && !shown.contains("swordfish"));
         assert_eq!(shown.lines().nth(5), Some("after"), "the lines are still where they were");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_folder_is_not_followed_even_where_git_still_names_what_was_there() {
+        let (data, away) = (temp("library-links"), temp("library-links-away"));
+        write(&away.0, "x.md", "tulip from elsewhere");
+        write(&data.0, "notes/x.md", "crocus");
+        crate::restore::git(&data.0, &["init", "-q"]).unwrap();
+        crate::restore::git(&data.0, &["add", "."]).unwrap();
+        std::fs::remove_dir_all(data.0.join("notes")).unwrap();
+        std::os::unix::fs::symlink(&away.0, data.0.join("notes")).unwrap();
+        std::os::unix::fs::symlink(away.0.join("x.md"), data.0.join("y.md")).unwrap();
+        assert!(best(&Folder::read(&data.0, None).unwrap(), "tulip").is_empty());
+        assert_eq!(read(&data.0, "notes/x.md"), None);
     }
 
     #[test]

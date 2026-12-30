@@ -5,7 +5,7 @@ export interface ModelState { model: string; kept: number; bytes: number; proble
 export type How = "words" | "meaning" | "both";
 export interface Hit { path: string; start: number; end: number; heading: string; text: string; how: How; modified: number; tags: string[]; linked_from: number }
 export interface Answer { hits: Hit[]; files: number; passages: number; left_out: LeftOut; model: ModelState; problem: string | null }
-export interface Source { id: string; kind: "project" | "vault"; name: string; path: string; there: boolean; for_ais: boolean; shared: boolean }
+export interface Source { id: string; kind: "project" | "vault" | "shared"; name: string; path: string; there: boolean; for_ais: boolean; shared: boolean }
 export interface Sources { sources: Source[]; found: { name: string; path: string }[]; model: ModelState }
 export interface Around { from: number; lines: string[]; of: number; linked_from: string[] }
 export interface Place { computer: string; folder: string; path: string; start: number; end: number; modified: number }
@@ -31,15 +31,17 @@ const NOTES = [
 const MODEL: ModelState = { model: "nomic-embed-text", kept: 1_912, bytes: 1_588_000, problem: "" };
 let vaults: Source[] = [{ id: "demo-vault", kind: "vault", name: "Second brain", path: "/home/you/Second brain", there: true, for_ais: false, shared: false }];
 let project: Source = { id: "project", kind: "project", name: "consilium-ai", path: "/home/you/consilium-ai", there: true, for_ais: false, shared: true };
+// The project of another conversation that linked computers may search.
+let elsewhere: Source[] = [{ id: "demo-shared", kind: "shared", name: "old-site", path: "/home/you/old-site", there: true, for_ais: false, shared: true }];
 let found = [{ name: "Recipes", path: "/home/you/Recipes" }];
 const matching = (hits: Hit[], query: string) => {
   const words = query.toLowerCase().split(/\s+/).filter((word) => word.length > 2);
   const tags = words.filter((word) => word.startsWith("tag:")).map((word) => word.slice(4).replace("#", "")), rest = words.filter((word) => !word.startsWith("tag:"));
   return hits.filter((hit) => tags.every((tag) => hit.tags.some((own) => own === tag || own.startsWith(`${tag}/`))) && (!rest.length || rest.some((word) => `${hit.path} ${hit.text}`.toLowerCase().includes(word.replace(/s$/, "")))));
 };
-const corpus = (source: string) => (source === "project" ? PROJECT : NOTES);
+const corpus = (source: string) => (source === "project" ? PROJECT : source === "demo-shared" ? [] : NOTES);
 
-export const sources = command<{ conversation: string | null }, Sources>("library_sources", () => ({ sources: [project, ...vaults], found, model: MODEL }));
+export const sources = command<{ conversation: string | null }, Sources>("library_sources", () => ({ sources: [project, ...vaults, ...elsewhere], found, model: MODEL }));
 export const search = command<In & { query: string }, Answer>("library_search", ({ source, query }) => ({
   hits: matching(corpus(source), query), model: MODEL, problem: null, ...(source === "project" ? { files: 412, passages: 1_640, left_out: { large: 9, private: 2, beyond: 0 } } : { files: 118, passages: 272, left_out: { large: 0, private: 0, beyond: 0 } }),
 }));
@@ -56,6 +58,7 @@ export const addVault = command<{ path: string }, void>("library_vault_add", ({ 
 export const removeVault = command<{ id: string }, void>("library_vault_remove", ({ id }) => { vaults = vaults.filter((one) => one.id !== id); });
 export const tick = command<{ conversation: string | null; id: string; what: "for_ais" | "shared"; on: boolean }, void>("library_tick", ({ id, what, on }) => {
   if (id === "project") project = { ...project, [what]: on };
+  if (what === "shared" && !on) elsewhere = elsewhere.filter((one) => one.id !== id);
   vaults = vaults.map((one) => (one.id === id ? { ...one, [what]: on } : one));
 });
 export const forget = command<object, void>("library_forget", () => { MODEL.kept = 0; MODEL.bytes = 0; });

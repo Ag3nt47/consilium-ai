@@ -30,6 +30,9 @@ fn the_same_passage_on_two_computers_is_one_result_and_an_older_version_stands_b
     let mut old: Vec<&str> = release.older.iter().map(|place| place.computer.as_str()).collect();
     old.sort_unstable();
     assert_eq!(old, ["", "Desk"]);
+    // The older text again, once the newer one is shown, is an older version and not the same text.
+    let late = merge(vec![("a".into(), vec![hit("r.md", older, 1)]), ("b".into(), vec![hit("r.md", newer, 9)]), ("c".into(), vec![hit("r.md", older, 1)])], 9);
+    assert_eq!((late.len(), late[0].text.as_str(), late[0].also.len(), late[0].older.len()), (1, newer, 0, 2), "{late:#?}");
     // Two files with the same name and nothing else in common are two results.
     assert_eq!(merge(vec![("a".into(), vec![hit("README.md", "about apples and pears in autumn", 1)]), ("b".into(), vec![hit("README.md", "about engines and their many parts", 2)])], 9).len(), 2);
 }
@@ -68,6 +71,17 @@ async fn a_computer_answers_from_the_ticked_folders_only_and_only_while_switched
     assert_eq!(answer(data, request(Wanted::Files { folder: name })).await.files.len(), 1);
     let hidden = closed.0.file_name().unwrap().to_string_lossy().into_owned();
     assert!(answer(data, request(Wanted::Files { folder: hidden })).await.error.unwrap().contains("not ticked"));
+
+    // Two folders with many results do not hide the one of a third.
+    let many: Vec<_> = (0..3).map(|n| temp(&format!("peer-many-{n}"))).collect();
+    for (n, dir) in many.iter().enumerate() {
+        for file in 0..if n == 2 { 1 } else { 9 } {
+            std::fs::write(dir.0.join(format!("{file}.md")), format!("Cobalt note {n} {file}.")).unwrap();
+        }
+    }
+    std::fs::write(data.join("library.json"), serde_json::json!({ "shared": many.iter().map(|dir| &dir.0).collect::<Vec<_>>() }).to_string()).unwrap();
+    let hits = answer(data, search()).await.hits;
+    assert!(hits.len() == MAX_HITS && hits.iter().any(|hit| hit.text.contains("note 2")), "{hits:#?}");
 }
 
 /// Through the real dispatch of what linked computers send: an answer reaches the question once,

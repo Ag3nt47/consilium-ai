@@ -76,7 +76,11 @@ const checks = {
     await page.locator(".kit-dialog").getByRole("button", { name: "Allow" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".library-folder")[1].querySelector("input").checked);
     await page.getByRole("button", { name: "Add Recipes" }).click();
-    await page.locator(".library-folder").nth(2).waitFor();
+    await page.locator(".library-folder", { hasText: "/home/you/Recipes" }).waitFor();
+    // A project that another chat shared is seen from here, and can be unticked.
+    const other = page.locator(".library-folder", { hasText: "Project of another chat" });
+    await other.getByRole("switch", { name: "Linked computers may search it" }).click();
+    await other.waitFor({ state: "detached" });
     await turnOn(page, "library_linked");
     await page.getByRole("tab", { name: "Compare copies" }).click();
     await page.getByRole("button", { name: "Compare" }).click();
@@ -182,6 +186,16 @@ const checks = {
     await page.locator(".screen-catch").click({ position: { x: stage.width / 2, y: stage.height * 0.755 } });
     await page.getByRole("textbox", { name: "What differs at mark 1" }).fill("the button is green in the picture");
     await shoot(page, `picture-${theme}`);
+    const cross = page.getByRole("button", { name: /^Mark a place that differs/ });
+    await page.getByRole("textbox", { name: "What differs at mark 1" }).focus();
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await cross.evaluate((node) => node === document.activeElement), true, "the picture is reached with the Tab key");
+    for (const key of ["Shift+ArrowUp", "Shift+ArrowUp", "ArrowLeft"]) await page.keyboard.press(key);
+    await page.locator(".screen-spot").waitFor();
+    await shoot(page, `picture-keyboard-${theme}`);
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator(".screen-mark").nth(1).evaluate((node) => `${node.style.left} ${node.style.top}`), "49% 30%");
+    await page.getByRole("textbox", { name: "What differs at mark 2" }).fill("this line is lower");
     await page.getByRole("button", { name: "Send to Claude" }).click();
     await page.getByRole("combobox", { name: "Page", exact: true }).waitFor();
     await page.waitForFunction(() => document.querySelector(".screen-fit iframe").srcdoc.includes("#1d6b4f;color"));

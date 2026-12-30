@@ -33,7 +33,7 @@ export const prepare = command<{ conversation: string | null; language: Language
   const there = ["/home/you/consilium-ai/.lake/packages/mathlib/.lake/build/lib/lean"];
   return { ticket: waiting.ticket, checker: "Lean 4.20.0", program: "/home/you/.elan/toolchains/leanprover--lean4---v4.20.0/bin/lean", libraries: libraries ? there : [], libraries_there: there.length, theorems: (text.match(/^\s*(theorem|lemma)\b/gm) ?? []).length };
 });
-export const run = command<{ ticket: string }, Report>("proofs_run", ({ ticket }) => {
+export const run = command<{ ticket: string }, Report | null>("proofs_run", ({ ticket }) => {
   if (waiting?.ticket !== ticket) throw new Error("That proof was checked already, or has waited too long. Choose it again.");
   const { text, language } = waiting;
   waiting = null;

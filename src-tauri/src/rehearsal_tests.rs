@@ -81,6 +81,31 @@ async fn a_command_that_got_out_of_the_copy_is_found_out_and_a_newer_project_is_
     assert_eq!(std::fs::read_to_string(project.0.join("a.txt")).unwrap(), "edited since\n");
 }
 
+/// Another program, or another AI, works in the project while the rehearsal runs. Its edit of a file
+/// that the change touches too is in neither version, so taking the outcome over would undo it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_edit_made_while_the_rehearsal_ran_is_not_overwritten() {
+    let (data, project) = (temp("rehearsal-while-data"), project("rehearsal-while"));
+    let file = project.0.join("a.txt");
+    let id = uuid::Uuid::new_v4().to_string();
+    let edit = |step: &str| if step == "change" { std::fs::write(&file, "mine, written meanwhile\n").unwrap() };
+    let report = rehearse(&home_of(&data.0, &id).unwrap(), &id, &asked(&project, block("echo from the change > a.txt"), None), &edit, &CancellationToken::new()).await.unwrap();
+    assert_eq!((report.files.len(), report.outside.as_slice()), (1, &["a.txt".to_string()][..]));
+    assert!(take_over(&data.0, &id).unwrap_err().contains("changed since: a.txt"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine, written meanwhile\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_the_change_made_is_said_and_not_half_taken_over() {
+    let (data, project) = (temp("rehearsal-link-data"), project("rehearsal-link"));
+    let (id, done) = tried(&data.0, &asked(&project, block("rm a.txt && ln -s /etc/hosts a.txt"), Some("ln -sf gone.txt checked"))).await;
+    let report = done.unwrap();
+    assert_eq!((report.links_made, report.files.len()), (1, 1), "the check's own link is not counted");
+    assert!(take_over(&data.0, &id).unwrap_err().contains("links") && project.0.join("a.txt").is_file());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_stopped_rehearsal_leaves_nothing_and_a_slow_command_ends_with_it() {
@@ -135,6 +160,7 @@ fn getting_ready_counts_the_files_and_needs_the_switch() {
     let shown = prepare(&data.0, &project.0, block("rm -rf src"), "ls", false).unwrap();
     assert_eq!((shown.files, shown.history, shown.risk.is_some()), (4, true, true));
     assert_eq!(prepare(&data.0, &project.0, block("ls"), "", true).unwrap().files, 5, "everything means what Git ignores too");
+    assert!(prepare(&data.0, &project.0, block("ls"), "rm -rf src", false).unwrap().risk.is_some(), "the check runs too");
     assert!(prepare(&data.0, &project.0, block("ls"), "sudo ls", false).unwrap_err().starts_with("The check: "));
     let inside_project = project.0.join("data");
     std::fs::create_dir_all(&inside_project).unwrap();

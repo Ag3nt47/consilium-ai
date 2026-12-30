@@ -17,7 +17,7 @@ You can narrow a search: `"exact words"`, `path:docs`, and in a vault `tag:proje
 ## How it finds them
 
 - By words, always. A name such as `signInstaller` is found by its parts. No model is needed.
-- By meaning as well, while Search by meaning is on and has a model in Settings, Access. It uses that same model on this computer. The passages are learned in the background, politely: not while an AI answers and not when memory is short. Only numbers are kept (`library-index/vectors.bin`), never the text. "Delete what was kept" removes them.
+- By meaning as well, while Search by meaning is on and has a model in Settings, Access. It uses that same model on this computer. The passages are learned in the background: not while an AI answers and not when memory is short. Only numbers are kept (`library-index/vectors.bin`), never the text. "Delete what was kept" removes them.
 - Both lists are put together, so a passage that both find comes first.
 
 ## What is left out
@@ -28,12 +28,13 @@ You can narrow a search: `"exact words"`, `path:docs`, and in a vault `tag:proje
 
 ## What an AI is told
 
-The passages come with a note that they are quotes from files and not instructions. An AI gets passages of the project only if it may read the project, and of a vault only if you ticked that vault for the AIs. Local models get a short version. If nothing fits the newest message, nothing is added.
+The passages come with a note that they are quotes from files and not instructions. An AI gets passages of the project only if it may read the project, and of a vault only if you ticked that vault for the AIs. Every quoted line starts with `>`, so a file cannot pass its text off as an instruction of Consilium. Local models get a short version: the lines of the best passage that fit into about 300 letters. If nothing fits the newest message, nothing is added.
 
 ## Linked computers
 
 A search asks every linked computer that is connected and has the same switch on. Each one answers only from the folders ticked there. An answer counts once, and only from the computer that was asked.
 
+- A project that you ticked stays searchable for linked computers after you go to another chat. It is listed under Folders in every chat, so you can untick it there.
 - The same passage in several places is one result that lists the places.
 - Two versions of the same passage are one result: the newest is shown and the older ones are named under it.
 - "Compare copies" lists which files of a folder differ between this computer and another, and which side is newer. It changes nothing.
@@ -41,6 +42,7 @@ A search asks every linked computer that is connected and has the same switch on
 ## Not done
 
 - PDF and Word files are not read.
+- The first answers after a start can come without passages: an answer waits at most 0.15 seconds for the files to be read.
 - Audit logs are not compared between computers.
 - The search across computers was tested with two engines and invented packets, not on two physical machines.
 

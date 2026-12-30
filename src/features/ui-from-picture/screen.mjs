@@ -19,6 +19,14 @@ export function buildRequest({ width, height, scale, notes }) {
   ].filter(Boolean).join("\n\n");
 }
 
+const WAY = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+/** The place for the next mark after an arrow key: a small step, or a large one with Shift. Null for
+ *  another key. */
+export function moved(spot, key, far) {
+  const way = WAY[key], step = far ? 0.1 : 0.01, within = (at) => Math.min(1, Math.max(0, Math.round(at * 100) / 100));
+  return way ? { x: within(spot.x + way[0] * step), y: within(spot.y + way[1] * step) } : null;
+}
+
 /** The corrections, each with its place on the page. */
 export function fixRequest(marks, { width, height, scale }) {
   const list = marks.filter((mark) => mark.text.trim()).map((mark, at) => `${at + 1}. At ${Math.round(mark.x * width / scale)}, ${Math.round(mark.y * height / scale)}: ${mark.text.trim().replace(/\s+/g, " ")}`);

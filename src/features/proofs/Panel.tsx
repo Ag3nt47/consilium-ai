@@ -56,7 +56,7 @@ function Proof({ ctx, first, earlier, earlierText, there, onChecked }: { ctx: Pa
   };
   const go = async (ticket: string) => {
     setShown(null); setBusy("run"); running.current = ticket;
-    try { setReport(await run({ ticket })); onChecked(); } catch (reason) { setError(sentence(reason)); } finally { running.current = ""; setBusy(""); }
+    try { const done = await run({ ticket }); if (done) { setReport(done); onChecked(); } } catch (reason) { setError(sentence(reason)); } finally { running.current = ""; setBusy(""); }
   };
   const result = report ?? (text === earlierText ? earlier : null);
   const missing = there.some((tool) => tool.language === language && !tool.program);

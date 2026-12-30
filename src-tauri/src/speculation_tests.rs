@@ -78,6 +78,16 @@ fn only_a_smaller_model_with_the_same_words_is_offered_as_a_helper() {
     std::fs::write(dir.0.join("small/broken.gguf"), b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff").unwrap();
     let found = drafts(&big);
     assert_eq!(found.iter().map(|draft| (draft.name.as_str(), draft.misfit.is_none())).collect::<Vec<_>>(), [("fits", true), ("broken", false), ("cut", false), ("words", false)]);
+    // A mark counts only where one is added, as in llama.cpp.
+    let (model, mut draft) = (read_head(&big).unwrap(), read_head(&dir.0.join("big/fits.gguf")).unwrap());
+    assert_eq!(model.marks, [(None, None), (None, Some(2))]);
+    draft.marks[1] = (None, Some(3));
+    assert_eq!(misfit(&model, &draft), None);
+    let mut adds = model.clone();
+    (adds.marks[1].0, draft.marks[1].0) = (Some(true), Some(true));
+    assert!(misfit(&adds, &draft).unwrap().contains("marks"));
+    draft.marks[1] = (Some(false), Some(2));
+    assert!(misfit(&adds, &draft).is_some());
     // A length that lies is an error, not a crash or a huge allocation.
     let mut lies = std::fs::read(&big).unwrap();
     lies[24..32].copy_from_slice(&u64::MAX.to_le_bytes());

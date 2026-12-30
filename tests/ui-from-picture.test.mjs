@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { buildRequest, fixRequest, lockedPage, screens } from "../src/features/ui-from-picture/screen.mjs";
+import { buildRequest, fixRequest, lockedPage, moved, screens } from "../src/features/ui-from-picture/screen.mjs";
 
 const picture = { name: "a.png", path: "/a.png", kind: "image", size: 1 };
 const said = (id, sender, text, attachments) => ({ id, kind: "message", sender, text, attachments });
@@ -27,4 +28,12 @@ test("each picture has the whole pages an AI wrote after it, and nothing the per
   ]);
   assert.deepEqual(found.map((one) => [one.picture.path, one.pages.map((page) => page.who)]), [["/b.png", ["grok"]], ["/a.png", ["claude", "claude"]]]);
   assert.equal(found[1].pages[1].html, "<main>\n```\n</main>");
+});
+
+test("a mark can be placed with the arrow keys, and the page behind it leads nowhere", () => {
+  assert.deepEqual(moved({ x: 0.5, y: 0.5 }, "ArrowLeft", false), { x: 0.49, y: 0.5 });
+  assert.deepEqual(moved({ x: 0.5, y: 0.95 }, "ArrowDown", true), { x: 0.5, y: 1 });
+  assert.equal(moved({ x: 0.5, y: 0.5 }, "Enter", false), null);
+  const css = readFileSync(new URL("../src/features/ui-from-picture/ui-from-picture.css", import.meta.url), "utf8");
+  assert.match(css, /\.screen-fit iframe \{[^}]*pointer-events: none/);
 });

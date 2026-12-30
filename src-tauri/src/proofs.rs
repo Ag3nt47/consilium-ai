@@ -122,17 +122,19 @@ fn short_version(line: &str) -> String {
     }
 }
 
-/// Words with which a proof has its checker run code, load a program or touch other files.
+/// Words with which a proof has its checker run code, load a program or touch other files. In Lean,
+/// code for the checker itself is written with the names under `Lean`, and all that reaches a file or
+/// a program is under `IO`; a proof needs neither.
 const LEAN_REFUSED: &[&str] = &[
     "#eval", "#eval!", "run_cmd", "run_elab", "run_meta", "run_tac", "by_elab", "elab", "elab_rules", "macro", "macro_rules", "syntax", "declare_syntax_cat",
     "initialize", "builtin_initialize", "init", "simproc", "dsimproc", "simproc_decl", "dsimproc_decl", "unsafe", "implemented_by", "extern", "export_c",
     "command_elab", "term_elab", "tactic", "command_parser", "term_parser", "tactic_parser", "MetaM", "TacticM", "CommandElabM", "TermElabM", "CoreM",
-    "MacroM", "include_str", "load_dynlib", "decreasing_by_code", "csimp", "#guard_msgs", "#exit", "debug.skipKernelTC",
+    "MacroM", "IO", "EIO", "BaseIO", "Lean", "Lake", "delab", "app_delab", "app_unexpander", "category_formatter", "formatter", "parenthesizer", "include_str", "load_dynlib", "decreasing_by_code", "csimp", "#guard_msgs", "#exit", "debug.skipKernelTC",
 ];
 const COQ_REFUSED: &[&str] = &[
     "Declare ML Module", "Redirect", "Extraction Library", "Extraction \"", "Separate Extraction", "Load", "Cd", "Add LoadPath", "Add Rec LoadPath", "Add ML Path",
     "Drop", "Write State", "Restore State", "native_compute", "Guard Checking", "Positivity Checking", "Universe Checking", "bypass_check", "Fail Declare",
-    "Back", "BackTo", "Reset", "Quit",
+    "Back", "BackTo", "Reset", "Quit", "Print Universes", "Print Sorted Universes", "Extraction TestCompile", "native_cast_no_check", "Tactic Notation", "Elpi", "MetaCoq", "MetaRocq",
 ];
 
 /// The text to look for such words in: without its comments, so a remark about a tactic does not
@@ -169,6 +171,16 @@ fn refused(language: Language, text: &str) -> Option<(usize, &'static str)> {
             (before && after).then(|| (lines.partition_point(|end| *end < at) + 1, *word))
         })
     }).min()
+}
+
+/// Whether the text gives signs a meaning of its own. What a theorem says is printed with them, so
+/// `2 + 2 = 5` may then stand for something else.
+fn own_signs(language: Language, text: &str) -> bool {
+    let words: &[&str] = match language {
+        Language::Lean => &["notation", "notation3", "infix", "infixl", "infixr", "prefix", "postfix"],
+        Language::Coq => &["Notation", "Infix"],
+    };
+    without_comments(language, text).split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| words.contains(&word))
 }
 
 /// The text without its comments, each letter of them a space, so places stay the same.
@@ -493,6 +505,9 @@ async fn check(folder: &Path, proof: &Prepared, time: Duration, stop: &Cancellat
         End::Exited(status) if !status.success() && verdict < Verdict::Unclear => verdict = Verdict::Failed,
         End::Exited(_) => {}
     }
+    if own_signs(proof.language, &proof.text) {
+        notes.push(Note { line: 0, error: false, text: "This text defines signs of its own, and what a theorem says is shown with them. Look up what each one stands for before you trust the statement.".into() });
+    }
     notes.sort_by_key(|note| (!note.error, note.line));
     notes.truncate(MAX_NOTES);
     let folder = crate::worktree::plain(folder).to_string_lossy().into_owned();
@@ -615,9 +630,28 @@ async fn prepare(data: &Path, workspace: Option<&Path>, language: Language, text
     Ok(shown)
 }
 
-/// Checks what was prepared under `ticket`. The ticket is used up, whatever comes of it.
-async fn run(data: &Path, ticket: &str) -> Result<Report, String> {
-    let proof = with(&PREPARED, |all| all.remove(ticket)).filter(|one| one.made.elapsed() < WAITS).ok_or("That proof was checked already, or has waited too long. Choose it again.")?;
+/// What was prepared under `ticket`. The ticket is used up, whatever comes of it.
+fn redeem(ticket: &str) -> Result<Prepared, String> {
+    with(&PREPARED, |all| all.remove(ticket)).filter(|one| one.made.elapsed() < WAITS).ok_or_else(|| "That proof was checked already, or has waited too long. Choose it again.".into())
+}
+
+/// The question in the system's own dialog. The panel shows the text whole; here stands enough of it
+/// to know it again.
+fn question(proof: &Prepared) -> String {
+    let (lines, theorems) = (proof.text.lines().count(), theorems(proof.language, &proof.text));
+    let clean = |line: &str| clip(&line.escape_debug().to_string(), 90);
+    let first: Vec<String> = proof.text.lines().filter(|line| !line.trim().is_empty()).take(6).map(clean).collect();
+    let mut out = format!("{} will read the proof you were shown, once.\n\nProgram: {}\n{lines} lines, {} named theorems. It begins:\n\n{}", proof.version, proof.checker.program.display(), theorems.len(), first.join("\n"));
+    if !proof.libraries.is_empty() {
+        out.push_str(&format!("\n\nIt also loads the project's built libraries, which can run code of their own:\n{}", proof.libraries.iter().take(8).map(|dir| dir.display().to_string()).collect::<Vec<_>>().join("\n")));
+        if proof.libraries.len() > 8 {
+            out.push_str(&format!("\nand {} more", proof.libraries.len() - 8));
+        }
+    }
+    out
+}
+
+async fn run(data: &Path, ticket: &str, proof: Prepared) -> Result<Report, String> {
     if !crate::features::is_on(data, SWITCH) {
         return Err("The proof check is switched off.".into());
     }
@@ -659,13 +693,21 @@ pub async fn proofs_prepare(state: State<'_>, conversation: Option<String>, lang
     prepare(&engine.data, folder.as_deref(), language, text, libraries).await
 }
 
-/// The person's yes to what `proofs_prepare` showed.
+/// Checks what `proofs_prepare` showed, after the person's yes in the system's own dialog. None when
+/// they said no.
 #[tauri::command]
-pub async fn proofs_run(state: State<'_>, ticket: String) -> Result<Report, String> {
+pub async fn proofs_run(window: tauri::Webview, state: State<'_>, ticket: String) -> Result<Option<Report>, String> {
+    if window.label() != "main" {
+        return Err("A proof is checked from Consilium's main window.".into());
+    }
     let engine = state.engine.clone();
-    let report = run(&engine.data, &ticket).await;
+    let proof = redeem(&ticket)?;
+    if !crate::confirm_pages(&window, "Check this proof?", "Check it", vec![question(&proof)]).await {
+        return Ok(None);
+    }
+    let report = run(&engine.data, &ticket, proof).await;
     engine.ui.signal("proofs/changed", &serde_json::json!({}));
-    report
+    report.map(Some)
 }
 
 #[tauri::command]

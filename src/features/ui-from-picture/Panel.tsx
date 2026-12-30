@@ -1,10 +1,10 @@
-import { useMemo, useRef, useState, type MouseEvent } from "react";
+import { useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
 import { Badge, CapabilitySwitch, Dialog, EmptyState, Section, Tabs } from "../kit";
 import type { FeatureContext, PanelProps } from "../registry";
 import { attach, load, preview, send } from "./api";
-import { buildRequest, fixRequest, lockedPage, screens, type Mark, type Screen } from "./screen.mjs";
+import { buildRequest, fixRequest, lockedPage, moved, screens, type Mark, type Screen } from "./screen.mjs";
 
 type View = "over" | "beside" | "difference";
 const MOST = 12 * 1024 * 1024;
@@ -91,6 +91,8 @@ function Compare({ ctx, conversation, screen, refresh }: { ctx: FeatureContext; 
   const [chosen, setChosen] = useState(""), page = screen.pages.find((one) => one.id === chosen) ?? screen.pages[screen.pages.length - 1];
   const [view, setView] = useState<View>("over"), [share, setShare] = useState(50);
   const [marks, setMarks] = useState<Mark[]>([]), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  // Where a mark goes that is made with the keyboard: the arrow keys move it.
+  const [spot, setSpot] = useState({ x: 0.5, y: 0.5 }), [aiming, setAiming] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const html = useMemo(() => (page ? lockedPage(page.html) : ""), [page?.html]); // eslint-disable-line react-hooks/exhaustive-deps
   if (unread) return <p className="kit-error" role="alert">{unread}</p>;
@@ -100,7 +102,15 @@ function Compare({ ctx, conversation, screen, refresh }: { ctx: FeatureContext; 
   const mark = (event: MouseEvent) => {
     const at = box.current?.getBoundingClientRect();
     if (!at || marks.length >= 20) return;
+    // Enter and Space also click, without a place of their own.
+    if (event.detail === 0) return setMarks((now) => [...now, { ...spot, text: "" }]);
     setMarks((now) => [...now, { x: (event.clientX - at.left) / at.width, y: (event.clientY - at.top) / at.height, text: "" }]);
+  };
+  const aim = (event: KeyboardEvent) => {
+    const next = moved(spot, event.key, event.shiftKey);
+    if (!next) return;
+    event.preventDefault();
+    setSpot(next);
   };
   const fix = async () => {
     if (!size) return;
@@ -126,13 +136,14 @@ function Compare({ ctx, conversation, screen, refresh }: { ctx: FeatureContext; 
         <div ref={box} className="screen-stage" data-view={view}>
           {image}
           <div className="screen-top" style={view === "over" ? { opacity: share / 100 } : undefined}>{frame}</div>
-          <button type="button" className="screen-catch" aria-label="Mark a place that differs" onClick={mark} />
+          <button type="button" className="screen-catch" aria-label={`Mark a place that differs. The arrow keys move the cross: ${Math.round(spot.x * 100)}% from the left, ${Math.round(spot.y * 100)}% from the top`} onClick={mark} onKeyDown={aim} onFocus={(event) => setAiming(event.currentTarget.matches(":focus-visible"))} onBlur={() => setAiming(false)} />
+          {aiming && <span className="screen-spot" style={{ left: `${spot.x * 100}%`, top: `${spot.y * 100}%` }} />}
           {marks.map((one, at) => <span key={at} className="screen-mark" style={{ left: `${one.x * 100}%`, top: `${one.y * 100}%` }}>{at + 1}</span>)}
         </div>
       )}
       <p className="kit-note">{view === "difference" ? "Black is the same in both. " : ""}The page is shown without scripts and without any connection.</p>
     </Tabs>
-    <Section title="What still differs" note="Click a place in the picture to mark it, then say what is wrong there.">
+    <Section title="What still differs" note="Click a place in the picture to mark it, or go there with the arrow keys and press Enter. Then say what is wrong there.">
       {marks.length > 0 && <ol className="screen-marks">{marks.map((one, at) => (
         <li key={at}><span aria-hidden="true">{at + 1}</span><input type="text" aria-label={`What differs at mark ${at + 1}`} autoFocus={at === marks.length - 1} value={one.text} placeholder="for example: the button is green in the picture" onChange={(event) => { const text = event.target.value; setMarks((now) => now.map((mark, index) => (index === at ? { ...mark, text } : mark))); }} />
           <button type="button" className="btn ghost" onClick={() => setMarks((now) => now.filter((_, index) => index !== at))}>Remove</button></li>))}</ol>}

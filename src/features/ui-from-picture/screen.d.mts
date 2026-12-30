@@ -7,3 +7,4 @@ export function lockedPage(html: string): string;
 export function buildRequest(size: Size & { notes: string }): string;
 export function fixRequest(marks: readonly Mark[], size: Size): string;
 export function screens(events: readonly Pick<ChatEvent, "id" | "kind" | "sender" | "text" | "attachments">[]): Screen[];
+export function moved(spot: { x: number; y: number }, key: string, far: boolean): { x: number; y: number } | null;

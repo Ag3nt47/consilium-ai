@@ -43,7 +43,7 @@ function SourceChoice({ data, value, onChange }: { data: Sources; value: string;
   return (
     <label className="library-source"><span>In</span>
       <select value={value} onChange={(event) => onChange(event.target.value)}>
-        {data.sources.map((source) => <option key={source.id} value={source.id} disabled={!source.there}>{source.name}{source.kind === "vault" ? " (vault)" : " (project)"}{source.there ? "" : ", not there"}</option>)}
+        {data.sources.map((source) => <option key={source.id} value={source.id} disabled={!source.there}>{source.name}{source.kind === "vault" ? " (vault)" : source.kind === "shared" ? " (shared project)" : " (project)"}{source.there ? "" : ", not there"}</option>)}
       </select>
     </label>
   );
@@ -194,10 +194,10 @@ function Folders({ ctx, data, linked, refresh }: { ctx: FeatureContext; data: So
   const pick = async () => { const path = await api.pickFolder(); if (path) await done(() => addVault({ path })); };
   const row = (source: Source): ReactNode => (
     <li key={source.id} className="library-folder">
-      <div><strong>{source.name}</strong> <Badge tone={source.there ? "plain" : "bad"}>{source.there ? (source.kind === "vault" ? "Vault" : "Project of this chat") : "Not there"}</Badge><p className="kit-note library-path">{source.path}</p></div>
+      <div><strong>{source.name}</strong> <Badge tone={source.there ? "plain" : "bad"}>{source.there ? (source.kind === "vault" ? "Vault" : source.kind === "shared" ? "Project of another chat" : "Project of this chat") : "Not there"}</Badge><p className="kit-note library-path">{source.path}</p></div>
       <div className="library-ticks">
         {source.kind === "vault" && <Switch label="Passages for the AIs" on={source.for_ais} disabled={busy} onChange={(on) => change(source, "for_ais", on)} />}
-        {linked && <Switch label="Linked computers may search it" on={source.shared} disabled={busy} onChange={(on) => change(source, "shared", on)} />}
+        {(linked || source.shared) && <Switch label="Linked computers may search it" on={source.shared} disabled={busy} onChange={(on) => change(source, "shared", on)} />}
         {source.kind === "vault" && <button type="button" className="btn ghost" disabled={busy} onClick={() => void done(() => removeVault({ id: source.id }))}>Take off the list</button>}
       </div>
     </li>
@@ -206,7 +206,7 @@ function Folders({ ctx, data, linked, refresh }: { ctx: FeatureContext; data: So
     <div className="library">
       {asking && <ApprovalRow title={asking.title} exact={asking.exact} why={asking.why} approve={asking.approve} deny="Leave it" onOnce={async () => { await asking.go(); setAsking(null); }} onDeny={() => setAsking(null)} />}
       {error && <p className="kit-error" role="alert">{error}</p>}
-      <Section title="Folders that can be searched" note="The project follows the open conversation. Vaults stay on the list until you take them off."
+      <Section title="Folders that can be searched" note="The project follows the open conversation. Vaults stay on the list until you take them off, and so does another project that linked computers may search."
         actions={<button type="button" className="btn ghost" disabled={busy} onClick={() => void pick()}>Add a folder of notes</button>}>
         {data.sources.length ? <ul className="library-folders">{data.sources.map(row)}</ul> : <EmptyState title="No folder yet.">Choose a project for this conversation, or add a vault.</EmptyState>}
         {data.found.length > 0 && <div><p className="kit-note">Obsidian also knows these on this computer:</p><div className="kit-row">
@@ -257,6 +257,7 @@ function Copies({ ctx, data }: { ctx: FeatureContext; data: Sources }) {
       {now?.found && <><p role="status"><strong>{comparison(now.found)}</strong></p>
         {names("Different, newer here", now.found.changed.filter((one) => one.newer_here).map((one) => one.path), 0)}
         {names(`Different, newer on ${peer.name}`, now.found.changed.filter((one) => !one.newer_here).map((one) => one.path), 0)}
+        {now.found.differ > now.found.changed.length && <p className="kit-note">{now.found.differ - now.found.changed.length} more files differ and are not listed.</p>}
         {names("Only here", now.found.here, now.found.only_here)}
         {names(`Only on ${peer.name}`, now.found.there, now.found.only_there)}
       </>}

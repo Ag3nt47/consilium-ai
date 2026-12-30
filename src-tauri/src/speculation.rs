@@ -220,8 +220,9 @@ pub struct Head {
     words: Vec<u64>,
     #[serde(skip)]
     tokenizer: String,
+    /// The first and the last mark of a text, and whether the model file has them added to one.
     #[serde(skip)]
-    ends: (Option<u64>, Option<u64>),
+    marks: [(Option<bool>, Option<u64>); 2],
 }
 
 /// Reads the head of a GGUF file. Every length in it is checked: the file may be anything.
@@ -287,7 +288,11 @@ fn read_head(path: &Path) -> Result<Head, String> {
             }
             4 if key.ends_with("_token_id") => {
                 let id = Some(u64::from(from.small()?));
-                match key.as_str() { "tokenizer.ggml.bos_token_id" => head.ends.0 = id, "tokenizer.ggml.eos_token_id" => head.ends.1 = id, _ => {} }
+                match key.as_str() { "tokenizer.ggml.bos_token_id" => head.marks[0].1 = id, "tokenizer.ggml.eos_token_id" => head.marks[1].1 = id, _ => {} }
+            }
+            7 => {
+                let yes = Some(from.bytes::<1>()?[0] != 0);
+                match key.as_str() { "tokenizer.ggml.add_bos_token" => head.marks[0].0 = yes, "tokenizer.ggml.add_eos_token" => head.marks[1].0 = yes, _ => {} }
             }
             _ => from.skip(kind, 1)?,
         }
@@ -297,12 +302,20 @@ fn read_head(path: &Path) -> Result<Head, String> {
 }
 
 /// Why `draft` cannot guess for `model`. These are the rules llama.cpp itself has: the same words in
-/// the same places, but for a few at the end.
+/// the same places, but for a few at the end, and the same marks where a mark is added to a text.
 fn misfit(model: &Head, draft: &Head) -> Option<String> {
     if model.tokenizer != draft.tokenizer { return Some("It cuts text into words in another way.".into()); }
     if model.words.len().abs_diff(draft.words.len()) > 128 { return Some("It knows another set of words.".into()); }
     // The first few are special marks, which llama.cpp does not compare either.
     if model.words.iter().zip(&draft.words).skip(5).any(|(one, other)| one != other) { return Some("It knows another set of words.".into()); }
+    // A file that does not say has the first mark added by the older word list only.
+    for (at, usual) in [(0, model.tokenizer.contains("tokenizer.ggml.model=llama\n")), (1, false)] {
+        let ((adds, mark), (draft_adds, draft_mark)) = (model.marks[at], draft.marks[at]);
+        let known = adds.is_some() && draft_adds.is_some();
+        if known && adds != draft_adds || adds.unwrap_or(usual) && draft_adds.unwrap_or(usual) && mark != draft_mark {
+            return Some("It marks the start or the end of a text in another way.".into());
+        }
+    }
     None
 }
 
