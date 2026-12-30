@@ -24,7 +24,7 @@ this run is masked as `[REDACTED vault secret]` wherever Consilium masks secrets
 |---|---|
 | Your own secrets | The form in the panel. The AIs may see the names. |
 | The AIs' API keys | **Move them into the vault** takes them out of `api-keys.json`; new keys go straight in. **Move them back out** reverses it. While the vault is locked, those AIs say so instead of answering. |
-| Phone bridges, the gateway's clients, API clients | Put there by those features. |
+| Tokens of the phone bridges, keys of the API clients | Put there by those features. |
 | A key for an MCP server | Keep it under your own name, and write `vault:Name` as the value of the environment variable. |
 
 ## Letting an AI use a secret
