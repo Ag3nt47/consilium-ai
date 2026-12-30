@@ -627,7 +627,7 @@ function PaneCard({
         </div>
       </header>
       {target.kind !== "file" ? (
-        <WorkspaceAddressPane target={target} title={label} hidden={hidden} />
+        <WorkspaceAddressPane conversation={conversation} target={target} title={label} hidden={hidden} />
       ) : root ? (
         <WorkspacePreview
           conversation={conversation}

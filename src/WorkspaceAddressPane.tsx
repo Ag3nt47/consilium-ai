@@ -13,10 +13,17 @@ import { workspaceMapEmbedUrl, type WorkspaceTarget } from "./workspace-state.mj
 const WEB_PANE_SANDBOX = "allow-forms allow-modals allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts";
 
 /** A web page or a map: the two things a pane shows that are not project files. */
-export default function WorkspaceAddressPane({ target, title, hidden }: { target: Exclude<WorkspaceTarget, { kind: "file" }>; title: string; hidden: boolean }) {
+export default function WorkspaceAddressPane({ conversation, target, title, hidden }: {
+  conversation: string;
+  target: Exclude<WorkspaceTarget, { kind: "file" }>;
+  title: string;
+  hidden: boolean;
+}) {
   const [reloads, setReloads] = useState(0);
   const [current, setCurrent] = useState<string | null>(null);
   const [framed, setFramed] = useState(!IN_APP);
+  const [sharing, setSharing] = useState(false);
+  const [shareStatus, setShareStatus] = useState<string | null>(null);
   const address = target.kind === "web" ? target.url : workspaceMapEmbedUrl(target);
   // Where the page is now, which is not always where the pane was opened.
   const shown = target.kind === "web" ? current ?? target.url : address;
@@ -36,6 +43,8 @@ export default function WorkspaceAddressPane({ target, title, hidden }: { target
     />
   );
   const own = target.kind === "web" && !framed;
+  // Share the starting site's home, independent of any sign-in redirects or current navigation.
+  const site = target.kind === "web" ? `${new URL(target.url).origin}/` : null;
   return (
     <div className="project-workspace-address-pane">
       <div className="project-workspace-address-bar">
@@ -47,7 +56,19 @@ export default function WorkspaceAddressPane({ target, title, hidden }: { target
         }}>Reload</button>
         <button type="button" className="link" title="Open this in your normal browser"
           onClick={() => void api.openExternalUrl(outside).catch(() => undefined)}>Open in browser</button>
+        {IN_APP && site && (
+          <button type="button" className="link" disabled={sharing}
+            title={`Share ${site} in this conversation. Each computer signs in separately.`}
+            onClick={() => {
+              setSharing(true);
+              setShareStatus(null);
+              void api.projectWorkspaceShareSite(conversation, site).then(() => {
+                setShareStatus("Site link added to this conversation.");
+              }).catch((error) => setShareStatus(String(error))).finally(() => setSharing(false));
+            }}>{sharing ? "Sharing…" : "Share site"}</button>
+        )}
       </div>
+      {shareStatus && <small className="project-workspace-address-note" role="status">{shareStatus}</small>}
       {/* Not drawn while its pane is hidden, so a page or game in a background pane stops running. */}
       {!hidden && (target.kind === "web"
         ? <WebPageView url={address} onAddress={setCurrent} onFramed={setFramed} fallback={frame} />

@@ -24,7 +24,7 @@ fn large_log(conversation: &str, count: u64) -> Vec<u8> {
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(), seq: n + 1, ts: crate::store::now_ms(), conversation: conversation.into(),
             sender: sender.into(), kind: kind.into(), to: vec![], text, requests: vec![], add_ai: vec![], seen: vec![],
-            usage: None, attachments: vec![], via: None, source_event: None, trigger: None, signal_group: None,
+            usage: None, attachments: vec![], via: None, source_event: None, trigger: None, signal_group: None, harness: false,
         };
         serde_json::to_writer(&mut log, &event).unwrap();
         log.push(b'\n');
