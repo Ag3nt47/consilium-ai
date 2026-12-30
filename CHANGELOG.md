@@ -8,8 +8,10 @@
 - **Larger HTML previews** — The project workspace opens local HTML files up to 32 MiB. Files from a linked computer stay limited to 8 MiB each.
 - **GitHub updates** — Settings has a panel that checks installed tools, linked skills, signed modules and managed downloads at startup and every six hours. Releases with only a checksum wait 72 hours, and changed instructions or installers need your review.
 - **Command results** — An AI no longer reports that a command never ran because it was reading an older copy of the chat.
+- **Council harnesses** — A selected harness can join the active chat so you can keep working in the same conversation.
 - **Mac updates** — The update helper has 30 seconds to report ready, so a busy Mac no longer cancels the install after 10.
 - **VPN mesh repair on Windows** — The repair script uses only network adapters that are connected.
+- **Release builds** — Installer builds use fixed revisions for GitHub Actions.
 
 ## 0.6.0
 
