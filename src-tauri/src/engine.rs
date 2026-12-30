@@ -6862,7 +6862,7 @@ mod tests {
         let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
         let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
         let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
-        let check = |mode| crate::check_automatic_box(&engine, &chat, &event, &block, mode, false);
+        let check = |mode| crate::check_automatic_box(&engine, &chat, &event, &block, &mode, false);
 
         crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
         assert!(check(crate::AutomaticRun::Chat).is_ok());
@@ -6884,30 +6884,40 @@ mod tests {
         let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
         let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
         let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
-        let check = |event: &Event, block: &crate::runcmd::Block, mode| {
+        let check = |event: &Event, block: &crate::runcmd::Block, mode: &crate::AutomaticRun| {
             crate::check_automatic_box(&engine, &chat, event, block, mode, true)
         };
-        use crate::AutomaticRun::{Chat, Global};
+        use crate::AutomaticRun::{Chat, Global, LinkedChat};
         let project = dir.join("project");
         std::fs::create_dir(&project).unwrap();
         engine.store.set_workspace(&chat, project.to_str()).unwrap();
+        let queued = LinkedChat(engine.store.saved_workspace(&chat).unwrap().unwrap());
 
         crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
-        assert!(check(&event, &block, Chat).is_err());
+        assert!(check(&event, &block, &queued).is_err());
 
         crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
-        assert!(check(&event, &block, Chat).is_ok());
-        assert!(check(&event, &block, Global).is_err());
+        assert!(check(&event, &block, &queued).is_ok());
+        assert!(check(&event, &block, &Chat).is_err());
+        assert!(check(&event, &block, &Global).is_err());
         let mut imported = event.clone();
         imported.source_event = Some("ev:other/event".into());
-        assert!(check(&imported, &block, Chat).is_err());
+        assert!(check(&imported, &block, &queued).is_err());
 
         let mut protected = block.clone();
         protected.code = "npm install --global tool".into();
-        assert!(check(&event, &protected, Chat).is_err());
+        assert!(check(&event, &protected, &queued).is_err());
+
+        let replacement = dir.join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        engine.store.set_workspace(&chat, replacement.to_str()).unwrap();
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(replacement.canonicalize().unwrap())).unwrap();
+        assert!(check(&event, &block, &queued).is_err(), "a new grant cannot move an already queued box");
+        let new_box = LinkedChat(engine.store.saved_workspace(&chat).unwrap().unwrap());
+        assert!(check(&event, &block, &new_box).is_ok());
 
         engine.store.set_workspace(&chat, None).unwrap();
-        assert!(check(&event, &block, Chat).is_err());
+        assert!(check(&event, &block, &new_box).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

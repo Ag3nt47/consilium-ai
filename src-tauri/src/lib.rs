@@ -2756,9 +2756,9 @@ fn local_auto_run_allowed(engine: &Engine, event: &Event, blocks: &[runcmd::Bloc
     chat_auto_run_box_policy(local || night_shift::is_job(&engine.data, &event.conversation), off, local && invalid_local_batch(blocks), block)
 }
 
-#[derive(Clone, Copy)]
 enum AutomaticRun {
     Chat,
+    LinkedChat(String),
     Global,
 }
 
@@ -2768,9 +2768,15 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
         return;
     }
     let mirror = peer_sync::is_mirror(&e.conversation);
-    if mirror && !mirror_auto_run_granted(&engine.store, &e.conversation) {
-        return;
-    }
+    let chat_mode = if mirror {
+        let Ok(Some(project)) = engine.store.saved_workspace(&e.conversation) else { return };
+        if !auto_run::project_is_granted(&engine.store, &e.conversation, &project) {
+            return;
+        }
+        AutomaticRun::LinkedChat(project)
+    } else {
+        AutomaticRun::Chat
+    };
     // A review turn is a decision about one pre-existing item, never a fresh command grant.
     if e.trigger.is_some() && !agents::is_local_id(&e.sender)
         && engine.store.load(&e.conversation).map_or(true, |events| cloud_review::is_review_reply(&events, e)) {
@@ -2805,7 +2811,7 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
         if !local && !night && !mirror {
             mcp::run_unasked(engine.clone(), e);
         }
-        run_in_turn(engine, e, all, AutomaticRun::Chat);
+        run_in_turn(engine, e, all, chat_mode);
         return;
     }
     let config = engine.config.get();
@@ -2838,7 +2844,7 @@ fn run_in_turn(engine: Arc<Engine>, e: &Event, runnable: Vec<usize>, automatic: 
     let (conversation, event_id) = (e.conversation.clone(), e.id.clone());
     tauri::async_runtime::spawn(async move {
         for index in runnable {
-            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(automatic)).await {
+            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(&automatic)).await {
                 eprintln!("consilium: always-run skipped {event_id}#{index}: {err}");
             }
         }
@@ -2895,7 +2901,7 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
             if !crate::auto_run::is_on(engine.store.dir(), &conversation) {
                 return;
             }
-            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(AutomaticRun::Chat)).await {
+            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(&AutomaticRun::Chat)).await {
                 eprintln!("consilium: auto-run catch-up skipped {event_id}#{index}: {err}");
             }
         }
@@ -2922,31 +2928,25 @@ fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
     }
 }
 
-fn mirror_auto_run_granted(store: &store::Store, conversation: &str) -> bool {
-    store.saved_workspace(conversation).ok().flatten()
-        .is_some_and(|folder| auto_run::project_is_granted(store, conversation, &folder))
-}
-
-fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd::Block, mode: AutomaticRun, mirror: bool) -> Result<(), String> {
+fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd::Block, mode: &AutomaticRun, mirror: bool) -> Result<(), String> {
     if event.via.is_some() || event.source_event.is_some() {
         return Err("This command box came from another computer. Review it on its originating computer.".into());
-    }
-    if mirror && (!matches!(mode, AutomaticRun::Chat)
-        || !mirror_auto_run_granted(&engine.store, id) || !runcmd::auto_runnable(block))
-    {
-        return Err("This linked chat needs a local Full capacity grant for eligible command boxes.".into());
     }
     if engine.held(id) {
         return Err("the person stopped the AIs in this chat; the box waits for a click".into());
     }
-    let enabled = match mode {
-        AutomaticRun::Chat => auto_run::is_on(engine.store.dir(), id),
-        AutomaticRun::Global => {
+    let enabled = match (mode, mirror) {
+        (AutomaticRun::LinkedChat(project), true) => {
+            auto_run::project_is_granted(&engine.store, id, project) && runcmd::auto_runnable(block)
+        }
+        (AutomaticRun::Chat, false) => auto_run::is_on(engine.store.dir(), id),
+        (AutomaticRun::Global, false) => {
             let config = engine.config.get();
             config.auto_run_commands
                 && config.access.get(&event.sender).copied().unwrap_or(config.default_access) == Access::Unrestricted
                 && runcmd::auto_runnable(block)
         }
+        _ => false,
     };
     if !enabled || !engine.config.is_member(&event.sender)
         || !local_auto_run_allowed(engine, event, &runcmd::fenced_blocks(&event.text), block)
@@ -2956,12 +2956,17 @@ fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd:
     Ok(())
 }
 
-async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, automatic: Option<AutomaticRun>) -> Result<Event, String> {
+async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, automatic: Option<&AutomaticRun>) -> Result<Event, String> {
     let events = engine.store.load(id)?;
     let claim = runcmd::take(&events, event_id, index)?;
-    let cwd = command_workspace(&engine, id)?;
     if let Some(mode) = automatic {
         check_automatic_box(&engine, id, &claim.0, &claim.1, mode, peer_sync::is_mirror(id))?;
+    }
+    let cwd = match automatic {
+        Some(AutomaticRun::LinkedChat(project)) => std::path::PathBuf::from(project),
+        _ => command_workspace(&engine, id)?,
+    };
+    if automatic.is_some() {
         command_guard::hold(&engine, id, index, &claim.0, &claim.1, &cwd)?;
     }
     run_claimed_block(&engine, id, index, claim, &cwd, false, automatic).await
@@ -2999,7 +3004,7 @@ async fn run_claimed_block(
     (event, block, guard): (Event, runcmd::Block, runcmd::RunGuard),
     cwd: &std::path::Path,
     edited: bool,
-    automatic: Option<AutomaticRun>,
+    automatic: Option<&AutomaticRun>,
 ) -> Result<Event, String> {
     let scratch = engine.data.join("run");
     runcmd::check(&block)?;

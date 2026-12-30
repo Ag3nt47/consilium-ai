@@ -244,8 +244,9 @@ test("a server is the person's choice, and a call runs unasked only with chat Au
   assert.doesNotMatch(rust + client, /Command::new|std::process::Command|runcmd::run|shell_for|sh -c|cmd \/C/);
   // The server gets a cleared environment with a short list put back, then its own.
   assert.match(client, /command\.env_clear\(\);/);
-  // Only cloud AIs in a chat with Auto-run can queue automatic tool calls. Night Shift waits for review.
-  assert.match(lib, /if auto_run::is_on\(engine\.store\.dir\(\), &e\.conversation\) && engine\.config\.is_member\(&e\.sender\) \{[\s\S]*?let night = night_shift::is_job\([\s\S]*?if !local && !night && !mirror \{\n\s+mcp::run_unasked\(engine\.clone\(\), e\);\n\s+\}\n\s+run_in_turn\(engine, e, all, AutomaticRun::Chat\);\n\s+return;/);
+  // Automatic tool calls are limited to cloud AIs in owner chats with Auto-run outside Night Shift.
+  assert.equal(lib.match(/mcp::run_unasked\(/g).length, 1);
+  assert.match(lib, /if auto_run::is_on\(engine\.store\.dir\(\), &e\.conversation\) && engine\.config\.is_member\(&e\.sender\) \{[\s\S]*?let night = night_shift::is_job\([\s\S]*?if !local && !night && !mirror \{\n\s+mcp::run_unasked\(engine\.clone\(\), e\);\n\s+\}/);
   assert.match(rust, /if !approved && \(engine\.held\(conversation\)[\s\S]*?!crate::auto_run::is_on\(engine\.store\.dir\(\), conversation\)[\s\S]*?mark_started\(&engine\.data, conversation, event_id, index\)\?;/);
   assert.equal(lib.match(/mcp::run_unasked\(/g).length, 1);
   // The result goes back as a command's result does, to the AI that asked.
