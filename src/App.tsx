@@ -6919,8 +6919,8 @@ export default function App() {
                 For active local AIs, risky commands, Git pushes and branch switches also wait for review.
               </p>
               <p>
-                With auto-continue enabled, the computer that owns the chat can approve ordinary requests after the AI turn.
-                Command boxes from linked AIs require native review on their originating computer.
+                With auto-continue enabled, the computer that owns the chat can approve ordinary REQUEST prompts after the AI turn.
+                In linked chats, eligible new command boxes can run on the computer that wrote them when Full capacity is enabled there. Commands that require review wait there.
               </p>
               {autoRunProject && (
                 <label className="toggle">

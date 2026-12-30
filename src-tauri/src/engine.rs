@@ -4271,6 +4271,9 @@ impl council::Host for RealHost {
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
         let saved_grants = settings.saved_grants.clone();
+        if chat_grant && crate::peer_sync::is_mirror(conv) {
+            system.push_str("\n\nAuto-run with Full capacity is on for this project. Eligible new command boxes you write on this computer run here. Commands that need review wait for native approval.");
+        }
         if access == Access::Unrestricted && settings.auto_run_commands && !reviewing && !chat_grant {
             if crate::peer_sync::is_mirror(conv) {
                 system.push_str("\n\nGlobal Always run is on. This linked mirror's command boxes wait for native review on their originating computer. The owner can authorize exact cloud reviews of local AI proposals; wait for the native result. Install and administrator actions require human approval.");
@@ -6859,7 +6862,7 @@ mod tests {
         let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
         let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
         let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
-        let check = |mode| crate::check_automatic_box(&engine, &chat, &event, &block, mode);
+        let check = |mode| crate::check_automatic_box(&engine, &chat, &event, &block, mode, false);
 
         crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
         assert!(check(crate::AutomaticRun::Chat).is_ok());
@@ -6870,6 +6873,41 @@ mod tests {
         assert!(check(crate::AutomaticRun::Global).is_ok());
         engine.config.set_auto_run_commands(false).unwrap();
         assert!(check(crate::AutomaticRun::Global).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn linked_auto_run_requires_the_originating_computers_project_grant() {
+        let dir = std::env::temp_dir().join(format!("linked-auto-run-{}", uuid::Uuid::new_v4()));
+        let engine = Engine::open(&dir, Arc::new(Quiet), Box::new(|_| {})).unwrap();
+        let chat = engine.store.create("Linked boxes").unwrap().id;
+        let shell = if std::env::consts::OS == "windows" { "powershell" } else { "bash" };
+        let event = engine.store.append(&chat, "gpt", "message", vec![], &format!("```{shell}\ngit status\n```")).unwrap();
+        let block = crate::runcmd::fenced_blocks(&event.text).remove(0);
+        let check = |event: &Event, block: &crate::runcmd::Block, mode| {
+            crate::check_automatic_box(&engine, &chat, event, block, mode, true)
+        };
+        use crate::AutomaticRun::{Chat, Global};
+        let project = dir.join("project");
+        std::fs::create_dir(&project).unwrap();
+        engine.store.set_workspace(&chat, project.to_str()).unwrap();
+
+        crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
+        assert!(check(&event, &block, Chat).is_err());
+
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        assert!(check(&event, &block, Chat).is_ok());
+        assert!(check(&event, &block, Global).is_err());
+        let mut imported = event.clone();
+        imported.source_event = Some("ev:other/event".into());
+        assert!(check(&imported, &block, Chat).is_err());
+
+        let mut protected = block.clone();
+        protected.code = "npm install --global tool".into();
+        assert!(check(&event, &protected, Chat).is_err());
+
+        engine.store.set_workspace(&chat, None).unwrap();
+        assert!(check(&event, &block, Chat).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

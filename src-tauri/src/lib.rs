@@ -597,6 +597,7 @@ mod tests {
         local.source_event = Some("ev:mac-node/original-event".into());
         assert!(!super::should_auto_run_event(&local, now), "remote relayed events must run on their own computer");
         local.via = None;
+        assert!(!super::should_auto_run_event(&local, now), "a linked source cannot qualify even without a display label");
         local.source_event = None;
         local.ts = now - 120_001;
         assert!(!super::should_auto_run_event(&local, now), "old events wait for manual Run or catch-up");
@@ -2725,12 +2726,13 @@ fn running_commands(conversation: String) -> Vec<String> {
 
 /// "Always run" (Settings): once the human turned it on, command boxes in a reply from a
 /// Whether an incoming event is a fresh local AI message whose command boxes may auto-run here.
-/// Relayed events never qualify. The caller also keeps command execution in chats this computer owns.
+/// Relayed events never qualify. A mirror also needs its own local project grant.
 fn should_auto_run_event(e: &Event, now_ms: u64) -> bool {
     e.kind == "message"
         && e.sender != "human"
         && e.sender != "consilium"
         && e.via.is_none()
+        && e.source_event.is_none()
         && e.text.contains("```")
         && now_ms.saturating_sub(e.ts) <= 120_000
 }
@@ -2762,7 +2764,11 @@ enum AutomaticRun {
 
 /// Run the eligible command boxes, each reporting back as a manual Run would.
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
-    if peer_sync::is_mirror(&e.conversation) || !should_auto_run_event(e, store::now_ms()) || engine.held(&e.conversation) {
+    if !should_auto_run_event(e, store::now_ms()) || engine.held(&e.conversation) {
+        return;
+    }
+    let mirror = peer_sync::is_mirror(&e.conversation);
+    if mirror && !mirror_auto_run_granted(&engine.store, &e.conversation) {
         return;
     }
     // A review turn is a decision about one pre-existing item, never a fresh command grant.
@@ -2785,7 +2791,9 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
         let mut all = Vec::new();
         let mut held = 0;
         for (index, block) in blocks.iter().enumerate().filter(|(_, block)| runcmd::check(block).is_ok()) {
-            if chat_auto_run_box_policy(local || night, false, false, block) {
+            if chat_auto_run_box_policy(local || night, false, false, block)
+                && (!mirror || runcmd::auto_runnable(block))
+            {
                 all.push(index);
             } else {
                 held += 1;
@@ -2794,14 +2802,14 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
         if held > 0 {
             let _ = engine.note(&e.conversation, &format!("Auto-run held {held} command box(es) from {} for review.", prompt::label(&e.sender)));
         }
-        if !local && !night {
+        if !local && !night && !mirror {
             mcp::run_unasked(engine.clone(), e);
         }
         run_in_turn(engine, e, all, AutomaticRun::Chat);
         return;
     }
     let config = engine.config.get();
-    if !config.auto_run_commands || engine.config.access(&e.sender) != Access::Unrestricted {
+    if mirror || !config.auto_run_commands || engine.config.access(&e.sender) != Access::Unrestricted {
         return;
     }
     let runnable: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| if local { runcmd::local_auto_runnable(b) } else { runcmd::auto_runnable(b) }).map(|(i, _)| i).collect();
@@ -2844,7 +2852,7 @@ fn catch_up_chat_auto_run(engine: Arc<Engine>, conversation: String) {
     engine.schedule_auto_continue(&conversation);
 }
 
-/// When Auto-run is turned on in a chat, runs the AI boxes posted recently that
+/// When Auto-run is turned on in a chat this computer owns, runs the AI boxes posted recently that
 /// are still waiting (under `autocontinue::CATCH_UP_MS` old): auto-run only sees a box as it
 /// arrives, so ones posted while it was off would otherwise wait for a click forever. A note names
 /// them first and they start after `autocontinue::DELAY_SECS`, so the human can Deny any of them.
@@ -2914,9 +2922,19 @@ fn reconcile_unknown_outcomes(engine: &Engine, conversation: &str) {
     }
 }
 
-fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd::Block, mode: AutomaticRun) -> Result<(), String> {
-    if peer_sync::is_mirror(id) || event.via.is_some() || event.source_event.is_some() {
-        return Err("linked command boxes need native review".into());
+fn mirror_auto_run_granted(store: &store::Store, conversation: &str) -> bool {
+    store.saved_workspace(conversation).ok().flatten()
+        .is_some_and(|folder| auto_run::project_is_granted(store, conversation, &folder))
+}
+
+fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd::Block, mode: AutomaticRun, mirror: bool) -> Result<(), String> {
+    if event.via.is_some() || event.source_event.is_some() {
+        return Err("This command box came from another computer. Review it on its originating computer.".into());
+    }
+    if mirror && (!matches!(mode, AutomaticRun::Chat)
+        || !mirror_auto_run_granted(&engine.store, id) || !runcmd::auto_runnable(block))
+    {
+        return Err("This linked chat needs a local Full capacity grant for eligible command boxes.".into());
     }
     if engine.held(id) {
         return Err("the person stopped the AIs in this chat; the box waits for a click".into());
@@ -2943,7 +2961,7 @@ async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, 
     let claim = runcmd::take(&events, event_id, index)?;
     let cwd = command_workspace(&engine, id)?;
     if let Some(mode) = automatic {
-        check_automatic_box(&engine, id, &claim.0, &claim.1, mode)?;
+        check_automatic_box(&engine, id, &claim.0, &claim.1, mode, peer_sync::is_mirror(id))?;
         command_guard::hold(&engine, id, index, &claim.0, &claim.1, &cwd)?;
     }
     run_claimed_block(&engine, id, index, claim, &cwd, false, automatic).await
@@ -2988,7 +3006,7 @@ async fn run_claimed_block(
     let cage = isolation::prepare(engine, id, &block, cwd).await?;
     let seen = council_changes::before(engine, cwd).await;
     if let Some(mode) = automatic {
-        check_automatic_box(engine, id, &event, &block, mode)?;
+        check_automatic_box(engine, id, &event, &block, mode, peer_sync::is_mirror(id))?;
         if command_workspace(engine, id)? != cwd {
             return Err("the project folder changed while preparing the command box".into());
         }
