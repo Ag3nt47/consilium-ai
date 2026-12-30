@@ -70,6 +70,12 @@ try {
         await page.getByRole("button", { name: "Read again" }).click();
         await page.locator(".changes-read .sbs").first().waitFor();
       }
+      if (query === "dock") {
+        await page.locator(".dock-offer").getByRole("button", { name: /Waypoints/i }).press("Enter");
+        await page.locator(".card-dock .genui-card table").waitFor();
+        await page.reload();
+        await page.locator(".card-dock .genui-card table").waitFor();
+      }
       await page.waitForTimeout(400);
       await picture(page, query);
       await page.keyboard.press("Escape");
