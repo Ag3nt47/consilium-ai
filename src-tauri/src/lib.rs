@@ -2758,7 +2758,7 @@ fn local_auto_run_allowed(engine: &Engine, event: &Event, blocks: &[runcmd::Bloc
 
 enum AutomaticRun {
     Chat,
-    LinkedChat(String),
+    LinkedChat(auto_run::ProjectGrant),
     Global,
 }
 
@@ -2770,10 +2770,8 @@ fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
     let mirror = peer_sync::is_mirror(&e.conversation);
     let chat_mode = if mirror {
         let Ok(Some(project)) = engine.store.saved_workspace(&e.conversation) else { return };
-        if !auto_run::project_is_granted(&engine.store, &e.conversation, &project) {
-            return;
-        }
-        AutomaticRun::LinkedChat(project)
+        let Some(grant) = auto_run::active_project(&engine.store, &e.conversation, Path::new(&project)) else { return };
+        AutomaticRun::LinkedChat(grant)
     } else {
         AutomaticRun::Chat
     };
@@ -2936,8 +2934,8 @@ fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd:
         return Err("the person stopped the AIs in this chat; the box waits for a click".into());
     }
     let enabled = match (mode, mirror) {
-        (AutomaticRun::LinkedChat(project), true) => {
-            auto_run::project_is_granted(&engine.store, id, project) && runcmd::auto_runnable(block)
+        (AutomaticRun::LinkedChat(grant), true) => {
+            grant.is_current(&engine.store, id) && runcmd::auto_runnable(block)
         }
         (AutomaticRun::Chat, false) => auto_run::is_on(engine.store.dir(), id),
         (AutomaticRun::Global, false) => {
@@ -2963,7 +2961,7 @@ async fn run_block(engine: Arc<Engine>, id: &str, event_id: &str, index: usize, 
         check_automatic_box(&engine, id, &claim.0, &claim.1, mode, peer_sync::is_mirror(id))?;
     }
     let cwd = match automatic {
-        Some(AutomaticRun::LinkedChat(project)) => std::path::PathBuf::from(project),
+        Some(AutomaticRun::LinkedChat(grant)) => grant.folder.clone(),
         _ => command_workspace(&engine, id)?,
     };
     if automatic.is_some() {

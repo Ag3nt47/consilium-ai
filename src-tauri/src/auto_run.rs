@@ -15,7 +15,15 @@ static WRITE: Mutex<()> = Mutex::new(());
 #[serde(untagged)]
 enum Saved {
     Chats(BTreeSet<String>),
-    WithProjects(BTreeMap<String, Option<PathBuf>>),
+    WithProjects(BTreeMap<String, Option<ProjectGrant>>),
+    // A preview build saved only folder paths. Preserve Auto-run and ask for fresh Full capacity approval.
+    PathOnly(BTreeMap<String, Option<PathBuf>>),
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ProjectGrant {
+    pub(crate) folder: PathBuf,
+    id: String,
 }
 
 impl Default for Saved {
@@ -33,14 +41,22 @@ impl Saved {
         match self {
             Self::Chats(chats) => chats.contains(conversation),
             Self::WithProjects(chats) => chats.contains_key(conversation),
+            Self::PathOnly(chats) => chats.contains_key(conversation),
         }
     }
 
-    fn projects(self) -> BTreeMap<String, Option<PathBuf>> {
+    fn projects(self) -> BTreeMap<String, Option<ProjectGrant>> {
         match self {
             Self::Chats(chats) => chats.into_iter().map(|id| (id, None)).collect(),
             Self::WithProjects(chats) => chats,
+            Self::PathOnly(chats) => chats.into_keys().map(|id| (id, None)).collect(),
         }
+    }
+
+    fn project(&self, conversation: &str, workspace: &Path) -> Option<&ProjectGrant> {
+        let Self::WithProjects(chats) = self else { return None };
+        chats.get(conversation).and_then(Option::as_ref)
+            .filter(|grant| workspace.is_dir() && workspace.canonicalize().is_ok_and(|path| path == grant.folder))
     }
 }
 
@@ -58,26 +74,27 @@ pub struct Status {
 /// A grant is valid only on this host, for the project folder the person approved.
 pub fn status(dir: &Path, conversation: &str, workspace: Option<&Path>) -> Status {
     let saved = Saved::load(dir);
-    let full_capacity = match (&saved, workspace) {
-        (Saved::WithProjects(chats), Some(workspace)) => chats
-            .get(conversation)
-            .and_then(Option::as_ref)
-            .is_some_and(|approved| workspace.is_dir() && workspace.canonicalize().is_ok_and(|path| &path == approved)),
-        _ => false,
-    };
+    let full_capacity = workspace.is_some_and(|path| saved.project(conversation, path).is_some());
     Status { on: saved.on(conversation), full_capacity }
 }
 
-/// A turn may use only a project still assigned to this conversation.
-pub fn project_is_granted(store: &crate::store::Store, conversation: &str, workspace: &str) -> bool {
-    store.saved_workspace(conversation).is_ok_and(|selected| selected.as_deref() == Some(workspace))
-        && status(store.dir(), conversation, Some(Path::new(workspace))).full_capacity
+pub(crate) fn active_project(store: &crate::store::Store, conversation: &str, workspace: &Path) -> Option<ProjectGrant> {
+    let selected = store.saved_workspace(conversation).ok().flatten()?;
+    if Path::new(&selected) != workspace { return None }
+    Saved::load(store.dir()).project(conversation, workspace).cloned()
+}
+
+impl ProjectGrant {
+    /// A new approval for the same path cannot restart work admitted by a revoked approval.
+    pub(crate) fn is_current(&self, store: &crate::store::Store, conversation: &str) -> bool {
+        active_project(store, conversation, &self.folder).as_ref() == Some(self)
+    }
 }
 
 pub(crate) struct TurnGrant {
     pub store: Arc<crate::store::Store>,
     pub conversation: String,
-    pub workspace: String,
+    pub project: ProjectGrant,
 }
 
 tokio::task_local! {
@@ -99,7 +116,7 @@ pub(crate) fn uses_turn_grant(access: crate::config::Access) -> bool {
 pub(crate) fn check_cli_launch(access: crate::config::Access) -> Result<(), String> {
     if access != crate::config::Access::Unrestricted { return Ok(()); }
     TURN_GRANT.try_with(|grant| {
-        if project_is_granted(&grant.store, &grant.conversation, &grant.workspace) {
+        if grant.project.is_current(&grant.store, &grant.conversation) {
             Ok(())
         } else {
             Err("Full capacity for this chat was revoked before the AI could start. Send your message again to use the current access settings.".into())
@@ -118,7 +135,8 @@ pub fn set_with_project(dir: impl AsRef<Path>, conversation: &str, on: bool, pro
     let saved: Saved = crate::saved::read_to_change(&dir.join(FILE))?;
     let mut all = saved.projects();
     if on {
-        all.insert(conversation.to_string(), project);
+        let grant = project.map(|folder| ProjectGrant { folder, id: uuid::Uuid::new_v4().to_string() });
+        all.insert(conversation.to_string(), grant);
     } else {
         all.remove(conversation);
     }
@@ -137,7 +155,7 @@ pub fn clear_project(dir: &Path, conversation: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write(dir: &Path, all: BTreeMap<String, Option<PathBuf>>) -> Result<(), String> {
+fn write(dir: &Path, all: BTreeMap<String, Option<ProjectGrant>>) -> Result<(), String> {
     let saved = if all.values().all(Option::is_none) {
         Saved::Chats(all.into_keys().collect())
     } else {
@@ -195,6 +213,23 @@ mod tests {
     }
 
     #[test]
+    fn path_only_approval_preserves_auto_run_and_requires_a_new_project_grant() {
+        let dir = std::env::temp_dir().join(format!("auto-run-preview-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.canonicalize().unwrap();
+        let preview = serde_json::json!({ "chat": &project, "other": null });
+        std::fs::write(dir.join(FILE), preview.to_string()).unwrap();
+
+        let status_before = status(&dir, "chat", Some(&project));
+        assert!(status_before.on);
+        assert!(!status_before.full_capacity);
+        set_with_project(&dir, "chat", true, Some(project.clone())).unwrap();
+        assert!(status(&dir, "chat", Some(&project)).full_capacity);
+        assert!(is_on(&dir, "other"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn changing_workspace_drops_the_grant_even_if_the_original_folder_is_selected_again() {
         let dir = std::env::temp_dir().join(format!("auto-run-workspace-{}", uuid::Uuid::new_v4()));
         let project = dir.join("project");
@@ -205,18 +240,21 @@ mod tests {
         let chat = store.create("Project").unwrap().id;
 
         store.set_workspace(&chat, project.to_str()).unwrap();
-        let selected = store.saved_workspace(&chat).unwrap().unwrap();
+        let selected = project.canonicalize().unwrap();
         set_with_project(&dir, &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        let grant = active_project(&store, &chat, &selected).unwrap();
         store.set_workspace(&chat, project.to_str()).unwrap();
-        assert!(project_is_granted(&store, &chat, &selected));
+        assert!(grant.is_current(&store, &chat));
         store.set_workspace(&chat, other.to_str()).unwrap();
-        assert!(!project_is_granted(&store, &chat, &selected));
+        assert!(!grant.is_current(&store, &chat));
         store.set_workspace(&chat, project.to_str()).unwrap();
         assert!(is_on(&dir, &chat));
-        assert!(!project_is_granted(&store, &chat, &selected));
+        assert!(active_project(&store, &chat, &selected).is_none());
         set_with_project(&dir, &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        let renewed = active_project(&store, &chat, &selected).unwrap();
+        assert!(!grant.is_current(&store, &chat));
         set(&dir, &chat, false).unwrap();
-        assert!(!project_is_granted(&store, &chat, &selected));
+        assert!(!renewed.is_current(&store, &chat));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

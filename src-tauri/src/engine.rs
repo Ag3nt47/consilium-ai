@@ -4028,10 +4028,11 @@ impl council::Host for RealHost {
         let workspace = folder.map(|(path, _)| path.display().to_string());
         let configured_access = settings.access.get(agent.id).copied().unwrap_or(settings.default_access);
         let local_process = !agents::is_api(agents::effective_kind(agent));
-        let chat_grant = local_process && !reviewing && !temporary && !self.harness_turn
-            && configured_access != Access::Unrestricted
-            && workspace.as_deref().is_some_and(|path| crate::auto_run::project_is_granted(&self.store, conv, path))
+        let can_use_grant = !reviewing && !temporary && !self.harness_turn
             && !crate::night_shift::is_job(&self.data, conv);
+        let project_grant = workspace.as_deref().filter(|_| can_use_grant)
+            .and_then(|path| crate::auto_run::active_project(&self.store, conv, Path::new(path)));
+        let chat_grant = local_process && configured_access != Access::Unrestricted && project_grant.is_some();
         let configured_access = if chat_grant { Access::Unrestricted } else { configured_access };
         let access = agents::effective_access(
             agent.id,
@@ -4271,10 +4272,11 @@ impl council::Host for RealHost {
         }
         // "Always allow" approvals saved on this computer apply to every AI, every turn.
         let saved_grants = settings.saved_grants.clone();
-        if chat_grant && crate::peer_sync::is_mirror(conv) {
+        let linked_project_auto_run = project_grant.is_some() && crate::peer_sync::is_mirror(conv);
+        if linked_project_auto_run {
             system.push_str("\n\nAuto-run with Full capacity is on for this project. Eligible new command boxes you write on this computer run here. Commands that need review wait for native approval.");
         }
-        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing && !chat_grant {
+        if access == Access::Unrestricted && settings.auto_run_commands && !reviewing && !chat_grant && !linked_project_auto_run {
             if crate::peer_sync::is_mirror(conv) {
                 system.push_str("\n\nGlobal Always run is on. This linked mirror's command boxes wait for native review on their originating computer. The owner can authorize exact cloud reviews of local AI proposals; wait for the native result. Install and administrator actions require human approval.");
             } else {
@@ -4374,11 +4376,11 @@ checking what it would remove (list the folder first), so everything else still 
         let title = self.store.meta(conv).ok().map(|m| m.title).unwrap_or_default();
         let label = if title.trim().is_empty() { agent.name.to_string() } else { format!("{} in {}", agent.name, title.trim()) };
         let events = Arc::new(events);
-        let grant = workspace.filter(|_| chat_grant)
-            .map(|workspace| crate::auto_run::TurnGrant {
+        let grant = project_grant.filter(|_| chat_grant)
+            .map(|project| crate::auto_run::TurnGrant {
                 store: self.store.clone(),
                 conversation: self.conversation.clone(),
-                workspace,
+                project,
             });
         Box::pin(crate::auto_run::with_turn_grant(grant, async move {
             // Linked computers see this answer in progress until it ends, however it ends.
@@ -6891,12 +6893,15 @@ mod tests {
         let project = dir.join("project");
         std::fs::create_dir(&project).unwrap();
         engine.store.set_workspace(&chat, project.to_str()).unwrap();
-        let queued = LinkedChat(engine.store.saved_workspace(&chat).unwrap().unwrap());
+        let active_grant = |path: &Path| {
+            crate::auto_run::active_project(&engine.store, &chat, &path.canonicalize().unwrap())
+        };
 
         crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
-        assert!(check(&event, &block, &queued).is_err());
+        assert!(active_grant(&project).is_none());
 
         crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        let queued = LinkedChat(active_grant(&project).unwrap());
         assert!(check(&event, &block, &queued).is_ok());
         assert!(check(&event, &block, &Chat).is_err());
         assert!(check(&event, &block, &Global).is_err());
@@ -6913,11 +6918,15 @@ mod tests {
         engine.store.set_workspace(&chat, replacement.to_str()).unwrap();
         crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(replacement.canonicalize().unwrap())).unwrap();
         assert!(check(&event, &block, &queued).is_err(), "a new grant cannot move an already queued box");
-        let new_box = LinkedChat(engine.store.saved_workspace(&chat).unwrap().unwrap());
+        let new_box = LinkedChat(active_grant(&replacement).unwrap());
         assert!(check(&event, &block, &new_box).is_ok());
 
         engine.store.set_workspace(&chat, None).unwrap();
         assert!(check(&event, &block, &new_box).is_err());
+        engine.store.set_workspace(&chat, project.to_str()).unwrap();
+        crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
+        assert!(check(&event, &block, &queued).is_err(), "a new grant for the original folder cannot restart the box");
+        assert!(check(&event, &block, &LinkedChat(active_grant(&project).unwrap())).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 

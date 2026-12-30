@@ -6377,12 +6377,13 @@ printf '{"type":"turn.completed"}\n'"#;
     }
 
     #[tokio::test]
-    async fn revoked_full_capacity_grant_prevents_a_cli_retry() {
+    async fn renewing_a_revoked_full_capacity_grant_cannot_start_a_cli_retry() {
         let path = fake(r#"project="$(dirname "$0")"
 printf 'launch\n' >> "$project/count"
 cat >/dev/null
 printf '[]' > "$project/chats/revoked.json"
 mv "$project/chats/revoked.json" "$project/chats/auto-run.json"
+mv "$project/chats/reapproved.json" "$project/chats/auto-run.json"
 printf '{"type":"thread.started"}\n{"type":"turn.started"}\n'
 echo 'ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Tls' >&2
 exit 1"#);
@@ -6390,9 +6391,17 @@ exit 1"#);
         let store = Arc::new(crate::store::Store::new(project.join("chats")).unwrap());
         let conversation = store.create("Test project").unwrap().id;
         store.set_workspace(&conversation, project.to_str()).unwrap();
-        let workspace = store.saved_workspace(&conversation).unwrap().unwrap();
-        crate::auto_run::set_with_project(store.dir(), &conversation, true, Some(project.clone())).unwrap();
-        let grant = crate::auto_run::TurnGrant { store, conversation, workspace };
+        let authorize = || crate::auto_run::set_with_project(store.dir(), &conversation, true, Some(project.clone())).unwrap();
+        authorize();
+        let approval = crate::auto_run::active_project(&store, &conversation, &project).unwrap();
+        let state = store.dir().join("auto-run.json");
+        let original = std::fs::read(&state).unwrap();
+        crate::auto_run::set(store.dir(), &conversation, false).unwrap();
+        authorize();
+        let renewed = crate::auto_run::active_project(&store, &conversation, &project).unwrap();
+        std::fs::rename(&state, store.dir().join("reapproved.json")).unwrap();
+        std::fs::write(state, original).unwrap();
+        let grant = crate::auto_run::TurnGrant { store: store.clone(), conversation: conversation.clone(), project: approval };
         let files = crate::attach::Files::default();
         let cancel = CancellationToken::new();
 
@@ -6402,6 +6411,7 @@ exit 1"#);
         )).await.expect_err("a revoked grant must prevent a retry");
 
         assert!(error.contains("Full capacity for this chat was revoked"), "{error}");
+        assert!(renewed.is_current(&store, &conversation), "the CLI fixture must restore a fresh approval");
         assert_eq!(std::fs::read_to_string(project.join("count")).unwrap(), "launch\n");
         let _ = std::fs::remove_dir_all(project);
     }
