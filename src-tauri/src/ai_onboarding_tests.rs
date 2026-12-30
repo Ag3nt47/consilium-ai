@@ -55,8 +55,16 @@ fn profile(agent: &str, holds: usize, failed: &[&str]) -> Profile {
 
 fn talk(bench: &Bench) -> String {
     let conv = bench.engine.store.create("New").unwrap().id;
-    for text in ["Paint the shed green", "Approved: something", "Now paint the door"] {
-        bench.engine.store.append(&conv, "human", "message", vec![], text).unwrap();
+    // Prompt replay sorts by timestamp, so rapid appends can otherwise tie and sort by UUID.
+    for (timestamp, text) in [
+        (100, "Paint the shed green"),
+        (200, "Approved: something"),
+        (300, "Now paint the door"),
+    ] {
+        let source = format!("ev:briefing/{timestamp}");
+        let event = bench.engine.store.import_once_at(&conv, "human", "message", vec![], text,
+            None, &source, None, Some(timestamp), || Ok(vec![])).unwrap();
+        assert!(matches!(event, crate::store::ImportResult::Inserted(_)));
     }
     conv
 }
@@ -72,7 +80,8 @@ async fn a_new_ai_is_briefed_within_what_it_holds_and_only_at_first() {
     for (name, holds, briefed) in [("onboardwide", LONG, true), ("onboardsmall", 1_000, false)] {
         keep(engine, profile(name, holds, &["commands"])).unwrap();
         let (_, sent) = crate::engine::cloud_answer(engine, &conv, name, vec!["Yes."]).await;
-        assert_eq!(sent[0].1.contains("YOU ARE NEW HERE") && sent[0].1.contains("- Paint the shed green"), briefed, "{name}");
+        assert_eq!(sent[0].1.contains("YOU ARE NEW HERE"), briefed, "{name}");
+        assert_eq!(sent[0].1.contains("- Paint the shed green"), briefed, "{name}");
         assert!(sent[0].0.contains("WHAT YOU HAVE TO MIND") && sent[0].0.contains("closed fence that starts with ```bash") && !sent[0].0.contains("Long texts slip"), "{name}");
         assert!(!sent[0].1.contains("- Approved: something") && !sent[0].1.contains("- Now paint the door"));
     }
