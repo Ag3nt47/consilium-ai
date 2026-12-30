@@ -4387,9 +4387,11 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                         }
                     }
                     // Only the owner of an Auto-run conversation can offer a peer's exact
-                    // pending requests for approval. Retry while connected, without changing
-                    // the peer's saved setting or treating an intent as a decision receipt.
-                    if engine.config.get().auto_continue && !connected.is_empty() {
+                    // pending requests for approval. Ordinary approvals are independent of
+                    // Auto-continue, like approvals in local chats. Cloud reviews keep their
+                    // existing scheduling policy.
+                    if !connected.is_empty() {
+                        let review_enabled = engine.config.get().auto_continue;
                         let mut active = HashSet::new();
                         let mut pending_retries = HashSet::new();
                         for meta in engine.store.list().into_iter().filter(|meta| {
@@ -4413,7 +4415,7 @@ pub fn init(engine: Arc<crate::engine::Engine>, link_dir: &Path) {
                                 for node in &connected {
                                     let key = (meta.id.clone(), node.clone());
                                     let cursor = review_positions.get(&key).copied().unwrap_or(0);
-                                    if let Some(payload) = s.owner_review_packet(&meta.id, node, &saved.reviews, now, cursor) {
+                                    if let Some(payload) = review_enabled.then(|| s.owner_review_packet(&meta.id, node, &saved.reviews, now, cursor)).flatten() {
                                         if let Some(pairing) = link.pairing_binding(node) {
                                             if link.send_bound_chat(node, &pairing, payload, true).is_ok() {
                                                 review_positions.insert(key, cursor.wrapping_add(1));

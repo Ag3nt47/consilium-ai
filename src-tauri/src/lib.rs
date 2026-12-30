@@ -2768,19 +2768,21 @@ enum AutomaticRun {
     Global,
 }
 
+fn chat_command_mode(engine: &Engine, conversation: &str, mirror: bool) -> Option<AutomaticRun> {
+    if !mirror {
+        return Some(AutomaticRun::Chat);
+    }
+    let project = engine.store.saved_workspace(conversation).ok().flatten()?;
+    auto_run::active_project(&engine.store, conversation, Path::new(&project)).map(AutomaticRun::LinkedChat)
+}
+
 /// Run the eligible command boxes, each reporting back as a manual Run would.
 fn auto_run_commands(engine: Arc<Engine>, e: &Event) {
     if !should_auto_run_event(e, store::now_ms()) || engine.held(&e.conversation) {
         return;
     }
     let mirror = peer_sync::is_mirror(&e.conversation);
-    let chat_mode = if mirror {
-        let Ok(Some(project)) = engine.store.saved_workspace(&e.conversation) else { return };
-        let Some(grant) = auto_run::active_project(&engine.store, &e.conversation, Path::new(&project)) else { return };
-        AutomaticRun::LinkedChat(grant)
-    } else {
-        AutomaticRun::Chat
-    };
+    let Some(chat_mode) = chat_command_mode(&engine, &e.conversation, mirror) else { return };
     // A review turn is a decision about one pre-existing item, never a fresh command grant.
     if e.trigger.is_some() && !agents::is_local_id(&e.sender)
         && engine.store.load(&e.conversation).map_or(true, |events| cloud_review::is_review_reply(&events, e)) {
@@ -2862,26 +2864,38 @@ fn catch_up_chat_auto_run(engine: Arc<Engine>, conversation: String) {
     engine.schedule_auto_continue(&conversation);
 }
 
-/// When Auto-run is turned on in a chat this computer owns, runs the AI boxes posted recently that
-/// are still waiting (under `autocontinue::CATCH_UP_MS` old): auto-run only sees a box as it
-/// arrives, so ones posted while it was off would otherwise wait for a click forever. A note names
-/// them first and they start after `autocontinue::DELAY_SECS`, so the human can Deny any of them.
+/// Runs recent eligible boxes from this computer when Auto-run is enabled or Consilium starts.
+/// A mirror can recover only boxes posted during its current local project grant. A note
+/// lists the boxes before they start, so the human can deny any of them.
 fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
-    if peer_sync::is_mirror(&conversation) || engine.held(&conversation) {
+    if engine.held(&conversation) {
         return;
     }
+    let mirror = peer_sync::is_mirror(&conversation);
+    let Some(mode) = chat_command_mode(&engine, &conversation, mirror) else { return };
     reconcile_unknown_outcomes(&engine, &conversation);
     let started = engine.data.join("run-started");
     let Ok(events) = engine.store.load(&conversation) else {
         return;
     };
+    let Ok(stopped) = engine.store.approval_stop_through(&conversation) else { return };
     let picks: Vec<(String, usize)> = crate::autocontinue::waiting_boxes_where(
         &events,
         0,
         crate::store::now_ms(),
         crate::autocontinue::CATCH_UP_MS,
-        |event, blocks, block| engine.config.is_member(&event.sender)
-            && local_auto_run_allowed(&engine, event, blocks, block),
+        |event, blocks, block| {
+            let within_grant = match &mode {
+                AutomaticRun::LinkedChat(grant) => grant.covers_pending_box(event.ts) && runcmd::auto_runnable(block),
+                _ => true,
+            };
+            within_grant
+                && event.source_event.is_none()
+                && stopped.is_none_or(|seq| event.seq > seq)
+                && engine.config.is_member(&event.sender)
+                && local_auto_run_allowed(&engine, event, blocks, block)
+                && (event.trigger.is_none() || !cloud_review::is_review_reply(&events, event))
+        },
     )
     .into_iter()
     // A receipt means it started before: it never runs again, even if its note wasn't saved.
@@ -2905,7 +2919,7 @@ fn catch_up_auto_run(engine: Arc<Engine>, conversation: String) {
             if !crate::auto_run::is_on(engine.store.dir(), &conversation) {
                 return;
             }
-            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(&AutomaticRun::Chat)).await {
+            if let Err(err) = run_block(engine.clone(), &conversation, &event_id, index, Some(&mode)).await {
                 eprintln!("consilium: auto-run catch-up skipped {event_id}#{index}: {err}");
             }
         }
@@ -2942,6 +2956,7 @@ fn check_automatic_box(engine: &Engine, id: &str, event: &Event, block: &runcmd:
     let enabled = match (mode, mirror) {
         (AutomaticRun::LinkedChat(grant), true) => {
             grant.is_current(&engine.store, id) && runcmd::auto_runnable(block)
+                && engine.store.approval_stop_through(id).is_ok_and(|cutoff| cutoff.is_none_or(|seq| event.seq > seq))
         }
         (AutomaticRun::Chat, false) => auto_run::is_on(engine.store.dir(), id),
         (AutomaticRun::Global, false) => {

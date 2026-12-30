@@ -5462,10 +5462,12 @@ export default function App() {
   );
 
   // Every request and shell command still waiting for the human, in chat order.
-  const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  const autoApproves = chatAutoRun;
+  const showReviewStatus = autoApproves && (council?.auto_continue ?? true);
   const autoApprovalWakeKey = useMemo(
-    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere, members.map((member) => member.id)),
-    [autoApproves, events, unanswered, offHere, members],
+    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere,
+      members.filter((member) => showReviewStatus || !member.local_model).map((member) => member.id)),
+    [autoApproves, events, unanswered, offHere, members, showReviewStatus],
   );
   const autoApprovalKeys = useMemo(
     () => new Set(autoApprovalWakeKey ? autoApprovalWakeKey.split("\n") : []),
@@ -6919,8 +6921,9 @@ export default function App() {
                 For active local AIs, risky commands, Git pushes and branch switches also wait for review.
               </p>
               <p>
-                With auto-continue enabled, the computer that owns the chat can approve ordinary REQUEST prompts after the AI turn.
-                In linked chats, eligible new command boxes can run on the computer that wrote them when Full capacity is enabled there. Commands that require review wait there.
+                Turn on Auto-run on the computer that owns the chat to approve ordinary requests automatically.
+                In linked chats, Full capacity lets eligible command boxes run on the computer that wrote them.
+                Consilium can pick up recent boxes that were posted while that folder's Full capacity grant was active.
               </p>
               {autoRunProject ? (
                 <label className="toggle">
@@ -7057,7 +7060,7 @@ export default function App() {
               armed={armedDelete === e.id} seen={seenByMessage.get(e.id) ?? NO_RECEIPTS}
               ownership={busy ? ownershipByMessage.get(e.id) : undefined} transfers={transfersByEvent.get(e.id)}
               original={receiptSources.get(e.id)} answered={answered} decidingRequests={decidingRequests}
-              autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves}
+              autoApprovalKeys={autoApprovalKeys} autoApproves={showReviewStatus}
               commandActions={commandActions} controlActions={controlActions}
               decide={rowDecide} respondToRequest={rowRespond} replyTo={replyTo} deleteMessage={rowDelete}
               bringIn={rowBringIn} setError={setError} />
@@ -7107,7 +7110,7 @@ export default function App() {
               onShow={showInChat}
               autoRun={!!council?.auto_run_commands || chatAutoRun}
               autoApprovalKeys={autoApprovalKeys}
-              autoApproves={autoApproves}
+              autoApproves={showReviewStatus}
               arrivals={cardArrivals}
               reveal={cardReveal}
               writing={cardWriting}
@@ -7231,11 +7234,9 @@ export default function App() {
                 className="btn small autorun-toggle"
                 aria-pressed={true}
                 onClick={stopAutoRun}
-                title={autoApproves
-                  ? "Auto-run and auto-approve are on for this chat. Click to turn them off."
-                  : "Auto-run is on. Auto-approve is paused because auto-continue is off. Click to turn auto-run off."}
+                title="Auto-run is on for this chat on this computer. The computer that owns the chat handles ordinary auto-approvals. Click to turn Auto-run off here."
               >
-                {autoApproves ? "Auto-run / auto-approve on · stop" : "Auto-run on · auto-approve paused · stop"}
+                Auto-run / auto-approve on · stop
               </button>
             )}
             {current && !chatAutoRun && chatAutoRunFor === current && (
@@ -7754,7 +7755,8 @@ export default function App() {
               Always run command boxes from Full-capacity AIs on this computer
             </label>
             <p className="muted small">
-              {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
+              Eligible {terminalName} command boxes run automatically in chats owned by this computer.
+              For a chat owned by a linked computer, use that chat's Auto-run and Full capacity setting here.
               Risky, administrator and install commands still wait for review. Local AI Git pushes wait too.
             </p>
             <label className="toggle">
