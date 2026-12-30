@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod scripted_http;
+
 pub(crate) use crate::restore::tests::Folder;
 
 /// An empty folder that goes away with the test.

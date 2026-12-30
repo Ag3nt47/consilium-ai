@@ -1718,7 +1718,7 @@ mod tests {
 
     #[tokio::test]
     async fn ollama_slow_inventory_checks_one_named_model_without_loading_it() {
-        use crate::meaning_embed::scripted::{ok, serve};
+        use crate::test_support::scripted_http::{ok, serve};
         use serde_json::json;
         let server = serve(|path, body| match path {
             "/api/version" => ok(json!({ "version": "0.40.13" })),
@@ -1745,7 +1745,7 @@ mod tests {
 
     #[tokio::test]
     async fn ollama_running_proof_is_tag_specific_and_an_unready_listener_stays_occupied() {
-        use crate::meaning_embed::scripted::{ok, serve};
+        use crate::test_support::scripted_http::{ok, serve};
         use serde_json::json;
         let server = serve(|path, _| match path {
             "/v1/models" => ok(json!({ "data": [{ "id": "other" }] })),
@@ -1763,7 +1763,7 @@ mod tests {
 
     #[tokio::test]
     async fn ollama_cancelled_start_does_not_wait_for_model_details() {
-        use crate::meaning_embed::scripted::serve;
+        use crate::test_support::scripted_http::serve;
         let cancel = Arc::new(AtomicBool::new(false));
         let off = cancel.clone();
         let server = serve(move |_, _| {
@@ -1777,7 +1777,7 @@ mod tests {
 
     #[tokio::test]
     async fn ollama_health_or_unrelated_metadata_cannot_confirm_a_model() {
-        use crate::meaning_embed::scripted::{ok, serve};
+        use crate::test_support::scripted_http::{ok, serve};
         use serde_json::json;
         let server = serve(|path, body| match path {
             "/api/version" => ok(json!({ "version": "0.40.13" })),
