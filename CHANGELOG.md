@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Workspace panes from linked computers** — When an AI on a linked computer opens a file that isn't in this computer's project folder, its pane now says where the file is and how to have it shared, instead of "The system cannot find the path specified. (os error 3)". The shared copy takes that pane's place when it arrives.
+
 ## 0.6.0
 
 Every feature here has a switch that is off at first, unless its entry says otherwise. All of them have a place in the new **Control Room**. They were tested on Linux with made-up AIs and local stand-in services. What still needs real accounts, devices or an installed app is in the [upgrade ledger](docs/UPGRADE_STATUS.md).
