@@ -1275,6 +1275,7 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
         if deleted.is_ok() {
             mission::forget(&engine.data, &id);
             night_shift::forget_conversation(&engine.data, &id);
+            own_files::forget_conversation(&engine.data, &id);
         }
         deleted
     }).await

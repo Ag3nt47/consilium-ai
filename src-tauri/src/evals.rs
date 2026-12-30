@@ -256,6 +256,12 @@ impl Drop for Ends {
 
 async fn run(engine: Arc<Engine>, planned: Planned, mut now: Progress, stop: CancellationToken) {
     let _ends = Ends(engine.clone());
+    ask_all(&engine, &planned, &mut now, &stop).await;
+    // Kept when nobody was left out too, or the window would go on naming an earlier run's.
+    let _ = LEFT_OUT.add(&engine.data, &now);
+}
+
+async fn ask_all(engine: &Arc<Engine>, planned: &Planned, now: &mut Progress, stop: &CancellationToken) {
     let tell = |now: &Progress| {
         if let Some(running) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&engine.data) {
             running.progress = now.clone();
@@ -272,20 +278,20 @@ async fn run(engine: Arc<Engine>, planned: Planned, mut now: Progress, stop: Can
                 }
                 now.agent = id.clone();
                 now.skill = task.skill.name().into();
-                tell(&now);
+                tell(now);
                 let left = ((planned.tasks.len() - at) * planned.plan.ways.len() - nth) as u32;
-                if let Some(why) = crate::limits::reached(&engine, id) {
+                if let Some(why) = crate::limits::reached(engine, id) {
                     now.left_out.insert(id.clone(), why);
                     now.done += left;
                     break 'tasks;
                 }
-                match one(&engine, agent, task, *way, &now.run, &stop).await {
+                match one(engine, agent, task, *way, &now.run, stop).await {
                     Ok(outcome) => {
                         failures = 0;
                         if let Err(error) = LOG.add(&engine.data, &outcome) {
                             // Without the results the rest would be asked, and paid for, for nothing.
                             now.left_out.insert(id.clone(), error);
-                            tell(&now);
+                            tell(now);
                             return;
                         }
                     }
@@ -306,14 +312,11 @@ async fn run(engine: Arc<Engine>, planned: Planned, mut now: Progress, stop: Can
                 now.done += 1;
             }
         }
-        tell(&now);
-    }
-    if !now.left_out.is_empty() {
-        let _ = LEFT_OUT.add(&engine.data, &now);
+        tell(now);
     }
 }
 
-/// Runs in which an AI was left out, so that the reason can still be read when the run is over.
+/// The AIs left out of each run, so that the reason can still be read when the run is over.
 static LEFT_OUT: LineLog = LineLog::new("evals/left-out.jsonl", 256 * 1024);
 
 /// Asks one AI one task.

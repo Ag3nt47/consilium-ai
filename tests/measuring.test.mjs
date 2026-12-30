@@ -27,8 +27,8 @@ test("times are given in the unit a person would use", () => {
 
 // A limit that is read wrongly lets an AI use a thousand times as much as was meant.
 test("a typed limit is read as it was meant or not at all", () => {
-  for (const [text, value] of [["1200000", 1_200_000], ["1,200,000", 1_200_000], ["1 200 000", 1_200_000], ["", null], [undefined, null]]) assert.equal(typedNumber(text), value, text);
-  for (const wrong of ["1e6", "two", "-5", "12 million", "1200k"]) assert.ok(Number.isNaN(typedNumber(wrong)), wrong);
+  for (const [text, value] of [["1200000", 1_200_000], ["1,200,000", 1_200_000], ["1 200 000", 1_200_000], ["1.200.000", 1_200_000], ["900,000", 900_000], ["", null], [undefined, null]]) assert.equal(typedNumber(text), value, text);
+  for (const wrong of ["1e6", "two", "-5", "12 million", "1200k", "2.5", "1,5", "12,00", "1,200.000", "1234,567"]) assert.ok(Number.isNaN(typedNumber(wrong)), wrong);
   for (const [text, value] of [["2.50", 2.5], ["2,5", 2.5], ["15", 15], ["", null]]) assert.equal(typedMoney(text), value, text);
   for (const wrong of ["1,200.50", "-1", "€5", "5."]) assert.ok(Number.isNaN(typedMoney(wrong)), wrong);
 });

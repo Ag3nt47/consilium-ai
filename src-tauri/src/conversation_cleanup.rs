@@ -263,6 +263,7 @@ async fn apply(
         let result = operation.finish(&store);
         for id in operation.ids() {
             crate::project_workspace::revoke_conversation(id);
+            if result.is_ok() { crate::own_files::forget_conversation(&data, id); }
         }
         let count = result?;
         Ok((count, operation.ids))

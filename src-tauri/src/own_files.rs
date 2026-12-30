@@ -95,6 +95,13 @@ impl LineLog {
     }
 }
 
+/// What the measuring features kept of a conversation's words goes when the person deletes it.
+pub(crate) fn forget_conversation(data: &Path, conversation: &str) {
+    crate::council_rounds::forget_conversation(data, conversation);
+    crate::mentor::forget_conversation(data, conversation);
+    crate::preflight::forget_conversation(data, conversation);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

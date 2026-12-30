@@ -787,7 +787,7 @@ impl Engine {
         let off = crate::switched::off(self.store.dir(), id);
         let stopped: Vec<String> = targets.iter().filter(|t| off.contains(t)).cloned().collect();
         let targets: Vec<String> = targets.into_iter().filter(|t| !off.contains(t)).collect();
-        let targets = crate::council_rounds::before_tiers(self, id, targets)?;
+        let targets = crate::council_rounds::before_tiers(self, id, targets, context.trigger.is_some())?;
         // If the human message didn't explicitly @mention any agent, apply AI tiering:
         // Tier 1 flagship models take the work first; Tier 2 local models act as standby fallback.
         let targets = if prompt::mentioned_agents(text).is_empty() {

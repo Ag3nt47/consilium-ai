@@ -121,6 +121,20 @@ async fn offline_only_never_asks_a_cloud_ai_even_when_it_is_named() {
     set_preset(&alone.engine, &conv, Some(Preset::OfflineOnly)).unwrap();
     assert!(alone.engine.send(&conv, "Hello", vec!["claude".into()], 1).unwrap_err().contains("offline only"));
     assert!(alone.texts(&conv).is_empty());
+    // A command that has run already is another matter: its result is kept, and nobody is asked.
+    alone.engine.send_command_result(&conv, "Ran command from Claude's message (exit 0, succeeded, 0.1 s)", vec!["claude".into()], "asked").unwrap();
+    alone.idle(&conv).await;
+    assert_eq!(alone.texts(&conv).len(), 1, "{:?}", alone.texts(&conv));
+
+    forget_conversation(&engine.data, &conv);
+    assert_eq!(preset(&engine.data, &conv), None);
+}
+
+#[test]
+fn the_copy_of_a_linked_chat_can_be_kept_offline_but_runs_no_rounds() {
+    assert!(settable(true, Some(Preset::OfflineOnly)).is_ok() && settable(true, None).is_ok());
+    assert!(settable(true, Some(Preset::Consensus)).is_err() && settable(true, Some(Preset::DraftAudit)).is_err());
+    assert!(settable(false, Some(Preset::Consensus)).is_ok());
 }
 
 /// One AI cannot vote with itself. The message goes out, and the list of decisions says why.

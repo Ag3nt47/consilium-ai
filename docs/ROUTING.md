@@ -26,8 +26,10 @@ Every measurement is a voter that compares the AIs two by two:
 - Equal points go to the AI that is right more often.
 - A name with @, a discussion, and anything Consilium starts by itself are never rerouted.
 
-The kind and the weight of a request are read from its words, its length and its attachments, with
-lists of English words. A request in another language counts as "anything else". **Try a message**
+The kind and the weight of a request are read from its words, its length and its steps, with lists of
+English words; attached files are not read. A request in another language counts as "anything else".
+Results of the suite are kept for an AI, not for its model: after you choose another model for an AI,
+run the suite again. **Try a message**
 shows the votes for any text without sending it.
 
 ## Spending limits
@@ -52,7 +54,9 @@ each AI, and the panel says how many before you start.
 ## Ways to share the work, for one chat
 
 - **Offline only**: no cloud AI is asked in this chat, not even by name or by another AI. If no model
-  on this computer is ready, nothing is sent and you are told.
+  on this computer is ready, nothing is sent and you are told. The setting holds for the
+  cloud AIs of this computer. A linked computer has a copy of the chat and its own AIs: set the copy
+  there to offline only as well.
 - **Local draft, cloud check**: a model on this computer answers, and one cloud AI checks the answer
   once. The panel counts how many drafts passed as they were.
 - **Vote on the answer**: everyone asked answers, then names the right answer. Beside cloud AIs, models

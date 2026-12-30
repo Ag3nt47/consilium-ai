@@ -113,7 +113,7 @@ fn asker(feature: &str) -> Option<&'static Asker> {
 
 /// A character a person can see. Control characters, line breaks and the invisible characters that
 /// reorder or hide text could make a card say something else than it does.
-fn printable(character: char) -> bool {
+pub(crate) fn printable(character: char) -> bool {
     !character.is_control()
         && !matches!(character, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }

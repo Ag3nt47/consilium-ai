@@ -11,7 +11,7 @@ import { roundsView, setPreset, startIdeas, stopRound, type Preset, type Round }
 
 const WAYS: { id: Preset | null; title: string; note: string }[] = [
   { id: null, title: "As usual", note: "Your message goes to the AIs you picked." },
-  { id: "offline_only", title: "Offline only", note: "Only models on this computer answer in this chat. A cloud AI is not asked here, not even when it is named. If no local model is ready, nothing is sent." },
+  { id: "offline_only", title: "Offline only", note: "Only models on this computer answer in this chat. A cloud AI is not asked here, not even when it is named. If no local model is ready, nothing is sent. A linked computer has its own setting for its copy of the chat." },
   { id: "draft_audit", title: "Local draft, cloud check", note: "A model on this computer writes the answer, and one cloud AI checks it once. One request leaves this computer for each message." },
   { id: "consensus", title: "Vote on the answer", note: "Everyone you ask answers, then votes for the answer that is right. Twice as many requests as usual. Beside cloud AIs, a model on this computer stands by as always and does not vote." },
 ];

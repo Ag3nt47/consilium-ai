@@ -74,6 +74,14 @@ async fn an_ai_that_keeps_failing_is_left_out_with_the_reason() {
     assert!(results(&engine.data, now_ms()).is_empty());
     let left_out = view(&engine.data).left_out.unwrap().left_out;
     assert!(!left_out[agent.id].is_empty());
+
+    // The next run went well, so nobody was left out of the last one.
+    let (url, _) = crate::engine::model_server(vec!["ANSWER: 1"]).await;
+    let fine = member("evalfine", url, true);
+    let shown = offer(engine, &[fine.id.to_string()], &[Skill::Reason], 1, 5, false).unwrap();
+    start(engine, &shown.key).unwrap();
+    over(engine).await;
+    assert!(view(&engine.data).left_out.is_none_or(|last| last.left_out.is_empty()));
 }
 
 #[test]

@@ -99,7 +99,10 @@ pub fn scrub(text: &str) -> String {
     if address().is_match(&out) {
         out = address()
             .replace_all(&out, |c: &Captures| {
-                let sample = matches!(c[2].to_ascii_lowercase().as_str(), "pass" | "password" | "pwd" | "token");
+                // A password that is the user's name is the sample every guide uses. Masked, a
+                // command that holds it would not run any more.
+                let user = c[1].trim_end_matches(':').rsplit('/').next().unwrap_or_default();
+                let sample = c[2].eq_ignore_ascii_case(user) || matches!(c[2].to_ascii_lowercase().as_str(), "pass" | "password" | "pwd" | "token");
                 if sample || is_placeholder(&c[2]) { c[0].to_string() } else { format!("{}{}@", &c[1], mask("password")) }
             })
             .into_owned();
@@ -175,7 +178,7 @@ mod tests {
         let once = scrub(&text);
         assert_eq!(once, "DATABASE_URL=postgres://app:[REDACTED password]@db.internal:5432/app fails");
         assert_eq!(scrub(&once), once);
-        for text in ["postgres://user:password@localhost/app", "https://$USER:$TOKEN@example.com/x", "http://127.0.0.1:8080/a@b", "see https://host.example:8443/x and write to me@example.org", "npm i x@npm:react@18"] {
+        for text in ["postgres://user:password@localhost/app", "postgres://postgres:postgres@localhost/app", "https://$USER:$TOKEN@example.com/x", "http://127.0.0.1:8080/a@b", "see https://host.example:8443/x and write to me@example.org", "npm i x@npm:react@18"] {
             assert_eq!(scrub(text), text);
         }
     }

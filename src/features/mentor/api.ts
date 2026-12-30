@@ -1,7 +1,7 @@
 import { command } from "../backend";
 
 export type Stage = "ready" | "asked" | "refused" | "sent" | "answered" | "failed" | "closed";
-export interface Case { id: string; ts: number; conversation: string; agent: string; mentor: string; check: string; report: string; stage: Stage; mentor_conversation: string | null; answer: string }
+export interface Case { id: string; ts: number; conversation: string; agent: string; mentor: string; check: string; report: string; stage: Stage; answer: string }
 export interface Lesson { id: string; ts: number; check: string; text: string }
 export interface Rules { after: number; mentor: string | null }
 export interface View { rules: Rules; cases: Case[]; lessons: Lesson[] }
@@ -10,7 +10,7 @@ export interface View { rules: Rules; cases: Case[]; lessons: Lesson[] }
 const demo: View = {
   rules: { after: 3, mentor: "claude" },
   cases: [{
-    id: "one", ts: Date.now() - 600_000, conversation: "demo", agent: "llama", mentor: "claude", check: "npm test --silent", stage: "answered", mentor_conversation: "demo-2",
+    id: "one", ts: Date.now() - 600_000, conversation: "demo", agent: "llama", mentor: "claude", check: "npm test --silent", stage: "answered",
     report: "the check \"npm test --silent\" failed 3 times in a row with: AssertionError: expected width 6, got 7 / at table.test.mjs:41 — last tried: sed -i s/width/size/ src/table.mjs",
     answer: "The width counts the separator twice: once in the cell and once in the join. Take it out of the cell. Next time compare the sum of the cells with the length of the line.",
   }],

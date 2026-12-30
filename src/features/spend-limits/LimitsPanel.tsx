@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { sentence, useEngine } from "../backend";
 import { useCapability } from "../capabilities";
 import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Meter, Section, type Column } from "../kit";
@@ -18,7 +18,9 @@ export function LimitsPanel({ ctx, onClose }: PanelProps) {
   const { on } = useCapability("spend_limits");
   const nameOf = useMemo(() => nameIn(ctx), [ctx]);
   const members = ctx.members.map((agent) => agent.id).join(" ");
-  const { data, error, refresh } = useEngine(() => limitsView({ conversation: ctx.conversation, targets: members.split(" ").filter(Boolean), rounds: 1, chars: 400 }), "limits/changed", [ctx.conversation, members, ctx.busy]);
+  const { data, error, refresh } = useEngine(() => limitsView({ conversation: ctx.conversation, targets: members.split(" ").filter(Boolean), rounds: 1, chars: 400 }), "limits/changed", [ctx.conversation, members]);
+  // Read again when an answer has ended. As a dependency it would take the fields away while someone types.
+  useEffect(() => { if (!ctx.busy) void refresh(); }, [ctx.busy, refresh]);
   const [typed, setTyped] = useState<Typed | null>(null);
   const [problem, setProblem] = useState("");
   const [busy, setBusy] = useState(false);

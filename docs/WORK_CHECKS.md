@@ -5,7 +5,8 @@
 A cloud AI changes files with its own tools. When its turn is over, Consilium runs the checks of the
 project on them: its own reading of every changed file and of every new file Git does not know yet
 (up to 200), then the types, lint and tests that the project has, or the commands in
-`.consilium/checks.txt`. A check that failed before the change does not count.
+`.consilium/checks.txt`. What the AI committed since your message is checked like the rest. A check
+that failed before the change does not count.
 
 A failure goes back to the AI that did the work, with only the lines that say what failed. You set
 how often (0 to 5, twice at first) and, if you like, after how many tokens for one request it stops.
@@ -23,10 +24,13 @@ the first line of the last attempt. Secrets are masked and folders of this compu
 card in the chat shows the report word for word and the AI it would go to. Without your yes nothing
 leaves the conversation, and every report asks again.
 
-The mentor sees the report and nothing else, in a conversation of its own. You read its answer. Then
+The mentor gets that report and a fixed line about its task: no memory, project note, folder or
+conversation. It is asked once, and if it cannot answer, no other AI is asked instead. A command-line
+AI still reads its own settings, as it does whenever it starts. You read the answer in the panel. Then
 you can give it to the model that is stuck, keep up to 400 characters as a lesson, or close it. A
 lesson is shown to a model on this computer when its request or failure has the same words in it.
-Lessons stay on this computer and can be deleted one by one.
+Lessons stay on this computer and can be deleted one by one. Deleting a conversation deletes its
+reports and check results, but not a lesson.
 
 ## What replaced two unused files
 

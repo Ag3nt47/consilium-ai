@@ -135,12 +135,14 @@ fn ready_locals(engine: &Engine, conversation: &str, wanted: &[String]) -> Vec<S
 
 /// Who a message of the person's goes to under this chat's preset, before Consilium chooses
 /// between cloud and local AIs. An error is said to the person, and nothing is sent.
-pub(crate) fn before_tiers(engine: &Engine, conversation: &str, targets: Vec<String>) -> Result<Vec<String>, String> {
+/// `report` is true for the result of a command that has run already: that is kept whoever can
+/// answer.
+pub(crate) fn before_tiers(engine: &Engine, conversation: &str, targets: Vec<String>, report: bool) -> Result<Vec<String>, String> {
     if targets.is_empty() || preset(&engine.data, conversation) != Some(Preset::OfflineOnly) {
         return Ok(targets);
     }
     let locals = ready_locals(engine, conversation, &targets);
-    if locals.is_empty() {
+    if locals.is_empty() && !report {
         return Err("This chat is set to offline only, and no model on this computer is ready to answer. Switch one on, or change how this chat shares its work.".into());
     }
     Ok(locals)
@@ -531,13 +533,20 @@ pub async fn council_rounds_preset(state: tauri::State<'_, crate::AppState>, con
     crate::ui_request::blocking(move || set_preset(&engine, &conversation, preset)).await
 }
 
+/// In the copy of a linked computer's chat only this computer's own cloud AIs can be kept out. A
+/// round is run by the computer the chat belongs to.
+fn settable(copy: bool, preset: Option<Preset>) -> Result<(), String> {
+    if copy && matches!(preset, Some(Preset::DraftAudit | Preset::Consensus)) {
+        return Err("This conversation belongs to another computer. Here it can only be set to offline only.".into());
+    }
+    Ok(())
+}
+
 fn set_preset(engine: &Engine, conversation: &str, preset: Option<Preset>) -> Result<(), String> {
     if !crate::features::is_on(&engine.data, PRESETS) {
         return Err("Ways to share the work are switched off.".into());
     }
-    if crate::peer_sync::is_mirror(conversation) {
-        return Err("This conversation belongs to another computer. Set it there.".into());
-    }
+    settable(crate::peer_sync::is_mirror(conversation), preset)?;
     engine.store.meta(conversation)?;
     FILE.change(&engine.data, |state| {
         match preset {
@@ -548,6 +557,19 @@ fn set_preset(engine: &Engine, conversation: &str, preset: Option<Preset>) -> Re
     })?;
     tell(engine);
     Ok(())
+}
+
+/// A deleted conversation takes its topics, ideas and preset along.
+pub(crate) fn forget_conversation(data: &Path, conversation: &str) {
+    let state = FILE.read(data);
+    if state.presets.contains_key(conversation) || state.rounds.contains_key(conversation) || state.over.iter().any(|round| round.conversation == conversation) {
+        let _ = FILE.change(data, |state| {
+            state.presets.remove(conversation);
+            state.rounds.remove(conversation);
+            state.over.retain(|round| round.conversation != conversation);
+            Ok(())
+        });
+    }
 }
 
 #[cfg(test)]

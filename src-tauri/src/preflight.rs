@@ -113,10 +113,15 @@ pub(crate) fn after_answer(a: &crate::turn_hooks::Answered) -> crate::turn_hooks
     Default::default()
 }
 
-/// Whether the project holds anything that is not in its last commit.
-fn changed(workspace: &Path) -> bool {
-    crate::ci::run_with_timeout(Path::new("git"), workspace, &["status", "--porcelain", "--untracked-files=normal"], Duration::from_secs(20))
-        .map_or(true, |out| !out.trim().is_empty())
+/// The commit the work began from, and whether anything differs from it now. An AI may commit what
+/// it did, so this is the last commit from before the person asked, not simply the last one.
+fn began(workspace: &Path, asked_ms: u64) -> (String, bool) {
+    let git = |args: &[&str]| crate::ci::run_with_timeout(Path::new("git"), workspace, args, Duration::from_secs(20)).map(|out| out.trim().to_string());
+    // Git counts whole seconds. A commit in the second of the request belongs to the work.
+    let before = format!("--before=@{} +0000", (asked_ms / 1_000).saturating_sub(1));
+    let base = git(&["rev-list", "-1", &before, "HEAD"]).ok().filter(|base| !base.is_empty() && git(&["rev-parse", "HEAD"]).is_ok_and(|head| head != *base));
+    let changed = base.is_some() || git(&["status", "--porcelain", "--untracked-files=normal"]).map_or(true, |out| !out.is_empty());
+    (base.unwrap_or_else(|| work_check::LAST_COMMIT.into()), changed)
 }
 
 fn folder(engine: &Engine, conversation: &str) -> Option<PathBuf> {
@@ -175,12 +180,15 @@ fn begin(engine: &Arc<Engine>, conversation: &str, work: &Waiting, folder: PathB
 async fn check(engine: &Arc<Engine>, conversation: &str, work: &Waiting, folder: &Path, send_back: bool) -> Option<Outcome> {
     let started = std::time::Instant::now();
     let stop = CancellationToken::new();
+    // Only what is said from here on can mean that the files changed under the checks.
+    let heard = engine.store.last_seq(conversation);
+    let asked = request(&engine.store.load(conversation).unwrap_or_default()).map_or_else(now_ms, |event| event.ts);
     let look = folder.to_path_buf();
-    // Nothing changed since the last commit: there is no work to check.
-    let any = tokio::task::spawn_blocking(move || changed(&look)).await.unwrap_or(true);
+    // Nothing changed since the work began: there is nothing to check.
+    let (base, any) = tokio::task::spawn_blocking(move || began(&look, asked)).await.unwrap_or_else(|_| (work_check::LAST_COMMIT.into(), true));
     let checks = if any { work_check::plan(folder, std::env::consts::OS, &crate::skills::library_dir(&engine.data)) } else { Vec::new() };
     let scratch = engine.data.join("run");
-    let work_through = work_check::run(&checks, folder, &scratch, std::env::consts::OS, &stop, Some(work_check::LAST_COMMIT), |_| {});
+    let work_through = work_check::run(&checks, folder, &scratch, std::env::consts::OS, &stop, Some(&base), |_| {});
     tokio::pin!(work_through);
     // Stop in this chat, Auto-run or this feature switched off, all end the checks too.
     let verdict = loop {
@@ -216,7 +224,7 @@ async fn check(engine: &Arc<Engine>, conversation: &str, work: &Waiting, folder:
             let events = engine.store.load(conversation).unwrap_or_default();
             // Something else began meanwhile: what failed may be half of the next change. It is
             // checked again when that is done.
-            if send_back && (engine.busy(conversation) || events.iter().any(|event| event.seq > work.seq && event.kind == "message")) {
+            if send_back && (engine.busy(conversation) || events.iter().any(|event| event.seq > heard && event.kind == "message")) {
                 return None;
             }
             let state = FILE.read(&engine.data);
@@ -276,13 +284,31 @@ fn enough(rules: &Rules, times: u32, used: u64) -> Option<String> {
         .map(|most| format!("{used} tokens were used for this request and you set {most}, so Consilium stops here."))
 }
 
-/// The person's last own message, by its number, and what `agent` has used since.
+/// The person's last own message.
+fn request(events: &[Event]) -> Option<&Event> {
+    events.iter().rev().find(|event| event.sender == "human" && event.kind == "message" && event.trigger.is_none()
+        && !event.text.starts_with(crate::autocontinue::RAN) && crate::autocontinue::decided_request(&event.text).is_none())
+}
+
+/// The number of the person's last own message, and what `agent` has used since.
 fn this_request(events: &[Event], agent: &str) -> (u64, u64) {
-    let request = events.iter().rev().find(|event| event.sender == "human" && event.kind == "message" && event.trigger.is_none()
-        && !event.text.starts_with(crate::autocontinue::RAN) && crate::autocontinue::decided_request(&event.text).is_none()).map_or(0, |event| event.seq);
+    let request = request(events).map_or(0, |event| event.seq);
     let used = events.iter().filter(|event| event.seq > request && event.sender == agent).filter_map(|event| event.usage.as_ref())
         .map(|usage| usage.total_tokens).sum();
     (request, used)
+}
+
+/// A deleted conversation takes its results along.
+pub(crate) fn forget_conversation(data: &Path, conversation: &str) {
+    let state = FILE.read(data);
+    if state.waiting.contains_key(conversation) || state.sent.contains_key(conversation) || state.results.iter().any(|result| result.conversation == conversation) {
+        let _ = FILE.change(data, |state| {
+            state.waiting.remove(conversation);
+            state.sent.remove(conversation);
+            state.results.retain(|result| result.conversation != conversation);
+            Ok(())
+        });
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -440,6 +466,52 @@ mod tests {
         assert_eq!(bench.texts(&conv).iter().filter(|text| *text == "Done.").count(), 2);
         assert!(bench.texts(&conv).last().unwrap().contains("sent back once, as you set"), "{:?}", bench.texts(&conv));
         assert_eq!(crate::decisions::all(&engine.data).len(), 2);
+    }
+
+    /// Another AI answered after the one whose work is checked. That is not a change under the
+    /// checks, and must not start them over and over.
+    #[tokio::test]
+    async fn an_answer_that_came_later_in_the_turn_does_not_repeat_the_checks_for_ever() {
+        let dir = project("preflight-two");
+        std::fs::write(dir.0.join("new.json"), "{\"b\": ").unwrap();
+        let bench = crate::test_support::temp_engine("");
+        let engine = &bench.engine;
+        crate::features::set(&engine.data, SWITCH, true).unwrap();
+        set_rules(engine, Rules { tries: 0, tokens: None }).unwrap();
+        let conv = chat(&bench, &dir.0);
+        engine.store.append(&conv, "human", "message", vec![], "Add a settings file").unwrap();
+        let work = engine.store.append(&conv, "claude", "message", vec![], "Done.").unwrap();
+        engine.store.append(&conv, "gpt", "message", vec![], "I agree.").unwrap();
+        FILE.change(&engine.data, |state| { state.waiting.insert(conv.clone(), Waiting { agent: "claude".into(), seq: work.seq }); Ok(()) }).unwrap();
+        settle(&bench, &conv).await;
+        let results = view(engine, Some(&conv)).results;
+        assert_eq!(results.iter().map(|result| result.outcome).collect::<Vec<_>>(), [Outcome::GaveUp]);
+
+        forget_conversation(&engine.data, &conv);
+        assert!(view(engine, Some(&conv)).results.is_empty());
+    }
+
+    /// An AI that commits what it did is checked all the same.
+    #[tokio::test]
+    async fn committed_work_is_checked_too() {
+        let dir = project("preflight-commit");
+        // The first commit has to be older than the request, in whole seconds.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let folder = dir.0.clone();
+        let bench = played(r#"{"members":["claude"],"default_access":"edit"}"#, move |_, events| {
+            let told = events.iter().any(|event| event.text.contains("new.json"));
+            std::fs::write(folder.join("new.json"), if told { "{\"b\": 2}" } else { "{\"b\": " }).unwrap();
+            git(&folder, &["add", "."]);
+            git(&folder, &["commit", "-q", "-m", "work"]);
+            if told { "Fixed.".into() } else { "Done.".into() }
+        });
+        crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
+        let conv = chat(&bench, &dir.0);
+        bench.engine.send(&conv, "Add a settings file", vec!["claude".into()], 1).unwrap();
+        bench.idle(&conv).await;
+        settle(&bench, &conv).await;
+        let results = view(&bench.engine, Some(&conv)).results;
+        assert_eq!(results.iter().map(|result| result.outcome).collect::<Vec<_>>(), [Outcome::Passed, Outcome::SentBack], "{results:?}");
     }
 
     /// Without Auto-run nothing runs by itself; the button runs what was shown, and only that.

@@ -29,9 +29,11 @@ export const KINDS = { code: "Code", data: "Data", reason: "Reasoning", writing:
 
 /** A whole number a person typed, with or without spaces and separators. null for an empty field, NaN for anything else. */
 export function typedNumber(text) {
-  const bare = String(text ?? "").trim().replace(/[\s,._']/g, "");
-  if (!bare) return null;
-  return /^\d{1,15}$/.test(bare) ? Number(bare) : Number.NaN;
+  const typed = String(text ?? "").trim();
+  if (!typed) return null;
+  // A separator stands before three digits. "2.5" is somebody's two and a half million, not 25.
+  if (!/^(\d{1,15}|\d{1,3}(?:([\s,._'])\d{3})(?:\2\d{3}){0,3})$/.test(typed)) return Number.NaN;
+  return Number(typed.replace(/\D/g, ""));
 }
 
 /** An amount of money, with a point or a comma before the cents. null for an empty field, NaN for anything else. */
