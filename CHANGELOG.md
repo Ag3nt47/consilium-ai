@@ -3,6 +3,7 @@
 ## 0.6.1
 
 - **Auto-run in linked chats** — A computer can now run command boxes in a chat that another computer owns. Choose a project folder there, turn on Auto-run and approve Full capacity for that chat. Commands that need review still wait for you.
+- **Fewer questions with Auto-run on** — AIs are told not to ask again for work you already requested or approved, and to keep human-only questions for what only you can answer. Installs and administrator commands still wait for you.
 - **Longer commands** — A command box can run for 60 minutes instead of 10. Stop still ends it at once.
 - **Workspace sign-ins** — A website sign-in is kept for the whole site, so opening another page there does not ask again. **Share site** sends only the site's address to a linked computer, and each computer signs in for itself. On Windows and macOS 14 or later, a sign-in that began on a deeper page may be asked for once more.
 - **Larger HTML previews** — The project workspace opens local HTML files up to 32 MiB. Files from a linked computer stay limited to 8 MiB each.

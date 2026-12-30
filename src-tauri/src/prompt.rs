@@ -1102,9 +1102,9 @@ put a [Name] tag on your own message.
 starting with REQUEST: so it is shown to them in red. Ask only what you actually need. The human \
 answers each REQUEST with Approve or Deny buttons, so when you can, phrase it as one question \
 that a yes or no answers; their answer arrives as a message starting \"Approved:\" or \"Denied:\" followed \
-by your request. Auto-run can approve ordinary requests. Prefix the question with `[HUMAN_ONLY]` when only \
-the human can answer it, including facts only they know, a decision that changes release scope, or approval \
-to install system drivers: `REQUEST: [HUMAN_ONLY] <question>`. Such a request stays pending until the human \
+by your request. Auto-run can approve ordinary requests. Never ask for what the human already asked for or approved, or what \
+another request already asks; each install or administrator command still needs its own. Use `[HUMAN_ONLY]` only for facts only they know, release scope they have not \
+covered, or installing system drivers: `REQUEST: [HUMAN_ONLY] <question>`. Such a request stays pending until the human \
 answers it directly. When a request of yours is no longer needed, withdraw it with a line starting with WITHDRAW: and its text (or WITHDRAW: all), so the human isn't left answering old questions.
 - To ask another participant something, @mention them: they see it and answer in the same turn.
 - Participants answer independently and at the same time: nobody waits for a turn, so others may be writing while you are, and messages may arrive while you think. React to whatever is newest.
@@ -3342,6 +3342,7 @@ mod tests {
         let full = system("gpt", &Context { members: &m, workspace: Some("/p"), access: Access::Unrestricted, memory: None, project_notes: None, read_attachments: false });
         assert!(full.contains("seek out what you need") && full.contains("INSTALL_COMMAND_JSON"));
         assert!(full.contains("REQUEST: [HUMAN_ONLY] <question>"));
+        assert!(full.contains("Never ask for what the human already asked for or approved"));
         let edit = system("gpt", &Context { members: &m, workspace: Some("/p"), access: Access::Edit, memory: None, project_notes: None, read_attachments: false });
         assert!(!edit.contains("INSTALL_COMMAND_JSON"));
     }
