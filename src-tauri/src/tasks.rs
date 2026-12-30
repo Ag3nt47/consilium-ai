@@ -5428,7 +5428,7 @@ mod tests {
     fn housekeeping_merges_explicit_duplicates_but_preserves_conflicts_and_evidence() {
         let d = dir();
         let add = Op::Add { title: "Review link".into(), owner: Some("gpt".into()), priority: Priority::Normal };
-        for _ in 0..4 { apply(&d, "c1", "human", &[add.clone()]).unwrap(); }
+        for _ in 0..4 { apply(&d, "c1", "human", std::slice::from_ref(&add)).unwrap(); }
         apply(&d, "c1", "gpt", &task_lines("TASK: blocked #1 - Waiting on acceptance\nTASK: blocked #3 - Independent verification pending")).unwrap();
         apply(&d, "c1", "human", &task_lines("TASK: hand #2 to @claude")).unwrap();
         apply(&d, "c1", "claude", &task_lines("TASK: blocked #2 - Duplicate of #1.")).unwrap();

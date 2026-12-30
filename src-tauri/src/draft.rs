@@ -192,7 +192,7 @@ mod tests {
         .await;
         assert_eq!(*seen.lock().unwrap(), ["", "The loop", "The loop stops", "Fixed."]);
         assert!(!wanted());
-        assert_eq!(shown(None, async { wanted() }).await, false);
+        assert!(!shown(None, async { wanted() }).await);
     }
 
     #[tokio::test]

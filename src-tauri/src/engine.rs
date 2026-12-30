@@ -6967,7 +6967,7 @@ mod tests {
         assert!(app.bench.until("gpt", now).is_none(), "no separate cooldown");
 
         let error = app.run_council_harness(&conv, "gpt", "Review this file")
-            .err().expect("an exhausted runner must be rejected");
+            .expect_err("an exhausted runner must be rejected");
         assert!(error.contains("unavailable"));
         assert!(app.store.load(&conv).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -9260,7 +9260,7 @@ mod tests {
 
         fail_next_append();
         let error = app.reassign_unavailable_tasks(&conv, &["claude".to_owned()])
-            .err().expect("fresh reassignment must report the append failure");
+            .expect_err("fresh reassignment must report the append failure");
         assert!(
             error.starts_with("The message could not be saved:"),
             "unexpected publication error: {error}",

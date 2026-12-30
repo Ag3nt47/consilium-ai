@@ -464,7 +464,7 @@ mod tests {
         for cut in 0..file.len() {
             if let Some((read, damaged)) = Index::from_bytes(&file[..cut]) {
                 assert!(read.counts().0 < 3);
-                assert_eq!(damaged, (cut - HEADER - 12) % record_size(12) != 0 || (cut - HEADER - 12) / record_size(12) == 2, "{cut}");
+                assert_eq!(damaged, !(cut - HEADER - 12).is_multiple_of(record_size(12)) || (cut - HEADER - 12) / record_size(12) == 2, "{cut}");
                 assert!(read.nearest(&question, 9).iter().all(|near| all.contains(near)), "{cut}");
             }
         }

@@ -842,7 +842,7 @@ mod tests {
 
         let id = operation_id(OPERATION).unwrap();
         let snapshot = confirm_plan(&engine.store, id, true).unwrap();
-        assert_eq!(snapshot.ids(), &[original.id.clone()]);
+        assert_eq!(snapshot.ids(), std::slice::from_ref(&original.id));
         drop(snapshot);
         let new = engine
             .store
@@ -881,7 +881,7 @@ mod tests {
         let id = operation_id(OPERATION).unwrap();
         let (mut operation, cutoff) = late_mirror_sweep(store, id, &target, 100, owner_of).unwrap();
         assert_eq!(cutoff, 100);
-        assert_eq!(operation.ids(), &[old_copy.id.clone()]);
+        assert_eq!(operation.ids(), std::slice::from_ref(&old_copy.id));
         operation.finish(store).unwrap();
         let (replayed, cutoff) = late_mirror_sweep(store, id, &target, 125, owner_of).unwrap();
         assert_eq!(cutoff, 100);

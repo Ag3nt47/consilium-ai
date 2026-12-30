@@ -2671,7 +2671,7 @@ mod tests {
         owner.reconciliation.changed(&conversation);
         repair(&owner, &mirror, &quiet);
         let now = current_chats(&owner, &chats, "mirror-node", generation);
-        assert_eq!(now, [quiet.clone()], "the two are never current in the same instant");
+        assert_eq!(now, std::slice::from_ref(&quiet), "the two are never current in the same instant");
         caught_up.chats.extend(now);
         assert_eq!(caught_up.left(&chats), None, "each has been current since the reconnect");
 
