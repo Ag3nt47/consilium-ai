@@ -40,6 +40,31 @@ The result goes into the conversation: each step, the page's outline, its failed
 errors, and the pictures. Text from a page is marked as coming from the page. **What a page shows is
 sent to the AIs in the chat**, so approve a plan for a private page only if they may read it.
 
+## In a web page you have open
+
+A second switch, **AIs in your open web page, one approved plan at a time** (`web_pane_agent`, off
+until you turn it on), lets an AI work in a web page that is open in the Project Workspace. The
+page has your sign-ins, so this is held tighter:
+
+```browse-pane
+{"pane":"https://example.com/inbox","steps":[
+  {"click":"Drafts"},
+  {"wait":"Trip"},
+  {"shot":"drafts"}
+]}
+```
+
+- You approve every plan twice: on the card, and in a dialog of the system that no page can click.
+- The plan is for the page it names. If that page has moved since, nothing is done. If it leaves the
+  places on the card, the steps stop and nothing is read there.
+- It works only while the page is in view. The pane says what is being done and has a Stop button.
+- Passwords and files are yours to give. Downloads still ask you where to save.
+- What the page itself loads is not limited, unlike in the separate browser.
+- The page's text and pictures go to the AIs in the chat, also those on linked computers.
+
+The steps are those above without `size` and `expect_response`; `open` takes public https addresses.
+It works on Windows. macOS panes have no such control protocol, and Linux shows pages in a frame.
+
 ## Web tests
 
 The panel **Browser and web tests** (`?webtests=1` in the browser demo) keeps plans as tests. You press Run
@@ -52,5 +77,6 @@ shown, until you accept the new one.
 It is one page at a time, without sound or video. It does not work in your own browser or your own
 profile, and it does not drive other apps; that is `computer-control`.
 
-Code: `src-tauri/src/web_agent/`, `src/features/web-agent/`. The tests in `web_agent/tests.rs` use a
+Code: `src-tauri/src/web_agent/`, `src/features/web-agent/`. The open page is in
+`web_agent/pane.rs`. The tests in `web_agent/tests.rs` use a
 real browser where one is installed, and say so where there is none.

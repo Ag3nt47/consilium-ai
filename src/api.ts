@@ -1617,7 +1617,7 @@ export function onHistory(fn: (events: ChatEvent[]) => void): Promise<UnlistenFn
 
 /** A web pane's position in this page's pixels, with the width this page thinks the window has. */
 export type WebPanePlace = { x: number; y: number; width: number; height: number; viewport: number };
-export type WebPaneNotice = { pane: string; kind: "loading" | "loaded" | WebPaneNoticeKind; url: string };
+export type WebPaneNotice = { pane: string; kind: "loading" | "loaded" | "agent" | WebPaneNoticeKind; url: string };
 
 export function onWebPane(fn: (notice: WebPaneNotice) => void): Promise<UnlistenFn> {
   if (!IN_APP) return Promise.resolve(() => {});

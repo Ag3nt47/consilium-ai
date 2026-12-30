@@ -27,6 +27,11 @@
       }
     },
     "backend": {
+      "src-tauri/src/web_panes.rs": {
+        "maxChecks": 11,
+        "task": "#5034",
+        "reason": "AIs act in an open web pane through WebView2's control protocol. WKWebView has none, so macOS needs an adapter of its own; Linux shows web pages in a frame."
+      },
       "src-tauri/src/lib.rs": {
         "maxChecks": 45,
         "task": "#5083",

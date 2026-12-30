@@ -14,10 +14,10 @@ const PAGE: &str = r#"<!doctype html><title>Join</title><h1>Join us</h1>
 <div style="position:relative"><button>Hidden below</button><i style="position:absolute;inset:0;background:#fff">veil</i></div>
 <script>console.error('a bad thing');const w=new Worker('/worker.js');fetch('http://127.0.0.1:OTHER/secret').catch(()=>{});</script>"#;
 
-struct Site { port: u16, hits: Arc<Mutex<Vec<String>>> }
+pub(super) struct Site { pub(super) port: u16, hits: Arc<Mutex<Vec<String>>> }
 
 /// Serves the page, and a second place beside it that no plan names.
-fn site() -> (Site, Site) {
+pub(super) fn site() -> (Site, Site) {
     let other = serve(0);
     (serve(other.port), other)
 }
@@ -129,6 +129,20 @@ async fn a_page_is_used_and_told_and_nothing_else_is_reached() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(std::fs::read_dir(bench.engine.data.join("web-agent")).unwrap().next().is_none());
+}
+
+/// The steps for a page the person has open, tried in the separate browser: both are a `Page`.
+#[tokio::test(flavor = "multi_thread")]
+async fn steps_in_an_open_page_stay_where_they_were_approved() {
+    if !browser_here() { return }
+    let _turn = TURN.lock().await;
+    let (data, (site, other)) = (temp("pane-steps"), site());
+    let address = |site: &Site| format!("http://127.0.0.1:{}/", site.port);
+    let places = [&site, &other].map(|site| format!("127.0.0.1:{}", site.port));
+    let browser = Browser::start(&browser::find().unwrap(), &data.0, &places, false, CancellationToken::new()).await.unwrap();
+    pane::steps_stay_on_the_card(&*browser, &address(&site), &address(&other)).await;
+    browser.stop.cancel();
+    for _ in 0..600 { if browser::live() == 0 { break } tokio::time::sleep(Duration::from_millis(20)).await; }
 }
 
 #[tokio::test(flavor = "multi_thread")]
