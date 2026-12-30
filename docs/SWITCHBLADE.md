@@ -17,7 +17,7 @@ A new Consilium version may bring a newer built-in engine. The newer of the two 
 ## Three ways to use it
 
 - Ask a local AI directly. Automatic help is on for new and existing installations. Turn it off under **Settings → Use SwitchBlade automatically with local AIs**.
-- Pick **Council → Harnesses → SwitchBlade**, choose an available local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer.
+- Pick **Council → Harnesses → SwitchBlade**, choose an available local AI and run a task. This works with automatic help off. The assigned pilot is saved on this computer. You don't have to wait for the Council to finish: see [Running while the Council works](#running-while-the-council-works).
 - Start a message to a local AI with **/switchblade** for one explicit request.
 
 | Try this | What happens |
@@ -36,6 +36,15 @@ A new Consilium version may bring a newer built-in engine. The newer of the two 
 The router can supply a short programming reference for a recognized concept. The local tools recognize program output, code repairs, sorting, records, logic puzzles, schedules, plans, precedence, comparisons, quantities, word problems and clocks. For a program, include the language and ask only for its output. Short Python, JavaScript and SQLite programs run in an isolated sandbox that has no files, network or clock and stops at its time and memory limits. A miss falls through to the normal model path. Use up to four `[[calc: …]]` markers to give the model checked intermediate values.
 
 The router runs in the desktop process on fresh local requests. It skips attachments, review turns and other harnesses. It fits hints into the existing context budget. Normal chat may pass through unchanged. Hints can increase prompt processing time. There is no extra inference pass for routing. Consilium's own retries, handovers, project checks and approved command flows still use their existing settings. This feature neither grants access nor guarantees an offline conversation if you also use cloud services.
+
+## Running while the Council works
+
+SwitchBlade and every other harness can be started at any time. The run joins the work in progress:
+
+- The AI you chose starts at once. If it is writing an answer, the run starts right after that answer. Everyone else carries on.
+- Only that AI takes part. If it fails, no other AI takes the run over, and the other AIs are not asked to react to it.
+- Messages you send meanwhile don't replace a run that is waiting.
+- **Stop** ends the run together with the rest of the turn.
 
 ## Diagnose a slow or incorrect answer
 

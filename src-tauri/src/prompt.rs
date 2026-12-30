@@ -2437,6 +2437,7 @@ mod tests {
             source_event: None,
             trigger: None,
             signal_group: None,
+            harness: false,
         }
     }
 

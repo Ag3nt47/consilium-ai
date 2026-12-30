@@ -157,6 +157,10 @@ pub struct Event {
     /// Exact incoming Signal group recorded by the authenticated listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_group: Option<String>,
+    /// The human ran a harness with this message: the AI it is for answers it by itself, also
+    /// while the council is busy with something else (see `resume::Dispatch::is_harness`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub harness: bool,
 }
 
 #[derive(Default)]
@@ -1154,6 +1158,17 @@ impl Store {
         )
     }
 
+    /// The human's request to run a harness with `agent`, marked as one in the same journal write.
+    pub(crate) fn append_harness_run(&self, id: &str, agent: &str, text: &str) -> Result<Event, String> {
+        Self::check(id)?;
+        let text = &crate::redact::scrub(text);
+        let _lock = self.lock_event_append(id)?;
+        self.append_event_locked(
+            id, "human", "message", vec![agent.into()], text, None, vec![], vec![],
+            None, false, None, None, DeliveryContext::default(), true,
+        )
+    }
+
     /// A note of Consilium's that carries files it made itself, such as pictures of a page. They
     /// are saved in `files_dir` first.
     pub(crate) fn append_note_with_files(&self, id: &str, to: Vec<String>, text: &str, files: Vec<crate::attach::Attachment>) -> Result<Event, String> {
@@ -1531,6 +1546,27 @@ impl Store {
         timestamp: Option<u64>,
         context: DeliveryContext,
     ) -> Result<Event, String> {
+        self.append_event_locked(id, sender, kind, to, text, usage, attachments, seen, via, foreign, source_event, timestamp, context, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_event_locked(
+        &self,
+        id: &str,
+        sender: &str,
+        kind: &str,
+        to: Vec<String>,
+        text: &str,
+        usage: Option<TokenUsage>,
+        attachments: Vec<crate::attach::Attachment>,
+        seen: Vec<String>,
+        via: Option<String>,
+        foreign: bool,
+        source_event: Option<String>,
+        timestamp: Option<u64>,
+        context: DeliveryContext,
+        harness: bool,
+    ) -> Result<Event, String> {
         if !self.conversation_exists(id) {
             return Err("no such conversation".into());
         }
@@ -1557,6 +1593,7 @@ impl Store {
             source_event,
             trigger: context.trigger,
             signal_group: context.signal_group,
+            harness,
         };
         let line = serde_json::to_vec(&event).map_err(|e| e.to_string())?;
         crate::saved::append_line(&self.log_path(id), &line).map_err(|e| format!("The message could not be saved: {e}"))?;

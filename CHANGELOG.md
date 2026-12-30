@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Harnesses start while the Council works** — SwitchBlade and the other harnesses no longer wait for the current turn to finish. The AI you chose starts at once, or right after the answer it is writing, and the others carry on ([details](docs/SWITCHBLADE.md#running-while-the-council-works)).
+
 ## 0.6.0
 
 Every feature here has a switch that is off at first, unless its entry says otherwise. All of them have a place in the new **Control Room**. They were tested on Linux with made-up AIs and local stand-in services. What still needs real accounts, devices or an installed app is in the [upgrade ledger](docs/UPGRADE_STATUS.md).
