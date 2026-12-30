@@ -277,6 +277,7 @@ mod stale_files;
 mod repair_feedback;
 mod step_times;
 mod update_proposal;
+mod fixes_found;
 
 use config::Access;
 use engine::{Engine, TurnState};
@@ -4602,6 +4603,9 @@ pub fn run() {
             update_proposal::update_proposal_patch,
             update_proposal::update_proposal_merge,
             update_proposal::update_proposal_remove,
+            fixes_found::fixes_found_view,
+            fixes_found::fixes_found_push,
+            fixes_found::fixes_found_dismiss,
             ollama_down_diagnose
         ])
         .build(context)

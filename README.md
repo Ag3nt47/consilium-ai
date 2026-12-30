@@ -301,9 +301,10 @@ consilium ask "Review this file" --attach file.rs
 consilium status
 consilium list
 consilium task-audit
+consilium fixes
 ```
 
-`consilium task-audit` reports duplicate tasks on the board. From a source checkout, `npm run chat:check -- --conversation UUID` lists human messages that have no recorded reply or task, and `npm run chat:watch` keeps that report running. Neither changes your profile.
+`consilium task-audit` reports duplicate tasks on the board. `consilium fixes` prints the [Bugs/Fixes found list](docs/FIXES_FOUND.md). From a source checkout, `npm run chat:check -- --conversation UUID` lists human messages that have no recorded reply or task, and `npm run chat:watch` keeps that report running. Neither changes your profile.
 
 ## Modules
 

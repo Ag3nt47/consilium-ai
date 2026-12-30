@@ -21,7 +21,7 @@ const RETRY_AFTER_MS: u64 = 5 * 60_000;
 const COMMAND_LIMIT: Duration = Duration::from_secs(120);
 static CONVERSATION_LOADED: AtomicBool = AtomicBool::new(false);
 
-fn trusted_remote(remote: &str, repository: &str) -> bool {
+pub(crate) fn trusted_remote(remote: &str, repository: &str) -> bool {
     crate::update_source::valid(repository) && [
         format!("https://github.com/{repository}"),
         format!("https://github.com/{repository}.git"),

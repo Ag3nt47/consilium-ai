@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "model-archive", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, crate::ethernet_helper::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage", crate::command_guard::WORKER_ARG];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "fixes", "model-archive", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, crate::ethernet_helper::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage", crate::command_guard::WORKER_ARG];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -34,6 +34,7 @@ Usage:
   consilium status                   the council: who is in it, signed in, access
   consilium check                    one tiny test message to every AI (uses a little allowance)
   consilium task-audit               review the shared task ledger and duplicate candidates (JSON)
+  consilium fixes                    the Bugs/Fixes found list, and how far each is
   consilium model-archive move|restore MODEL FOLDER [--apply]
                                      preview an Ollama model transfer or apply it with --apply
   consilium install-cli              install this `consilium` command for your terminal
@@ -486,6 +487,12 @@ pub fn main(args: Vec<String>) -> i32 {
                 Ok(report) => { print(&format!("{report}\n")); 0 }
                 Err(error) => fail(&error),
             };
+        }
+        "fixes" => {
+            if args.len() != 1 { return fail("fixes does not take arguments"); }
+            let Some(data) = crate::data_dir() else { return fail("couldn't find this computer's app data folder") };
+            print(&crate::fixes_found::listed(&data));
+            return 0;
         }
         "install-cli" => {
             return match install() {

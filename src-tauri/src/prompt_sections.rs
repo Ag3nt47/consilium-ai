@@ -79,10 +79,12 @@ const LOCAL_BUDGET: usize = 1_200;
 pub const SECTIONS: &[Section] = &[
     Section { name: "project-map", place: Place::System, switch: Some(crate::deconstruct::SWITCH), max_chars: 2_300, local_chars: 600, text: crate::deconstruct::for_prompt },
     Section { name: "onboarding", place: Place::System, switch: Some(crate::ai_onboarding::SWITCH), max_chars: 700, local_chars: 600, text: crate::ai_onboarding::coaching },
+    Section { name: "fixes-found", place: Place::System, switch: Some(crate::fixes_found::SWITCH), max_chars: 1_000, local_chars: 0, text: crate::fixes_found::for_prompt },
     Section { name: "files-of-other-work", place: Place::Live, switch: Some(crate::file_claims::SWITCH), max_chars: 1_600, local_chars: 500, text: crate::file_claims::for_prompt },
     Section { name: "mentor-lesson", place: Place::Live, switch: Some(crate::mentor::SWITCH), max_chars: 1, local_chars: 560, text: crate::mentor::for_prompt },
     Section { name: "vault-names", place: Place::Live, switch: Some(crate::vault::release::SWITCH), max_chars: 1_800, local_chars: 600, text: crate::vault::release::for_prompt },
     Section { name: "api-clients", place: Place::Live, switch: Some(crate::api_clients::CALLS), max_chars: 1_800, local_chars: 600, text: crate::api_clients::for_prompt },
+    Section { name: "fixes-not-settled", place: Place::Live, switch: Some(crate::fixes_found::SWITCH), max_chars: 1_000, local_chars: 0, text: crate::fixes_found::still_open },
     Section { name: "library-project", place: Place::Live, switch: Some("library_passages"), max_chars: 2_500, local_chars: 600, text: crate::library::project_section },
     Section { name: "library-vault", place: Place::Live, switch: Some("library_passages"), max_chars: 2_000, local_chars: 600, text: crate::library::vault_section },
     Section { name: "skill-vault", place: Place::Live, switch: Some(crate::skill_vault::SWITCH), max_chars: 1_900, local_chars: 600, text: crate::skill_vault::for_prompt },

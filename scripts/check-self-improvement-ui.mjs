@@ -49,6 +49,13 @@ const PANELS = [
       await panel.getByText("The demo asks no AI").waitFor();
     }]],
   },
+  {
+    param: "fixes", shows: ["The upload test counts one retry too many", "Needs you", "No fix yet"],
+    steps: [
+      ["push", async (panel) => { await panel.getByRole("button", { name: "Push to main" }).click(); await panel.getByRole("button", { name: "Check and push" }).click(); await panel.getByText("The demo pushes nothing").waitFor(); }],
+      ["settled", async (panel) => { await panel.getByRole("tab", { name: "Settled", exact: true }).click(); await panel.getByText("Retries never stop when the server is down").waitFor(); }],
+    ],
+  },
   { param: "upkeep", shows: ["Where each job stands", "Find out why", "src/server.ts"], steps: [["on", async (panel) => { await panel.getByText("310,000 of 2,000,000").waitFor(); }]] },
   {
     param: "steptimes", shows: ["git_changes_view", "Longest wait"],

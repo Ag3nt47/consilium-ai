@@ -267,7 +267,7 @@ pub fn apply(copy: &Path, edits: &[Edit], allowed: Option<&[String]>) -> Result<
     Ok(files.into_keys().collect())
 }
 
-fn scripts(package: &str) -> Option<Value> {
+pub fn scripts(package: &str) -> Option<Value> {
     serde_json::from_str::<Value>(package.trim_start_matches('\u{feff}')).ok()?.get("scripts").cloned()
 }
 

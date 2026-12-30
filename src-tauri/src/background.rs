@@ -56,6 +56,7 @@ pub const WATCHERS: &[Watcher] = &[
     Watcher { name: "file claims", switch: Some(crate::file_claims::SWITCH), every: Duration::from_secs(20), step: crate::file_claims::step },
     Watcher { name: "repair feedback", switch: Some(crate::repair_feedback::SWITCH), every: Duration::from_secs(3), step: crate::repair_feedback::step },
     Watcher { name: "step times", switch: Some(crate::step_times::SWITCH), every: Duration::from_secs(60), step: crate::step_times::step },
+    Watcher { name: "bugs and fixes found", switch: Some(crate::fixes_found::SWITCH), every: crate::fixes_found::EVERY, step: crate::fixes_found::step },
 ];
 
 /// Starts everything that features do by themselves.

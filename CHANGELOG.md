@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Bugs/Fixes found** — What an AI finds or fixes on the way to something else goes on one list, with a note in the chat, and stays there until it is on main. A second switch lets Consilium check each fix on the newest main and push it there by itself. Both are off at first ([details](docs/FIXES_FOUND.md)).
+
 ## 0.6.0
 
 Every feature here has a switch that is off at first, unless its entry says otherwise. All of them have a place in the new **Control Room**. They were tested on Linux with made-up AIs and local stand-in services. What still needs real accounts, devices or an installed app is in the [upgrade ledger](docs/UPGRADE_STATUS.md).

@@ -368,7 +368,7 @@ async fn state_of(checks: &[Check], workspace: &Path, before_work: Option<&str>)
 
 /// Work that is not committed is compared with the last commit.
 pub const LAST_COMMIT: &str = "HEAD";
-const ALREADY_FAILING: &str = "already failing before this change";
+pub const ALREADY_FAILING: &str = "already failing before this change";
 const GIT_QUICK: Duration = Duration::from_secs(20);
 const GIT_COPY: Duration = Duration::from_secs(180);
 
