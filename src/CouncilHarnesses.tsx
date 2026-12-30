@@ -15,7 +15,7 @@ interface Props {
   conversation: string | null;
   workspace: string | null;
   busy: boolean;
-  launch: (agent: string, prompt: string) => Promise<void>;
+  launch: (agent: string, prompt: string, harnessId?: string) => Promise<void>;
   close: () => void;
 }
 
@@ -50,9 +50,11 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     : undefined;
   const app = apps.find((a) => appHarness(a).id === catalogId);
   const catalogItem = app ? appHarness(app) : cards.find((card) => card.id === catalogId);
+  const parallelHarness = !runner?.red_team && (selected?.kind === "builtin" || selected?.kind === "preset")
+    ? selected.id : undefined;
   const blocker = !conversation ? "Open a conversation before running a harness."
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
-    : busy ? "Wait for the current turn to finish before running a harness."
+    : busy && !parallelHarness ? "Wait for the current turn to finish before running a harness."
     : !agents.length && selected?.kind === "builtin" ? "Add a local model to the Council or turn one on in this chat."
     : !agents.length ? "No Council AI is ready. Check sign-in, usage and the power switches in this chat."
     : selected ? harnessBlocker(selected, runner, workspace, adapters) : "";
@@ -138,7 +140,7 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
     setPending(true);
     setError("");
     try {
-      await launch(runner.id, harnessPrompt(selected, task, referenceAdapter));
+      await launch(runner.id, harnessPrompt(selected, task, referenceAdapter), parallelHarness);
       close();
     } catch (reason) {
       setError(`Couldn’t start the harness. ${reason}`);
@@ -264,7 +266,9 @@ export default function CouncilHarnesses({ pilots, save, initial, back, conversa
             </label>
             {blocker ? <small role="status">{blocker}</small> :
               <small>{!workspace || runner?.access === "chat" ? "Chat only. Include any relevant code in the task." :
-                "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.</small>}
+                "This run uses the current project and the AI’s existing permissions."} {parallelHarness
+                  ? "If a turn is active, this run opens a new chat."
+                  : "Results appear in this chat."}</small>}
             <div className="harness-row">
               <small>{runner && `Assigned to ${runner.name}`}</small>
               <button type="button" className="btn primary" disabled={pending || !runner || !task.trim() || !!blocker}

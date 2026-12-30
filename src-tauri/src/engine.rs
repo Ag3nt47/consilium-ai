@@ -551,9 +551,9 @@ impl Engine {
         self.submit(id, text, attachments, targets, rounds, None, None, DeliveryContext::default(), use_local_fallback, request_key, &peers)
     }
 
-    /// Reserve an idle, locally owned conversation before posting. A regular send may join
-    /// another turn or wake a standby AI, neither of which honours the selected runner.
-    pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
+    /// Give the selected pilot a dedicated turn. Built-in workflows can start a new conversation
+    /// when the current conversation's turn is already owned by another worker.
+    pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str, harness_id: Option<&str>) -> Result<Event, String> {
         let prompt = prompt.trim();
         if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
             return Err("Choose a local AI for SwitchBlade.".into());
@@ -564,22 +564,56 @@ impl Engine {
         if crate::peer_sync::is_mirror(id) {
             return Err("Run this harness on the computer that owns the conversation.".into());
         }
-        self.store.meta(id)?;
+        let origin = self.store.meta(id)?;
         let busy = "Wait for the current Council turn to finish before running a harness.";
-        // Stop can leave its late-message cursor in the journal after releasing the worker.
-        // Retire it through normal recovery, so we never absorb unrelated work into this run.
-        if let Some(saved) = self.journal.pending_checked(id).map_err(|e| e.to_string())? {
-            if !saved.stopped || !self.try_stopped_late_scan(id, &saved.turn, None)? {
-                return Err(busy.into());
-            }
-        }
-        let lock = self.store.try_turn_lock(id).ok_or(busy)?;
         // The human picked this AI, so only a used-up plan rules it out, not the backup threshold.
         if !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), id, agent)
             || !ranked_provider_ready(&self.bench, agent, 0, store::now_ms()) || !self.is_available(agent)
         {
             return Err("The selected AI is unavailable in this conversation. Choose an available Council AI.".into());
         }
+        // Stop can leave its late-message cursor in the journal after releasing the worker.
+        // Retire it through normal recovery, so we never absorb unrelated work into this run.
+        let lock = self.store.try_turn_lock(id);
+        let reserved = match self.journal.pending_checked(id).map_err(|e| e.to_string())? {
+            None => lock,
+            Some(saved) => {
+                // Recovery takes its own turn lock.
+                drop(lock);
+                if saved.stopped && self.try_stopped_late_scan(id, &saved.turn, None)? {
+                    let lock = self.store.try_turn_lock(id);
+                    match self.journal.pending_checked(id).map_err(|e| e.to_string())? {
+                        None => lock,
+                        Some(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let (run_id, lock) = match reserved {
+            Some(lock) => (origin.id, lock),
+            None => {
+                let name = match harness_id {
+                    Some("super") if prompt.starts_with("/switchblade ") => "SwitchBlade",
+                    Some("game") if prompt.starts_with("Run the Game Development harness.\n\n") => "Game Development",
+                    Some("code") if prompt.starts_with("Run the Code Analysis harness.\n\n") => "Code Analysis",
+                    _ => return Err(busy.into()),
+                };
+                let private_pilot = agents::by_id(agent).is_some_and(|pilot| {
+                    crate::red_team::private_marker(pilot.name).is_some()
+                        || pilot.provider.and_then(|provider| provider.prefer.first())
+                            .is_some_and(|model| crate::red_team::private_marker(model).is_some())
+                });
+                if self.held(id) || private_pilot {
+                    return Err(busy.into());
+                }
+                let chat = self.store.create_with_workspace(name, origin.workspace)?;
+                let lock = self.store.try_turn_lock(&chat.id).ok_or("Could not reserve the new harness conversation.")?;
+                (chat.id, lock)
+            }
+        };
+        let id = run_id.as_str();
         let peers = crate::link_handle().map(|link| link.enabled_peer_names()).unwrap_or_default();
         let text = prompt::harness_message(agent, prompt, &peers);
         let targets = vec![agent.to_owned()];
@@ -5653,8 +5687,43 @@ mod tests {
         assert_eq!(crate::super_harness::prepare(&event, "smalld", false, true).unwrap().answer.as_deref(), Some("5"));
         event.sender = "other".into();
         assert!(crate::super_harness::prepare(&event, "smalld", true, false).is_none());
-        assert!(Arc::new(engine).run_council_harness(&conv, "gpt", "/switchblade hello").is_err());
+        assert!(Arc::new(engine).run_council_harness(&conv, "gpt", "/switchblade hello", Some("super")).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switchblade_can_start_while_another_worker_owns_the_chat() {
+        let dir = crate::test_support::temp("parallel-harness");
+        let pilot = "parallel-switchblade-fixture";
+        crate::customai::test_member(crate::customai::CustomAi {
+            id: pilot.into(), name: "SwitchBlade fixture".into(), base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen-test".into(), local: true, host: None, launcher: None,
+        });
+        std::fs::write(dir.0.join("council.json"), format!(r#"{{"members":["{pilot}"]}}"#)).unwrap();
+        let engine = Arc::new(Engine::open(&dir.0, Arc::new(Quiet), Box::new(|_| {})).unwrap()
+            .with_host(Box::new(|_, _| Arc::new(Echo { delay: 1 }))));
+        let id = engine.store.create("Already working").unwrap().id;
+        let workspace = engine.store.set_workspace(&id, dir.0.to_str()).unwrap().workspace;
+        let lock = engine.store.try_turn_lock(&id).unwrap();
+        crate::auto_run::set(&dir.0, &id, true).unwrap();
+
+        let task = "/switchblade 2 + 3";
+        assert!(engine.run_council_harness(&id, pilot, task, None).is_err());
+        assert_eq!(engine.store.list().len(), 1);
+        let message = engine.run_council_harness(&id, pilot, task, Some("super")).unwrap();
+        assert_ne!(message.conversation, id);
+        assert_eq!(message.to, [pilot]);
+        assert!(engine.store.load(&id).unwrap().is_empty());
+        assert!(engine.store.try_turn_lock(&id).is_none());
+        let child = engine.store.meta(&message.conversation).unwrap();
+        assert_eq!(child.title, "SwitchBlade");
+        assert_eq!(child.workspace, workspace);
+        assert!(!crate::auto_run::is_on(&dir.0, &child.id));
+        let pending = engine.journal.pending_checked(&child.id).unwrap().unwrap();
+        assert_eq!(pending.harness_agent.as_deref(), Some(pilot));
+        drop(lock);
+        let idle = engine.run_council_harness(&id, pilot, task, Some("super")).unwrap();
+        assert_eq!(idle.conversation, id);
     }
 
     /// Off, a local model's request is what it always was. On, its server is asked for the shape,

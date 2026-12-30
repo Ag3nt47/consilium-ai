@@ -120,9 +120,10 @@ test("Add and the Council hover tree open the harness runner without using the c
   assert.match(picker, /role="menuitemradio"/);
   assert.match(picker, /option\("", "No pilot assigned"\)/);
   const launch = ui.slice(ui.indexOf("async function launchHarness"), ui.indexOf("async function requestStatus"));
-  assert.match(launch, /api\.runCouncilHarness\(current, agent, prompt\)/);
+  assert.match(launch, /api\.runCouncilHarness\(current, agent, prompt, harnessId\)/);
+  assert.match(launch, /if \(mayInterrupt\(\{ \.\.\.heldWork\.current\(\), dialogOpen: false, editingOther: false \}\)\) \{\s*setCurrent\(message\.conversation\)/);
   assert.doesNotMatch(launch, /composerTargets|setDraft|setPending|api\.send\(/);
-  assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt \}\)/);
+  assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt, harnessId \}\)/);
 });
 
 test("SwitchBlade ships with fresh and existing Councils and keeps a single optional assignment", () => {

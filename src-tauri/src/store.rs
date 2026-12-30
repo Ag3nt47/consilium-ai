@@ -633,15 +633,19 @@ impl Store {
     }
 
     pub fn create(&self, title: &str) -> Result<ConversationMeta, String> {
-        let now = now_ms();
-        self.create_at(title, now, None)
+        self.create_with_workspace(title, None)
+    }
+
+    /// Create a local conversation using an existing conversation's saved workspace.
+    pub(crate) fn create_with_workspace(&self, title: &str, workspace: Option<String>) -> Result<ConversationMeta, String> {
+        self.create_at(title, now_ms(), None, workspace)
     }
 
     pub(crate) fn create_mirror(&self, title: &str, created: u64) -> Result<ConversationMeta, String> {
-        self.create_at(title, created, Some(now_ms()))
+        self.create_at(title, created, Some(now_ms()), None)
     }
 
-    fn create_at(&self, title: &str, created: u64, mirrored_at: Option<u64>) -> Result<ConversationMeta, String> {
+    fn create_at(&self, title: &str, created: u64, mirrored_at: Option<u64>, workspace: Option<String>) -> Result<ConversationMeta, String> {
         let meta = ConversationMeta {
             id: uuid::Uuid::new_v4().to_string(),
             title: clean_title(title),
@@ -649,7 +653,7 @@ impl Store {
             created,
             mirrored_at,
             updated: mirrored_at.unwrap_or(created),
-            workspace: None,
+            workspace,
         };
         self.write_meta(&meta)?;
         fs::File::create(self.log_path(&meta.id)).map_err(|e| e.to_string())?;

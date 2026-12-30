@@ -4802,11 +4802,26 @@ export default function App() {
     }
   }
 
-  async function launchHarness(agent: string, prompt: string) {
-    if (!current || current !== currentRef.current || busy) throw new Error("Open an idle conversation first.");
+  async function launchHarness(agent: string, prompt: string, harnessId?: string) {
+    if (!current || current !== currentRef.current) throw new Error("Open a conversation first.");
     ownSendRef.current = true;
     try {
-      const message = await api.runCouncilHarness(current, agent, prompt);
+      const message = await api.runCouncilHarness(current, agent, prompt, harnessId);
+      if (message.conversation !== current) {
+        ownSendRef.current = false;
+        void refreshList().catch(() => undefined);
+        if (current === currentRef.current) {
+          // The user just submitted the harness dialog, which closes after this call returns.
+          if (mayInterrupt({ ...heldWork.current(), dialogOpen: false, editingOther: false })) {
+            setCurrent(message.conversation);
+          } else {
+            const notice = "Harness started in a new chat. Open it from the conversation list.";
+            setToast(notice);
+            window.setTimeout(() => setToast((current) => current === notice ? null : current), 5000);
+          }
+        }
+        return;
+      }
       showSentMessage(message);
     } catch (error) {
       ownSendRef.current = false;
