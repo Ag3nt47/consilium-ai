@@ -55,7 +55,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_synced_with(path, data, replace_file)
 }
 
-fn write_synced_with(
+pub(crate) fn write_synced_with(
     path: &Path, data: &[u8], replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");

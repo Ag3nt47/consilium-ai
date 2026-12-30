@@ -24,6 +24,82 @@ fn versions_are_kept_and_the_same_text_is_no_new_version() {
 }
 
 #[test]
+fn another_process_cannot_edit_during_a_vault_change() {
+    const LOCK: &str = "CONSILIUM_TEST_VAULT_LOCK";
+    if let Some(path) = std::env::var_os(LOCK) {
+        let other = std::fs::File::options().read(true).write(true).open(path).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        println!("observed vault lock");
+        return;
+    }
+    let data = temp("vault-lock");
+    let path = folder(&data.0).join("vault.lock");
+    change(&data.0, |_| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "skill_vault::tests::another_process_cannot_edit_during_a_vault_change", "--nocapture"])
+            .env(LOCK, &path).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("observed vault lock"));
+        Ok(())
+    }).unwrap();
+    std::fs::File::options().read(true).write(true).open(path).unwrap().try_lock().unwrap();
+}
+
+#[test]
+fn an_intervening_edit_invalidates_the_card_and_the_review() {
+    let data = temp("vault-review");
+    let data = &data.0;
+    crate::features::set(data, SWITCH, true).unwrap();
+    let first = save(data, draft("run-tests", "All tests."), "written").unwrap();
+    let reviewed = text_of(data, &first).unwrap();
+    let edited = save(data, draft("run-tests", "Local edit."), "written").unwrap();
+    assert!(save_matching(data, draft("run-tests", "Proposal."), "proposed", Some(1)).is_err());
+    assert!(revise(data, "run-tests", "1", &reviewed, Revision::Approved("Reviewed update.\n")).is_err());
+    assert_eq!(list(data), vec![edited]);
+    assert_eq!(text_of(data, &list(data)[0]).unwrap(), "Local edit.\n");
+}
+
+#[test]
+fn a_failed_manifest_commit_preserves_every_saved_version() {
+    let data = temp("vault-failed-commit");
+    let data = &data.0;
+    for n in 1..=KEEP_VERSIONS {
+        save(data, draft("run-tests", &format!("Version {n}.")), "written").unwrap();
+    }
+    let manifest = folder(data).join("vault.json");
+    let backup = folder(data).join("original.json");
+    let before = list(data);
+    let result = change(data, |all| {
+        keep_text(data, &mut all[0], "New text.\n")?;
+        // Force replacement to fail on every OS, even under an administrator.
+        std::fs::rename(&manifest, &backup).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        Ok(())
+    });
+    assert!(result.unwrap_err().contains("vault could not be saved"));
+    std::fs::remove_dir(&manifest).unwrap();
+    std::fs::rename(&backup, &manifest).unwrap();
+    assert_eq!(list(data), before);
+    assert_eq!(std::fs::read_dir(folder(data).join("texts")).unwrap().count(), KEEP_VERSIONS);
+    for kept in &before[0].versions {
+        let text = std::fs::read_to_string(text_path(data, "run-tests", kept.version)).unwrap();
+        assert_eq!(sha256(&text), kept.sha256);
+    }
+}
+
+#[test]
+fn a_damaged_manifest_cannot_restart_version_numbers() {
+    let data = temp("vault-damaged");
+    let data = &data.0;
+    let kept = save(data, draft("run-tests", "Original."), "written").unwrap();
+    let path = folder(data).join("vault.json");
+    std::fs::write(&path, "[").unwrap();
+    assert!(save(data, draft("run-tests", "Replacement."), "written").is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[");
+    assert_eq!(text_of(data, &kept).unwrap(), "Original.\n");
+}
+
+#[test]
 fn what_must_not_be_kept_is_refused() {
     let data = temp("vault-refused");
     let key = format!("Use the key sk-{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");

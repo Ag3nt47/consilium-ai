@@ -1,0 +1,188 @@
+//! Local update targets. Never let a release choose a destination, a signer or a skill ID.
+use crate::{features, module_packages, skill_vault};
+use std::path::Path;
+
+mod runbooks;
+
+#[derive(Clone, Debug)]
+pub(super) struct Item {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub identity: String,
+    pub text: Option<String>,
+    pub previous: Option<u32>,
+}
+
+pub(super) fn installed(data: &Path) -> Result<Vec<Item>, String> {
+    let mut items: Vec<_> = module_packages::signed_modules(&data.join("modules"))?
+        .into_iter()
+        .map(|(module, identity)| Item {
+            kind: "module".into(),
+            id: module.id,
+            name: module.name,
+            version: module.version,
+            identity,
+            text: None,
+            previous: None,
+        })
+        .collect();
+    if features::is_on(data, skill_vault::SWITCH) {
+        for skill in skill_vault::list(data) {
+            if skill.retired || !skill_vault::valid_id(&skill.id) {
+                continue;
+            }
+            // A missing or edited text can't serve as the basis of an approval.
+            let Ok(text) = skill_vault::text_of(data, &skill) else {
+                continue;
+            };
+            items.push(Item {
+                kind: "skill".into(),
+                previous: skill.previous(),
+                id: skill.id,
+                name: skill.title,
+                version: skill.version.to_string(),
+                identity: String::new(),
+                text: Some(text),
+            });
+        }
+    }
+    items.extend(runbooks::installed(data));
+    Ok(items)
+}
+
+pub(super) fn apply_module(
+    data: &Path,
+    item: &Item,
+    package: &Path,
+    expected_version: &str,
+) -> Result<(), String> {
+    if item.kind != "module" {
+        return Err("Choose an installed module.".into());
+    }
+    module_packages::install_update(
+        &data.join("modules"),
+        package,
+        &item.id,
+        &item.version,
+        &item.identity,
+        expected_version,
+    )
+}
+
+pub(super) fn skill_text(text: &str) -> Result<String, String> {
+    skill_vault::checked_text(text)
+}
+
+fn revise(data: &Path, item: &Item, revision: skill_vault::Revision<'_>) -> Result<(), String> {
+    let current = item
+        .text
+        .as_deref()
+        .filter(|_| item.kind == "skill")
+        .ok_or("Choose a skill.")?;
+    if item.id.starts_with(runbooks::PREFIX) && !skill_vault::valid_id(&item.id) {
+        return runbooks::revise(data, item, current, revision);
+    }
+    skill_vault::revise(data, &item.id, &item.version, current, revision)
+}
+
+pub(super) fn apply_skill(data: &Path, item: &Item, text: &str) -> Result<(), String> {
+    revise(data, item, skill_vault::Revision::Approved(text))
+}
+
+pub(super) fn restore(data: &Path, item: &Item, version: u32) -> Result<(), String> {
+    revise(data, item, skill_vault::Revision::Restore(version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::temp;
+
+    fn seed(data: &Path) {
+        skill_vault::save_wrapper(
+            data,
+            skill_vault::Draft {
+                id: "run-tests".into(),
+                title: "Run tests".into(),
+                keywords: vec!["test".into()],
+                licence: "MIT".into(),
+                text: "Run locally.".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn current(data: &Path) -> Item {
+        installed(data).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn approval_and_restore_require_the_reviewed_skill_and_the_vault_switch() {
+        let data = temp("github-skill");
+        let data = &data.0;
+        seed(data);
+        assert!(installed(data).unwrap().is_empty());
+        features::set(data, skill_vault::SWITCH, true).unwrap();
+        let first = current(data);
+        let next = skill_text("Run just this test.\r\n").unwrap();
+        assert_eq!(next, "Run just this test.\n");
+        assert!(skill_text("").is_err());
+        assert!(skill_text(&"x".repeat(16 * 1024)).is_err());
+        let synthetic = format!("Use sk-{}", "a1B2c3D4".repeat(5));
+        assert!(skill_text(&synthetic).is_err());
+        assert!(apply_skill(data, &first, "Run just this test.").is_err());
+        assert!(apply_skill(data, &first, first.text.as_deref().unwrap()).is_err());
+        let mut stale = first.clone();
+        stale.text = Some("Another skill.\n".into());
+        assert!(apply_skill(data, &stale, &next).is_err());
+        assert_eq!(current(data).version, "1");
+        apply_skill(data, &first, &next).unwrap();
+        assert!(apply_skill(data, &first, "Stale edit.\n").is_err());
+        let second = current(data);
+        assert_eq!(second.previous, Some(1));
+        assert_eq!(second.text.as_ref(), Some(&next));
+        assert_eq!(second.name, first.name);
+        assert!(restore(data, &second, 2).is_err());
+        features::set(data, skill_vault::SWITCH, false).unwrap();
+        assert!(restore(data, &second, 1).is_err());
+        assert!(apply_skill(data, &second, "Off.\n").is_err());
+        features::set(data, skill_vault::SWITCH, true).unwrap();
+        restore(data, &second, 1).unwrap();
+        assert_eq!(current(data).text, first.text);
+        let saved = &skill_vault::list(data)[0];
+        assert_eq!(saved.summary, "Run locally.");
+        assert_eq!(saved.licence, "MIT");
+        assert_eq!(saved.versions.len(), 2);
+        skill_vault::retire_wrapper(data, &first.id).unwrap();
+        assert!(installed(data).unwrap().is_empty());
+        assert!(apply_skill(data, &first, &next).is_err());
+    }
+
+    #[test]
+    fn history_keeps_the_actual_previous_text_even_after_a_restore_and_pruning() {
+        let data = temp("github-skill-history");
+        let data = &data.0;
+        seed(data);
+        features::set(data, skill_vault::SWITCH, true).unwrap();
+        for n in 2..=10 {
+            apply_skill(data, &current(data), &format!("Run test {n}.\n")).unwrap();
+        }
+        for n in (1..10).rev() {
+            restore(data, &current(data), n).unwrap();
+        }
+        apply_skill(data, &current(data), "New revision.\n").unwrap();
+        let latest = current(data);
+        assert_eq!(latest.version, "11");
+        assert_eq!(latest.previous, Some(1));
+        let path = data.join("skill-vault/texts/run-tests.1.md");
+        std::fs::write(&path, "Edited elsewhere.").unwrap();
+        assert!(restore(data, &latest, 1).is_err());
+        assert_eq!(current(data).version, "11");
+        std::fs::write(path, "Run locally.\n").unwrap();
+        restore(data, &latest, 1).unwrap();
+        assert_eq!(current(data).text.as_deref(), Some("Run locally.\n"));
+    }
+}

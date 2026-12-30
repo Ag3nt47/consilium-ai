@@ -22,15 +22,16 @@ use crate::prompt_sections::Ask;
 use crate::turn_hooks::{After, Answered};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const SWITCH: &str = "skill_vault";
 const CHANGED: &str = "skill_vault/changed";
 const FOLDER: &str = "skill-vault";
 const FENCE: &str = "vault-skill";
 const MAX_SKILLS: usize = 200;
-const MAX_TEXT: usize = 16 * 1024;
+pub(crate) const MAX_TEXT: usize = 16 * 1024;
 const MAX_HANDOFF: usize = 24_000;
 /// Texts of older versions that are kept, so that a change can be taken back.
 const KEEP_VERSIONS: usize = 10;
@@ -40,6 +41,9 @@ pub struct Version {
     pub version: u32,
     pub sha256: String,
     pub at: u64,
+    /// The version in use when this one was saved, possibly after a restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -74,7 +78,6 @@ pub struct Draft {
 }
 
 static LIST: FileCache<Vec<Skill>> = FileCache::new();
-static WRITE: Mutex<()> = Mutex::new(());
 
 fn folder(data: &Path) -> PathBuf {
     data.join(FOLDER)
@@ -93,18 +96,23 @@ pub fn valid_id(id: &str) -> bool {
     (2..=48).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !id.starts_with('-') && !id.ends_with('-')
 }
 
-fn list(data: &Path) -> Vec<Skill> {
+pub(crate) fn list(data: &Path) -> Vec<Skill> {
     LIST.get(&folder(data).join("vault.json"), crate::saved::read_to_show)
 }
 
 impl Skill {
+    pub(crate) fn previous(&self) -> Option<u32> {
+        let previous = self.versions.iter().find(|kept| kept.version == self.version)?.previous?;
+        self.versions.iter().any(|kept| kept.version == previous).then_some(previous)
+    }
+
     fn sha(&self) -> &str {
         self.versions.iter().find(|kept| kept.version == self.version).map_or("", |kept| &kept.sha256)
     }
 }
 
 /// The text in use, or why it is not given out.
-fn text_of(data: &Path, skill: &Skill) -> Result<String, String> {
+pub(crate) fn text_of(data: &Path, skill: &Skill) -> Result<String, String> {
     let text = std::fs::read_to_string(text_path(data, &skill.id, skill.version)).map_err(|_| format!("The text of {} is gone.", skill.id))?;
     if sha256(&text) != skill.sha() {
         return Err(format!("The text of {} was changed outside Consilium, so it is not used.", skill.id));
@@ -116,22 +124,34 @@ fn one_line(text: &str, most: usize) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(most).collect()
 }
 
+/// Also used before displaying an update so the text reviewed is the exact text saved.
+pub(crate) fn checked_text(text: &str) -> Result<String, String> {
+    let text = text.replace("\r\n", "\n").trim().to_string() + "\n";
+    if text.trim().is_empty() {
+        return Err("A skill needs a title and a text.".into());
+    }
+    if text.len() > MAX_TEXT || text.contains('\0') {
+        return Err(format!("A skill is at most {} KB of plain text. Split it into two.", MAX_TEXT / 1024));
+    }
+    if crate::redact::scrub(&text) != text {
+        return Err("It holds what looks like a password or a key. Take that out first: every AI could read it.".into());
+    }
+    Ok(text)
+}
+
 impl Draft {
     /// The draft tidied, or what is wrong with it.
     fn checked(self) -> Result<Self, String> {
         let draft = Draft {
             id: self.id.trim().to_ascii_lowercase(), title: one_line(&self.title, 80), about: one_line(&self.about, 200), licence: one_line(&self.licence, 60),
             keywords: self.keywords.iter().map(|word| one_line(word, 40).to_lowercase()).filter(|word| !word.is_empty()).take(12).collect(),
-            text: self.text.replace("\r\n", "\n").trim().to_string() + "\n",
+            text: checked_text(&self.text)?,
         };
         if !valid_id(&draft.id) {
             return Err("Give it a short name of small letters, digits and dashes, such as run-the-tests.".into());
         }
-        if draft.title.is_empty() || draft.text.trim().is_empty() {
+        if draft.title.is_empty() {
             return Err("A skill needs a title and a text.".into());
-        }
-        if draft.text.len() > MAX_TEXT || draft.text.contains('\0') {
-            return Err(format!("A skill is at most {} KB of plain text. Split it into two.", MAX_TEXT / 1024));
         }
         let whole = format!("{}\n{}\n{}\n{}\n{}", draft.title, draft.about, draft.licence, draft.keywords.join(" "), draft.text);
         if crate::redact::scrub(&whole) != whole {
@@ -141,46 +161,88 @@ impl Draft {
     }
 }
 
+fn kept_texts(data: &Path, all: &[Skill]) -> HashSet<PathBuf> {
+    all.iter().filter(|skill| valid_id(&skill.id)).flat_map(|skill| {
+        skill.versions.iter().map(move |kept| text_path(data, &skill.id, kept.version))
+    }).collect()
+}
+
 fn change<T>(data: &Path, act: impl FnOnce(&mut Vec<Skill>) -> Result<T, String>) -> Result<T, String> {
-    let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let path = folder(data).join("vault.json");
-    std::fs::create_dir_all(folder(data).join("texts")).map_err(|e| format!("The vault could not be saved: {e}"))?;
-    let mut all: Vec<Skill> = crate::saved::read_to_change(&path)?;
+    let dir = folder(data);
+    let path = dir.join("vault.json");
+    std::fs::create_dir_all(dir.join("texts")).map_err(|e| format!("The vault could not be saved: {e}"))?;
+    // The desktop and CLI share the vault. Its manifest is replaced on each commit,
+    // so lock a separate file from before the read through pruning and indexing.
+    let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(dir.join("vault.lock")).map_err(|e| format!("The vault could not be opened: {e}"))?;
+    lock.lock().map_err(|e| format!("The vault could not be locked: {e}"))?;
+    // Starting over at version 1 on a damaged manifest could overwrite saved texts.
+    let mut all: Vec<Skill> = crate::saved::read_json(&path).map_err(|fault| fault.of(&path))?.unwrap_or_default();
+    let before = kept_texts(data, &all);
     let done = act(&mut all)?;
     all.sort_by(|a, b| a.id.cmp(&b.id));
-    let write = |path: &Path, bytes: &[u8]| crate::store::write_atomic(path, bytes).map_err(|e| format!("The vault could not be saved: {e}"));
-    write(&path, &serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?)?;
+    let after = kept_texts(data, &all);
+    let bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
+    // Never truncate the active manifest. Keep every version it names until the
+    // replacement is in place, even when the edit removes an entire skill.
+    if let Err(error) = crate::store::write_synced_with(&path, &bytes, crate::store::rename_into_place) {
+        for new in after.difference(&before) {
+            let _ = std::fs::remove_file(new);
+        }
+        return Err(format!("The vault could not be saved: {error}"));
+    }
     LIST.forget(&path);
-    write(&folder(data).join("INDEX.md"), index_text(&all).as_bytes())?;
-    write(&folder(data).join("index.json"), &serde_json::to_vec_pretty(&index(&all)).map_err(|e| e.to_string())?)?;
+    for old in before.difference(&after) {
+        let _ = std::fs::remove_file(old);
+    }
+    let write = |path: &Path, bytes: &[u8]| crate::store::write_atomic(path, bytes).map_err(|e| format!("The vault index could not be saved: {e}"));
+    write(&dir.join("INDEX.md"), index_text(&all).as_bytes())?;
+    write(&dir.join("index.json"), &serde_json::to_vec_pretty(&index(&all)).map_err(|e| e.to_string())?)?;
     Ok(done)
+}
+
+fn keep_text(data: &Path, skill: &mut Skill, text: &str) -> Result<(), String> {
+    let version = skill.versions.iter().map(|kept| kept.version).max().unwrap_or(0)
+        .checked_add(1).ok_or("No more versions fit in this skill.")?;
+    // Write the text before publishing the new version in the vault.
+    crate::store::write_atomic(&text_path(data, &skill.id, version), text.as_bytes()).map_err(|e| format!("The skill could not be saved: {e}"))?;
+    let previous = (skill.version != 0).then_some(skill.version);
+    skill.versions.push(Version { version, sha256: sha256(text), at: crate::store::now_ms(), previous });
+    skill.version = version;
+    skill.summary = crate::skills::summary(text);
+    while skill.versions.len() > KEEP_VERSIONS {
+        // The oldest version may be the very one we just replaced.
+        let at = usize::from(Some(skill.versions[0].version) == previous);
+        skill.versions.remove(at);
+    }
+    Ok(())
 }
 
 /// Keeps a skill, or a new version of one. The same text again changes nothing but its labels.
 fn save(data: &Path, draft: Draft, origin: &str) -> Result<Skill, String> {
+    save_matching(data, draft, origin, None)
+}
+
+fn save_matching(data: &Path, draft: Draft, origin: &str, replaces: Option<u64>) -> Result<Skill, String> {
     let draft = draft.checked()?;
-    let sha = sha256(&draft.text);
     change(data, |all| {
-        if !all.iter().any(|skill| skill.id == draft.id) {
+        let current = all.iter().find(|skill| skill.id == draft.id);
+        // A proposal card names the version it would replace. A second process
+        // can edit the vault while the first one is checking the chat history.
+        if replaces.is_some_and(|version| version != current.map_or(0, |skill| u64::from(skill.version))) {
+            return Err("the vault changed since you were asked. Let it be proposed again.".into());
+        }
+        if current.is_none() {
             if all.len() >= MAX_SKILLS {
                 return Err(format!("The vault holds {MAX_SKILLS} skills, which is as many as it takes. Remove one first."));
             }
             all.push(Skill { id: draft.id.clone(), origin: origin.into(), ..Skill::default() });
         }
         let skill = all.iter_mut().find(|skill| skill.id == draft.id).ok_or("The skill could not be saved.")?;
-        if skill.sha() != sha || std::fs::read_to_string(text_path(data, &draft.id, skill.version)).ok().as_deref() != Some(&draft.text) {
-            let version = skill.versions.iter().map(|kept| kept.version).max().unwrap_or(0) + 1;
-            // The text first: a list that names a text which is not there yet would be a broken vault.
-            crate::store::write_atomic(&text_path(data, &draft.id, version), draft.text.as_bytes()).map_err(|e| format!("The skill could not be saved: {e}"))?;
-            skill.versions.push(Version { version, sha256: sha, at: crate::store::now_ms() });
-            skill.version = version;
-            while skill.versions.len() > KEEP_VERSIONS {
-                let old = skill.versions.remove(0);
-                let _ = std::fs::remove_file(text_path(data, &draft.id, old.version));
-            }
+        if text_of(data, skill).as_deref() != Ok(draft.text.as_str()) {
+            keep_text(data, skill, &draft.text)?;
         }
         skill.title = draft.title;
-        skill.summary = crate::skills::summary(&draft.text);
         skill.keywords = draft.keywords;
         skill.about = draft.about;
         skill.licence = draft.licence;
@@ -207,21 +269,52 @@ fn with(data: &Path, id: &str, act: impl FnOnce(&mut Skill) -> Result<(), String
 }
 
 fn use_version(data: &Path, id: &str, version: u32) -> Result<(), String> {
+    with(data, id, |skill| select_version(data, skill, version))
+}
+
+fn select_version(data: &Path, skill: &mut Skill, version: u32) -> Result<(), String> {
+    if !skill.versions.iter().any(|kept| kept.version == version) {
+        return Err("That version is not kept any more.".into());
+    }
+    skill.version = version;
+    skill.summary = crate::skills::summary(&text_of(data, skill)?);
+    Ok(())
+}
+
+pub(crate) enum Revision<'a> {
+    Approved(&'a str),
+    Restore(u32),
+}
+
+/// Compare under the same lock used by edits, retirement, removal and the vault's version picker.
+pub(crate) fn revise(data: &Path, id: &str, version: &str, text: &str, revision: Revision<'_>) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err("Invalid skill name.".into());
+    }
     with(data, id, |skill| {
-        if !skill.versions.iter().any(|kept| kept.version == version) {
-            return Err("That version is not kept any more.".into());
+        if !crate::features::is_on(data, SWITCH) {
+            return Err("The skill vault is switched off.".into());
         }
-        skill.version = version;
-        text_of(data, skill).map(|_| ())
+        if skill.retired || skill.version.to_string() != version || text_of(data, skill)? != text {
+            return Err("The skill changed since review. Check again.".into());
+        }
+        match revision {
+            Revision::Approved(next) => {
+                if checked_text(next)? != next || next == text {
+                    return Err("Review the exact changed skill text first.".into());
+                }
+                keep_text(data, skill, next)
+            }
+            Revision::Restore(previous) if skill.previous() == Some(previous) => select_version(data, skill, previous),
+            Revision::Restore(_) => Err("That was not the previous version of this skill.".into()),
+        }
     })
 }
 
 fn remove(data: &Path, id: &str) -> Result<(), String> {
     change(data, |all| {
         let at = all.iter().position(|skill| skill.id == id).ok_or("There is no such skill.")?;
-        for kept in all.remove(at).versions {
-            let _ = std::fs::remove_file(text_path(data, id, kept.version));
-        }
+        all.remove(at);
         Ok(())
     })
 }
@@ -365,11 +458,11 @@ fn act(engine: &Arc<Engine>, ok: &Approved) -> Result<Option<String>, String> {
     if !engine.store.load(ok.conversation())?.iter().any(|event| event.sender == by && proposed(&event.text).is_some_and(|found| found.as_ref() == Ok(&draft))) {
         return Err("the message with that text is not in this chat.".into());
     }
-    let now = list(&engine.data).into_iter().find(|skill| skill.id == draft.id).map_or(0, |skill| skill.version);
-    if action["replaces"].as_u64() != Some(now as u64) || action["sha256"].as_str() != Some(&sha256(&draft.text)) {
+    let replaces = action["replaces"].as_u64().ok_or("the proposal has no version.")?;
+    if action["sha256"].as_str() != Some(&sha256(&draft.text)) {
         return Err("the vault changed since you were asked. Let it be proposed again.".into());
     }
-    let kept = save(&engine.data, draft, "proposed")?;
+    let kept = save_matching(&engine.data, draft, "proposed", Some(replaces))?;
     Ok(Some(format!("Kept the skill {} as version {} in the vault.", kept.id, kept.version)))
 }
 
@@ -472,7 +565,7 @@ fn switched_on(engine: &Engine) -> Result<(), String> {
     if crate::features::is_on(&engine.data, SWITCH) { Ok(()) } else { Err("The skill vault is switched off.".into()) }
 }
 
-fn changed(engine: &Engine) {
+pub(crate) fn changed(engine: &Engine) {
     engine.ui.signal(CHANGED, &json!({}));
 }
 
