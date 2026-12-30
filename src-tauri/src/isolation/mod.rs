@@ -207,12 +207,32 @@ fn git_folder(folder: &Path) -> Option<PathBuf> {
     crate::restore::git(folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok().filter(|path| !path.is_empty()).map(|path| real(Path::new(&path)))
 }
 
-/// What Git runs or obeys by itself later, outside the cage.
-fn fixed(git: Option<&Path>) -> Vec<PathBuf> {
-    let Some(git) = git else { return Vec::new() };
-    let hooks = git.join("hooks");
-    let _ = std::fs::create_dir_all(&hooks);
-    vec![hooks, git.join("config")]
+/// What Git runs or obeys by itself later, outside the cage, for every repository of the project:
+/// folders that must stay where they are, and what in them must stay as it is.
+fn guarded(project: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut pinned, mut fixed) = (Vec::new(), Vec::new());
+    let mut folders = crate::worktree::repos(project);
+    if !folders.iter().any(|folder| folder == project) { folders.push(project.into()); }
+    for folder in folders {
+        let Some(git) = git_folder(&folder) else { continue };
+        if folder != project { pinned.push(folder.clone()); }
+        pinned.push(git.clone());
+        let hooks = git.join("hooks");
+        let _ = std::fs::create_dir_all(&hooks);
+        fixed.extend([hooks, git.join("config")]);
+        // A worktree: a file says where its history is, and files there say where the rest is.
+        if folder.join(".git").is_file() {
+            fixed.push(folder.join(".git"));
+            if let Ok(own) = crate::restore::git(&folder, &["rev-parse", "--absolute-git-dir"]) {
+                let own = real(Path::new(&own));
+                pinned.extend([git.join("worktrees"), own.clone()]);
+                fixed.extend(["commondir", "gitdir", "config.worktree"].map(|name| own.join(name)));
+            }
+        }
+    }
+    pinned.sort();
+    pinned.dedup();
+    (pinned, fixed)
 }
 
 /// The sockets over which a program could ask one outside to act for it.
@@ -232,7 +252,8 @@ fn box_cage(data: &Path, project: &Path, script: &Path, network: bool) -> Cage {
     // A project may itself be in one of these folders: it stays in sight.
     hidden.retain(|path| !project.starts_with(path) || *path == real(data));
     hidden.dedup();
-    Cage { write, hidden, fixed: fixed(git.as_deref()), cwd: project, script: Some(real(script)), network, shared_temp: false }
+    let (pinned, fixed) = guarded(&project);
+    Cage { write, hidden, pinned, fixed, cwd: project, script: Some(real(script)), network, shared_temp: false }
 }
 
 /// A chosen wall for one command, with what must be tidied up after it.
@@ -296,7 +317,7 @@ pub fn dress(cmd: tokio::process::Command, script: &Path) -> tokio::process::Com
     let mut new = tokio::process::Command::new(program);
     new.args(args);
     if let Some(dir) = old.get_current_dir() { new.current_dir(dir); }
-    for (name, value) in old.get_envs() { if let Some(value) = value { new.env(name, value); } }
+    for (name, value) in old.get_envs() { match value { Some(value) => new.env(name, value), None => new.env_remove(name) }; }
     // A container and a machine get no variables from here at all, and their programs need theirs.
     if matches!(prepared.way, Way::Bubblewrap(_) | Way::Seatbelt(_)) {
         for (name, _) in std::env::vars_os() { if cages::secret_variable(&name.to_string_lossy()) { new.env_remove(name); } }
@@ -406,6 +427,19 @@ fn outside(block: &Block) -> Option<&'static str> {
     runcmd::needs_exact_approval(&block.code).then_some("it installs software or needs administrator rights")
 }
 
+/// Before a click runs a box on the computer itself although the person asked for a wall: what they
+/// are asked first. The command's own words decide this, and an AI wrote them.
+pub fn warning(engine: &Engine, conversation: &str, event_id: &str, index: usize) -> Option<String> {
+    if !crate::features::is_on(&engine.data, BOXES) { return None; }
+    let events = engine.store.load(conversation).ok()?;
+    let event = events.iter().find(|event| event.id == event_id)?;
+    let block = runcmd::fenced_blocks(&event.text).into_iter().nth(index)?;
+    let why = outside(&block)?;
+    let code: String = block.code.chars().take(1200).collect();
+    let more = if code.len() < block.code.len() { "\n[It goes on. Read all of it in the chat first.]" } else { "" };
+    Some(format!("Command box {} from {} cannot run behind a wall, because {why}. It would run directly on this computer.\n\n{code}{more}", index + 1, crate::prompt::label(&event.sender)))
+}
+
 /// One command box, ready to run where the ladder says.
 pub struct Ready {
     prepared: Option<(Rung, Arc<Prepared>)>,
@@ -438,8 +472,8 @@ async fn ready(engine: &Engine, block: &Block, project: &Path) -> Result<Ready, 
     let copy = if rung == Rung::Copy { Some(tokio::task::spawn_blocking(move || copies::Open::new(&data, &folder)).await.map_err(|error| error.to_string())??) } else { None };
     let network = if settings.network { "It could use the network." } else { "It had no network." };
     let note = match rung {
-        Rung::Copy => "[Isolation: a throwaway copy of the project, the weakest kind. The command could still reach other files and the network.]".to_string(),
-        Rung::Sandbox => format!("[Isolation: {}. It could write only in the project folder and did not see keys and sign-ins. {network}]", way.name()),
+        Rung::Copy => "[Isolation: a throwaway copy of the project, the weakest kind. The command could still reach other files and the network. Files that Git ignores were not in the copy, and new ones are not kept.]".to_string(),
+        Rung::Sandbox => format!("[Isolation: {}. It could write only in the project folder and did not see the usual places for keys and sign-ins. {network}]", way.name()),
         Rung::Container => format!("[Isolation: {}. Only the project folder was inside, as {}. {network}]", way.name(), cages::WORK),
         Rung::Machine => format!("[Isolation: {}, with its own system kernel. It could write only in the project folder. {network}]", way.name()),
     };
@@ -488,6 +522,9 @@ const STATE: &[&str] = &[
     ".local/share/pnpm", ".local/share/uv", "Library/Caches", "Library/Application Support/Antigravity", "Library/pnpm",
 ];
 
+/// Inside those, what is run or obeyed outside the sandbox afterwards. An AI cannot change it.
+const STARTED: &[&str] = &[".cargo/bin", ".cargo/env", ".cargo/config.toml", ".cargo/config", ".bun/bin", "go/bin"];
+
 /// Whether this turn is to run behind a wall.
 pub fn turns_on() -> bool {
     crate::live_runs::current().is_some_and(|run| crate::features::is_on(&run.data, TURNS))
@@ -506,7 +543,11 @@ fn turn_cage(data: &Path, dir: &Path) -> Cage {
     }
     write.extend(STATE.iter().map(|path| real(&home.join(path))));
     write.retain(|path| path.exists());
-    Cage { write, hidden: doors(), fixed: fixed(git.as_deref()), cwd: dir, script: None, network: true, shared_temp: true }
+    let (pinned, mut fixed) = guarded(&dir);
+    // What the person's own terminal starts or obeys later.
+    fixed.extend(STARTED.iter().map(|path| real(&home.join(path))));
+    fixed.retain(|path| path.exists());
+    Cage { write, hidden: doors(), pinned, fixed, cwd: dir, script: None, network: true, shared_temp: true }
 }
 
 /// The program of an AI's turn, behind the system's sandbox when the person has that on. The AI can
@@ -529,7 +570,7 @@ pub async fn around_turn(cmd: tokio::process::Command, access: crate::config::Ac
     };
     let mut new = crate::agents::command(Path::new(&program));
     new.args(args).current_dir(dir).stdin(std::process::Stdio::piped());
-    for (name, value) in old.get_envs() { if let Some(value) = value { new.env(name, value); } }
+    for (name, value) in old.get_envs() { match value { Some(value) => new.env(name, value), None => new.env_remove(name) }; }
     for name in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DOCKER_HOST"] { new.env_remove(name); }
     Ok(new)
 }

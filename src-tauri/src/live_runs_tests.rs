@@ -41,6 +41,9 @@ async fn lines_are_whole_masked_and_kept_only_while_watched() {
         let all = texts(&run).join("\n");
         assert!(!all.contains(&token) && !all.contains(&token[12..]) && !all.contains("abcdef"), "{all}");
         assert_eq!(texts(&run)[2..], ["100%", "red", "[a private key is not shown]", "after"]);
+        run.output(From::Out, "y".repeat(300 * 1024).as_bytes());
+        run.output(From::Out, b"tail of it\nnext\n");
+        assert_eq!(texts(&run)[6..], ["[a very long line is not shown]", "next"]);
         for n in 0..LINES * 2 { run.output(From::Out, format!("{n}\n").as_bytes()); }
         assert_eq!(texts(&run).len(), LINES);
     }).await;

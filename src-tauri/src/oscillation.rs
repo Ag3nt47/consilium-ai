@@ -287,6 +287,18 @@ pub fn go_back(data: &Path, conversation: &str, id: u64) -> Result<restore::Undo
     restore::undo(&workspace, &to, &now, &format!("breaker-{conversation}-undone"))
 }
 
+/// After a conversation was deleted: its file states go too.
+pub fn forget(data: &Path, conversation: &str) {
+    let _change = CHANGE.lock().unwrap_or_else(|error| error.into_inner());
+    let Ok(path) = path(data, conversation) else { return };
+    if !path.exists() { return; }
+    let watched: Watched = crate::saved::read_to_show(&path);
+    for state in &watched.states { restore::forget(&state.points, &point_name(conversation, state.id)); }
+    let undone: Vec<Point> = watched.states.last().map(|state| state.points.clone()).unwrap_or_default();
+    restore::forget(&undone, &format!("breaker-{conversation}-undone"));
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tauri::command]
 pub async fn oscillation_view(state: tauri::State<'_, crate::AppState>, conversation: String) -> Result<View, String> {
     let engine = state.engine.clone();

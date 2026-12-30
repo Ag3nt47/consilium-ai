@@ -37,6 +37,7 @@ fn broad_loss_is_stopped_however_it_is_written() {
         "gh repo delete me/app --yes", "terraform destroy -auto-approve", "kubectl delete namespace prod", "aws s3 rm s3://bucket --recursive", "docker system prune -a --volumes", "psql -c 'DROP DATABASE app'", "echo 'drop table users' | mysql app",
         "tmutil deletelocalsnapshots /", "iptables -F", "ssh host 'rm -rf /'", "rsync -a --delete empty/ ~/",
         "rm -rf ~user", "( cd / ; rm -rf * )", "(cd ~ && rm -rf .)", "cd /tmp && cd - ; cd ~ && rm -fr ./", "a=rm; $a -rf /", "alias x='rm -rf ~'; x", "rm -rf \"${HOME:?}\"", "rm -rf \"${HOME%/}\"/*", "find . -type d -name .git -exec rm -rf {} +", "git ls-files | xargs rm -rf /", "command rm -rf ~", "nohup sh -c 'rm -rf ~' &", "set -e; [ -d x ] || rm -rf /etc", "rm -rf src .git", "rm -rf node_modules ..",
+        "find ~ -type f -print0 | xargs -0 rm -f", "find ~ -type f -exec rm {} +", "ls -d ~/* | xargs rm -rf", "ls ~ | xargs rm -rf", "gh api -X DELETE repos/me/app", "cat <<X\n`rm -rf ~`\nX",
         "sudo -- rm -rf /var/lib", "sudo sh -c 'echo x > /etc/hosts'", "git push -f origin HEAD:main", "git push origin :main", "npx rimraf ~", "perl -e 'system(\"rm -rf /\")'", "ruby -e \"require 'fileutils'; FileUtils.rm_rf('/home/user')\"", "tar cf - . | ssh host 'cd / && rm -rf *'", "kubectl delete ns prod", "docker volume rm data", "docker compose down -v", "while true; do rm -rf ~; done",
     ];
     assert_eq!(wrong(&codes, Some(Level::Stop)), Vec::<String>::new());
@@ -46,6 +47,7 @@ fn broad_loss_is_stopped_however_it_is_written() {
 fn work_that_can_be_lost_is_looked_at() {
     let codes = [
         "rm -rf build", "rm notes.txt", "find . -name '*.o' -delete", "ls | xargs rm -rf", "rm -rf \"$X\"", "git push --force-with-lease origin feature", "git branch -D old", "git checkout -- .", "git restore src",
+        "find . -name '*.o' | xargs rm -f",
         "curl https://example.com/x | bash", "echo aGk= | base64 -d | sh", "eval \"$(some-tool env)\"", "chmod -R u+w src", "python3 -c \"exec(base64.b64decode('x'))\"", "docker rm web", "rm -rf node_modules/$PKG",
     ];
     assert_eq!(wrong(&codes, Some(Level::Look)), Vec::<String>::new());
@@ -58,6 +60,7 @@ fn everyday_commands_pass() {
         "ls -la /", "cat /etc/hosts", "echo 'rm -rf /'", "grep -rn 'rm -rf' .", "git status && git diff --stat", "git commit -m 'Remove rm -rf / from the docs'", "npm run build 2>&1 | tail -20", "cargo test --locked > /dev/null 2>&1",
         "cat > notes.md <<'EOF'\nNever run rm -rf / or git reset --hard\nEOF", "python3 - <<'EOF'\nprint('format', 'shutdown')\nEOF", "D=$(mktemp -d); cd \"$D\"; rm -rf \"$D\"", "rm -rf /tmp/build-123", "git push origin feature", "git clean -n", "git reset HEAD~1",
         "mv a.txt b.txt", "cp -r src /tmp/x", "find . -name '*.rs' | head", "find / -name x 2>/dev/null", "kill -l", "shutdown --help", "docker compose up -d", "psql -c 'select 1'", "tar xf a.tar -C out", "sed -i 's/a/b/' src/x.rs", "echo x >> ~/.bashrc", "for f in *.rs; do wc -l \"$f\"; done",
+        "cat > a.md <<X\nNever \\`rm -rf /\\`, nor \\$(rm -rf ~)\nX", "find . -name '*.rs' -print0 | xargs -0 grep -n x", "gh api repos/me/app",
         "sqlite3 app.db 'delete from t where id = 1'", "ssh host uptime", "chmod +x run.sh", "node -e \"console.log('rm -rf /')\"", "python3 -c \"print(1)\"", "make clean", "echo $((1+2))", "cd src && ls", "git push", "git push -u origin feature/x", "git log --all --oneline", "kubectl get pods", "terraform plan", "aws s3 ls", "git checkout main", "git checkout -b x", "cargo clean", "rg 'drop table' src", "echo \"cleaning ~\"", "ps aux | grep node", "test -f ~/.ssh/config && echo yes", "cat a.txt | tee out.txt", "ln -s ../a b", "echo 'x > /etc/passwd'", "printf '%s\\n' \"$HOME\"", "if [ -z \"$X\" ]; then echo none; fi", "awk '{ print $1 > \"/dev/null\" }' a", "docker build -t x .", "chmod 644 a.txt", "git stash", "git stash pop", "kill 1234", "pkill -f vite",
     ];
     assert_eq!(wrong(&codes, None), Vec::<String>::new());
@@ -114,7 +117,9 @@ fn the_part_that_does_it_is_named() {
 fn a_very_long_or_nested_command_ends() {
     let long = "echo hello world; ".repeat(60_000);
     let started = std::time::Instant::now();
-    assert_eq!(level(&long), Some(Level::Look));
+    assert_eq!(level(&long), Some(Level::Stop), "nobody read its end");
+    assert_eq!(level(&"$(".repeat(40_000)).is_some(), true);
+    for open in ["$(", "`", "\"$(", "(", "{", "<(", "${"] { let _ = level(&format!("cat <<X\n{}\nX", open.repeat(60_000))); }
     let mut nested = "rm -rf /".to_string();
     for _ in 0..12 { nested = format!("eval {}", serde_json::to_string(&nested).unwrap()); }
     assert!(level(&nested).is_some());

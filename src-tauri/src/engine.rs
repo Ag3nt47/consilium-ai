@@ -2380,6 +2380,8 @@ impl Engine {
         if decision.invite.workspace.is_none() || decision.invite.workspace.as_deref() != cwd.to_str() {
             return hold("A project folder is required and must remain the same throughout cloud command review.");
         }
+        // Another AI's approval is not the person's click.
+        if let Err(why) = crate::command_guard::hold(self, conv, item.index, &claim.0, &claim.1, &cwd) { return hold(&why); }
         let note = outcome_note(&decision, action, false, &decision.response.reason);
         if !self.commit_cloud_review(conv, through, &note, Some(reviewer), None, item, Some(item))? {
             self.schedule_auto_run_recheck(conv);

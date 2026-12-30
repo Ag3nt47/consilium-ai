@@ -250,11 +250,15 @@ impl Reader<'_> {
             self.at = self.at.min(self.chars.len());
             if !literal {
                 // The shell itself runs what stands in `$(..)` there, whoever reads the text.
-                let mut rest = body.as_str();
-                while let Some(from) = rest.find("$(") {
-                    let mut reader = Reader { chars: rest[from + 2..].chars().collect(), at: 0, dialect: self.dialect, vars: self.vars };
-                    out.inner.push(reader.until_closed('(', ')'));
-                    rest = &rest[from + 2..];
+                let mut reader = Reader { chars: body.chars().collect(), at: 0, dialect: self.dialect, vars: self.vars };
+                while let Some(c) = reader.peek(0) {
+                    match c {
+                        '\\' => reader.at += 2,
+                        // One inside another is found when this one is read.
+                        '$' if reader.peek(1) == Some('(') => { reader.at += 2; out.inner.push(reader.until_closed('(', ')')); }
+                        '`' => { reader.backticks(&mut out.inner); }
+                        _ => reader.at += 1,
+                    }
                 }
             }
             out.input = Some(body);

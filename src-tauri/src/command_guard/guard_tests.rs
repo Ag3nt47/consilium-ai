@@ -6,7 +6,7 @@ fn on(data: &Path) {
 }
 
 fn spec(data: &Path, project: &Path) -> Spec {
-    Spec { data: data.into(), project: project.into(), conversation: "c1".into(), agent: "claude".into(), program: "claude-code".into(), copy: "1".into(), refused: data.join("refused-now") }
+    Spec { data: data.into(), project: project.into(), conversation: "c1".into(), agent: "claude".into(), program: "claude-code".into(), copy: "1".into(), said: data.join("said-now") }
 }
 
 fn question(command: &str, cwd: &Path) -> String {
@@ -47,7 +47,7 @@ fn a_refused_command_is_kept_without_its_secrets() {
 
 fn armed(data: &Path, work: &Path, proven: bool) -> Armed {
     let mut spec = spec(data, work);
-    spec.refused = work.join("refused.jsonl");
+    spec.said = work.join("judged.jsonl");
     Armed { kind: Kind::ClaudeCode, spec, file: work.join("judge.json"), exe: Some("/opt/it's/consilium".into()), proven }
 }
 
@@ -64,6 +64,15 @@ fn the_stream_brake_stands_behind_the_hook() {
     assert_eq!(silent.watch("rm -rf ~/Documents"), Some("rm -rf ~/Documents".into()), "a proven hook that says nothing this time is not trusted");
     let _ = answer(&silent.spec.clone(), &question("rm -rf ~/Desktop", &folder.0));
     assert_eq!(silent.watch("rm -rf ~/Desktop"), None);
+    // The hook knows the folder a command runs in, the stream does not.
+    let elsewhere = folder.0.join("scratch/deep");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    assert_eq!(answer(&silent.spec.clone(), &question("rm -r ../deep/*", &elsewhere)), Ok(()));
+    assert_eq!(silent.watch("rm -r ../deep/*"), None);
+    assert!(silent.refused().iter().all(|line| line["why"].is_string()), "what may run is not among the refusals");
+    // One answer in this run is proof enough that the program asks.
+    let mut new = armed(&folder.0, &folder.0, false);
+    assert_eq!(new.watch("rm -rf ~/Desktop"), None);
 }
 
 /// Claude Code reports a refused command as a denied tool, for which an answer is thrown away.

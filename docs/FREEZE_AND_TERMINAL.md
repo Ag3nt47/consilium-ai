@@ -9,7 +9,7 @@ The tile **Freeze controls** in the Control Room, also from the live terminal. T
   off in this chat until you start it again. On Linux and macOS it finds programs that had left
   their process group. On Windows it ends the process tree.
 - **Restart** ends the answer, waits until it is gone and asks the AI again. A command box runs only
-  once and cannot be restarted.
+  once: it cannot be restarted, and a restart of the AIs leaves it at work.
 
 Each works on one AI, or on all in the chat. Kill also works on every chat at once. After an
 interrupt or kill of all, nothing starts there until you write or approve something. A turn that

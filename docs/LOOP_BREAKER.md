@@ -20,6 +20,6 @@ to one of them. The state before that is added to the list, so it can be undone.
 staged changes are not touched. Ignored files are not saved.
 
 The states are Git commits under `refs/consilium/` in the project's own repository, which no branch
-shows. A project without Git has none; repeated failures and answers are still noticed.
+shows. They are removed when you delete the conversation. A project without Git has none; repeated failures and answers are still noticed.
 
 Code: `src-tauri/src/oscillation.rs`, `src/features/loop-breaker/`. Demo: `?loopbreaker=1`.

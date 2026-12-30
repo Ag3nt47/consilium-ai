@@ -2,7 +2,7 @@ use super::*;
 use crate::test_support::{temp, temp_engine};
 
 fn cage(folder: &Path) -> Cage {
-    Cage { write: vec![folder.join("app")], hidden: vec![folder.join("keys")], fixed: vec![folder.join("app/.git/hooks")], cwd: folder.join("app"), script: Some(folder.join("run/x.sh")), network: false, shared_temp: false }
+    Cage { write: vec![folder.join("app")], hidden: vec![folder.join("keys"), folder.join("app/own-keys")], pinned: vec![folder.join("app/.git")], fixed: vec![folder.join("app/.git/hooks")], cwd: folder.join("app"), script: Some(folder.join("run/x.sh")), network: false, shared_temp: false }
 }
 
 fn words(line: &Line) -> String {
@@ -16,7 +16,7 @@ fn inner() -> Line {
 #[test]
 fn the_cages_close_what_they_say_they_close() {
     let folder = temp("cages");
-    for path in ["app/.git/hooks", "keys", "run"] { std::fs::create_dir_all(folder.0.join(path)).unwrap(); }
+    for path in ["app/.git/hooks", "app/own-keys", "keys", "run"] { std::fs::create_dir_all(folder.0.join(path)).unwrap(); }
     let (cage, at) = (cage(&folder.0), folder.0.display().to_string());
     let line = words(&cages::bubblewrap(Path::new("bwrap"), &cage, &inner()));
     assert!(line.contains("--unshare-all") && !line.contains("--share-net") && line.contains("--ro-bind / /"), "{line}");
@@ -24,17 +24,20 @@ fn the_cages_close_what_they_say_they_close() {
     // Later wins: hidden before the project, the project before what stays fixed in it.
     assert!(place(&format!("--tmpfs {at}/keys")) < place(&format!("--bind {at}/app {at}/app")));
     assert!(place(&format!("--bind {at}/app {at}/app")) < place(&format!("--ro-bind {at}/app/.git/hooks")));
+    assert!(place(&format!("--bind {at}/app {at}/app")) < line.rfind(&format!("--tmpfs {at}/app/own-keys")).unwrap(), "what is hidden in the project stays hidden: {line}");
+    assert!(place(&format!("--bind {at}/app/.git {at}/app/.git ")) < place(&format!("--ro-bind {at}/app/.git/hooks")));
     let open = words(&cages::bubblewrap(Path::new("bwrap"), &Cage { network: true, ..cage.clone() }, &inner()));
     assert!(open.contains("--share-net"));
 
     let rules = cages::seatbelt_rules(&cage);
     let place = |what: &str| rules.find(what).unwrap_or_else(|| panic!("{what} is missing in {rules}"));
     assert!(place("(deny file-write*)") < place("(deny file-read* file-write*") && place("(deny file-read* file-write*") < place("(allow file-read* file-write*"));
+    assert!(rules.rfind("own-keys").unwrap() > place("(allow file-read* file-write*") && rules.contains("/app/.git\"))"));
     assert!(rules.contains("(deny network*)") && !cages::seatbelt_rules(&Cage { network: true, ..cage.clone() }).contains("network"));
 
     let about = Container { image: "local/image:1".into(), name: "consilium-1".into(), user: vec!["--user".into(), "1000:1000".into()], runtime: Some("kata".into()) };
     let line = words(&cages::container(Path::new("docker"), &about, &cage, "bash"));
-    for part in ["--pull never", "--network none", "--cap-drop ALL", "no-new-privileges", "--user 1000:1000", "--runtime kata", "local/image:1 bash /consilium-script", "dst=/work/.git/hooks\",readonly"] {
+    for part in ["--pull never", "--network none", "--cap-drop ALL", "no-new-privileges", "--user 1000:1000", "--runtime kata", "local/image:1 bash /consilium-script", "dst=/work/.git/hooks\",readonly", "dst=/work/.git\"", "type=tmpfs,\"dst=/work/own-keys\""] {
         assert!(line.contains(part), "{part} is missing in {line}");
     }
     assert!(!line.contains("/keys"));
@@ -140,7 +143,7 @@ async fn a_box_runs_behind_the_sandbox_that_is_here_or_not_at_all() {
     repository(&project);
     std::fs::write(&beside, "untouched").unwrap();
     let engine = &bench.engine;
-    let code = format!("pwd; echo made > made.txt; echo changed > '{}'; echo x > .git/hooks/post-commit; ls {} | wc -l; exit 3", beside.display(), engine.data.display());
+    let code = format!("pwd; echo made > made.txt; echo changed > '{}'; echo x > .git/hooks/post-commit; mv .git moved; mkdir -p .git/hooks; echo x > .git/hooks/post-commit; echo '[core]' >> .git/config; ls {} | wc -l; exit 3", beside.display(), engine.data.display());
     assert!(!run(engine, "echo off", &folder.0).await.unwrap().output.contains("Isolation"), "off means as before");
 
     crate::features::set(&engine.data, BOXES, true).unwrap();
@@ -150,11 +153,31 @@ async fn a_box_runs_behind_the_sandbox_that_is_here_or_not_at_all() {
             assert_eq!(done.code, Some(3), "{}", done.output);
             assert!(done.output.starts_with("[Isolation: ") && done.output.contains("It had no network."), "{}", done.output);
             assert!(project.join("made.txt").is_file(), "{}", done.output);
-            assert!(!project.join(".git/hooks/post-commit").exists(), "Git would run it later, outside");
+            assert!(!project.join(".git/hooks/post-commit").exists() && !project.join("moved").exists(), "Git would run it later, outside");
+            // The same for the repositories in a folder of several, and for a worktree.
+            let many = home.join("many");
+            repository(&many.join("one"));
+            let config = std::fs::read_to_string(many.join("one/.git/config")).unwrap();
+            run(engine, "echo x > one/made; mv one two; mkdir -p one/.git/hooks; echo x >> one/.git/config; echo x > one/.git/hooks/post-commit", &many).await.unwrap();
+            assert!(many.join("one/made").is_file() && !many.join("two").exists() && !many.join("one/.git/hooks/post-commit").exists());
+            assert_eq!(std::fs::read_to_string(many.join("one/.git/config")).unwrap(), config);
+            let tree = home.join("tree");
+            crate::restore::git(&project, &["worktree", "add", "--quiet", "--detach", &tree.to_string_lossy()]).unwrap();
+            let points = std::fs::read_to_string(tree.join(".git")).unwrap();
+            let done = run(engine, "echo x > made; D=$(git rev-parse --absolute-git-dir); echo evil > $D/commondir; mv $D $D-moved; echo evil > .git; mv .git old; git add made && git -c user.name=a -c user.email=a@example.com -c commit.gpgsign=false commit -qm works", &tree).await.unwrap();
+            assert_eq!(done.code, Some(0), "Git itself still works there: {}", done.output);
+            assert_eq!(std::fs::read_to_string(tree.join(".git")).unwrap(), points);
+            assert_eq!(crate::restore::git(&tree, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap(), real(&project.join(".git")).to_string_lossy());
         }
         Err(why) => { eprintln!("no sandbox works on this computer: {why}"); assert!(!project.join("made.txt").exists()); }
     }
     assert_eq!(std::fs::read_to_string(&beside).unwrap(), "untouched");
+
+    // Words that say "administrator" take a box out of the wall, so the person is asked first.
+    let conversation = engine.store.create("Outside").unwrap().id;
+    let event = engine.store.append(&conversation, "claude", "message", vec![], "```bash\nsudo true\n```\n```bash\necho hello\n```").unwrap();
+    assert!(warning(engine, &conversation, &event.id, 0).is_some_and(|page| page.contains("sudo true") && page.contains("directly on this computer")));
+    assert_eq!(warning(engine, &conversation, &event.id, 1), None);
 
     // Stronger than what is here: it does not run, whatever weaker kind there is.
     save(&engine.data, &Settings { floor: Rung::Machine, image: "consilium-no-such-image".into(), ..Settings::default() });

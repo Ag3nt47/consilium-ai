@@ -58,6 +58,8 @@ struct Kept {
     /// The unfinished end of each output, and whether it is inside a private key.
     rest: [Vec<u8>; 2],
     in_key: [bool; 2],
+    /// Inside a line that was too long to be kept. Its rest is not shown either.
+    in_long: [bool; 2],
     ended: Option<u64>,
 }
 
@@ -209,12 +211,18 @@ impl Run {
         let at = usize::from(from == From::Err);
         let whole = {
             let mut kept = self.kept();
+            let mut bytes = bytes;
+            if kept.in_long[at] {
+                let Some(end) = bytes.iter().position(|byte| *byte == b'\n') else { return };
+                kept.in_long[at] = false;
+                bytes = &bytes[end + 1..];
+            }
             kept.rest[at].extend_from_slice(bytes);
             let end = kept.rest[at].iter().rposition(|byte| *byte == b'\n').map(|end| end + 1);
             match end {
                 Some(end) => kept.rest[at].drain(..end).collect::<Vec<u8>>(),
                 // One endless line is cut rather than kept growing. Its pieces are not shown.
-                None if kept.rest[at].len() > 256 * 1024 => { kept.rest[at].clear(); b"[a very long line is not shown]\n".to_vec() }
+                None if kept.rest[at].len() > 256 * 1024 => { kept.rest[at].clear(); kept.in_long[at] = true; b"[a very long line is not shown]\n".to_vec() }
                 None => return,
             }
         };

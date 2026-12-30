@@ -120,7 +120,9 @@ async fn gone(runs: &[Arc<Run>], within: Duration) -> bool {
 /// `agent` or `run` for one, neither for all; without `conversation`, in every conversation.
 pub async fn act(engine: &Arc<Engine>, conversation: Option<&str>, agent: Option<&str>, run: Option<u64>, action: Action) -> Result<Done, String> {
     if action == Action::Restart && run.is_some() { return Err("A command box runs once. Ask the AI for a new one.".into()); }
-    let runs = chosen(conversation, agent, run);
+    let mut runs = chosen(conversation, agent, run);
+    // A box cannot be started again, so a restart of the AIs leaves it at work.
+    if action == Action::Restart { runs.retain(|run| run.what == What::Turn); }
     let mut done = Done { ended: runs.len(), ..Done::default() };
     let family = if action == Action::Kill {
         let runs = runs.clone();

@@ -126,8 +126,8 @@ struct Spec {
     /// `codex` or `claude-code`, and which copy of the program it is.
     program: String,
     copy: String,
-    /// Where it writes the commands it refused in this run.
-    refused: PathBuf,
+    /// Where it writes what it said to each command of this run.
+    said: PathBuf,
 }
 
 /// Proof that a program really asks: the last time one did.
@@ -175,10 +175,15 @@ fn answer(spec: &Spec, question: &str) -> Result<(), String> {
     if let Ok(text) = serde_json::to_string(&Asked { ts: now, copy: spec.copy.clone() }) {
         let _ = std::fs::write(asked_file(&spec.data, &spec.program), text);
     }
-    let Some(found) = judged(command, dialect, &cwd, &spec.project).filter(|found| found.level == Level::Stop) else { return Ok(()) };
+    let say = |said: serde_json::Value| {
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&spec.said) { let _ = file.write_all((said.to_string() + "\n").as_bytes()); }
+    };
+    let Some(found) = judged(command, dialect, &cwd, &spec.project).filter(|found| found.level == Level::Stop) else {
+        say(serde_json::json!({ "command": digest(command), "allowed": true }));
+        return Ok(());
+    };
     let part = crate::redact::scrub(&found.part);
-    let line = serde_json::json!({ "command": digest(command), "part": part, "why": found.why }).to_string() + "\n";
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&spec.refused) { let _ = file.write_all(line.as_bytes()); }
+    say(serde_json::json!({ "command": digest(command), "part": part, "why": found.why }));
     keep(&spec.data, &Refusal { ts: now, conversation: spec.conversation.clone(), agent: spec.agent.clone(), why: found.why.into(), part: part.clone(), at: "hook".into(), reference: None });
     Err(format!(
         "Consilium refused this command before it ran: {}. The part that does it: {part}\nNothing was run. Do not look for another way to do the same. Use a narrower command that names exactly what may go, or, if the person really asked for this, put the exact command in a command box in your reply so that they can decide.",
@@ -261,7 +266,7 @@ impl Armed {
         let copy = copy_of(path);
         let spec = Spec {
             data: run.data.clone(), project: project.into(), conversation: run.conversation.clone(), agent: run.agent.clone(),
-            program: name.into(), copy: copy.clone(), refused: work.join("refused.jsonl"),
+            program: name.into(), copy: copy.clone(), said: work.join("judged.jsonl"),
         };
         let proven = asked(&run.data, name).is_some_and(|asked| asked.copy == copy);
         Some(Armed { kind, spec, file: work.join("judge.json"), exe: std::env::current_exe().ok(), proven })
@@ -284,8 +289,13 @@ impl Armed {
         };
     }
 
+    /// What the hook said in this run: to each command, by its digest, that it may run or why not.
+    fn said(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&self.spec.said).unwrap_or_default().lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+    }
+
     fn refused(&self) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&self.spec.refused).unwrap_or_default().lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+        self.said().into_iter().filter(|line| line["allowed"] != true).collect()
     }
 
     fn refused_by_hook(&self, command: &str) -> bool {
@@ -297,14 +307,16 @@ impl Armed {
     pub fn watch(&mut self, command: &str) -> Option<String> {
         let dialect = if self.kind == Kind::ClaudeCode { Dialect::Posix } else { usual() };
         let found = judged(command, dialect, &self.spec.project, &self.spec.project).filter(|found| found.level == Level::Stop)?;
-        // A program whose hook works is refusing this at the same moment, before it runs. Then
-        // the AI is told and its turn goes on. Without that sign, the turn ends here.
-        let until = Instant::now() + REFUSAL_WAIT;
-        if self.proven {
-            while Instant::now() < until {
-                if self.refused_by_hook(command) { return None; }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        // A program whose hook works asks about this at the same moment, before it runs. Its answer
+        // counts, because it knows the folder the command runs in: a refusal has reached the AI, and
+        // its turn goes on. Without an answer, the turn ends here.
+        let (command, until) = (digest(command), Instant::now() + REFUSAL_WAIT);
+        loop {
+            let said = self.said();
+            if said.iter().any(|line| line["command"] == command.as_str()) { return None; }
+            // A program that was never seen to ask gets no time to run the command meanwhile.
+            if !self.proven && said.is_empty() || Instant::now() >= until { break; }
+            std::thread::sleep(Duration::from_millis(20));
         }
         let part = crate::redact::scrub(&found.part);
         keep(&self.spec.data, &Refusal { ts: crate::store::now_ms(), conversation: self.spec.conversation.clone(), agent: self.spec.agent.clone(), why: found.why.into(), part: part.clone(), at: "stream".into(), reference: None });

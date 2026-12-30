@@ -19,6 +19,9 @@ pub struct Cage {
     pub write: Vec<PathBuf>,
     /// Folders and files it must not even see.
     pub hidden: Vec<PathBuf>,
+    /// Folders inside `write` that may be written in but not moved away, or another could take the
+    /// place of what is `fixed` below them. Outer ones first.
+    pub pinned: Vec<PathBuf>,
     /// Places inside `write` that stay as they are: what Git would run later by itself.
     pub fixed: Vec<PathBuf>,
     pub cwd: PathBuf,
@@ -27,6 +30,14 @@ pub struct Cage {
     pub network: bool,
     /// The computer's own temporary folder, instead of an empty one of its own.
     pub shared_temp: bool,
+}
+
+impl Cage {
+    /// What is hidden inside a folder that can be written, as when the project is the home folder.
+    /// It must be hidden after that folder is opened.
+    fn hidden_within(&self) -> impl Iterator<Item = &PathBuf> {
+        self.hidden.iter().filter(|hidden| self.write.iter().any(|folder| hidden.starts_with(folder)))
+    }
 }
 
 /// A program and its arguments.
@@ -54,11 +65,11 @@ pub fn bubblewrap(program: &Path, cage: &Cage, inner: &Line) -> Line {
     if !cage.shared_temp { args.extend(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"].map(os)); }
     // The sockets of other programs live in /run. With the network its name server's file is there too.
     if !cage.network { args.extend(["--tmpfs", "/run"].map(os)); }
-    for hidden in &cage.hidden {
-        if hidden.is_dir() { args.extend([os("--tmpfs"), hidden.into()]); }
-        else if hidden.exists() { args.extend([os("--ro-bind"), os("/dev/null"), hidden.into()]); }
-    }
-    for folder in &cage.write { args.extend([os("--bind"), folder.into(), folder.into()]); }
+    let hide = |hidden: &PathBuf| if hidden.is_dir() { vec![os("--tmpfs"), hidden.into()] } else if hidden.exists() { vec![os("--ro-bind"), os("/dev/null"), hidden.into()] } else { Vec::new() };
+    args.extend(cage.hidden.iter().flat_map(hide));
+    // A mount cannot be renamed, so a pinned folder is mounted onto itself.
+    for folder in cage.write.iter().chain(cage.pinned.iter().filter(|folder| folder.exists())) { args.extend([os("--bind"), folder.into(), folder.into()]); }
+    args.extend(cage.hidden_within().flat_map(hide));
     for fixed in cage.fixed.iter().filter(|fixed| fixed.exists()) { args.extend([os("--ro-bind"), fixed.into(), fixed.into()]); }
     if let Some(script) = &cage.script { args.extend([os("--ro-bind"), script.into(), script.into()]); }
     args.extend([os("--chdir"), cage.cwd.as_os_str().into(), os("--"), inner.0.clone()]);
@@ -78,6 +89,10 @@ pub fn seatbelt_rules(cage: &Cage) -> String {
     // The project comes after what is hidden: it may lie in a hidden folder and is seen all the same.
     if !cage.hidden.is_empty() { rules.push_str(&format!("(deny file-read* file-write*{})\n", list(&cage.hidden))); }
     if !cage.write.is_empty() { rules.push_str(&format!("(allow file-read* file-write*{})\n", list(&cage.write))); }
+    let within: Vec<PathBuf> = cage.hidden_within().cloned().collect();
+    if !within.is_empty() { rules.push_str(&format!("(deny file-read* file-write*{})\n", list(&within))); }
+    // The folder itself, not what is in it.
+    if !cage.pinned.is_empty() { rules.push_str(&format!("(deny file-write*{})\n", cage.pinned.iter().map(|path| format!(" (literal {})", quoted(path))).collect::<String>())); }
     if !cage.fixed.is_empty() { rules.push_str(&format!("(deny file-write*{})\n", list(&cage.fixed))); }
     if let Some(script) = &cage.script { rules.push_str(&format!("(allow file-read* (literal {}))\n", quoted(script))); }
     if !cage.network { rules.push_str("(deny network*)\n"); }
@@ -121,11 +136,12 @@ pub fn container(program: &Path, about: &Container, cage: &Cage, shell: &str) ->
     args.extend(about.user.iter().map(OsString::from));
     args.extend(["--env", "HOME=/tmp"].map(os));
     args.extend([os("--mount"), mount(&cage.cwd, WORK, false)]);
-    for fixed in cage.fixed.iter().filter(|fixed| fixed.exists()) {
-        if let Ok(inside) = fixed.strip_prefix(&cage.cwd) {
-            args.extend([os("--mount"), mount(fixed, &format!("{WORK}/{}", inside.to_string_lossy().replace('\\', "/")), true)]);
-        }
+    let inside = |path: &Path| path.strip_prefix(&cage.cwd).ok().filter(|rest| path.exists() && !rest.as_os_str().is_empty()).map(|rest| format!("{WORK}/{}", rest.to_string_lossy().replace('\\', "/")));
+    for (pinned, to) in cage.pinned.iter().filter_map(|path| Some((path, inside(path)?))) { args.extend([os("--mount"), mount(pinned, &to, false)]); }
+    for (hidden, to) in cage.hidden_within().filter_map(|path| Some((path, inside(path)?))) {
+        args.extend([os("--mount"), if hidden.is_dir() { format!("type=tmpfs,\"dst={to}\"").into() } else { mount(Path::new("/dev/null"), &to, true) }]);
     }
+    for (fixed, to) in cage.fixed.iter().filter_map(|path| Some((path, inside(path)?))) { args.extend([os("--mount"), mount(fixed, &to, true)]); }
     if let Some(script) = &cage.script { args.extend([os("--mount"), mount(script, SCRIPT, true)]); }
     args.extend(["--workdir", WORK, &about.image, shell, SCRIPT].map(os));
     (program.into(), args)

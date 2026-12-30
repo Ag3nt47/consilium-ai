@@ -1267,6 +1267,7 @@ async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(
         if deleted.is_ok() {
             mission::forget(&engine.data, &id);
             night_shift::forget_conversation(&engine.data, &id);
+            oscillation::forget(&engine.data, &id);
         }
         deleted
     }).await
@@ -2463,10 +2464,10 @@ fn broadcast_host_resources() -> Result<(), String> {
 /// message, never taken from the screen, and each block runs at most once.
 #[tauri::command]
 async fn run_command(window: tauri::Webview, state: State<'_, AppState>, id: String, event_id: String, index: usize) -> Result<Event, String> {
-    if let Some(page) = command_guard::warning(&state.engine, &id, &event_id, index, &command_workspace(&state.engine, &id)?) {
-        if !confirm_pages(&window, "This command can do lasting damage", "Run it anyway", vec![page]).await {
-            return Err("You cancelled it. The command did not run.".into());
-        }
+    let harm = command_guard::warning(&state.engine, &id, &event_id, index, &command_workspace(&state.engine, &id)?);
+    let pages: Vec<String> = harm.into_iter().chain(isolation::warning(&state.engine, &id, &event_id, index)).collect();
+    if !pages.is_empty() && !confirm_pages(&window, "Look at this command first", "Run it anyway", pages).await {
+        return Err("You cancelled it. The command did not run.".into());
     }
     state.engine.let_go(&id);
     run_block(state.engine.clone(), &id, &event_id, index, false).await

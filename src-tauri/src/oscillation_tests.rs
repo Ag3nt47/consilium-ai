@@ -42,6 +42,13 @@ fn files_that_come_back_a_third_time_trip_it_and_can_go_back() {
     let look = |text: &str| { write(&project.0, text); check(data, store, &id, Some(&project.0), "claude").unwrap() };
     assert!(look("tabs").is_none() && look("spaces").is_none() && look("tabs").is_none() && look("spaces").is_none());
     assert!(look("tabs").is_some());
+
+    // A deleted conversation leaves nothing in the project's Git folder.
+    let kept = || restore::git(&project.0, &["for-each-ref", "refs/consilium"]).unwrap();
+    assert!(!kept().is_empty());
+    forget(data, &id);
+    assert_eq!(kept(), "");
+    assert!(view(data, &id).unwrap().states.is_empty());
 }
 
 /// Results as they are really written, by `runcmd::report`.

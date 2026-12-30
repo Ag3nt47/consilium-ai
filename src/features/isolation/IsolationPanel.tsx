@@ -18,7 +18,7 @@ export function IsolationPanel({ ctx, onClose }: PanelProps) {
   const test = async () => { setTesting(true); await attempt(() => checkIsolation({})); setTesting(false); };
   const columns: Column<RungRow>[] = data ? [
     { id: "rung", label: "Kind, strongest first", render: (row) => RUNGS.find((rung) => rung.id === row.rung)?.name },
-    { id: "state", label: "Here", render: (row) => { const state = rungState(row, data); return <Badge tone={state.tone} mark>{state.text}</Badge>; } },
+    { id: "state", label: "Here", render: (row) => { const state = rungState(row, data, on); return <Badge tone={state.tone} mark>{state.text}</Badge>; } },
     { id: "keeps", label: "What it does", render: (row) => <>{RUNGS.find((rung) => rung.id === row.rung)?.keeps}{row.rung !== "copy" || row.state === "missing" ? <><br /><span className="kit-note">{row.detail}</span></> : null}</> },
   ] : [];
   return (

@@ -31,10 +31,11 @@ const view = (used, states, floor = "copy") => ({ settings: { floor, network: fa
 test("the panel never names a wall that is not there", () => {
   const none = view(null, ["missing", "missing", "missing", "works"], "sandbox");
   assert.match(usedText(none, true), /do not run/);
-  assert.equal(rungState(none.rungs[3], none).text, "Weaker than you accept");
+  assert.equal(rungState(none.rungs[3], none, true).text, "Weaker than you accept");
   assert.match(usedText(view(null, ["untested", "missing", "works", "works"]), true), /Not tested yet/);
   const sandbox = view("sandbox", ["missing", "missing", "works", "works"]);
   assert.match(usedText(sandbox, true), /system sandbox/);
   assert.match(usedText(sandbox, false), /directly on this computer/);
-  assert.deepEqual(sandbox.rungs.map((row) => rungState(row, sandbox).text), ["Not available", "Not available", "In use", "Works"]);
+  assert.deepEqual(sandbox.rungs.map((row) => rungState(row, sandbox, true).text), ["Not available", "Not available", "In use", "Works"]);
+  assert.equal(rungState(sandbox.rungs[2], sandbox, false).text, "Works", "nothing is in use while it is off");
 });

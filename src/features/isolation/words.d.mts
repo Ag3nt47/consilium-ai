@@ -6,4 +6,4 @@ export interface IsolationView { settings: IsolationSettings; rungs: RungRow[]; 
 export const RUNGS: readonly { id: Rung; name: string; keeps: string }[];
 export function rungName(id: string): string;
 export function usedText(view: IsolationView, on: boolean): string;
-export function rungState(row: RungRow, view: IsolationView): { tone: "plain" | "good" | "info" | "off"; text: string };
+export function rungState(row: RungRow, view: IsolationView, on: boolean): { tone: "plain" | "good" | "info" | "off"; text: string };

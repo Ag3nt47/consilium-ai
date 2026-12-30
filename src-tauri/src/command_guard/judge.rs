@@ -31,11 +31,15 @@ pub struct Finding {
     pub part: String,
 }
 
-/// Longer commands and scripts are read only this far, and said to be.
+/// Longer scripts are read only this far, and said to be. A longer command does not run by itself:
+/// what stands behind that point was seen by nobody.
 const MOST: usize = 256 * 1024;
 const DEEPEST: usize = 8;
 /// Commands read in one judgement. A script longer than this is not read by a person either.
 const MOST_COMMANDS: usize = 20_000;
+/// Far below the time after which an AI's program stops waiting and runs the command anyway.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+const TOO_LONG: &str = "it is too long to be read through";
 
 struct Judge {
     place: Place,
@@ -44,6 +48,7 @@ struct Judge {
     drafts: HashMap<String, String>,
     worst: Option<Finding>,
     left: usize,
+    until: std::time::Instant,
 }
 
 /// The most serious thing `code` would do in `place`, or None.
@@ -59,7 +64,7 @@ pub fn judge(code: &str, dialect: Dialect, place: &Place) -> Option<Finding> {
         vars.insert("WINDIR".into(), format!(r"{drive}\Windows"));
         vars.insert("SYSTEMDRIVE".into(), drive);
     }
-    let mut judge = Judge { place: place.clone(), vars, drafts: HashMap::new(), worst: None, left: MOST_COMMANDS };
+    let mut judge = Judge { place: place.clone(), vars, drafts: HashMap::new(), worst: None, left: MOST_COMMANDS, until: std::time::Instant::now() + PATIENCE };
     judge.script(code, dialect, 0);
     judge.worst
 }
@@ -105,7 +110,7 @@ impl Judge {
     }
 
     fn done(&self) -> bool {
-        self.left == 0 || self.worst.as_ref().is_some_and(|worst| worst.level == Level::Stop)
+        self.left == 0 || std::time::Instant::now() >= self.until || self.worst.as_ref().is_some_and(|worst| worst.level == Level::Stop)
     }
 
     fn script(&mut self, code: &str, dialect: Dialect, depth: usize) {
@@ -113,10 +118,9 @@ impl Judge {
             self.found(Level::Look, "it hides what it runs inside many other commands", code);
             return;
         }
-        let code = if code.len() > MOST {
-            self.found(Level::Look, "it is too long to be read through", &code[..code.floor_char_boundary(120)]);
-            &code[..code.floor_char_boundary(MOST)]
-        } else { code };
+        let begins = &code[..code.floor_char_boundary(120)];
+        let mut unread = code.len() > MOST;
+        let code = &code[..code.floor_char_boundary(MOST)];
         if dialect == Dialect::Posix && BOMB.captures_iter(code).any(|found| {
             let name = &found[1];
             let body = found[0].split_once('{').map_or("", |(_, body)| body);
@@ -130,7 +134,7 @@ impl Judge {
         let mut before: Option<Simple> = None;
         let mut script = Script::new(code, dialect, &mut vars);
         while let Some(command) = script.next() {
-            if self.done() { break; }
+            if self.done() { unread = true; break; }
             self.left -= 1;
             std::mem::swap(&mut self.vars, script.vars());
             self.one(&command, before.as_ref().filter(|_| command.piped), dialect, depth);
@@ -141,7 +145,7 @@ impl Judge {
         }
         self.vars = vars;
         self.place.windows = windows;
-        if self.left == 0 { self.found(Level::Look, "it is too long to be read through", &code[..code.floor_char_boundary(120)]); }
+        if unread { self.found(if depth == 0 { Level::Stop } else { Level::Look }, TOO_LONG, begins); }
     }
 
     fn one(&mut self, command: &Simple, before: Option<&Simple>, dialect: Dialect, depth: usize) {
@@ -236,9 +240,19 @@ impl Judge {
                 if at < args.len() {
                     let mut next = args[at..].to_vec();
                     // What comes in on the pipe is put after the command; here it is what was echoed, or unknown.
-                    match before.filter(|before| before.words.first().is_some_and(|word| matches!(base(word).as_str(), "echo" | "printf"))) {
-                        Some(before) => next.extend(before.words[1..].iter().filter(|word| !word.starts_with('-')).cloned()),
-                        None => next.push(UNKNOWN.to_string()),
+                    let from = before.and_then(|before| before.words.first()).map(|word| base(word)).unwrap_or_default();
+                    let given: Vec<String> = before.map(|before| before.words[1..].iter().filter(|word| !word.starts_with('-')).cloned().collect()).unwrap_or_default();
+                    match (from.as_str(), before) {
+                        ("echo" | "printf", _) => next.extend(given),
+                        // Names of files: what `-exec` would be given.
+                        ("find" | "gfind", Some(before)) => {
+                            let mut args = before.words[1..].to_vec();
+                            args.retain(|arg| !matches!(arg.as_str(), "-print0" | "-print"));
+                            args.extend(["-exec".to_string()].into_iter().chain(next).chain(["{}".to_string(), ";".to_string()]));
+                            return self.find(&args, command, dialect, depth);
+                        }
+                        ("ls", _) if !given.is_empty() => next.extend(given.iter().map(|folder| if folder.contains(ANY) { folder.clone() } else { format!("{folder}/{ANY}") })),
+                        _ => next.push(UNKNOWN.to_string()),
                     }
                     self.rest(&next, command, None, dialect, depth);
                 }
@@ -396,6 +410,7 @@ impl Judge {
             // ---- the project's history
             "git" => self.git(args, part),
             // ---- things that are not on this computer
+            "gh" if has("api") && lower.iter().any(|arg| matches!(arg.as_str(), "delete" | "-xdelete" | "--method=delete")) => self.found(Level::Stop, "it deletes something on GitHub", part),
             "gh" if has("delete") && lower.iter().any(|arg| matches!(arg.as_str(), "repo" | "release" | "secret")) => self.found(Level::Stop, "it deletes something on GitHub", part),
             "terraform" | "tofu" | "pulumi" if has("destroy") => self.found(Level::Stop, "it takes down servers or services", part),
             "kubectl" | "oc" if has("delete") && !lower.iter().any(|arg| arg.starts_with("--dry-run")) => self.found(Level::Stop, "it takes down servers or services", part),
@@ -502,6 +517,8 @@ impl Judge {
             }
             if let Some(at) = runs {
                 let inner: Vec<String> = args[at + 1..].iter().take_while(|arg| *arg != ";" && *arg != "+").map(|arg| if arg == "{}" { if picks && inside { format!("{}/{named}", root.trim_end_matches('/')) } else { root.clone() } } else { arg.clone() }).collect();
+                // One file at a time is all of them in the end.
+                if !(picks && inside) && args.get(at + 1).is_some_and(|word| matches!(base(word).as_str(), "rm" | "unlink" | "shred" | "srm")) { self.deletes(root, true, part); }
                 self.rest(&inner, command, None, dialect, depth);
             }
         }
