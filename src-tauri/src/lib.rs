@@ -3071,6 +3071,23 @@ async fn project_workspace_share(
     .map_err(|error| error.to_string())?
 }
 
+/// Turns a verified linked bundle into a working copy in this conversation's project.
+#[tauri::command]
+async fn project_workspace_copy_linked(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    expected_workspace: String,
+) -> Result<String, String> {
+    let engine = state.engine.clone();
+    ui_request::blocking(move || {
+        project_workspace::copy_linked_to_project(
+            &engine.data, &id, &path, std::path::Path::new(&expected_workspace),
+            || project_workspace::saved_effective_workspace(&engine.store, &engine.config, &id),
+        )
+    }).await
+}
+
 /// Saves an editable workspace file after a revision check under the Consilium edit lease.
 #[tauri::command]
 async fn project_workspace_save(
@@ -4255,6 +4272,7 @@ pub fn run() {
             full_screen::full_screen,
             project_workspace_save,
             project_workspace_share,
+            project_workspace_copy_linked,
             project_workspace_module_guard,
             project_workspace_module_source,
             project_workspace_release_module,
