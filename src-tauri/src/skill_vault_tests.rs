@@ -60,6 +60,26 @@ fn an_intervening_edit_invalidates_the_card_and_the_review() {
 }
 
 #[test]
+fn restore_rechecks_the_previous_digest_after_a_skill_is_recreated() {
+    let data = temp("vault-recreated-restore");
+    let data = &data.0;
+    crate::features::set(data, SWITCH, true).unwrap();
+    let id = "run-tests";
+    save(data, draft(id, "Original."), "written").unwrap();
+    let reviewed = save(data, draft(id, "Active."), "written").unwrap();
+    let old_digest = &reviewed.previous().unwrap().sha256;
+    let current = text_of(data, &reviewed).unwrap();
+    remove(data, id).unwrap();
+    save(data, draft(id, "Replacement."), "written").unwrap();
+    let recreated = save(data, draft(id, "Active."), "written").unwrap();
+    assert_eq!(recreated.version, reviewed.version);
+    assert!(revise(data, id, "2", &current, Revision::Restore(1, old_digest)).is_err());
+    assert_eq!(list(data), vec![recreated.clone()]);
+    revise(data, id, "2", &current, Revision::Restore(1, &recreated.previous().unwrap().sha256)).unwrap();
+    assert_eq!(text_of(data, &list(data)[0]).unwrap(), "Replacement.\n");
+}
+
+#[test]
 fn a_failed_manifest_commit_preserves_every_saved_version() {
     let data = temp("vault-failed-commit");
     let data = &data.0;

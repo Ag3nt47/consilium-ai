@@ -46,6 +46,8 @@ struct Row {
     before: String,
     after: String,
     previous: u32,
+    #[serde(skip)]
+    restore_digests: Option<(String, String)>,
     wait_version: String,
     wait_until: u64,
     replaced: bool,
@@ -56,6 +58,12 @@ fn hash(s: &str) -> String {
     crate::watchdog::hex_encode(&Sha256::digest(s.as_bytes()))
 }
 fn review_key(row: &Row, identity: &str) -> String {
+    // A review button and a restore button may share this token. Preserve
+    // existing keys for items without a restore, including parked installers.
+    let identity = match &row.restore_digests {
+        Some(pair) => serde_json::json!([identity, pair]),
+        None => serde_json::json!(identity),
+    };
     hash(
         &serde_json::json!([
             row.id,
@@ -79,6 +87,14 @@ fn now() -> u64 {
 }
 
 impl Row {
+    fn can_restore(&self, fresh: &Row, previous: u32) -> bool {
+        previous != 0
+            && self.previous == previous
+            && fresh.previous == previous
+            && self.restore_digests.is_some()
+            && self.restore_digests == fresh.restore_digests
+    }
+
     fn note(&mut self, state: &str, message: impl Into<String>) {
         self.state = state.into();
         self.message = message.into();
@@ -719,9 +735,7 @@ pub async fn github_updates_decide(
             .await?;
             *shown = entry.row;
         }
-        "restore"
-            if previous != 0 && shown.previous == previous && entry.row.previous == previous =>
-        {
+        "restore" if shown.can_restore(&entry.row, previous) => {
             let Local::Content(item) = &entry.local else {
                 return Err(STALE.into());
             };
@@ -743,6 +757,7 @@ pub async fn github_updates_decide(
             .ok_or(STALE)?;
         shown.installed = fresh.row.installed;
         shown.previous = fresh.row.previous;
+        shown.restore_digests = fresh.row.restore_digests;
         shown.reset_review();
     }
     Ok(remember(view))

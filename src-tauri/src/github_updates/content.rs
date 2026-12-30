@@ -12,7 +12,7 @@ pub(super) struct Item {
     pub version: String,
     pub identity: String,
     pub text: Option<String>,
-    pub previous: Option<u32>,
+    pub previous: Option<(u32, String)>,
 }
 
 pub(super) fn installed(data: &Path) -> Result<Vec<Item>, String> {
@@ -39,7 +39,7 @@ pub(super) fn installed(data: &Path) -> Result<Vec<Item>, String> {
             };
             items.push(Item {
                 kind: "skill".into(),
-                previous: skill.previous(),
+                previous: skill.previous().map(|v| (v.version, v.sha256.clone())),
                 id: skill.id,
                 name: skill.title,
                 version: skill.version.to_string(),
@@ -92,7 +92,12 @@ pub(super) fn apply_skill(data: &Path, item: &Item, text: &str) -> Result<(), St
 }
 
 pub(super) fn restore(data: &Path, item: &Item, version: u32) -> Result<(), String> {
-    revise(data, item, skill_vault::Revision::Restore(version))
+    let (_, digest) = item
+        .previous
+        .as_ref()
+        .filter(|(number, _)| *number == version)
+        .ok_or(super::STALE)?;
+    revise(data, item, skill_vault::Revision::Restore(version, digest))
 }
 
 #[cfg(test)]
@@ -142,7 +147,10 @@ mod tests {
         apply_skill(data, &first, &next).unwrap();
         assert!(apply_skill(data, &first, "Stale edit.\n").is_err());
         let second = current(data);
-        assert_eq!(second.previous, Some(1));
+        assert_eq!(
+            second.previous,
+            Some((1, skill_vault::sha256("Run locally.\n")))
+        );
         assert_eq!(second.text.as_ref(), Some(&next));
         assert_eq!(second.name, first.name);
         assert!(restore(data, &second, 2).is_err());
@@ -162,6 +170,40 @@ mod tests {
     }
 
     #[test]
+    fn restore_requires_both_reviewed_texts_even_when_version_numbers_match() {
+        use super::super::{inventory::Link, review_key, Entry, Local, Row};
+        let data = temp("github-restore-token");
+        let data = &data.0;
+        seed(data);
+        features::set(data, skill_vault::SWITCH, true).unwrap();
+        apply_skill(data, &current(data), "Current.\n").unwrap();
+        let item = current(data);
+        let row = |item: Item| {
+            Entry::new(
+                Row {
+                    id: item.id.clone(),
+                    installed: item.version.clone(),
+                    ..Default::default()
+                },
+                Local::Content(item),
+                Some(Link::default()),
+            )
+            .row
+        };
+        let shown = row(item.clone());
+        assert!(shown.can_restore(&row(item.clone()), 1));
+        let mut active = item.clone();
+        active.text = Some("Other active text.\n".into());
+        let mut saved = item;
+        saved.previous = Some((1, skill_vault::sha256("Other saved text.\n")));
+        for fresh in [row(active), row(saved)] {
+            assert!(!shown.can_restore(&fresh, 1));
+            assert_ne!(shown.token, fresh.token);
+            assert_ne!(review_key(&shown, "skill"), review_key(&fresh, "skill"));
+        }
+    }
+
+    #[test]
     fn history_keeps_the_actual_previous_text_even_after_a_restore_and_pruning() {
         let data = temp("github-skill-history");
         let data = &data.0;
@@ -176,7 +218,10 @@ mod tests {
         apply_skill(data, &current(data), "New revision.\n").unwrap();
         let latest = current(data);
         assert_eq!(latest.version, "11");
-        assert_eq!(latest.previous, Some(1));
+        assert_eq!(
+            latest.previous,
+            Some((1, skill_vault::sha256("Run locally.\n")))
+        );
         let path = data.join("skill-vault/texts/run-tests.1.md");
         std::fs::write(&path, "Edited elsewhere.").unwrap();
         assert!(restore(data, &latest, 1).is_err());

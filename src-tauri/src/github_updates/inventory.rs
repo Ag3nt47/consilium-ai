@@ -169,7 +169,13 @@ impl Entry {
             row.path.clone_from(&link.path);
             row.state = "pending".into();
             row.message = "Ready to check.".into();
-            if row.previous > 0 {
+            let restore = match &local {
+                Local::Content(item) => item.previous.as_ref().zip(item.text.as_deref()),
+                _ => None,
+            };
+            if let Some(((version, digest), current)) = restore {
+                row.previous = *version;
+                row.restore_digests = Some((hash(current), digest.clone()));
                 row.token = review_key(&row, "restore");
             }
         } else if !matches!(local, Local::Snapshot) {
@@ -279,7 +285,6 @@ pub(super) fn scan(data: &Path, settings: &Settings) -> Result<Vec<Entry>, Strin
             name: item.name.clone(),
             kind: item.kind.clone(),
             installed: item.version.clone(),
-            previous: item.previous.unwrap_or(0),
             ..Default::default()
         };
         entries.push(Entry::new(row, Local::Content(item), link));

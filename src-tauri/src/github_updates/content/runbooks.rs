@@ -117,7 +117,7 @@ pub(super) fn installed(data: &Path) -> Vec<Item> {
                 kind: "skill".into(),
                 id,
                 name: path.file_name()?.to_str()?.into(),
-                previous: previous(&entries, &version).map(|b| b.version),
+                previous: previous(&entries, &version).map(|b| (b.version, b.sha256.clone())),
                 version,
                 identity: String::new(),
                 text: Some(text),
@@ -142,7 +142,7 @@ pub(super) fn revise(
     let prior = previous(&entries, &item.version);
     if sha256(current) != item.version
         || read(&path)? != current
-        || prior.map(|b| b.version) != item.previous
+        || prior.map(|b| b.version) != item.previous.as_ref().map(|(version, _)| *version)
     {
         return Err("The runbook changed since review. Check again.".into());
     }
@@ -174,9 +174,9 @@ pub(super) fn revise(
             )?;
             next
         }
-        Revision::Restore(version) => {
+        Revision::Restore(version, digest) => {
             let original = prior
-                .filter(|b| b.version == version)
+                .filter(|b| b.version == version && b.sha256 == digest)
                 .ok_or("That runbook version cannot be restored.")?;
             skill_text(&original.text)?;
             &original.text
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), next);
         assert!(apply_skill(data, &item, next).is_err());
         let updated = installed(data).unwrap().pop().unwrap();
-        assert_eq!(updated.previous, Some(1));
+        assert_eq!(updated.previous, Some((1, sha256(original))));
         assert_ne!(item.version, updated.version);
         assert!(restore(data, &updated, 2).is_err());
         fs::write(&path, "Local notes.").unwrap();
@@ -264,6 +264,25 @@ mod tests {
         fs::write(&path, next).unwrap();
         restore(data, &updated, 1).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn restore_rejects_a_different_backup_with_the_same_number() {
+        let data = temp("runbook-restore-changed");
+        let data = &data.0;
+        let dir = library(data);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("notes.md");
+        fs::write(&path, "Original.").unwrap();
+        let first = installed(data).unwrap().pop().unwrap();
+        apply_skill(data, &first, "Current.\n").unwrap();
+        let reviewed = installed(data).unwrap().pop().unwrap();
+        let (file, mut entries) = history(data, &reviewed.id).unwrap();
+        entries[0].text = "Changed.".into();
+        entries[0].sha256 = sha256("Changed.");
+        fs::write(file, serde_json::to_vec(&entries).unwrap()).unwrap();
+        assert!(restore(data, &reviewed, 1).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "Current.\n");
     }
 
     #[test]

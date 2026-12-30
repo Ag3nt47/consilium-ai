@@ -101,9 +101,9 @@ pub(crate) fn list(data: &Path) -> Vec<Skill> {
 }
 
 impl Skill {
-    pub(crate) fn previous(&self) -> Option<u32> {
+    pub(crate) fn previous(&self) -> Option<&Version> {
         let previous = self.versions.iter().find(|kept| kept.version == self.version)?.previous?;
-        self.versions.iter().any(|kept| kept.version == previous).then_some(previous)
+        self.versions.iter().find(|kept| kept.version == previous)
     }
 
     fn sha(&self) -> &str {
@@ -283,7 +283,7 @@ fn select_version(data: &Path, skill: &mut Skill, version: u32) -> Result<(), St
 
 pub(crate) enum Revision<'a> {
     Approved(&'a str),
-    Restore(u32),
+    Restore(u32, &'a str),
 }
 
 /// Compare under the same lock used by edits, retirement, removal and the vault's version picker.
@@ -305,8 +305,12 @@ pub(crate) fn revise(data: &Path, id: &str, version: &str, text: &str, revision:
                 }
                 keep_text(data, skill, next)
             }
-            Revision::Restore(previous) if skill.previous() == Some(previous) => select_version(data, skill, previous),
-            Revision::Restore(_) => Err("That was not the previous version of this skill.".into()),
+            Revision::Restore(previous, digest) => {
+                if !skill.previous().is_some_and(|kept| kept.version == previous && kept.sha256 == digest) {
+                    return Err("The previous skill version changed. Check again.".into());
+                }
+                select_version(data, skill, previous)
+            }
         }
     })
 }
