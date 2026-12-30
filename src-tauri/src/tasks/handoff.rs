@@ -227,6 +227,17 @@ fn packets(text: &str) -> Vec<Packet<'_>> {
     found
 }
 
+/// Task number, binding and fields of a checkpoint.
+pub(crate) type Readable = (u32, String, Vec<(&'static str, String)>);
+
+/// Every checkpoint in `text` that a receiver could read.
+pub(crate) fn readable(text: &str) -> Vec<Readable> {
+    packets(text).into_iter().map(|packet| {
+        let fields = FIELDS.iter().zip(packet.values).filter_map(|(name, value)| Some((*name, value?.to_owned()))).collect();
+        (packet.id, packet.binding.to_owned(), fields)
+    }).collect()
+}
+
 fn recent(events: &[Event]) -> impl Iterator<Item = &Event> {
     events.iter().rev().take(MAX_EVENTS).filter(|e| {
         e.kind == "message"

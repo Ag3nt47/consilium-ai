@@ -820,10 +820,12 @@ pub(crate) async fn stage_build_from_url(data: &Path, build: &crate::build_id::B
         Ok(want) => {
             crate::update_source::verify(data, &repository).await?;
             crate::update_source::ensure_current(data, &repository)?;
+            crate::release_times::note(data, version, crate::release_times::Step::Began);
             track_download(download_state(), version, stage_from_url_inner(data, &repository, build, url, &want)).await
         }
         Err(error) => Err(error),
     };
+    crate::release_times::note(data, version, if result.is_ok() { crate::release_times::Step::Staged } else { crate::release_times::Step::Failed });
     record_download_result(data, version, &result);
     result
 }
@@ -860,6 +862,7 @@ async fn stage_from_url_inner(data: &Path, repository: &str, build: &crate::buil
         return Err(format!("download returned HTTP {}", resp.status()));
     }
     let bytes = crate::web_answer::bytes(resp, MAX_INSTALLER).await.map_err(|why| format!("read failed: {why}"))?;
+    crate::release_times::note(data, &build.version, crate::release_times::Step::Loaded(bytes.len() as u64));
     let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if got != want {
         return Err("the downloaded update didn't match GitHub's checksum, so it was thrown away".into());

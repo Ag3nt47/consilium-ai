@@ -15,18 +15,33 @@ fn short(job: &str) -> String {
     job.chars().filter(char::is_ascii_alphanumeric).take(8).collect()
 }
 
-/// A repair (see `repair_loop`) works in the same kind of copy, under a name of its own.
-fn repair(job: &str) -> Option<String> {
-    job.strip_prefix("repair-").map(|id| format!("repair-{}", short(id)))
+/// What the work is for and its short name. A night-shift job has a bare id; a trial of another
+/// feature has the feature's word before it, as in `evolve:<id>`, and a repair (see `repair_loop`)
+/// has an id that begins with `repair-`.
+fn named(job: &str) -> (&str, String) {
+    match job.split_once(':').or_else(|| job.strip_prefix("repair-").map(|id| ("repair", id))) {
+        Some((kind, id)) => (kind, short(id)),
+        None => (FOLDER, short(job)),
+    }
 }
 
 pub fn branch(job: &str) -> String {
-    format!("consilium/{}", repair(job).unwrap_or_else(|| format!("night-{}", short(job))))
+    let (kind, name) = named(job);
+    format!("consilium/{kind}-{name}")
 }
 
-fn root(data: &Path, job: &str) -> PathBuf {
-    data.join(FOLDER).join(repair(job).unwrap_or_else(|| short(job)))
+pub(crate) fn root(data: &Path, job: &str) -> PathBuf {
+    let (kind, name) = named(job);
+    data.join(FOLDER).join(if kind == FOLDER { name } else { format!("{kind}-{name}") })
 }
+
+/// Whether a branch holds work of one of these jobs, and not an AI's own.
+pub fn is_job_branch(branch: &str) -> bool {
+    branch.strip_prefix("consilium/").is_some_and(|name| [FOLDER, "evolve", "update", "repair"].iter().any(|kind| name.strip_prefix(kind).is_some_and(|rest| rest.starts_with('-'))))
+}
+
+/// Where all copies are.
+pub fn folder(data: &Path) -> PathBuf { data.join(FOLDER) }
 
 /// The one repository of a project folder.
 pub fn repo_of(project: &Path) -> Result<PathBuf, String> {
@@ -149,7 +164,8 @@ pub fn deliver(project: &Path, copy: &Path, job: &str, commit: &str) -> Result<(
 /// Merges a delivered branch into what the person has checked out. With `only_onto`, only while
 /// that is still the commit the work was checked on. A conflict is backed out.
 pub fn merge(project: &Path, job: &str, title: &str, only_onto: Option<&str>) -> Result<(), String> {
-    merge_as(project, job, &format!("Night shift: {title}"), only_onto)
+    let message = if named(job).0 == FOLDER { format!("Night shift: {title}") } else { title.to_owned() };
+    merge_as(project, job, &message, only_onto)
 }
 
 /// `merge` with the whole message of the merge.
@@ -190,7 +206,7 @@ pub fn remove(data: &Path, project: &Path, job: &str, branch_too: bool) -> Resul
     Ok(())
 }
 
-fn remove_folder(root: &Path) -> Result<(), String> {
+pub(crate) fn remove_folder(root: &Path) -> Result<(), String> {
     if !root.exists() {
         return Ok(());
     }

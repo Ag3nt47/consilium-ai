@@ -1,0 +1,62 @@
+// Where the time of a release and an update goes, worked out from GitHub's records and the notes
+// the updater keeps. The rare shapes are the point: a skipped step, a second attempt, no cache.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { byPlatform, duration, findings, middle, releaseRun, updateRow } from "../src/features/release-times/timing.mjs";
+
+const time = (minute) => new Date(Date.parse("2026-01-10T08:00:00Z") + minute * 60_000).toISOString().replace(".000Z", "Z");
+const build = (platform, runner, began, ended, { save = 1, asked = began, bundle = ended - began - 3 } = {}) => ({
+  name: `build (${platform})`, result: "success", runner, asked: time(asked), began: time(began), ended: time(ended), steps: [
+    // Skipped, and before the real one, as the workflow has it.
+    { name: "Build preview bundles", began: time(began), ended: time(began) },
+    { name: "Run tauri-apps/tauri-action@v0", began: time(began + 2), ended: time(began + 2 + bundle) },
+    { name: "Post Run Swatinem/rust-cache@v2", began: time(ended), ended: new Date(Date.parse(time(ended)) + save * 1000).toISOString() },
+  ],
+});
+const plain = (name, began, ended) => ({ name, result: "success", runner: "ubuntu-latest", asked: time(began), began: time(began), ended: time(ended), steps: [] });
+const run = (id, mac, more = {}) => ({
+  id, sha: `s${id}`, attempt: 1, created: time(0), ended: time(mac + 12), ...more,
+  jobs: [plain("prepare", 9, 10), build("macos-26-intel", more.runner ?? "macos-26-intel", 11, 11 + mac, { save: more.save ?? 1 }), build("windows-latest", "windows-latest", 11, 24), build("ubuntu-22.04", "ubuntu-22.04", 12, 20, { asked: 11 }), plain("publish", 11 + mac, 12 + mac)],
+});
+
+test("a release says how long it waited, what was built last, and how long the others stood ready", () => {
+  const found = releaseRun(run(1, 50), [{ version: "1.0.1", published: time(62), sha: "s1" }]);
+  assert.deepEqual([found.version, found.waited, found.build, found.total, found.slowest, found.heldUp], ["1.0.1", 540, 51 * 60, 62 * 60, "macOS", 37 * 60]);
+  const linux = found.builds.find((job) => job.platform === "Linux");
+  assert.deepEqual([linux.queue, linux.took, linux.bundle, linux.cache], [60, 480, 300, "reused"], "a skipped step of 0 s does not hide the real one");
+});
+
+test("a second attempt claims no time it cannot know", () => {
+  const found = releaseRun(run(2, 30, { attempt: 2, runner: "macos-26" }));
+  assert.deepEqual([found.waited, found.build, found.total, found.heldUp], [null, null, null, null]);
+  assert.equal(found.builds.length, 3, "its builds still count as builds");
+  const carried = { ...run(3, 30), jobs: [build("windows-latest", "windows-latest", 5, 20, { asked: 90 })] };
+  assert.equal(releaseRun(carried).builds[0].queue, null, "a job that began before it was asked for");
+});
+
+test("the same platform is compared by machine and by whether the cache was reused", () => {
+  const runs = [releaseRun(run(1, 50)), releaseRun(run(2, 75, { save: 90 })), releaseRun(run(3, 30, { attempt: 2, runner: "macos-26", save: 90 }))];
+  const intel = byPlatform(runs).find((row) => row.runner === "macos-26-intel");
+  assert.deepEqual([intel.count, intel.reused, intel.reusedCount, intel.rebuilt, intel.rebuiltCount], [2, 47 * 60, 1, 72 * 60, 1]);
+  const said = findings(runs).join("\n");
+  assert.match(said, /macOS was built last in each of 2 whole runs/);
+  assert.match(said, /macos-26-intel: 47 min with the build cache reused \(1\), 1 h 12 min when it had to be rebuilt \(1\)/);
+  assert.match(said, /macOS took 27 min on macos-26 \(1\) and 1 h 12 min on macos-26-intel \(2\)/);
+  assert.deepEqual(findings([]), [], "nothing measured, nothing said");
+});
+
+test("an update counts from its release, and what was not noted is not known", () => {
+  const minute = (at) => Date.parse(time(at));
+  const whole = { version: "1.0.1", from: "1.0.0", os: "linux", began: minute(70), loaded: minute(71), staged: minute(71.5), installing: minute(90), running: minute(91), bytes: 5, failed: false };
+  const releases = [{ version: "1.0.1", published: time(62), sha: "s1" }];
+  assert.deepEqual(Object.values(updateRow(whole, releases)).slice(6), [480, 60, 30, 18.5 * 60, 60, 29 * 60]);
+  assert.deepEqual([updateRow(whole).noticed, updateRow(whole).total], [null, 21 * 60]);
+  const cut = updateRow({ ...whole, staged: null, installing: null, running: null, failed: true }, releases);
+  assert.deepEqual([cut.load, cut.stage, cut.waited, cut.restart, cut.total, cut.failed], [60, null, null, null, null, true]);
+  assert.equal(updateRow({ ...whole, began: minute(60) }, releases).noticed, null, "loaded from the draft before it was published");
+});
+
+test("times are said the way people say them", () => {
+  assert.deepEqual([duration(null), duration(0), duration(59), duration(60), duration(3_599), duration(3_720)], ["Not known", "0 s", "59 s", "1 min", "1 h 0 min", "1 h 2 min"]);
+  assert.deepEqual([middle([]), middle([null, 5]), middle([9, 1, 5])], [null, 5, 5]);
+});

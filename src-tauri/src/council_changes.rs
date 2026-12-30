@@ -140,7 +140,7 @@ fn branches(repo: &Path) -> Vec<(String, u64, String)> {
 
 /// The AI a branch belongs to, and its own copy of the project while there is one.
 fn copy_of(data: &Path, workspace: &Path, repo: &Path, branch: &str) -> (Option<String>, Option<PathBuf>) {
-    let Some(agent) = branch.strip_prefix("consilium/").filter(|name| !name.starts_with("night-") && !name.contains('/')) else { return (None, None) };
+    let Some(agent) = branch.strip_prefix("consilium/").filter(|name| !crate::night_copy::is_job_branch(branch) && !name.contains('/')) else { return (None, None) };
     let name = repo.file_name().unwrap_or_default();
     let copy = crate::worktree::agent_root(data, workspace, agent).join(name);
     (Some(agent.to_owned()), copy.join(".git").exists().then_some(copy))

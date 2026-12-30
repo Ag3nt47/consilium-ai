@@ -113,6 +113,16 @@ fn all(data: &Path) -> Vec<Repair> {
     crate::saved::read_to_show(&data.join(FILE))
 }
 
+/// The repairs that are written down, for `stale_files`. An unreadable list is an error.
+pub fn owners(data: &Path) -> Result<Vec<crate::stale_files::Owner>, String> {
+    let path = data.join(FILE);
+    let all = crate::saved::read_json::<Vec<Repair>>(&path).map_err(|fault| fault.of(&path))?.unwrap_or_default();
+    Ok(all.into_iter().map(|one| crate::stale_files::Owner {
+        merged: one.state == State::Merged || one.state == State::Ready && night_copy::merged(Path::new(&one.project), &one.id),
+        job: one.id, title: one.fault, project: one.project.into(),
+    }).collect())
+}
+
 /// Whether a file is a test, by the names that test runners look for.
 pub fn is_test(path: &str) -> bool {
     let path = path.to_ascii_lowercase();

@@ -74,6 +74,10 @@ pub const ASKERS: &[Asker] = &[
     // lane: security-compliance
     Asker { feature: crate::repair_loop::SWITCH, words: crate::repair_loop::words, approved: crate::repair_loop::approved, denied: |_, _, _| {} },
     // lane: self-improvement
+    Asker { feature: crate::handoff_check::SWITCH, words: crate::handoff_check::words, approved: crate::handoff_check::approved, denied: |_, _, _| {} },
+    Asker { feature: crate::stale_files::SWITCH, words: crate::stale_files::words, approved: crate::stale_files::approved, denied: |_, _, _| {} },
+    Asker { feature: crate::evolve::SWITCH, words: crate::evolve::words, approved: crate::evolve::approved, denied: |_, _, _| {} },
+    Asker { feature: crate::update_proposal::SWITCH, words: crate::update_proposal::words, approved: crate::update_proposal::approved, denied: |_, _, _| {} },
     #[cfg(test)]
     crate::test_support::ASKER,
 ];

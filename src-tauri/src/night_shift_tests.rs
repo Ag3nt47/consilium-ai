@@ -639,3 +639,158 @@ async fn a_ranked_model_that_is_off_is_switched_on_for_the_night() {
     assert_eq!((job.state, job.by.as_deref()), (State::Ready, Some("nightasleep")), "{job:#?}");
     assert!(!crate::localpower::is_powered_off("nightasleep"));
 }
+
+/// The whole way: the cloud allowances end in the middle, the app is started again while nobody can
+/// work, the model on this computer goes on from the checkpoint, and the cloud AI that is back
+/// reviews it. A model the person stopped is not woken for any of it.
+#[tokio::test]
+async fn the_checkpoint_carries_a_job_over_an_empty_allowance_a_restart_and_the_way_back() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let heard = told.clone();
+    let script = move |who: &str, events: &[Event], folder: &Path| {
+        if asked_to_review(events) { return if who == "claude" { "REVIEW: pass".into() } else { "PASS".to_owned() }; }
+        match who {
+            "claude" if !folder.join("half.txt").exists() => {
+                std::fs::write(folder.join("half.txt"), "half\n").unwrap();
+                git(folder, &["add", "half.txt"]).unwrap();
+                git(folder, &["commit", "--quiet", "-m", "The first half"]).unwrap();
+                std::fs::write(folder.join("notes.txt"), "next: the page\n").unwrap();
+                "Half of it is there.".into()
+            }
+            "nightcarrier" => {
+                let Some(asked) = events.iter().rev().find(|event| event.text.starts_with(GOES_ON)) else { return "PASS".into() };
+                heard.lock().unwrap().push(asked.text.clone());
+                std::fs::write(folder.join("page.html"), "whole\n").unwrap();
+                DONE.into()
+            }
+            _ => LIMIT.into(),
+        }
+    };
+    let bench = bench_with_local("nightcarrier", script.clone());
+    crate::localpower::test_power("nightcarrier", false);
+    // Switched off by the person in this conversation: no wake may undo that.
+    let id = bench.add("Make a page");
+    bench.begin();
+    bench.engine.night_step(now_ms()).unwrap();
+    let conversation = bench.jobs()[0].conversation.clone().unwrap();
+    crate::switched::set(bench.engine.store.dir(), &conversation, "nightcarrier", false).unwrap();
+    let ran_out = |engine: &Engine| ["claude", "gpt"].iter().all(|id| engine.bench.until(id, now_ms()).is_some()) && !engine.busy(&conversation);
+    let started = std::time::Instant::now();
+    while !ran_out(&bench.engine) {
+        assert!(started.elapsed() < PATIENCE);
+        bench.engine.auto_continue(&conversation);
+        bench.engine.night_step(now_ms() + if bench.engine.busy(&conversation) { 0 } else { QUIET }).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    for look in 0..5 { bench.engine.night_step(now_ms() + look * QUIET).unwrap(); }
+    assert!(crate::localpower::is_powered_off("nightcarrier"), "what the person switched off stays off");
+    assert!(told.lock().unwrap().is_empty());
+
+    // The app starts again. The person switches the model on.
+    let Bench { data, project, engine, home } = bench;
+    drop(engine);
+    let bench = Bench { engine: open(&data, Arc::new(script)), data, project, home };
+    for id in ["claude", "gpt"] { bench.engine.bench.bench(id, now_ms() + 60 * MINUTE, true); }
+    crate::switched::set(bench.engine.store.dir(), &conversation, "nightcarrier", true).unwrap();
+    crate::localpower::test_power("nightcarrier", true);
+    let started = std::time::Instant::now();
+    while bench.jobs()[0].state != State::Reviewing && bench.jobs()[0].state != State::Ready {
+        assert!(started.elapsed() < PATIENCE, "{:#?}", bench.jobs());
+        bench.engine.auto_continue(&conversation);
+        let busy = bench.engine.busy(&conversation) || mission::is_checking(&conversation);
+        bench.engine.night_step(now_ms() + if busy { 0 } else { QUIET }).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let told = told.lock().unwrap().clone();
+    let first = told.first().expect("the model was asked to go on");
+    for part in ["WHERE IT STANDS", "The page exists", "The first half", "notes.txt", "Next: "] { assert!(first.contains(part), "{part} is not in {first}"); }
+    let job = bench.jobs().remove(0);
+    assert_eq!((job.id.as_str(), job.tries, job.by.as_deref()), (id.as_str(), 0, Some("nightcarrier")), "the same job, still its first try");
+    assert!(job.names.contains(&"half.txt".to_owned()) && job.names.contains(&"page.html".into()), "what the cloud AI had done is kept");
+
+    // The allowance is back, and the work made meanwhile goes through the usual end.
+    bench.engine.bench.clear("claude");
+    bench.to_the_end().await;
+    let job = bench.jobs().remove(0);
+    assert_eq!(job.state, State::Ready, "{job:#?}");
+}
+
+/// Two linked computers began the same entry before either could see the other's conversation.
+#[tokio::test]
+async fn of_two_computers_on_one_entry_the_later_one_leaves_it() {
+    let bench = bench(|_, _, _| "PASS".into());
+    let start = |title: &str| {
+        let mut job = new_job(&bench.project.0.to_string_lossy(), title, "", vec![], Source::List);
+        job.list_file = Some("TODO.md".into());
+        edit(&bench.data.0, |all| { all.jobs.push(job.clone()); Ok(()) }).unwrap();
+        let all = load(&bench.data.0).unwrap();
+        bench.engine.night_start(&all, job.clone(), now_ms()).unwrap();
+        bench.jobs().into_iter().find(|known| known.id == job.id).unwrap()
+    };
+    bench.begin();
+    let (mine, other) = (start("Say hello"), start("Say goodbye"));
+    let title = |job: &Job| bench.engine.store.meta(job.conversation.as_deref().unwrap()).unwrap();
+    let (first, second) = (title(&mine), title(&other));
+    bench.engine.store.create_mirror(&format!("Den: {}", first.title), first.created - 5_000).unwrap();
+    // The other computer began this one after us, so it is the one that leaves.
+    bench.engine.store.create_mirror(&second.title, second.created + 5_000).unwrap();
+    let taken = |job: &Job| bench.engine.night_taken_elsewhere(job, job.conversation.as_deref().unwrap());
+    assert!(taken(&mine) && !taken(&other));
+    bench.engine.night_leave_to_other(&mine).unwrap();
+    let left = bench.jobs().into_iter().find(|job| job.id == mine.id).unwrap();
+    assert_eq!((left.state, left.copy.as_deref()), (State::SetAside, None));
+    assert!(left.why.unwrap().contains("linked computer") && !Path::new(mine.copy.as_deref().unwrap()).exists());
+    // A copy that arrives after a night without a connection does not cost the work done meanwhile.
+    std::fs::write(Path::new(other.copy.as_deref().unwrap()).join("page.html"), "made here\n").unwrap();
+    bench.engine.night_leave_to_other(&other).unwrap();
+    let kept = bench.jobs().into_iter().find(|job| job.id == other.id).unwrap();
+    assert!(kept.state == State::SetAside && kept.why.unwrap().contains("kept in its copy"));
+    assert!(Path::new(&kept.copy.unwrap()).join("page.html").exists());
+    // What the person asked for here is theirs, whoever else does the same.
+    assert!(!taken(&Job { source: Source::You, ..mine }));
+}
+
+/// It begins with nobody there, spends only what is left of the day, and once the person writes it
+/// finishes the job it is on and begins no other.
+#[tokio::test]
+async fn a_shift_that_began_by_itself_gives_way_to_the_person() {
+    let bench = bench(good);
+    let write = |text: &str| bench.engine.store.append(&bench.home, "human", "message", vec![], text).unwrap();
+    crate::features::set(&bench.data.0, crate::idle_maintenance::SWITCH, true).unwrap();
+    let (first, second) = (bench.add("Make a page"), bench.add("Make another"));
+    write("Hello");
+    // Other tests of this process run commands too, and it waits for those.
+    let look = async |at: u64| loop {
+        let said = crate::idle_maintenance::look(&bench.engine, at).unwrap();
+        if said != "A command is running." { break said; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(look(now_ms()).await, "You wrote a moment ago. It waits 20 more minutes.");
+    std::fs::write(bench.data.0.join("idle-maintenance.json"), format!(r#"[{{"at":{},"tokens":500}}]"#, now_ms())).unwrap();
+    // Later, as far as this look can tell; the shift counts from then.
+    let later = now_ms() + 21 * MINUTE;
+    assert!(look(later).await.contains("It began with “Make a page”"));
+    assert_eq!(bench.shift().budget, Some(Settings::default().tokens - 500), "what the day has cost already is taken off");
+    edit(&bench.data.0, |all| { all.shift.as_mut().unwrap().started = now_ms(); Ok(()) }).unwrap();
+    std::fs::write(bench.data.0.join("idle-maintenance.json"), format!(r#"[{{"at":{},"tokens":0}}]"#, bench.shift().started)).unwrap();
+    bench.until("the first job is begun", |bench| bench.jobs()[0].conversation.is_some()).await;
+    crate::idle_maintenance::look(&bench.engine, now_ms()).unwrap();
+    assert_eq!(bench.shift().closing, None, "the job's own first message is not the person's");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    write("I am back");
+    crate::idle_maintenance::look(&bench.engine, now_ms()).unwrap();
+    assert!(bench.shift().closing.is_some());
+    bench.to_the_end().await;
+    let state = |id: &str| bench.jobs().into_iter().find(|job| job.id == id).unwrap().state;
+    assert_eq!((state(&first), state(&second)), (State::Ready, State::Waiting));
+    assert_eq!(bench.shift().why.as_deref(), Some("It gave way to your work."));
+}
+
+#[tokio::test]
+async fn a_shift_with_less_than_a_night_to_spend_stops_there() {
+    let bench = bench(good);
+    bench.add("Make a page");
+    bench.engine.night_begin_idle(0, now_ms()).unwrap();
+    bench.engine.night_step(now_ms()).unwrap();
+    assert!(bench.shift().why.unwrap().contains("used the tokens") && bench.jobs()[0].conversation.is_none());
+}

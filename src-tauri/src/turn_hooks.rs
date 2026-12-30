@@ -76,6 +76,7 @@ pub const HOOKS: &[Hook] = &[
     // lane: security-compliance
     Hook { switch: Some(crate::repair_loop::SWITCH), run: crate::repair_loop::after_answer },
     // lane: self-improvement
+    Hook { switch: Some(crate::repair_feedback::SWITCH), run: crate::repair_feedback::after_answer },
     #[cfg(test)]
     crate::test_support::HOOK,
 ];

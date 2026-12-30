@@ -264,6 +264,19 @@ mod one_answer;
 mod project_rules;
 mod review_readers;
 // lane: self-improvement
+mod candidate;
+mod evolve;
+mod file_claims;
+mod idle_maintenance;
+mod night_checkpoint;
+mod release_times;
+mod syntax_programs;
+mod project_ignore;
+mod handoff_check;
+mod stale_files;
+mod repair_feedback;
+mod step_times;
+mod update_proposal;
 
 use config::Access;
 use engine::{Engine, TurnState};
@@ -1746,6 +1759,7 @@ fn install_staged(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), String> {
     }
     // Start the installer first: if it can't run, nobody is told to stop for an update that won't come.
     let build = update::staged_build(&data);
+    release_times::note(&data, &staged.version, release_times::Step::Installing);
     update::start_install(&data)?;
     exit.commit();
     // The linked computers update too (queued durably, so it goes out after the restart at worst).
@@ -1993,6 +2007,7 @@ fn ui_loaded() -> Option<String> {
         if let Err(error) = startup_receipt::confirm(data) {
             eprintln!("Update startup confirmation: {error}");
         }
+        release_times::note(data, env!("CARGO_PKG_VERSION"), release_times::Step::Running);
     }
     let live = LIVE.get()?;
     live.confirm();
@@ -4566,6 +4581,30 @@ pub fn run() {
             review_readers::review_readers_begin,
             review_readers::review_readers_stop,
             // lane: self-improvement
+            file_claims::file_claims_view,
+            idle_maintenance::idle_maintenance_view,
+            step_times::step_times_view,
+            step_times::step_times_clear,
+            release_times::release_times_view,
+            release_times::release_times_github,
+            handoff_check::handoff_check_view,
+            handoff_check::handoff_check_ask,
+            handoff_check::handoff_check_stop,
+            stale_files::stale_files_look,
+            stale_files::stale_files_ask,
+            evolve::evolve_view,
+            evolve::evolve_files,
+            evolve::evolve_ask,
+            evolve::evolve_stop,
+            evolve::evolve_patch,
+            evolve::evolve_merge,
+            evolve::evolve_remove,
+            update_proposal::update_proposal_view,
+            update_proposal::update_proposal_ask,
+            update_proposal::update_proposal_stop,
+            update_proposal::update_proposal_patch,
+            update_proposal::update_proposal_merge,
+            update_proposal::update_proposal_remove,
             ollama_down_diagnose
         ])
         .build(context)

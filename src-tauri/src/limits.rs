@@ -404,6 +404,7 @@ mod tests {
         assert_eq!(crate::one_answer::ready(engine, &conv), ["claude", "gpt"]);
         crate::features::set(&engine.data, SWITCH, true).unwrap();
         assert_eq!(crate::one_answer::ready(engine, &conv), ["gpt"], "work that Consilium leads does not pick it either");
+        assert_eq!(crate::candidate::ready(engine, &conv), ["gpt"], "nor does a trial in a copy");
         engine.send(&conv, "On", vec!["claude".into()], 1).unwrap();
         bench.until(|events| events.iter().any(|event| event.text == "gpt answers")).await;
         bench.idle(&conv).await;
@@ -412,5 +413,9 @@ mod tests {
         assert!(texts.iter().any(|text| text.contains("has used 1,100 tokens in 24 hours, and its limit is 1,000")), "{texts:?}");
         let traces = crate::decisions::all(&engine.data);
         assert_eq!((traces.len(), traces[0].what.as_str(), traces[0].agents.as_slice()), (1, "limit", &["claude".to_string()][..]));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let council = crate::candidate::Council { engine: engine.clone(), conversation: conv.clone() };
+        let refused = crate::candidate::Mind::ask(&council, "claude", String::new(), "Off".into(), stop).await.err().unwrap();
+        assert!(refused.contains("Spending limits"), "a run begun before the limit was reached stops asking it: {refused}");
     }
 }

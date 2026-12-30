@@ -341,7 +341,7 @@ pub fn check(dir: &Path) -> CiStatus {
 }
 
 /// The cached checks for projects in `workspace`, without asking GitHub.
-fn cached_in(workspace: &Path) -> Vec<CiStatus> {
+pub(crate) fn cached_in(workspace: &Path) -> Vec<CiStatus> {
     let mut out: Vec<CiStatus> = CACHE
         .lock()
         .unwrap()

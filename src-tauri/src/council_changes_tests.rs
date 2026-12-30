@@ -42,6 +42,16 @@ fn the_folder_and_the_branches_are_listed_and_read_without_touching_the_project(
     assert!(patch(&bench.engine, &conv, at, Kind::Branch, "../elsewhere", "consilium/claude").is_err());
 }
 
+#[test]
+fn a_branch_of_a_job_is_not_taken_for_an_ai() {
+    let data = crate::test_support::temp("data");
+    let agent = |job: &str| copy_of(&data.0, &data.0, &data.0, job).0;
+    for job in ["1234abcd", "evolve:1234abcd", "update:1234abcd", "repair-1234abcd"] {
+        assert_eq!(agent(&crate::night_copy::branch(job)), None, "{job}");
+    }
+    assert_eq!(agent("consilium/claude").as_deref(), Some("claude"));
+}
+
 #[tokio::test]
 async fn a_command_box_leaves_what_it_changed_and_nothing_more() {
     let (bench, folder) = (temp_engine(""), project());

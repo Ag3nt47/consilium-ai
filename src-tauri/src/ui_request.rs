@@ -5,7 +5,8 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(operation)
+    let asked = std::time::Instant::now();
+    tauri::async_runtime::spawn_blocking(move || crate::step_times::timed(asked, operation))
         .await
         .map_err(|error| format!("Background request failed: {error}"))?
 }
