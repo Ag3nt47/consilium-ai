@@ -4921,7 +4921,7 @@ mod plan_tests {
         // Unknown kinds, other calls and mixed reasons add nothing.
         assert_eq!(reply(&[event("a", "private kind", "private reason")]), plain);
         assert_eq!(reply(&[event("other", "safetyCheck", "Dangerous rm")]), plain);
-        assert_eq!(reply(&[removal, event("b", "hook", "private hook")]), plain);
+        assert_eq!(reply(&[removal.clone(), event("b", "hook", "private hook")]), plain);
 
         // Per-call denial reasons stay visible even when a command-judge hook error also occurred.
         let hook_event = event("a", "hook", "PreToolUse hook blocked");
