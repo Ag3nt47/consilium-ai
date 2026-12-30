@@ -480,3 +480,13 @@ Written from the owner's request and photos of 0.4.2 on Windows and macOS.
 | Explainability: three lines at most, newest typed at the bottom | 🟡 | Played in a browser with three AIs. Not yet run in the installed app. |
 | Named Workspace button | 🟡 | Driven in a browser at three widths. |
 | "Sync failed" while the AIs are busy | 🟡 | Cause found in the code and tested with two stores in one process. Not yet run between two real computers. |
+
+## Next steps found while building (2026-12-30)
+
+Small, bounded jobs that need no account, device or decision.
+
+| Item | Status | Notes |
+|---|---|---|
+| Going on by itself reads the task board on an async thread | ⏭ | `Engine::auto_continue` is called straight from async tasks in `schedule_auto_continue_after` and `resume_after_exhaustion` (`engine.rs`) and loads the board there. Move it to `spawn_blocking`, as [ASYNC_FILE_WORK.md](ASYNC_FILE_WORK.md) describes, with a test that holds the board's lock from outside. |
+| A browser the web agent started can outlive a crash | ⏭ | A test run that was killed appears to have left its Chrome running with its temporary profile. At the next start, find a browser whose profile folder is one of Consilium's own, end it and remove the folder, with a test. See [WEB_AGENT.md](WEB_AGENT.md). |
+| Programs of background workers left by a crash | ⏭ | A normal exit ends a worker's program (`workers.rs`); after a crash nothing looks for it. Save enough to recognise the program for certain, and end it at the next start before the job goes on. |
