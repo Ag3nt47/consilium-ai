@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.12
+
+- **SwitchBlade v0.6.1** — The built-in engine moves from 0.2.0 to 0.6.1. It answers far more questions directly: Python, JavaScript and SQLite programs, schedules, logic puzzles, planning, record sheets and word problems. Programs run in a sandbox without access to files or the network, and with time and memory limits.
+- **SwitchBlade updates** — Consilium now builds the engine from the SwitchBlade repository, pinned to one commit, instead of a copied subset. A newer engine can be adopted by changing that pin and the version shown.
+
 ## 0.5.11
 
 - **Quant** — Connect QUANT under MCP servers. Council members can search desktop utilities and check colors in chat cards. A dedicated folder optionally enables read-only file metadata.

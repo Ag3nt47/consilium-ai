@@ -4288,9 +4288,9 @@ checking what it would remove (list the folder first), so everything else still 
             // model response. No project scan, server probe or extra inference is needed.
             let mut super_hint = String::new();
             if local && !reviewing && answer == 1 && !cancel.is_cancelled() {
-                if let Some(assist) = events.last().and_then(|e| {
-                    crate::super_harness::prepare(e, agent.id, settings.super_harness, workload_host.harness_turn)
-                }) {
+                if let Some(assist) = crate::super_harness::prepare_off_thread(
+                    events.last().cloned(), agent.id.to_string(), settings.super_harness, workload_host.harness_turn,
+                ).await {
                     work_log.super_harness(assist.log);
                     if let Some(text) = assist.answer {
                         let reply = Ok(agents::AgentReply { text, usage: None, model: None });

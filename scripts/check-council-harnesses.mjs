@@ -50,10 +50,10 @@ try {
   await open("local");
   await page.locator(".harness-list-toggle").click();
   const switchBlade = page.getByRole("list", { name: "Built-in harnesses" });
-  assert.equal(await switchBlade.locator(".switchblade-version").innerText().then((s) => s.trim()), "v0.2.0");
+  assert.equal(await switchBlade.locator(".switchblade-version").innerText().then((s) => s.trim()), "v0.6.1");
   await pilot("SwitchBlade", switchBlade).press("Enter");
   await menu.getByRole("menuitem", { name: /Run or manage/ }).click();
-  await dialog.getByRole("heading", { name: /SwitchBlade v0\.2\.0/ }).waitFor();
+  await dialog.getByRole("heading", { name: /SwitchBlade v0\.6\.1/ }).waitFor();
   assert.ok(await button("Check for updates", dialog).isEnabled());
   await button("Check for updates", dialog).click();
   const source = page.getByRole("dialog", { name: "Consilium updates" });

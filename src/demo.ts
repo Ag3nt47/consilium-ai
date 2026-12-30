@@ -786,7 +786,7 @@ function demoCouncil(): Council {
     members: isBuild ? ALL : ["gpt", "claude"],
     access: {},
     default_workspace: "/projects",
-    super_harness_version: "0.2.0",
+    super_harness_version: "0.6.1",
     meaning_search: demoMeaning.on,
     default_access: "edit",
     cloud_turn_log: demoCloudTurnLogOn,

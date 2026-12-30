@@ -1,6 +1,6 @@
 [package]
 name = "consilium"
-version = "0.5.11"
+version = "0.5.12"
 description = "A council of minds: several AIs and a human in one conversation"
 license = "MIT"
 edition = "2021"
@@ -21,6 +21,9 @@ tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# SwitchBlade, the question engine alone. For a newer one, change the commit here and
+# version() in src/super_harness/mod.rs.
+lash = { git = "https://github.com/Ag3nt47/Local-A.I.-Super-Harness", rev = "fcadd7582b3df30de6c085a64e6163acd973511b", default-features = false }
 tokio = { version = "1", features = ["process", "io-util", "time", "sync", "fs", "macros", "rt-multi-thread", "signal", "net"] }
 tokio-util = "0.7"
 flate2 = "1"

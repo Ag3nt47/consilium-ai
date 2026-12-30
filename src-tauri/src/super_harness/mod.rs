@@ -1,14 +1,14 @@
-//! In-process SwitchBlade. The pure router and its solver modules
-//! is vendored from Ag3nt47/Local-A.I.-Super-Harness (see THIRD_PARTY_NOTICES.md).
+//! In-process SwitchBlade. The router and its tools come from
+//! Ag3nt47/Local-A.I.-Super-Harness, pinned to a commit in Cargo.toml (see THIRD_PARTY_NOTICES.md).
 //! Consilium supplies context, tools, permissions, verification and model transport.
-mod harness;
+use lash::harness;
 
 use crate::store::Event;
 use serde::{Deserialize, Serialize};
 
-/// Version of the reviewed router and solvers pinned in THIRD_PARTY_NOTICES.md.
+/// Version of the engine pinned in Cargo.toml. A test keeps the two in step.
 pub(crate) const fn version() -> &'static str {
-    "0.2.0"
+    "0.6.1"
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -69,4 +69,40 @@ pub fn prepare(
         answer: plan.answer,
         hint,
     })
+}
+
+/// `prepare` off the async executor: a tool may run a short program in its sandbox.
+pub async fn prepare_off_thread(
+    event: Option<Event>,
+    agent: String,
+    enabled: bool,
+    harness_turn: bool,
+) -> Option<Assistance> {
+    let event = event?;
+    tokio::task::spawn_blocking(move || prepare(&event, &agent, enabled, harness_turn))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shown_version_is_the_pinned_engine() {
+        let lock = include_str!("../../Cargo.lock");
+        let entry = lock.split("[[package]]").find(|p| p.contains("name = \"lash\"")).unwrap();
+        assert!(entry.contains(&format!("version = \"{}\"", super::version())), "{entry}");
+    }
+
+    #[test]
+    fn programs_run_in_the_sandbox_without_files_or_network() {
+        let run = |code: &str| {
+            let task = format!("What does this Python code print? Output only.\n```python\n{code}\n```");
+            super::harness::plan(&task).answer
+        };
+        let code = "def collatz(n):\n    steps = 0\n    while n != 1:\n        n = n // 2 if n % 2 == 0 else 3 * n + 1\n        steps += 1\n    return steps\nprint(collatz(27))";
+        assert_eq!(run(code).as_deref(), Some("111"));
+        assert_eq!(run("print(open('/etc/hosts').read())"), None);
+        assert_eq!(run("while True:\n    pass"), None);
+    }
 }
