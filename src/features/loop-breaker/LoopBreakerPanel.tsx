@@ -9,7 +9,7 @@ const NOTHING = { states: [], tripped: null };
 
 export function LoopBreakerPanel({ ctx, onClose }: PanelProps) {
   const { conversation, busy } = ctx;
-  const { data, error, refresh } = useEngine(async () => (conversation ? breakerView({ conversation }) : NOTHING), undefined, [conversation, busy]);
+  const { data, error, refresh } = useEngine(async () => (conversation ? breakerView({ conversation }) : NOTHING), undefined, [conversation]);
   const [working, setWorking] = useState(false);
   const [said, setSaid] = useState<{ bad: boolean; text: string } | null>(null);
   // A state is saved a moment after the answer it belongs to.

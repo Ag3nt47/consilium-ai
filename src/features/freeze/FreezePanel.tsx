@@ -6,11 +6,11 @@ import { freeze, liveRuns, stillOff } from "../terminal-watch/api";
 import { doneText, freezeRows, howLong, type FreezeAction, type FreezeRow, type LiveRun } from "../terminal-watch/runs.mjs";
 
 export function FreezePanel({ ctx, onClose }: PanelProps) {
-  const { conversation, members, speaking } = ctx;
+  const { conversation, members } = ctx;
   const { data, error, refresh } = useEngine(async () => ({
     runs: await liveRuns({ conversation: null, lines: false }),
     off: conversation ? (await stillOff({ conversation })).off : [],
-  }), "terminal_watch/changed", [conversation, speaking.length]);
+  }), "terminal_watch/changed", [conversation]);
   const [now, setNow] = useState(Date.now());
   const [busy, setBusy] = useState("");
   const [said, setSaid] = useState<{ bad: boolean; text: string } | null>(null);
