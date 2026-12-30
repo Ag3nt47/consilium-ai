@@ -5461,11 +5461,16 @@ export default function App() {
     [events, handledControls, requestFloor],
   );
 
-  // Every request and shell command still waiting for the human, in chat order.
-  const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  // The owner handles ordinary cloud requests independently of automatic task rounds.
+  // Local-model reviews still require Auto-continue. A mirror cannot act as the owner.
+  const autoReviews = chatAutoRun && (council?.auto_continue ?? true);
+  const autoApproves = autoReviews || (chatAutoRun && !!meta && meta.mirrored_at == null);
   const autoApprovalWakeKey = useMemo(
-    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere, members.map((member) => member.id)),
-    [autoApproves, events, unanswered, offHere, members],
+    () => {
+      const eligible = autoReviews ? members : members.filter((member) => !member.local_model);
+      return localAutoApprovalSignature(events, unanswered, autoApproves, offHere, eligible.map((member) => member.id));
+    },
+    [autoApproves, autoReviews, events, unanswered, offHere, members],
   );
   const autoApprovalKeys = useMemo(
     () => new Set(autoApprovalWakeKey ? autoApprovalWakeKey.split("\n") : []),
@@ -6919,7 +6924,10 @@ export default function App() {
                 For active local AIs, risky commands, Git pushes and branch switches also wait for review.
               </p>
               <p>
-                With auto-continue enabled, the computer that owns the chat can approve ordinary REQUEST prompts after the AI turn.
+                Turn on Auto-run on the computer that owns the chat to approve ordinary cloud AI requests here and on connected computers.
+                Auto-continue can stay off. Reviews of local AI proposals still need Auto-continue. Human-only, installation and administrator requests need your approval.
+              </p>
+              <p>
                 In linked chats, eligible new command boxes can run on the computer that wrote them when Full capacity is enabled there. Commands that require review wait there.
               </p>
               {autoRunProject ? (
@@ -7057,7 +7065,7 @@ export default function App() {
               armed={armedDelete === e.id} seen={seenByMessage.get(e.id) ?? NO_RECEIPTS}
               ownership={busy ? ownershipByMessage.get(e.id) : undefined} transfers={transfersByEvent.get(e.id)}
               original={receiptSources.get(e.id)} answered={answered} decidingRequests={decidingRequests}
-              autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves}
+              autoApprovalKeys={autoApprovalKeys} autoApproves={autoReviews}
               commandActions={commandActions} controlActions={controlActions}
               decide={rowDecide} respondToRequest={rowRespond} replyTo={replyTo} deleteMessage={rowDelete}
               bringIn={rowBringIn} setError={setError} />
@@ -7107,7 +7115,7 @@ export default function App() {
               onShow={showInChat}
               autoRun={!!council?.auto_run_commands || chatAutoRun}
               autoApprovalKeys={autoApprovalKeys}
-              autoApproves={autoApproves}
+              autoApproves={autoReviews}
               arrivals={cardArrivals}
               reveal={cardReveal}
               writing={cardWriting}

@@ -75,7 +75,7 @@ test("auto-continue notes never mark human-only, install, or elevation requests 
 
 test("an auto-run chat rechecks a newly visible local ordinary request", () => {
   assert.match(app, /const autoApprovalWakeKey = useMemo\(/);
-  assert.match(app, /localAutoApprovalSignature\(events, unanswered, autoApproves, offHere, members\.map/);
+  assert.match(app, /localAutoApprovalSignature\(events, unanswered, autoApproves, offHere, eligible\.map/);
   assert.match(app, /if \(event\.sender === "human" \|\| event\.via \|\| off\.includes\(event\.sender\)\) continue;/);
   assert.match(app, /autoApprovalWoken\.current\.get\(current\)\?\.signature === autoApprovalWakeKey\) return;/,
     "revisiting a chat must not ask again for the same requests");

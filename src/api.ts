@@ -399,6 +399,8 @@ export interface Conversation {
   id: string;
   title: string;
   created: number;
+  /** Set when this chat was mirrored from its owning computer. */
+  mirrored_at?: number;
   updated: number;
   /** Project folder the AIs may work in, subject to each AI's access level. */
   workspace: string | null;
