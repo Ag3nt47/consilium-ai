@@ -399,7 +399,9 @@ pub async fn run(
         }
         // Nobody chose a computer for this model. This one may still be strained (see `mesh`).
         if let Some(moved) = crate::mesh::moved(agent, requested_model, system, prompt, cancel, timeout).await {
-            return moved.map(|(reply, usage, model)| (in_words(name, system, reply), usage, model));
+            let (answer, computer) = moved;
+            crate::local_work_log::written_on(computer);
+            return answer.map(|(reply, usage, model)| (in_words(name, system, reply), usage, model));
         }
     }
     let _answering = provider.local.then(crate::mesh::Answering::here);

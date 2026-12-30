@@ -140,6 +140,36 @@ async fn the_ai_that_votes_gets_the_question_and_nothing_else() {
     assert!(off.why.contains("turned off"));
 }
 
+#[test]
+fn a_linked_computer_cannot_line_up_votes_without_end() {
+    let waiting = AtomicUsize::new(0);
+    let mut places: Vec<_> = (0..MOST_WAITING).map(|_| Place::take(&waiting).unwrap()).collect();
+    assert!(Place::take(&waiting).is_none());
+    places.pop();
+    assert!(Place::take(&waiting).is_some());
+}
+
+/// A packet that the link hands to `peer_sync` reaches the vote it belongs to, once.
+#[tokio::test]
+async fn a_ballot_from_the_link_reaches_its_vote() {
+    let bench = temp_engine("");
+    crate::features::set(&bench.engine.data, SWITCH, true).unwrap();
+    // The only test that sets it: it stands for the engine of the whole process.
+    ready(&bench.engine);
+    let vote = begin(&bench.engine, "Ship?", &["Yes".into(), "No".into()], voters(&["here", "there"]), None, crate::store::now_ms()).unwrap();
+    let dir = crate::test_support::temp("vote-packets");
+    let sync = crate::peer_sync::Sync::new(Arc::new(crate::store::Store::new(dir.0.join("conversations")).unwrap()), &dir.0);
+    let wire = Wire::Ballot { vote: vote.id.clone(), agent: "claude".into(), choice: Some(1), why: "Not yet.".into() };
+    let packet = PeerPacket {
+        version: 1, id: "ballot-1".into(), node_id: "node-there".into(), timestamp_ms: crate::store::now_ms(), kind: PacketKind::Chat, seq: 0,
+        payload: envelope(&wire).unwrap(), payload_sha256: String::new(), mac: String::new(),
+    };
+    assert!(sync.file(&packet, "Other computer").unwrap().is_none(), "it is no message of a conversation");
+    let saved: Vec<Vote> = crate::saved::read_to_show(&bench.engine.data.join(FILE));
+    assert_eq!(saved[0].ballots.iter().map(|one| (one.node.as_str(), one.choice)).collect::<Vec<_>>(), [("node-there", Some(1))]);
+    assert!(sync.file(&packet, "Other computer").unwrap().is_none());
+}
+
 /// Two linked computers over real, sealed connections on this machine: the heartbeat tells that the
 /// other one votes, and question and ballot cross the link. `received` is what each end got.
 pub(crate) fn over_a_link(ask_through: &crate::link::Link, answer_through: &crate::link::Link, wait: impl Fn(&str) -> PeerPacket) {

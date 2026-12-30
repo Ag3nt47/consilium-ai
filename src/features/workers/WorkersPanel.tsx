@@ -124,7 +124,7 @@ export function WorkersPanel({ ctx, onClose }: PanelProps) {
           </div>
           <p className="kit-note">It works in the project folder of the open conversation, and says there when it is done. {worker?.keeps_sessions ? "Later steps go on with its session, so they start warm." : "This AI cannot keep a session, so each step starts cold and is told what the ones before it brought."}</p>
           {!ctx.conversation && <p className="kit-note">Open a conversation first.</p>}
-          <div className="kit-row"><button type="submit" className="btn primary" disabled={!ready || starting}>{list.length === 1 ? "Start one step" : `Start ${list.length} steps`}</button></div>
+          <div className="kit-row"><button type="submit" className="btn primary" disabled={!ready || starting}>{list.length < 2 ? "Start the job" : `Start ${list.length} steps`}</button></div>
           {failed && <p className="kit-error" role="alert">{failed}</p>}
         </form>
       </Section>

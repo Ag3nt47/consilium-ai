@@ -21,11 +21,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub const SWITCH: &str = "fleet_votes";
+/// One of the places for a question that waits.
+struct Place<'a>(&'a AtomicUsize);
+
+impl<'a> Place<'a> {
+    fn take(waiting: &'a AtomicUsize) -> Option<Self> {
+        waiting.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |now| (now < MOST_WAITING).then_some(now + 1)).ok().map(|_| Place(waiting))
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The kind of the link packets. Older versions drop a kind they do not know.
 pub const KIND: &str = "mesh_vote_v1";
 const FILE: &str = "fleet-votes.json";
@@ -131,6 +147,9 @@ enum Wire {
 
 static ENGINE: OnceLock<Weak<Engine>> = OnceLock::new();
 static WRITE: Mutex<()> = Mutex::new(());
+/// Questions of linked computers that wait here for their ballot. Each costs a turn of an AI's plan.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+const MOST_WAITING: usize = 3;
 /// One ballot at a time on this computer.
 static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -249,7 +268,12 @@ pub fn take(packet: &PeerPacket, text: &str) {
     let Ok(wire) = serde_json::from_str::<Wire>(text) else { return };
     if let Some((question, options, vote, closes_at)) = heard(&engine, &packet.node_id, wire, crate::store::now_ms()) {
         let (host, from) = (engine.clone(), packet.node_id.clone());
+        let Some(place) = Place::take(&WAITING) else {
+            let _ = send(&from, &Wire::Ballot { vote, agent: String::new(), choice: None, why: "Too many votes wait on that computer already.".into() });
+            return;
+        };
         engine.background(async move {
+            let _place = place;
             let me = crate::link_handle().map(|link| link.node_id()).unwrap_or_default();
             let ballot = cast(&host, &me, &question, &options, closes_at, ask_ai).await;
             let _ = send(&from, &Wire::Ballot { vote, agent: ballot.agent, choice: ballot.choice, why: ballot.why });

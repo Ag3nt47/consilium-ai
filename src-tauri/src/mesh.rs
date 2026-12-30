@@ -279,10 +279,11 @@ fn wanted(agent: &str, model: &str) -> Option<(String, Why)> {
 type Answer = (String, Option<crate::store::TokenUsage>, String);
 
 /// Has a linked computer write a local AI's answer, when this one is strained or busy and another
-/// takes work. None: it is to be written here, also when the move did not work out.
+/// takes work, and that computer's name. None: it is to be written here, also when the move did
+/// not work out.
 pub async fn moved(
     agent: &str, model: &str, system: &str, prompt: &str, cancel: &CancellationToken, timeout: Duration,
-) -> Option<Result<Answer, String>> {
+) -> Option<(Result<Answer, String>, String)> {
     let (node, why) = wanted(agent, model)?;
     let started = crate::store::now_ms();
     begin(Move { at: started, agent: agent.into(), node: node.clone(), why, worked: None, took_ms: None });
@@ -299,9 +300,10 @@ pub async fn moved(
     if let Some(data) = data {
         crate::turn_facts::record(&data, "mesh_move", json!({ "agent": agent, "node": node, "why": why.id(), "worked": worked, "ms": took_ms }));
     }
+    let name = crate::link_handle().map(|link| link.peer_name(&node)).filter(|name| !name.trim().is_empty()).unwrap_or(node);
     match result {
-        Ok(answer) => Some(Ok(answer)),
-        Err(why) if cancel.is_cancelled() => Some(Err(why)),
+        Ok(answer) => Some((Ok(answer), name)),
+        Err(why) if cancel.is_cancelled() => Some((Err(why), name)),
         // The person did not choose that computer, so its trouble is not theirs: it is done here.
         Err(why) => { eprintln!("[consilium] an answer moved to a linked computer did not work there: {why}"); None }
     }

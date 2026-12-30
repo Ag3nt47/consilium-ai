@@ -47,7 +47,7 @@ export function VotesPanel({ ctx, onClose }: PanelProps) {
               onChange={() => setLeft((now) => (now.includes(one.node) ? now.filter((node) => node !== one.node) : [...now, one.node]))} /> {one.name}{one.ready ? "" : " (away, or votes are off there)"}</label>)}
           </fieldset>
           {data && !data.computers.some((one) => one.ready) && <p className="kit-note">No linked computer takes part right now. Turn this on there too.</p>}
-          <div className="kit-row"><button type="submit" className="btn primary" disabled={!ready || asking}>{asking ? "Asking…" : `Ask ${nodes.length + 1} computers`}</button></div>
+          <div className="kit-row"><button type="submit" className="btn primary" disabled={!ready || asking}>{asking ? "Asking…" : nodes.length ? `Ask ${nodes.length + 1} computers` : "Ask"}</button></div>
           {failed && <p className="kit-error" role="alert">{failed}</p>}
         </form>
       </Section>

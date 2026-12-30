@@ -13,6 +13,8 @@ use std::future::Future;
 
 #[derive(Default)]
 struct Session {
+    /// Kept for the whole of `kept`: a run that `agents` starts once more, after a failed
+    /// connection for one, has to go on with it too. Its prompt tells only what is new.
     resume: Option<String>,
     id: Option<String>,
 }
@@ -49,7 +51,7 @@ pub fn apply(kind: Kind, plan: &mut Plan) {
         match kind {
             Kind::ClaudeCode => {
                 let Some(at) = args.iter().position(|arg| arg == "--no-session-persistence") else { return };
-                let (option, id) = match session.resume.take() {
+                let (option, id) = match session.resume.clone() {
                     Some(id) => ("--resume", id),
                     None => ("--session-id", uuid::Uuid::new_v4().to_string()),
                 };
@@ -59,7 +61,7 @@ pub fn apply(kind: Kind, plan: &mut Plan) {
             Kind::Codex => {
                 let Some(at) = args.iter().position(|arg| arg == "--ephemeral") else { return };
                 args.remove(at);
-                if let Some(id) = session.resume.take() {
+                if let Some(id) = session.resume.clone() {
                     // `codex exec <options> resume <id> -`, with the prompt still on stdin.
                     let end = args.len() - 1;
                     args.splice(end..end, [word("resume"), word(&id)]);
@@ -134,6 +136,14 @@ mod tests {
         assert_eq!(id.as_deref(), Some(ID));
         let (words, _) = kept(id, async { let mut plan = args(Kind::Codex); apply(Kind::Codex, &mut plan); words(&plan) }).await;
         assert_eq!(words[words.len() - 3..], ["resume", ID, "-"]);
+        // Codex is started a second time when it could not connect. That one goes on with it too.
+        for kind in [Kind::ClaudeCode, Kind::Codex] {
+            let (tries, same) = kept(Some(ID.into()), async {
+                [0, 1].map(|_| { let mut plan = args(kind); apply(kind, &mut plan); self::words(&plan) })
+            }).await;
+            assert!(tries.iter().all(|words| words.iter().any(|word| word == ID)), "{tries:?}");
+            assert_eq!(same.as_deref(), Some(ID));
+        }
         assert!(words.windows(2).any(|pair| pair[0] == "-s" && pair[1] == "read-only"), "still read-only");
     }
 

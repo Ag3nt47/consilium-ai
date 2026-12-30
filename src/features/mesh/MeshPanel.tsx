@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { dateAndTime, num } from "../../fmt";
+import { dateAndTime } from "../../fmt";
 import { sentence, useEngine } from "../backend";
 import { Badge, CapabilitySwitch, DataTable, Dialog, EmptyState, Meter, Section, type Column, type Tone } from "../kit";
 import type { PanelProps } from "../registry";
@@ -86,7 +86,7 @@ export function MeshPanel({ ctx, onClose }: PanelProps) {
         {data && !data.computers.length && <EmptyState title="No linked computer yet." action={<button type="button" className="btn" onClick={() => ctx.openSettings("connections")}>Link a computer</button>}>Link one of your own computers, and it appears here.</EmptyState>}
       </Section>
       <Section title="When this computer counts as strained">
-        <p className="kit-note">When it is hot, when power saving is on, or when it runs on battery at or below this level. What a computer cannot measure never counts as a reason.</p>
+        <p className="kit-note">When it is hot, or when it runs on battery with power saving on or at or below this level. What a computer cannot measure never counts as a reason.</p>
         <form className="mesh-field" onSubmit={(event) => { event.preventDefault(); void save(Number(shown)); }}>
           <label htmlFor="mesh-battery">Battery level in percent</label>
           <input id="mesh-battery" type="number" min={5} max={100} required value={shown} onChange={(event) => setLevel(event.target.value)} />
@@ -105,7 +105,7 @@ export function MeshPanel({ ctx, onClose }: PanelProps) {
           <input id="mesh-size" type="number" min={0} step="0.1" value={size} onChange={(event) => setSize(event.target.value)} />
         </div>
         {pool && <div role="status">
-          <p>{num(Math.round(pool.total / 1024))} GB can be used on the graphics cards that report their free memory.{" "}
+          <p>{gib(pool.total)} can be used on the graphics cards that report their free memory.{" "}
             {pool.kind === "card" && "One card holds this model."}
             {pool.kind === "computer" && "The cards of one computer hold this model."}
             {pool.kind === "split" && "Only cards in several computers together hold it, with a runner that can split a model."}

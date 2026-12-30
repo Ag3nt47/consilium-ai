@@ -67,6 +67,7 @@ pub fn stop_all() {
     // lane: routing-eval
     // lane: retrieval-proofs
     // lane: mesh-storage
+    crate::workers::stop_all();
     crate::peer_sync::fold_at_exit();
     // lane: bridges-vault
     // lane: ui-browser-spatial

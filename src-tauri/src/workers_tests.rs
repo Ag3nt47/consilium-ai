@@ -239,6 +239,68 @@ async fn pause_stop_and_the_switch_end_the_run_at_once() {
 }
 
 #[tokio::test]
+async fn the_stop_button_and_stop_all_pause_a_worker() {
+    for everywhere in [false, true] {
+        let set = set_up(COUNCIL);
+        let dir = set.bench.engine.store.dir().to_path_buf();
+        let other = set.bench.engine.store.create("Other").unwrap().id;
+        let stopped = if everywhere { &other } else { &set.conversation };
+        // A Stop from before the job was started says nothing about the job.
+        crate::held::hold(&dir, stopped, everywhere).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let id = set.begin(&["stuck", "look"]);
+        tokio::time::sleep(LOOK * 5).await;
+        assert_eq!(load(&set.bench.engine.data, &id).unwrap().status, Status::Running);
+        if everywhere {
+            crate::held::hold(&dir, stopped, true).unwrap();
+        } else {
+            // Stop in another conversation is not meant for this one.
+            crate::held::hold(&dir, &other, false).unwrap();
+            tokio::time::sleep(LOOK * 5).await;
+            assert_eq!(load(&set.bench.engine.data, &id).unwrap().status, Status::Running);
+            crate::held::let_go(&dir, stopped).unwrap();
+            crate::held::hold(&dir, stopped, false).unwrap();
+        }
+        let job = set.rest(&id).await;
+        assert_eq!((job.status, job.note.as_str(), job.steps[0].tries[0].end), (Status::Paused, "You pressed Stop.", End::CutOff));
+        set.go();
+        assert_eq!(set.asked().len(), 1);
+        // The person lets it go on, although the conversation is still stopped.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        act(&set.bench.engine, &id, Act::GoOn, "").unwrap();
+        set.go();
+        tokio::time::sleep(LOOK * 5).await;
+        assert_eq!(load(&set.bench.engine.data, &id).unwrap().status, Status::Running);
+        act(&set.bench.engine, &id, Act::Stop, "").unwrap();
+        set.rest(&id).await;
+    }
+}
+
+/// An exit ends the AI's program and leaves on the disk what a crash leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exit_ends_the_program_and_the_next_start_finds_the_job_cut_off() {
+    let set = set_up(COUNCIL);
+    let id = set.begin(&["look", "stuck"]);
+    let path = path_of(&set.bench.engine.data, &id).unwrap();
+    for _ in 0..400 {
+        if load(&set.bench.engine.data, &id).unwrap().steps[1].tries.len() == 1 { break; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let one = running().get(&path).unwrap().clone();
+    let (ending, began) = (one.clone(), std::time::Instant::now());
+    tokio::task::spawn_blocking(move || leave(&[ending])).await.unwrap();
+    assert!(one.gone.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(2));
+    let job = load(&set.bench.engine.data, &id).unwrap();
+    assert_eq!((job.status, job.steps[1].tries[0].end), (Status::Running, End::Working));
+    // The next start.
+    running().remove(&path);
+    set.go();
+    let job = load(&set.bench.engine.data, &id).unwrap();
+    assert_eq!((job.status, job.steps[0].result.is_some(), job.steps[1].tries[0].end), (Status::Paused, true, End::CutOff));
+    assert_eq!(set.asked().len(), 2);
+}
+
+#[tokio::test]
 async fn a_worker_never_gets_more_than_the_person_gave_that_ai() {
     let chat = set_up(r#"{"members":["claude"],"access":{"claude":"chat"}}"#);
     assert!(start(&chat.bench.engine, chat.job(&["look"])).is_err());
@@ -261,6 +323,10 @@ async fn a_worker_never_gets_more_than_the_person_gave_that_ai() {
 async fn jobs_that_write_in_one_folder_take_turns_and_a_damaged_file_is_left_alone() {
     let set = set_up(COUNCIL);
     let (first, second) = (set.begin(&["stuck"]), start(&set.bench.engine, set.job(&["look"])).unwrap().id);
+    // A folder inside the other one is the same place too.
+    let inside = set.folder.join("inside");
+    std::fs::create_dir_all(&inside).unwrap();
+    change(&set.bench.engine, &second, |job| { job.folder = inside.clone(); Ok(()) }).unwrap();
     set.go();
     assert_eq!(load(&set.bench.engine.data, &second).unwrap().status, Status::Queued);
     act(&set.bench.engine, &first, Act::Stop, "").unwrap();

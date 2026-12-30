@@ -47,6 +47,11 @@ pub fn everywhere_since(dir: &Path, since: u64) -> bool {
     CACHE.get(&dir.join(FILE), crate::saved::read_to_show).values().any(|held| held.everywhere && held.at >= since)
 }
 
+/// Whether the person pressed Stop in `conversation`, or Stop all anywhere, after `since`.
+pub fn stopped_since(dir: &Path, conversation: &str, since: u64) -> bool {
+    find(dir, conversation).is_some_and(|held| held.at >= since) || everywhere_since(dir, since)
+}
+
 pub fn state(dir: &Path, conversation: &str, linked: usize) -> State {
     let held = find(dir, conversation);
     State { stopped: held.is_some(), everywhere: held.is_some_and(|held| held.everywhere), linked }
@@ -71,8 +76,11 @@ pub fn hold(dir: &Path, conversation: &str, everywhere: bool) -> Result<bool, St
         let news = all.get(conversation).is_none_or(|held| everywhere && !held.everywhere);
         if news {
             all.insert(conversation.to_owned(), Held { at: crate::store::now_ms(), everywhere });
+        } else if let Some(held) = all.get_mut(conversation).filter(|_| everywhere) {
+            // Pressed once more: what was started since the first time stops too.
+            held.at = crate::store::now_ms();
         }
-        (news, news)
+        (news, news || everywhere)
     })
 }
 

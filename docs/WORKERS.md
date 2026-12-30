@@ -11,7 +11,9 @@ writes the steps and starts the job; nothing an AI writes can. A job reads the p
 open conversation, or edits files in it when the person ticks that AND that AI may edit projects in
 Settings. That is checked again before every step. A worker never gets more than Edit, whatever the
 AI has in the conversations. Claude Code and Gemini get no command tools that way; Codex can run
-programs inside its own sandbox. Two jobs never work in one folder when one of them edits.
+programs inside its own sandbox. Two jobs never work in one folder, or in a folder and one inside
+it, when one of them edits. An AI in a conversation can change the same folder at the same time, as
+several AIs there can already; the worker is told to read a file again before it changes it.
 
 ## What survives
 
@@ -23,8 +25,9 @@ Each job is one file in `workers/`. A step is written down before it runs and af
 | A step failed three times | It stops and says so in the conversation |
 | The AI's plan is used up | It waits for the reset. This costs no try |
 | The AI needs an answer | It stops with the question. What the person adds becomes part of the step |
-| Consilium closes or crashes | Finished steps stay finished. The job waits for the person, or goes on by itself if they ticked that |
+| Consilium closes or crashes | A normal exit ends the AI's program first. Finished steps stay finished. The job waits for the person, or goes on by itself if they ticked that |
 | Consilium crashes each time | Every start counts as a try, so it ends after three |
+| Stop in the job's conversation, or Stop all anywhere | The run ends within two seconds and the job is paused until the person goes on with it |
 | The switch goes off | The run ends within two seconds and the job is paused |
 | A job's file is damaged | It is left as it is and named in the panel |
 

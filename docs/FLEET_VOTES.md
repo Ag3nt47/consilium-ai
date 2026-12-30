@@ -16,6 +16,7 @@ One question, two to six answers, and one ballot from one AI on each computer. C
 - The AI is the first council member on that computer that can answer now. It gets the question and
   the answers as text to judge, and no files. A reply without one clear number is no ballot.
 - Each ballot counts against that AI's plan, one at a time on each computer.
+  At most three questions of linked computers wait there; the next one gets no ballot, with the reason.
 
 Votes are kept in `fleet-votes.json`, the newest 60. A restart does not lose one: ballots that still
 arrive in time count, and otherwise it ends with what it has.

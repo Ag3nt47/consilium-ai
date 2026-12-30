@@ -31,7 +31,7 @@ is open. A battery of a mouse or a headset is not the computer's.
 ## When an answer moves
 
 A computer is strained when it is hot (within 5 degrees of the limit its sensor names, or 95 without
-one), when power saving is on, or when it runs on battery at or below the chosen level (50 percent
+one), or when it runs on battery with power saving on, or at or below the chosen level (50 percent
 unless changed). An answer also moves when a local AI is already writing here and the other computer
 says it is idle: that way two linked computers work side by side.
 
@@ -46,7 +46,11 @@ free memory. It is asked again when the work arrives, and takes one moved answer
 - The words travel as one extra field of the heartbeat. Older versions ignore it. After ten seconds
   of silence a computer's words are forgotten.
 
-The panel lists the moves since Consilium started. With "Keep facts about each turn" on, each is also
+- The other computer fits the text to its own model's window, as it does when it is chosen by hand.
+  Where that window is smaller, more of the older conversation is left out.
+
+The panel lists the moves since Consilium started. The work log of local AIs names the computer that
+wrote the answer. With "Keep facts about each turn" on, each is also
 one line of numbers there (`mesh_move`).
 
 ## Graphics memory together

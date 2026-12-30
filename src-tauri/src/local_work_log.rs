@@ -308,6 +308,8 @@ pub struct Trace {
     /// Why the request was sent again.
     retries: Vec<String>,
     timed_out: bool,
+    /// The linked computer that wrote the answer in the place of this one.
+    elsewhere: Option<String>,
 }
 
 tokio::task_local! {
@@ -354,6 +356,11 @@ pub fn retried(why: &str) {
 /// The server did not answer within the time allowed.
 pub fn timed_out() {
     note(|trace| trace.timed_out = true);
+}
+
+/// This computer was strained or busy, and a linked one wrote the answer.
+pub fn written_on(computer: String) {
+    note(|trace| trace.elsewhere = Some(computer));
 }
 
 /// What is known about a turn before the model is asked.
@@ -510,6 +517,7 @@ impl Recorder {
         turn.entry.request_cut |= trace.sent.iter().any(|sent| *sent < built_chars);
         turn.entry.retries += trace.retries.len() as u32;
         turn.timed_out = trace.timed_out;
+        if let Some(computer) = trace.elsewhere { turn.entry.computer = computer; }
         turn.thinking.extend(trace.thinking);
         if let Ok(reply) = &reply {
             turn.answered += took;
@@ -882,6 +890,16 @@ mod tests {
         assert!(data.is_file());
         assert_eq!(read(&data, true).kept, 0);
         let _ = std::fs::remove_file(data);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_a_linked_computer_wrote_names_that_computer() {
+        let data = std::env::temp_dir().join(format!("consilium-work-log-{}", uuid::Uuid::new_v4()));
+        let mut turn = recorder(&data, "Fix the pager");
+        let reply = turn.ask(900, async { written_on("studio-desktop".into()); answer("Done.", 300, 4) }).await;
+        turn.finish(&reply);
+        assert_eq!(lines(&data)[0].computer, "studio-desktop");
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[tokio::test]
