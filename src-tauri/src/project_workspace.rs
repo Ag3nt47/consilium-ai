@@ -27,6 +27,7 @@ const SYNC_FILE_LIMIT: u64 = 8 * 1024 * 1024;
 const SYNC_TOTAL_LIMIT: u64 = 16 * 1024 * 1024;
 const SYNC_FILE_COUNT: usize = 16;
 pub(crate) const LINKED_PREFIX: &str = "@linked/";
+const COPY_FOLDER_PREFIX: &str = "linked-copy-";
 const MODULE_RENDERER_ROUTE: &str = "/__module_renderer/";
 const MODULE_RENDERER_CSP: &str = "sandbox allow-scripts; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'";
 
@@ -216,7 +217,7 @@ pub mod windows_navigation {
 struct Roots {
     by_token: HashMap<String, TokenBinding>,
     by_conversation: HashMap<String, String>,
-    by_linked: HashMap<(String, String), String>,
+    by_scoped: HashMap<(String, String), String>,
     drafts: VecDeque<HtmlDraft>,
 }
 
@@ -226,6 +227,7 @@ struct TokenBinding {
     conversation: String,
     root: PathBuf,
     linked: Option<LinkedManifest>,
+    copy_folder: Option<String>,
 }
 
 struct HtmlDraft {
@@ -238,10 +240,10 @@ struct HtmlDraft {
 impl Roots {
     fn revoke_token(&mut self, token: &str) {
         if let Some(expired) = self.by_token.remove(token) {
-            if let Some(manifest) = expired.linked {
-                let key = (expired.conversation, manifest.transfer);
-                if self.by_linked.get(&key).is_some_and(|current| current == token) {
-                    self.by_linked.remove(&key);
+            if let Some(scope) = expired.copy_folder.or_else(|| expired.linked.map(|manifest| manifest.transfer)) {
+                let key = (expired.conversation, scope);
+                if self.by_scoped.get(&key).is_some_and(|current| current == token) {
+                    self.by_scoped.remove(&key);
                 }
             } else if self.by_conversation.get(&expired.conversation).is_some_and(|current| current == token) {
                 self.by_conversation.remove(&expired.conversation);
@@ -275,9 +277,9 @@ pub fn revoke_conversation(conversation: &str) {
     if let Some(token) = guard.by_conversation.get(conversation).cloned() {
         guard.revoke_token(&token);
     }
-    let linked: Vec<_> = guard.by_linked.iter().filter(|((owner, _), _)| owner == conversation)
+    let scoped: Vec<_> = guard.by_scoped.iter().filter(|((owner, _), _)| owner == conversation)
         .map(|(_, token)| token.clone()).collect();
-    for token in linked {
+    for token in scoped {
         guard.revoke_token(&token);
     }
 }
@@ -290,7 +292,7 @@ pub fn revoke_all() {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.by_conversation.clear();
-    guard.by_linked.clear();
+    guard.by_scoped.clear();
     guard.by_token.clear();
     guard.drafts.clear();
 }
@@ -458,6 +460,12 @@ fn relative(root: &Path, file: &Path) -> String {
         .join("/")
 }
 
+fn copy_folder<'a>(project: &Path, file: &'a Path) -> Option<&'a str> {
+    let folder = file.strip_prefix(project).ok()?.components().next()?.as_os_str().to_str()?;
+    let suffix = folder.strip_prefix(COPY_FOLDER_PREFIX)?;
+    (suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(folder)
+}
+
 fn safe_relative_path(value: &str) -> Option<PathBuf> {
     let path = Path::new(value);
     if value.is_empty() || path.is_absolute() || value.contains(['\0', '\\']) {
@@ -582,7 +590,7 @@ fn token_for(profile: &Path, conversation: &str, root: &Path) -> String {
     }
     let token = uuid::Uuid::new_v4().simple().to_string();
     guard.by_token.insert(token.clone(), TokenBinding {
-        profile: profile.to_path_buf(), conversation: conversation.to_owned(), root: root.to_path_buf(), linked: None,
+        profile: profile.to_path_buf(), conversation: conversation.to_owned(), root: root.to_path_buf(), linked: None, copy_folder: None,
     });
     guard.by_conversation.insert(conversation.to_owned(), token.clone());
     token
@@ -590,11 +598,23 @@ fn token_for(profile: &Path, conversation: &str, root: &Path) -> String {
 
 fn linked_token_for(profile: &Path, conversation: &str, root: &Path, manifest: &LinkedManifest) -> String {
     let binding = TokenBinding {
-        profile: profile.to_path_buf(), conversation: conversation.to_owned(), root: root.to_path_buf(), linked: Some(manifest.clone()),
+        profile: profile.to_path_buf(), conversation: conversation.to_owned(), root: root.to_path_buf(), linked: Some(manifest.clone()), copy_folder: None,
     };
-    let key = (conversation.to_owned(), manifest.transfer.clone());
+    scoped_token_for(binding, &manifest.transfer)
+}
+
+fn project_token_for(profile: &Path, conversation: &str, root: &Path, folder: Option<&str>) -> String {
+    let Some(folder) = folder else { return token_for(profile, conversation, root) };
+    let binding = TokenBinding {
+        profile: profile.to_path_buf(), conversation: conversation.to_owned(), root: root.to_path_buf(), linked: None, copy_folder: Some(folder.to_owned()),
+    };
+    scoped_token_for(binding, folder)
+}
+
+fn scoped_token_for(binding: TokenBinding, scope: &str) -> String {
+    let key = (binding.conversation.clone(), scope.to_owned());
     let mut guard = roots().write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = guard.by_linked.get(&key).cloned() {
+    if let Some(existing) = guard.by_scoped.get(&key).cloned() {
         if guard.by_token.get(&existing) == Some(&binding) {
             return existing;
         }
@@ -602,13 +622,13 @@ fn linked_token_for(profile: &Path, conversation: &str, root: &Path, manifest: &
     }
     let token = uuid::Uuid::new_v4().simple().to_string();
     guard.by_token.insert(token.clone(), binding);
-    guard.by_linked.insert(key, token.clone());
+    guard.by_scoped.insert(key, token.clone());
     token
 }
 
 fn revoke_linked(conversation: &str, transfer: &str) {
     let mut guard = roots().write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(token) = guard.by_linked.get(&(conversation.to_owned(), transfer.to_owned())).cloned() {
+    if let Some(token) = guard.by_scoped.get(&(conversation.to_owned(), transfer.to_owned())).cloned() {
         guard.revoke_token(&token);
     }
 }
@@ -650,7 +670,8 @@ pub(crate) fn stage_html_draft(
         return Err("The HTML project file changed. Open it again before previewing the draft.".into());
     }
     let mut guard = roots().write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !guard.by_token.get(preview_token).is_some_and(|live| live.linked.is_none() && live.profile.as_path() == profile && live.conversation == conversation && live.root == root) {
+    if !guard.by_token.get(preview_token).is_some_and(|live| live.linked.is_none() && live.profile.as_path() == profile && live.conversation == conversation && live.root == root
+        && live.copy_folder.as_deref() == copy_folder(&root, &opened.path)) {
         return Err("This workspace preview has expired. Open the file again.".into());
     }
     let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -841,6 +862,7 @@ pub(crate) fn sync_bundle(workspace: &Path, requested: &str) -> Result<SyncBundl
     let root = canonical_root(workspace)?;
     let main = confined_file(&root, Path::new(requested.trim()))?;
     let main_path = main.path;
+    let root = copy_folder(&root, &main_path).map(|folder| root.join(folder)).unwrap_or(root);
     let main_relative = relative(&root, &main_path);
     let mut pending = vec![main_path.clone()];
     let mut seen = std::collections::HashSet::new();
@@ -972,21 +994,123 @@ pub fn preview_linked(data: &Path, store: &crate::store::Store, conversation: &s
 fn admit_linked(
     data: &Path, store: &crate::store::Store, conversation: &str, requested: &str,
 ) -> Result<(PreviewAdmission, String), String> {
-    let rest = requested.strip_prefix(LINKED_PREFIX).ok_or("Invalid linked workspace path.")?;
-    let (transfer, path) = rest.split_once('/').ok_or("Invalid linked workspace path.")?;
+    let (transfer, path) = linked_parts(requested)?;
     let path = safe_relative_path(path).ok_or("Invalid linked workspace file path.")?;
     let admission = {
         let _lock = lock_edits(data)?;
         store.saved_workspace(conversation)?;
         let (root, manifest) = linked_preview_root(data, conversation, transfer)?;
         let token = linked_token_for(data, conversation, &root, &manifest);
-        PreviewAdmission { profile: data.to_path_buf(), root, token, linked: true }
+        PreviewAdmission { profile: data.to_path_buf(), root, token, linked: true, copy_folder: None }
     };
     let normalized = path.components().filter_map(|part| match part {
         Component::Normal(value) => Some(value.to_string_lossy()),
         _ => None,
     }).collect::<Vec<_>>().join("/");
     Ok((admission, normalized))
+}
+
+fn linked_parts(requested: &str) -> Result<(&str, &str), String> {
+    requested.strip_prefix(LINKED_PREFIX).and_then(|rest| rest.split_once('/'))
+        .ok_or_else(|| "Invalid linked workspace path.".into())
+}
+
+/// Reopen the saved mirror, including caches made by older versions without a file list.
+/// Stage only the verified byte buffers, so later changes to the cache cannot affect the copy.
+fn verified_linked_files(root: &Path, manifest: &LinkedManifest) -> Result<Vec<SyncFile>, String> {
+    let mut folders = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    let mut entries = 0;
+    let mut remaining = SYNC_TOTAL_LIMIT;
+    while let Some(folder) = folders.pop() {
+        if canonical_root(&folder)? != folder {
+            return Err("The linked workspace contains a redirected folder.".into());
+        }
+        for entry in std::fs::read_dir(&folder).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let name = relative(root, &path);
+            let safe = crate::peer_sync::workspace_relative(&name)
+                .filter(|safe| root.join(safe) == path)
+                .ok_or("The linked workspace contains an invalid path.")?;
+            entries += 1;
+            if entries > SYNC_FILE_COUNT * 2_048 {
+                return Err("The linked workspace contains too many entries.".into());
+            }
+            if kind.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if !kind.is_file() || files.len() == SYNC_FILE_COUNT {
+                return Err("The linked workspace contains an unexpected entry.".into());
+            }
+            let opened = confined_file(root, &safe)?;
+            let limit = remaining.min(SYNC_FILE_LIMIT);
+            if opened.path != path || opened.size > limit {
+                return Err("The linked workspace contains an invalid or oversized file.".into());
+            }
+            let bytes = bounded_read(opened.file, limit)?;
+            remaining -= bytes.len() as u64;
+            files.push(SyncFile { path: name, bytes });
+        }
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    if !files.iter().any(|file| file.path == manifest.main) || full_revision(&files) != manifest.revision {
+        return Err("The linked workspace failed its integrity check. Ask the sender to share it again.".into());
+    }
+    Ok(files)
+}
+
+pub(crate) fn has_verified_linked_bundle(
+    data: &Path, conversation: &str, transfer: &str, main: &str, revision: &str,
+) -> bool {
+    linked_preview_root(data, conversation, transfer).is_ok_and(|(root, manifest)| {
+        manifest.main == main && manifest.revision == revision && verified_linked_files(&root, &manifest).is_ok()
+    })
+}
+
+/// The receiver's explicit copy action publishes a new local folder atomically. Linked packets
+/// continue to populate the cache only, and cannot select a local project or overwrite a file.
+pub(crate) fn copy_linked_to_project(
+    data: &Path, conversation: &str, requested: &str, expected_workspace: &Path,
+    current_workspace: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<String, String> {
+    let _lock = lock_edits(data)?;
+    let project = canonical_root(&current_workspace()?)?;
+    if canonical_root(expected_workspace)? != project {
+        return Err("The conversation's project folder changed. Open the file again before copying.".into());
+    }
+    let (transfer, requested) = linked_parts(requested)?;
+    let (mirror, manifest) = linked_preview_root(data, conversation, transfer)?;
+    if manifest.main != requested {
+        return Err("Open the main file of the linked workspace copy before copying it.".into());
+    }
+    let files = verified_linked_files(&mirror, &manifest)?;
+    let folder = format!("{COPY_FOLDER_PREFIX}{transfer}");
+    let destination = project.join(&folder);
+    let staging = project.join(format!(".consilium-copy-{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&staging).map_err(|error| format!("Couldn't stage the linked copy: {error}"))?;
+    let publish = (|| -> std::io::Result<()> {
+        for file in files {
+            let target = staging.join(file.path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+            output.write_all(&file.bytes)?;
+            output.sync_all()?;
+        }
+        crate::store::rename_new(&staging, &destination)
+    })();
+    if let Err(error) = publish {
+        let _ = std::fs::remove_dir_all(&staging);
+        if destination.symlink_metadata().is_ok() {
+            return Err(format!("The project already has an entry named {folder}. Choose a different project folder or rename that entry before copying."));
+        }
+        return Err(format!("Couldn't publish the linked copy: {error}"));
+    }
+    Ok(format!("{folder}/{}", manifest.main))
 }
 
 pub(crate) fn store_linked_bundle(
@@ -1256,18 +1380,22 @@ fn preview_from_bytes(
     root: &Path,
     file: &Path,
     bytes: Vec<u8>,
+    folder: Option<&str>,
 ) -> Result<Preview, String> {
     let kind = preview_kind(file)
         .or_else(|| (!extension(file).is_empty()).then_some("module"))
         .ok_or_else(|| {
             "This file has no extension for a workspace renderer to claim.".to_string()
         })?;
-    let relative = relative(root, file);
+    let path = relative(root, file);
+    let asset_root = folder.map(|folder| root.join(folder));
+    let asset_root = asset_root.as_deref().unwrap_or(root);
+    let route = || preview_route(token, &relative(asset_root, file));
     let (content, url) = match kind {
         "html" => (
             String::from_utf8(bytes.clone())
                 .map_err(|_| "The HTML file is not valid UTF-8.".to_string())?,
-            Some(preview_route(token, &relative)),
+            Some(route()),
         ),
         "image" | "svg" => (
             format!(
@@ -1279,7 +1407,7 @@ fn preview_from_bytes(
         ),
         "model" | "step" | "module" => (
             String::new(),
-            Some(preview_route(token, &relative)),
+            Some(route()),
         ),
         _ => (
             String::from_utf8(bytes.clone())
@@ -1292,16 +1420,16 @@ fn preview_from_bytes(
         name: file
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_else(|| relative.clone()),
+            .unwrap_or_else(|| path.clone()),
         workspace_root: root.to_string_lossy().into_owned(),
-        path: relative,
+        path,
         kind: kind.into(),
         content,
         url,
         revision: if kind == "html" {
-            site_revision(root, &bytes)
+            site_revision(asset_root, &bytes)
         } else if extension(file) == "gltf" {
-            gltf_revision(root, file, &bytes)
+            gltf_revision(asset_root, file, &bytes)
         } else {
             file_revision.clone()
         },
@@ -1320,6 +1448,7 @@ struct PreviewAdmission {
     root: PathBuf,
     token: String,
     linked: bool,
+    copy_folder: Option<String>,
 }
 
 /// Resolve the live assignment and issue its capability in the same critical section as project
@@ -1328,6 +1457,7 @@ fn admit_preview(
     profile: &Path,
     conversation: &str,
     expected_workspace: Option<&Path>,
+    requested: &str,
     current_workspace: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<PreviewAdmission, String> {
     let _lock = lock_edits(profile)?;
@@ -1338,18 +1468,20 @@ fn admit_preview(
             return Err(error);
         }
     };
-    // Even a late or failed preview must expire the previous project's token.
-    let token = token_for(profile, conversation, &root);
+    let path = root.join(requested.trim());
+    let canonical = std::fs::canonicalize(&path).ok();
+    let folder = copy_folder(&root, &path).or_else(|| copy_folder(&root, canonical.as_deref()?));
+    let token = project_token_for(profile, conversation, &root, folder);
     if let Some(expected) = expected_workspace {
         if canonical_root(expected)? != root {
             return Err("The conversation's project folder changed. Open the file again.".into());
         }
     }
-    Ok(PreviewAdmission { profile: profile.to_path_buf(), root, token, linked: false })
+    Ok(PreviewAdmission { profile: profile.to_path_buf(), root, token, linked: false, copy_folder: folder.map(str::to_owned) })
 }
 
 fn read_admitted_preview(conversation: &str, admission: &PreviewAdmission, requested: &str) -> Result<Preview, String> {
-    while_admitted(conversation, admission, || preview_in_root(&admission.token, &admission.root, requested, admission.linked))
+    while_admitted(conversation, admission, || preview_in_root(&admission.token, &admission.root, requested, admission.linked, admission.copy_folder.as_deref()))
 }
 
 /// Runs `read` only while the admission is live, and drops its result if it expired meanwhile.
@@ -1357,7 +1489,8 @@ fn while_admitted<T>(
     conversation: &str, admission: &PreviewAdmission, read: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let is_current = || roots().read().ok().is_some_and(|guard| {
-        guard.by_token.get(&admission.token).is_some_and(|live| live.profile == admission.profile && live.conversation == conversation && live.root == admission.root && live.linked.is_some() == admission.linked)
+        guard.by_token.get(&admission.token).is_some_and(|live| live.profile == admission.profile && live.conversation == conversation
+            && live.root == admission.root && live.linked.is_some() == admission.linked && live.copy_folder == admission.copy_folder)
     });
     if !is_current() {
         return Err("This workspace preview has expired. Open the file again.".into());
@@ -1379,7 +1512,7 @@ pub(crate) fn export_scoped(
     destination: &Path,
     current_workspace: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<(), String> {
-    let admission = admit_preview(profile, conversation, expected_workspace, current_workspace)?;
+    let admission = admit_preview(profile, conversation, expected_workspace, requested, current_workspace)?;
     export_admitted(conversation, &admission, requested, destination)
 }
 
@@ -1426,13 +1559,16 @@ pub(crate) fn preview_scoped(
     requested: &str,
     current_workspace: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<Preview, String> {
-    let admission = admit_preview(profile, conversation, expected_workspace, current_workspace)?;
+    let admission = admit_preview(profile, conversation, expected_workspace, requested, current_workspace)?;
     read_admitted_preview(conversation, &admission, requested)
 }
 
-fn preview_in_root(token: &str, root: &Path, requested: &str, linked: bool) -> Result<Preview, String> {
+fn preview_in_root(token: &str, root: &Path, requested: &str, linked: bool, folder: Option<&str>) -> Result<Preview, String> {
     let (file, bytes) = read_previewable(root, requested, linked)?;
-    preview_from_bytes(token, root, &file, bytes)
+    if !linked && copy_folder(root, &file) != folder {
+        return Err("The project file moved to a different preview folder. Open it again.".into());
+    }
+    preview_from_bytes(token, root, &file, bytes, folder)
 }
 
 /// Reads one project file that the workspace can show, within the limit for its kind.
@@ -1583,7 +1719,6 @@ pub fn save(
     if root.as_path() != expected_root {
         return Err("The conversation's project folder changed. Open the file again before saving.".into());
     }
-    let token = token_for(profile, conversation, &root);
     let opened = confined_file(&root, Path::new(requested.trim()))?;
     let file = opened.path;
     if relative(&root, &file) != requested {
@@ -1596,18 +1731,20 @@ pub fn save(
             "Only HTML and Markdown/book files are editable in Project Workspace v2.".into(),
         );
     }
+    let folder = copy_folder(&root, &file);
+    let token = project_token_for(profile, conversation, &root, folder);
     let current = bounded_read(opened.file, TEXT_LIMIT)?;
     if revision(&current) != base_revision {
-        return preview_in_root(&token, &root, &relative(&root, &file), false)
+        return preview_in_root(&token, &root, &relative(&root, &file), false, folder)
             .map(|current| SaveResult::Conflict { current });
     }
     if !write_if_revision(&file, content.as_bytes(), base_revision)? {
-        return preview_in_root(&token, &root, &relative(&root, &file), false)
+        return preview_in_root(&token, &root, &relative(&root, &file), false, folder)
             .map(|current| SaveResult::Conflict { current });
     }
     // Return the bytes this save committed. Reopening here could misattribute a subsequent AI or
     // application write as the human's saved revision; the live watcher will report it separately.
-    preview_from_bytes(&token, &root, &file, content.as_bytes().to_vec())
+    preview_from_bytes(&token, &root, &file, content.as_bytes().to_vec(), folder)
         .map(|preview| SaveResult::Saved { preview })
 }
 
@@ -1856,7 +1993,16 @@ fn serve_protocol(
         return expired();
     }
     let linked = binding.linked.is_some();
-    let root = binding.root;
+    let root = match binding.copy_folder {
+        Some(folder) => {
+            let expected = binding.root.join(folder);
+            if canonical_root(&expected).as_ref().ok() != Some(&expected) {
+                return expired();
+            }
+            expected
+        }
+        None => binding.root,
+    };
     let result = (|| {
         let opened = confined_file(&root, &requested)?;
         let file = opened.path;
@@ -2169,6 +2315,76 @@ mod tests {
         .contains("revision"));
         revoke_conversation(&conversation);
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn copies_the_verified_linked_bundle_into_a_new_project_folder() {
+        let _serial = isolated_roots();
+        let root = fixture();
+        let data = root.join("profile");
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let store = crate::store::Store::new(data.join("conversations")).unwrap();
+        let conversation = store.create("Linked workspace fixture").unwrap().id;
+        let other = store.create("Other conversation").unwrap().id;
+        let bundle = sync_bundle(&root, "site/index.html").unwrap();
+        let revision = bundle.revision;
+        let transfer = &revision[..32];
+        let path = store_linked_bundle(
+            &data, &conversation, transfer, "peer-a", &bundle.main, &revision, bundle.files,
+        ).unwrap();
+        let copy = |chat: &str, expected: &Path| {
+            copy_linked_to_project(&data, chat, &path, expected, || Ok(project.clone()))
+        };
+        assert!(copy(&other, &project).is_err());
+        assert!(copy(&conversation, &root).unwrap_err().contains("project folder changed"));
+
+        let (mirror, _) = linked_preview_root(&data, &conversation, transfer).unwrap();
+        let asset = "assets/logo.png";
+        let bytes = std::fs::read(root.join(asset)).unwrap();
+        std::fs::write(mirror.join(asset), "tampered").unwrap();
+        assert!(copy(&conversation, &project).unwrap_err().contains("integrity check"));
+        assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
+        std::fs::write(mirror.join(asset), &bytes).unwrap();
+
+        let folder = project.join(format!("linked-copy-{transfer}"));
+        std::fs::create_dir(&folder).unwrap();
+        assert!(copy(&conversation, &project).unwrap_err().contains("already has an entry"));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&project).unwrap().count(), 1);
+        std::fs::remove_dir(&folder).unwrap();
+
+        let imported = copy(&conversation, &project).unwrap();
+        assert_eq!(std::fs::read(folder.join(asset)).unwrap(), bytes);
+        let returned = sync_bundle(&project, &imported).unwrap();
+        assert_eq!(returned.main, bundle.main);
+        assert_eq!(returned.revision, revision);
+        let project_preview = preview_scoped(&data, &conversation, Some(&project), &imported, || Ok(project.clone())).unwrap();
+        std::fs::write(project.join("private.js"), "project outside copy").unwrap();
+        let (token, route) = project_preview.url.as_deref().unwrap().split_once('/').unwrap();
+        assert_eq!(route, "site/index.html");
+        let request = |path: &str| serve_protocol(&data,
+            tauri::http::Request::builder().uri(format!("consilium-workspace://localhost/{token}/{path}"))
+                .body(Vec::new()).unwrap(), |_| Ok(project.clone()),
+        );
+        let rendered = request(route);
+        assert_eq!(rendered.status(), 200);
+        assert!(String::from_utf8_lossy(rendered.body()).contains(&format!("/{token}/assets/site.css")));
+        assert_eq!(request(asset).body(), &bytes);
+        assert_eq!(request("private.js").status(), 404);
+        let edited = "<h1>Local revision</h1>";
+        assert!(matches!(save(
+            &data, &conversation, &canonical_root(&project).unwrap(), &imported, edited,
+            &project_preview.file_revision, || Ok(project.clone()),
+        ).unwrap(), SaveResult::Saved { .. }));
+        let updated = sync_bundle(&project, &imported).unwrap();
+        assert_eq!(updated.main, bundle.main);
+        assert_ne!(updated.revision, revision);
+        assert!(copy(&conversation, &project).unwrap_err().contains("already has an entry"));
+        assert_eq!(std::fs::read_to_string(project.join(imported)).unwrap(), edited);
+        assert_ne!(std::fs::read_to_string(mirror.join(bundle.main)).unwrap(), edited);
+        revoke_conversation(&conversation);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2753,7 +2969,7 @@ mod tests {
             let profile = profile.clone();
             let conversation = conversation.clone();
             let first = first.clone();
-            move || admit_preview(&profile, &conversation, Some(&first), || {
+            move || admit_preview(&profile, &conversation, Some(&first), "site/index.html", || {
                 let store = crate::store::Store::new(profile.join("conversations")).unwrap();
                 let root = PathBuf::from(store.meta(&conversation)?.workspace.unwrap());
                 resolved.send(()).unwrap();
@@ -2792,7 +3008,7 @@ mod tests {
         let replacement_route = replacement.url.unwrap();
         // Model I/O admitted before reassignment which finishes after the token was revoked.
         // Reading bytes can only construct the captured, expired route, never mint a fresh one.
-        let late_read = preview_in_root(&admission.token, &admission.root, "site/index.html", false).unwrap();
+        let late_read = preview_in_root(&admission.token, &admission.root, "site/index.html", false, None).unwrap();
         assert_eq!(late_read.url.as_deref(), Some(old_route.as_str()));
         assert!(read_admitted_preview(&conversation, &admission, "site/index.html").unwrap_err().contains("expired"));
         assert!(preview_scoped(&profile, &conversation, Some(&first), "site/index.html", || Ok(second.clone())).unwrap_err().contains("folder changed"));
@@ -2843,6 +3059,7 @@ mod tests {
             &root,
             &file,
             b"# Submitted human edit".to_vec(),
+            None,
         )
         .unwrap();
         assert_eq!(saved.content, "# Submitted human edit");

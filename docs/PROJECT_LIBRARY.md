@@ -39,6 +39,12 @@ A search asks every linked computer that is connected and has the same switch on
 - Two versions of the same passage are one result: the newest is shown and the older ones are named under it.
 - "Compare copies" lists which files of a folder differ between this computer and another, and which side is newer. It changes nothing.
 
+### Work on a file shared from another computer
+
+In a linked conversation, open a file in Project Workspace and choose **Share**. The other computer receives a read-only preview with the file and its referenced local assets within the transfer limits (up to 16 files and 16 MB total, with at most 8 MB per file).
+
+On the computer where you want to work, select the project folder and choose **Copy to project** on the received pane. Consilium verifies the bundle and opens the main file in a new `linked-copy-…` folder in that project. You can edit the copy and choose **Share** to send the result back for review. Each copy uses a new folder for its revision, and an existing entry at that name blocks the copy.
+
 ## Not done
 
 - PDF and Word files are not read.
