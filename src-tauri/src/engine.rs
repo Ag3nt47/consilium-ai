@@ -5716,7 +5716,7 @@ mod tests {
         let id = engine.store.create("Already working").unwrap().id;
         let workspace = engine.store.set_workspace(&id, dir.0.to_str()).unwrap().workspace;
         let lock = engine.store.try_turn_lock(&id).unwrap();
-        crate::auto_run::set(&dir.0, &id, true).unwrap();
+        crate::auto_run::set(engine.store.dir(), &id, true).unwrap();
 
         let task = "/switchblade 2 + 3";
         let reference = "Run the Strix harness.\n\nTask\nCheck startup.";
@@ -5739,10 +5739,12 @@ mod tests {
         let child = engine.store.meta(&message.conversation).unwrap();
         assert_eq!(child.title, "SwitchBlade");
         assert_eq!(child.workspace, workspace);
-        assert!(!crate::auto_run::is_on(&dir.0, &child.id));
+        assert!(crate::auto_run::is_on(engine.store.dir(), &id));
+        assert!(!crate::auto_run::is_on(engine.store.dir(), &child.id));
         let pending = engine.journal.pending_checked(&child.id).unwrap().unwrap();
         assert_eq!(pending.harness_agent.as_deref(), Some(pilot));
-        crate::held::hold(&dir.0, &id, false).unwrap();
+        crate::held::hold(engine.store.dir(), &id, false).unwrap();
+        assert!(engine.held(&id));
         for (harness, title) in [("custom:smoke", "Smoke test"), ("app:built-in:blender", "Blender")] {
             let prompt = format!("Run the {title} harness.\n\nTask\nCheck startup.");
             let event = engine.run_council_harness(&id, pilot, &prompt, Some(harness)).unwrap();
@@ -5757,6 +5759,7 @@ mod tests {
         drop(lock);
         let idle = engine.run_council_harness(&id, pilot, task, Some("super")).unwrap();
         assert_eq!(idle.conversation, id);
+        assert!(!engine.held(&id));
         crate::localpower::test_power(pilot, false);
     }
 
