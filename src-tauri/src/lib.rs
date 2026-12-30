@@ -204,6 +204,8 @@ mod turn_hooks;
 // lane: retrieval-proofs
 // lane: mesh-storage
 // lane: bridges-vault
+mod vault;
+mod window_engine;
 // lane: ui-browser-spatial
 // lane: security-compliance
 // lane: self-improvement
@@ -4346,6 +4348,8 @@ pub fn run() {
             // lane: retrieval-proofs
             // lane: mesh-storage
             // lane: bridges-vault
+            vault::vault_view,
+            vault::vault_step,
             // lane: ui-browser-spatial
             // lane: security-compliance
             // lane: self-improvement

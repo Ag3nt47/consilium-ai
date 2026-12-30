@@ -159,6 +159,16 @@ pub const EXTRA: &[ExtraGuide] = &[
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault
+    ExtraGuide {
+        switch: Some(crate::vault::release::SWITCH),
+        name: "secrets",
+        offers: "running one command with a password or key of the human's that you never see",
+        words: &["secret", "password", "credential"],
+        phrases: &["api key", "access token"],
+        marks: &["```use-secret"],
+        offered: |_| true,
+        text: crate::vault::release::guide,
+    },
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement

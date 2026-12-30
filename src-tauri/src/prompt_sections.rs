@@ -80,6 +80,7 @@ pub const SECTIONS: &[Section] = &[
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault
+    Section { name: "vault-names", place: Place::Live, switch: Some(crate::vault::release::SWITCH), max_chars: 1_800, local_chars: 600, text: crate::vault::release::for_prompt },
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement

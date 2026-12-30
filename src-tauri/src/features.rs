@@ -56,6 +56,22 @@ pub const FLAGS: &[Flag] = &[
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault
+    Flag {
+        id: "secrets_vault",
+        title: "Keep secrets in an encrypted vault",
+        note: "Keys and passwords are sealed in one encrypted file. Your system's own credential store holds the key to it, or a passphrase only you know.",
+        pane: "access",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "vault_release",
+        title: "Let an AI ask to use a secret",
+        note: "An AI may ask by name to run one exact command with one of your secrets. You approve each use, and no AI sees the value.",
+        pane: "access",
+        needs: "a secret of yours in the vault",
+        widens_ai: true,
+    },
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement

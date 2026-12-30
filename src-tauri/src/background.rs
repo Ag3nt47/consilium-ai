@@ -50,6 +50,8 @@ pub fn start_all(engine: &Arc<Engine>) {
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault
+    crate::window_engine::set(engine);
+    engine.background(crate::vault::open_early(engine.clone()));
     // lane: ui-browser-spatial
     // lane: security-compliance
     // lane: self-improvement
