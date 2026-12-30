@@ -53,6 +53,86 @@ pub const FLAGS: &[Flag] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
     // lane: routing-eval
+    Flag {
+        id: "efficiency_benchmark",
+        title: "Efficiency benchmark",
+        note: "Measures once a day how much Consilium would send for the same made-up conversations and whether its guards still hold. It asks no AI and costs nothing.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "cloud_preflight",
+        title: "Check a cloud AI's work",
+        note: "After a cloud AI has worked in a project folder, runs the project's own checks and sends a failure back as often as you allow. It runs by itself only in chats with Auto-run on.",
+        pane: "council",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "mentor_reports",
+        title: "Help from a mentor",
+        note: "When a model on this computer keeps failing the same check, puts together a short report without secrets and asks you whether the AI you chose may see it.",
+        pane: "council",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "self_profile",
+        title: "Measured record of each AI",
+        note: "Counts what each AI did here in the last 30 days, such as failed and repeated commands, and tells each AI its own figures so that it can do better.",
+        pane: "council",
+        needs: "",
+        widens_ai: true,
+    },
+    Flag {
+        id: "evaluation_suite",
+        title: "Evaluation suite",
+        note: "Gives the AIs you pick the same made-up tasks and shows which of them were right, how long they took and how many tokens they used. You start every run and see the number of requests first.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "private_ratings",
+        title: "Private ratings",
+        note: "Lets you say which answers were good. Keeps a yes or no, the AI and the kind of request on this computer, never the words.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "electoral_routing",
+        title: "Route each message by results",
+        note: "Sends a message that would go to several AIs to the one or two that did best at that kind of work, by your evaluation runs and ratings. Naming an AI with @ always wins.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "spend_limits",
+        title: "Spending limits",
+        note: "Lets a cloud AI sit out once it has used what you allow in 24 hours, and shows what the next message is likely to use.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "ideation_rounds",
+        title: "Rounds of ideas",
+        note: "Lets you ask the council for ideas about one topic: everyone writes ideas alone, everyone votes, and Consilium counts the votes.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "swarm_presets",
+        title: "Ways to share the work",
+        note: "Lets you set a chat to offline only, to a local draft that one cloud AI checks, or to a vote on which answer is right.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault

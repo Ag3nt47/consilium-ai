@@ -31,6 +31,11 @@ pub const WATCHERS: &[Watcher] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
     // lane: routing-eval
+    Watcher { name: "checks after cloud work", switch: Some(crate::preflight::SWITCH), every: Duration::from_secs(3), step: crate::preflight::step },
+    Watcher { name: "mentor reports", switch: Some(crate::mentor::SWITCH), every: Duration::from_secs(3), step: crate::mentor::step },
+    Watcher { name: "measured records", switch: Some(crate::self_profile::SWITCH), every: Duration::from_secs(300), step: crate::self_profile::step },
+    Watcher { name: "efficiency benchmark", switch: Some(crate::prompt_bench::SWITCH), every: Duration::from_secs(1800), step: crate::prompt_bench::step },
+    Watcher { name: "council rounds", switch: None, every: Duration::from_secs(2), step: crate::council_rounds::step },
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault

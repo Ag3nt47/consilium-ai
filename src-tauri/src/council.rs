@@ -151,6 +151,10 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Something about this turn that a feature may count (see `turn_facts`). Ids and numbers only.
     fn fact(&self, _kind: &'static str, _fields: serde_json::Value) {}
+    /// Why this AI is not asked now, as the note to post, when the person's limits or this chat's
+    /// preset say so. `may_answer` asks the same without a note, for choosing who stands in.
+    fn sits_out(&self, _agent: &'static Agent) -> Option<String> { None }
+    fn may_answer(&self, _agent: &'static Agent) -> bool { true }
 }
 
 pub(crate) enum JoinResult {
@@ -927,6 +931,12 @@ fn defer_handoff_mentions(text: &str, to: &mut Vec<String>) -> Vec<String> {
     deferred
 }
 
+/// Whether `id` still has a question to answer, or an answer left in this turn.
+fn owes_an_answer(s: &Shared, id: &str) -> bool {
+    let st = s.state.lock().unwrap();
+    st.dispatches.contains_key(id) || st.answered.get(id).copied().unwrap_or(0) < s.turn.rounds + st.extra.get(id).copied().unwrap_or(0)
+}
+
 /// Answers until there is nothing new to react to; returns its outcome and newest read message.
 async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (AnswerOutcome, Option<u64>) {
     let agent = s.host.resolve_agent(&id).expect("known agent");
@@ -949,12 +959,7 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
         if let Some(until) = s.bench.until(&id, now) {
             // A usage reading can arrive just after this AI's last answer. With nothing left to
             // answer it isn't sitting out, and a stand-in would only repeat its work.
-            let owes = {
-                let st = s.state.lock().unwrap();
-                let budget = rounds + st.extra.get(&id).copied().unwrap_or(0);
-                st.dispatches.contains_key(&id) || st.answered.get(&id).copied().unwrap_or(0) < budget
-            };
-            if !owes {
+            if !owes_an_answer(&s, &id) {
                 break;
             }
             note_as(
@@ -966,6 +971,13 @@ async fn answer(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) -> (Answ
                     about(until - now)
                 ),
             );
+            outcome = AnswerOutcome::Failed;
+            break;
+        }
+        // What the person set about who may answer (see `limits::sits_out`).
+        let kept_out = if owes_an_answer(&s, &id) { s.host.sits_out(agent) } else { None };
+        if let Some(why) = kept_out {
+            note_as(&s, CONSILIUM, &why);
             outcome = AnswerOutcome::Failed;
             break;
         }
@@ -1526,6 +1538,7 @@ async fn work(s: Arc<Shared>, id: String, mut last_seen: Option<u64>) {
                     ready_for_fallback && !policy_blocked.contains(a.id) && s.bench.until(a.id, now).is_none()
                         && s.host.installed(a)
                         && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, a.id)
+                        && s.host.may_answer(a)
                 };
                 let unjoined: Vec<&'static agents::Agent> = s
                     .turn
@@ -1629,6 +1642,7 @@ fn cloud_ready(s: &Shared, policy_blocked: &HashSet<String>, a: &'static Agent, 
         && !policy_blocked.contains(a.id)
         && s.host.installed(a)
         && !crate::switched::is_off(s.store.dir(), &s.turn.conversation, a.id)
+        && s.host.may_answer(a)
 }
 
 fn move_dispatches(st: &mut State, s: &Shared, from: &str, to: &str) {

@@ -59,6 +59,7 @@ pub const ASKERS: &[Asker] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
     // lane: routing-eval
+    Asker { feature: crate::mentor::SWITCH, words: crate::mentor::words, approved: crate::mentor::approved, denied: crate::mentor::denied },
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault

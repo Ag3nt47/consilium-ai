@@ -43,6 +43,12 @@ fn assignment() -> &'static Regex {
     .expect("valid assignment pattern") })
 }
 
+/// `scheme://name:password@host`. Only the password is masked, so the AIs still see which server it is.
+fn address() -> &'static Regex {
+    static ADDRESS: OnceLock<Regex> = OnceLock::new();
+    ADDRESS.get_or_init(|| Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s:/?#@]*:)([^\s/?#@]{3,})@").expect("valid address pattern"))
+}
+
 fn mask(label: &str) -> String {
     format!("[REDACTED {label}]")
 }
@@ -87,6 +93,14 @@ pub fn scrub(text: &str) -> String {
                 } else {
                     format!("{}{}{}", &c[1], &c[2], mask("value"))
                 }
+            })
+            .into_owned();
+    }
+    if address().is_match(&out) {
+        out = address()
+            .replace_all(&out, |c: &Captures| {
+                let sample = matches!(c[2].to_ascii_lowercase().as_str(), "pass" | "password" | "pwd" | "token");
+                if sample || is_placeholder(&c[2]) { c[0].to_string() } else { format!("{}{}@", &c[1], mask("password")) }
             })
             .into_owned();
     }
@@ -153,6 +167,17 @@ mod tests {
         assert_eq!(scrub(&json), "{\"api_key\": \"[REDACTED value]\"}");
         let phone = format!("phone_number = \"{}\"", "+15551234567");
         assert_eq!(scrub(&phone), "phone_number = \"[REDACTED value]\"");
+    }
+
+    #[test]
+    fn masks_the_password_in_an_address_and_nothing_else_of_it() {
+        let text = format!("DATABASE_URL=postgres://app:{}@db.internal:5432/app fails", "tr0ub4dor");
+        let once = scrub(&text);
+        assert_eq!(once, "DATABASE_URL=postgres://app:[REDACTED password]@db.internal:5432/app fails");
+        assert_eq!(scrub(&once), once);
+        for text in ["postgres://user:password@localhost/app", "https://$USER:$TOKEN@example.com/x", "http://127.0.0.1:8080/a@b", "see https://host.example:8443/x and write to me@example.org", "npm i x@npm:react@18"] {
+            assert_eq!(scrub(text), text);
+        }
     }
 
     #[test]

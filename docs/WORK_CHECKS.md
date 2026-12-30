@@ -1,0 +1,38 @@
+# Checks, mentors and lessons
+
+## Check a cloud AI's work
+
+A cloud AI changes files with its own tools. When its turn is over, Consilium runs the checks of the
+project on them: its own reading of every changed file and of every new file Git does not know yet
+(up to 200), then the types, lint and tests that the project has, or the commands in
+`.consilium/checks.txt`. A check that failed before the change does not count.
+
+A failure goes back to the AI that did the work, with only the lines that say what failed. You set
+how often (0 to 5, twice at first) and, if you like, after how many tokens for one request it stops.
+Then Consilium says that the check still fails.
+
+- By itself this happens only in a chat with Auto-run on. A command that Auto-run would hold for you
+  is never used as a check. In any other chat a button runs the checks once, after showing them.
+- Work in an AI's own copy of the project is not checked here, because it is not in the folder yet.
+
+## Help from a mentor
+
+When a model on this computer fails the same check as often as you set (2 to 5 times, 3 at first),
+Consilium writes a report of at most 800 characters: the check, the lines that say what failed, and
+the first line of the last attempt. Secrets are masked and folders of this computer are shortened. A
+card in the chat shows the report word for word and the AI it would go to. Without your yes nothing
+leaves the conversation, and every report asks again.
+
+The mentor sees the report and nothing else, in a conversation of its own. You read its answer. Then
+you can give it to the model that is stuck, keep up to 400 characters as a lesson, or close it. A
+lesson is shown to a model on this computer when its request or failure has the same words in it.
+Lessons stay on this computer and can be deleted one by one.
+
+## What replaced two unused files
+
+`escalation.rs` (nothing called it) and `health.rs` (never compiled) are gone.
+
+- The mentor above does what the first described, with a card for every report.
+- The second looked for signs of a used-up plan, which `bench.rs` does. It also took a silent program
+  that uses no processor time for a stuck one. That part was not kept: an AI that waits for its
+  provider looks the same, so working answers would have been stopped.

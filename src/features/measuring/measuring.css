@@ -1,0 +1,31 @@
+/* What the measuring panels share: rows of choices, fields side by side, two texts to compare. */
+.measure-choices { display: flex; flex-wrap: wrap; gap: var(--k-2) var(--k-4); padding: 0; margin: 0; border: 0; min-width: 0; }
+.measure-choices legend { padding: 0; margin-bottom: var(--k-2); font-size: var(--k-type-2); color: var(--k-dim); }
+.measure-choices label { display: inline-flex; align-items: center; gap: var(--k-2); min-height: 28px; }
+.measure-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--k-3) var(--k-4); align-items: end; }
+.measure-field { display: flex; flex-direction: column; gap: var(--k-1); min-width: 0; }
+.measure-field > span { font-size: var(--k-type-2); color: var(--k-dim); }
+.measure-field :is(input, select, textarea) { width: 100%; box-sizing: border-box; min-height: 34px; }
+.measure-field textarea { min-height: 120px; resize: vertical; font-family: var(--k-figures); font-size: var(--k-type-2); }
+.measure-cell { width: 11ch; min-height: 30px; box-sizing: border-box; text-align: right; }
+.kit :is(.measure-field, td, .kit-row) > :is(input, select, textarea) {
+  box-sizing: border-box; padding: 0 var(--k-3); border: 1px solid var(--k-edge); border-radius: var(--k-corner); background: var(--k-well); color: var(--text); font: inherit; font-size: var(--k-type-3);
+}
+.kit .measure-field > textarea { padding: var(--k-2) var(--k-3); font: var(--k-type-2)/1.5 var(--k-figures); }
+.kit td > .measure-cell { padding: 0 var(--k-2); font-size: var(--k-type-2); font-family: var(--k-figures); }
+.kit :is(.measure-field, td) > :is(input, textarea)::placeholder { color: var(--k-dim); opacity: 1; }
+.kit tr:has(.measure-cell) > td { vertical-align: middle; }
+.measure-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--k-3); }
+.measure-text { margin: 0; padding: var(--k-3); max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--k-well); border: 1px solid var(--k-line); font: var(--k-type-3)/1.5 var(--font); color: var(--text); }
+.measure-text[data-code] { font: var(--k-type-2)/1.5 var(--k-figures); }
+.measure-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.measure-list > li { display: flex; flex-direction: column; gap: var(--k-1); padding: var(--k-3) 0; border-top: 1px solid var(--k-line); }
+.measure-list > li:first-child { border-top: 0; }
+.measure-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--k-1) var(--k-3); }
+.measure-line time { color: var(--k-dim); font: var(--k-type-1) var(--k-figures); }
+.measure-options { display: flex; flex-direction: column; gap: var(--k-3); padding: 0; margin: 0; border: 0; }
+.measure-options label { display: grid; grid-template-columns: 20px 1fr; column-gap: var(--k-2); align-items: start; }
+.measure-options label > :nth-child(n + 3) { grid-column: 2; }
+.measure-options input { margin-top: 4px; }
+.kit-dialog .btn[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.measure-stack .kit-tabpanel > * + * { margin-top: var(--k-4); }

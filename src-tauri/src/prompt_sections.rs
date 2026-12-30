@@ -77,6 +77,8 @@ pub const SECTIONS: &[Section] = &[
     // lane: safety-exec
     // lane: deconstruct-agents
     // lane: routing-eval
+    Section { name: "measured-record", place: Place::Live, switch: Some(crate::self_profile::SWITCH), max_chars: 700, local_chars: 400, text: crate::self_profile::for_prompt },
+    Section { name: "mentor-lesson", place: Place::Live, switch: Some(crate::mentor::SWITCH), max_chars: 1, local_chars: 560, text: crate::mentor::for_prompt },
     // lane: retrieval-proofs
     // lane: mesh-storage
     // lane: bridges-vault

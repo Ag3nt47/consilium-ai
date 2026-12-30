@@ -1,0 +1,65 @@
+# Who answers, and at what cost
+
+Every part of this page is off until you turn it on, in the Control Room or in Settings, Council.
+What Consilium decides by itself is listed under **Route each message by results, Decisions**, with
+its reason and without a word of your question.
+
+## Route each message by results
+
+A message that would go to several AIs goes to the one or two that did best at that kind of work.
+Every measurement is a voter that compares the AIs two by two:
+
+| Voter | Weight for a light, normal, heavy request | Comes from |
+| --- | --- | --- |
+| Right answers | 2, 3, 4 | the evaluation suite, the last 60 days |
+| Your ratings | 2, 3, 4 | private ratings |
+| What a task costs | 3, 2, 1 | the suite: tokens, or money where every AI has a price |
+| How long it takes | 2, 1, 0 | the suite |
+| What is left of the plan | 1, 1, 1 | the providers |
+
+- A heavy request goes to two AIs, so that one can check the other.
+- A voter that does not know every candidate abstains.
+- If neither the suite nor you have judged every candidate three times at that kind of work, nobody
+  is left out and everyone answers, as before.
+- An AI that is right less than half the time does not stand while a better one does.
+- A name with @, a discussion, and anything Consilium starts by itself are never rerouted.
+
+The kind and the weight of a request are read from its words, its length and its attachments, with
+lists of English words. A request in another language counts as "anything else". **Try a message**
+shows the votes for any text without sending it.
+
+## Spending limits
+
+You set the most tokens for 24 hours, for all cloud AIs or for one, and if you like your own prices
+and the most money. An AI that has reached a limit sits out, wherever the question came from: you, a
+round, another AI's mention, the evaluation suite. The chat says so once. The panel also estimates
+the next answer of each AI from its latest ones.
+
+- The limit is looked at before each answer. An answer under way is not cut off, and answers that
+  run at the same time can go past it together.
+- Only what the providers report is counted. An AI that reports no tokens cannot be limited.
+- A conversation you delete takes its counted use with it.
+- Consilium knows no prices.
+
+## Rounds of ideas
+
+You name a topic. Everyone writes up to three ideas alone, sees all of them without names, and votes
+for the three best that are not its own. Consilium counts 3, 2 and 1 points. That is two answers from
+each AI, and the panel says how many before you start.
+
+## Ways to share the work, for one chat
+
+- **Offline only**: no cloud AI is asked in this chat, not even by name or by another AI. If no model
+  on this computer is ready, nothing is sent and you are told.
+- **Local draft, cloud check**: a model on this computer answers, and one cloud AI checks the answer
+  once. The panel counts how many drafts passed as they were.
+- **Vote on the answer**: everyone answers, then everyone names the right answer. More than half is a
+  consensus. Anything else is said to be none.
+
+A round is two ordinary turns, so Stop, access levels and limits hold. It never takes a third.
+
+## Checked with real models
+
+`council_rounds::tests::real_models_take_over_and_check` runs all three ways, and a handover from a
+provider that answers "usage limit" to a model on this computer, over HTTP with real models. It needs
+two model servers; the command is above the test.
