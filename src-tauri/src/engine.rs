@@ -740,6 +740,18 @@ impl Engine {
             self.from_linked(id, &event, &|| true);
             return Ok(event);
         }
+        if targets.is_empty() && attachments.is_empty() && context.trigger.is_none()
+            && context.signal_group.is_none() && crate::web_panes::is_site_share(text.trim())
+        {
+            let event = {
+                let mut mine = self.mine.lock().unwrap();
+                let event = self.store.append_human_with_context(id, targets, text.trim(), attachments, via, source_event, context)?;
+                mine.insert(event.id.clone());
+                event
+            };
+            self.ui.event(&event);
+            return Ok(event);
+        }
         if via.is_none() {
             // The human is at this computer, so it should be the one that answers Signal.
             crate::link::note_local_activity();
@@ -989,7 +1001,10 @@ impl Engine {
     /// `join` and an AI's as `heard`. Otherwise this computer's council members answer it in a
     /// turn of their own, if `may_start` allows (it limits how often AIs alone can start one).
     pub fn from_linked(self: &Arc<Self>, id: &str, event: &Event, may_start: &dyn Fn() -> bool) {
-        if is_linked_report(event) {
+        if is_linked_report(event) || (event.sender == "human" && event.kind == "message"
+            && event.to.is_empty() && event.attachments.is_empty() && event.trigger.is_none()
+            && event.signal_group.is_none() && crate::web_panes::is_site_share(&event.text))
+        {
             return;
         }
         if event.sender == "human" && crate::held::lets_go(event.trigger.as_deref(), &event.text) {
@@ -8642,6 +8657,25 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sharing_a_workspace_site_keeps_waiting_ais_asleep() {
+        let (app, _term, dir) = pair(1);
+        let conv = app.store.create("workspace site share").unwrap().id;
+        crate::waiting::set_ci(app.store.dir(), &conv, "gpt", "abcdef123456").unwrap();
+        let text = "WORKSPACE: open https://github.com/";
+
+        let local = app.send(&conv, text, vec![], 1).unwrap();
+        assert_eq!(local.text, text);
+        assert!(local.to.is_empty());
+        app.from_linked(&conv, &local, &|| panic!("a site share cannot start a linked turn"));
+        let linked = app.send_via_source(&conv, text, vec![], vec![], 1, Some("peer"), Some("ev:peer/site")).unwrap();
+        assert_eq!(linked.source_event.as_deref(), Some("ev:peer/site"));
+        app.from_linked(&conv, &linked, &|| panic!("a site share cannot start a linked turn"));
+        assert!(app.store.is_waiting(&conv, "gpt"));
+        assert!(!app.busy(&conv));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

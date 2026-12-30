@@ -3071,6 +3071,19 @@ async fn project_workspace_share(
     .map_err(|error| error.to_string())?
 }
 
+/// Adds the site's home address to the linked chat using the normal durable transcript.
+#[tauri::command]
+fn project_workspace_share_site(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    id: String,
+    address: String,
+) -> Result<(), String> {
+    web_panes::from_main(&webview)?;
+    let text = web_panes::site_share_message(&address)?;
+    state.engine.send_with(&id, &text, vec![], vec![], 1).map(|_| ())
+}
+
 /// Saves an editable workspace file after a revision check under the Consilium edit lease.
 #[tauri::command]
 async fn project_workspace_save(
@@ -4255,6 +4268,7 @@ pub fn run() {
             full_screen::full_screen,
             project_workspace_save,
             project_workspace_share,
+            project_workspace_share_site,
             project_workspace_module_guard,
             project_workspace_module_source,
             project_workspace_release_module,
