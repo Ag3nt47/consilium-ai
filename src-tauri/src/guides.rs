@@ -190,6 +190,26 @@ pub const EXTRA: &[ExtraGuide] = &[
         text: crate::vault::release::guide,
     },
     // lane: ui-browser-spatial
+    ExtraGuide {
+        switch: Some("more_cards"),
+        name: "decide",
+        offers: "cards for options the human weighs, a heat map, and things joined by arrows",
+        words: &["decide", "decision", "tradeoff", "criteria", "weigh", "heatmap", "density", "network", "dependencies", "relations", "architecture"],
+        phrases: &["heat map", "trade-off", "which one should", "what depends on", "pros and cons"],
+        marks: &["\"type\":\"decision\"", "\"type\": \"decision\"", "\"type\":\"heatmap\"", "\"type\": \"heatmap\"", "\"type\":\"network\"", "\"type\": \"network\""],
+        offered: |_| true,
+        text: || include_str!("more_cards.txt").trim_end().to_owned(),
+    },
+    ExtraGuide {
+        switch: Some(crate::web_agent::SWITCH),
+        name: "browser",
+        offers: "use and test a web page in a browser: click, type, check, take pictures, see its requests and errors",
+        words: &["browser", "webpage", "website", "localhost", "screenshot", "e2e", "responsive"],
+        phrases: &["web page", "web site", "web test", "end to end", "end-to-end", "sign-up form", "click through"],
+        marks: &["```browse", "Browser run for "],
+        offered: |_| true,
+        text: crate::web_agent::guide,
+    },
     // lane: security-compliance
     // lane: self-improvement
     #[cfg(test)]

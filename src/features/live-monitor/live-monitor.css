@@ -1,0 +1,10 @@
+/* The live monitor: a drawer whose width is set by its edge and remembered. */
+.kit-drawer.monitor:has(.monitor-edge) { width: min(var(--monitor-width, 460px), 100vw); }
+.monitor-edge { position: absolute; inset: 0 auto 0 0; width: 8px; cursor: ew-resize; touch-action: none; }
+.monitor-edge:hover, .monitor-edge:focus-visible { background: var(--k-edge); outline: none; }
+.monitor-now { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--k-2); }
+.monitor-now li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--k-1) var(--k-2); font-size: var(--k-type-2); }
+.monitor-now li > span:not([class]) { color: var(--muted); font-variant-numeric: tabular-nums; }
+.monitor-trace { flex: 1 0 100%; height: 24px; }
+.monitor-trace path { fill: none; stroke: var(--k-info); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.monitor-failed { color: var(--k-bad); }

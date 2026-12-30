@@ -2,7 +2,13 @@ import type { SentAction } from "../genui.mjs";
 
 /** One line for each kind in index.mjs: its name, and what its check returns as `data`. */
 export interface ExtraKinds {
+  decision: DecisionData;
+  heatmap: HeatmapData;
+  network: NetworkData;
 }
+export interface DecisionData { question: string; criteria: { id: string; label: string; weight: number }[]; options: { id: string; label: string; note: string; scores: Record<string, number> }[] }
+export interface HeatmapData { columns: string[]; rows: { label: string; values: (number | null)[] }[]; unit: string; low: number | null; high: number | null; caption: string }
+export interface NetworkData { nodes: { id: string; label: string; note: string; tone: "plain" | "good" | "busy" | "info" | "warn" | "bad" | "off" }[]; edges: { from: string; to: string; label: string }[] }
 export type ExtraWidgetType = keyof ExtraKinds;
 
 /** What the body of a kind is given. `data` has passed the kind's own check. */

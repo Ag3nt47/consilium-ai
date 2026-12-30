@@ -46,6 +46,7 @@ pub const WATCHERS: &[Watcher] = &[
     Watcher { name: "fleet votes", switch: Some(crate::fleet_votes::SWITCH), every: Duration::from_secs(5), step: crate::fleet_votes::step },
     // lane: bridges-vault
     // lane: ui-browser-spatial
+    Watcher { name: "browser plans", switch: Some(crate::web_agent::SWITCH), every: Duration::from_secs(1), step: crate::web_agent::step },
     // lane: security-compliance
     Watcher { name: "defence drills", switch: Some(crate::defence_drills::SWITCH), every: Duration::from_secs(3600), step: crate::defence_drills::step },
     Watcher { name: "repair loop", switch: Some(crate::repair_loop::SWITCH), every: Duration::from_secs(10), step: crate::repair_loop::step },
@@ -88,6 +89,7 @@ pub fn stop_all() {
     // lane: bridges-vault
     crate::gateway::stop();
     // lane: ui-browser-spatial
+    crate::web_agent::stop_all();
     // lane: security-compliance
     // lane: self-improvement
 }

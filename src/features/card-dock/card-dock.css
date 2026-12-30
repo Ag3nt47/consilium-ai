@@ -1,0 +1,14 @@
+/* The dock: cards from any conversation, one under the other. */
+.card-dock .kit-dialog-body { display: flex; flex-direction: column; gap: var(--k-4); }
+.card-dock .kit-dialog-body > * { flex-shrink: 0; }
+.card-dock section { min-width: 0; padding-bottom: var(--k-4); border-bottom: 1px solid var(--k-line); }
+.card-dock section > header { display: flex; align-items: center; gap: 2px; }
+.card-dock section > header .btn { min-width: 32px; padding: 4px; }
+.dock-fold { flex: 1; min-width: 0; min-height: 32px; padding: 0; text-align: left; font: 600 var(--k-type-3)/1.4 var(--font); color: var(--text); background: none; border: 0; cursor: pointer; overflow-wrap: anywhere; }
+.card-dock .genui-card { margin: var(--k-2) 0 0; }
+.dock-offer { display: flex; flex-direction: column; gap: var(--k-1); }
+.dock-offer h4 { margin: 0 0 var(--k-1); font: 600 var(--k-type-1)/1.6 var(--font); color: var(--k-dim); }
+.dock-offer .btn { display: flex; justify-content: space-between; align-items: center; gap: var(--k-3); text-align: left; }
+.dock-offer .btn span { min-width: 0; overflow-wrap: anywhere; }
+.dock-offer small { color: var(--k-dim); }
+.card-dock .genui-card[data-genui-type="dashboard"] .genui-head :is(.genui-pin, .genui-collapse) { display: none; }

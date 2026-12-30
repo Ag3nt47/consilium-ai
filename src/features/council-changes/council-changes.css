@@ -1,0 +1,27 @@
+/* The changes of the council, side by side. */
+.kit-dialog.changes .kit-dialog-body { padding: 0; overflow: hidden; }
+.changes > .kit-dialog-body > .kit-error { padding: var(--k-3) var(--k-5) 0; }
+.changes-split { flex: 1 1 0 !important; min-height: 0; display: grid; grid-template-columns: minmax(220px, 290px) minmax(0, 1fr); }
+.changes-split > .kit-empty { margin: var(--k-5); align-self: start; }
+.changes-list { min-height: 0; overflow: auto; padding: var(--k-3); display: flex; flex-direction: column; gap: var(--k-4); background: var(--k-well); border-right: 1px solid var(--k-line); }
+.changes-list > * { flex-shrink: 0; }
+.changes-list h4 { margin: 0 0 var(--k-1); padding: 0 var(--k-2); font: 600 var(--k-type-1)/1.6 var(--font); color: var(--k-dim); }
+.changes-list section > button { display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 44px; padding: 6px var(--k-2); text-align: left; color: var(--text); background: none; border: 0; border-left: 2px solid transparent; border-radius: 0 var(--k-corner-small) var(--k-corner-small) 0; cursor: pointer; }
+.changes-list section > button:hover { background: var(--k-surface); }
+.changes-list section > button[aria-current] { background: var(--k-raised); border-left-color: var(--accent); }
+.changes-name { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--k-type-3); }
+.changes-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.changes-name i { flex: none; width: 8px; height: 8px; }
+.changes-list small { color: var(--k-dim); font: var(--k-type-1) var(--k-figures); }
+.changes-come { color: var(--k-good); font-weight: 600; }
+.changes-gone { color: var(--k-bad); font-weight: 600; }
+.changes-list > .kit-capability { margin-top: auto; padding: var(--k-3) var(--k-2) 0; border-top: 1px solid var(--k-line); }
+.changes-list .kit-switch .toggle { font-size: var(--k-type-2); }
+.changes-read { min-width: 0; min-height: 0; overflow: auto; padding: var(--k-4) var(--k-5) var(--k-5); }
+.changes-read h3 { margin: 0; font: 600 var(--k-type-5)/1.4 var(--font); overflow-wrap: anywhere; }
+.changes-read .sbs-scroll { max-height: none; }
+.changes-read .sbs th { background: var(--k-surface); }
+@media (max-width: 760px) {
+  .changes-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(120px, 34%) minmax(0, 1fr); }
+  .changes-list { border-right: 0; border-bottom: 1px solid var(--k-line); }
+}

@@ -1,4 +1,4 @@
-import { Component, Fragment, lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type CSSProperties, type ReactNode } from "react";
+import { Component, createContext, Fragment, lazy, Suspense, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type CSSProperties, type ReactNode } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, saveTextFile } from "./api";
 import { forget, putInPlace, type MadeFile } from "./made-file";
@@ -21,6 +21,7 @@ import type { CardBodyProps } from "./cards/index.mjs";
 import { aureliaLink } from "./SceneChip";
 import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 import { FormWidget, KanbanWidget, MatrixWidget, PollWidget, StatsWidget, StepsWidget, TableWidget, TimelineWidget } from "./WidgetKinds";
+import { DockButton } from "./features/card-dock/DockButton";
 import "./genui.css";
 
 const WorkspaceMermaid = lazy(() => import("./WorkspaceMermaid"));
@@ -156,13 +157,41 @@ aureliaLink.attach({
   linkChanged: () => { if (!aureliaLink.ready()) cardHud.reset(); hudChanged(); },
 });
 
+/** A card drawn away from its message, in the dock: the conversation it is in and what that says. */
+const Away = createContext<{ conversation: string; index: WidgetIndex } | null>(null);
+
+/** It is drawn as a dashboard's cell is: nothing to pin or fold here. A dashboard is not one, so card-dock.css puts its buttons away. */
+const ALONE: InCell = { holdModel: false, drawModel: () => {} };
+
+/**
+ * The newest version of a card, wherever its conversation is. An answer given here goes the way
+ * one given on the HUD does: the conversation is read again and the same rules apply.
+ */
+export function AwayCard({ conversation, id, index }: { conversation: string; id: string; index: WidgetIndex }) {
+  const newest = index.latest.get(id);
+  const source = newest && index.sources.get(`${id}@${newest.version}`);
+  const away = useMemo(() => ({ conversation, index }), [conversation, index]);
+  if (!newest || !source) return null;
+  return <Away.Provider value={away}><WidgetCard key={newest.version} source={source} by={hubNameOf(newest.sender)} at={0} cell={index.types.get(id) === "dashboard" ? undefined : ALONE} /></Away.Provider>;
+}
+
+/** A card that is looked at only: one an AI is still writing, or an example. Nothing in it can be pressed or focused. */
+export function DraftCard({ source, by }: { source: string; by: string }) {
+  return <div className="genui-growing" inert><WidgetCard source={source} by={by} at={0} cell={ALONE} /></div>;
+}
+
 /** Sends one action and says, in the card, what happened to it. */
 function useActions(widget: Widget, by: string) {
+  const away = useContext(Away);
   const [note, setNote] = useState("");
   const send = async (action: string, payload?: Record<string, unknown>) => {
+    const told = (result: DispatchResult) => {
+      setNote(result.ok ? (result.repeated ? "Already sent." : action === CHANGE_ACTION ? "Sent to the AIs you are asking." : `Sent to ${by}.`) : REFUSED[result.reason]);
+      return result.ok;
+    };
+    if (away && away.conversation !== hubConversation) return told(await dispatchElsewhere(away.conversation, widget, action, payload ?? {}));
     const result = await router.dispatch(widget, action, payload);
-    setNote(result.ok ? (result.repeated ? "Already sent." : action === CHANGE_ACTION ? "Sent to the AIs you are asking." : `Sent to ${by}.`) : REFUSED[result.reason]);
-    return result.ok;
+    return told(result);
   };
   return { note, send };
 }
@@ -548,7 +577,8 @@ function ModelOnHold({ draw }: { draw: () => void }) {
 }
 
 function DashboardWidget({ data }: { data: DashboardData }) {
-  const index = useSyncExternalStore(subscribeHub, readHub);
+  const open = useSyncExternalStore(subscribeHub, readHub);
+  const index = useContext(Away)?.index ?? open;
   // The index hands back the same source for a card until that card changes, so a cell checks
   // its card once (`WidgetCard` keeps the result) however often the conversation moves on.
   const cells = useMemo(() => dashboardCells(data, index), [data, index]);
@@ -619,7 +649,9 @@ interface KeptVideo { name: string; file: MadeFile; size: VideoSize; warning: st
 interface InCell { holdModel: boolean; drawModel: () => void }
 
 function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, cell }: { widget: Widget; source: string; by: string; at: number; reveal: boolean; writing: boolean; order: number; staged: boolean; cell?: InCell }) {
-  const index = useSyncExternalStore(subscribeHub, readHub);
+  const open = useSyncExternalStore(subscribeHub, readHub);
+  const away = useContext(Away);
+  const index = away?.index ?? open;
   const stage = useSyncExternalStore(subscribeStage, readStage);
   // Like a command box: the box opens first, then the title is typed and the content fills in
   // piece by piece. It is only how the card arrives: every control works from the first frame.
@@ -750,6 +782,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
             <button type="button" className="genui-pin" data-chat-hint="Open this card as a window on the Aurelia HUD. A newer version changes it there, and an answer you give there is sent as if you gave it here."
               aria-label={`Show ${widget.title} on the Aurelia HUD`} onClick={() => { cardHud.show(conversation, widget); }}>Show on HUD</button>
           )}
+          {conversation && !cell && !replaced && <DockButton conversation={conversation} id={widget.id} title={widget.title} />}
           {!staged && !elsewhere && !cell && (
             <button type="button" className="genui-pin" data-chat-hint="Keep this beside the chat, where new messages do not push it away."
               aria-label={`Pin ${widget.title} beside the chat`} onClick={() => pin(here)}>Pin</button>

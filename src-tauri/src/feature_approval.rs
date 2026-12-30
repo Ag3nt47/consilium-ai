@@ -70,6 +70,7 @@ pub const ASKERS: &[Asker] = &[
     Asker { feature: crate::api_clients::CALLS, words: crate::api_clients::words, approved: crate::api_clients::approved, denied: crate::api_clients::denied },
     Asker { feature: crate::vault::release::SWITCH, words: crate::vault::release::words, approved: crate::vault::release::approved, denied: crate::vault::release::denied },
     // lane: ui-browser-spatial
+    Asker { feature: crate::web_agent::SWITCH, words: crate::web_agent::words, approved: crate::web_agent::approved, denied: |_, _, _| {} },
     // lane: security-compliance
     Asker { feature: crate::repair_loop::SWITCH, words: crate::repair_loop::words, approved: crate::repair_loop::approved, denied: |_, _, _| {} },
     // lane: self-improvement

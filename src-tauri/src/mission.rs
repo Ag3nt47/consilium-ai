@@ -232,6 +232,11 @@ pub fn list(data: &Path, conversation: &str) -> Result<Vec<View>, String> {
     Ok(load(data, conversation)?.iter().rev().map(View::from).collect())
 }
 
+/// The restore points before and after a mission, for reading what it changed.
+pub(crate) fn points(data: &Path, conversation: &str, id: &str) -> Option<(Vec<Point>, Vec<Point>)> {
+    load(data, conversation).ok()?.into_iter().find(|mission| mission.id == id).map(|mission| (mission.before, mission.after))
+}
+
 /// Another conversation at work on a mission in the same folder: undoing one would undo the other.
 fn same_folder(engine: &Engine, conversation: &str, workspace: &str) -> Option<String> {
     engine.store.list().into_iter().filter(|meta| meta.id != conversation)

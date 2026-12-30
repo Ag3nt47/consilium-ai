@@ -196,12 +196,18 @@ pub(crate) fn fingerprint(repo: &Path) -> Result<String, String> {
     written(repo).map(|(_, tree)| tree)
 }
 
-fn take_one(repo: &Path, name: &str) -> Result<Point, String> {
+/// Refuses a repository with more files Git does not know yet than Git should be given a copy of.
+pub(crate) fn fits(repo: &Path) -> Result<(), String> {
     let new = paths(&git_with(repo, None, None, &["ls-files", "--others", "--exclude-standard", "-z"])?);
     let size: u64 = new.iter().filter_map(|path| std::fs::symlink_metadata(repo.join(path)).ok()).map(|file| file.len()).sum();
     if size > MAX_NEW_BYTES {
         return Err(format!("{} holds {} MB of files Git does not know yet, too much to keep a copy of", repo.display(), size / 1024 / 1024));
     }
+    Ok(())
+}
+
+fn take_one(repo: &Path, name: &str) -> Result<Point, String> {
+    fits(repo)?;
     let (index, tree) = written(repo)?;
     let endings = endings(repo, &index.0)?;
     let head = git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().filter(|head| !head.is_empty());

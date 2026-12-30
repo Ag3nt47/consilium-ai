@@ -10,8 +10,15 @@
 //
 // Then the kind is named once in the list below and once in index.d.mts. Nothing else changes.
 
+import { decision } from "./decision.mjs";
+import { heatmap } from "./heatmap.mjs";
+import { network } from "./network.mjs";
+
 /** In the order of the alphabet. */
 export const EXTRA_KINDS = [
+  decision,
+  heatmap,
+  network,
 ];
 
 /** The kinds as genui.mjs reads them. A kind may never take the name of one of `taken`. */
