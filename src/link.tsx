@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, buildCompare, buildLabel, type BackupWifiOption, type BackupWifiProfile, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
+import { api, IN_APP, buildCompare, buildLabel, type BackupWifiOption, type BackupWifiProfile, type Build, type LinkPeer, type LinkStatus, type PeerTestReport, type ProbeSource, type StressReport } from "./api";
 import { later } from "./later";
 import { LinkTransferTrial } from "./LinkTransferTrial";
 import { LanNotes } from "./LanNotes";
@@ -200,6 +200,48 @@ export function LinkIndicator({ onConnectedCount, onStatus }: { onConnectedCount
           document.body,
         )}
     </>
+  );
+}
+
+function LinkFirewallPermission() {
+  const [ruleState, setRuleState] = useState<Awaited<ReturnType<typeof api.linkFirewallRules>>>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const configure = async (allow?: boolean) => {
+    setBusy(true);
+    setError("");
+    try {
+      setRuleState(await api.linkFirewallRules(allow));
+    } catch (cause) {
+      setError(String(cause));
+      setRuleState(undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <details className="small" onToggle={(event) => {
+      if (event.currentTarget.open && ruleState === undefined && !busy) void configure();
+    }}>
+      <summary>Windows Firewall permission</summary>
+      <p className="muted">Allow this installation of Consilium to receive PeerLink connections and discovery on private local networks. Windows asks for administrator approval once. The rules persist across updates installed in the same folder.</p>
+      {ruleState === "saved" && <p role="status">Private network rules saved. Existing Windows or organization policies may still block connections.</p>}
+      {ruleState === "incomplete" && <p role="status">Some Consilium rules are missing or changed. Remove the rules and allow access again.</p>}
+      {error && <p className="link-error" role="alert">{error}</p>}
+      <div className="row gap-sm">
+        {ruleState === undefined && <button type="button" className="btn small" disabled={busy} onClick={() => void configure()}>
+          {busy ? "Checking Windows Firewall…" : "Check permission"}
+        </button>}
+        {(ruleState === "absent" || (ruleState === undefined && error)) && <button type="button" className="btn small" disabled={busy} onClick={() => void configure(true)}>
+          Allow on private networks
+        </button>}
+        {(ruleState === "saved" || ruleState === "incomplete" || (ruleState === undefined && error)) && <button type="button" className="btn small" disabled={busy} onClick={() => void configure(false)}>
+          Remove Consilium rules
+        </button>}
+      </div>
+    </details>
   );
 }
 
@@ -473,6 +515,8 @@ export function LinkSettings({ status: initialStatus, onRefresh, pairAddress = "
             {status.enabled ? "Enabled" : "Disabled"}
           </label>
         </div>
+
+        {OS === "windows" && IN_APP && <LinkFirewallPermission />}
 
         {status.enabled && (
           <div className="link-details" style={{ marginTop: "12px" }}>

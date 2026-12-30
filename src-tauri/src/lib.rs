@@ -42,6 +42,7 @@ mod environment_audit;
 mod ethernet_helper;
 mod follow;
 mod link;
+mod link_firewall;
 mod lan_notes;
 mod live_turns;
 mod listening;
@@ -104,6 +105,8 @@ mod pressure;
 mod wifi;
 #[cfg(windows)]
 mod windows_job;
+#[cfg(any(windows, test))]
+mod windows_powershell;
 #[cfg(windows)]
 mod profile_instance;
 #[cfg(not(windows))]
@@ -3495,6 +3498,19 @@ async fn link_status() -> Result<link::LinkStatus, String> {
 }
 
 #[tauri::command]
+async fn link_firewall_rules(
+    window: tauri::Webview,
+    allow: Option<bool>,
+) -> Result<link_firewall::RuleState, String> {
+    if window.label() != "main" {
+        return Err("Open Windows Firewall permission in the main Consilium window.".into());
+    }
+    tokio::task::spawn_blocking(move || link_firewall::configure(allow))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn link_backup_wifi(
     window: tauri::Webview,
 ) -> Result<Option<wifi::BackupWifiProfile>, String> {
@@ -4490,6 +4506,7 @@ pub fn run() {
             open_app,
             get_daily_wallpaper,
             link_status,
+            link_firewall_rules,
             link_backup_wifi,
             link_backup_wifi_profiles,
             link_set_backup_wifi,
