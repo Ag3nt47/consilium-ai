@@ -4,9 +4,11 @@ import {
   applyWorkspaceEvents,
   closeWorkspacePane,
   emptyWorkspaceLayout,
+  linkedPaneMissingNotice,
   loadWorkspaceLayout,
   moveWorkspacePane,
   observeWorkspaceRevision,
+  openLinkedCopy,
   openWorkspacePane,
   parseWorkspaceCommands,
   recordWorkspaceRevision,
@@ -116,4 +118,45 @@ test("canonical paths merge owners and close keeps the source file untouched", (
   assert.deepEqual(layout.panes[0].owners, ["gpt", "human"]);
   layout = closeWorkspacePane(layout, "docs/readme.md");
   assert.equal(layout.panes.length, 0);
+});
+
+const linkedOpen = (seq, path) => ({
+  seq, ts: seq, kind: "message", sender: "gpt", source_event: `ev:node-mac/${seq}`, text: `WORKSPACE: update ${path}`,
+});
+const WINDOWS_MISSING = "Couldn't open handoff/README.md: The system cannot find the path specified. (os error 3)";
+
+test("a file named by a linked computer explains itself when it is missing here", () => {
+  const layout = applyWorkspaceEvents(emptyWorkspaceLayout(), [linkedOpen(1, "handoff/README.md")]);
+  assert.match(linkedPaneMissingNotice(layout.panes[0], WINDOWS_MISSING), /on a linked computer.*choose Share/);
+  // Any other failure, and any missing file named on this computer, keeps its own message.
+  assert.equal(linkedPaneMissingNotice(layout.panes[0], "Access is denied. (os error 5)"), null);
+  assert.equal(linkedPaneMissingNotice(layout.panes[0], null), null);
+  const local = applyWorkspaceEvents(emptyWorkspaceLayout(), [{ ...linkedOpen(1, "handoff/README.md"), source_event: null }]);
+  assert.equal(linkedPaneMissingNotice(local.panes[0], WINDOWS_MISSING), null);
+});
+
+test("the linked mark survives a restart and clears when this computer names the file", () => {
+  const values = new Map();
+  const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  saveWorkspaceLayout(storage, "c", applyWorkspaceEvents(emptyWorkspaceLayout(), [linkedOpen(1, "a.md")]));
+  const restored = loadWorkspaceLayout(storage, "c");
+  assert.equal(restored.panes[0].linked, true);
+  const claimed = applyWorkspaceEvents(restored, [{ ...linkedOpen(2, "a.md"), source_event: null }]);
+  assert.equal(claimed.panes[0].linked, undefined);
+});
+
+test("a linked message never marks a pane this computer opened, or a web page", () => {
+  const mine = openWorkspacePane(emptyWorkspaceLayout(), "a.md", "human");
+  const layout = applyWorkspaceEvents(mine, [linkedOpen(1, "a.md"), linkedOpen(2, "https://example.com/")]);
+  assert.deepEqual(layout.panes.map((pane) => pane.linked), [undefined, undefined]);
+});
+
+test("a shared copy replaces the pane waiting for it, but not one showing a file that exists here", () => {
+  const waiting = applyWorkspaceEvents(emptyWorkspaceLayout(), [linkedOpen(1, "handoff/README.md")]);
+  const copy = "@linked/transfer-1/handoff/README.md";
+  const replaced = openLinkedCopy(waiting, copy, "peer:Mac", "README.md");
+  assert.deepEqual(replaced.panes.map((pane) => pane.path), [copy]);
+  assert.equal(replaced.selected, copy);
+  const shown = observeWorkspaceRevision(waiting, "handoff/README.md", "rev-1", 5);
+  assert.deepEqual(openLinkedCopy(shown, copy, "peer:Mac").panes.map((pane) => pane.path), ["handoff/README.md", copy]);
 });

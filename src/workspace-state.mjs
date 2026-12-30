@@ -180,6 +180,7 @@ function sanitizePane(value) {
     lastChangedAt: Math.max(0, Number(value?.lastChangedAt) || 0) || null,
     pendingActor: typeof value?.pendingActor === "string" && value.pendingActor ? value.pendingActor.slice(0, 80) : null,
     pendingAt: Math.max(0, Number(value?.pendingAt) || 0) || null,
+    ...(value?.linked === true ? { linked: true } : {}),
   };
 }
 
@@ -368,6 +369,53 @@ export function moveWorkspacePane(layout, path, offset) {
   return { ...layout, panes };
 }
 
+/**
+ * Marks a pane that only a message from a linked computer named. Its path belongs to that
+ * computer's project folder, so the file may not exist here.
+ */
+function markLinkedPane(layout, path) {
+  return {
+    ...layout,
+    panes: layout.panes.map((pane) => pane.path === path ? { ...pane, linked: true } : pane),
+  };
+}
+
+/** Clears the mark once someone on this computer names the same file. */
+function unmarkLinkedPane(layout, path) {
+  if (!layout.panes.some((pane) => pane.path === path && pane.linked)) return layout;
+  return {
+    ...layout,
+    panes: layout.panes.map((pane) => {
+      if (pane.path !== path) return pane;
+      const { linked: _linked, ...local } = pane;
+      return local;
+    }),
+  };
+}
+
+/**
+ * What to show when a pane named by a linked computer has no file here, or null when the failure
+ * is something else and should be shown as it is. Both systems number "not found" 2, and Windows
+ * numbers a missing folder 3.
+ */
+export function linkedPaneMissingNotice(pane, error) {
+  if (!pane?.linked || !/\(os error [23]\)/.test(String(error ?? ""))) return null;
+  return `${pane.path} is on a linked computer and isn't in this computer's project folder. `
+    + "To see it here, open it in the workspace on that computer and choose Share.";
+}
+
+/**
+ * Opens the copy a linked computer shared. It takes the place of the pane that was waiting for
+ * that file, unless the file also exists here and that pane has already shown it.
+ */
+export function openLinkedCopy(layout, path, owner, title = null) {
+  const normalized = normalizeWorkspacePath(path);
+  const original = /^@linked\/[^/]+\/(.+)$/.exec(normalized ?? "")?.[1];
+  const waiting = layout.panes.find((pane) => pane.path === original && pane.linked && !pane.fileRevision);
+  const opened = openWorkspacePane(layout, path, owner, title);
+  return waiting ? closeWorkspacePane(opened, waiting.path) : opened;
+}
+
 export function applyWorkspaceEvents(layout, events) {
   let next = layout;
   let lastSeq = layout.lastSeq;
@@ -376,9 +424,15 @@ export function applyWorkspaceEvents(layout, events) {
     lastSeq = Math.max(lastSeq, event.seq);
     if (event.kind !== "message") continue;
     for (const command of parseWorkspaceCommands(event.text)) {
-      next = command.action === "close"
-        ? closeWorkspacePane(next, command.path)
-        : declareWorkspaceChange(next, command.path, event.sender, event.ts, command.title);
+      if (command.action === "close") {
+        next = closeWorkspacePane(next, command.path);
+        continue;
+      }
+      const known = next.panes.some((pane) => pane.path === command.path);
+      next = declareWorkspaceChange(next, command.path, event.sender, event.ts, command.title);
+      if (workspaceTarget(command.path).kind !== "file") continue;
+      if (!event.source_event) next = unmarkLinkedPane(next, command.path);
+      else if (!known) next = markLinkedPane(next, command.path);
     }
   }
   return lastSeq === next.lastSeq ? next : { ...next, lastSeq };

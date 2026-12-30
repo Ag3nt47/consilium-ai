@@ -17,6 +17,8 @@ import {
   loadWorkspaceLayout,
   moveWorkspacePane,
   observeWorkspaceRevision,
+  linkedPaneMissingNotice,
+  openLinkedCopy,
   openWorkspacePane,
   recordWorkspaceRevision,
   resolveWorkspacePane,
@@ -68,7 +70,7 @@ export function useProjectWorkspace(conversation: string | null, events: ChatEve
         ? `${notice.name} · ${notice.omitted} linked asset${notice.omitted === 1 ? "" : "s"} omitted`
         : notice.name;
       setStored((layout) => recordWorkspaceRevision(
-        openWorkspacePane(layout, notice.path, `peer:${notice.computer}`, title),
+        openLinkedCopy(layout, notice.path, `peer:${notice.computer}`, title),
         notice.path,
         notice.revision,
         `peer:${notice.computer}`,
@@ -359,6 +361,8 @@ function WorkspacePreview({
   const liveDocument = useMemo(() => preview ? previewDocument(preview, renderedDraft) : null, [preview, renderedDraft]);
   if (loading && !preview) return <div className="project-workspace-state">Loading preview…</div>;
   if (error && !preview) {
+    const missing = linkedPaneMissingNotice(pane, error);
+    if (missing) return <div className="project-workspace-state" role="status">{missing}</div>;
     return <div className="project-workspace-state project-workspace-error" role="alert">{error}</div>;
   }
   if (!preview) return null;
