@@ -44,7 +44,7 @@ export function demoMap(): ProjectMap {
     source: { kind: "project", label: "corner-shop", root: "/projects/corner-shop", commit: null }, licence: "MIT", files, parts, links: [...links.values()],
     circles: [["src/store", "src/sync"]], packages: [npm("better-sqlite3", "^11.0.0"), npm("react", "^19.0.0"), npm("zod", "^3.23.0"), npm("left-over", "^1.0.0"), npm("vitest", "^3.0.0", true)], unlisted: [],
     commands: [{ name: "build", run: "vite build", from: "package.json" }, { name: "test", run: "vitest run", from: "package.json" }],
-    skipped: { secret: 1, too_big: 0, not_text: 3, links: 0, stopped: null }, not_followed: [], cautions: [],
+    skipped: { secret: 1, too_big: 0, not_text: 3, links: 0, folders: ["node_modules", "dist"], stopped: null }, not_followed: [], cautions: [],
   };
 }
 
@@ -65,7 +65,7 @@ export function demoPlan(map: ProjectMap, chosen: string[], goal: string): { pla
   const plan: Plan = {
     id: map.id, name: map.name, goal, stages: stages.map(({ level: _, ...stage }) => ({ ...stage, uses: stage.uses.filter((used) => there.has(used)) })),
     files: files.map((file) => file.path), bytes: files.reduce((sum, file) => sum + file.bytes, 0),
-    packages: map.packages.filter((item) => files.some((file) => file.packages?.includes(item.name))), unlisted: [], along: ["package.json"], changed: [], missing: [], digest: "demo",
+    packages: map.packages.filter((item) => files.some((file) => file.packages?.includes(item.name))), unlisted: [], along: ["package.json"], changed: [], missing: [], beside: files.some((file) => file.path === "src/view/page.tsx") ? ["src/view/page.tsx names src/view/logo.png"] : [], digest: "demo",
   };
   return { plan, text: `Plan to put ${map.name} together again: ${plan.files.length} files in ${plan.stages.length} parts, the ones others lean on first.\n${goal ? `Goal: ${goal}\n` : ""}${plan.stages.map((stage, at) => `${at + 1}. ${stage.part} (${stage.role}, ${stage.files.length} of ${stage.of} files): ${stage.uses.length ? `uses ${stage.uses.join(", ")}` : "leans on nothing else here"}`).join("\n")}` };
 }

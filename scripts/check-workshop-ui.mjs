@@ -55,7 +55,9 @@ try {
       await part.getByText("src/orders/orders.ts uses src/lib/money.ts").waitFor();
       await panel.getByText("src/store, src/sync").waitFor();
       await shot("deconstruct-map");
+      await panel.getByText("A copy leaves them out").waitFor();
       await panel.getByRole("tab", { name: "Put together" }).click();
+      await panel.getByText("src/view/logo.png").waitFor();
       await panel.locator(".deconstruct-picks").getByRole("checkbox", { name: "src/orders", exact: true }).check();
       await panel.locator(".deconstruct-stages").getByText("Comes along").first().waitFor();
       const stages = await panel.locator(".deconstruct-stages li strong").allTextContents();
@@ -77,6 +79,7 @@ try {
     }
     {
       const { page, panel, shot } = await open(theme, "skillvault");
+      assert.ok(await panel.getByRole("button", { name: "Write a skill" }).isDisabled(), "nothing goes into the vault while it is off");
       await turnOn(panel);
       const card = panel.getByRole("article", { name: "Run the tests of the till" });
       await card.getByRole("button", { name: "Read" }).click();
@@ -117,6 +120,7 @@ try {
       await card.getByRole("button", { name: "Choose what it passes on" }).click();
       await card.getByRole("checkbox", { name: /--force/ }).check();
       await card.locator("pre").getByText("--force").waitFor();
+      await card.getByText("The command has to be the first word").waitFor();
       await shot("wrappers");
       await card.getByRole("button", { name: "Save this wrapper" }).click();
       await card.getByRole("status").waitFor();

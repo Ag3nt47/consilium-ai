@@ -91,7 +91,7 @@ const TABLE: &[(&str, &str, Effect)] = &[
     ("dd", "copies raw blocks, onto a disk if told to", Deletes), ("mkfs", "formats a disk", Deletes), ("truncate", "cuts files", Deletes), ("format", "formats a disk", Deletes),
     ("curl", "asks a web address", Network), ("wget", "downloads from a web address", Network), ("ssh", "opens a shell on another computer", Network), ("scp", "copies files to or from another computer", Network), ("rsync", "keeps two folders the same, also over a network", Network), ("ping", "asks whether a computer answers", Network), ("nc", "opens a network connection", Network), ("invoke-webrequest", "asks a web address", Network), ("iwr", "asks a web address", Network), ("invoke-restmethod", "asks a web address", Network), ("irm", "asks a web address", Network),
     ("kill", "stops a program", System), ("pkill", "stops programs by name", System), ("killall", "stops programs by name", System), ("chmod", "changes who may use files", System), ("chown", "changes who owns files", System), ("systemctl", "controls system services", System), ("launchctl", "controls system services", System), ("reg", "reads or changes the Windows registry", System), ("stop-process", "stops a program", System), ("set-executionpolicy", "changes which scripts may run", System), ("shutdown", "turns the computer off", System), ("reboot", "restarts the computer", System), ("crontab", "sets what runs by itself", System), ("iptables", "changes the firewall", System),
-    ("git", "works with the repository", Looks), ("git status", "shows what changed", Looks), ("git log", "shows the history", Looks), ("git diff", "shows changes", Looks), ("git show", "shows a commit", Looks), ("git add", "marks changes for the next commit", Writes), ("git commit", "records a commit", Writes), ("git checkout", "changes the working files to another version", Writes), ("git switch", "changes to another branch", Writes), ("git merge", "joins another branch in", Writes), ("git rebase", "rewrites commits onto another base", Writes), ("git stash", "puts changes aside", Writes), ("git branch", "lists or makes branches", Writes), ("git tag", "lists or makes tags", Writes), ("git worktree", "manages working copies", Writes), ("git apply", "applies a patch", Writes),
+    ("git remote", "lists or changes where the repository is sent", Writes), ("git config", "reads or changes the settings of Git", Writes), ("git blame", "shows who wrote each line", Looks), ("git rev-parse", "names a commit", Looks), ("git ls-files", "lists the files Git knows", Looks), ("git init", "makes a repository", Writes), ("git rm", "deletes files and marks that for the next commit", Deletes), ("git cherry-pick", "copies commits over", Writes), ("git revert", "takes a commit back with a new one", Writes), ("git gc", "clears away what Git no longer needs", Deletes), ("git filter-branch", "rewrites the whole history", Deletes), ("git status", "shows what changed", Looks), ("git log", "shows the history", Looks), ("git diff", "shows changes", Looks), ("git show", "shows a commit", Looks), ("git add", "marks changes for the next commit", Writes), ("git commit", "records a commit", Writes), ("git checkout", "changes the working files to another version", Writes), ("git switch", "changes to another branch", Writes), ("git merge", "joins another branch in", Writes), ("git rebase", "rewrites commits onto another base", Writes), ("git stash", "puts changes aside", Writes), ("git branch", "lists or makes branches", Writes), ("git tag", "lists or makes tags", Writes), ("git worktree", "manages working copies", Writes), ("git apply", "applies a patch", Writes),
     ("git restore", "throws away changes in files", Deletes), ("git reset", "moves the branch, and with --hard throws changes away", Writes), ("git clean", "deletes files Git does not know", Deletes), ("git clone", "copies a repository from a server", Network), ("git fetch", "gets new commits from a server", Network), ("git pull", "gets and joins commits from a server", Network), ("git push", "sends commits to a server", Publishes),
     ("gh", "asks GitHub", Network), ("gh pr create", "opens a pull request", Publishes), ("gh pr merge", "merges a pull request", Publishes), ("gh release create", "publishes a release", Publishes), ("gh repo delete", "deletes a repository", Deletes),
     ("node", "runs a JavaScript program", RunsCode), ("deno", "runs a JavaScript program", RunsCode), ("bun", "runs a JavaScript program", RunsCode), ("python", "runs a Python program", RunsCode), ("python3", "runs a Python program", RunsCode), ("ruby", "runs a Ruby program", RunsCode), ("perl", "runs a Perl program", RunsCode), ("java", "runs a Java program", RunsCode), ("bash", "runs a shell script", RunsCode), ("sh", "runs a shell script", RunsCode), ("zsh", "runs a shell script", RunsCode), ("powershell", "runs a PowerShell script", RunsCode), ("pwsh", "runs a PowerShell script", RunsCode), ("eval", "runs text as a command", RunsCode), ("source", "runs a script in this shell", RunsCode), (".", "runs a script in this shell", RunsCode), ("iex", "runs text as a command", RunsCode), ("invoke-expression", "runs text as a command", RunsCode),
@@ -218,7 +218,7 @@ fn step(words: &[Token], after: &'static str) -> Option<Step> {
             raised |= matches!(plain[start].as_str(), "sudo" | "doas");
             if plain[start] == "xargs" { notes.push("runs once for what the step before found".into()); }
             // Options of the program in front, and the time of `timeout 10`.
-            while plain.get(start + 1).is_some_and(|word| word.starts_with('-') || (plain[start] == "timeout" && word.as_bytes()[0].is_ascii_digit())) && start + 2 < plain.len() { start += 1; }
+            while plain.get(start + 1).is_some_and(|word| word.starts_with('-') || (plain[start] == "timeout" && word.starts_with(|c: char| c.is_ascii_digit()))) && start + 2 < plain.len() { start += 1; }
         } else {
             break;
         }
@@ -230,7 +230,9 @@ fn step(words: &[Token], after: &'static str) -> Option<Step> {
     }
     let program = args[0].rsplit(['/', '\\']).next().unwrap_or(&args[0]).trim_end_matches(".exe").to_string();
     let own_script = args[0].starts_with("./") || args[0].starts_with(".\\") || args[0].ends_with(".sh") || args[0].ends_with(".ps1");
-    let said = std::iter::once(program.to_ascii_lowercase()).chain(args[1..].iter().filter(|word| !word.starts_with('-')).take(2).cloned()).collect::<Vec<_>>().join(" ");
+    // `git -C folder push` is a push: the folder is the value of -C.
+    let valued: &[&str] = match program.as_str() { "git" => &["-C", "-c", "--git-dir", "--work-tree"], "npm" => &["--prefix"], "docker" => &["-H", "--context"], "kubectl" => &["-n", "--namespace", "--context"], "cargo" => &["--manifest-path"], _ => &[] };
+    let said = std::iter::once(program.to_ascii_lowercase()).chain(args.windows(2).filter(|pair| !pair[1].starts_with('-') && !valued.contains(&pair[0].as_str())).map(|pair| pair[1].clone()).take(2)).collect::<Vec<_>>().join(" ");
     let known = TABLE.iter().filter(|(name, ..)| said == *name || said.strip_prefix(name).is_some_and(|rest| rest.starts_with(' '))).max_by_key(|(name, ..)| name.len());
     let (mut does, mut effect) = match known {
         Some((_, does, effect)) if !own_script => (does.to_string(), *effect),
@@ -242,14 +244,31 @@ fn step(words: &[Token], after: &'static str) -> Option<Step> {
     match program.as_str() {
         "sed" | "perl" if options.iter().any(|option| option.starts_with("-i") || option.starts_with("--in-place") || (option.starts_with("-p") && option.contains('i'))) => { does = "changes files in place".into(); effect = effect.max(Writes); }
         "find" if args.iter().any(|word| word == "-delete") => { does = "looks for files and deletes them".into(); effect = Deletes; }
-        "find" if args.iter().any(|word| word == "-exec" || word == "-execdir") => { does = "looks for files and runs a program on each".into(); effect = RunsCode; }
+        "find" if args.iter().any(|word| word == "-exec" || word == "-execdir" || word == "-ok") => {
+            does = "looks for files and runs a program on each".into();
+            effect = RunsCode;
+            let from = args.iter().position(|word| ["-exec", "-execdir", "-ok"].contains(&word.as_str())).unwrap_or(0) + 1;
+            let inner: Vec<Token> = args[from..].iter().take_while(|word| *word != ";" && *word != "+").cloned().map(Token::Word).collect();
+            if let Some(inner) = step(&inner, "") {
+                notes.push(format!("each time {} {}", inner.program, inner.does));
+                effect = effect.max(inner.effect);
+            }
+        }
+        "git" if said_starts(&said, &["git branch", "git tag", "git worktree", "git stash", "git remote"]) && (args.iter().any(|word| ["-d", "-D", "--delete", "drop", "clear", "remove", "rm", "prune"].contains(&word.as_str()))) => { does = "deletes a branch, tag, working copy or something put aside".into(); effect = Deletes; }
         "curl" if options.iter().any(|option| option == "-O" || option.starts_with("-o") || option == "--output" || option == "--remote-name") => notes.push("saves what it gets to a file".into()),
         "curl" if options.iter().any(|option| ["-d", "-F", "-T", "--data", "--form", "--upload-file"].contains(&option.as_str()) || option.starts_with("--data-")) => notes.push("sends data to that address".into()),
         "git" if args.iter().any(|word| word == "push") && options.iter().any(|option| option.starts_with("--force") || option == "-f") => notes.push("overwrites the history on the server".into()),
         "git" if args.iter().any(|word| word == "reset") && options.iter().any(|option| option == "--hard") => { effect = Deletes; notes.push("changes that are not committed are gone".into()); }
         "rm" if has("--recursive", 'r') || has("--recursive", 'R') => notes.push("with everything inside the folders".into()),
         "tar" if options.iter().any(|option| option.contains('x')) || args.get(1).is_some_and(|word| !word.starts_with('-') && word.contains('x')) => does = "unpacks an archive".into(),
-        "bash" | "sh" | "zsh" if options.iter().any(|option| option == "-c") => does = "runs a line of shell".into(),
+        "bash" | "sh" | "zsh" | "dash" if options.iter().any(|option| option.starts_with('-') && !option.starts_with("--") && option.ends_with('c')) => {
+            does = "runs a line of shell".into();
+            let line = args.iter().position(|word| word.starts_with('-') && !word.starts_with("--") && word.ends_with('c')).and_then(|at| args.get(at + 1));
+            match line.map(|line| command(line)) {
+                Some(Ok(inner)) => { notes.push(format!("the line: {}", inner.intent)); effect = effect.max(inner.effect); }
+                _ => notes.push("the line could not be read".into()),
+            }
+        }
         _ => {}
     }
     if ["rm", "remove-item"].contains(&program.to_ascii_lowercase().as_str()) && options.iter().any(|option| option.eq_ignore_ascii_case("-force") || (!option.starts_with("--") && option.contains('f')) || option == "--force") {
@@ -264,7 +283,16 @@ fn step(words: &[Token], after: &'static str) -> Option<Step> {
             on.push(word.clone());
         }
     }
-    Some(Step { text, program, does, effect, after, options, on: on.into_iter().take(12).collect(), notes })
+    // Words of a command that somebody pasted must not start a line of their own in the chat.
+    let line = |text: String| super::scan::plain(&text, 600);
+    Some(Step {
+        text: line(text), program: line(program), does, effect, after, options: options.into_iter().map(line).collect(),
+        on: on.into_iter().take(12).map(line).collect(), notes: notes.into_iter().map(line).collect(),
+    })
+}
+
+fn said_starts(said: &str, starts: &[&str]) -> bool {
+    starts.iter().any(|start| said == *start || said.strip_prefix(start).is_some_and(|rest| rest.starts_with(' ')))
 }
 
 /// `code` taken apart. Secrets are masked before anything of it is kept or shown.
@@ -315,5 +343,5 @@ pub fn command(code: &str) -> Result<CommandMap, String> {
         cautions.push("Part of the line is made by another command while it runs, so it cannot be read in full here.".into());
     }
     cautions.dedup();
-    Ok(CommandMap { text: code, intent: format!("{}. At its farthest, it {}.", main.join("; "), effect.words()), effect, steps, cautions })
+    Ok(CommandMap { text: code, intent: format!("{}. {}, it {}.", main.join("; "), if effect != Unknown && !unknown.is_empty() { "At its farthest, not counting what is not known" } else { "At its farthest" }, effect.words()), effect, steps, cautions })
 }

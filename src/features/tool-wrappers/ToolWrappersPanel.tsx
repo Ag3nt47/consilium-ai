@@ -68,6 +68,7 @@ function ToolCard({ tool, data, on, refresh }: { tool: Tool; data: WrapperView; 
     {open && <div className="fields">
       {list("Commands", tool.described.commands)}
       {list("Options", tool.described.options)}
+      {tool.described.commands.length > 0 && <p className="kit-note">{tool.described.commands.some((item) => allowed.includes(item.names[0])) ? "The command has to be the first word, before any option." : "Without a chosen command it passes on options only: every other word is refused, because it could be a command."}</p>}
       {error && <p className="kit-error" role="alert">{error}</p>}
       {files && <Tabs label="Files that will be written" tabs={FILES} value={file} onChange={setFile}>
         <pre className="kit-exact fields-text" tabIndex={0}>{files[file]}</pre>
@@ -76,6 +77,6 @@ function ToolCard({ tool, data, on, refresh }: { tool: Tool; data: WrapperView; 
       <div className="kit-row"><button type="button" className="btn" disabled={!on || !files} onClick={() => void save()}>Save this wrapper</button></div>
       {said && <p className={said.wrong ? "kit-error" : "kit-note"} role={said.wrong ? "alert" : "status"}>{said.text}</p>}
     </div>}
-    {forgetting && <ApprovalRow title={`Remove the wrapper of ${tool.name}?`} why="The tool itself stays. A skill about the wrapper stays in the vault until you remove it there." risk="high" approve="Remove" deny="Keep it" onOnce={async () => { await forgetWrapper({ id: tool.id }); await refresh(); }} onDeny={() => setForgetting(false)} />}
+    {forgetting && <ApprovalRow title={`Remove the wrapper of ${tool.name}?`} why="The tool itself stays. The skill about the wrapper is retired in the vault, so no AI is told to use it." risk="high" approve="Remove" deny="Keep it" onOnce={async () => { await forgetWrapper({ id: tool.id }); await refresh(); }} onDeny={() => setForgetting(false)} />}
   </article>;
 }

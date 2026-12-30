@@ -37,6 +37,7 @@ function AiCard({ row, on, refresh }: { row: Row; on: boolean; refresh: () => Pr
     {profile ? <>
       <ul className="fields-list">{profile.checks.map((check, at) => <li key={at}><Badge tone={check.ok ? "good" : "bad"}>{check.ok ? "Yes" : "No"}</Badge> <strong>{TITLES[check.id] ?? check.id}</strong> {check.detail} <span className="kit-note">{(check.ms / 1000).toFixed(1)} s</span></li>)}</ul>
       {profile.stopped && <p className="kit-error" role="alert">It could not be asked to the end: {profile.stopped}</p>}
+      {row.changed && <p className="kit-note">These results are about the model it used then. It is given no reminders and no briefing until you ask it again.</p>}
       <p className="kit-note">Asked {dateAndTime(profile.at)}{profile.model && ` with ${profile.model}`}. {profile.checks.some((check, at) => !check.ok && !profile.checks.slice(at + 1).some((later) => later.id === check.id)) ? "It is reminded of what it missed in every chat. " : ""}{profile.holds >= 3_000 ? `Its briefing is at most ${num(Math.min(row.local ? 560 : 2_000, Math.floor(profile.holds / 10)))} characters.` : "It holds too little for a briefing."}</p>
       <label className="fields-check"><input type="checkbox" checked={profile.briefing} disabled={!on} onChange={(event) => void act(() => changeOnboarding({ agent: row.id, act: "briefing", on: event.target.checked }))} /> Brief it for its first three answers in a chat</label>
     </> : <p>{row.waiting ? "It joined and was not asked anything yet." : "It was never asked."}</p>}

@@ -17,6 +17,9 @@ mod assemble;
 mod intent;
 mod parts;
 mod scan;
+
+pub use scan::plain;
+
 /// A kept map of `root`, for tests of what is built on maps.
 #[cfg(test)]
 pub fn map_for_test(engine: &Arc<Engine>, root: &Path) -> String {
@@ -162,9 +165,9 @@ pub fn load(data: &Path, id: &str) -> Result<Map, String> {
     serde_json::from_slice(&bytes).map_err(|_| "That map cannot be read. Make it again.".into())
 }
 
-/// Every map that is kept and can be read, the newest first.
-pub fn kept(data: &Path) -> Vec<Map> {
-    list(data).iter().filter_map(|map| load(data, &map.id).ok()).collect()
+/// The newest maps that are kept and can be read.
+pub fn kept(data: &Path, most: usize) -> Vec<Map> {
+    list(data).iter().take(most).filter_map(|map| load(data, &map.id).ok()).collect()
 }
 
 fn change(data: &Path, act: impl FnOnce(&mut Vec<Summary>)) -> Result<(), String> {
@@ -202,7 +205,7 @@ fn target_and_goal(text: &str) -> (String, String) {
         lower.find(" for ").map_or((text, ""), |at| (&text[..at], &text[at + 5..]))
     };
     let goal: String = goal.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
-    (target.trim().trim_matches(['"', '\'']).to_string(), goal)
+    (scan::plain(target.trim().trim_matches(['"', '\'']), 400), goal)
 }
 
 /// A command line given in backticks, in a fence, or after `$`.
@@ -233,7 +236,7 @@ fn find(data: &Path, project: Option<&Path>, target: &str) -> Result<Found, Stri
     if target.is_empty() || target == "." {
         let project = project.ok_or(set_first)?;
         let name = project.file_name().map_or("the project".into(), |name| name.to_string_lossy().into_owned());
-        return Ok(Found::Here(Source { kind: "project".into(), label: name, root: project.display().to_string(), commit: None }));
+        return Ok(Found::Here(Source { kind: "project".into(), label: scan::plain(&name, 200), root: project.display().to_string(), commit: None }));
     }
     let inside = project.and_then(|project| Some((project.canonicalize().ok()?, project.join(target).canonicalize().ok()?)));
     if let Some((project, dir)) = inside.filter(|(project, dir)| dir.starts_with(project) && dir.is_dir()) {
@@ -331,6 +334,8 @@ fn note_of(map: &Map) -> String {
     if skipped.secret > 0 { left.push(format!("{} that hold secrets by their name, never opened", skipped.secret)); }
     if skipped.too_big > 0 { left.push(format!("{} that are too large", skipped.too_big)); }
     if skipped.links > 0 { left.push(format!("{} links", skipped.links)); }
+    if skipped.not_text > 0 { left.push(format!("{} that are not text or of a kind it does not know", skipped.not_text)); }
+    if !skipped.folders.is_empty() { left.push(format!("folders called {}", skipped.folders.join(", "))); }
     if !left.is_empty() { out.push_str(&format!("Left out: {}.\n", left.join("; "))); }
     if let Some(limit) = &skipped.stopped { out.push_str(&format!("The map is not complete: reading stopped at {limit}.\n")); }
     if !map.not_followed.is_empty() { out.push_str(&format!("Counted, but not read for what they lead to: {}.\n", map.not_followed.join(", "))); }
@@ -449,7 +454,6 @@ fn words_of_command(map: &intent::CommandMap) -> String {
     for caution in &map.cautions {
         out.push_str(&format!("{caution}\n"));
     }
-    // Words of a command that a person pasted must not start a line of their own that means something here.
     out.trim_end().to_string()
 }
 
@@ -508,9 +512,12 @@ fn act(engine: &Arc<Engine>, ok: &Approved) -> Result<String, String> {
         return Err("the files are not the ones on the card any more".into());
     }
     let made = assemble::write(&map, &plan, Path::new(action["to"].as_str().unwrap_or("")))?;
-    let checked = if made.broken.is_empty() { "Read again afterwards: every link between the files leads to a file in the copy.".into() }
+    let mut checked = if made.broken.is_empty() { "Read again afterwards: every link between the files leads to a file in the copy.".to_string() }
         else { format!("Read again afterwards: {} links lead nowhere in the copy, such as {}.", made.broken.len(), made.broken.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) };
-    Ok(format!("Put {} files of {} together in {}. {checked} REASSEMBLY.md in it says where they come from, what they need and in what order to read them. Nothing was installed or run, so whether it builds is not known yet.", made.files, map.name, made.folder.display()))
+    if !plan.beside.is_empty() {
+        checked.push_str(&format!(" {} named files are not text, too large or secret by name and were not copied, such as {}.", plan.beside.len(), plan.beside.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+    }
+    Ok(format!("Put {} files of {} together in {}. {checked} {} in it says where they come from, what they need and in what order to read them. Nothing was installed or run, so whether it builds is not known yet.", made.files, map.name, made.folder.display(), made.note))
 }
 
 // ---- For the window ----

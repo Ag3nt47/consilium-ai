@@ -26,6 +26,8 @@ test("what a part uses and what uses it are kept apart", () => {
 test("what the map leaves out is said", () => {
   const said = leftOut(map).join(" ");
   for (const words of ["1 file holds a secret", "2 files are too large", "Zig", "1 name leads"]) assert.ok(said.includes(words), words);
+  const more = leftOut({ ...map, skipped: { ...map.skipped, not_text: 3, folders: ["build"] } }).join(" ");
+  assert.ok(more.includes("3 files are not text") && more.includes("A copy leaves them out") && more.includes("build"));
   assert.ok(leftOut({ ...map, skipped: { ...map.skipped, stopped: "4000 files" } })[0].includes("not complete"));
 });
 

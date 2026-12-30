@@ -137,6 +137,7 @@ function PartsView({ map, ctx, on, onClose }: { map: ProjectMap; ctx: PanelProps
       {plan.packages.length > 0 && <p>Packages it needs: {plan.packages.map((item) => `${item.name} ${item.version}`.trim()).join(", ")}.</p>}
       {plan.unlisted.length > 0 && <p>Named in the code but on no list: {plan.unlisted.join(", ")}.</p>}
       {plan.changed.length > 0 && <p className="kit-error" role="alert">Changed since the map was made: {plan.changed.slice(0, 5).join(", ")}. Take the project apart again before a copy is made.</p>}
+      {plan.beside.length > 0 && <p className="deconstruct-caution">Named by these files and not copied, because they are not text, too large or secret by name: {plan.beside.slice(0, 8).join("; ")}{plan.beside.length > 8 ? "; and more" : ""}. Bring them over yourself.</p>}
       {plan.missing.length > 0 && <p className="kit-note">Already missing in the original: {plan.missing.slice(0, 5).join("; ")}.</p>}
       <div className="kit-row">
         <button type="button" className="btn" disabled={!on || asking || !ctx.conversation || plan.changed.length > 0} onClick={() => void ask()}>Copy them to a new folder…</button>

@@ -48,6 +48,8 @@ pub fn step(engine: &Arc<Engine>, _first: bool) {
             continue;
         }
         let Some(proposal) = read else { continue };
+        // What the person asks for themselves never comes this way, so a file that says so is none of ours.
+        if proposal.action["by"].as_str().is_none_or(|by| by == "you" || crate::agents::by_id(by).is_none()) { continue }
         if let Err(why) = crate::feature_approval::ask(engine, &proposal.conversation, &proposal.feature, proposal.action) {
             let _ = engine.note(&proposal.conversation, &format!("A proposal in the reply above was dropped: {why}"));
         }

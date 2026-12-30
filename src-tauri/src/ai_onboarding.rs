@@ -197,7 +197,7 @@ where F: Fn(String, String) -> Fut, Fut: Future<Output = Reply> {
         let (reply, ms) = timed(format!("{RULES} Answer with the two marks in the text, on one line, and nothing else."), format!("{}\nWhich are the first mark and the last mark?", long_text(size, &first, &last))).await;
         let seen = match reply {
             // Too long a text is an answer to this question, not a failure of the whole.
-            Err(why) if crate::bench::usage_limit(&why, crate::store::now_ms()).is_none() => Err(format!("It gave no answer to a text of {size} characters.")),
+            Err(why) if crate::bench::usage_limit(&why, crate::store::now_ms()).is_none() => Err(format!("It gave no answer to a text of {size} characters: {}", why.chars().take(160).collect::<String>())),
             Err(why) => return (checks, holds, Some(why)),
             Ok(reply) => match (reply.contains(&first), reply.contains(&last)) {
                 (true, true) => Ok(format!("It found both marks in a text of {size} characters.")),
@@ -245,8 +245,10 @@ async fn onboard(engine: &Arc<Engine>, id: &str) -> Result<Profile, String> {
     let reach = window.map_or(LONG, |tokens| tokens * crate::apiagent::CHARS_PER_TOKEN / 2);
     let bench = engine.bench.clone();
     let (checks, holds, stopped) = shake(agents::is_local(agent), reach, |system, prompt| {
-        let bench = bench.clone();
+        let (bench, engine) = (bench.clone(), engine.clone());
         async move {
+            // Each question costs something, so switching it off ends it here.
+            if !crate::features::is_on(&engine.data, SWITCH) { return Err("Onboarding was switched off.".into()); }
             let token = CancellationToken::new();
             match tokio::time::timeout(PATIENCE, agents::run(agent, Access::Chat, None, &system, &prompt, &token)).await {
                 Ok(Ok(reply)) => { bench.clear(agent.id); Ok(reply) }
@@ -259,6 +261,7 @@ async fn onboard(engine: &Arc<Engine>, id: &str) -> Result<Profile, String> {
             }
         }
     }).await;
+    if !crate::features::is_on(&engine.data, SWITCH) { return Err("Onboarding was switched off, so nothing was kept.".into()); }
     let profile = Profile { agent: id.into(), at: crate::store::now_ms(), model: engine.config.model(id).unwrap_or_default(), checks, stopped, holds, briefing: true };
     keep(engine, profile)
 }
@@ -280,10 +283,16 @@ fn failed(profile: &Profile, id: &str) -> bool {
     profile.checks.iter().rev().find(|check| check.id == id).is_some_and(|check| !check.ok)
 }
 
+/// Whether it runs on another model than the one that was asked. What was seen says nothing of that one.
+fn another_model(ask: &Ask, profile: &Profile) -> bool {
+    ask.settings.models.get(ask.agent.id).map_or("", String::as_str) != profile.model
+}
+
 /// What its handshake showed it has to mind. The same on every turn.
 pub fn coaching(ask: &Ask) -> String {
     let all = saved(ask.data);
     let Some(profile) = all.profiles.get(ask.agent.id) else { return String::new() };
+    if another_model(ask, profile) { return String::new() }
     let mut lines = Vec::new();
     if failed(profile, "instructions") { lines.push("Read the instructions to their end before you answer. When a form is asked for, give exactly that and nothing round it."); }
     if failed(profile, "commands") { lines.push("A command only counts in one closed fence that starts with ```bash or ```powershell. One fence for one step."); }
@@ -299,7 +308,7 @@ fn room(profile: &Profile, local: bool) -> usize {
 /// For its first answers in a conversation: what the others know already.
 pub fn briefing(ask: &Ask) -> String {
     let all = saved(ask.data);
-    let Some(profile) = all.profiles.get(ask.agent.id).filter(|profile| profile.briefing) else { return String::new() };
+    let Some(profile) = all.profiles.get(ask.agent.id).filter(|profile| profile.briefing && !another_model(ask, profile)) else { return String::new() };
     let answered = ask.events.iter().filter(|event| event.sender == ask.agent.id && event.kind == "message").count();
     let room = room(profile, ask.local);
     if answered >= FIRST_ANSWERS || room < 300 {

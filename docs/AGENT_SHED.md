@@ -8,7 +8,7 @@ Keeps specialised agents beside the built-in ones. An agent is a role, its instr
 
 Creating, changing, retiring, bringing back and purging each put a card into the chat and happen once, after your yes. An AI can propose an agent, a change or a retirement in an `agent-proposal` fence, which becomes such a card. It cannot propose a purge. If the agent changed after you were asked, the yes does nothing.
 
-The last eight versions are kept. A purge deletes them all and leaves the name, the number of versions and the time. Results of work it already did stay in the chats and in the Agent Roster.
+The last eight versions are kept. A purge deletes them all from the shed and leaves the name, the number of versions and the time. Results of work it already did stay in the chats and in the Agent Roster.
 
 The shed holds 64 agents and lives in `agent-shed.json` in the data folder.
 
@@ -24,6 +24,6 @@ What an AI says about itself is not asked, since a program cannot check it. One 
 
 From then on:
 
-- It is reminded in every chat of what it missed.
+- It is reminded in every chat of what it missed. Reminders and briefing stop when it is set to another model, until you ask it again.
 - For its first three answers in a chat it is given a briefing: its access, who else is in the council and what you asked before. The briefing is at most a tenth of the length it was seen to hold.
 - The skill vault, the project map and the Agent Shed reach it like everyone else, each while its own switch is on.

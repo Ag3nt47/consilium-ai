@@ -29,6 +29,7 @@ export function SkillVaultPanel({ ctx, onClose }: PanelProps) {
 }
 
 function Skills({ data, refresh }: { data: VaultView; refresh: () => Promise<void> }) {
+  const { on } = useCapability("skill_vault");
   const [editing, setEditing] = useState<{ draft: Draft; imported: boolean; old: boolean } | null>(null);
   const [error, setError] = useState("");
   const file = useRef<HTMLInputElement>(null);
@@ -47,17 +48,17 @@ function Skills({ data, refresh }: { data: VaultView; refresh: () => Promise<voi
   if (editing) return <Editor {...editing} onDone={async () => { setEditing(null); await refresh(); }} onLeave={() => setEditing(null)} />;
   return <>
     <div className="kit-row">
-      <button type="button" className="btn" onClick={() => setEditing({ draft: EMPTY, imported: false, old: false })}>Write a skill</button>
-      <button type="button" className="btn ghost" onClick={() => file.current?.click()}>Import a Markdown file…</button>
+      <button type="button" className="btn" disabled={!on} onClick={() => setEditing({ draft: EMPTY, imported: false, old: false })}>Write a skill</button>
+      <button type="button" className="btn ghost" disabled={!on} onClick={() => file.current?.click()}>Import a Markdown file…</button>
       <input ref={file} type="file" hidden accept=".md,.txt,text/markdown,text/plain" onChange={(event) => { void take(event.target.files?.[0]); event.target.value = ""; }} />
     </div>
     {error && <p className="kit-error" role="alert">{error}</p>}
     {!data.skills.length && <EmptyState title="The vault is empty.">Write a skill, import one, or let an AI propose one in a chat while this is on.</EmptyState>}
-    {data.skills.map((skill) => <SkillCard key={skill.id} skill={skill} edit={() => void edit(skill)} refresh={refresh} />)}
+    {data.skills.map((skill) => <SkillCard key={skill.id} skill={skill} on={on} edit={() => void edit(skill)} refresh={refresh} />)}
   </>;
 }
 
-function SkillCard({ skill, edit, refresh }: { skill: Skill; edit: () => void; refresh: () => Promise<void> }) {
+function SkillCard({ skill, on, edit, refresh }: { skill: Skill; on: boolean; edit: () => void; refresh: () => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [shown, setShown] = useState(skill.version);
   const [removing, setRemoving] = useState(false);
@@ -75,15 +76,15 @@ function SkillCard({ skill, edit, refresh }: { skill: Skill; edit: () => void; r
     {(skill.problem || error) && <p className="kit-error" role="alert">{skill.problem || error}</p>}
     <div className="kit-row">
       <button type="button" className="btn ghost" aria-expanded={open} onClick={() => setOpen((now) => !now)}>{open ? "Close" : "Read"}</button>
-      <button type="button" className="btn ghost" onClick={edit}>Change</button>
-      <button type="button" className="btn ghost" onClick={() => press(skill.retired ? "restore" : "retire")}>{skill.retired ? "Use again" : "Retire"}</button>
+      <button type="button" className="btn ghost" disabled={!on} onClick={edit}>Change</button>
+      <button type="button" className="btn ghost" disabled={!on && skill.retired} onClick={() => press(skill.retired ? "restore" : "retire")}>{skill.retired ? "Use again" : "Retire"}</button>
       <button type="button" className="btn ghost" onClick={() => setRemoving(true)}>Remove…</button>
     </div>
     {open && <div className="fields">
       {skill.versions.length > 1 && <div className="fields-row"><label>Version<select value={shown} onChange={(event) => setShown(Number(event.target.value))}>
         {skill.versions.map((item) => <option key={item.version} value={item.version}>{item.version}, {dateAndTime(item.at)}</option>)}
       </select></label>
-        {shown !== skill.version && <button type="button" className="btn" onClick={() => press("use")}>Use version {shown}</button>}</div>}
+        {shown !== skill.version && <button type="button" className="btn" disabled={!on} onClick={() => press("use")}>Use version {shown}</button>}</div>}
       {unread ? <p className="kit-error" role="alert">{unread}</p> : <pre className="kit-exact fields-text" tabIndex={0}>{text}</pre>}
       <p className="kit-note">SHA-256 <code>{skill.versions.find((item) => item.version === shown)?.sha256}</code></p>
     </div>}

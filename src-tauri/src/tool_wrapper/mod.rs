@@ -32,7 +32,8 @@ const TIME: Duration = Duration::from_secs(10);
 const HELP_BYTES: usize = 256 * 1024;
 const MAX_TOOLS: usize = 60;
 /// A wrapper round one of these would pass on anything whatever, so it would promise what it cannot keep.
-const NOT_WRAPPED: &[&str] = &["sh", "bash", "zsh", "dash", "fish", "cmd", "powershell", "pwsh", "sudo", "doas", "su", "runas", "env", "eval", "xargs", "ssh", "node", "python", "python3", "perl", "ruby"];
+const NOT_WRAPPED: &[&str] = &["sh", "bash", "zsh", "dash", "fish", "cmd", "powershell", "pwsh", "sudo", "doas", "su", "runas", "env", "eval", "xargs", "ssh", "node", "python", "perl", "ruby",
+    "ksh", "csh", "tcsh", "busybox", "nodejs", "deno", "bun", "npx", "bunx", "uvx", "pypy", "php", "lua", "awk", "gawk", "mawk", "nohup", "nice", "time", "timeout", "exec", "command", "wsl", "cscript", "wscript", "mshta", "rundll", "start"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Tool {
@@ -73,6 +74,11 @@ fn change<T>(data: &Path, act: impl FnOnce(&mut Vec<Tool>) -> Result<T, String>)
 
 fn keep(data: &Path, tool: Tool) -> Result<Tool, String> {
     change(data, |all| {
+        let mut tool = tool;
+        // Read again, the wrapper that is there goes on as it is, as long as all it passes on is still known.
+        if let Some(known) = all.iter().find(|known| known.id == tool.id && known.program == tool.program && known.before == tool.before) {
+            if tool.allowed.is_empty() && !known.allowed.is_empty() && write::chosen(&tool, &known.allowed).is_ok() { tool.allowed = known.allowed.clone(); }
+        }
         all.retain(|known| known.id != tool.id);
         if all.len() >= MAX_TOOLS {
             return Err("Remove a wrapper first: there are as many as are kept.".into());
@@ -97,7 +103,9 @@ fn locate(name: &str) -> Result<PathBuf, String> {
         return Err("Give the name of a program, such as ffmpeg.".into());
     }
     let bare = name.to_ascii_lowercase();
-    if NOT_WRAPPED.contains(&bare.trim_end_matches(".exe")) {
+    // python3 and python3.12 are python.
+    let bare = bare.trim_end_matches(".exe");
+    if NOT_WRAPPED.contains(&bare.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-')) {
         return Err(format!("{name} runs anything it is given, so a wrapper round it could not hold anything back."));
     }
     for dir in crate::searchpath::dirs().into_iter().filter(|dir| dir.is_absolute()) {
@@ -200,7 +208,7 @@ pub struct Found {
 
 fn project_tools(data: &Path) -> Vec<Found> {
     let mut out = Vec::new();
-    for map in crate::deconstruct::kept(data).into_iter().take(12) {
+    for map in crate::deconstruct::kept(data, 12) {
         for (name, file) in map.programs() {
             if !out.iter().any(|known: &Found| known.name == name && known.project == map.name) {
                 out.push(Found { map: map.id.clone(), project: map.name.clone(), name, file });
@@ -296,7 +304,9 @@ fn save(data: &Path, id: &str, allowed: &[String], shown: &str) -> Result<String
     }
     let write = |path: &str, text: &str| crate::store::write_atomic(Path::new(path), text.as_bytes()).map_err(|e| format!("The wrapper could not be saved: {e}"));
     write(&made.sh_path, &made.sh)?;
-    write(&made.ps1_path, &made.ps1)?;
+    // Windows PowerShell reads a file without this mark in the system's old character set, and a
+    // folder with an accent in its name would not be found.
+    write(&made.ps1_path, &format!("\u{FEFF}{}", made.ps1))?;
     change(data, |all| { if let Some(tool) = all.iter_mut().find(|tool| tool.id == id) { tool.allowed = allowed.to_vec(); } Ok(()) })?;
     if !crate::features::is_on(data, crate::skill_vault::SWITCH) {
         return Ok("The wrapper is saved. The skill vault is off, so the AIs are not told of it.".into());
@@ -314,7 +324,9 @@ fn forget(data: &Path, id: &str) -> Result<(), String> {
         let tool = all.remove(at);
         for ending in ["sh", "ps1"] { let _ = std::fs::remove_file(folder(data).join(format!("{}.{ending}", tool.id))); }
         Ok(())
-    })
+    })?;
+    // Nobody is told to use a script that is gone.
+    crate::skill_vault::retire_wrapper(data, id)
 }
 
 // ---- For the window ----
@@ -382,6 +394,7 @@ pub async fn tool_wrapper_forget(state: tauri::State<'_, crate::AppState>, id: S
     crate::ui_request::blocking(move || {
         forget(&engine.data, &id)?;
         engine.ui.signal(CHANGED, &json!({}));
+        engine.ui.signal("skill_vault/changed", &json!({}));
         Ok(())
     }).await
 }

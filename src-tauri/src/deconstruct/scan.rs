@@ -42,6 +42,9 @@ pub struct FileFact {
     /// Neighbours it names that are not there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
+    /// Files it names that are there and are not in the map: a picture, a file that is too large.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -71,6 +74,9 @@ pub struct Skipped {
     pub too_big: u32,
     pub not_text: u32,
     pub links: u32,
+    /// Folders passed over because of their name, such as node_modules or build.
+    #[serde(default)]
+    pub folders: Vec<String>,
     /// The limit that ended the walk early, if one did.
     pub stopped: Option<String>,
 }
@@ -151,7 +157,7 @@ pub fn folder(root: &Path) -> Result<Scan, String> {
     }
     scan.packages.sort_by(|a, b| (&a.kind, &a.name, a.dev, &a.manifest).cmp(&(&b.kind, &b.name, b.dev, &b.manifest)));
     scan.packages.dedup_by(|a, b| a.kind == b.kind && a.name == b.name && a.manifest == b.manifest);
-    let known = Known::new(&found.texts, &scan.packages);
+    let known = Known::new(&found.texts, &found.others, &scan.packages);
     for (path, text) in &found.texts {
         let mut fact = FileFact {
             path: path.clone(), language: language(path).into(), bytes: text.len() as u64,
@@ -164,6 +170,7 @@ pub fn folder(root: &Path) -> Result<Scan, String> {
         leads.files.remove(path);
         fact.uses = leads.files.into_iter().collect();
         fact.packages = leads.packages.into_iter().map(|name| plain(&name, 120)).filter(|name| !name.is_empty()).collect();
+        fact.beside = leads.beside.into_iter().collect();
         fact.missing = leads.missing.into_iter().map(|name| plain(&name, 160)).collect();
         scan.files.push(fact);
     }
@@ -173,8 +180,13 @@ pub fn folder(root: &Path) -> Result<Scan, String> {
 #[derive(Default)]
 struct Walked {
     texts: BTreeMap<String, String>,
+    /// Files that are there and were not read, so that a file that names one is not told it is missing.
+    others: BTreeSet<String>,
     skipped: Skipped,
 }
+
+/// So many files that are not read are remembered by name.
+const MAX_OTHERS: usize = 20_000;
 
 fn walk(root: &Path) -> Result<Walked, String> {
     let started = Instant::now();
@@ -185,19 +197,34 @@ fn walk(root: &Path) -> Result<Walked, String> {
     let mut folders = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
     std::fs::read_dir(root).map_err(|e| format!("The folder could not be read: {e}"))?;
     while let Some((dir, depth)) = folders.pop_front() {
+        // A folder tree without a single text would never reach the check below.
+        if started.elapsed() > MAX_TIME {
+            out.skipped.stopped = Some(format!("{} seconds", MAX_TIME.as_secs()));
+            return Ok(out);
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let Ok(kind) = entry.file_type() else { continue };
             let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = || entry.path().strip_prefix(root).unwrap_or(&entry.path()).to_string_lossy().replace('\\', "/");
+            let beside = |out: &mut Walked| if out.others.len() < MAX_OTHERS { out.others.insert(rel()); };
             if kind.is_symlink() {
+                beside(&mut out);
                 out.skipped.links += 1;
                 continue;
             }
             if kind.is_dir() {
-                if !name.chars().any(char::is_control) && !name.starts_with('.') && !NOT_WRITTEN_HERE.contains(&name.as_str()) && depth < MAX_DEPTH {
+                if name.chars().any(char::is_control) || name.starts_with('.') {
+                    continue;
+                }
+                if NOT_WRITTEN_HERE.contains(&name.as_str()) {
+                    if !out.skipped.folders.contains(&name) { out.skipped.folders.push(name); }
+                } else if depth < MAX_DEPTH {
                     folders.push_back((entry.path(), depth + 1));
+                } else {
+                    out.skipped.stopped = Some(format!("{MAX_DEPTH} folders deep"));
                 }
                 continue;
             }
@@ -206,6 +233,7 @@ fn walk(root: &Path) -> Result<Walked, String> {
                 continue;
             }
             if is_secret(&name) {
+                beside(&mut out);
                 out.skipped.secret += 1;
                 continue;
             }
@@ -213,6 +241,7 @@ fn walk(root: &Path) -> Result<Walked, String> {
                 continue;
             }
             if language(&name).is_empty() {
+                beside(&mut out);
                 out.skipped.not_text += 1;
                 continue;
             }
@@ -230,17 +259,18 @@ fn walk(root: &Path) -> Result<Walked, String> {
                 return Ok(out);
             }
             if entry.metadata().map_or(true, |meta| meta.len() > MAX_FILE_BYTES) {
+                beside(&mut out);
                 out.skipped.too_big += 1;
                 continue;
             }
             let path = entry.path();
             let Some(text) = std::fs::read(&path).ok().filter(|bytes| !bytes.contains(&0)).and_then(|bytes| String::from_utf8(bytes).ok()) else {
+                beside(&mut out);
                 out.skipped.not_text += 1;
                 continue;
             };
             read += text.len() as u64;
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            out.texts.insert(rel, text);
+            out.texts.insert(rel(), text);
         }
     }
     Ok(out)
@@ -287,14 +317,21 @@ fn read_manifest(path: &str, text: &str, scan: &mut Scan) {
 
 fn package(scan: &mut Scan, manifest: &str, kind: &str, name: &str, version: &str, dev: bool) {
     scan.packages.push(Package {
-        name: plain(name, 120), version: plain(version, 80), kind: kind.into(), dev, manifest: manifest.into(),
+        // An address of a package can hold a token too.
+        name: plain(name, 120), version: plain(&without_login(&crate::redact::scrub(version)), 80), kind: kind.into(), dev, manifest: manifest.into(),
     });
+}
+
+/// An address without the name and password in it.
+fn without_login(text: &str) -> String {
+    static LOGIN: LazyLock<Regex> = LazyLock::new(|| pattern(r"://[^/@\s]+@"));
+    LOGIN.replace_all(text, "://").into_owned()
 }
 
 fn command(scan: &mut Scan, from: &str, name: &str, run: &str) {
     if scan.commands.len() < 200 && !scan.commands.iter().any(|known| known.from == from && known.name == plain(name, 80)) {
         // A script can hold a token that somebody pasted into it.
-        scan.commands.push(Command { name: plain(name, 80), run: plain(&crate::redact::scrub(run), 300), from: from.into() });
+        scan.commands.push(Command { name: plain(name, 80), run: plain(&without_login(&crate::redact::scrub(run)), 300), from: from.into() });
     }
 }
 
@@ -427,6 +464,7 @@ struct Leads {
     files: BTreeSet<String>,
     packages: BTreeSet<String>,
     missing: BTreeSet<String>,
+    beside: BTreeSet<String>,
 }
 
 /// `a/b/../c` as `a/c`. None when it leaves the folder.
@@ -454,6 +492,7 @@ fn nearest<'a, T>(roots: &'a BTreeMap<String, T>, path: &str) -> Option<(&'a str
 
 struct Known<'a> {
     texts: &'a BTreeMap<String, String>,
+    others: &'a BTreeSet<String>,
     /// Folders that hold a Cargo.toml, with the names of its dependencies as code writes them.
     crates: BTreeMap<String, HashMap<String, String>>,
     /// Folders that hold a go.mod, with the module's own name.
@@ -511,9 +550,9 @@ const PY_STANDARD: &str = " __future__ abc argparse array ast asyncio atexit bas
 const NODE_STANDARD: &str = " assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads zlib ";
 
 impl<'a> Known<'a> {
-    fn new(texts: &'a BTreeMap<String, String>, packages: &[Package]) -> Self {
+    fn new(texts: &'a BTreeMap<String, String>, others: &'a BTreeSet<String>, packages: &[Package]) -> Self {
         let mut known = Known {
-            texts, crates: BTreeMap::new(), go: BTreeMap::new(), go_packages: Vec::new(), pip: HashMap::new(), aliases: Vec::new(), by_name: HashMap::new(),
+            texts, others, crates: BTreeMap::new(), go: BTreeMap::new(), go_packages: Vec::new(), pip: HashMap::new(), aliases: Vec::new(), by_name: HashMap::new(),
         };
         for (path, text) in texts {
             let dir = folder_of(path).to_string();
@@ -553,6 +592,10 @@ impl<'a> Known<'a> {
 
     fn one_of(&self, base: &str, endings: &[&str]) -> Option<String> {
         endings.iter().map(|ending| format!("{base}{ending}")).find(|path| self.texts.contains_key(path))
+    }
+
+    fn is_there(&self, path: &str) -> bool {
+        self.texts.contains_key(path) || self.others.contains(path)
     }
 
     /// The one file whose path ends in `rel`. Two that do are no answer.
@@ -633,9 +676,11 @@ impl<'a> Known<'a> {
             },
             "HTML" => for found in MARKUP.captures_iter(text).filter(|found| !found[1].contains(':') && !found[1].starts_with("//")) {
                 let rel = &found[1];
-                let there = if let Some(rel) = rel.strip_prefix('/') { joined(dir, rel) } else { joined(dir, rel) };
+                // From the server's root, which is the page's folder or the project's.
+                let there = joined(dir, rel).filter(|file| !rel.starts_with('/') || self.is_there(file)).or_else(|| joined("", rel));
                 match there {
                     Some(file) if self.texts.contains_key(&file) => { leads.files.insert(file); }
+                    Some(file) if self.others.contains(&file) => { leads.beside.insert(file); }
                     // Pictures and what a build makes are not text here, so only pages and code count.
                     Some(file) if is_followed(super::scan::language(&file)) => { leads.missing.insert(rel.to_string()); }
                     _ => {}
@@ -660,7 +705,10 @@ impl<'a> Known<'a> {
         let there = joined(dir, rel).and_then(|base| self.one_of(&base, endings)).or_else(|| anywhere.then(|| self.ending_in(rel.trim_start_matches("./"))).flatten());
         match there {
             Some(file) => { leads.files.insert(file); }
-            None => { leads.missing.insert(rel.chars().take(160).collect()); }
+            None => match joined(dir, rel).filter(|file| self.others.contains(file)) {
+                Some(file) => { leads.beside.insert(file); }
+                None => { leads.missing.insert(rel.chars().take(160).collect()); }
+            },
         }
     }
 
@@ -692,7 +740,8 @@ impl<'a> Known<'a> {
         }));
         match there {
             Some(file) => { leads.files.insert(file); }
-            // A picture or a sound is no text and is not in the map, but it may well be there.
+            None if base.as_deref().is_some_and(|base| self.others.contains(base)) => leads.beside.extend(base),
+            // A picture or a sound that a build makes is no mistake.
             None if base.as_deref().is_none_or(|base| base.rsplit('/').next().is_none_or(|last| !last.contains('.')) || is_followed(language(base))) => {
                 leads.missing.insert(name.chars().take(160).collect());
             }
@@ -716,8 +765,10 @@ impl<'a> Known<'a> {
             }
         }
         for found in RUST_INCLUDE.captures_iter(text) {
-            if let Some(file) = joined(dir, &found[1]).filter(|file| self.texts.contains_key(file)) {
-                leads.files.insert(file);
+            match joined(dir, &found[1]) {
+                Some(file) if self.texts.contains_key(&file) => { leads.files.insert(file); }
+                Some(file) if self.others.contains(&file) => { leads.beside.insert(file); }
+                _ => {}
             }
         }
         let Some((root, needs)) = nearest(&self.crates, path) else { return };

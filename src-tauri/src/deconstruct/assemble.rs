@@ -41,6 +41,8 @@ pub struct Plan {
     pub changed: Vec<String>,
     /// Neighbours the files name that were not there when the map was made either.
     pub missing: Vec<String>,
+    /// Files they name that are there and do not go along, because they are not text or too large.
+    pub beside: Vec<String>,
     /// Stands for the list of files and what is in them.
     pub digest: String,
 }
@@ -99,6 +101,7 @@ pub fn plan(map: &Map, chosen: &[String], goal: &str) -> Result<Plan, String> {
     Ok(Plan {
         id: map.id.clone(), name: map.name.clone(), goal: goal.chars().take(300).collect(), stages,
         bytes: taken.iter().map(|file| file.bytes).sum(), missing: taken.iter().flat_map(|file| file.missing.iter().map(|name| format!("{} names {name}", file.path))).take(40).collect(),
+        beside: taken.iter().flat_map(|file| file.beside.iter().map(|name| format!("{} names {name}", file.path))).take(40).collect(),
         files: files.into_iter().collect(), packages, unlisted, along, changed, digest: scan::hash(list.as_bytes()),
     })
 }
@@ -124,6 +127,9 @@ pub fn words(plan: &Plan) -> String {
     if !plan.changed.is_empty() {
         out.push_str(&format!("Changed since it was mapped, so map it again before a copy is made: {}\n", plan.changed.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
     }
+    if !plan.beside.is_empty() {
+        out.push_str(&format!("Not text, too large or secret by name, so not in a copy. Bring them over yourself: {}{}\n", plan.beside.iter().take(8).cloned().collect::<Vec<_>>().join("; "), if plan.beside.len() > 8 { "; and more" } else { "" }));
+    }
     if !plan.missing.is_empty() {
         out.push_str(&format!("Already missing in the original: {}\n", plan.missing.iter().take(6).cloned().collect::<Vec<_>>().join("; ")));
     }
@@ -134,7 +140,10 @@ pub fn words(plan: &Plan) -> String {
 pub fn folder_name(name: &str) -> String {
     let plain: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let plain = plain.trim_matches('-').chars().take(48).collect::<String>();
-    if plain.is_empty() { "project".into() } else { plain }
+    // Names that Windows keeps for devices.
+    let upper = plain.to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str()) || (upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper.ends_with(|c: char| c.is_ascii_digit()));
+    if plain.is_empty() { "project".into() } else if device { format!("{plain}-project") } else { plain }
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -143,6 +152,8 @@ pub struct Made {
     pub files: usize,
     /// Links of the original that lead nowhere in the copy. Always checked, and meant to be none.
     pub broken: Vec<String>,
+    /// The name of the note that says where it all comes from.
+    pub note: String,
 }
 
 /// Copies the files of `plan` into `to`, which must not exist. On any failure what was copied is
@@ -153,6 +164,10 @@ pub fn write(map: &Map, plan: &Plan, to: &Path) -> Result<Made, String> {
     }
     let parent = to.parent().ok_or("There is no such place.")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("The folder could not be made: {e}"))?;
+    // The card names a place in the project. A link there would take the copy somewhere else.
+    if std::fs::symlink_metadata(parent).map_or(true, |meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} is a link to another place, so nothing was copied into it.", parent.display()));
+    }
     // Not create_dir_all: a folder that is there belongs to somebody.
     std::fs::create_dir(to).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { "That folder is there already, and nothing in it was touched.".to_string() } else { format!("The folder could not be made: {e}") })?;
     let done = copy(map, plan, to);
@@ -181,6 +196,10 @@ fn copy(map: &Map, plan: &Plan, to: &Path) -> Result<Made, String> {
         let target = to.join(rel);
         std::fs::create_dir_all(target.parent().unwrap_or(to)).map_err(|e| e.to_string())?;
         std::fs::write(&target, bytes).map_err(|e| format!("{path} could not be written: {e}"))?;
+        // A script that could be started can be started in the copy. What is read-only stays removable.
+        if let Some(rights) = std::fs::metadata(&from).ok().map(|meta| meta.permissions()).filter(|rights| !rights.readonly()) {
+            let _ = std::fs::set_permissions(&target, rights);
+        }
     }
     // Read it again, as if it were somebody else's.
     let again = scan::folder(to)?;
@@ -194,6 +213,8 @@ fn copy(map: &Map, plan: &Plan, to: &Path) -> Result<Made, String> {
     let source = if map.source.kind == "repo" { format!("{} at {}", map.source.label, map.source.commit.as_deref().unwrap_or("an unknown commit")) } else { map.source.label.clone() };
     let licence = map.licence.as_deref().unwrap_or("none was found, so ask its owner before you share this");
     let note = format!("# {}\n\nPut together by Consilium from {source}. Licence of the original: {licence}.\n\n{}\nNothing in here was run or installed. Every file is a copy, unchanged.\n", plan.name, words(plan).replace('\n', "\n\n"));
-    std::fs::write(to.join("REASSEMBLY.md"), note).map_err(|e| e.to_string())?;
-    Ok(Made { folder: to.to_path_buf(), files: plan.files.len(), broken })
+    // What was copied once and is taken apart again has such a note already, and that one is a copy.
+    let name = (1..).map(|count| if count == 1 { "REASSEMBLY.md".to_string() } else { format!("REASSEMBLY-{count}.md") }).find(|name| !to.join(name).exists()).unwrap_or_default();
+    std::fs::write(to.join(&name), note).map_err(|e| e.to_string())?;
+    Ok(Made { folder: to.to_path_buf(), files: plan.files.len(), broken, note: name })
 }

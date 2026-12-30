@@ -7,7 +7,7 @@ export interface Files { sh_path: string; sh: string; ps1_path: string; ps1: str
 
 const opt = (names: string, value: string, does: string): Opt => ({ names: names.split(" "), value, does });
 let tools: Tool[] = [{
-  id: "tool-packer", name: "packer", program: "/usr/bin/packer", before: [], version: "packer 3.2.0", read_from: "its --help", allowed: ["build", "--output"], at: Date.now() - 7_200_000,
+  id: "tool-packer", name: "packer", program: "/usr/bin/packer", before: [], version: "packer 3.2.0", read_from: "its --help", allowed: ["build", "-o"], at: Date.now() - 7_200_000,
   described: {
     usage: "packer [OPTIONS] <COMMAND>",
     commands: [opt("build", "", "Compile the pack"), opt("check", "", "Look without writing"), opt("publish", "", "Send the pack to the registry")],

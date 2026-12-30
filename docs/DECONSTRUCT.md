@@ -19,12 +19,12 @@ Only the project folder, repositories fetched before and attached files are read
 
 Files, parts, the links between them, circles, packages from the project's own lists, packages named in the code but on no list, and the commands the project says it has. Links come from reading import lines, not from a compiler, so a file that is loaded by a name made up at run time is missed. Languages that are counted but not followed are named on the map.
 
-Reading stops at 4,000 files, 48 MB or 20 seconds, and the map then says that it is not complete. Files that hold secrets by their name are never opened. Symbolic links are not followed.
+Reading stops at 4,000 files, 48 MB or 20 seconds, and the map then says that it is not complete. Files that hold secrets by their name are never opened. Symbolic links are not followed. Folders that usually hold what a tool made (`node_modules`, `build`, `dist`, `target`, `vendor` and the like) are passed over and named on the map.
 
 The AIs of that conversation are told the map in at most 1,700 characters, also those that cannot open the files.
 
 ## The copy
 
-`/reassemble` adds whatever the chosen parts lead to. The card names the new folder, the number of files, the size and a checksum of the list. The copy goes only into a folder that is not there yet. A file that changed since the map stops it. Afterwards the copy is read again and links that lead nowhere are named. `REASSEMBLY.md` in it says where the files come from, their licence, what they need and in which order to read them. Nothing is installed or run, so whether it builds is for you to try.
+`/reassemble` adds whatever the chosen parts lead to. The card names the new folder, the number of files, the size and a checksum of the list. The copy goes only into a folder that is not there yet. A file that changed since the map stops it. Afterwards the copy is read again and links that lead nowhere are named. `REASSEMBLY.md` in it says where the files come from, their licence, what they need and in which order to read them. Only text files up to 512 KB are in a map, so pictures, fonts and other binary files are not copied; those that the copied files name are listed before you approve and in the note. Hidden files are left out too. Nothing is installed or run, so whether it builds is for you to try.
 
 Maps are kept in `deconstructions` in the data folder, the newest 40.

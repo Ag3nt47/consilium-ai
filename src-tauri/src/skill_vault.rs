@@ -194,6 +194,14 @@ pub fn save_wrapper(data: &Path, draft: Draft) -> Result<Skill, String> {
     save(data, draft, "wrapper")
 }
 
+/// Takes the skill about a wrapper out of use, if there is one.
+pub fn retire_wrapper(data: &Path, id: &str) -> Result<(), String> {
+    if !list(data).iter().any(|skill| skill.id == id && skill.origin == "wrapper" && !skill.retired) {
+        return Ok(());
+    }
+    with(data, id, |skill| { skill.retired = true; Ok(()) })
+}
+
 fn with(data: &Path, id: &str, act: impl FnOnce(&mut Skill) -> Result<(), String>) -> Result<(), String> {
     change(data, |all| act(all.iter_mut().find(|skill| skill.id == id).ok_or("There is no such skill.")?))
 }
@@ -352,6 +360,11 @@ fn act(engine: &Arc<Engine>, ok: &Approved) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let draft: Draft = serde_json::from_value(action["draft"].clone()).map_err(|_| "the proposal cannot be read.")?;
+    // The card says that the text stands in a message above. It has to.
+    let by = action["by"].as_str().unwrap_or("");
+    if !engine.store.load(ok.conversation())?.iter().any(|event| event.sender == by && proposed(&event.text).is_some_and(|found| found.as_ref() == Ok(&draft))) {
+        return Err("the message with that text is not in this chat.".into());
+    }
     let now = list(&engine.data).into_iter().find(|skill| skill.id == draft.id).map_or(0, |skill| skill.version);
     if action["replaces"].as_u64() != Some(now as u64) || action["sha256"].as_str() != Some(&sha256(&draft.text)) {
         return Err("the vault changed since you were asked. Let it be proposed again.".into());
@@ -454,6 +467,11 @@ fn view(data: &Path) -> View {
     View { skills, offers: offers(data), folder: folder(data).display().to_string() }
 }
 
+/// Taking a skill out of use is always possible. Putting one in is not while the vault is off.
+fn switched_on(engine: &Engine) -> Result<(), String> {
+    if crate::features::is_on(&engine.data, SWITCH) { Ok(()) } else { Err("The skill vault is switched off.".into()) }
+}
+
 fn changed(engine: &Engine) {
     engine.ui.signal(CHANGED, &json!({}));
 }
@@ -480,6 +498,7 @@ pub async fn skill_vault_read(state: tauri::State<'_, crate::AppState>, id: Stri
 pub async fn skill_vault_save(state: tauri::State<'_, crate::AppState>, draft: Draft, imported: bool) -> Result<Skill, String> {
     let engine = state.engine.clone();
     crate::ui_request::blocking(move || {
+        switched_on(&engine)?;
         let kept = save(&engine.data, draft, if imported { "imported" } else { "written" })?;
         changed(&engine);
         Ok(kept)
@@ -493,8 +512,8 @@ pub async fn skill_vault_change(state: tauri::State<'_, crate::AppState>, id: St
     crate::ui_request::blocking(move || {
         match act.as_str() {
             "retire" => with(&engine.data, &id, |skill| { skill.retired = true; Ok(()) }),
-            "restore" => with(&engine.data, &id, |skill| { skill.retired = false; Ok(()) }),
-            "use" => use_version(&engine.data, &id, version.ok_or("Choose a version.")?),
+            "restore" => switched_on(&engine).and_then(|()| with(&engine.data, &id, |skill| { skill.retired = false; Ok(()) })),
+            "use" => switched_on(&engine).and_then(|()| version.ok_or("Choose a version.".into())).and_then(|version| use_version(&engine.data, &id, version)),
             "remove" => remove(&engine.data, &id),
             _ => Err("That cannot be done with a skill.".into()),
         }?;

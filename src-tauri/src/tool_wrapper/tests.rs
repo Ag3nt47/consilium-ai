@@ -134,6 +134,51 @@ fn the_script_passes_on_what_was_chosen_and_refuses_the_rest() {
     assert!(!Path::new(&made.sh_path).exists() && !Path::new(&made.ps1_path).exists() && list(&data.0).is_empty());
 }
 
+/// A word after an option can be its value or a command. No guess may let another command through.
+#[test]
+fn no_command_that_was_not_chosen_gets_through() {
+    let Some(sh) = crate::searchpath::dirs().into_iter().map(|dir| dir.join("sh")).find(|path| path.is_file() && std::env::consts::OS != "windows") else { return };
+    let data = temp("wrapper-commands");
+    let run = |allowed: &[&str], arguments: &[&str]| {
+        let tool = tool("/bin/echo", &["GOT"]);
+        let allowed = picked(allowed);
+        let (options, commands) = write::chosen(&tool, &allowed).unwrap();
+        let path = data.0.join("w.sh");
+        std::fs::write(&path, write::posix(&tool, &options, &commands)).unwrap();
+        let out = std::process::Command::new(&sh).arg(&path).args(arguments).output().unwrap();
+        (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    // `packer -o build check` would run check, with build as the place to write to.
+    for refused in [&["-o", "build", "check"][..], &["-o", "x", "build"], &["build check"], &[""], &["build", "-o --color"]] {
+        assert_eq!(run(&["build", "check", "-o", "--color"], refused), (64, String::new()), "{refused:?}");
+    }
+    assert_eq!(run(&["build", "-o"], &["build", "-o", "check"]), (0, "GOT build -o check".into()));
+    // Options only: nothing that could be a command.
+    assert_eq!(run(&["--color"], &["--color=never"]), (0, "GOT --color=never".into()));
+    for refused in [&["check"][..], &["--color", "check"], &["--", "check"]] {
+        assert_eq!(run(&["--color"], refused), (64, String::new()), "{refused:?}");
+    }
+}
+
+#[test]
+fn the_powershell_script_holds_the_same_gates() {
+    let packer = tool("/opt/packer", &[]);
+    let made = |allowed: &[&str]| { let allowed = picked(allowed); let (options, commands) = write::chosen(&packer, &allowed).unwrap(); write::powershell(&packer, &options, &commands) };
+    let both = made(&["build", "-o"]);
+    assert!(both.contains("$commands -cnotcontains $first") && both.contains("-isnot [string]") && both.contains("$options -cnotcontains $name") && both.contains("'-o', '--output'"));
+    assert!(!both.contains("none was chosen") && made(&["-o"]).matches("none was chosen").count() == 2 && !made(&["-o"]).contains("$first"));
+    let data = temp("wrapper-ps1");
+    let kept = keep(&data.0, packer.clone()).unwrap();
+    let files = files(&data.0, &kept, &picked(&["-o"])).unwrap();
+    save(&data.0, &kept.id, &picked(&["-o"]), &files.sha256).unwrap();
+    assert!(std::fs::read(&files.ps1_path).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]), "older PowerShells need the mark");
+    // Reading the help again leaves a wrapper in use that still fits.
+    assert_eq!(keep(&data.0, packer.clone()).unwrap().allowed, ["-o"]);
+    let mut other = packer;
+    other.described.options.clear();
+    assert!(keep(&data.0, other).unwrap().allowed.is_empty());
+}
+
 #[test]
 fn saving_puts_the_description_into_the_vault_when_that_is_on() {
     let data = temp("wrapper-vault");
@@ -143,11 +188,15 @@ fn saving_puts_the_description_into_the_vault_when_that_is_on() {
     let made = files(&data.0, &packer, &allowed).unwrap();
     assert!(made.skill.contains("`-o, --output <FILE>`: Where to write the result") && !made.skill.contains("--force") && made.skill.contains(&made.sh_path));
     assert!(save(&data.0, "tool-packer", &allowed, &made.sha256).unwrap().contains("tool-packer version 1"));
+    let index = || std::fs::read_to_string(data.0.join("skill-vault/INDEX.md")).unwrap();
+    assert!(index().contains("tool-packer"));
+    forget(&data.0, "tool-packer").unwrap();
+    assert!(!index().contains("tool-packer"), "nobody is told to use a script that is gone");
 }
 
 #[test]
 fn only_a_plain_program_on_the_search_path_is_taken() {
-    for bad in ["", "../x", "/bin/ls", "a b", "-x", "bash", "SUDO", "python3", "no-such-program-here", "a;b"] {
+    for bad in ["", "../x", "/bin/ls", "a b", "-x", "bash", "SUDO", "python3", "python3.12", "ksh", "busybox", "no-such-program-here", "a;b"] {
         assert!(locate(bad).is_err(), "{bad}");
     }
 }

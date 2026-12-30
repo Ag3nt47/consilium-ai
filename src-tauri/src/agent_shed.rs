@@ -225,23 +225,37 @@ pub fn approval_words(action: &Value) -> Result<String, String> {
         }
         Some("retire") => format!("retire the agent {role} (version {version}){by}. It gets no more work and can be brought back"),
         Some("restore") => format!("bring back the agent {role} (version {version}){by}, so that the council can give it work again"),
-        Some("purge") => format!("purge the agent {role}: delete its instructions and all its versions for good. Work it already did stays in the chats and in the roster"),
+        Some("purge") => format!("purge the agent {role}: delete its instructions and all its versions from the shed for good. What already stands in the chats and in the roster stays there"),
         _ => return Err("That is nothing the shed does.".into()),
     })
 }
 
 pub fn approved(engine: &Arc<Engine>, ok: Approved) {
-    let said = act(&engine.data, &ok).unwrap_or_else(|why| format!("The shed was not changed: {why}"));
+    let said = act(engine, &ok).unwrap_or_else(|why| format!("The shed was not changed: {why}"));
     let _ = engine.note(ok.conversation(), &said);
     engine.ui.signal(CHANGED, &json!({}));
 }
 
-fn act(data: &Path, ok: &Approved) -> Result<String, String> {
+/// Whether the AI that is named on the card really wrote this in the chat.
+fn wrote(engine: &Engine, conversation: &str, by: &str, role: &str, draft: Option<&Draft>) -> Result<bool, String> {
+    Ok(engine.store.load(conversation)?.iter().filter(|event| event.sender == by).filter_map(|event| proposed(&event.text)).any(|found| match (found, draft) {
+        (Ok(Proposal::Agent(found)), Some(draft)) => found.checked().is_ok_and(|(found, _)| found == *draft),
+        (Ok(Proposal::Retire(found)), None) => same(&found, role),
+        _ => false,
+    }))
+}
+
+fn act(engine: &Engine, ok: &Approved) -> Result<String, String> {
+    let data = engine.data.as_path();
     let asked = ok.action();
     let (step, role) = (asked["do"].as_str().unwrap_or(""), asked["role"].as_str().unwrap_or(""));
     let draft: Option<Draft> = serde_json::from_value(asked["draft"].clone()).ok();
+    let by = asked["by"].as_str().unwrap_or("you");
+    if by != "you" && !wrote(engine, ok.conversation(), by, role, draft.as_ref())? {
+        return Err("the message that proposes it is not in this chat.".into());
+    }
     // The same question asked again now has to be the one that was answered.
-    if action(data, step, role, draft.as_ref(), asked["by"].as_str().unwrap_or("you"))? != *asked {
+    if action(data, step, role, draft.as_ref(), by)? != *asked {
         return Err("it is not as it was when you were asked. Ask again.".into());
     }
     let at = crate::store::now_ms();

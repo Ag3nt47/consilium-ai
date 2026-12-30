@@ -49,7 +49,7 @@ pub fn run(engine: &Arc<Engine>, event: &Event) {
     let act = move || {
         let done = crate::features::guarded(command.name, || (command.run)(&work, &event, &rest)).unwrap_or_else(|| Err("It failed because of a mistake in Consilium.".into()));
         if let Err(why) = done {
-            let _ = work.note(&event.conversation, &format!("{} was not done: {why}", command.name));
+            let _ = work.note(&event.conversation, &format!("{} was not done: {}", command.name, crate::deconstruct::plain(&why, 800)));
         }
     };
     // The terminal command ends with its last message, so there the answer is waited for.

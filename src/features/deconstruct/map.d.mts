@@ -1,4 +1,4 @@
-export interface MapFile { path: string; language: string; bytes: number; lines: number; hash: string; uses?: string[]; packages?: string[]; missing?: string[] }
+export interface MapFile { path: string; language: string; bytes: number; lines: number; hash: string; uses?: string[]; packages?: string[]; missing?: string[]; beside?: string[] }
 export interface MapPart { id: string; role: string; language: string; files: string[]; lines: number; entries: string[]; packages: string[]; level: number }
 export interface MapLink { from: string; to: string; count: number; examples: string[] }
 export interface MapPackage { name: string; version: string; kind: string; dev: boolean; manifest: string }
@@ -7,13 +7,13 @@ export interface ProjectMap {
   source: { kind: string; label: string; root: string; commit: string | null };
   licence: string | null; files: MapFile[]; parts: MapPart[]; links: MapLink[]; circles: string[][]; packages: MapPackage[]; unlisted: string[];
   commands: { name: string; run: string; from: string }[];
-  skipped: { secret: number; too_big: number; not_text: number; links: number; stopped: string | null };
+  skipped: { secret: number; too_big: number; not_text: number; links: number; folders?: string[]; stopped: string | null };
   not_followed: string[]; cautions: string[];
 }
 export interface Plan {
   id: string; name: string; goal: string;
   stages: { part: string; role: string; chosen: boolean; files: string[]; of: number; lines: number; uses: string[] }[];
-  files: string[]; bytes: number; packages: MapPackage[]; unlisted: string[]; along: string[]; changed: string[]; missing: string[]; digest: string;
+  files: string[]; bytes: number; packages: MapPackage[]; unlisted: string[]; along: string[]; changed: string[]; missing: string[]; beside: string[]; digest: string;
 }
 export interface CommandMap {
   text: string; intent: string; effect: string; cautions: string[];

@@ -37,62 +37,84 @@ fn words(list: &[&Opt]) -> String {
 
 pub fn posix(tool: &Tool, options: &[&Opt], commands: &[&Opt]) -> String {
     let start = std::iter::once(&tool.program).chain(&tool.before).map(|word| sh_quoted(word)).collect::<Vec<_>>().join(" ");
+    let id = &tool.id;
+    // The command has to be the first word. After an option nobody can tell for sure whether a word
+    // is its value or the command, and a wrong guess would let another command through.
+    let gate = if commands.is_empty() { String::new() } else { format!(r#"case "${{1-}}" in
+  ''|*' '*) echo "{id}: the first word has to be one of these commands:$commands" >&2; exit 64 ;;
+esac
+case "$commands" in
+  *" $1 "*) ;;
+  *) echo "{id}: $1 is not a command this wrapper passes on. The command comes first." >&2; exit 64 ;;
+esac
+"#) };
+    let no_words = format!(r#"echo "{id}: $word could be a command, and none was chosen for this wrapper." >&2; exit 64"#);
+    let (end, other) = if only_options(tool, commands) { (no_words.as_str(), no_words.as_str()) } else { ("break", "") };
     format!(r#"#!/bin/sh
-# {name}: passes on only the options and commands that were chosen in Consilium.
+# {id}: passes on only the options and commands that were chosen in Consilium.
 # Write a value apart from its option, or after "=". Short options one by one.
+# A negative number such as -5 counts as a value. What stands after "--" is no option.
 options=' {options} '
 commands=' {commands} '
-first=yes
-for word in "$@"; do
+{gate}for word in "$@"; do
   case "$word" in
-    --) break ;;
+    --) {end} ;;
     -|-[0-9]*) ;;
     -*)
+      name=${{word%%=*}}
+      case "$name" in *' '*) echo "{id}: $name is not one option." >&2; exit 64 ;; esac
       case "$options" in
-        *" ${{word%%=*}} "*) ;;
-        *) echo "{name}: ${{word%%=*}} is not an option this wrapper passes on." >&2; exit 64 ;;
+        *" $name "*) ;;
+        *) echo "{id}: $name is not an option this wrapper passes on." >&2; exit 64 ;;
       esac ;;
-    *)
-      if [ "$first" = yes ] && [ "$commands" != '  ' ]; then
-        case "$commands" in
-          *" $word "*) ;;
-          *) echo "{name}: $word is not a command this wrapper passes on." >&2; exit 64 ;;
-        esac
-      fi
-      first=no ;;
+    *) {other} ;;
   esac
 done
-if [ "$first" = yes ] && [ "$commands" != '  ' ]; then
-  echo "{name}: say which command:$commands" >&2; exit 64
-fi
 exec {start} "$@"
-"#, name = tool.id, options = words(options), commands = words(commands))
+"#, options = words(options), commands = words(commands))
+}
+
+/// Whether the tool has commands and none was chosen, so that every word that is no option is refused.
+fn only_options(tool: &Tool, commands: &[&Opt]) -> bool {
+    commands.is_empty() && !tool.described.commands.is_empty()
 }
 
 pub fn powershell(tool: &Tool, options: &[&Opt], commands: &[&Opt]) -> String {
     let list = |all: &[&Opt]| all.iter().flat_map(|known| &known.names).map(|name| ps_quoted(name)).collect::<Vec<_>>().join(", ");
     let before = tool.before.iter().map(|word| ps_quoted(word)).collect::<Vec<_>>().join(", ");
-    format!(r#"# {name}: passes on only the options and commands that were chosen in Consilium.
+    let id = &tool.id;
+    let gate = if commands.is_empty() { String::new() } else { r#"$first = ''
+if ($args.Count -gt 0) { $first = [string]$args[0] }
+if ($commands -cnotcontains $first) { Refuse "the first word has to be one of these commands: $commands" }
+"#.to_string() };
+    let other = if only_options(tool, commands) { "Refuse \"$text could be a command, and none was chosen for this wrapper.\"" } else { "" };
+    let end = if only_options(tool, commands) { other } else { "break" };
+    format!(r#"# {id}: passes on only the options and commands that were chosen in Consilium.
 # Write a value apart from its option, or after "=". Short options one by one.
+# A negative number such as -5 counts as a value.
+function Refuse($why) {{ [Console]::Error.WriteLine('{id}: ' + $why); exit 64 }}
 $options = @({options})
 $commands = @({commands})
 $before = @({before})
-$first = $true
 foreach ($word in $args) {{
+  # A list such as a,b would reach the tool as several words, of which only the first was looked at.
+  if ($word -isnot [string] -and $word -isnot [ValueType]) {{ Refuse 'write each word by itself, without commas between them.' }}
+  # Older PowerShells hand such a word on in pieces.
+  if ([string]$word -match '"|\s.*\\$') {{ Refuse 'a word with a double quote, or with a space and a backslash at its end, cannot be passed on whole.' }}
+}}
+{gate}foreach ($word in $args) {{
   $text = [string]$word
-  if ($text -ceq '--') {{ break }}
+  if ($text -ceq '--') {{ {end} }}
   if ($text -match '^-[^0-9]') {{
     $name = $text.Split('=')[0]
-    if ($options -cnotcontains $name) {{ [Console]::Error.WriteLine("{name}: $name is not an option this wrapper passes on."); exit 64 }}
-  }} else {{
-    if ($first -and $commands.Count -gt 0 -and $commands -cnotcontains $text) {{ [Console]::Error.WriteLine("{name}: $text is not a command this wrapper passes on."); exit 64 }}
-    $first = $false
+    if ($options -cnotcontains $name) {{ Refuse "$name is not an option this wrapper passes on." }}
+  }} elseif ($text -notmatch '^-') {{
+    {other}
   }}
 }}
-if ($first -and $commands.Count -gt 0) {{ [Console]::Error.WriteLine("{name}: say which command: $commands"); exit 64 }}
 & {program} @before @args
 exit $LASTEXITCODE
-"#, name = tool.id, options = list(options), commands = list(commands), program = ps_quoted(&tool.program))
+"#, options = list(options), commands = list(commands), program = ps_quoted(&tool.program))
 }
 
 /// The skill: when to use it, how to call it, and what it passes on.
@@ -110,6 +132,11 @@ pub fn skill(tool: &Tool, options: &[&Opt], commands: &[&Opt], sh: &str, ps1: &s
             out.push_str(&format!("\n{title} it passes on:\n\n"));
             list.iter().for_each(|known| out.push_str(&line(known)));
         }
+    }
+    if !commands.is_empty() {
+        out.push_str("\nThe command is the first word, before any option.\n");
+    } else if only_options(tool, commands) {
+        out.push_str("\nIt passes on options only: a word that is no option is refused, because it could be a command.\n");
     }
     out.push_str(&format!("\nWrite a value apart from its option, and short options one by one. Read from {}{}. Every run still needs the human's approval like any other command.\n",
         tool.read_from, if tool.version.is_empty() { String::new() } else { format!(", version {}", tool.version) }));

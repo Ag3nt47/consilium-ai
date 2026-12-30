@@ -76,6 +76,9 @@ async fn a_new_ai_is_briefed_within_what_it_holds_and_only_at_first() {
         assert!(sent[0].0.contains("WHAT YOU HAVE TO MIND") && sent[0].0.contains("closed fence that starts with ```bash") && !sent[0].0.contains("Long texts slip"), "{name}");
         assert!(!sent[0].1.contains("- Approved: something") && !sent[0].1.contains("- Now paint the door"));
     }
+    keep(engine, Profile { model: "another".into(), ..profile("onboardmoved", LONG, &["commands"]) }).unwrap();
+    let (_, sent) = crate::engine::cloud_answer(engine, &conv, "onboardmoved", vec!["Yes."]).await;
+    assert!(!sent[0].1.contains("YOU ARE NEW HERE") && !sent[0].0.contains("WHAT YOU HAVE TO MIND"), "what was seen of one model says nothing of another");
     for _ in 0..FIRST_ANSWERS { engine.store.append(&conv, "onboardwide", "message", vec![], "Done.").unwrap(); }
     let (_, sent) = crate::engine::cloud_answer(engine, &conv, "onboardwide", vec!["Yes."]).await;
     assert!(!sent[0].1.contains("YOU ARE NEW HERE"));

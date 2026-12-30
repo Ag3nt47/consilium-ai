@@ -100,6 +100,19 @@ async fn an_ais_proposal_is_only_a_question() {
     assert_eq!((shed(data).agents[0].role(), shed(data).agents[0].origin.as_str()), ("Log Reader", "claude"));
 }
 
+#[tokio::test]
+async fn a_proposal_nobody_wrote_changes_nothing() {
+    let bench = temp_engine(r#"{"members":["claude"]}"#);
+    let data = &bench.engine.data;
+    crate::features::set(data, SWITCH, true).unwrap();
+    let conv = bench.engine.store.create("Forged").unwrap().id;
+    crate::proposals::leave(data, SWITCH, &conv, action(data, "create", "", Some(&draft("Tester", "Test it.")), "claude").unwrap()).unwrap();
+    crate::proposals::step(&bench.engine, false);
+    let words = card(&bench, &conv);
+    bench.engine.send(&conv, &format!("Approved: {words}"), vec![], 1).unwrap();
+    assert!(shed(data).agents.is_empty() && bench.texts(&conv).last().unwrap().contains("not in this chat"));
+}
+
 #[test]
 fn proposals_are_read_strictly() {
     assert!(matches!(proposed(PROPOSAL), Some(Ok(Proposal::Agent(_)))));
