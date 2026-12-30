@@ -75,11 +75,12 @@ function Update({ item, run, panel, setPanel }: { item: Item } & Controls) {
         {latest && <span>Upstream {latest}</span>}
       </div>}
       {message && <p className={state === "error" ? "kit-error" : "kit-note"}>{message}</p>}
+      {kind === "project" && item.location && <p className="kit-note">Saved location <code>{item.location}</code></p>}
       {item.wait_until > 0 && <p className="kit-note">
         {item.wait_version} is eligible after {new Date(item.wait_until * 1000).toLocaleString()}.
         {item.replaced && " The release file changed, so the 72-hour wait restarted."}
       </p>}
-      {canLink && !repo && <Source id={id} skill={kind === "skill"} run={run} panel={panel} setPanel={setPanel} />}
+      {canLink && !repo && state === "unlinked" && <Source id={id} skill={kind === "skill"} run={run} panel={panel} setPanel={setPanel} />}
       {!panel && (approve || restore || (canLink && repo)) && (
         <div className="kit-row">
           {approve && <button type="button" className="btn" onClick={() => setPanel("review")}>Review update</button>}

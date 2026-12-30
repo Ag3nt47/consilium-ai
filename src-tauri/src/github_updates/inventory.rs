@@ -169,6 +169,7 @@ pub(super) enum Local {
     Content(content::Item),
     Project,
     Snapshot,
+    Unavailable,
 }
 
 pub(super) struct Entry {
@@ -274,7 +275,7 @@ fn snapshots(data: &Path) -> Vec<Entry> {
     entries
 }
 
-pub(super) fn scan(data: &Path, settings: &Settings) -> Result<Vec<Entry>, String> {
+fn scan(data: &Path, library: &Path, settings: &Settings) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     for tool in catalogue::installed() {
         let row = Row {
@@ -291,7 +292,24 @@ pub(super) fn scan(data: &Path, settings: &Settings) -> Result<Vec<Entry>, Strin
         };
         entries.push(Entry::new(row, Local::Tool(tool), Some(link)));
     }
-    for item in content::installed(data)? {
+    // Never offer a module when its publishers cannot be verified. Keep the
+    // failure visible without disabling checks for unrelated installations.
+    let modules = content::modules(data).unwrap_or_else(|why| {
+        entries.push(Entry {
+            row: Row {
+                id: "status:modules".into(),
+                kind: "module".into(),
+                name: "Installed modules".into(),
+                state: "error".into(),
+                message: format!("Module updates stopped. {why}"),
+                ..Default::default()
+            },
+            local: Local::Unavailable,
+            source: None,
+        });
+        Vec::new()
+    });
+    for item in modules.into_iter().chain(content::skills(data, library)) {
         let id = item.update_id();
         let link = settings.links.get(&id).cloned();
         let row = Row {
@@ -310,6 +328,9 @@ pub(super) fn scan(data: &Path, settings: &Settings) -> Result<Vec<Entry>, Strin
                 name: source.repo.clone(),
                 kind: "project".into(),
                 installed: source.version.clone(),
+                location: Retained::from_path(data, Path::new(&source.location), &source.revision)
+                    .map(|file| file.path(data).display().to_string())
+                    .unwrap_or_default(),
                 ..Default::default()
             };
             entries.push(Entry::new(row, Local::Project, Some(source.clone())));
@@ -319,13 +340,18 @@ pub(super) fn scan(data: &Path, settings: &Settings) -> Result<Vec<Entry>, Strin
     Ok(entries)
 }
 
-pub(super) async fn inventory(data: &Path, settings: &Settings) -> Result<Vec<Entry>, String> {
+pub(super) async fn inventory(
+    data: &Path,
+    library: &Path,
+    settings: &Settings,
+) -> Result<Vec<Entry>, String> {
     let dir = data.to_owned();
+    let library = library.to_owned();
     let sources = Settings {
         links: settings.links.clone(),
         ..Default::default()
     };
-    tokio::task::spawn_blocking(move || scan(&dir, &sources))
+    tokio::task::spawn_blocking(move || scan(&dir, &library, &sources))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -346,6 +372,7 @@ fn forget_previous_instances(settings: &mut Settings, id: &str) {
 
 pub(super) async fn link(
     data: &Path,
+    library: &Path,
     settings: &mut Settings,
     mut id: String,
     repo: String,
@@ -362,7 +389,7 @@ pub(super) async fn link(
         }
         "project".to_owned()
     } else {
-        let entry = inventory(data, settings)
+        let entry = inventory(data, library, settings)
             .await?
             .into_iter()
             .find(|e| e.row.id == id)
@@ -398,6 +425,79 @@ pub(super) async fn link(
     settings.skipped.remove(&id);
     settings.handled.remove(&id);
     settings.save(data)
+}
+
+#[test]
+fn a_broken_publisher_list_stops_only_modules_and_keeps_the_engine_library() {
+    let profile = crate::test_support::temp("github-inventory");
+    let data = &profile.0;
+    let _lock = lock(data).unwrap();
+    let active = data.join("selected-library");
+    let fallback = data.join("skills");
+    for dir in [&active, &fallback] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("notes.md"), "Original.\n").unwrap();
+    }
+    let modules = data.join("modules");
+    fs::create_dir(&modules).unwrap();
+    let publishers = modules.join("trusted-publishers.json");
+    fs::write(&publishers, "broken").unwrap();
+    let mut saved = Settings {
+        paused: true,
+        ..Default::default()
+    };
+    let location = root(data)
+        .join(uuid::Uuid::new_v4().to_string())
+        .join("guide.zip");
+    saved.links.insert(
+        "project:guide".into(),
+        Link {
+            repo: "alice/guide".into(),
+            path: "guide.zip".into(),
+            location: location.display().to_string(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        },
+    );
+    saved.links.insert("module:notes".into(), Link::default());
+    saved.save(data).unwrap();
+    let settings = Settings::load(data).unwrap();
+    let entries = scan(data, &active, &settings).unwrap();
+    let view = render(&settings, &entries);
+    assert!(!view.enabled);
+    let project = view
+        .items
+        .iter()
+        .find(|item| item.id == "project:guide")
+        .unwrap();
+    assert_eq!(Path::new(&project.location), location);
+    let failures: Vec<_> = entries.iter().filter(|e| e.row.kind == "module").collect();
+    assert_eq!(failures.len(), 1);
+    let failure = failures[0];
+    assert_eq!(failure.row.state, "error");
+    assert!(failure.row.message.contains("trusted-publishers.json"));
+    assert!(failure.source.is_none() && failure.row.token.is_empty());
+    let notes = entries
+        .iter()
+        .find(|entry| entry.row.name == "notes.md")
+        .unwrap();
+    let Local::Content(item) = &notes.local else {
+        panic!("Missing personal runbook")
+    };
+    content::apply_skill(data, item, "Updated.\n").unwrap();
+    assert_eq!(
+        fs::read_to_string(active.join("notes.md")).unwrap(),
+        "Updated.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fallback.join("notes.md")).unwrap(),
+        "Original.\n"
+    );
+    assert_eq!(fs::read_to_string(publishers).unwrap(), "broken");
+    // A later startup using the fallback must never reuse the other folder's approval.
+    let other = content::skills(data, &fallback).pop().unwrap();
+    assert_ne!(other.update_id(), notes.row.id);
+    assert_eq!(other.previous, None);
 }
 
 #[test]

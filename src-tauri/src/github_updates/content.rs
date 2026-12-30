@@ -1,6 +1,6 @@
 //! Local update targets. Never let a release choose a destination, a signer or a skill ID.
 use crate::{features, module_packages, skill_vault};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod runbooks;
 
@@ -13,6 +13,8 @@ pub(super) struct Item {
     pub identity: String,
     pub text: Option<String>,
     pub previous: Option<(u32, String)>,
+    // From the engine's inventory only. A review never supplies a directory.
+    runbook_library: Option<PathBuf>,
 }
 
 impl Item {
@@ -27,8 +29,8 @@ impl Item {
     }
 }
 
-pub(super) fn installed(data: &Path) -> Result<Vec<Item>, String> {
-    let mut items: Vec<_> = module_packages::signed_modules(&data.join("modules"))?
+pub(super) fn modules(data: &Path) -> Result<Vec<Item>, String> {
+    Ok(module_packages::signed_modules(&data.join("modules"))?
         .into_iter()
         .map(|(module, identity)| Item {
             kind: "module".into(),
@@ -38,8 +40,13 @@ pub(super) fn installed(data: &Path) -> Result<Vec<Item>, String> {
             identity,
             text: None,
             previous: None,
+            runbook_library: None,
         })
-        .collect();
+        .collect())
+}
+
+pub(super) fn skills(data: &Path, library: &Path) -> Vec<Item> {
+    let mut items = Vec::new();
     if features::is_on(data, skill_vault::SWITCH) {
         for skill in skill_vault::list(data) {
             if skill.retired || !skill_vault::valid_id(&skill.id) {
@@ -57,11 +64,12 @@ pub(super) fn installed(data: &Path) -> Result<Vec<Item>, String> {
                 version: skill.version.to_string(),
                 identity: skill.instance,
                 text: Some(text),
+                runbook_library: None,
             });
         }
     }
-    items.extend(runbooks::installed(data));
-    Ok(items)
+    items.extend(runbooks::installed(data, library));
+    items
 }
 
 pub(super) fn apply_module(
@@ -93,8 +101,8 @@ fn revise(data: &Path, item: &Item, revision: skill_vault::Revision<'_>) -> Resu
         .as_deref()
         .filter(|_| item.kind == "skill")
         .ok_or("Choose a skill.")?;
-    if item.id.starts_with(runbooks::PREFIX) && !skill_vault::valid_id(&item.id) {
-        return runbooks::revise(data, item, current, revision);
+    if let Some(library) = item.runbook_library.as_ref() {
+        return runbooks::revise(data, library, item, current, revision);
     }
     skill_vault::revise(
         data,
@@ -140,7 +148,7 @@ mod tests {
     }
 
     fn current(data: &Path) -> Item {
-        installed(data).unwrap().pop().unwrap()
+        skills(data, &data.join("skills")).pop().unwrap()
     }
 
     #[test]
@@ -172,7 +180,7 @@ mod tests {
         let data = temp("github-skill");
         let data = &data.0;
         seed(data);
-        assert!(installed(data).unwrap().is_empty());
+        assert!(skills(data, &data.join("skills")).is_empty());
         features::set(data, skill_vault::SWITCH, true).unwrap();
         let first = current(data);
         let next = skill_text("Run just this test.\r\n").unwrap();
@@ -208,7 +216,7 @@ mod tests {
         assert_eq!(saved.licence, "MIT");
         assert_eq!(saved.versions.len(), 2);
         skill_vault::retire_wrapper(data, &first.id).unwrap();
-        assert!(installed(data).unwrap().is_empty());
+        assert!(skills(data, &data.join("skills")).is_empty());
         assert!(apply_skill(data, &first, &next).is_err());
     }
 

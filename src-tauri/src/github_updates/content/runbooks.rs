@@ -10,19 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 // Longer than any valid vault ID, even if the vault happens to contain a skill named "runbook".
-pub(super) const PREFIX: &str = "runbook-";
+const PREFIX: &str = "runbook-";
 static WRITE: Mutex<()> = Mutex::new(());
-
-fn library(data: &Path) -> PathBuf {
-    #[cfg(test)]
-    {
-        data.join("skills")
-    }
-    #[cfg(not(test))]
-    {
-        skills::library_dir(data)
-    }
-}
 
 fn ordinary(path: &Path) -> Result<fs::Metadata, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -40,9 +29,8 @@ fn ordinary(path: &Path) -> Result<fs::Metadata, String> {
     Ok(meta)
 }
 
-fn candidates(data: &Path) -> impl Iterator<Item = (String, PathBuf)> {
-    let dir = library(data);
-    let entries = ordinary(&dir)
+fn candidates(dir: &Path) -> impl Iterator<Item = (String, PathBuf)> {
+    let entries = ordinary(dir)
         .ok()
         .filter(|m| m.is_dir())
         .and_then(|_| fs::read_dir(dir).ok());
@@ -107,8 +95,8 @@ fn previous<'a>(history: &'a [Backup], digest: &str) -> Option<&'a Backup> {
         .filter(|b| sha256(&b.text) == b.sha256)
 }
 
-pub(super) fn installed(data: &Path) -> Vec<Item> {
-    let mut items: Vec<_> = candidates(data)
+pub(super) fn installed(data: &Path, library: &Path) -> Vec<Item> {
+    let mut items: Vec<_> = candidates(library)
         .filter_map(|(id, path)| {
             let text = read(&path).ok()?;
             let version = sha256(&text);
@@ -120,6 +108,7 @@ pub(super) fn installed(data: &Path) -> Vec<Item> {
                 previous: previous(&entries, &version).map(|b| (b.version, b.sha256.clone())),
                 version,
                 identity: String::new(),
+                runbook_library: Some(library.to_owned()),
                 text: Some(text),
             })
         })
@@ -130,12 +119,13 @@ pub(super) fn installed(data: &Path) -> Vec<Item> {
 
 pub(super) fn revise(
     data: &Path,
+    library: &Path,
     item: &Item,
     current: &str,
     revision: Revision<'_>,
 ) -> Result<(), String> {
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let (id, path) = candidates(data)
+    let (id, path) = candidates(library)
         .find(|(id, _)| *id == item.id)
         .ok_or("The runbook is no longer in the library.")?;
     let (backup, mut entries) = history(data, &id)?;
@@ -195,7 +185,7 @@ pub(super) fn revise(
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
         drop(file);
-        if !ordinary(&library(data))?.is_dir() || read(&path)? != current {
+        if !ordinary(library)?.is_dir() || read(&path)? != current {
             return Err("The runbook changed since review. Check again.".into());
         }
         fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
@@ -210,7 +200,7 @@ pub(super) fn revise(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{apply_skill, installed, restore};
+    use super::super::{apply_skill, restore};
     use super::*;
     use crate::test_support::temp;
 
@@ -218,7 +208,7 @@ mod tests {
     fn only_ordinary_personal_files_can_be_reviewed_and_replaced() {
         let data = temp("runbook-review");
         let data = &data.0;
-        let dir = library(data);
+        let dir = data.join("skills");
         fs::create_dir_all(dir.join("subdir.md")).unwrap();
         let original = "  Check it.\r\n\r\n";
         let path = dir.join("Team notes.MD");
@@ -233,7 +223,7 @@ mod tests {
         }
         fs::write(dir.join("oversize.md"), "x".repeat(LIMIT + 1)).unwrap();
         fs::write(dir.join("binary.md"), [0xff]).unwrap();
-        let mut list = installed(data).unwrap();
+        let mut list = installed(data, &dir);
         assert_eq!(list.len(), 1);
         let item = list.pop().unwrap();
         assert_eq!(item.text.as_deref(), Some(original));
@@ -255,7 +245,7 @@ mod tests {
         apply_skill(data, &item, next).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), next);
         assert!(apply_skill(data, &item, next).is_err());
-        let updated = installed(data).unwrap().pop().unwrap();
+        let updated = installed(data, &dir).pop().unwrap();
         assert_eq!(updated.previous, Some((1, sha256(original))));
         assert_ne!(item.version, updated.version);
         assert!(restore(data, &updated, 2).is_err());
@@ -270,13 +260,13 @@ mod tests {
     fn restore_rejects_a_different_backup_with_the_same_number() {
         let data = temp("runbook-restore-changed");
         let data = &data.0;
-        let dir = library(data);
+        let dir = data.join("skills");
         fs::create_dir(&dir).unwrap();
         let path = dir.join("notes.md");
         fs::write(&path, "Original.").unwrap();
-        let first = installed(data).unwrap().pop().unwrap();
+        let first = installed(data, &dir).pop().unwrap();
         apply_skill(data, &first, "Current.\n").unwrap();
-        let reviewed = installed(data).unwrap().pop().unwrap();
+        let reviewed = installed(data, &dir).pop().unwrap();
         let (file, mut entries) = history(data, &reviewed.id).unwrap();
         entries[0].text = "Changed.".into();
         entries[0].sha256 = sha256("Changed.");
@@ -289,11 +279,11 @@ mod tests {
     fn failure_to_save_history_leaves_the_original_intact() {
         let data = temp("runbook-backup");
         let data = &data.0;
-        let dir = library(data);
+        let dir = data.join("skills");
         fs::create_dir(&dir).unwrap();
         let path = dir.join("notes.md");
         fs::write(&path, "Original.").unwrap();
-        let item = installed(data).unwrap().pop().unwrap();
+        let item = installed(data, &dir).pop().unwrap();
         fs::write(data.join("runbook-updates"), "blocked").unwrap();
         assert!(apply_skill(data, &item, "New text.\n").is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "Original.");
@@ -304,15 +294,15 @@ mod tests {
     fn swapping_to_a_symlink_invalidates_approval() {
         let data = temp("runbook-link");
         let data = &data.0;
-        let dir = library(data);
+        let dir = data.join("skills");
         fs::create_dir(&dir).unwrap();
         let path = dir.join("notes.md");
         let outside = data.join("elsewhere.md");
         fs::write(&path, "Original.").unwrap();
-        let item = installed(data).unwrap().pop().unwrap();
+        let item = installed(data, &dir).pop().unwrap();
         fs::rename(&path, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &path).unwrap();
-        assert!(installed(data).unwrap().is_empty());
+        assert!(installed(data, &dir).is_empty());
         assert!(apply_skill(data, &item, "New text.\n").is_err());
         assert_eq!(fs::read_to_string(outside).unwrap(), "Original.");
     }
