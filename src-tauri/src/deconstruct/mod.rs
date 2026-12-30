@@ -478,7 +478,7 @@ pub fn approval_words(action: &Value) -> Result<String, String> {
     let chosen: Vec<&str> = action["chosen"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let chosen = if chosen.is_empty() { "all but tests and documents".into() } else if chosen.len() > 8 { format!("{} and {} more", chosen[..8].join(", "), chosen.len() - 8) } else { chosen.join(", ") };
     Ok(format!("make the new folder {} and copy {} files of {} ({} KB, list {}) into it. Parts: {chosen}, with what they need. Nothing is run",
-        text("to")?, action["files"].as_u64().ok_or("no count")?, text("name")?, action["bytes"].as_u64().ok_or("no size")?.div_ceil(1024), &text("digest")?.chars().take(12).collect::<String>()))
+        text("to")?, action["files"].as_u64().ok_or("no count")?, text("name")?, action["bytes"].as_u64().ok_or("no size")?.div_ceil(1024), text("digest")?.chars().take(12).collect::<String>()))
 }
 
 pub fn approved(engine: &Arc<Engine>, ok: Approved) {

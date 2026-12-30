@@ -252,7 +252,7 @@ fn step(words: &[Token], after: &'static str) -> Option<Step> {
         "bash" | "sh" | "zsh" if options.iter().any(|option| option == "-c") => does = "runs a line of shell".into(),
         _ => {}
     }
-    if ["rm", "remove-item"].contains(&program.to_ascii_lowercase().as_str()) && options.iter().any(|option| option.to_ascii_lowercase() == "-force" || (!option.starts_with("--") && option.contains('f')) || option == "--force") {
+    if ["rm", "remove-item"].contains(&program.to_ascii_lowercase().as_str()) && options.iter().any(|option| option.eq_ignore_ascii_case("-force") || (!option.starts_with("--") && option.contains('f')) || option == "--force") {
         notes.push("without asking".into());
     }
     if written { effect = effect.max(Writes); }
