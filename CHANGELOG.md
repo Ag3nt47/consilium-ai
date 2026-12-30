@@ -12,6 +12,7 @@
 - **Mac updates** — The update helper has 30 seconds to report ready, so a busy Mac no longer cancels the install after 10.
 - **VPN mesh repair on Windows** — The repair script uses only network adapters that are connected.
 - **Release builds** — Installer builds use fixed revisions for GitHub Actions.
+- **Workspace panes from linked computers** — When an AI on a linked computer opens a file that isn't in this computer's project folder, its pane now says where the file is and how to have it shared, instead of "The system cannot find the path specified. (os error 3)". The shared copy takes that pane's place when it arrives.
 
 ## 0.6.0
 
