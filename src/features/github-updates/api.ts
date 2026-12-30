@@ -5,6 +5,7 @@ export interface Item {
   name: string;
   kind: "tool" | "skill" | "module" | "project";
   installed: string;
+  location: string;
   repo: string;
   path: string;
   latest: string;

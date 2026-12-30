@@ -37,6 +37,7 @@ struct Row {
     name: String,
     kind: String,
     installed: String,
+    location: String,
     repo: String,
     path: String,
     latest: String,
@@ -445,10 +446,8 @@ impl Check<'_> {
                     file.prune(self.data).await;
                 }
                 row.installed = next.to_string();
-                row.note(
-                    "updated",
-                    format!("Verified download saved at {}", path.display()),
-                );
+                row.location = path.display().to_string();
+                row.note("updated", "Verified download saved.");
             }
             Local::Tool(tool) => {
                 let expected = tool.clone();
@@ -489,7 +488,7 @@ impl Check<'_> {
                     }
                 }
             }
-            Local::Snapshot => unreachable!(),
+            Local::Snapshot | Local::Unavailable => unreachable!(),
         }
         row.reset_review();
         Ok(())
@@ -536,9 +535,9 @@ impl Drop for Stage {
     }
 }
 
-async fn refresh(data: &Path, settings: &mut Settings) -> Result<View, String> {
+async fn refresh(data: &Path, library: &Path, settings: &mut Settings) -> Result<View, String> {
     let github = Github::new()?;
-    let mut entries = inventory::inventory(data, settings).await?;
+    let mut entries = inventory::inventory(data, library, settings).await?;
     remember(render(settings, &entries));
     for n in 0..entries.len() {
         let entry = &mut entries[n];
@@ -588,7 +587,7 @@ fn report_error(mut view: View, why: String) {
     remember(view);
 }
 
-async fn schedule(data: &Path, manual: bool) -> Result<View, String> {
+async fn schedule(data: &Path, library: &Path, manual: bool) -> Result<View, String> {
     let (guard, lock, mut settings) = if manual {
         begin(data)?
     } else {
@@ -603,9 +602,10 @@ async fn schedule(data: &Path, manual: bool) -> Result<View, String> {
     let mut view = last().unwrap_or_else(|| render(&settings, &[]));
     view.checking = true;
     let dir = data.to_owned();
+    let library = library.to_owned();
     tauri::async_runtime::spawn(async move {
         let (_guard, _lock) = (guard, lock);
-        if let Err(why) = refresh(&dir, &mut settings).await {
+        if let Err(why) = refresh(&dir, &library, &mut settings).await {
             report_error(last().unwrap_or_else(|| render(&settings, &[])), why);
         }
     });
@@ -615,7 +615,7 @@ async fn schedule(data: &Path, manual: bool) -> Result<View, String> {
 pub fn start(engine: Arc<Engine>) {
     tauri::async_runtime::spawn(async move {
         loop {
-            let delay = match schedule(&engine.data, false).await {
+            let delay = match schedule(&engine.data, &engine.skill_library, false).await {
                 Ok(_) => EVERY,
                 Err(why) => {
                     // A second process can temporarily own the profile lock.
@@ -658,7 +658,7 @@ pub async fn github_updates_view(
     }
     let data = &state.engine.data;
     let settings = Settings::load(data)?;
-    let entries = inventory::inventory(data, &settings).await?;
+    let entries = inventory::inventory(data, &state.engine.skill_library, &settings).await?;
     Ok(remember(render(&settings, &entries)))
 }
 
@@ -668,7 +668,7 @@ pub async fn github_updates_check(
     state: tauri::State<'_, AppState>,
 ) -> Result<View, String> {
     from_main(window.label())?;
-    schedule(&state.engine.data, true).await
+    schedule(&state.engine.data, &state.engine.skill_library, true).await
 }
 
 #[tauri::command]
@@ -685,7 +685,7 @@ pub async fn github_updates_enable(
     let mut view = if let Some(view) = last() {
         view
     } else {
-        let entries = inventory::inventory(data, &settings).await?;
+        let entries = inventory::inventory(data, &state.engine.skill_library, &settings).await?;
         render(&settings, &entries)
     };
     view.enabled = enabled;
@@ -704,14 +704,22 @@ pub async fn github_updates_link(
     let data = &state.engine.data;
     {
         let (_guard, _lock, mut settings) = begin(data)?;
-        inventory::link(data, &mut settings, id, repo, path).await?;
-        let entries = inventory::inventory(data, &settings).await?;
+        inventory::link(
+            data,
+            &state.engine.skill_library,
+            &mut settings,
+            id,
+            repo,
+            path,
+        )
+        .await?;
+        let entries = inventory::inventory(data, &state.engine.skill_library, &settings).await?;
         remember(render(&settings, &entries));
         if settings.paused {
             return Ok(render(&settings, &entries));
         }
     }
-    schedule(data, false).await
+    schedule(data, &state.engine.skill_library, false).await
 }
 
 #[tauri::command]
@@ -733,7 +741,7 @@ pub async fn github_updates_decide(
         .iter_mut()
         .find(|row| row.id == id && !token.is_empty() && row.token == token)
         .ok_or(STALE)?;
-    let mut entry = inventory::inventory(data, &settings)
+    let mut entry = inventory::inventory(data, &engine.skill_library, &settings)
         .await?
         .into_iter()
         .find(|entry| entry.row.id == id)
@@ -778,7 +786,7 @@ pub async fn github_updates_decide(
     settings.save(data)?;
     if shown.kind == "skill" && action != "skip" {
         crate::skill_vault::changed(&engine);
-        let fresh = inventory::inventory(data, &settings)
+        let fresh = inventory::inventory(data, &engine.skill_library, &settings)
             .await?
             .into_iter()
             .find(|e| e.row.id == id)
