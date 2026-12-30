@@ -1,4 +1,4 @@
-import { Component, Fragment, lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { Component, Fragment, lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type CSSProperties, type ReactNode } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, saveTextFile } from "./api";
 import { forget, putInPlace, type MadeFile } from "./made-file";
@@ -17,6 +17,7 @@ import {
 } from "./genui.mjs";
 import type { FilmExports } from "./WidgetFilm";
 import type { ModelExports } from "./WidgetModel";
+import type { CardBodyProps } from "./cards/index.mjs";
 import { aureliaLink } from "./SceneChip";
 import { VIDEO_SIZES, type VideoSize } from "./video-sizes";
 import { FormWidget, KanbanWidget, MatrixWidget, PollWidget, StatsWidget, StepsWidget, TableWidget, TimelineWidget } from "./WidgetKinds";
@@ -28,6 +29,9 @@ const WidgetDrawings = lazy(() => import("./WidgetDrawings"));
 const WidgetFilm = lazy(() => import("./WidgetFilm"));
 const WidgetModel = lazy(() => import("./WidgetModel"));
 const WidgetMap = lazy(() => import("./WidgetMap"));
+/** The bodies of the kinds that features bring, by name: src/cards/<kind>.card.tsx. */
+const EXTRA_BODIES = new Map(Object.entries(import.meta.glob<{ default: ComponentType<CardBodyProps<never>> }>("./cards/*.card.tsx"))
+  .map(([path, load]) => [path.slice("./cards/".length, -".card.tsx".length), lazy(load) as unknown as ComponentType<CardBodyProps>]));
 
 // ---------------------------------------------------------------------------------------------
 // The hub: what the open conversation says about its widgets, and how an action leaves the app.
@@ -650,6 +654,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
   const sent = index.sent.get(`${widget.id}@${widget.version}`) ?? [];
   const answer = sent.find((taken) => WIDGET_TYPES[widget.type].actions[taken.action]?.once);
   const locked = state !== "ready" && state !== "partial";
+  const ExtraBody = EXTRA_BODIES.get(widget.type);
   const visual = widget.type === "chart" || widget.type === "diagram" || widget.type === "model" || widget.type === "film" || widget.type === "drawings" || widget.type === "anime";
   /** Both kinds of film are played, saved as a video and saved as one picture in the same way. */
   const isFilm = widget.type === "film" || widget.type === "anime";
@@ -784,6 +789,7 @@ function WidgetShell({ widget, source, by, at, reveal, writing, order, staged, c
                 {widget.type === "tree" && <TreeWidget data={widget.data} sent={sent} locked={locked} send={send} />}
                 {/* A dashboard is never drawn inside a cell, whatever the conversation holds. */}
                 {widget.type === "dashboard" && !cell && <DashboardWidget data={widget.data} />}
+                {ExtraBody && <Suspense fallback={loading}><ExtraBody data={widget.data as unknown as Record<string, unknown>} title={widget.title} sent={sent} answer={answer} locked={locked} send={send} /></Suspense>}
               </div>
             )}
             {widget.data && visual && !cell && (

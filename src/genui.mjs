@@ -20,6 +20,7 @@
 // is one `WIDGET-ACTION:` line to the AI that drew the widget (`actionLine`). An AI updates a
 // widget by posting the same `widget_id` again with a higher `version`.
 
+import { extraWidgetTypes } from "./cards/index.mjs";
 import { animeSheets, celChecks } from "./cel-check.mjs";
 export { animeSheets };
 
@@ -907,7 +908,7 @@ const dashboardText = (data) => [
  */
 const cel = celChecks({ isObject, line, number, within, hex, bad, ID, idList, soundEffects, music, effects: FILM_EFFECTS });
 
-export const WIDGET_TYPES = {
+export const CORE_WIDGET_TYPES = {
   chart: { label: "Chart", check: chart, text: chartText, actions: {} },
   diff: { label: "Proposed changes", check: diff, text: diffText, actions: { apply_changes: { once: true } } },
   approval: { label: "Approval", check: approval, text: approvalText, actions: { approve_once: { once: true }, approve_session: { once: true }, reject: { once: true } } },
@@ -927,6 +928,11 @@ export const WIDGET_TYPES = {
   film: { label: "Film", check: film, text: filmText, actions: {} },
   drawings: { label: "Drawings", check: cel.drawings, text: cel.drawingsText, actions: {} },
   anime: { label: "Anime", check: cel.anime, text: cel.animeText, actions: {} },
+};
+/** The nineteen every AI is told of, and the kinds that features bring (cards/index.mjs). */
+export const WIDGET_TYPES = {
+  ...CORE_WIDGET_TYPES,
+  ...extraWidgetTypes({ isObject, line, block, number, bad, ID, idList, cell, names, hex, within }, CORE_WIDGET_TYPES),
 };
 
 // ---------------------------------------------------------------------------------------------

@@ -164,6 +164,9 @@ import { toggleWorkspace, workspaceIsOpen } from "./workspace-state.mjs";
 import { autoRunBoxPlace } from "./autorun-box.mjs";
 import { activityColorGroup } from "./activity-colors.mjs";
 import { getLinkedCouncilEntries, getPeerProgressEntries, getProgressEntries, mergeActivitySnapshot, observedLinkedAgents } from "./agent-progress.mjs";
+import { useFeatureHub } from "./features/hub";
+import { FeatureDrawers, FeaturePanels, FeatureSettings, FeatureSettingsPanes, FeatureSlot } from "./features/Slots";
+import { SettingsNav } from "./features/SettingsNav";
 import { explainabilityRow } from "./explainability-rows.mjs";
 import { extractTaskClaims, parseDirectiveLine, parseTaskLine, parseTasksNote, participantColor, tokenizeStyled } from "./chat-highlights.mjs";
 import {
@@ -6028,6 +6031,36 @@ export default function App() {
     setTargets((t) => (t.includes(id) ? t.filter((x) => x !== id) : [...t, id]));
   };
 
+  // The features (src/features) see the window through this one call; nothing else here knows them.
+  const withFeatures = useFeatureHub({
+    inApp: IN_APP, conversation: current, agents, members, council, workspace: projectWorkspaceRoot, busy, speaking: thinkingIds,
+    facts: {
+      waiting: inbox.waiting?.total ?? 0,
+      mission: runningMission ? missionStatus(runningMission, { busy, waiting: waitingHere }).text : null,
+      night: shiftButton(night.view)?.replace("Night shift: ", "") ?? null,
+      nightRunning: night.view?.running ?? false,
+      catchUp: catchUp.offer !== null,
+      discuss, autoRun: autoRunOn, workspaceOpen: projectWorkspaceVisible,
+      linkOn: linkStatus?.enabled ?? false,
+      linkConnected: linkStatus?.peers.filter((peer) => peer.connected).length ?? 0,
+      linkPaired: linkStatus?.peers.length ?? 0,
+      update: update?.latest ?? null,
+      theme: prefs.theme,
+    },
+    commands: () => paletteCommands,
+    openers: {
+      "local-ais": () => setShowLocalAiPreferences(true), "rule-books": () => setShowRuleBooks(true),
+      "agent-roster": () => setShowAgentRoster(true), harnesses: () => setHarnessPanel(""),
+    },
+    offerDraft: (text) => { offerDraft(text); draftBox.current?.focus(); },
+    send: async (text, to) => {
+      if (!current) throw new Error("Open a conversation first.");
+      ownSendRef.current = true;
+      showSentMessage(await api.send(current, text, to ?? composerTargets().to, 1));
+    },
+    fail: setError,
+    toast: (message) => { setToast(message); window.setTimeout(() => setToast((now) => (now === message ? null : now)), 5000); },
+  });
   const paletteCommands = useMemo(() => [
     { id: "new-conv", name: "New Conversation", hint: "Start a fresh topic", run: () => { newConversation(); } },
     { id: "waiting", name: "Waiting for You", hint: `Requests, commands and tool calls in every conversation${inbox.waiting?.total ? ` (${badge(inbox.waiting.total)})` : ""}`, run: () => { inbox.refresh(); setShowInbox(true); } },
@@ -6170,11 +6203,13 @@ export default function App() {
   })));
   useCouncilFocus(councilListRef, councilFocusId, prefs.effects && !reducedMotion, councilList.ordered.map((a) => a.id).join(","));
 
+  const allCommands = useMemo(() => (showPalette ? withFeatures(paletteCommands) : paletteCommands), [paletteCommands, showPalette, withFeatures]);
+  useEffect(() => { document.querySelector(".palette-item.active")?.scrollIntoView({ block: "nearest" }); }, [paletteIndex, showPalette]);
   const filteredCommands = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
-    if (!q) return paletteCommands;
-    return paletteCommands.filter((c) => c.name.toLowerCase().includes(q) || (c.hint && c.hint.toLowerCase().includes(q)));
-  }, [paletteCommands, paletteQuery]);
+    if (!q) return allCommands;
+    return allCommands.filter((c) => c.name.toLowerCase().includes(q) || (c.hint && c.hint.toLowerCase().includes(q)));
+  }, [allCommands, paletteQuery]);
   // The AIs offered as "Ask" chips: the council's members, less the local ones that are off.
   const askChips = members.filter((a) => !isLocalOffline(a));
 
@@ -6222,6 +6257,7 @@ export default function App() {
         </div>
         <CatchUpButton offer={catchUp.offer} onOpen={() => { inbox.refresh(); setShowCatchUp(true); }} onDismiss={catchUp.dismiss} />
         <ApprovalInboxButton total={inbox.waiting?.total ?? 0} onOpen={() => { inbox.refresh(); setShowInbox(true); }} />
+        <FeatureSlot name="sidebar-attention" />
         <ConversationList conversations={conversations} current={current} onSelect={setCurrent} onSyncChanged={refreshList} />
         <button
           type="button"
@@ -6611,6 +6647,7 @@ export default function App() {
           <button type="button" className="link" aria-haspopup="dialog" onClick={() => setShowAgentRoster(true)}>
             Agent Roster
           </button>
+          <FeatureSlot name="council-links" />
           </div>
         </div>
         <div className="sidebar-foot">
@@ -6619,6 +6656,7 @@ export default function App() {
           <button type="button" className="btn ghost small-btn" title="Cycle the performance backdrop (Ctrl+Shift+M)"
             onClick={cycleBackdrop}>{backdropModes[prefs.backdrop.mode]}</button>
         )}
+        <FeatureSlot name="sidebar-foot" />
         <div className="sidebar-actions">
           <button className="btn ghost" ref={addTrigger} onClick={() => setAddPanel("choose")} aria-haspopup="dialog" aria-label="Add an AI, device or harness">
             Add
@@ -6713,6 +6751,7 @@ export default function App() {
                   🖼️
                 </span>
               )}
+              <FeatureSlot name="topbar-status" />
               <button
                 className="link hover-faint palette-key"
                 onClick={() => {
@@ -6775,6 +6814,7 @@ export default function App() {
                 <span className="topbar-action-icon" aria-hidden="true">⑂</span>
                 <span className="topbar-action-label">Branches</span>
               </button>
+              <FeatureSlot name="topbar-tools" />
               <button
                 title="Copy the whole conversation to the clipboard as Markdown"
                 className="btn ghost compact-action"
@@ -6815,6 +6855,7 @@ export default function App() {
             }}
           />
         )}
+        <FeatureDrawers />
         <div className="task-float-anchor" style={projectWorkspaceVisible
           ? ({ "--beside-workspace": `${100 - projectWorkspace.layout.chatPercent}%` } as CSSProperties)
           : undefined}>
@@ -7077,6 +7118,7 @@ export default function App() {
               }}
               onOpenMessage={openSearchResult}
             />
+            <FeatureSlot name="composer-actions" />
             <button
               ref={featureRequestTrigger}
               type="button"
@@ -7470,6 +7512,7 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
           <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" onClick={(e) => e.stopPropagation()}>
             <h2 id="settings-dialog-title">Settings</h2>
+            <SettingsNav onClose={() => setShowSettings(false)} />
             <div className="settings-grid">
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-appearance">
                 <h3 id="settings-appearance">Appearance</h3>
@@ -7559,6 +7602,7 @@ export default function App() {
                 )}
               </div>
             )}
+              <FeatureSettings pane="appearance" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-access">
                 <h3 id="settings-access">AI permissions</h3>
@@ -7765,6 +7809,7 @@ export default function App() {
             <div className="row">
               <button type="button" className="btn" aria-haspopup="dialog" onClick={() => setShowRuleBooks(true)}>Rule books…</button>
             </div>
+              <FeatureSettings pane="access" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-council">
                 <h3 id="settings-council">Council and automation</h3>
@@ -7850,6 +7895,7 @@ export default function App() {
                 })}
               </ul>
             )}
+              <FeatureSettings pane="council" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-tools">
                 <h3 id="settings-tools">Tools and terminal</h3>
@@ -7881,14 +7927,17 @@ export default function App() {
               <span className="muted small">{cli ? (cli.installed ? `Installed: ${cli.path}` : "Not installed yet") : ""}</span>
             </div>
             {cli?.note && <pre className="cli-note small">{cli.note}</pre>}
+              <FeatureSettings pane="tools" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-voice-packs">
                 <h3 id="settings-voice-packs">Voice &amp; audio packs</h3>
                 <VoicePacksSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
+              <FeatureSettings pane="voice-packs" />
               </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-model-packs">
                 <h3 id="settings-model-packs">Model packs &amp; offline training</h3>
                 <TrainingPacks events={events} conversation={current} onModelChanged={refreshAgents} />
+              <FeatureSettings pane="model-packs" />
               </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-connections">
                 <h3 id="settings-connections">Connections</h3>
@@ -7898,6 +7947,7 @@ export default function App() {
             <VoiceSettings agents={members.length ? members : agents} preview={(agent, name) => speakerRef.current?.preview(agent, name)} />
             <div className="section-label">Multi-Computer Sync (Mac &amp; Windows)</div>
             <LinkSettings />
+              <FeatureSettings pane="connections" />
             </section>
               <section className="settings-pane" tabIndex={0} aria-labelledby="settings-application">
                 <h3 id="settings-application">App and updates</h3>
@@ -8044,10 +8094,12 @@ export default function App() {
               Conversations stay on this computer. CLI agents use their provider's existing sign-in.
               Optional API-agent keys are stored locally.
             </p>
+              <FeatureSettings pane="application" />
             <Suspense fallback={null}>
               <UpgradeProgress />
             </Suspense>
             </section>
+              <FeatureSettingsPanes />
             </div>
             <div className="row end settings-footer">
               <button title="Close Settings" className="btn primary" onClick={() => setShowSettings(false)}>
@@ -8607,6 +8659,7 @@ export default function App() {
               </div>
             ) : null}
             <div className="row end">
+              <FeatureSlot name="usage-actions" />
               <ScorecardButton conversation={current} members={members} agents={agents} />
               <button title="Close the Usage panel" className="btn primary" onClick={() => setShowUsage(false)}>
                 Done
@@ -8638,6 +8691,7 @@ export default function App() {
       {showSearch && (
         <ConversationSearch agents={agents} current={current} onOpen={openSearchResult} onClose={() => setShowSearch(false)} />
       )}
+      <FeaturePanels />
       {showPalette && (
         <div className="palette-backdrop" onClick={() => setShowPalette(false)}>
           <div className="palette-modal" onClick={(e) => e.stopPropagation()}>
@@ -8683,7 +8737,7 @@ export default function App() {
                       cmd.run();
                       setShowPalette(false);
                     }}
-                    onMouseEnter={() => setPaletteIndex(idx)}
+                    onMouseMove={() => setPaletteIndex(idx)}
                   >
                     <span>{cmd.name}</span>
                     {cmd.hint && <small>{cmd.hint}</small>}

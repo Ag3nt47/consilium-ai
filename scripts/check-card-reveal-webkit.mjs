@@ -489,24 +489,31 @@ async function checkSettingsLayout(page) {
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const grid = page.locator(".settings-modal .settings-grid");
   await grid.waitFor({ state: "visible" });
-  const layout = await grid.evaluate(node => {
-    const panes = Array.from(node.querySelectorAll(":scope > .settings-pane"));
-    const boxes = panes.map(pane => pane.getBoundingClientRect());
-    const overlap = boxes.some((a, i) => boxes.slice(i + 1).some(b =>
-      Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
-      && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1));
-    const minimumHeight = Math.min(...boxes.map(box => box.height));
-    node.scrollTop = node.scrollHeight;
-    const bounds = node.getBoundingClientRect();
-    const last = panes.at(-1).getBoundingClientRect();
-    const footer = node.parentElement.querySelector(".settings-footer").getBoundingClientRect();
-    return { count: panes.length, overlap, minimumHeight, lastReachable: last.bottom <= bounds.bottom + 2 && last.top >= bounds.top - 2,
-      footerVisible: footer.bottom <= window.innerHeight && footer.top >= bounds.bottom - 1 };
-  });
-  assert.ok(layout.count >= 8, "all eight settings sections are in the grid");
-  assert.equal(layout.overlap, false, "settings sections cannot overlap");
+  // One section at a time: each name in the rail shows its own, with room to read and scroll.
+  const names = page.locator(".settings-sections button");
+  const layout = { count: await names.count(), minimumHeight: Infinity, footerVisible: true };
+  for (let index = 0; index < layout.count; index++) {
+    await names.nth(index).click();
+    const shown = await grid.evaluate(node => {
+      const panes = Array.from(node.querySelectorAll(":scope > .settings-pane")).filter(pane => pane.getClientRects().length);
+      const bounds = node.getBoundingClientRect();
+      const box = panes[0].getBoundingClientRect();
+      const footer = node.parentElement.querySelector(".settings-footer").getBoundingClientRect();
+      panes[0].scrollTop = panes[0].scrollHeight;
+      const last = Array.from(panes[0].children).filter(child => child.getClientRects().length).at(-1).getBoundingClientRect();
+      return { title: panes[0].querySelector("h3").textContent, panes: panes.length, height: box.height,
+        inside: box.top >= bounds.top - 2 && box.bottom <= bounds.bottom + 2, endReached: last.bottom <= box.bottom + 2,
+        footerVisible: footer.bottom <= window.innerHeight && footer.top >= bounds.bottom - 1 };
+    });
+    assert.equal(shown.panes, 1, "one settings section is shown at a time");
+    assert.equal(shown.title, await names.nth(index).textContent(), "the rail shows the section it names");
+    assert.equal(shown.inside, true, shown.title + " stays inside Settings");
+    assert.equal(shown.endReached, true, "the end of " + shown.title + " is reached by its scrollbar");
+    layout.minimumHeight = Math.min(layout.minimumHeight, shown.height);
+    layout.footerVisible &&= shown.footerVisible;
+  }
+  assert.ok(layout.count >= 8, "all eight settings sections are in the rail");
   assert.ok(layout.minimumHeight >= 180, "every section has enough room for its own scrollable controls");
-  assert.equal(layout.lastReachable, true, "the final section is reachable through the grid scrollbar");
   assert.equal(layout.footerVisible, true, "Settings Done stays reachable outside the grid");
   await page.getByRole("button", { name: "Done", exact: true }).click();
   return layout;

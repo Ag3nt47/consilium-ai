@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { COMPONENT_OF, NOT_CARRIED, cardAnswer, cardStoryline, cardWindow, sceneFromCard } from "../src/card-scene.mjs";
-import { WIDGET_TYPES, actionEvent, actionLine, parseWidget } from "../src/genui.mjs";
+import { CORE_WIDGET_TYPES, actionEvent, actionLine, parseWidget } from "../src/genui.mjs";
 import { MAX_STORYLINE_ID, parseScene, toWire, wireStoryline } from "../src/scene.mjs";
 
 const load = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
@@ -40,7 +40,7 @@ test("the JavaScript translation says exactly what Aurelia's Python says, card b
 });
 
 test("every kind of card is either carried or said not to be", () => {
-  const kinds = Object.keys(WIDGET_TYPES);
+  const kinds = Object.keys(CORE_WIDGET_TYPES);
   for (const type of kinds) {
     assert.equal(Object.hasOwn(COMPONENT_OF, type) !== Object.hasOwn(NOT_CARRIED, type), true, type);
   }

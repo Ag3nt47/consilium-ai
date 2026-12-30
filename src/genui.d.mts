@@ -1,6 +1,7 @@
+import type { ExtraKinds, ExtraWidgetType } from "./cards/index.mjs";
 export type LifecycleState = "loading" | "partial" | "ready" | "stale" | "error";
 export type ThemeOverride = "app" | "light" | "dark";
-export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps" | "dashboard" | "film" | "drawings" | "anime";
+export type WidgetType = "chart" | "diff" | "approval" | "tree" | "diagram" | "model" | "map" | "table" | "kanban" | "timeline" | "matrix" | "stats" | "poll" | "form" | "steps" | "dashboard" | "film" | "drawings" | "anime" | ExtraWidgetType;
 
 export interface ChartData {
   kind: "line" | "area" | "bar" | "scatter";
@@ -146,7 +147,8 @@ export type Widget =
   | (WidgetBase & { type: "dashboard"; data: DashboardData | null })
   | (WidgetBase & { type: "film"; data: FilmData | null })
   | (WidgetBase & { type: "drawings"; data: DrawingsData | null })
-  | (WidgetBase & { type: "anime"; data: AnimeData | null });
+  | (WidgetBase & { type: "anime"; data: AnimeData | null })
+  | { [Kind in ExtraWidgetType]: WidgetBase & { type: Kind; data: ExtraKinds[Kind] | null } }[ExtraWidgetType];
 
 export interface ActionEvent { widget_id: string; version: number; action: string; payload: Record<string, unknown>; key: string }
 export interface SentAction extends ActionEvent { at: number }
@@ -180,6 +182,7 @@ export function filmCast(data: FilmData, index: WidgetIndex): (FilmMember & { so
 /** The cards of drawings a film is played from, with the source of each or why there is none. */
 export function animeSheets(data: AnimeData, index: WidgetIndex): { id: string; widget: string; source: string; reason: string }[];
 export function dashboardCells(data: DashboardData, index: WidgetIndex): DashboardCell[];
+export const CORE_WIDGET_TYPES: Record<Exclude<WidgetType, ExtraWidgetType>, { label: string; actions: Record<string, { once?: boolean }> }>;
 export const WIDGET_TYPES: Record<WidgetType, { label: string; actions: Record<string, { once?: boolean }> }>;
 export function isWidgetLanguage(language: unknown): boolean;
 export const WIDGET_EDIT_LANGUAGES: Set<string>;

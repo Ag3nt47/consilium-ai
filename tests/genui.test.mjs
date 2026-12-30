@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 import {
-  ACTION_PREFIX, CHANGE_ACTION, DASHBOARD_HEIGHTS, WIDGET_TYPES, actionEvent, actionLine, chartCsv, closedFences, createActionRouter, dashboardCells, indexWidgets,
+  ACTION_PREFIX, CHANGE_ACTION, CORE_WIDGET_TYPES, DASHBOARD_HEIGHTS, WIDGET_TYPES, actionEvent, actionLine, chartCsv, closedFences, createActionRouter, dashboardCells, indexWidgets,
   applyWidgetEdit, editKey, isWidgetEditLanguage, isWidgetLanguage, noteNumber, parseWidget, readActionLine, readWidgetEdit, widgetFallback, widgetText,
   tableCsv,
 } from "../src/genui.mjs";
@@ -50,7 +50,7 @@ const GOOD = {
 };
 
 test("every registered type draws from a good payload and says itself in text", () => {
-  assert.deepEqual(Object.keys(GOOD).sort(), Object.keys(WIDGET_TYPES).sort());
+  assert.deepEqual(Object.keys(GOOD).sort(), Object.keys(CORE_WIDGET_TYPES).sort());
   for (const [type, data] of Object.entries(GOOD)) {
     const made = widget(type, data);
     assert.equal(made.type, type);
@@ -549,7 +549,7 @@ test("the AI guidance gives the model's fields and limits as the checks have the
   assert.deepEqual(DASHBOARD_HEIGHTS, ["auto", "short", "medium", "tall"]);
   const shape = JSON.parse(guidance.match(/then a dashboard (\{.*?\}): up to 4 columns/)[1].replace("short|medium|tall", "tall"));
   assert.deepEqual(widget("dashboard", shape).data, { columns: 2, items: [{ widget: "another-widget_id", span: 2, height: "tall" }], note: "..." });
-  assert.ok(guidance.includes(`"type":"${Object.keys(WIDGET_TYPES).join("|")}"`), "the types an AI is told of are the ones the checks know, in the same order");
+  assert.ok(guidance.includes(`"type":"${Object.keys(CORE_WIDGET_TYPES).join("|")}"`), "the types an AI is told of are the ones the checks know, in the same order");
   assert.ok(guidance.includes('emit a closed `widget-edit` fence, {"widget_id":"...","version":next,"remove":["data.parts[id=horn]"],"set":{"title":"...","data.parts[id=tail].color":"#5d7a3a","data.parts[+]":{...}}}'));
   assert.ok(guidance.includes("at most 64 changes"), "the limit an AI is told is the one the check has");
   assert.match(read("../src/genui.mjs"), /const MAX_EDIT_OPS = 64;/);
@@ -582,7 +582,8 @@ test("the widget document's own examples draw, and it gives the model's limits a
     "more than 4 columns or 12 items", "a dashboard that names itself", "That is nineteen types", "**The cards still appear in the chat as themselves.**", "sent to the AI that drew *that card*",
     "four columns become two when the dashboard is narrower than 960 px, three become two under 720 px, and under 480 px there is one", "A dashboard draws the first model it names, and only while that cell is in view",
   ]) assert.ok(plain.includes(said), said);
-  assert.equal(Object.keys(WIDGET_TYPES).length, 19);
+  assert.equal(Object.keys(CORE_WIDGET_TYPES).length, 19);
+  assert.deepEqual(Object.keys(WIDGET_TYPES).slice(0, 19), Object.keys(CORE_WIDGET_TYPES), "a feature's kind comes after them and replaces none");
   assert.match(plain, /Nothing an AI sends makes the card load anything\. A surface pattern is drawn by Consilium .* A sound is made by Consilium from numbers\. No field of a model holds a file or an address/);
   // Every pattern the checks accept is named, and none that they do not.
   const row = document.split("\n").find((line) => line.startsWith("| `pattern` |"));
@@ -634,7 +635,8 @@ test("a widget can be kept beside the chat and sent back to its message", () => 
 });
 
 test("a widget is drawn from its data, never from markup the writer sent", () => {
-  const card = read("../src/WidgetCard.tsx") + read("../src/WidgetKinds.tsx");
+  const bodies = readdirSync(new URL("../src/cards/", import.meta.url)).filter((file) => file.endsWith(".tsx"));
+  const card = read("../src/WidgetCard.tsx") + read("../src/WidgetKinds.tsx") + bodies.map((file) => read(`../src/cards/${file}`)).join("");
   assert.doesNotMatch(card, /dangerouslySetInnerHTML|innerHTML\s*=|<iframe|new Function|\beval\(/, "the widget card builds every element itself");
   assert.match(card, /class DrawGuard extends Component/, "a widget whose drawing throws is replaced by its text");
   assert.match(card, /if \(!parsed\.ok\) return <WidgetFallback/);
