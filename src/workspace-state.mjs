@@ -180,7 +180,7 @@ function sanitizePane(value) {
     lastChangedAt: Math.max(0, Number(value?.lastChangedAt) || 0) || null,
     pendingActor: typeof value?.pendingActor === "string" && value.pendingActor ? value.pendingActor.slice(0, 80) : null,
     pendingAt: Math.max(0, Number(value?.pendingAt) || 0) || null,
-    ...(value?.linked === true ? { linked: true } : {}),
+    ...(typeof value?.linked === "boolean" ? { linked: value.linked } : {}),
   };
 }
 
@@ -370,27 +370,42 @@ export function moveWorkspacePane(layout, path, offset) {
 }
 
 /**
- * Marks a pane that only a message from a linked computer named. Its path belongs to that
- * computer's project folder, so the file may not exist here.
+ * Records whether only a linked computer named a pane's file (true), so the file may not exist
+ * here, or someone on this computer did (false).
  */
-function markLinkedPane(layout, path) {
+function setPaneLinked(layout, path, linked) {
+  if (!layout.panes.some((pane) => pane.path === path && pane.linked !== linked)) return layout;
   return {
     ...layout,
-    panes: layout.panes.map((pane) => pane.path === path ? { ...pane, linked: true } : pane),
+    panes: layout.panes.map((pane) => pane.path === path ? { ...pane, linked } : pane),
   };
 }
 
-/** Clears the mark once someone on this computer names the same file. */
-function unmarkLinkedPane(layout, path) {
-  if (!layout.panes.some((pane) => pane.path === path && pane.linked)) return layout;
-  return {
-    ...layout,
-    panes: layout.panes.map((pane) => {
-      if (pane.path !== path) return pane;
-      const { linked: _linked, ...local } = pane;
-      return local;
-    }),
-  };
+/**
+ * Whether it is still unknown which computer named a pane's file. True for panes saved before
+ * that was recorded, unless a person opened the file or it has been shown here.
+ */
+function paneOriginUnknown(pane) {
+  return pane.linked === undefined && !pane.fileRevision && !pane.owners.includes("human")
+    && workspaceTarget(pane.path).kind === "file";
+}
+
+/** Works out where older saved panes came from, using messages the layout has already applied. */
+function settleSavedPanes(layout, events) {
+  const unknown = new Set(layout.panes.filter(paneOriginUnknown).map((pane) => pane.path));
+  if (!unknown.size) return layout;
+  const origins = new Map();
+  for (const event of events) {
+    if (event.kind !== "message" || !(event.seq <= layout.lastSeq)) continue;
+    for (const command of parseWorkspaceCommands(event.text)) {
+      if (command.action === "close" || !unknown.has(command.path)) continue;
+      // One message from this computer is enough to make the file its own.
+      origins.set(command.path, Boolean(event.source_event) && origins.get(command.path) !== false);
+    }
+  }
+  let next = layout;
+  for (const [path, linked] of origins) next = setPaneLinked(next, path, linked);
+  return next;
 }
 
 /**
@@ -417,7 +432,7 @@ export function openLinkedCopy(layout, path, owner, title = null) {
 }
 
 export function applyWorkspaceEvents(layout, events) {
-  let next = layout;
+  let next = settleSavedPanes(layout, events);
   let lastSeq = layout.lastSeq;
   for (const event of [...events].sort((left, right) => left.seq - right.seq)) {
     if (!Number.isFinite(event.seq) || event.seq <= layout.lastSeq) continue;
@@ -428,11 +443,11 @@ export function applyWorkspaceEvents(layout, events) {
         next = closeWorkspacePane(next, command.path);
         continue;
       }
-      const known = next.panes.some((pane) => pane.path === command.path);
+      const existing = next.panes.find((pane) => pane.path === command.path);
       next = declareWorkspaceChange(next, command.path, event.sender, event.ts, command.title);
       if (workspaceTarget(command.path).kind !== "file") continue;
-      if (!event.source_event) next = unmarkLinkedPane(next, command.path);
-      else if (!known) next = markLinkedPane(next, command.path);
+      if (!event.source_event) next = setPaneLinked(next, command.path, false);
+      else if (!existing || paneOriginUnknown(existing)) next = setPaneLinked(next, command.path, true);
     }
   }
   return lastSeq === next.lastSeq ? next : { ...next, lastSeq };

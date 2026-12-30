@@ -142,7 +142,9 @@ test("the linked mark survives a restart and clears when this computer names the
   const restored = loadWorkspaceLayout(storage, "c");
   assert.equal(restored.panes[0].linked, true);
   const claimed = applyWorkspaceEvents(restored, [{ ...linkedOpen(2, "a.md"), source_event: null }]);
-  assert.equal(claimed.panes[0].linked, undefined);
+  assert.equal(claimed.panes[0].linked, false);
+  // Once claimed here, a later linked message doesn't take it back.
+  assert.equal(applyWorkspaceEvents(claimed, [linkedOpen(3, "a.md")]).panes[0].linked, false);
 });
 
 test("a linked message never marks a pane this computer opened, or a web page", () => {
@@ -159,4 +161,36 @@ test("a shared copy replaces the pane waiting for it, but not one showing a file
   assert.equal(replaced.selected, copy);
   const shown = observeWorkspaceRevision(waiting, "handoff/README.md", "rev-1", 5);
   assert.deepEqual(openLinkedCopy(shown, copy, "peer:Mac").panes.map((pane) => pane.path), ["handoff/README.md", copy]);
+});
+
+/** A layout as versions before the linked mark saved it, after a message named the file. */
+function savedBeforeUpgrade(path, sender = "gpt") {
+  const values = new Map();
+  const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  saveWorkspaceLayout(storage, "c", { ...openWorkspacePane(emptyWorkspaceLayout(), path, sender), lastSeq: 5 });
+  return loadWorkspaceLayout(storage, "c");
+}
+
+test("a pane saved before the upgrade explains itself after a fresh linked update", () => {
+  const layout = applyWorkspaceEvents(savedBeforeUpgrade("handoff/README.md"), [linkedOpen(6, "handoff/README.md")]);
+  assert.match(linkedPaneMissingNotice(layout.panes[0], WINDOWS_MISSING), /on a linked computer/);
+});
+
+test("a pane saved before the upgrade is settled from messages already applied", () => {
+  const path = "handoff/README.md";
+  const linked = applyWorkspaceEvents(savedBeforeUpgrade(path), [linkedOpen(3, path)]);
+  assert.match(linkedPaneMissingNotice(linked.panes[0], WINDOWS_MISSING), /on a linked computer/);
+  assert.equal(linked.lastSeq, 5);
+  // Named here as well, in either order: it belongs to this computer, even after a fresh linked update.
+  for (const [mine, theirs] of [[2, 3], [3, 2]]) {
+    const events = [{ ...linkedOpen(mine, path), source_event: null }, linkedOpen(theirs, path), linkedOpen(6, path)];
+    assert.equal(applyWorkspaceEvents(savedBeforeUpgrade(path), events).panes[0].linked, false);
+  }
+});
+
+test("a saved pane that a person opened or that has shown its file is never marked linked", () => {
+  const opened = applyWorkspaceEvents(savedBeforeUpgrade("a.md", "human"), [linkedOpen(3, "a.md"), linkedOpen(6, "a.md")]);
+  assert.equal(opened.panes[0].linked, undefined);
+  const shown = observeWorkspaceRevision(savedBeforeUpgrade("a.md"), "a.md", "rev-1", 5);
+  assert.equal(applyWorkspaceEvents(shown, [linkedOpen(6, "a.md")]).panes[0].linked, undefined);
 });

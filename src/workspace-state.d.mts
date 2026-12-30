@@ -7,7 +7,7 @@ export interface WorkspacePane {
   lastChangedAt: number | null;
   pendingActor: string | null;
   pendingAt: number | null;
-  /** Named only by a linked computer, so the file may not exist here. */
+  /** True when only a linked computer named the file, so it may not exist here. Absent when unknown. */
   linked?: boolean;
 }
 
