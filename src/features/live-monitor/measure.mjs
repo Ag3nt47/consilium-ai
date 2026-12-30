@@ -29,10 +29,10 @@ export function hearDraft(state, draft, now) {
   return { ...state, working: { ...state.working, [name]: { ...was, first: was.first ?? now, length: draft.text.length, marks } } };
 }
 
-/** A finished answer. One whose beginning was not seen says nothing about time and is left out. */
-export function hearAnswer(state, { conversation, sender }, now) {
+/** A finished answer: not that an AI has read something, passed or failed. One whose beginning was not seen says nothing about time and is left out. */
+export function hearAnswer(state, { conversation, sender, kind }, now) {
   const name = key(conversation, sender), was = state.working[name];
-  if (!was) return state;
+  if (!was || kind !== "message") return state;
   const one = { at: now, first: was.first === null ? null : was.first - was.began, whole: now - was.began };
   const answers = { ...state.answers, [sender]: [...(state.answers[sender] ?? []), one].slice(-KEEP) };
   const names = Object.keys(answers);

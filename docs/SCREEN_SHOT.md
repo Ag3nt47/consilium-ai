@@ -8,7 +8,9 @@ says which would do. You can hide Consilium's window for the moment of the pictu
 The picture opens in an editor. **Cut** keeps a part, **Cover** paints over what nobody should see,
 **Mark** draws a frame. All three work with the mouse and with the keyboard. "Add to the message"
 attaches the result; what was cut or covered is not in it. No AI has the picture until you send the
-message. The file the system wrote is deleted as soon as it is read.
+message. The file the system wrote is deleted as soon as it is read, and one that a crash left behind goes with the next picture.
+
+**Tried:** Linux with an X screen. **Not tried:** Wayland, macOS and Windows.
 
 macOS asks once for permission to record the screen. Without it the picture holds only the desktop.
 

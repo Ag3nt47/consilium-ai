@@ -89,3 +89,33 @@ fn a_folder_without_git_says_so_and_a_long_patch_is_cut_between_lines() {
     let (text, cut) = shorten("+ a line of text\n".repeat(60_000));
     assert!(cut && text.len() <= MOST_TEXT && text.ends_with("+ a line of text"));
 }
+
+/// The way a command box really takes: without the two looks around it in `run_claimed_block`,
+/// everything above would pass and nothing would ever be kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_runs_in_the_app_is_looked_at_before_and_after() {
+    let bench = crate::test_support::played(r#"{"members":["claude"]}"#, |_, _| "Good.".into());
+    let (engine, folder) = (&bench.engine, project());
+    crate::features::set(&engine.data, SWITCH, true).unwrap();
+    let conv = engine.store.create("Runs").unwrap().id;
+    let shell = if cfg!(windows) { "powershell" } else { "sh" };
+    let event = engine.store.append(&conv, "claude", "message", vec![], &format!("Now this.\n```{shell}\necho hello > made.txt\n```")).unwrap();
+    let claim = crate::runcmd::take(&engine.store.load(&conv).unwrap(), &event.id, 0).unwrap();
+    crate::run_claimed_block(engine, &conv, 0, claim, &folder.0, false).await.unwrap();
+    let kept = records(&engine.store.files_dir(&conv));
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].1.command.as_str(), kept[0].1.agent.as_str(), kept[0].1.files), ("echo hello > made.txt", "claude", 1));
+    assert!(kept[0].1.patch.contains("b/made.txt") && !kept[0].1.patch.contains("notes/new file.txt"), "{}", kept[0].1.patch);
+    bench.idle(&conv).await;
+}
+
+#[test]
+fn gigabytes_that_git_does_not_know_are_not_copied_into_it() {
+    let (bench, folder) = (temp_engine(""), project());
+    let conv = bench.engine.store.create("Large").unwrap().id;
+    // A file with a hole: it says it is large and takes no room.
+    std::fs::File::create(folder.0.join("data.bin")).unwrap().set_len(600 * 1024 * 1024).unwrap();
+    assert!(look(&folder.0).is_none());
+    let listed = list(&bench.engine, &conv, &folder.0).unwrap();
+    assert!(listed.sources.is_empty() && listed.note.contains("600 MB"), "{}", listed.note);
+}

@@ -190,12 +190,11 @@ fn arguments(profile: &Path, places: &[String], show: bool) -> Vec<String> {
 }
 
 impl Browser {
-    pub async fn start(installed: &Installed, data: &Path, places: &[String], show: bool) -> Result<Arc<Browser>, String> {
+    pub async fn start(installed: &Installed, data: &Path, places: &[String], show: bool, stop: CancellationToken) -> Result<Arc<Browser>, String> {
         let profile = data.join(PROFILES).join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&profile).map_err(|e| format!("The browser's folder could not be made: {e}"))?;
         LIVE.fetch_add(1, Ordering::SeqCst);
         let alive = Alive(profile.clone());
-        let stop = CancellationToken::new();
         let mut command = tokio::process::Command::new(&installed.path);
         command.args(arguments(&profile, places, show));
         let (ended, mut end) = oneshot::channel();

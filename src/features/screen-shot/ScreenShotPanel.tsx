@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { Dialog, EmptyState } from "../kit";
 import type { PanelProps } from "../registry";
 import { takePicture, type Taken } from "./api";
@@ -33,7 +33,7 @@ function Editor({ image, tool, edits, add }: { image: HTMLImageElement; tool: Ed
   };
   return (
     // An application of its own: the arrow keys move the part here instead of reading.
-    <div ref={box} className="shot-stage" role="application" tabIndex={0} style={{ aspectRatio: `${width} / ${height}` }} onKeyDown={keys}
+    <div ref={box} className="shot-stage" role="application" tabIndex={0} style={{ aspectRatio: `${width} / ${height}`, "--shape": width / height } as CSSProperties} onKeyDown={keys}
       aria-label={`Picture of the screen, ${width} by ${height}. Arrow keys place a part, with Shift they size it, Enter applies it.`}
       onPointerDown={(event) => { if (event.button) return; event.currentTarget.setPointerCapture(event.pointerId); from.current = point(event); }}
       onPointerMove={(event) => { if (from.current) setPart(partOf(from.current, point(event), width, height)); }}

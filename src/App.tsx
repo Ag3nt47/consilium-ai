@@ -4932,19 +4932,22 @@ export default function App() {
   attachPastedRef.current = attachPasted;
 
   async function attachPasted(files: File[]) {
-    if (!current) return setError(NO_CHAT_TO_ATTACH);
+    if (!current) { setError(NO_CHAT_TO_ATTACH); return false; }
+    let all = true;
     for (const f of files) {
       try {
         const data = Array.from(new Uint8Array(await f.arrayBuffer()));
         const name = f.name && f.name !== "image.png" ? f.name : `pasted-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.${f.type.split("/")[1] || "png"}`;
-        if (current !== currentRef.current) return;
+        if (current !== currentRef.current) return false;
         const a = await api.attachData(current, name, data);
-        if (current !== currentRef.current) return;
+        if (current !== currentRef.current) return false;
         setPending((p) => [...p, a]);
       } catch (e) {
         setError(`Couldn't attach ${f.name || "the pasted file"}: ${e}`);
+        all = false;
       }
     }
+    return all;
   }
 
   async function attachClipboardImage() {
@@ -6053,7 +6056,7 @@ export default function App() {
       "agent-roster": () => setShowAgentRoster(true), harnesses: () => setHarnessPanel(""),
     },
     offerDraft: (text) => { offerDraft(text); draftBox.current?.focus(); },
-    attachFiles: (files) => attachPastedRef.current(files),
+    attachFiles: async (files) => { if (!await attachPastedRef.current(files)) throw new Error("It could not be added to the message."); },
     send: async (text, to) => {
       if (!current) throw new Error("Open a conversation first.");
       ownSendRef.current = true;
@@ -7279,7 +7282,7 @@ export default function App() {
               initial={IN_APP ? RESUME?.draft ?? BACK?.draft ?? "" : demoDraft}
               onEmptyChange={setDraftEmpty}
               onSend={() => sendRef.current()}
-              onPasteFiles={(files) => attachPastedRef.current(files)}
+              onPasteFiles={(files) => void attachPastedRef.current(files)}
             />
             <div className="send-buttons">
               <div className="composer-input-tools">

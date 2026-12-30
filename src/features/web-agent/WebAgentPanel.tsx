@@ -9,7 +9,7 @@ import { STEPS, planOf, rowsOf, type Form } from "./plan.mjs";
 
 const NEW: Form = { rows: [{ kind: "open", a: "http://localhost:5173/", b: "" }, { kind: "expect", a: "", b: "" }, { kind: "shot", a: "front", b: "" }], also: "" };
 interface Draft { id: string | null; title: string; form: Form; kept: string }
-const blank = (form = NEW, title = ""): Draft => ({ id: null, title, form, kept: "" });
+const blank = (form = NEW, title = ""): Draft => ({ id: null, title, form, kept: `${title}\n${planOf(form)}` });
 const sentence = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
@@ -94,6 +94,9 @@ export function WebAgentPanel({ ctx, onClose }: PanelProps) {
     () => (plan ? checkPlan({ plan }).catch((why) => ({ why: sentence(why) })) : Promise.resolve(null)), undefined, [plan]);
   const says = checked.data;
   const dirty = !!draft && (draft.kept !== `${draft.title}\n${plan}`);
+  // What would throw unsaved steps away waits until the person says so.
+  const [leaving, setLeaving] = useState<{ go: () => void } | null>(null);
+  const leave = (go: () => void) => { if (dirty && !leaving) setLeaving({ go }); else { setLeaving(null); go(); } };
   const open = (id: string, title: string, text: string) => {
     const form = rowsOf(text);
     if (!form) { setProblem("This test was written by something newer and cannot be shown here."); return; }
@@ -107,6 +110,7 @@ export function WebAgentPanel({ ctx, onClose }: PanelProps) {
   const save = async (): Promise<string | null> => {
     if (!draft) return null;
     if (!dirty && draft.id) return draft.id;
+    setLeaving(null);
     try {
       const id = await saveTest({ id: draft.id, title: draft.title, plan });
       setDraft({ ...draft, id, kept: `${draft.title}\n${plan}` });
@@ -126,34 +130,38 @@ export function WebAgentPanel({ ctx, onClose }: PanelProps) {
   };
   const remove = async () => {
     if (!draft) return;
-    try { if (draft.id) await deleteTest({ id: draft.id }); setDraft(null); await refresh(); } catch (why) { setProblem(sentence(why)); }
+    // The list is read first: an old one would open the deleted test again.
+    try { if (draft.id) await deleteTest({ id: draft.id }); await refresh(); setLeaving(null); setDraft(null); } catch (why) { setProblem(sentence(why)); }
   };
   const nameOf = (id: string) => ctx.agents.find((agent) => agent.id === id)?.name ?? id;
   const outcome = draft?.id ? results[draft.id] : undefined;
   const live = running && step?.key === `test:${running}` ? step : null;
 
   return (
-    <Dialog title="Browser and web tests" size="full" className="web-agent" onClose={onClose}
+    <Dialog title="Browser and web tests" size="full" className="web-agent" onClose={() => leave(onClose)}
       note={data ? (data.browser ? `Uses ${data.browser.name}, in an empty profile without your sign-ins.` : "No Chrome, Edge, Brave or Chromium was found on this computer. Install one of them to use this.") : "Looking for a browser…"}
       footer={<>
         {conversation && <label className="web-tell"><input type="checkbox" checked={tell} onChange={(event) => setTell(event.target.checked)} /> Put the result in this conversation</label>}
         {draft?.id && <button type="button" className="btn ghost" disabled={!!running} onClick={() => void remove()}>Delete test</button>}
-        <button type="button" className="btn ghost" disabled={!draft || !dirty || !!running} onClick={() => void save()}>Save</button>
+        <button type="button" className="btn ghost" disabled={!draft || (!dirty && !!draft.id) || !!running} onClick={() => void save()}>Save</button>
         {running ? <button type="button" className="btn primary" onClick={() => void stopBrowser({ key: `test:${running}` })}>Stop</button>
           : <button type="button" className="btn primary" disabled={!draft || !on || !data?.browser || !says || "why" in says} title={on ? undefined : "Switch the browser on first"} onClick={() => void run()}>Run this test</button>}
       </>}>
       {error && <p className="kit-error" role="alert">{error}</p>}
+      {leaving && dirty && <p className="web-leaving" role="alert">The changes to this test are not saved.
+        <button type="button" className="btn small-btn" autoFocus onClick={() => setLeaving(null)}>Go on editing</button>
+        <button type="button" className="btn ghost small-btn" onClick={() => leave(leaving.go)}>Throw them away</button></p>}
       <div className="web-split">
         <nav aria-label="Tests and plans">
-          <button type="button" className="btn web-new" onClick={() => { setProblem(""); setDraft(blank()); }}>New test</button>
+          <button type="button" className="btn web-new" onClick={() => leave(() => { setProblem(""); setDraft(blank()); })}>New test</button>
           {!!data?.tests.length && <section><h4>Your tests</h4>{data.tests.map((test) => (
-            <button key={test.id} type="button" aria-current={draft?.id === test.id ? "true" : undefined} onClick={() => open(test.id, test.title, test.plan)}>
+            <button key={test.id} type="button" aria-current={draft?.id === test.id ? "true" : undefined} onClick={() => { if (draft?.id !== test.id) leave(() => open(test.id, test.title, test.plan)); }}>
               <span>{test.title}</span>
               {running === test.id ? <Badge tone="busy" mark>Running</Badge> : test.last ? <Badge tone={test.last.ok ? "good" : "bad"} mark title={test.last.why || dateAndTime(test.last.ts)}>{test.last.ok ? "Passed" : "Failed"}</Badge> : <Badge>Not run</Badge>}
             </button>
           ))}</section>}
           {!!data?.written.length && <section><h4>Written in this conversation</h4>{data.written.map((one, at) => (
-            <button key={at} type="button" onClick={() => { const form = rowsOf(one.plan); if (form) { setProblem(""); setDraft(blank(form, `Plan of ${nameOf(one.by)}`)); } }}>
+            <button key={at} type="button" onClick={() => leave(() => { const form = rowsOf(one.plan); if (form) { setProblem(""); setDraft(blank(form, `Plan of ${nameOf(one.by)}`)); } })}>
               <span>{nameOf(one.by)}</span><small>{dateAndTime(one.ts)}</small>
             </button>
           ))}</section>}

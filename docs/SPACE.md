@@ -14,10 +14,11 @@ was left out. Imports made while a program runs cannot be seen by reading and ar
 No headset is needed. Drag to turn, scroll to come closer, click to choose; or use the arrow keys,
 + and -. Everything drawn is also in a list with a search field, for a keyboard or a screen reader.
 
-Where the window offers WebXR, "View in the headset" (and "View in the room" for a see-through one)
+Where the window offers WebXR, "View in the headset" (and "Place it in the room" for a see-through one)
 appears. A controller points and its trigger chooses, the grip carries the drawing, the stick turns
 it. Many windows offer none, the app's own on macOS among them, and the panel then says so.
 
 **Tried:** three themes in Chromium, and a session with a headset played by a script, with both eyes,
-a pointer and a trigger (`node scripts/check-space-ui.mjs`). **Not tried:** a real headset.
+a pointer and a trigger (`node scripts/check-space-ui.mjs`). **Not tried:** a real headset, the see-through view,
+and carrying with the grip.
 Code: `src-tauri/src/spatial.rs`, `src/features/space/`.

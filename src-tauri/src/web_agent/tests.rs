@@ -105,6 +105,7 @@ async fn a_page_is_used_and_told_and_nothing_else_is_reached() {
         ("/", r#",{"click":"Twice"}"#, "2 things are called"),
         ("/", r#",{"click":"Nowhere"}"#, "Nothing called"),
         ("/", r#",{"click":"Hidden below"}"#, "covered by “veil”"),
+        ("/", r#",{"choose":"Plan","option":"Gold"}"#, "It has: Free, Paid"),
         ("/", r#",{"click":"Leave"},{"expect":"Join us"}"#, "not on the page"),
         ("/missing", "", "answered 404"),
     ] {
@@ -112,6 +113,8 @@ async fn a_page_is_used_and_told_and_nothing_else_is_reached() {
         let last = report.steps.last().unwrap();
         assert!(!report.ok && last.detail.contains(why), "{path} {rest}: {last:?}");
         assert_eq!(report.shots.last().unwrap().name, "when it failed");
+        // The reason can hold the page's words, so it is marked like the rest of them.
+        assert!(run::told(&report, "Claude").lines().filter(|line| line.contains(why)).all(|line| line.starts_with("| ")));
     }
     let report = carry_out(&bench.engine, "chat", &plan_for(&site, "/socket", ""), true).await.unwrap();
     assert!(report.ok && !report.blocked.is_empty(), "{report:#?}");
@@ -126,6 +129,25 @@ async fn a_page_is_used_and_told_and_nothing_else_is_reached() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(std::fs::read_dir(bench.engine.data.join("web-agent")).unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_can_be_stopped_while_it_is_being_started() {
+    if !browser_here() { return }
+    let _turn = TURN.lock().await;
+    let (bench, (site, _other)) = (temp_engine(""), site());
+    on(&bench);
+    for by_switch in [false, true] {
+        let (engine, plan) = (bench.engine.clone(), plan_for(&site, "/", ""));
+        let run = tokio::spawn(async move { carry_out(&engine, "starting", &plan, true).await });
+        while starting(|all| all.is_empty()) { tokio::time::sleep(Duration::from_millis(1)).await; }
+        if by_switch { crate::features::set(&bench.engine.data, SWITCH, false).unwrap(); } else { assert!(stop(Some("starting"))); }
+        let why = run.await.unwrap().unwrap_err();
+        assert!(why.contains(if by_switch { "switched off" } else { "stopped" }), "{why}");
+        assert!(starting(|all| all.is_empty()) && open(|all| !all.contains_key("starting")));
+    }
+    for _ in 0..600 { if browser::live() == 0 { break } tokio::time::sleep(Duration::from_millis(20)).await; }
+    assert_eq!((browser::live(), site.hits.lock().unwrap().len()), (0, 0));
 }
 
 /// The whole way round: an AI's reply, the card, the person's yes, the run, and the AI's next turn.

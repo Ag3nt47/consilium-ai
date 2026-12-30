@@ -64,8 +64,8 @@ function useGraph(view: View, { ctx }: PanelProps) {
   }, [view, conversation, refresh]);
   const graph = useMemo<SpaceGraph | null>(() => (view === "code" ? code.data && layoutCode(code.data) : view === "history" ? history.data && layoutHistory(history.data)
     : debate.data && layoutDebate(debate.data, (sender) => senderName(sender, [...agents]))), [view, code.data, history.data, debate.data, agents]);
-  const left = (graph?.hidden ?? 0) + (view === "code" ? code.data?.left_out ?? 0 : 0);
-  const note = left ? `${num(left)} more files are not drawn: the best connected are.` : view === "history" && history.data?.cut ? "Only the newest 500 commits are drawn." : "";
+  const hidden = graph?.hidden ?? 0, unread = view === "code" ? code.data?.left_out ?? 0 : 0;
+  const note = hidden || unread ? [hidden && `${num(hidden)} more files are not drawn: the best connected are.`, unread && `${num(unread)} source files were not read: too many, too large, or a link.`].filter(Boolean).join(" ") : view === "history" && history.data?.cut ? "Only the newest 500 commits are drawn." : "";
   const { error, loading } = { code, history, debate }[view];
   return { graph, note, error, loading };
 }

@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 pub const SWITCH: &str = "web_agent";
 const LANG: &str = "browse";
@@ -41,6 +42,19 @@ struct Open { browser: Arc<Browser>, used: Instant, address: String, busy: bool 
 /// The pages left open, by conversation, and the browsers of tests that are running.
 static OPEN: Mutex<Option<HashMap<String, Open>>> = Mutex::new(None);
 
+/// The browsers that are being started: they are in no list yet, and still have to be stoppable.
+static STARTING: Mutex<Vec<(String, CancellationToken)>> = Mutex::new(Vec::new());
+
+fn starting<T>(work: impl FnOnce(&mut Vec<(String, CancellationToken)>) -> T) -> T { work(&mut STARTING.lock().unwrap_or_else(|e| e.into_inner())) }
+
+/// Stops one browser, or all of them, whether it is at work, left open or only being started.
+/// Says whether there was one.
+fn stop(key: Option<&str>) -> bool {
+    let named = |name: &str| key.is_none_or(|key| key == name);
+    let begun = starting(|all| all.iter().filter(|(name, _)| named(name)).map(|(_, stop)| stop.cancel()).count());
+    begun + open(|all| all.iter().filter(|(name, _)| named(name)).map(|(_, one)| one.browser.stop.cancel()).count()) > 0
+}
+
 fn open<T>(work: impl FnOnce(&mut HashMap<String, Open>) -> T) -> T {
     let mut all = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
@@ -50,7 +64,7 @@ fn open<T>(work: impl FnOnce(&mut HashMap<String, Open>) -> T) -> T {
 
 /// Closes every browser, as the app quits. A short wait lets their profiles be removed.
 pub fn stop_all() {
-    let had = open(|all| { let had = !all.is_empty(); all.values().for_each(|one| one.browser.stop.cancel()); all.clear(); had });
+    let had = stop(None);
     let start = Instant::now();
     while had && browser::live() > 0 && start.elapsed() < Duration::from_millis(1_500) { std::thread::sleep(Duration::from_millis(25)); }
 }
@@ -158,7 +172,16 @@ async fn carry_out(engine: &Arc<Engine>, key: &str, plan: &Plan, stay: bool) -> 
         None => {
             let installed = browser::find().ok_or("No Chrome, Edge, Brave or Chromium was found on this computer. Install one of them, or name one in the environment variable CONSILIUM_BROWSER.")?;
             signal(engine, key, 0, plan.steps.len(), &format!("starting {}", installed.name));
-            let browser = Browser::start(&installed, &engine.data, &plan.places, load(&engine.data).show).await?;
+            let stop = CancellationToken::new();
+            starting(|all| if all.iter().any(|(name, _)| name == key) { Err("A browser is already being started here. Wait for it, or stop it.") } else { all.push((key.to_owned(), stop.clone())); Ok(()) })?;
+            let started = tokio::select! {
+                started = Browser::start(&installed, &engine.data, &plan.places, load(&engine.data).show, stop.clone()) => started,
+                _ = switched_off(engine) => { stop.cancel(); Err("The browser was switched off.".into()) }
+            };
+            starting(|all| all.retain(|(name, _)| name != key));
+            // Somebody who pressed Stop while it was being started is not told that it broke.
+            let browser = started.map_err(|why| if stop.is_cancelled() && on() { "It was stopped.".into() } else { why })?;
+            if stop.is_cancelled() { return Err("It was stopped.".into()) }
             open(|all| {
                 while all.len() >= MOST_OPEN {
                     let Some(oldest) = all.iter().filter(|(_, one)| !one.busy).min_by_key(|(_, one)| one.used).map(|(key, _)| key.clone()) else { break };
@@ -185,6 +208,11 @@ async fn carry_out(engine: &Arc<Engine>, key: &str, plan: &Plan, stay: bool) -> 
     }
     engine.ui.signal("web_agent/changed", &json!({ "key": key }));
     result
+}
+
+async fn switched_off(engine: &Engine) {
+    let mut switches = crate::features::changes();
+    while crate::features::is_on(&engine.data, SWITCH) { if switches.changed().await.is_err() { return std::future::pending().await } }
 }
 
 /// Closes a browser that nobody goes on with, or whose feature was switched off.
@@ -355,7 +383,7 @@ fn view(engine: &Engine, conversation: Option<&str>) -> Result<View, String> {
         .filter(|one| plan::read(&one.plan, None).is_ok()).take(10).collect();
     let (page, running) = open(|all| (
         conversation.and_then(|id| all.get(id)).map(|one| one.address.clone()).filter(|page| !page.is_empty()),
-        all.iter().filter(|(_, one)| one.busy).map(|(key, _)| key.clone()).collect(),
+        all.iter().filter(|(_, one)| one.busy).map(|(key, _)| key.clone()).collect::<Vec<_>>(),
     ));
     Ok(View { browser: browser::find(), show: saved.show, tests: saved.tests, written, page, running })
 }
@@ -426,7 +454,7 @@ fn accept(data: &Path, id: &str, name: &str) -> Result<(), String> {
 /// Closes one browser, or all of them.
 #[tauri::command]
 pub async fn web_agent_stop(key: Option<String>) -> Result<(), String> {
-    open(|all| all.iter().filter(|(name, _)| key.as_ref().is_none_or(|key| key == *name)).for_each(|(_, one)| one.browser.stop.cancel()));
+    stop(key.as_deref());
     Ok(())
 }
 

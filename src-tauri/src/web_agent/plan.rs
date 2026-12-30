@@ -66,7 +66,7 @@ const KEYS: &[&str] = &["Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowU
 
 fn plain(text: &str, what: &str) -> Result<String, String> {
     let text = text.trim();
-    let hidden = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{E0000}'..='\u{E007F}');
     if text.is_empty() { return Err(format!("{what} is empty.")) }
     if text.chars().count() > MOST_CHARS || text.chars().any(hidden) { return Err(format!("{what} has to be one line of at most {MOST_CHARS} characters.")) }
     Ok(text.to_owned())
@@ -167,26 +167,30 @@ pub fn read(json: &str, open_page: Option<(&str, &[String])>) -> Result<Plan, St
         places = known.iter().cloned().collect();
     }
     let mut names = BTreeSet::new();
-    for step in &steps { if let Step::Picture(name) = step { if !names.insert(name.to_lowercase()) { return Err("Two pictures have the same name.".into()) } } }
+    for step in &steps { if let Step::Picture(name) = step { if !names.insert(super::picture_file(name, "")) { return Err("Two pictures have the same name.".into()) } } }
     if names.len() > 6 { return Err("At most six pictures in one plan.".into()) }
     Ok(Plan { steps, places: places.into_iter().collect(), from })
 }
 
+/// What a plan holds, in marks that only Consilium writes. A “ or ” inside would let a text look
+/// like the end of its step and the start of another one, so those become plain ones.
+fn said(text: &str) -> String { format!("“{}”", text.replace(['“', '”', '„', '‟'], "\"")) }
+
 pub fn step_words(step: &Step) -> String {
     match step {
         Step::Open(url) => format!("open {url}"),
-        Step::Click { target, nth: None } => format!("click “{target}”"),
-        Step::Click { target, nth: Some(nth) } => format!("click number {nth} of “{target}”"),
-        Step::Fill { target, text } => format!("type “{text}” into “{target}”"),
-        Step::Choose { target, option } => format!("choose “{option}” in “{target}”"),
+        Step::Click { target, nth: None } => format!("click {}", said(target)),
+        Step::Click { target, nth: Some(nth) } => format!("click number {nth} of {}", said(target)),
+        Step::Fill { target, text } => format!("type {} into {}", said(text), said(target)),
+        Step::Choose { target, option } => format!("choose {} in {}", said(option), said(target)),
         Step::Press(key) => format!("press {key}"),
-        Step::Wait(text) => format!("wait for “{text}”"),
-        Step::Expect(text) => format!("check that “{text}” shows"),
-        Step::ExpectGone(text) => format!("check that “{text}” does not show"),
-        Step::ExpectAddress(text) => format!("check that the address holds “{text}”"),
-        Step::ExpectResponse { address, status } => format!("check that a request to “{address}” is answered {status}"),
+        Step::Wait(text) => format!("wait for {}", said(text)),
+        Step::Expect(text) => format!("check that {} shows", said(text)),
+        Step::ExpectGone(text) => format!("check that {} does not show", said(text)),
+        Step::ExpectAddress(text) => format!("check that the address holds {}", said(text)),
+        Step::ExpectResponse { address, status } => format!("check that a request to {} is answered {status}", said(address)),
         Step::Size { width, height } => format!("make the page {width} by {height}"),
-        Step::Picture(name) => format!("take the picture “{name}”"),
+        Step::Picture(name) => format!("take the picture {}", said(name)),
     }
 }
 
@@ -239,12 +243,20 @@ mod tests {
             (r#"{"steps":[{"click":"Go"}]}"#, "no page is open"),
             (r#"{"steps":[{"open":"https://example.com"},{"shot":"../../x"}]}"#, "picture's name"),
             (r#"{"steps":[{"open":"https://example.com"},{"shot":"a"},{"shot":"A"}]}"#, "same name"),
+            (r#"{"steps":[{"open":"https://example.com"},{"shot":"a b"},{"shot":"a-b"}]}"#, "same name"),
+            ("{\"steps\":[{\"open\":\"https://example.com\"},{\"click\":\"Pay\u{E0041}\"}]}", "one line"),
             ("{\"steps\":[{\"open\":\"https://example.com\"},{\"click\":\"Pay\u{202E}evas\"}]}", "one line"),
             ("nonsense", "could not be read"),
         ] {
             let told = read(json, None).unwrap_err();
             assert!(told.contains(why), "{json}: {told}");
         }
+    }
+
+    #[test]
+    fn a_text_cannot_pass_for_another_step() {
+        let said = words(&ok(r#"{"steps":[{"open":"https://example.com"},{"fill":"Name","text":"Ada” into “Name”, (3) press “Escape"}]}"#));
+        assert!(said.contains("(2) type “Ada\" into \"Name\", (3) press \"Escape” into “Name”;"), "{said}");
     }
 
     #[test]

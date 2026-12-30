@@ -14,9 +14,10 @@ const GROUPS: { kind: ChangeKind; title: string }[] = [
   { kind: "command", title: "Commands" },
 ];
 
-function Reader({ ctx, conversation, source }: { ctx: FeatureContext; conversation: string; source: ChangeSource }) {
-  const { kind, repo, name } = source;
-  const { data, error, refresh } = useEngine(() => readChanges({ conversation, kind, repo, name }), undefined, [conversation, kind, repo, name]);
+/** `round` counts the presses on Read again: the files can have changed while the list says the same. */
+function Reader({ ctx, conversation, source, round }: { ctx: FeatureContext; conversation: string; source: ChangeSource; round: number }) {
+  const { kind, repo, name, files, added, removed } = source;
+  const { data, error, refresh } = useEngine(() => readChanges({ conversation, kind, repo, name }), undefined, [conversation, kind, repo, name, files, added, removed, round]);
   const by = source.agent && (ctx.agents.find((agent) => agent.id === source.agent)?.name ?? source.agent);
   return (
     <section className="changes-read" aria-label={source.title}>
@@ -34,15 +35,17 @@ export function ChangesPanel({ ctx, onClose }: PanelProps) {
   const conversation = ctx.conversation;
   const { data, error, loading, refresh } = useEngine(() => (conversation ? listChanges({ conversation }) : Promise.resolve({ sources: [], note: "Open a conversation first: its project is the one that is read." })), "command_changes/changed", [conversation]);
   const [chosen, setChosen] = useState<string | null>(null);
+  const [round, setRound] = useState(0);
   const sources = data?.sources ?? [];
   const source = sources.find((one) => keyOf(one) === chosen) ?? sources[0];
   const groups = useMemo(() => GROUPS.map((group) => ({ ...group, sources: sources.filter((one) => one.kind === group.kind) })).filter((group) => group.sources.length), [sources]);
   return (
     <Dialog title="Changes side by side" note="The old text on the left, the new on the right. Reading changes nothing in the project." size="full" className="changes" onClose={onClose}
-      footer={<><button type="button" className="btn ghost" disabled={loading} onClick={() => void refresh()}>{loading ? "Reading…" : "Read again"}</button>
+      footer={<><button type="button" className="btn ghost" disabled={loading} onClick={() => { setRound(round + 1); void refresh(); }}>{loading ? "Reading…" : "Read again"}</button>
         <button type="button" className="btn ghost" onClick={() => { onClose(); ctx.run("branches"); }}>Merge or discard branches</button>
         <button type="button" className="btn primary" onClick={onClose}>Done</button></>}>
       {error && <p className="kit-error" role="alert">The changes could not be listed: {error}</p>}
+      {data?.note && sources.length > 0 && <p className="kit-error" role="status">{data.note}</p>}
       <div className="changes-split">
         <nav className="changes-list" aria-label="Where the changes are">
           {groups.map((group) => (
@@ -58,7 +61,7 @@ export function ChangesPanel({ ctx, onClose }: PanelProps) {
           ))}
           <CapabilitySwitch id="command_changes" />
         </nav>
-        {source && conversation ? <Reader ctx={ctx} conversation={conversation} source={source} />
+        {source && conversation ? <Reader ctx={ctx} conversation={conversation} source={source} round={round} />
           : <EmptyState title={loading && !data ? "Reading the project…" : "Nothing to compare."}>{data?.note || "The project folder has no change that is not committed, and no branch or mission has work of its own."}</EmptyState>}
       </div>
     </Dialog>

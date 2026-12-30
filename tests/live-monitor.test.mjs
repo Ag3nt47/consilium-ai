@@ -14,8 +14,8 @@ test("the wait, the speed and the whole time of an answer", () => {
   state = hearDraft(state, text(210), 5000);
   assert.equal(rate(state.working["c claude"], 5000), 100);
   assert.equal(rate(state.working["c claude"], 20_000), null, "a pause is not an old speed");
-  state = hearAnswer(state, { conversation: "c", sender: "claude" }, 9000);
-  state = hearAnswer(state, { conversation: "c", sender: "gpt" }, 11_000);
+  state = hearAnswer(state, { conversation: "c", sender: "claude", kind: "message" }, 9000);
+  state = hearAnswer(state, { conversation: "c", sender: "gpt", kind: "message" }, 11_000);
   assert.deepEqual(summary(state), [
     { agent: "claude", count: 1, first: 2000, whole: 8000, slowest: 8000 },
     { agent: "gpt", count: 1, first: null, whole: 10_000, slowest: 10_000 },
@@ -24,9 +24,10 @@ test("the wait, the speed and the whole time of an answer", () => {
 });
 
 test("what was not seen from its beginning is not counted, and another conversation is not touched", () => {
-  assert.deepEqual(hearAnswer(fresh(), { conversation: "c", sender: "human" }, 5), fresh());
+  assert.deepEqual(hearAnswer(fresh(), { conversation: "c", sender: "human", kind: "message" }, 5), fresh());
   assert.deepEqual(hearDraft(fresh(), text(5), 5), fresh());
   const state = hearTurn(fresh(), running("claude"), 0);
+  for (const kind of ["seen", "system", "error"]) assert.equal(hearAnswer(state, { conversation: "c", sender: "claude", kind }, 5), state, `${kind} is no answer`);
   assert.equal(Object.keys(hearTurn(state, { ...idle, conversation: "d" }, 5).working).length, 1);
   const again = hearDraft(hearDraft(state, text(500), 100), text(3), 900);
   assert.equal(rate(again.working["c claude"], 900), null, "a draft that starts again has no negative speed");
@@ -36,7 +37,7 @@ test("what is kept stays small", () => {
   let state = hearTurn(fresh(), running("claude"), 0);
   for (let at = 1; at <= 3000; at += 1) state = hearDraft(state, text(at), at);
   assert.ok(state.working["c claude"].marks.length <= 60);
-  for (let at = 1; at <= 100; at += 1) state = hearAnswer(state, { conversation: "c", sender: "claude" }, 3000 + at);
+  for (let at = 1; at <= 100; at += 1) state = hearAnswer(state, { conversation: "c", sender: "claude", kind: "message" }, 3000 + at);
   assert.equal(state.answers.claude.length, KEEP);
   let trips = {};
   for (let at = 0; at < 100; at += 1) trips = hearPeers(trips, [{ node_id: "n", connected: at !== 99, rtt_ms: at }]);

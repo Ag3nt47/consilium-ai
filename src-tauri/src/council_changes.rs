@@ -11,7 +11,7 @@
 //! ever compared with what Git lists.
 
 use crate::engine::Engine;
-use crate::restore::{fingerprint, git};
+use crate::restore::{fits, git};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,6 +117,13 @@ fn between(workspace: &Path, pairs: &[(PathBuf, String, String)]) -> Result<(Str
     Ok(shorten(all))
 }
 
+/// What the files of a repository hold now. Git is given a copy of them for that, so a folder with
+/// gigabytes that Git does not know is refused first.
+fn fingerprint(repo: &Path) -> Result<String, String> {
+    fits(repo)?;
+    crate::restore::fingerprint(repo)
+}
+
 fn head(repo: &Path) -> String {
     git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().filter(|head| !head.is_empty()).unwrap_or_else(|| EMPTY_TREE.into())
 }
@@ -174,12 +181,12 @@ fn records(files: &Path) -> Vec<(String, Record)> {
 }
 
 pub fn list(engine: &Engine, conversation: &str, workspace: &Path) -> Result<Listed, String> {
-    let mut sources = Vec::new();
+    let (mut sources, mut missing) = (Vec::new(), Vec::new());
     let repos = crate::worktree::repos(workspace);
     for repo in &repos {
         let place = inside(workspace, repo);
         let at = |title: String| if place.is_empty() { title } else { format!("{title} in {place}") };
-        if let Some((from, to)) = uncommitted(repo)? {
+        if let Some((from, to)) = uncommitted(repo).unwrap_or_else(|why| { missing.push(format!("What is not committed could not be read: {why}.")); None }) {
             let (files, added, removed) = size(repo, &from, &to);
             sources.push(Source {
                 kind: Kind::Uncommitted, repo: place.clone(), name: String::new(), title: at("Not committed yet".into()),
@@ -212,8 +219,8 @@ pub fn list(engine: &Engine, conversation: &str, workspace: &Path) -> Result<Lis
             agent: Some(record.agent), ts: record.ts, files: record.files, added: record.added, removed: record.removed,
         });
     }
-    let note = if repos.is_empty() { "This project folder is not a Git project, so there is nothing to compare its files with." } else { "" };
-    Ok(Listed { sources, note: note.into() })
+    if repos.is_empty() { missing.push("This project folder is not a Git project, so there is nothing to compare its files with.".into()); }
+    Ok(Listed { sources, note: missing.join(" ") })
 }
 
 pub fn patch(engine: &Engine, conversation: &str, workspace: &Path, kind: Kind, repo: &str, name: &str) -> Result<Patch, String> {
@@ -256,7 +263,10 @@ fn first_line(text: &str, most: usize) -> String {
 
 fn look(folder: &Path) -> Option<Before> {
     let trees: Vec<(PathBuf, String)> = crate::worktree::repos(folder).into_iter()
-        .filter_map(|repo| Some((repo.clone(), fingerprint(&repo).ok()?))).collect();
+        .filter_map(|repo| match fingerprint(&repo) {
+            Ok(tree) => Some((repo, tree)),
+            Err(why) => { eprintln!("what a command changes is not kept: {why}"); None }
+        }).collect();
     (!trees.is_empty()).then(|| Before { folder: folder.to_owned(), trees })
 }
 

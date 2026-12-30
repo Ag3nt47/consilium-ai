@@ -1,6 +1,7 @@
 /* Browser and web tests: the tests on the left, the steps and the last run on the right. */
 .kit-dialog.web-agent .kit-dialog-body { padding: 0; overflow: hidden; }
 .web-agent > .kit-dialog-body > .kit-error { padding: var(--k-3) var(--k-5) 0; }
+.web-agent > .kit-dialog-body > .web-leaving { margin: 0; padding: var(--k-3) var(--k-5); display: flex; flex-wrap: wrap; align-items: center; gap: var(--k-3); font-size: var(--k-type-3); border-bottom: 1px solid var(--k-warn); }
 .web-split { flex: 1 1 0 !important; min-height: 0; display: grid; grid-template-columns: minmax(220px, 290px) minmax(0, 1fr); }
 .web-split > .kit-empty { margin: var(--k-5); align-self: start; }
 .web-split nav { min-height: 0; overflow: auto; padding: var(--k-3); display: flex; flex-direction: column; gap: var(--k-4); background: var(--k-well); border-right: 1px solid var(--k-line); }

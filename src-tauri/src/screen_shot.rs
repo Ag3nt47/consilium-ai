@@ -66,6 +66,8 @@ struct Folder(PathBuf);
 impl Drop for Folder { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
 fn now(data: &Path) -> Result<Taken, String> {
+    // One picture is taken at a time. What lies there is from a run that ended in the middle of one.
+    let _ = std::fs::remove_dir_all(data.join("screen-shot"));
     let folder = Folder(data.join("screen-shot").join(uuid::Uuid::new_v4().to_string()));
     std::fs::create_dir_all(&folder.0).map_err(|e| format!("The picture has nowhere to go: {e}"))?;
     let (os, wayland) = (std::env::consts::OS, std::env::var_os("WAYLAND_DISPLAY").is_some());

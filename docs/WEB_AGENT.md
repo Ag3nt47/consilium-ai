@@ -27,11 +27,13 @@ The approval card says every step and every place in full. What it does not say 
 Consilium starts a Chrome, Edge, Brave or Chromium that is already on the computer. If there is
 none, the panel says so and installs nothing. The browser
 
-- has no window and an empty profile, so none of your sign-ins are in it; the profile is deleted
+- has no window (unless you ask to see it in the panel) and an empty profile, so none of your sign-ins are in it; the profile is deleted
   when it closes;
 - reaches only the places on the card. Every request is checked before it leaves, names of other
   places do not resolve, and what was turned away is listed in the result;
 - closes windows a page tries to open, refuses downloads, and answers questions of a page with No;
+- does not go through a proxy, because it may reach nothing but the places on the card: where the
+  system needs one for the web, pages on the web do not open;
 - closes ten minutes after its last step, and with the app.
 
 The result goes into the conversation: each step, the page's outline, its failed requests and
@@ -40,7 +42,7 @@ sent to the AIs in the chat**, so approve a plan for a private page only if they
 
 ## Web tests
 
-The panel **Web tests** (`?webtests=1` in the browser demo) keeps plans as tests. You press Run
+The panel **Browser and web tests** (`?webtests=1` in the browser demo) keeps plans as tests. You press Run
 beside its steps; each run has a new browser. A test can also watch how the page looks: the first
 picture is kept, and a later one that differs in more than 0.2 % of its points fails, with both
 shown, until you accept the new one.

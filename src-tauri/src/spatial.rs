@@ -19,7 +19,7 @@ pub struct Code {
     pub files: Vec<CodeFile>,
     /// Pairs of places in `files`: the first uses the second.
     pub uses: Vec<(usize, usize)>,
-    /// Source files left out because there are too many.
+    /// Source files that were not read: one too many, too large, a link, or gone.
     pub left_out: usize,
 }
 
