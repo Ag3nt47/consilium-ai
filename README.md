@@ -84,7 +84,7 @@ waits for your approval. See [setup and the proposed contract](docs/COUNCIL_SKIL
 
 ### Several computers
 
-- **Pair over your own network.** Linked computers share conversations and task state. Windows and macOS have been exercised over wired Ethernet.
+- **Pair over your own network.** Linked computers share conversations and task state. [What has been tried between real computers](#systems-and-connections).
 - **Control a linked AI from here.** Start and Stop name the exact computer, and a linked computer's process list is shown read-only with a reviewed Stop.
 - **Put older machines to work.** Each computer contributes the AIs its hardware, local models or sign-ins allow.
 
@@ -103,6 +103,18 @@ Small local models wander. Consilium keeps them on the request and checks their 
 - **Move a model to another drive.** Open **Local AIs → Scan installed models → Move to drive…** to preview a verified archive. The Council keeps a card for restoring or re-downloading the model. See the [PowerShell and shell commands](docs/model-archive.md).
 - **On and off together.** **Turn on** starts every local AI with its model server. **Turn off** stops them and releases their memory.
 - **Modes and memory.** Plan, debug and code modes change what a local AI may run. A project's `memory/` files carry its brief and past decisions into each AI's prompt.
+
+### In the source, not released yet
+
+You get these by [building from source](#build-from-source). Most have a switch, off until you turn it on. The **Control Room**, opened from the sidebar, shows every one with its state. A switch that lets the AIs see or do more asks a second time. The full list is in [CHANGELOG.md](CHANGELOG.md).
+
+- **Safety.** A [judge](docs/COMMAND_GUARD.md) reads commands before they run, and command boxes can run [behind a wall](docs/ISOLATION.md). There are [freeze controls and a live terminal](docs/FREEZE_AND_TERMINAL.md), a [loop breaker](docs/LOOP_BREAKER.md), a [secrets vault](docs/SECRETS_VAULT.md), [change reviews](docs/CHANGE_REVIEW.md) and signed [evidence packs](docs/EVIDENCE_PACK.md).
+- **Cost and choice.** [Routing by results, spending limits, offline-only chats and votes](docs/ROUTING.md), and an [evaluation suite](docs/EVALUATION.md).
+- **Building.** [Deconstruct and reassemble](docs/DECONSTRUCT.md), an [approved browser with web tests](docs/WEB_AGENT.md), [test-first repair](docs/REPAIR_LOOP.md), [rehearsal on a copy](docs/REHEARSAL.md), [trial and measurement](docs/EVOLVE.md) and [workers](docs/WORKERS.md).
+- **Knowledge.** [Search of project files, Obsidian notes and linked computers](docs/PROJECT_LIBRARY.md).
+- **Reach.** [Telegram, Discord and Matrix](docs/PHONE_BRIDGES.md), a [gateway for other apps](docs/LOCAL_GATEWAY.md), [clients for other APIs](docs/API_CLIENTS.md), and [local AI work shared between linked computers](docs/MESH.md).
+
+These were tested on Linux with made-up AIs and local stand-in services. The [upgrade ledger](docs/UPGRADE_STATUS.md) says for each what real accounts, devices or an installed app have yet to show.
 
 ### New in 0.5.1
 
@@ -322,6 +334,19 @@ On v0.3.55 or later, **Settings → Updates → Build draft installers** asks Gi
 
 Consilium is in active development. The [upgrade ledger](docs/UPGRADE_STATUS.md) is the full record of what is built, what is verified and what is open, and [known issues](docs/known-issues.md) lists problems and their fixes.
 
+### Systems and connections
+
+Installers are built for all three systems, and the automatic checks run on all three.
+
+| Connection between computers | Shown between real computers | Still to show |
+|---|---|---|
+| Wired Ethernet | Windows and macOS | Linux |
+| Wi-Fi | One Windows to macOS connection test | Going on when Wi-Fi drops |
+| Tailscale | Nothing yet | A first trial |
+| Bluetooth | One Windows to macOS connection test | Sending messages over it, and taking over from another connection |
+
+Changing from one connection to another when a cable is pulled has only been tested on one computer.
+
 ### What is built
 
 "Built" means it is in the code with tests. Most local-AI parts are tested against a scripted model server. A first pilot on installed 0.3.84 ran Phi-4 Mini 3.8B on Windows and Qwen2.5-Coder 3B on macOS. Both passed the rule-book check and did real tasks, and the task drift they showed led to the fixes in 0.3.85 to 0.3.91.
@@ -342,26 +367,29 @@ Consilium is in active development. The [upgrade ledger](docs/UPGRADE_STATUS.md)
 | Plan and debug modes, project memory | Built | Orchestrator mode is not built: use the task board |
 | Memory Inspector, Agent Roster, voice packs | In the app | Voice packs install outside the repository |
 | Offline fine-tuning from approved traces | Partly | Collector, trainer, evaluation gate and rollback exist; real-model training needs hardware validation. See [local AI training](docs/local-ai-training/README.md) |
-| MCP servers, language-server feedback, speculative decoding | Not built | Local AIs act through command boxes |
+| MCP servers for local and chat-API AIs | Built | Tested with a scripted server and two reference servers, not with a real model writing a call |
+| Speculative decoding for llama.cpp | In the source, not released | No speed-up shown on the test computer; Ollama and LM Studio models cannot be set |
+| Language-server feedback | Not built | |
 
 ### What is next
 
+- **Verify with real accounts and devices.** Most of what is new in the source has run only with made-up AIs on Linux: the phone bridges, the gateway's tunnels, the vault on Windows and macOS, and work shared between two computers.
 - **Verify on real hardware.** Re-check the local-AI fixes on an installed build and with larger Qwen and Llama models, run `sandbox-run` in a real container, and measure Intel Arc and AMD-on-Windows cards in the model scout.
 - **Build.** Let AIs see and act inside a web page in the Project Workspace. Run the page check from the app's own check run. Ask Ollama for a context window per request. Add a check-up button for the human in a local AI's council box. Leave off-screen cards undrawn on macOS and Linux.
 - **Fix.** With a card pinned or the workspace open, the buttons of a command box or a material card are squeezed in the narrow chat column. A Node project's check run has no clean baseline; list the checks that count in `.consilium/checks.txt`.
-- **Tidy.** Split the 735 kB main bundle and the 3.5 MB outline worker into lazy chunks, cache the runbook index, and wire in or remove `escalation.rs` and `health.rs`.
+- **Tidy.** Split the 958 kB main bundle further and the 3.5 MB outline worker into lazy chunks, and cache the runbook index.
 
-Progress against the planning documents, from `node scripts/upgrade-progress.mjs` on 2026-12-24:
+Progress against the planning documents, from `node scripts/upgrade-progress.mjs` on 2026-12-30. “In progress” includes what is built and still waits for a real account, device or installed app:
 
 | Document | Verified complete | In progress |
 |---|---:|---:|
-| 1. Consilium Upgrade Overhaul | 38% (18/47) | 9% (4/47) |
-| 2. Second update | 50% (9/18) | 28% (5/18) |
-| 3. Third update | 43% (6/14) | 43% (6/14) |
-| 4. App improvements | 0% (0/9) | 67% (6/9) |
-| 5. Offline AI development | 0% (0/6) | 83% (5/6) |
-| 6. Fourth update | 0% (0/5) | 40% (2/5) |
-| 7. Aurelia | 33% (3/9) | 56% (5/9) |
+| 1. Consilium Upgrade Overhaul | 30% (18/61) | 70% (43/61) |
+| 2. Second update | 50% (9/18) | 50% (9/18) |
+| 3. Third update | 43% (6/14) | 57% (8/14) |
+| 4. App improvements | 0% (0/9) | 100% (9/9) |
+| 5. Offline AI development | 0% (0/6) | 100% (6/6) |
+| 6. Fourth update | 0% (0/5) | 100% (5/5) |
+| 7. Aurelia | 30% (3/10) | 60% (6/10) |
 
 ### Aurelia
 

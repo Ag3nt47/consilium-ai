@@ -1,5 +1,65 @@
 # Changelog
 
+## Unreleased
+
+Every feature here has a switch that is off at first, unless its entry says otherwise. All of them have a place in the new **Control Room**. They were tested on Linux with made-up AIs and local stand-in services. What still needs real accounts, devices or an installed app is in the [upgrade ledger](docs/UPGRADE_STATUS.md).
+
+**Overview**
+
+- **Control Room** — One surface shows every capability and its state, opened from the sidebar. Each new switch also stands in Settings, with an Open button where it has a panel. A switch that lets the AIs see or do more asks a second time.
+
+**Safety**
+
+- **Command judge** — Each command is read before it runs, and the ones that destroy work are refused or held for a second click ([details](docs/COMMAND_GUARD.md)).
+- **Isolation** — Command boxes can run in a virtual machine, a container, a system sandbox or a throwaway copy. The AIs' own programs can be kept to the project folder on Linux and macOS; the macOS sandbox has not been run yet. Windows has only the throwaway copy ([details](docs/ISOLATION.md)).
+- **Freeze controls and live terminal** — Interrupt, Kill and Restart for one AI or all of them (no switch), and a drawer with the commands at work ([details](docs/FREEZE_AND_TERMINAL.md)).
+- **Loop breaker** — A chat that goes round in circles stops, and the files can go back to an earlier state ([details](docs/LOOP_BREAKER.md)).
+- **Secrets vault** — API keys and other secrets can be sealed, with the key in the system's own store or behind a passphrase ([details](docs/SECRETS_VAULT.md)).
+- **Reviews, drills and evidence** — New commits are read against rules, and by two AIs if you like. Made-up attacks test Consilium's own guards. A signed evidence pack can be checked offline ([reviews](docs/CHANGE_REVIEW.md), [drills](docs/DEFENCE_DRILLS.md), [packs](docs/EVIDENCE_PACK.md)).
+
+**Who answers, and at what cost**
+
+- **Routing, limits and rounds** — Measured results choose who answers, cloud use can be limited over 24 hours, and a chat can be offline only, draft and check, or vote ([details](docs/ROUTING.md)).
+- **Measuring** — An evaluation suite, an efficiency benchmark, private ratings and edge-case data ([details](docs/EVALUATION.md)).
+- **Work checks and mentors** — A cloud AI's edits go through the project's checks. A local AI that is stuck can ask a mentor after you approve the exact report ([details](docs/WORK_CHECKS.md)).
+
+**Building**
+
+- **Deconstruct and reassemble** — `/deconstruct` maps a project without running it, and `/reassemble` copies the parts you choose ([details](docs/DECONSTRUCT.md)). Tool wrappers, a [skill vault](docs/SKILL_VAULT.md) and an [Agent Shed](docs/AGENT_SHED.md) go with it.
+- **Browser and web tests** — An AI can work in an empty browser after you approve every step and place ([details](docs/WEB_AGENT.md)).
+- **Test-first repair, rehearsal and trials** — Repairs, risky changes and speed-ups are tried in a copy of the project first ([repair](docs/REPAIR_LOOP.md), [rehearsal](docs/REHEARSAL.md), [trials](docs/EVOLVE.md)).
+- **Proofs and screens** — Check Lean and Coq proofs with your own installation, or build a screen from a picture ([proofs](docs/PROOF_CHECK.md), [screens](docs/UI_FROM_PICTURE.md)).
+- **Workers** — One AI does a longer job in steps beside the conversations ([details](docs/WORKERS.md)).
+- **Changes side by side** — Uncommitted work, the AIs' branches, missions and single commands (no switch; keeping what each command changed has one, [details](docs/COUNCIL_CHANGES.md)).
+
+**Knowledge and the window**
+
+- **Search of project files and notes** — By words and by meaning, also in Obsidian vaults and on linked computers ([details](docs/PROJECT_LIBRARY.md)).
+- **Cards** — Decision, heat map and network cards, cards drawn while they are written, and a dock that keeps cards across chats (the dock has no switch, [cards](docs/MORE_CARDS.md), [dock](docs/CARD_DOCK.md)).
+- **Screenshot, 3D view and live monitor** — A picture of the screen to mark and send, the project as a 3D drawing, and how fast each AI writes (no switches, [screenshot](docs/SCREEN_SHOT.md), [3D view](docs/SPACE.md), [monitor](docs/LIVE_MONITOR.md)).
+- **Long conversations** — They can open with the newest messages first ([details](docs/PAGED_CHATS.md)).
+
+**Other computers and apps**
+
+- **Linked computers** — Battery and heat reports, local answers moved to a computer that agreed, votes, and post-quantum link sessions ([mesh](docs/MESH.md), [votes](docs/FLEET_VOTES.md), [link](docs/POST_QUANTUM_LINK.md)).
+- **Phones and other apps** — Telegram, Discord and Matrix bridges, a gateway for other apps on this computer, and typed clients for other APIs. Commands can never be approved from a phone ([phones](docs/PHONE_BRIDGES.md), [gateway](docs/LOCAL_GATEWAY.md), [APIs](docs/API_CLIENTS.md)).
+- **Faster local answers** — Speculative decoding settings for llama.cpp, with a measurement. It is not faster on every computer ([details](docs/SPECULATIVE_DECODING.md)).
+
+**Upkeep**
+
+- **Self-maintenance** — The night shift can start when the council is idle, hands its checkpoint on, and keeps copies out of each other's files. Finished copies and branches can be cleared up, and one small update can be proposed from the evidence ([upkeep](docs/SELF_MAINTENANCE.md), [proposals](docs/UPDATE_PROPOSALS.md)).
+- **Release times and deployment gates** — Where release time goes, and what still blocks each deployment stage ([times](docs/RELEASE_TIMING.md), [gates](docs/DEPLOYMENT_GATES.md)).
+
+**Always on**
+
+- **Linked messages** — A received message adds one line to a journal and no longer rewrites `mirrors.json`. Earlier releases still read the old file ([details](docs/MIRROR_STORAGE.md)).
+- **Waiting work** — Reading the task board, building a prompt and switching off a local model no longer hold up other answers in most places ([details](docs/ASYNC_FILE_WORK.md)).
+- **Prompts** — The contents of lock files, minified files and a project's `.consilium/ignore` patterns are left out of Git excerpts.
+- **File checks** — Shell, Go, PHP and Ruby files are checked for syntax where the program is installed.
+- **Masking** — More secrets in web addresses are masked. A password that equals its user name, or a common sample such as `password`, is not.
+- **Deleting conversations** — Deleting all of them, or one from a linked computer, now also removes missions, restore points and night-shift links.
+- **Tidied** — Removed the unused `escalation.rs` and `health.rs`.
+
 ## 0.5.13
 
 - **SwitchBlade updates itself** — SwitchBlade now has its own updater, apart from Consilium's. With a GitHub repository connected in Settings → Updates, Consilium looks for a newer SwitchBlade release on that same account at launch and every hour, and starts using it without a restart. The download must match GitHub's checksum and answer a few known questions first. The built-in engine takes over if it ever fails. Turn it off beside SwitchBlade, where **Check for updates** now checks for SwitchBlade itself.

@@ -131,13 +131,13 @@
   },
   {
     "id": "dead-modules",
-    "status": "open",
+    "status": "fixed",
     "severity": "low",
     "source": "bug-performance-review",
     "title": "escalation.rs has no callers and health.rs is not compiled",
     "evidence": "Found by search in review.",
     "found": "2026-12-19",
-    "fix": "Wire in or remove, by council decision."
+    "fix": "Both removed. The mentor feature does what escalation.rs described, and bench.rs notices used-up plans (docs/WORK_CHECKS.md)."
   },
   {
     "id": "guardrails-gaps",
