@@ -422,6 +422,13 @@ fn check_rea_origin(
     let workflow = &build["externalParameters"]["workflow"];
     let github = &build["internalParameters"]["github"];
     let (repo, owner) = inventory::catalogue_pin("rea")?;
+    // npm records GitHub IDs as decimal strings in the provenance statement.
+    let github_id = |field: &str| {
+        github[field]
+            .as_str()
+            .filter(|s| !s.starts_with(['+', '0']))
+            .and_then(|s| s.parse::<u64>().ok())
+    };
     let sum = crate::watchdog::hex_encode(digest);
     if provenance.next().is_some()
         || digest.len() != 64
@@ -432,8 +439,8 @@ fn check_rea_origin(
             != serde_json::json!([{"name":format!("pkg:npm/rea-agents@{version}"),"digest":{"sha512":sum}}])
         || workflow["repository"] != "https://github.com/morluto/rea"
         || workflow["path"] != ".github/workflows/release.yml"
-        || github["repository_id"] != repo.to_string()
-        || github["repository_owner_id"] != owner.to_string()
+        || github_id("repository_id") != Some(repo)
+        || github_id("repository_owner_id") != Some(owner)
         || build["resolvedDependencies"][0]["digest"]["gitCommit"] != commit
     {
         return Err(err.into());
@@ -558,7 +565,9 @@ mod tests {
         };
         let original = records("76467478");
         assert!(check_rea_origin(&original, "7.2.0", &commit, &[0xab; 64]).is_ok());
-        assert!(check_rea_origin(&records("111"), "7.2.0", &commit, &[0xab; 64]).is_err());
+        for invalid in ["111", "076467478", "+76467478", "76467478 ", ""] {
+            assert!(check_rea_origin(&records(invalid), "7.2.0", &commit, &[0xab; 64]).is_err());
+        }
         assert!(check_rea_origin(&original, "7.2.0", &"a".repeat(40), &[0xab; 64]).is_err());
         assert!(check_rea_origin(&original, "7.2.0", &commit, &[0xac; 64]).is_err());
     }
