@@ -4456,7 +4456,8 @@ checking what it would remove (list the folder first), so everything else still 
                 // Keep recoverable cloud-CLI text scoped to this conversation. Claude and Gemini
                 // need an explicit folder grant outside the project; Codex can already read it.
                 let (kept, folder, short) = (events.clone(), conversation_files.clone(), settings.short_history);
-                let transcript = tokio::task::spawn_blocking(move || prompt::cli_transcript(&kept, agent.id, &folder, short))
+                let started = data.join("run-started");
+                let transcript = tokio::task::spawn_blocking(move || prompt::cli_transcript(&kept, agent.id, &folder, short, &started))
                     .await.map_err(|e| e.to_string())?;
                 let offload_dir = crate::offload::dir(&conversation_files);
                 if offload_dir.is_dir()
