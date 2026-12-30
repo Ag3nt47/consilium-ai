@@ -127,12 +127,17 @@ struct Played {
 }
 
 impl council::Host for Played {
-    fn ask(&self, agent: &'static Agent, _answer: u32, _rounds: u32, events: Vec<Event>, _cancel: CancellationToken) -> council::Reply {
-        let text = (self.script)(agent.id, &events);
-        if text == LIMIT {
-            return Box::pin(async move { Err(text) });
-        }
-        Box::pin(async move { Ok(council::CompletedReply::from(AgentReply { text, usage: None, model: None })) })
+    fn ask(&self, agent: &'static Agent, _answer: u32, _rounds: u32, events: Vec<Event>, cancel: CancellationToken) -> council::Reply {
+        // Beside the turn, as a real AI answers: a script may take its time, and can be stopped.
+        let script = self.script.clone();
+        Box::pin(async move {
+            let text = tokio::select! {
+                text = tokio::task::spawn_blocking(move || script(agent.id, &events)) => text.expect("the script of the made-up AIs failed"),
+                () = cancel.cancelled() => return Err("stopped".into()),
+            };
+            if text == LIMIT { return Err(text); }
+            Ok(council::CompletedReply::from(AgentReply { text, usage: None, model: None }))
+        })
     }
     fn event(&self, event: &Event) { self.real.event(event); }
     fn thinking(&self, agents: Vec<String>, round: u32) { self.real.thinking(agents, round); }

@@ -58,6 +58,8 @@ pub struct Hook {
 pub const HOOKS: &[Hook] = &[
     Hook { switch: Some(crate::turn_facts::SWITCH), run: crate::turn_facts::after_answer },
     // lane: safety-exec
+    Hook { switch: Some(crate::command_guard::SWITCH), run: crate::command_guard::after_answer },
+    Hook { switch: Some(crate::oscillation::SWITCH), run: crate::oscillation::after_answer },
     // lane: deconstruct-agents
     // lane: routing-eval
     // lane: retrieval-proofs

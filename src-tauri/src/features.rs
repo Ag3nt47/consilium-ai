@@ -51,6 +51,46 @@ pub const FLAGS: &[Flag] = &[
         widens_ai: false,
     },
     // lane: safety-exec
+    Flag {
+        id: "command_guard",
+        title: "Judge every command before it runs",
+        note: "Reads each command an AI wants to run the way the shell would, and refuses one that would destroy your files, the project, its history or the system before it starts. The AI is told why and goes on. A command box that would do such damage waits for you, and asks once more.",
+        pane: "access",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "isolation_ladder",
+        title: "Run command boxes behind a wall",
+        note: "Each command box runs in the strongest isolation that works on this computer: a small virtual machine, a container, the system's sandbox, or a throwaway copy of the project. The result says which one it was. A box that installs software or needs administrator rights runs outside, after you approve it.",
+        pane: "access",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "isolate_ai_turns",
+        title: "Keep the AIs' own programs in the project folder",
+        note: "An AI that may change files works behind the system's sandbox. Its program, and every command it runs, can then write only in its project folder, its own settings, the tools' caches and the temporary folder. It can still read your files and use the network.",
+        pane: "access",
+        needs: "bubblewrap on Linux; macOS has its own; Windows has none",
+        widens_ai: false,
+    },
+    Flag {
+        id: "chat_breaker",
+        title: "Stop AIs that go round in circles",
+        note: "Stops the AIs in a chat when the project's files are the same for the third time, when one command keeps failing the same way, or when an AI repeats itself. It says what keeps changing, and you can go back to an earlier state of the files. After each answer it saves the state of the project as a restore point in its Git folder.",
+        pane: "council",
+        needs: "",
+        widens_ai: false,
+    },
+    Flag {
+        id: "terminal_watch",
+        title: "Watch the terminal",
+        note: "Shows the commands the AIs run and what they print, as it happens, in a drawer beside the chat. Kept in memory only, with secrets masked, and forgotten when you turn it off or close Consilium.",
+        pane: "tools",
+        needs: "",
+        widens_ai: false,
+    },
     // lane: deconstruct-agents
     // lane: routing-eval
     // lane: retrieval-proofs

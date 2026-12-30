@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const COMMANDS: &[&str] =
-    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "model-archive", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, crate::ethernet_helper::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage"];
+    &["chat", "ask", "say", "log", "list", "new", "stop", "status", "check", "task-audit", "model-archive", "install-cli", "help", "--help", "-h", "--version", "-V", "--watchdog", "watchdog", "watchdog-signal", "--signal-watchdog-worker", crate::watchdog_sleep::WORKER_ARG, crate::ethernet_helper::WORKER_ARG, "--bluetooth-pairing-worker", "--bluetooth-sdp-worker", "--unix-handoff-worker", "--publish-macos-stage", crate::command_guard::WORKER_ARG];
 
 /// Whether the program was started as the terminal command rather than to open the window.
 pub fn wants_cli(args: &[String]) -> bool {
@@ -434,6 +434,10 @@ pub fn main(args: Vec<String>) -> i32 {
         }
         #[cfg(not(target_os = "macos"))]
         return 2;
+    }
+    // Asked by an AI's own program before it runs a command: reads it, answers and ends.
+    if args.first().is_some_and(|arg| arg == crate::command_guard::WORKER_ARG) {
+        return crate::command_guard::worker_main();
     }
     // Detached native helpers use no GUI/engine and never acquire the GUI profile lock.
     if args.first().is_some_and(|arg| arg == "--unix-handoff-worker") {

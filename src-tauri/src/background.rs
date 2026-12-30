@@ -45,6 +45,7 @@ pub fn start_all(engine: &Arc<Engine>) {
         engine.background(watch(engine.clone(), watcher));
     }
     // lane: safety-exec
+    engine.background(crate::live_runs::serve(engine.clone()));
     // lane: deconstruct-agents
     // lane: routing-eval
     // lane: retrieval-proofs

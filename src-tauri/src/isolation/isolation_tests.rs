@@ -1,0 +1,191 @@
+use super::*;
+use crate::test_support::{temp, temp_engine};
+
+fn cage(folder: &Path) -> Cage {
+    Cage { write: vec![folder.join("app")], hidden: vec![folder.join("keys")], fixed: vec![folder.join("app/.git/hooks")], cwd: folder.join("app"), script: Some(folder.join("run/x.sh")), network: false, shared_temp: false }
+}
+
+fn words(line: &Line) -> String {
+    std::iter::once(&line.0).chain(&line.1).map(|word| word.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+}
+
+fn inner() -> Line {
+    ("bash".into(), vec!["/s/x.sh".into()])
+}
+
+#[test]
+fn the_cages_close_what_they_say_they_close() {
+    let folder = temp("cages");
+    for path in ["app/.git/hooks", "keys", "run"] { std::fs::create_dir_all(folder.0.join(path)).unwrap(); }
+    let (cage, at) = (cage(&folder.0), folder.0.display().to_string());
+    let line = words(&cages::bubblewrap(Path::new("bwrap"), &cage, &inner()));
+    assert!(line.contains("--unshare-all") && !line.contains("--share-net") && line.contains("--ro-bind / /"), "{line}");
+    let place = |what: &str| line.find(what).unwrap_or_else(|| panic!("{what} is missing in {line}"));
+    // Later wins: hidden before the project, the project before what stays fixed in it.
+    assert!(place(&format!("--tmpfs {at}/keys")) < place(&format!("--bind {at}/app {at}/app")));
+    assert!(place(&format!("--bind {at}/app {at}/app")) < place(&format!("--ro-bind {at}/app/.git/hooks")));
+    let open = words(&cages::bubblewrap(Path::new("bwrap"), &Cage { network: true, ..cage.clone() }, &inner()));
+    assert!(open.contains("--share-net"));
+
+    let rules = cages::seatbelt_rules(&cage);
+    let place = |what: &str| rules.find(what).unwrap_or_else(|| panic!("{what} is missing in {rules}"));
+    assert!(place("(deny file-write*)") < place("(deny file-read* file-write*") && place("(deny file-read* file-write*") < place("(allow file-read* file-write*"));
+    assert!(rules.contains("(deny network*)") && !cages::seatbelt_rules(&Cage { network: true, ..cage.clone() }).contains("network"));
+
+    let about = Container { image: "local/image:1".into(), name: "consilium-1".into(), user: vec!["--user".into(), "1000:1000".into()], runtime: Some("kata".into()) };
+    let line = words(&cages::container(Path::new("docker"), &about, &cage, "bash"));
+    for part in ["--pull never", "--network none", "--cap-drop ALL", "no-new-privileges", "--user 1000:1000", "--runtime kata", "local/image:1 bash /consilium-script", "dst=/work/.git/hooks\",readonly"] {
+        assert!(line.contains(part), "{part} is missing in {line}");
+    }
+    assert!(!line.contains("/keys"));
+
+    let line = words(&cages::micro_vm(Path::new("virtme-run"), Path::new("bwrap"), &cage, &inner(), false, "6.1", &[("HOME", "/h".into())]));
+    assert!(line.starts_with("bwrap ") && line.contains("--dev-bind /dev/kvm") && line.contains(&format!("--rwdir={at}/app")) && line.contains("export HOME='/h'; "), "{line}");
+    assert!(!line.contains("--net user") && !line.contains("--share-net"));
+}
+
+#[test]
+fn a_caged_command_gets_no_secrets_from_the_environment() {
+    for name in ["GITHUB_TOKEN", "OPENAI_API_KEY", "MY_PASSWORD", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "AWS_SECRET_ACCESS_KEY", "aws_secret_access_key"] { assert!(cages::secret_variable(name), "{name}"); }
+    for name in ["PATH", "HOME", "LANG", "KEYBOARD", "EDITOR"] { assert!(!cages::secret_variable(name), "{name}"); }
+}
+
+#[test]
+fn settings_that_cannot_be_read_do_not_become_weaker_ones() {
+    let folder = temp("isolation-settings");
+    assert_eq!(settings(&folder.0), Ok(Settings::default()));
+    std::fs::write(settings_file(&folder.0), "{ floor").unwrap();
+    assert!(settings(&folder.0).is_err());
+    std::fs::write(settings_file(&folder.0), r#"{"floor":"machine"}"#).unwrap();
+    assert_eq!(settings(&folder.0).unwrap().floor, Rung::Machine);
+}
+
+fn repository(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    let git = |args: &[&str]| crate::restore::git(path, args).unwrap();
+    git(&["init", "--quiet"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(path.join("kept.txt"), "one\n").unwrap();
+    std::fs::write(path.join("gone.txt"), "two\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "start"]);
+}
+
+/// The copy starts with what is not committed yet, the project stays as it is, and the changes come
+/// in only when asked, all or none.
+#[test]
+fn a_copy_changes_the_project_only_when_the_person_says_so() {
+    let folder = temp("isolation-copy");
+    let (data, project) = (folder.0.join("data"), folder.0.join("app"));
+    repository(&project);
+    assert!(copies::possible(&project) && !copies::possible(&folder.0));
+    std::fs::write(project.join("kept.txt"), "one, changed by the person\n").unwrap();
+
+    let open = copies::Open::new(&data, &project).unwrap();
+    let dir = open.dir.clone();
+    assert_eq!(std::fs::read_to_string(dir.join("kept.txt")).unwrap(), "one, changed by the person\n");
+    std::fs::write(dir.join("new.txt"), "made\n").unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    let copy = open.close(&data, "c", "claude").unwrap().unwrap();
+    assert_eq!(copy.files, ["D gone.txt", "A new.txt"]);
+    assert!(!dir.exists() && project.join("gone.txt").exists() && !project.join("new.txt").exists());
+    assert!(copies::patch(&data, &copy.id).unwrap().contains("+made"));
+
+    // The person's own file stands in the way: nothing is brought in, and the copy is still there.
+    std::fs::write(project.join("new.txt"), "the person's own\n").unwrap();
+    assert!(copies::bring_in(&data, &copy.id).unwrap_err().contains("nothing was brought in"));
+    assert!(project.join("gone.txt").exists());
+    std::fs::remove_file(project.join("new.txt")).unwrap();
+    copies::bring_in(&data, &copy.id).unwrap();
+    assert!(!project.join("gone.txt").exists() && std::fs::read_to_string(project.join("new.txt")).unwrap() == "made\n");
+    assert!(copies::list(&data).is_empty() && copies::bring_in(&data, &copy.id).is_err(), "once");
+    assert_eq!(crate::restore::git(&project, &["for-each-ref", "refs/consilium"]).unwrap(), "");
+
+    // A command that changed nothing leaves nothing behind.
+    assert_eq!(copies::Open::new(&data, &project).unwrap().close(&data, "c", "claude"), Ok(None));
+    assert_eq!(crate::restore::git(&project, &["for-each-ref", "refs/consilium"]).unwrap(), "");
+    assert!(copies::discard(&data, "../../x").is_err());
+}
+
+fn block(code: &str) -> Block {
+    Block { lang: if os_name() == "windows" { "powershell" } else { "bash" }.into(), code: code.into(), closed: true }
+}
+
+fn save(data: &Path, settings: &Settings) {
+    std::fs::write(settings_file(data), serde_json::to_vec(settings).unwrap()).unwrap();
+}
+
+async fn run(engine: &Engine, code: &str, project: &Path) -> Result<Outcome, String> {
+    let block = block(code);
+    let scratch = engine.data.join("run");
+    let ready = ready(engine, &block, project).await?;
+    ready.run(engine, "c", "claude", project, |cwd| { let (block, scratch) = (block.clone(), scratch.clone()); async move { runcmd::run(&block, &cwd, &scratch).await } }).await
+}
+
+/// The whole way of a command box, on whatever sandbox this computer has. Where it has none, that is
+/// what must be said, and nothing may have run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_box_runs_behind_the_sandbox_that_is_here_or_not_at_all() {
+    if os_name() == "windows" { return; }
+    let bench = temp_engine("");
+    let folder = temp("isolation-box");
+    // Not in the temporary folder, of which the cage has its own.
+    let home = dirs::home_dir().unwrap().join(format!(".consilium-test-{}", uuid::Uuid::new_v4()));
+    struct Gone(PathBuf);
+    impl Drop for Gone { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _gone = Gone(home.clone());
+    let (project, beside) = (home.join("app"), home.join("beside.txt"));
+    repository(&project);
+    std::fs::write(&beside, "untouched").unwrap();
+    let engine = &bench.engine;
+    let code = format!("pwd; echo made > made.txt; echo changed > '{}'; echo x > .git/hooks/post-commit; ls {} | wc -l; exit 3", beside.display(), engine.data.display());
+    assert!(!run(engine, "echo off", &folder.0).await.unwrap().output.contains("Isolation"), "off means as before");
+
+    crate::features::set(&engine.data, BOXES, true).unwrap();
+    save(&engine.data, &Settings { floor: Rung::Sandbox, ..Settings::default() });
+    match run(engine, &code, &project).await {
+        Ok(done) => {
+            assert_eq!(done.code, Some(3), "{}", done.output);
+            assert!(done.output.starts_with("[Isolation: ") && done.output.contains("It had no network."), "{}", done.output);
+            assert!(project.join("made.txt").is_file(), "{}", done.output);
+            assert!(!project.join(".git/hooks/post-commit").exists(), "Git would run it later, outside");
+        }
+        Err(why) => { eprintln!("no sandbox works on this computer: {why}"); assert!(!project.join("made.txt").exists()); }
+    }
+    assert_eq!(std::fs::read_to_string(&beside).unwrap(), "untouched");
+
+    // Stronger than what is here: it does not run, whatever weaker kind there is.
+    save(&engine.data, &Settings { floor: Rung::Machine, image: "consilium-no-such-image".into(), ..Settings::default() });
+    if !Path::new("/dev/kvm").exists() {
+        let why = run(engine, "echo ran > ran.txt", &project).await.err().unwrap();
+        assert!(why.contains("did not run") && !project.join("ran.txt").exists(), "{why}");
+    }
+}
+
+/// Every wall of this computer, tested for real. Slow and different on each computer, so it is run by
+/// hand: `CONSILIUM_TEST_IMAGE=... cargo test --lib every_wall -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts containers and a virtual machine"]
+async fn every_wall_of_this_computer() {
+    let home = dirs::home_dir().unwrap().join(format!(".consilium-test-{}", uuid::Uuid::new_v4()));
+    let project = home.join("app");
+    repository(&project);
+    let bench = temp_engine("");
+    let settings = Settings { image: std::env::var("CONSILIUM_TEST_IMAGE").unwrap_or_default(), emulate: true, floor: Rung::Sandbox, network: false };
+    crate::features::set(&bench.engine.data, BOXES, true).unwrap();
+    save(&bench.engine.data, &settings);
+    for rung in DOWN {
+        let started = std::time::Instant::now();
+        let result = test(&home, &settings, rung).await;
+        println!("{rung:?}: {result:?} in {:?}", started.elapsed());
+        if let Ok(way) = result {
+            if way == Way::Copy { continue; }
+            note(&bench.engine.data, &settings, rung, &Ok(way));
+            for other in DOWN.into_iter().filter(|other| *other > rung) { note(&bench.engine.data, &settings, other, &Err("not this time".into())); }
+            println!("{}", run(&bench.engine, "uname -r; id -u; echo x > by-box; ls ~/.ssh ~/.claude 2>&1 | head -2; exit 4", &project).await.unwrap().output);
+        }
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+}

@@ -3389,6 +3389,37 @@ don't repeat changes that are already made.",
         councils.iter().map(|council| agents.iter().filter(|agent| council.stop_agent(agent)).count()).sum()
     }
 
+    /// Ends one AI's answer in progress in one conversation.
+    pub fn stop_agent_in(&self, conversation: &str, agent: &str) -> bool {
+        let council = self.running.lock().unwrap().get(conversation).map(|running| running.council.clone());
+        council.is_some_and(|council| council.stop_agent(agent))
+    }
+
+    /// Asks `agents` again after the person ended their answers: in the turn that still runs, or in
+    /// a new one as soon as that has ended.
+    pub(crate) async fn ask_again(self: &Arc<Self>, conversation: &str, agents: &[String], text: &str) -> Result<Event, String> {
+        let e = self.store.append(conversation, council::CONSILIUM, "system", agents.to_vec(), text)?;
+        self.ui.event(&e);
+        let live = self.running.lock().unwrap().get(conversation).map(|running| (running.council.clone(), running.turn.clone()));
+        if let Some((council, turn)) = live {
+            for agent in agents { council.take_back(agent); }
+            if matches!(self.join_turn(&council, conversation, &turn, &e, agents), JoinResult::Joined) { return Ok(e); }
+        }
+        for _ in 0..200 {
+            {
+                let mut running = self.running.lock().unwrap();
+                if !running.contains_key(conversation) {
+                    if let Some(lock) = self.store.try_turn_lock(conversation) {
+                        self.begin(&mut running, Pending::for_event(conversation, agents.to_vec(), 1, &e), Arc::new(lock), e.seq)?;
+                        return Ok(e);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err("The turn before has not ended, so nobody was asked again.".into())
+    }
+
     /// A note from Consilium itself, which the human and the AIs see.
     pub fn note(&self, conversation: &str, text: &str) -> Result<Event, String> {
         let e = self.store.append(conversation, council::CONSILIUM, "system", vec![], text)?;
