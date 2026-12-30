@@ -48,7 +48,7 @@ fn read_page(path: &Path, before: Option<u64>, least: usize, first: u64, most: u
         if end == 0 || end > len { return Err(std::io::ErrorKind::InvalidInput.into()); }
         file.seek(SeekFrom::Start(end - 1))?;
         file.read_exact(&mut last)?;
-        if last != [b'\n'] { return Err(std::io::ErrorKind::InvalidInput.into()); }
+        if last != *b"\n" { return Err(std::io::ErrorKind::InvalidInput.into()); }
     }
     let mut window = first.max(1);
     loop {

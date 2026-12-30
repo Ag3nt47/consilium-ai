@@ -18,3 +18,12 @@ Tests: random logs with damaged lines, deleted messages and torn ends give the s
 as whole (`log_pages.rs`), and `node scripts/check-paged-chats-ui.mjs 20000` opens both ways in a
 browser and checks that nothing is missing and the view does not move.
 
+Measured on the Linux build machine, unoptimised, reading and checking the log
+(`what_opening_a_long_conversation_costs`):
+
+| Messages | Whole | First part |
+|---|---|---|
+| 5,000 (13 MB) | 463 ms | 38 ms |
+| 20,000 (52 MB) | 1.5 s | 32 ms |
+
+These are not the times of the released app, which is an optimised build.
