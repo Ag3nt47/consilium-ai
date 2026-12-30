@@ -764,13 +764,12 @@ async fn a_call_that_takes_too_long_is_cancelled_and_the_server_stays() {
     assert_eq!(server(&manager, "fixture").state, Phase::Running);
     // The next call has the same 400 milliseconds. A loaded machine can take longer than that
     // over an echo (a macOS runner did, and failed a run), so it is asked again: what is checked
-    // is that the server is still there and answers, not how fast.
+    // is that the server is still there and answers, not how fast. A count of tries is not enough:
+    // a macOS runner stood still for 19 seconds, which used up forty of them.
+    let give_up = std::time::Instant::now() + Duration::from_secs(60);
     let mut next = String::new();
-    for _ in 0..40 {
+    while next != "next" && std::time::Instant::now() < give_up {
         next = manager.call(&call_of("echo", json!({ "text": "next" }))).await.text;
-        if next == "next" {
-            break;
-        }
     }
     assert_eq!(next, "next");
     assert_eq!(server(&manager, "fixture").state, Phase::Running);
