@@ -6922,7 +6922,7 @@ export default function App() {
                 With auto-continue enabled, the computer that owns the chat can approve ordinary REQUEST prompts after the AI turn.
                 In linked chats, eligible new command boxes can run on the computer that wrote them when Full capacity is enabled there. Commands that require review wait there.
               </p>
-              {autoRunProject && (
+              {autoRunProject ? (
                 <label className="toggle">
                   <input
                     type="checkbox"
@@ -6935,6 +6935,16 @@ export default function App() {
                     <small>Open this chat on a linked computer to select its project folder and grant access there.</small>
                   </span>
                 </label>
+              ) : (
+                <p>
+                  Full capacity requires a project folder for this chat on this computer.
+                  Each linked computer needs its own approval.{" "}
+                  <button type="button" className="link choose-project" onClick={() => {
+                    setAutoRunAsk(null);
+                    void chooseFolder();
+                  }}>Choose project folder</button>
+                  {" "}Then reopen Auto-run to review access.
+                </p>
               )}
               <p>
                 Anything that reaches this chat can propose a command, such as a pasted log or a web page an AI
