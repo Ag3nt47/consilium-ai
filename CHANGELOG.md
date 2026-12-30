@@ -7,6 +7,7 @@
 - **Workspace sign-ins** — A website sign-in is kept for the whole site, so opening another page there does not ask again. **Share site** sends only the site's address to a linked computer, and each computer signs in for itself. On Windows and macOS 14 or later, a sign-in that began on a deeper page may be asked for once more.
 - **Larger HTML previews** — The project workspace opens local HTML files up to 32 MiB. Files from a linked computer stay limited to 8 MiB each.
 - **GitHub updates** — Settings has a panel that checks installed tools, linked skills, signed modules and managed downloads at startup and every six hours. Releases with only a checksum wait 72 hours, and changed instructions or installers need your review.
+- **Update checks** — Finished GitHub checks release the profile lock immediately, even if a process they started still holds a copy of the lock file handle.
 - **Command results** — An AI no longer reports that a command never ran because it was reading an older copy of the chat.
 - **Council harnesses** — A selected harness can join the active chat so you can keep working in the same conversation.
 - **Mac updates** — The update helper has 30 seconds to report ready, so a busy Mac no longer cancels the install after 10.
