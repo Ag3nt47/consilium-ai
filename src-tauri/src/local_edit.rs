@@ -48,8 +48,24 @@ struct Edit {
 fn header(line: &str) -> Option<String> {
     let plain = line.trim().trim_start_matches(['*', '#', '`', ' ']);
     let rest = plain.get(..5).filter(|word| word.eq_ignore_ascii_case("edit:")).map(|_| &plain[5..])?;
-    let path = rest.trim().trim_matches(['*', '`', '"', '\'', ' ']);
+    let around = ['*', '`', '"', '\'', ' '];
+    let path = unlabelled(rest.trim().trim_matches(around)).trim_matches(around);
     (!path.is_empty()).then(|| path.to_string())
+}
+
+/// `path` without the label `material` puts after it in the prompt, `(the whole file):` or
+/// `(lines 3 to 9 of 40):`. Phi-4-mini copied the label along with the path.
+fn unlabelled(path: &str) -> &str {
+    let Some((plain, label)) = path.trim_end_matches(':').strip_suffix(')').and_then(|path| path.rsplit_once(" (")) else {
+        return path;
+    };
+    let words: Vec<&str> = label.split(' ').collect();
+    let number = |word: &str| !word.is_empty() && word.chars().all(|c| c.is_ascii_digit());
+    match words.as_slice() {
+        ["the", "whole", "file"] => plain,
+        ["lines", from, "to", to, "of", total] if number(from) && number(to) && number(total) => plain,
+        _ => path,
+    }
 }
 
 /// The first edit in `reply`. None when there is none; an error when one is started and not
@@ -495,6 +511,8 @@ mod tests {
             plain.replace('\n', "\r\n"),
             plain.replace("src/pager.rs", "./src/pager.rs"),
             plain.replace("src/pager.rs", "src\\pager.rs"),
+            plain.replace("src/pager.rs", "src/pager.rs (the whole file):"),
+            plain.replace("src/pager.rs", "`src/pager.rs` (lines 1 to 4 of 4)"),
             plain.replace("src/pager.rs", p.0.join("src/pager.rs").to_str().unwrap()),
         ] {
             assert_eq!(p.on(&written, "linux").unwrap().unwrap(), expected, "{written}");
@@ -523,6 +541,9 @@ mod tests {
             (edit("binary.dat", "a", "b"), "not a text file"),
             ("EDIT: twice.txt\n<<<<<<< SEARCH\nb\n>>>>>>> REPLACE".to_string(), "`=======`"),
             ("EDIT: twice.txt\n\n```rust\na\nc\na\n```".to_string(), "`<<<<<<< SEARCH`"),
+            // Phi-4-mini's reply, word for word.
+            ("EDIT: src/pager.rs (the whole file):\n```\nfn last(pages: usize) -> usize {\n    pages\n}\n```".to_string(), "`<<<<<<< SEARCH`"),
+            (edit("src/pager.rs (old copy)", "a", "b"), "there is no file"),
         ] {
             let said = p.why(&reply);
             assert!(said.contains(why), "{reply}\n=> {said}");
