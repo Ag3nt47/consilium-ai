@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3
+
+- **Responsive chats** — Auto-continue and conversation checks can wait for busy files without holding up other chats. Messages sent from a linked computer during startup appear on the first refresh.
+- **Web Agent recovery** — After a crash, Consilium can close an abandoned browser and remove its temporary profile. It checks the launch ID and folder first and leaves active or unrecognized sessions alone.
+- **Background workers** — Consilium checks whether a previous worker is still running before retrying a job. If it cannot confirm that the worker stopped, it pauses conflicting edits and shows which record to check. See [worker recovery](docs/WORKERS.md#when-the-launch-record-is-incomplete).
+- **Settings** — Search for **Follow-up tasks** to see the three fixes and their verification status separately from the seven upgrade documents.
+
 ## 0.6.2
 
 - **Windows Firewall** — PeerLink settings can save permission for local connections and discovery on private networks with one Windows administrator approval. The rules persist across restarts and in-place updates and can be removed from the same settings.
