@@ -24,6 +24,8 @@ enum Saved {
 pub(crate) struct ProjectGrant {
     pub(crate) folder: PathBuf,
     id: String,
+    #[serde(default)]
+    granted_at: Option<u64>,
 }
 
 impl Default for Saved {
@@ -85,6 +87,10 @@ pub(crate) fn active_project(store: &crate::store::Store, conversation: &str, wo
 }
 
 impl ProjectGrant {
+    pub(crate) fn covers_pending_box(&self, posted_at: u64) -> bool {
+        self.granted_at.is_some_and(|granted_at| posted_at > granted_at)
+    }
+
     /// A new approval for the same path cannot restart work admitted by a revoked approval.
     pub(crate) fn is_current(&self, store: &crate::store::Store, conversation: &str) -> bool {
         active_project(store, conversation, &self.folder).as_ref() == Some(self)
@@ -135,7 +141,11 @@ pub fn set_with_project(dir: impl AsRef<Path>, conversation: &str, on: bool, pro
     let saved: Saved = crate::saved::read_to_change(&dir.join(FILE))?;
     let mut all = saved.projects();
     if on {
-        let grant = project.map(|folder| ProjectGrant { folder, id: uuid::Uuid::new_v4().to_string() });
+        let grant = project.map(|folder| ProjectGrant {
+            folder,
+            id: uuid::Uuid::new_v4().to_string(),
+            granted_at: Some(crate::store::now_ms()),
+        });
         all.insert(conversation.to_string(), grant);
     } else {
         all.remove(conversation);
@@ -255,6 +265,25 @@ mod tests {
         assert!(!grant.is_current(&store, &chat));
         set(&dir, &chat, false).unwrap();
         assert!(!renewed.is_current(&store, &chat));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn linked_catch_up_only_covers_boxes_posted_under_the_current_grant() {
+        let dir = std::env::temp_dir().join(format!("auto-run-catch-up-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.canonicalize().unwrap();
+        set_with_project(&dir, "chat", true, Some(project.clone())).unwrap();
+        let saved = Saved::load(&dir);
+        let grant = saved.project("chat", &project).unwrap();
+        let start = grant.granted_at.unwrap();
+        assert!(!grant.covers_pending_box(start));
+        assert!(grant.covers_pending_box(start + 1));
+
+        let legacy = ProjectGrant { granted_at: None, ..grant.clone() };
+        assert!(!legacy.covers_pending_box(start + 1));
+        let replacement = ProjectGrant { granted_at: Some(start + 2), ..grant.clone() };
+        assert!(!replacement.covers_pending_box(start + 1));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

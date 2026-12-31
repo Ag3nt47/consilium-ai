@@ -6928,7 +6928,7 @@ export default function App() {
                 Auto-continue can stay off. Reviews of local AI proposals still need Auto-continue. Human-only, installation and administrator requests need your approval.
               </p>
               <p>
-                In linked chats, eligible new command boxes can run on the computer that wrote them when Full capacity is enabled there. Commands that require review wait there.
+                In linked chats, Full capacity lets eligible command boxes run on the computer that wrote them. After restart, recent boxes posted under that computer’s current folder grant can resume there.
               </p>
               {autoRunProject ? (
                 <label className="toggle">
@@ -7762,7 +7762,8 @@ export default function App() {
               Always run command boxes from Full-capacity AIs on this computer
             </label>
             <p className="muted small">
-              {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
+              Eligible {terminalName} commands run automatically in chats owned by this computer.
+              For a chat owned by a linked computer, use that chat’s Auto-run and Full capacity settings here.
               Risky, administrator and install commands still wait for review. Local AI Git pushes wait too.
             </p>
             <label className="toggle">
