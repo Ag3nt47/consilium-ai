@@ -1479,14 +1479,27 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
         let preview = recent_command_boundary.filter(|&boundary| i < boundary)
             .filter(|_| Some(i) != latest_human)
             .and_then(|_| command_prompt_preview(e));
-        let body = preview.unwrap_or_else(|| format!("{}{}", e.text, crate::attach::for_transcript(&e.attachments)));
+        // Record the exact byte ranges we generate. Pasted text and other files can
+        // contain lookalikes, and clipping through a path makes it unusable in Chat.
+        let mut media = Vec::new();
+        let body = preview.unwrap_or_else(|| {
+            let mut body = e.text.clone();
+            for file in &e.attachments {
+                let start = body.len();
+                body.push_str(&crate::attach::for_transcript(std::slice::from_ref(file)));
+                if matches!(file.kind.as_str(), "image" | "pdf") {
+                    media.push(start..body.len());
+                }
+            }
+            body
+        });
         let body = match limits.per_message {
             Some((ordinary, latest, long_message)) => {
                 let max = if Some(i) == latest_human { latest } else { ordinary };
                 match long_message {
-                    LongMessage::InChat => crate::offload::compact_in_chat(&body, max),
+                    LongMessage::InChat => crate::offload::compact_cloud(&body, max, None, &media),
                     LongMessage::Local(data) => crate::offload::offload(data, &body, max),
-                    LongMessage::NativeTools(data) => crate::offload::offload_for_tools(data, &body, max),
+                    LongMessage::NativeTools(data) => crate::offload::compact_cloud(&body, max, Some(data), &media),
                 }
             }
             None => body,
@@ -2874,6 +2887,41 @@ mod tests {
         assert!(t.contains("full text remains in the chat"));
         assert!(t.contains(&task), "the latest human request fits its larger allowance");
         assert!(t.len() <= MAX_TRANSCRIPT_CHARS + 1_000);
+    }
+
+    #[test]
+    fn cloud_compaction_keeps_image_and_pdf_paths_between_large_text_attachments() {
+        let data = std::env::temp_dir().join(format!("consilium-mixed-{}", uuid::Uuid::new_v4()));
+        let mut request = ev("human", "Compare the picture with the PDF.");
+        let text = "x".repeat(30_000);
+        request.attachments = vec![
+            crate::attach::save(&data, "first.txt", text.as_bytes()).unwrap(),
+            crate::attach::save(&data, "error.png", b"PNG").unwrap(),
+            crate::attach::save(&data, "report.pdf", b"%PDF-1.7").unwrap(),
+            crate::attach::save(&data, "last.txt", text.as_bytes()).unwrap(),
+            crate::attach::save(&data, "end.jpg", b"JPG").unwrap(),
+        ];
+        let events = [request];
+        let chat = transcript(&events, "gemini", false);
+        assert!(!crate::offload::dir(&data).exists());
+        let cli = cli_transcript(&events, "gemini", &data, true, &data.join("run-started"));
+        let original = format!("{}{}", events[0].text, crate::attach::for_transcript(&events[0].attachments));
+        let saved = std::fs::read_dir(crate::offload::dir(&data)).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), original);
+        let local = local_transcript(&events, "qwen", None, None, None, "");
+        assert!(local.contains(&crate::offload::offload(None, &original, LOCAL_LATEST_HUMAN_CHARS)));
+        let _ = std::fs::remove_dir_all(&data);
+        for prompt in [chat, cli] {
+            assert!(prompt.contains("left out"));
+            assert!(prompt.chars().count() < MAX_CLOUD_LATEST_HUMAN_CHARS);
+            let mut remaining = prompt.as_str();
+            for a in &events[0].attachments {
+                if a.kind == "text" { continue; }
+                let marker = crate::attach::for_transcript(std::slice::from_ref(a));
+                assert_eq!(prompt.matches(&a.path).count(), 1, "missing or repeated {}", a.name);
+                remaining = remaining.split_once(&marker).expect("attachment order changed").1;
+            }
+        }
     }
 
     #[test]

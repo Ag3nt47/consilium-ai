@@ -48,6 +48,14 @@ const STOP_RECORDING: &str = "The council is still recording stopped Signal rece
 const ADMISSION_WAIT: Duration = Duration::from_secs(3);
 const STOP_CURSOR_TRIES: u32 = 5;
 
+/// The destination the person saw before choosing "Run in new local chat".
+/// These are expectations to check, never permissions or paths to apply.
+#[derive(serde::Deserialize)]
+pub(crate) struct LocalHarnessDestination {
+    pub(crate) workspace: Option<String>,
+    pub(crate) access: Access,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct TurnState {
     pub conversation: String,
@@ -580,6 +588,47 @@ impl Engine {
     /// joins it and nobody waits; otherwise it starts a turn. Either way only that AI takes part
     /// (see `resume::Dispatch::is_harness`).
     pub(crate) fn run_council_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
+        if self.store.meta(id)?.mirrored_at.is_some() || crate::peer_sync::is_mirror(id) {
+            return Err("Run this harness on the computer that owns the conversation.".into());
+        }
+        self.check_harness_pilot(agent, prompt)?;
+        self.post_harness(id, agent, prompt.trim())
+    }
+
+    /// Start a separate conversation. The source contributes no history, attachments,
+    /// approvals, project assignment or switches to the new one.
+    pub(crate) fn run_local_council_harness(
+        self: &Arc<Self>, source: &str, agent: &str, prompt: &str, expected: LocalHarnessDestination,
+    ) -> Result<Event, String> {
+        let _lease = crate::project_workspace::lock_edits(&self.data)?;
+        let origin = self.store.meta(source)?;
+        if origin.id != source || origin.mirrored_at.is_none() {
+            return Err("The linked conversation changed. Reopen Harnesses.".into());
+        }
+        self.check_harness_pilot(agent, prompt)?;
+        let project = self.config.saved_default_workspace()?;
+        if project != expected.workspace || self.config.access(agent) != expected.access {
+            return Err("The default project or pilot access changed. Check Settings before starting.".into());
+        }
+        if let Some(path) = project.as_deref() {
+            let folder = Path::new(path);
+            if !folder.is_dir() || folder.canonicalize().ok().as_deref() != Some(folder) {
+                return Err("The default project folder is no longer available at the expected location.".into());
+            }
+        }
+        let chat = self.store.create("Local harness")?;
+        // Pin the verified local project so a later change to the default cannot
+        // redirect a queued run. With no default, use ordinary Chat files.
+        if let Some(path) = project.as_deref() {
+            let saved = self.store.set_workspace(&chat.id, Some(path))?;
+            if saved.workspace != project {
+                return Err("The default project folder moved before the harness could start.".into());
+            }
+        }
+        self.post_harness(&chat.id, agent, prompt.trim())
+    }
+
+    fn check_harness_pilot(&self, agent: &str, prompt: &str) -> Result<(), String> {
         let prompt = prompt.trim();
         if prompt.starts_with("/switchblade ") && !agents::is_local_id(agent) {
             return Err("Choose a local AI for SwitchBlade.".into());
@@ -587,15 +636,18 @@ impl Engine {
         if prompt.is_empty() {
             return Err("Give the harness a task to run.".into());
         }
-        if crate::peer_sync::is_mirror(id) {
-            return Err("Run this harness on the computer that owns the conversation.".into());
-        }
-        self.store.meta(id)?;
         // The human picked this AI, so only a used-up plan rules it out, not the backup threshold.
-        if !self.config.is_member(agent) || crate::switched::is_off(self.store.dir(), id, agent)
+        if !self.config.is_member(agent)
             || !ranked_provider_ready(&self.bench, agent, 0, store::now_ms()) || !self.is_available(agent)
         {
             return Err("The selected AI is unavailable in this conversation. Choose an available Council AI.".into());
+        }
+        Ok(())
+    }
+
+    fn post_harness(self: &Arc<Self>, id: &str, agent: &str, prompt: &str) -> Result<Event, String> {
+        if crate::switched::is_off(self.store.dir(), id, agent) {
+            return Err("The selected AI is switched off in this conversation.".into());
         }
         let peers = crate::link_handle().map(|link| link.enabled_peer_names()).unwrap_or_default();
         let text = prompt::harness_message(agent, prompt, &peers);
@@ -7355,6 +7407,66 @@ mod tests {
         app.bench.bench("gpt", store::now_ms() + 60_000, true);
         assert!(run("gpt").is_err());
         assert!(app.store.load(&conv).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_from_a_mirror_starts_a_separate_local_chat() {
+        let (app, other, dir) = pair(1);
+        let source = app.store.create_mirror("Linked chat", store::now_ms()).unwrap().id;
+        app.store.set_workspace(&source, dir.to_str()).unwrap();
+        crate::switched::set(app.store.dir(), &source, "gpt", false).unwrap();
+        let expected = LocalHarnessDestination { workspace: None, access: app.config.access("gpt") };
+        let event = app.run_local_council_harness(&source, "gpt", "Review this example", expected).unwrap();
+        assert_ne!(event.conversation, source);
+        assert_eq!(event.to, ["gpt"]);
+        assert!(event.attachments.is_empty());
+        assert!(event.text.contains("Review this example"));
+        let target = app.store.meta(&event.conversation).unwrap();
+        assert!(target.mirrored_at.is_none() && target.workspace.is_none());
+        until_idle(&[&app, &other], &target.id).await;
+        let events = app.store.load(&target.id).unwrap();
+        assert_eq!(events.iter().filter(|e| e.sender == "gpt" && e.kind == "message").count(), 1);
+        assert!(app.store.load(&source).unwrap().is_empty());
+        assert!(crate::switched::is_off(app.store.dir(), &source, "gpt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_rejects_stale_local_destinations_before_creating_a_chat() {
+        let (app, _other, dir) = pair(1);
+        let source = app.store.create_mirror("Linked chat", store::now_ms()).unwrap().id;
+        let local = app.store.create("Owned here").unwrap().id;
+        let expected = || LocalHarnessDestination { workspace: None, access: app.config.access("gpt") };
+        let start = |id: &str, agent: &str, destination| app.run_local_council_harness(id, agent, "Review", destination);
+        assert!(app.run_council_harness(&source, "gpt", "Review").is_err());
+        assert!(start(&local, "gpt", expected()).is_err());
+        assert!(start(&source, "gemini", expected()).is_err());
+        assert!(start(&source, "gpt", LocalHarnessDestination { access: Access::Unrestricted, ..expected() }).is_err());
+        app.config.set_default_workspace(dir.to_str()).unwrap();
+        assert!(start(&source, "gpt", expected()).unwrap_err().contains("default project"));
+        assert_eq!(app.store.list().len(), 2);
+        assert!(app.store.load(&source).unwrap().is_empty());
+        assert!(app.store.load(&local).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn council_harness_keeps_the_project_shown_before_a_local_run() {
+        let (app, other, dir) = pair(1);
+        let source = app.store.create_mirror("Linked chat", store::now_ms()).unwrap().id;
+        let project = dir.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let workspace = app.config.set_default_workspace(project.to_str()).unwrap().default_workspace;
+        let expected = || LocalHarnessDestination { workspace: workspace.clone(), access: app.config.access("gpt") };
+        let event = app.run_local_council_harness(&source, "gpt", "Check this example", expected()).unwrap();
+        app.config.set_default_workspace(None).unwrap();
+        until_idle(&[&app, &other], &event.conversation).await;
+        assert_eq!(app.store.saved_workspace(&event.conversation).unwrap(), workspace);
+        app.config.set_default_workspace(project.to_str()).unwrap();
+        std::fs::remove_dir(&project).unwrap();
+        assert!(app.run_local_council_harness(&source, "gpt", "Review", expected()).is_err());
+        assert_eq!(app.store.list().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

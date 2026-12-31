@@ -481,12 +481,17 @@ Written from the owner's request and photos of 0.4.2 on Windows and macOS.
 | Named Workspace button | 🟡 | Driven in a browser at three widths. |
 | "Sync failed" while the AIs are busy | 🟡 | Cause found in the code and tested with two stores in one process. Not yet run between two real computers. |
 
-## Next steps found while building (2026-12-30)
+## Next steps found while building (2026-12-31)
 
-Settings shows these follow-ups separately from the seven document totals. A verified fix can still leave the larger feature awaiting a trial with real accounts or linked devices.
+Settings shows these follow-ups separately from the seven document totals. **Remaining upgrade tasks** lists the unfinished feasible rows of each document. Both lists use the status in this build. A verified fix can still leave the larger feature awaiting a trial with real accounts or linked devices.
 
 | Item | Status | Notes |
 |---|---|---|
+| Keep picture and PDF references in long cloud messages | ✅ | Council and Codex · #786 · `prompt.rs`, `offload.rs`. Rust tests cover both cut boundaries, Unicode, error-like filenames, attachment order and the original saved text. The marker must fit the remaining prompt budget. A live provider trial is separate. |
+| Keep approvals and handoffs in order | ✅ | Council and Codex · #786 · `store.rs`. Journal tests cover bursts, imported times, clock changes and an incomplete log tail. Imported times stay unchanged. |
+| Check Rust dependencies for published advisories | ✅ | Council and Codex · #788 · `Cargo.lock`, `rust-advisories.yml`. The pinned audit runs daily and on lockfile changes. The updated lockfile passed the audit including the check for yanked versions. Four unmaintained dependencies still need upstream replacements. |
+| Offer five more individually approved tools | ✅ | Council and Codex · #787 and #789 · `toolbox.rs`, `default.json`, `demo.ts`. Rust and Node tests check pinned commands, labels and exclusion from bulk installation and background updates. Tool availability depends on the computer. |
+| Start a separate local harness run from a linked chat | 🟡 | Council and Codex · #771 · `App.tsx`, `CouncilHarnesses.tsx`, `api.ts`, `lib.rs`, `engine.rs`. Tests cover local ownership, the displayed project, access changes and drafts. Next, verify the flow on two linked installations. |
 | Keep chats responsive when the task board is busy | ✅ | Codex · `engine.rs`. Auto-continue timers, board audits and conversation scans run on blocking threads. Tests held external locks while a second task ran on the same thread. A message arriving during watcher startup was picked up on the first poll. See [file work](ASYNC_FILE_WORK.md). |
 | Close abandoned Web Agent browsers after a crash | ✅ | Codex · `web_agent/browser.rs`, `profiles.rs`, `mod.rs` and `lib.rs`. The hosted Linux test kept a real browser open while its owner held the lock, then closed it and removed the temporary profile after the owner released the lock. Unmarked profiles and mismatched sessions are left alone. See [Web Agent](WEB_AGENT.md). |
 | Check for interrupted workers before retrying a job | ✅ | Codex · `workers.rs`, `worker_program.rs`, `agents.rs`, `windows_job.rs`, `startup_receipt.rs` and `lib.rs`. Linux tests with real child processes verified that recovery stops the matching orphan and protects live owners, reused process IDs and surviving helpers. An uncertain exit or missing OS permission holds the job for review. See [Workers](WORKERS.md). |

@@ -1573,14 +1573,20 @@ async fn send_message(
 
 /// Recheck the selected provider, including sign-in, before reserving a harness turn.
 #[tauri::command]
-async fn run_council_harness(state: State<'_, AppState>, id: String, agent: String, prompt: String) -> Result<Event, String> {
-    let engine = &state.engine;
+async fn run_council_harness(
+    state: State<'_, AppState>, id: String, agent: String, prompt: String,
+    local: Option<engine::LocalHarnessDestination>,
+) -> Result<Event, String> {
+    let engine = state.engine.clone();
     let runner = agents::by_id(&agent).filter(|_| engine.config.is_member(&agent))
         .ok_or("Choose an AI on the Council.")?;
     if !agents::status(runner, true, engine.config.access(&agent)).await.available {
         return Err(format!("{} is unavailable. Check its Council status and try again.", runner.name));
     }
-    engine.run_council_harness(&id, &agent, &prompt)
+    ui_request::blocking(move || match local {
+        Some(expected) => engine.run_local_council_harness(&id, &agent, &prompt, expected),
+        None => engine.run_council_harness(&id, &agent, &prompt),
+    }).await
 }
 
 /// Saves files (chosen, or dropped on the window) for the next message in `id`.

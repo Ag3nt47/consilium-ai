@@ -25,7 +25,7 @@ export function parseUpgradeProgress(ledger) {
   for (const line of ledger.split(/\r?\n/)) {
     if (line.startsWith("## ")) {
       const heading = /^## Document (\d+): (.+)$/.exec(line);
-      document = heading ? { title: heading[2], done: 0, total: 0, active: 0, excluded: 0 } : undefined;
+      document = heading ? { title: heading[2], done: 0, total: 0, active: 0, excluded: 0, remaining: [] } : undefined;
       if (heading) {
         if (documents.has(heading[1])) throw new Error(`Repeated document number ${heading[1]}`);
         documents.set(heading[1], document);
@@ -43,6 +43,7 @@ export function parseUpgradeProgress(ledger) {
     }
     document.total++;
     if (status === "✅") document.done++;
+    else document.remaining.push({ title: item, status: taskStates.get(status) });
     if (status === "🔨" || status === "🟡") document.active++;
   }
 

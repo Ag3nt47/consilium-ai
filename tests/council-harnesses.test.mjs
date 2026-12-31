@@ -126,7 +126,22 @@ test("Add and the Council hover tree open the harness runner without using the c
   // A run joins the turn at work, so neither the dialog nor the launch waits for an idle chat.
   assert.doesNotMatch(launch, /busy/);
   assert.doesNotMatch(dialog, /Wait for the current turn/);
-  assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt \}\)/);
+  assert.match(read("api.ts"), /invoke<ChatEvent>\("run_council_harness", \{ id, agent, prompt, local \}\)/);
+});
+
+test("a linked harness run checks the local destination and keeps drafts and switches intact", () => {
+  const read = (file) => readFileSync(new URL("../src/" + file, import.meta.url), "utf8");
+  const app = read("App.tsx");
+  const launch = app.slice(app.indexOf("async function launchHarness"), app.indexOf("async function requestStatus"));
+  assert.match(app, /newLocalHarnessChat = meta\?\.mirrored_at != null/);
+  assert.match(app, /workspace=\{newLocalHarnessChat \? council\?\.default_workspace \?\? null : projectWorkspaceRoot\}/);
+  assert.match(launch, /if \(newLocalHarnessChat\)[\s\S]*await api\.runCouncilHarness\(current, agent, prompt, \{ workspace: council.default_workspace, access \}\)/);
+  assert.match(launch, /currentRef\.current === current && mayInterrupt\(heldWork\.current\(\)\)[\s\S]*?setCurrent\(chat.id\)/);
+  assert.doesNotMatch(launch, /setWorkspace|setAiOn|setChatAutoRun|setAccess|api\.attach|api\.load/);
+  const dialog = read("CouncilHarnesses.tsx");
+  assert.match(dialog, /Run in new local chat/);
+  assert.match(dialog, /!mirrored && !!runner && pausedPilots/);
+  assert.match(dialog, /await launch\([^;]+;\s*close\(\);\s*\} catch/);
 });
 
 test("SwitchBlade ships with fresh and existing Councils and keeps a single optional assignment", () => {

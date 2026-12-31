@@ -223,6 +223,31 @@ try {
   await submitted.waitFor();
   assert.equal(await submitted.count(), 1);
   assert.deepEqual(await assignments(), { SwitchBlade: "qwen" });
+
+  // A mirrored source must never receive the prompt. A draft also prevents
+  // the automatic switch, even after the local run was accepted.
+  for (const draft of ["Keep this unsent", ""]) {
+    await page.goto(server.resolvedUrls.local[0] + "?step=0&theme=netrunner&scene=local&mirroredHarness");
+    const composer = page.locator("[data-draft]");
+    // Step zero seeds the composer. Explicitly clear it for the no-draft case.
+    await composer.fill(draft);
+    await page.locator(".harness-list-toggle").click();
+    await pilot("SwitchBlade", switchBlade).press("Enter");
+    await manage.click();
+    await dialog.getByText(/Another computer owns this chat/).waitFor();
+    assert.equal(await dialog.locator("bdi").innerText(), "/projects");
+    await dialog.getByLabel("Task", { exact: true }).fill("17.5% of 360");
+    await button("Run in new local chat", dialog).click();
+    await dialog.waitFor({ state: "hidden" });
+    if (draft) {
+      await page.getByText(/Harness started in/).waitFor();
+      assert.equal(await composer.inputValue(), draft);
+      assert.equal(await submitted.count(), 0);
+    } else {
+      await submitted.waitFor();
+      assert.equal(await submitted.count(), 1);
+    }
+  }
   assert.deepEqual(errors, []);
   console.log("Council harness browser checks passed.");
 } finally {

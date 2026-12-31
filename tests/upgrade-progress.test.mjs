@@ -34,8 +34,22 @@ test("the upgrade ledger keeps every required document while allowing additional
   }
   assert.deepEqual(parseUpgradeProgress(ledger + "\n" + documentSection(100)), [
     ...documents,
-    { number: "100", title: "Blueprint 100", done: 1, total: 1, active: 0, excluded: 0, percentage: 100, activePercentage: 0 },
+    { number: "100", title: "Blueprint 100", done: 1, total: 1, active: 0, excluded: 0, remaining: [], percentage: 100, activePercentage: 0 },
   ]);
+});
+
+test("remaining tasks list every unfinished feasible row in order and omit private notes", () => {
+  const ledger = requiredNumbers.map((n) => documentSection(n)).join("\n") + [
+    "| Started | 🔨 | work log |", "| Trial | 🟡 | device notes |", "| Soon | ⏭ | |",
+    "| Future | 🕓 | |", "| Dropped | ⛔ | |", "## Other", "| Ignored | 🔨 | |",
+  ].join("\r\n");
+  const docs = parseUpgradeProgress(ledger);
+  for (const doc of docs) assert.equal(doc.remaining.length, doc.total - doc.done);
+  assert.deepEqual(docs.at(-1).remaining, [
+    { title: "Started", status: "In progress" }, { title: "Trial", status: "Partly verified" },
+    { title: "Soon", status: "Next" }, { title: "Future", status: "Later" },
+  ]);
+  assert.equal(docs.at(-1).active, 2);
 });
 
 test("additional documents cannot replace missing required sections", () => {

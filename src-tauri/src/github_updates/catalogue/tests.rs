@@ -14,6 +14,13 @@ fn tool(name: &str, installed: &str) -> Tool {
 }
 
 #[test]
+fn individually_approved_tools_stay_out_of_background_github_updates() {
+    for entry in crate::toolbox::catalog().into_iter().filter(|item| item.approved_singly) {
+        assert!(publisher(&entry.name).is_none(), "{}", entry.name);
+    }
+}
+
+#[test]
 fn sunshine_uses_the_transferred_repository_in_tools_and_updates() {
     let (id, repo) = publisher("Sunshine").unwrap();
     assert_eq!(repo, "SunshineStream/Sunshine");

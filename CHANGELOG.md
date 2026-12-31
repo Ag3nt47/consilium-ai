@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.4
+
+- **Settings** — Open **App and updates → Upgrade document progress → Remaining upgrade tasks** to see unfinished items by document. Search Settings for a task by name.
+- **Long messages** — Shortened cloud prompts keep whole picture and PDF references in attachment order when space allows. This helps Gemini find files between long text attachments.
+- **Conversation order** — An approval and the handoff saved right after it stay in order even if they arrive in the same millisecond. Synced messages keep their original timestamps.
+- **Linked conversations** — From a chat another computer owns, choose **Run in new local chat** for SwitchBlade, presets, custom harnesses and app harnesses. Check the destination project first. The source chat keeps its drafts, files and permissions.
+- **Optional tools** — Settings → Tools adds OSV-Scanner, ast-grep, MarkItDown, gguf-radar and llmfit. Each requires individual approval. **Install all** skips them.
+- **Maintenance** — Updated Rust dependencies and added a daily advisory check that also runs when the dependency list changes.
+
 ## 0.6.3
 
 - **Responsive chats** — Auto-continue and conversation checks can wait for busy files without holding up other chats. Messages sent from a linked computer during startup appear on the first refresh.

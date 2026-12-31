@@ -1574,13 +1574,13 @@ impl Store {
         if !self.conversation_exists(id) {
             return Err("no such conversation".into());
         }
-        // Another process may have appended since this one last looked, so the last sequence
-        // number is read under the lock, from the file itself.
-        let last = last_seq(&self.log_path(id));
+        // Another process may have appended since this one last looked. Read both fields
+        // under the same lock. An explicit source timestamp always survives import unchanged.
+        let (last, last_ts) = last_entry_within(&self.log_path(id), TAIL_WINDOW);
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
             seq: last + 1,
-            ts: timestamp.unwrap_or_else(now_ms),
+            ts: timestamp.unwrap_or_else(|| after_entry(last_ts, now_ms())),
             conversation: id.to_string(),
             sender: sender.to_string(),
             kind: kind.to_string(),
@@ -1717,19 +1717,28 @@ const TAIL_WINDOW: u64 = 64 * 1024;
 /// conversation grew: after days of council work a 15 MB log was parsed in full, under the
 /// conversation's lock, for every message, read receipt and note. Only the end is read here.
 fn last_seq(path: &Path) -> u64 {
-    last_seq_within(path, TAIL_WINDOW)
+    last_entry_within(path, TAIL_WINDOW).0
 }
 
-fn last_seq_within(path: &Path, first_window: u64) -> u64 {
+/// Equal timestamps sort by source ID on every computer. Keep consecutive local
+/// entries (such as an approval and its handoff) ordered even within a millisecond.
+/// Fall back to wall time for larger differences from an import or a clock adjustment.
+fn after_entry(last: u64, now: u64) -> u64 {
+    const BURST_MS: u64 = 1_000;
+    if last >= now && last - now < BURST_MS { last.saturating_add(1) } else { now }
+}
+
+/// The sequence number and time of the last entry, or zeros for an empty log.
+fn last_entry_within(path: &Path, first_window: u64) -> (u64, u64) {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = fs::File::open(path) else { return 0 };
-    let Ok(len) = file.metadata().map(|m| m.len()) else { return 0 };
+    let Ok(mut file) = fs::File::open(path) else { return (0, 0) };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return (0, 0) };
     let mut window = first_window.max(1);
     loop {
         let start = len.saturating_sub(window);
         let mut tail = Vec::new();
         if file.seek(SeekFrom::Start(start)).is_err() || Read::by_ref(&mut file).take(len - start).read_to_end(&mut tail).is_err() {
-            return read_events(path).last().map_or(0, |e| e.seq);
+            return read_events(path).last().map_or((0, 0), |e| (e.seq, e.ts));
         }
         // Only newline-terminated lines are complete; a trailing partial line is ignored.
         let complete = match tail.iter().rposition(|&b| b == b'\n') {
@@ -1752,10 +1761,10 @@ fn last_seq_within(path: &Path, first_window: u64) -> u64 {
             .filter(|line| !line.is_empty())
             .find_map(|line| serde_json::from_slice::<Event>(line).ok());
         if let Some(event) = newest {
-            return event.seq;
+            return (event.seq, event.ts);
         }
         if start == 0 {
-            return 0;
+            return (0, 0);
         }
         window = window.saturating_mul(4);
     }
@@ -1951,12 +1960,13 @@ mod tests {
 
         // Every window size gives the whole-log answer, including ones smaller than an entry.
         for window in [1, 7, 512, 1024, 4096, u64::MAX] {
-            assert_eq!(last_seq_within(&path, window), 200, "window {window}");
+            assert_eq!(last_entry_within(&path, window).0, 200, "window {window}");
         }
 
         // An entry far longer than the window is still found.
         let huge = "y".repeat((TAIL_WINDOW * 3) as usize);
-        assert_eq!(store.append(&c, "gpt", "message", vec![], &huge).unwrap().seq, 201);
+        let event = store.append(&c, "gpt", "message", vec![], &huge).unwrap();
+        assert_eq!(event.seq, 201);
         assert_eq!(store.last_seq(&c), 201);
 
         // A half-written last line and a line that is not an event are both skipped.
@@ -1964,7 +1974,7 @@ mod tests {
         log.write_all(b"not an event\n{\"id\":\"cut").unwrap();
         drop(log);
         assert_eq!(store.last_seq(&c), 201);
-        assert_eq!(last_seq_within(&path, 3), 201);
+        assert_eq!(last_entry_within(&path, 3), (201, event.ts));
         assert_eq!(store.load(&c).unwrap().last().unwrap().seq, 201);
 
         assert_eq!(store.last_seq("../outside"), 0, "an id that could name a path");
@@ -2483,6 +2493,33 @@ mod tests {
         assert_eq!(e2.seq, 2);
         assert_eq!(events[1].requests, vec!["pick a name".to_string()]);
         assert_eq!(s.meta(&c.id).unwrap().title, "Plan the app");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entries_saved_in_one_millisecond_keep_their_order() {
+        assert_eq!(after_entry(100, 100), 101);
+        assert_eq!(after_entry(103, 100), 104, "a burst runs slightly ahead of the clock");
+        assert_eq!(after_entry(99, 100), 100);
+        assert_eq!(after_entry(0, 0), 1);
+        assert_eq!(after_entry(1_100, 100), 100, "another computer's clock is not followed");
+
+        let (s, dir) = temp_store();
+        let c = s.create("Burst").unwrap();
+        for at in 0..40 {
+            s.append(&c.id, "human", "message", vec![], &format!("{at}")).unwrap();
+        }
+        let mut events = s.load(&c.id).unwrap();
+        assert!(events.windows(2).all(|pair| pair[0].ts < pair[1].ts));
+        order_chronologically(&mut events);
+        assert!(events.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+
+        let ts = events.last().unwrap().ts;
+        for source in ["ev:pc/z", "ev:pc/a"] {
+            let imported = s.import_once_at(&c.id, "human", "message", vec![], "linked",
+                Some("PC".into()), source, None, Some(ts), || Ok(vec![])).unwrap();
+            assert!(matches!(imported, ImportResult::Inserted(e) if e.ts == ts));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

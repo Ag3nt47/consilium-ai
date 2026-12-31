@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, type AgentInfo } from "./api";
+import { ACCESS_LEVELS, api, type Access, type AgentInfo } from "./api";
 import { PILOT_ACTION, PilotPicker, type PilotMenu } from "./PilotPicker";
 import { sortAdapters, triedMark, type HarnessAdapter } from "./app-harness.mjs";
 import { HarnessIcon } from "./HarnessIcon";
@@ -16,7 +16,7 @@ interface Props {
   conversation: string | null;
   workspace: string | null;
   busy: boolean;
-  launch: (agent: string, prompt: string) => Promise<void>;
+  launch: (agent: string, prompt: string, access: Access) => Promise<void>;
   switchBladePilots: AgentInfo[];
   pausedPilots: string[];
   exhausted: (agent: AgentInfo) => boolean;
@@ -63,12 +63,14 @@ export default function CouncilHarnesses({
   const catalogItem = app ? appHarness(app) : cards.find((card) => card.id === catalogId);
   const chatBlocker = !conversation ? "Open a conversation before running a harness."
     : conversation !== openedIn.current ? "The conversation changed. Reopen Harnesses in the new chat."
-    : mirrored ? "Open this conversation on the computer that owns it to run a harness." : "";
-  const pilotStatus = switchBladePilotStatus(runner, !!runner && pausedPilots.includes(runner.id), !!runner && exhausted(runner));
+    : mirrored && selected?.kind === "reference" ? "Open this conversation on the computer that owns it to run this harness."
+    : mirrored && selected?.kind === "app" && !workspace ? "Choose a default project in Settings or run this app in a local project chat."
+    : "";
+  const pilotStatus = switchBladePilotStatus(runner, !mirrored && !!runner && pausedPilots.includes(runner.id), !!runner && exhausted(runner));
   const switchBladeBlocker = {
     choose: agents.length ? "Choose a configured local AI." : "Set up a local AI in the Council to use SwitchBlade.",
-    connect: "Add this AI to the Council before running.",
-    power: "Turn on this local AI before running.",
+    connect: mirrored ? "Add this AI to the local Council first." : "Add this AI to the Council before running.",
+    power: mirrored ? "Turn on this AI in the local Council first." : "Turn on this local AI before running.",
     starting: "The assigned local AI is starting.",
     unavailable: "This local AI is unavailable. Check its connection or choose another pilot.",
     resume: "This pilot is paused in this conversation.",
@@ -160,7 +162,7 @@ export default function CouncilHarnesses({
     setPending(true);
     setError("");
     try {
-      await launch(runner.id, harnessPrompt(selected, task, referenceAdapter));
+      await launch(runner.id, harnessPrompt(selected, task, referenceAdapter), runner.access);
       close();
     } catch (reason) {
       setError(`Couldn’t start the harness. ${reason}`);
@@ -295,7 +297,7 @@ export default function CouncilHarnesses({
             </p> : preset && <p>{preset.description}</p>}
             <PilotPicker agents={agents} name={selected.name} disabled={pending} value={selected.agent}
               choose={(agent) => { pilots.assign(selected, agent); setError(""); }} />
-            {isSwitchBlade && !chatBlocker && runner && <>
+            {isSwitchBlade && !mirrored && !chatBlocker && runner && <>
               {(pilotStatus === "connect" || pilotStatus === "resume") && <div className="harness-row">
                 <button type="button" className="btn ghost" disabled={pending} onClick={() => void preparePilot(pilotStatus)}>
                   {pilotStatus === "connect" ? `Add ${runner.name} to Council` : `Resume ${runner.name} in this chat`}
@@ -311,7 +313,12 @@ export default function CouncilHarnesses({
                 placeholder={selected.kind === "builtin" ? "Try 17.5% of 360, or paste a failing test and ask for a fix." : preset?.example ?? "What should the AI do on this run?"}
                 onChange={(e) => { setDrafts({ ...drafts, [active]: e.target.value }); setError(""); }} />
             </label>
-            {blocker ? <small role="status">{blocker}</small> :
+            {blocker ? <small role="status">{blocker}</small> : mirrored ? <small>
+              Another computer owns this chat. Only the harness instructions and your task go to the new chat.
+              {" "}Your files, messages and chat permissions stay here. Normal sync settings apply.
+              <br />{workspace ? <>Default project · <bdi>{workspace}</bdi></> : "Without a default project, Chat files allow at most Edit access."}
+              {runner && <> · Pilot setting · {ACCESS_LEVELS.find((level) => level.id === runner.access)?.name}</>}
+            </small> :
               <small>{!workspace || runner?.access === "chat" ? "Chat only. Include any relevant code in the task." :
                 "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.{busy && runner &&
                 ` The Council keeps working. If ${runner.name} is writing an answer, the run starts right after it.`}</small>}
@@ -320,7 +327,7 @@ export default function CouncilHarnesses({
                 ? `Run harness will check ${runner?.name} again before sending your task.`
                 : runner && `Assigned to ${runner.name}`}</small>
               <button type="button" className="btn primary" disabled={pending || !runner || !task.trim() || !!blocker}
-                onClick={() => void run()}>{pending ? "Starting…" : "Run harness"}</button>
+                onClick={() => void run()}>{pending ? "Starting…" : mirrored && selected.kind !== "reference" ? "Run in new local chat" : "Run harness"}</button>
             </div>
           </>}
         </>}
