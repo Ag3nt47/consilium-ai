@@ -72,6 +72,7 @@ export default function CouncilHarnesses({
     starting: "The assigned local AI is starting.",
     unavailable: "This local AI is unavailable. Check its connection or choose another pilot.",
     resume: "This pilot is paused in this conversation.",
+    recheck: "",
     ready: "",
   }[pilotStatus];
   const blocker = chatBlocker || (isSwitchBlade ? switchBladeBlocker
@@ -315,7 +316,9 @@ export default function CouncilHarnesses({
                 "This run uses the current project and the AI’s existing permissions."} Results appear in this chat.{busy && runner &&
                 ` The Council keeps working. If ${runner.name} is writing an answer, the run starts right after it.`}</small>}
             <div className="harness-row">
-              <small>{runner && `Assigned to ${runner.name}`}</small>
+              <small>{isSwitchBlade && !blocker && pilotStatus === "recheck"
+                ? `Run harness will check ${runner?.name} again before sending your task.`
+                : runner && `Assigned to ${runner.name}`}</small>
               <button type="button" className="btn primary" disabled={pending || !runner || !task.trim() || !!blocker}
                 onClick={() => void run()}>{pending ? "Starting…" : "Run harness"}</button>
             </div>

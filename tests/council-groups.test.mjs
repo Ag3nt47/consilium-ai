@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { councilGroups, localPowerSwitches, redTeamLocalModels } from "../src/council-groups.mjs";
+import { councilGroups, localPowerSwitches, redTeamLocalModels, switchBladeLocalModels } from "../src/council-groups.mjs";
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const power = readFileSync(new URL("../src/localpower.tsx", import.meta.url), "utf8");
 const api = readFileSync(new URL("../src/api.ts", import.meta.url), "utf8");
 const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+
+test("SwitchBlade hides duplicate discovery entries and preserves explicit pilot identities", () => {
+  const qwen = { id: "qwen", local_model: true, member: true, ollama_tag: "qwen" };
+  const alias = { ...qwen, id: "alias", member: false, ollama_tag: "registry.ollama.ai/library/Qwen:latest" };
+  const phi = { ...alias, id: "phi", ollama_tag: "phi:mini" };
+  const phiAlias = { ...phi, id: "phi-alias" };
+  const models = [alias, qwen, phi, phiAlias];
+  assert.deepEqual(switchBladeLocalModels(models, []), [qwen, phi]);
+  assert.deepEqual(switchBladeLocalModels(models, [], "alias"), [alias, qwen, phi]);
+  assert.deepEqual(switchBladeLocalModels(models, [], "phi-alias"), [qwen, phiAlias]);
+  assert.deepEqual(switchBladeLocalModels(models, [{ model: "qwen:latest" }], "alias"), [phi]);
+});
 
 test("Red Team connects to catalogue harnesses and configured local models even when switched off", () => {
   const section = readFileSync(new URL("../src/RedTeamSection.tsx", import.meta.url), "utf8");

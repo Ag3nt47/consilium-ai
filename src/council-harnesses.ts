@@ -106,8 +106,12 @@ export function switchBladePilotStatus(pilot: AgentInfo | undefined, paused: boo
   if (!pilot.member) return "connect";
   if (pilot.local_power === "off") return "power";
   if (pilot.local_power === "starting") return "starting";
-  if (!pilot.available || exhausted) return "unavailable";
-  return paused ? "resume" : "ready";
+  if (exhausted || (pilot.benched_until ?? 0) > Date.now()) return "unavailable";
+  if (!pilot.available && pilot.local_power !== "on") return "unavailable";
+  if (paused) return "resume";
+  // A background refresh can time out. Run checks the local server again before
+  // posting the task, so an explicitly powered pilot can recover in this panel.
+  return pilot.available ? "ready" : "recheck";
 }
 
 export function harnessBlocker(harness: Harness, runner: AgentInfo | undefined, workspace: string | null,
