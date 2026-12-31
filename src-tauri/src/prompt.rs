@@ -1442,6 +1442,29 @@ fn latest_request(events: &[Event]) -> Option<usize> {
     events.iter().rposition(|e| e.kind == "message" && e.sender == "human" && !RECEIPTS.iter().any(|receipt| e.text.starts_with(receipt)))
 }
 
+/// A picture or PDF between two long text previews can lose its only readable path
+/// when the middle is dropped. Restore complete markers within the message budget.
+fn restore_media_markers(event: &Event, shown: &mut String, max: usize) {
+    let mut room = max.saturating_sub(shown.chars().count());
+    // Insert before the next surviving picture or PDF so "the first image" still
+    // refers to the first one the person attached.
+    let mut before = shown.len();
+    for file in event.attachments.iter().rev() {
+        if room == 0 { break; }
+        if !matches!(file.kind.as_str(), "image" | "pdf") { continue; }
+        let marker = crate::attach::for_transcript(std::slice::from_ref(file));
+        if let Some(at) = shown[..before].rfind(marker.trim_start()) {
+            before = shown[..at].trim_end_matches('\n').len();
+            continue;
+        }
+        let cost = marker.chars().count();
+        if cost <= room {
+            shown.insert_str(before, &marker);
+            room -= cost;
+        }
+    }
+}
+
 /// Transcript entries, newest last. Once the safety threshold is crossed, returns the older
 /// entries separately for condensation and keeps a generous recent window in full where possible.
 fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<TranscriptPart<'a>>, Vec<TranscriptPart<'a>>) {
@@ -1483,11 +1506,15 @@ fn transcript_parts<'a>(events: &'a [Event], me: &str, limits: &Limits) -> (Vec<
         let body = match limits.per_message {
             Some((ordinary, latest, long_message)) => {
                 let max = if Some(i) == latest_human { latest } else { ordinary };
-                match long_message {
+                let mut shown = match long_message {
                     LongMessage::InChat => crate::offload::compact_in_chat(&body, max),
                     LongMessage::Local(data) => crate::offload::offload(data, &body, max),
                     LongMessage::NativeTools(data) => crate::offload::offload_for_tools(data, &body, max),
+                };
+                if !e.attachments.is_empty() && !matches!(long_message, LongMessage::Local(_)) && shown != body {
+                    restore_media_markers(e, &mut shown, max);
                 }
+                shown
             }
             None => body,
         };
@@ -2874,6 +2901,51 @@ mod tests {
         assert!(t.contains("full text remains in the chat"));
         assert!(t.contains(&task), "the latest human request fits its larger allowance");
         assert!(t.len() <= MAX_TRANSCRIPT_CHARS + 1_000);
+    }
+
+    #[test]
+    fn cloud_compaction_keeps_image_and_pdf_paths_between_large_text_attachments() {
+        let data = std::env::temp_dir().join(format!("consilium-mixed-{}", uuid::Uuid::new_v4()));
+        let mut request = ev("human", "Compare the picture with the PDF.");
+        let text = "x".repeat(30_000);
+        request.attachments = vec![
+            crate::attach::save(&data, "first.txt", text.as_bytes()).unwrap(),
+            crate::attach::save(&data, "screen.png", b"PNG").unwrap(),
+            crate::attach::save(&data, "report.pdf", b"%PDF-1.7").unwrap(),
+            crate::attach::save(&data, "last.txt", text.as_bytes()).unwrap(),
+            crate::attach::save(&data, "end.jpg", b"JPG").unwrap(),
+        ];
+        let events = [request];
+        let chat = transcript(&events, "gemini", false);
+        let cli = cli_transcript(&events, "gemini", &data, true, &data.join("run-started"));
+        let _ = std::fs::remove_dir_all(&data);
+        for prompt in [chat, cli] {
+            assert!(prompt.contains("left out"));
+            assert!(prompt.chars().count() < MAX_CLOUD_LATEST_HUMAN_CHARS);
+            let mut remaining = prompt.as_str();
+            for a in &events[0].attachments {
+                if a.kind == "text" { continue; }
+                let marker = crate::attach::for_transcript(std::slice::from_ref(a));
+                assert_eq!(prompt.matches(&marker).count(), 1, "missing or repeated {}", a.name);
+                remaining = remaining.split_once(&marker).expect("attachment order changed").1;
+            }
+        }
+    }
+
+    #[test]
+    fn restoring_a_picture_never_splits_its_marker_or_exceeds_the_character_limit() {
+        let mut request = ev("human", "Compare");
+        request.attachments.push(crate::attach::Attachment {
+            name: "caf\u{e9}.png".into(), path: "files/caf\u{e9}.png".into(),
+            kind: "image".into(), size: 4, text_path: None,
+        });
+        let marker = crate::attach::for_transcript(&request.attachments);
+        let mut shown = request.text.clone();
+        let max = shown.chars().count() + marker.chars().count();
+        restore_media_markers(&request, &mut shown, max - 1);
+        assert_eq!(shown, request.text);
+        restore_media_markers(&request, &mut shown, max);
+        assert_eq!(shown, format!("{}{marker}", request.text));
     }
 
     #[test]
