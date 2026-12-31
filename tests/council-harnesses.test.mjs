@@ -160,7 +160,12 @@ test("SwitchBlade distinguishes a missing, disconnected, powered-off, paused or 
   assert.equal(switchBladePilotStatus({ ...local, member: false, local_power: "off" }, false, false), "connect");
   assert.equal(switchBladePilotStatus({ ...local, local_power: "off" }, true, false), "power");
   assert.equal(switchBladePilotStatus({ ...local, local_power: "starting" }, true, false), "starting");
-  assert.equal(switchBladePilotStatus({ ...local, available: false }, false, false), "unavailable");
+  const stale = { ...local, available: false };
+  assert.equal(switchBladePilotStatus(stale, false, false), "recheck");
+  assert.equal(switchBladePilotStatus(stale, true, false), "resume");
+  assert.equal(switchBladePilotStatus(stale, false, true), "unavailable");
+  assert.equal(switchBladePilotStatus({ ...stale, benched_until: Date.now() + 60_000 }, false, false), "unavailable");
+  assert.equal(switchBladePilotStatus({ ...stale, local_power: null }, false, false), "unavailable");
   assert.equal(switchBladePilotStatus(local, true, true), "unavailable");
   assert.equal(switchBladePilotStatus(local, true, false), "resume");
   assert.equal(switchBladePilotStatus(local, false, false), "ready");
