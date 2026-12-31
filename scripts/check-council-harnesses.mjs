@@ -229,7 +229,8 @@ try {
   for (const draft of ["Keep this unsent", ""]) {
     await page.goto(server.resolvedUrls.local[0] + "?step=0&theme=netrunner&scene=local&mirroredHarness");
     const composer = page.locator("[data-draft]");
-    if (draft) await composer.fill(draft);
+    // Step zero seeds the composer. Explicitly clear it for the no-draft case.
+    await composer.fill(draft);
     await page.locator(".harness-list-toggle").click();
     await pilot("SwitchBlade", switchBlade).press("Enter");
     await manage.click();
