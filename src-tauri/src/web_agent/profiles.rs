@@ -14,6 +14,10 @@ use uuid::Uuid;
 const ROOT: &str = "web-agent";
 const MARKER: &str = ".consilium-browser-v1";
 const CLOSED: &str = "\nclosed";
+// Chromium can publish DevToolsActivePort several seconds before the UI thread
+// can answer. Keep a separate bounded wait for shutdown, after verification.
+const VERIFY: Duration = Duration::from_secs(10);
+const SHUTDOWN: Duration = Duration::from_secs(10);
 
 pub(super) struct Profile {
     pub path: PathBuf,
@@ -261,10 +265,7 @@ impl Profile {
         Some(stream)
     }
 
-    async fn close(&self) -> Option<()> {
-        let mut stream = tokio::time::timeout(Duration::from_secs(2), self.verified_connection())
-            .await
-            .ok()??;
+    async fn close_verified(mut stream: tokio::net::TcpStream) -> Option<()> {
         socket::send(&mut stream, r#"{"id":2,"method":"Browser.close"}"#)
             .await
             .ok()?;
@@ -288,6 +289,24 @@ impl Profile {
             }
             _ => None,
         }
+    }
+
+    async fn close(&self) -> bool {
+        let Ok(Some(stream)) = tokio::time::timeout(VERIFY, self.verified_connection()).await
+        else {
+            #[cfg(test)]
+            eprintln!("Browser recovery could not verify the launch.");
+            return false;
+        };
+        let closed = matches!(
+            tokio::time::timeout(SHUTDOWN, Self::close_verified(stream)).await,
+            Ok(Some(()))
+        );
+        #[cfg(test)]
+        if !closed {
+            eprintln!("Verified browser did not confirm shutdown and disconnect.");
+        }
+        closed
     }
 }
 
@@ -319,12 +338,7 @@ pub(crate) fn recover_profiles(data: &Path) {
             let Some(profile) = Profile::abandoned(entry.path()) else {
                 continue;
             };
-            if profile.closed
-                || matches!(
-                    tokio::time::timeout(Duration::from_secs(7), profile.close()).await,
-                    Ok(Some(()))
-                )
-            {
+            if profile.closed || profile.close().await {
                 if !profile.closed {
                     // A disconnected DevTools socket may precede browser shutdown.
                     tokio::time::sleep(Duration::from_millis(300)).await;

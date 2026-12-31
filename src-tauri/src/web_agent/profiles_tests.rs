@@ -162,6 +162,10 @@ async fn only_the_abandoned_launch_can_be_closed_on_its_verified_connection() {
                 "Browser.getBrowserCommandLine"
             );
             let reply = json!({"id":1,"result":{"arguments": flags}});
+            if correct {
+                // A cold browser may still be starting when its port appears.
+                tokio::time::sleep(Duration::from_millis(2200)).await;
+            }
             // A control packet can arrive during the browser's first response.
             client.write_all(&[0x89, 1, b'!']).await.unwrap();
             socket::send(&mut client, &reply.to_string()).await.unwrap();
@@ -243,6 +247,20 @@ fn recovery_closes_a_real_browser_only_after_the_owner_exits() {
     recover_profiles(&folder.0);
     assert!(child.0.try_wait().unwrap().is_none());
     assert!(profile.still_owned().unwrap());
+
+    // Wait for the browser to process a real command before simulating the
+    // crash. A port file alone does not mean startup has finished.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let stream = tokio::time::timeout(Duration::from_secs(30), profile.verified_connection())
+            .await
+            .expect("browser did not answer its initial identity probe")
+            .expect("browser failed its initial identity check");
+        drop(stream);
+    });
 
     // Dropping only the lease models a crash, leaving the real browser running.
     drop(profile);
