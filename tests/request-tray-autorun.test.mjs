@@ -10,7 +10,8 @@ const engine = readFileSync(new URL("../src-tauri/src/engine.rs", import.meta.ur
 test("the request tray starts minimized and follows auto-run", () => {
   assert.match(app, /const \[collapsed, setCollapsed\] = useState\(autoRun\);/);
   assert.match(app, /useEffect\(\(\) => setCollapsed\(autoRun\), \[autoRun\]\);/);
-  assert.match(app, /autoRun=\{!!council\?\.auto_run_commands \|\| chatAutoRun\}/);
+  assert.match(app, /const autoRunOn = chatAutoRun \|\| \(ownsChat && !!council\?\.auto_run_commands\);/);
+  assert.match(app, /autoRun=\{autoRunOn\}/);
 });
 
 test("resting the mouse on the folded tray opens it, and its buttons wait until it has settled", () => {

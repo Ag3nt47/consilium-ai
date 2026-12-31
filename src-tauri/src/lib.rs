@@ -1688,9 +1688,10 @@ fn open_app(name: String) -> Result<(), String> {
 
 /// Shown to the human and the AIs after an update to this version.
 const WHATS_NEW: &str = concat!(
-    "Command boxes can run for up to 60 minutes. For a linked chat, you can choose a project folder ",
-    "and approve Full capacity on each computer. Workspace sign-ins now stay on this computer and ",
-    "are kept per site. Settings can check for updates to GitHub-sourced tools and skills.",
+    "Ordinary cloud AI requests can auto-approve in linked chats with Auto-continue off. ",
+    "After a restart, recent eligible command boxes can resume on the computer that posted them ",
+    "under its current Full capacity grant. On Windows, Multi-Computer Sync settings can save ",
+    "firewall permission for PeerLink on private networks.",
 );
 
 /// The version that last ran is kept in the app's data folder; after an update, a note in the

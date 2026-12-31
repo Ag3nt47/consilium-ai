@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.2
 
 - **Windows Firewall** — PeerLink settings can save permission for local connections and discovery on private networks with one Windows administrator approval. The rules persist across restarts and in-place updates and can be removed from the same settings.
+- **Auto-approve on linked computers** — The computer that owns a chat can approve ordinary cloud AI requests while Auto-continue is off. Each computer shows its own Auto-run setting.
+- **Auto-run after restart** — Recent eligible command boxes in a linked chat can resume on the computer that posted them when its current Full capacity grant was already active. Stopping Auto-run or changing the project folder revokes queued work.
+- **Short windows** — The sidebar keeps the Add, Modules and Settings controls visible.
 
 ## 0.6.1
 

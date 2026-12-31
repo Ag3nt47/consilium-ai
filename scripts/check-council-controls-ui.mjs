@@ -27,6 +27,7 @@ await loadDemo();
 const { demoApi } = await import("/src/demo");
 const count = Number(new URLSearchParams(location.search).get("members") || 6);
 const autoContinue = new URLSearchParams(location.search).get("auto_continue") !== "off";
+const alwaysRun = new URLSearchParams(location.search).has("always_run");
 const ids = ["gpt", "claude", "gemini", "grok", "deepseek", "llama"].slice(0, count);
 const names = ["ChatGPT", "Claude", "Gemini", "Grok", "DeepSeek", "Llama"];
 const windows = [{label:"5-hour limit",remaining_percent:74,resets_at:Date.now()+3600000},{label:"Weekly limit",remaining_percent:88,resets_at:Date.now()+86400000}];
@@ -68,8 +69,11 @@ demoApi.listModels = async (id) => id === "gpt"
   : id === "claude" ? [{id:"fable",name:"Fable"},{id:"opus",name:"Opus"},{id:"sonnet",name:"Sonnet"},{id:"haiku",name:"Haiku"}] : [];
 demoApi.setModel = async (id, model) => { agents.find(agent => agent.id === id).model = model; };
 demoApi.usage = async () => Object.fromEntries(agents.map(agent => [agent.id, agent.usage]));
-demoApi.getCouncil = async () => ({members:ids,access:{},default_workspace:noProject ? null : "/projects",default_access:"edit",auto_run_commands:false,auto_continue:autoContinue});
-demoApi.load = async () => [];
+demoApi.getCouncil = async () => ({members:ids,access:{},default_workspace:noProject ? null : "/projects",default_access:"edit",auto_run_commands:alwaysRun,auto_continue:autoContinue});
+demoApi.load = async (conversation) => alwaysRun ? [{
+  id:"fixture-approval",seq:1,ts:Date.now(),conversation,sender:"gpt",kind:"message",to:[],
+  text:"REQUEST: Review the fixture?",requests:["Review the fixture?"],add_ai:[],
+}] : [];
 demoApi.running = async () => [];
 demoApi.runningCommands = async () => [];
 demoApi.chatAutoRun = async () => ({on:window.fixture.on, full_capacity:!!window.fixture.fullCapacityWorkspace});
@@ -323,9 +327,9 @@ async function key(key, windowsVirtualKeyCode, text) {
   await page.call("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...event, text });
   await page.call("Input.dispatchKeyEvent", { type: "keyUp", ...event });
 }
-async function navigate(width,height,count,autoContinue=true,linked=false,noProject=false,mirror=false) {
+async function navigate(width,height,count,autoContinue=true,linked=false,noProject=false,mirror=false,alwaysRun=false) {
   await page.call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
-  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}${linked?"&linked":""}${noProject?"&no_project":""}${mirror?"&mirror":""}`});
+  await page.call("Page.navigate",{url:`${origin}${fixturePath}?theme=netrunner&members=${count}&step=5&auto_continue=${autoContinue?"on":"off"}${linked?"&linked":""}${noProject?"&no_project":""}${mirror?"&mirror":""}${alwaysRun?"&always_run":""}`});
   await until(`window.fixture?.forecastCalls > 0 && document.querySelectorAll('.agent-list .agent').length === ${count} && document.querySelector('.autorun-off') && document.querySelectorAll('.agent-gpt .usage-row').length === 4`);
   await evaluate("document.fonts.ready");
   await delay(180);
@@ -756,6 +760,13 @@ try {
       await capture("autorun-"+name);return metrics;
     });
   }
+  await check("global-always-run-keeps-mirror-review-tray-open", async () => {
+    await navigate(1000, 700, 4, false, true, false, false, true);
+    await until("document.querySelector('.request-tray.collapsed')");
+    await navigate(1000, 700, 4, false, true, false, true, true);
+    await until("document.querySelector('.request-tray:not(.collapsed)')");
+    assert.deepEqual(await evaluate("[window.fixture.settings, window.fixture.commands]"), [[], []]);
+  });
   await check("autorun-linked-chat-can-choose-a-local-project-without-granting-access", async () => {
     await navigate(1000, 700, 4, true, true, true);
     for (const pick of [1, 2]) {

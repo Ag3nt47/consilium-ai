@@ -5261,7 +5261,8 @@ export default function App() {
   } | null>(null);
   useCommandProgress(current, events);
   useMessageProgress(current, events, (sender) => senderName(sender, agents));
-  const autoRunOn = !!council?.auto_run_commands || chatAutoRun;
+  const ownsChat = !!meta && meta.mirrored_at == null;
+  const autoRunOn = chatAutoRun || (ownsChat && !!council?.auto_run_commands);
   const monitorCommands = autoRunOn || runningCommands.size > 0;
   const backendRunning = useMemo(
     () => monitorCommands && backendSnapshot?.conversation === current && backendSnapshot
@@ -5375,7 +5376,7 @@ export default function App() {
     outcomes: commandOutcomes,
     collapse: commandCollapse,
     canAlwaysRun: (sender: string) =>
-      !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
+      ownsChat && !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
     alwaysRun: (eventId: string, index: number) => {
       api.setAutoRunCommands(true)
         .then(() => setCouncil((c) => (c ? { ...c, auto_run_commands: true } : c)))
@@ -5414,7 +5415,7 @@ export default function App() {
       const to = members.some((m) => m.id === sender) ? [sender] : [];
       api.send(current, deniedText(senderName(sender, agents), eventId, index), to, 1).catch((e) => setError(String(e)));
     },
-  }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, current, members, agents, council?.auto_run_commands, chatAutoRun]);
+  }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, current, members, agents, ownsChat, council?.auto_run_commands, chatAutoRun]);
   const [runningControls, setRunningControls] = useState<Set<string>>(() => new Set());
   const handledControls = useSameContent(useMemo(() => handledComputerControls(events), [events]));
   const controlActions = useMemo<ControlActions>(() => ({
@@ -5464,7 +5465,7 @@ export default function App() {
   // The owner handles ordinary cloud requests independently of automatic task rounds.
   // Local-model reviews still require Auto-continue. A mirror cannot act as the owner.
   const autoReviews = chatAutoRun && (council?.auto_continue ?? true);
-  const autoApproves = autoReviews || (chatAutoRun && !!meta && meta.mirrored_at == null);
+  const autoApproves = autoReviews || (chatAutoRun && ownsChat);
   const autoApprovalWakeKey = useMemo(
     () => {
       const eligible = autoReviews ? members : members.filter((member) => !member.local_model);
@@ -7113,7 +7114,7 @@ export default function App() {
               controls={controlActions}
               onFocus={focusTray}
               onShow={showInChat}
-              autoRun={!!council?.auto_run_commands || chatAutoRun}
+              autoRun={autoRunOn}
               autoApprovalKeys={autoApprovalKeys}
               autoApproves={autoReviews}
               arrivals={cardArrivals}
@@ -7239,11 +7240,11 @@ export default function App() {
                 className="btn small autorun-toggle"
                 aria-pressed={true}
                 onClick={stopAutoRun}
-                title={meta && meta.mirrored_at == null
+                title={ownsChat
                   ? "Auto-run and auto-approve are on for ordinary cloud AI requests. Click to turn them off."
                   : "The computer that owns this chat handles request approvals. Click to turn off Auto-run here."}
               >
-                {meta && meta.mirrored_at == null ? "Auto-run / auto-approve on · stop" : "Auto-run on here · stop"}
+                {ownsChat ? "Auto-run / auto-approve on · stop" : "Auto-run on here · stop"}
               </button>
             )}
             {current && !chatAutoRun && chatAutoRunFor === current && (

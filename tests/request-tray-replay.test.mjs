@@ -180,9 +180,10 @@ test("with Auto-continue off the owner still shows and rechecks its ordinary clo
   ];
   const unanswered = pendingRequests(events, answeredRequests(events), 0);
   const members = [{ id: "claude" }, { id: "qwen", local_model: true }];
+  const ownership = app.match(/const ownsChat = [^;]+;/)[0];
   const state = app.slice(app.indexOf("const autoReviews ="), app.indexOf("const autoApprovalKeys ="));
   const check = (meta, auto_continue, chatAutoRun = true) => runInNewContext(
-    `${state}\n[autoApproves, autoReviews, autoApprovalWakeKey]`,
+    `${ownership}\n${state}\n[autoApproves, autoReviews, autoApprovalWakeKey]`,
     { meta, council: { auto_continue }, chatAutoRun, events, unanswered, offHere: [], members,
       localAutoApprovalSignature, useMemo: (read) => read() },
   );
