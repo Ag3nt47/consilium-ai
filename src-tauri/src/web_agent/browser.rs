@@ -4,6 +4,7 @@
 //! the network for is checked here first: a place the person did not approve is never reached.
 
 use super::plan::{place_of, reachable};
+use super::profiles::Profile;
 use super::socket::{self, Message};
 use crate::one_shot;
 use serde_json::{json, Value};
@@ -18,7 +19,6 @@ use tokio_util::sync::CancellationToken;
 const CALL: Duration = Duration::from_secs(20);
 /// Nothing runs longer than this, whoever forgot it.
 const LIFE: Duration = Duration::from_secs(60 * 60);
-const PROFILES: &str = "web-agent";
 /// Browsers that still run or still have a profile to clear away.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -152,20 +152,14 @@ pub struct Browser {
 }
 
 /// Holds the count of running browsers until the program has ended and its profile is gone.
-struct Alive(PathBuf);
+struct Alive;
 impl Drop for Alive {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
         LIVE.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Removes the profiles that a crash left behind.
-pub fn sweep(data: &Path) {
-    if live() == 0 { let _ = std::fs::remove_dir_all(data.join(PROFILES)); }
-}
-
-fn arguments(profile: &Path, places: &[String], show: bool) -> Vec<String> {
+pub(super) fn arguments(profile: &Path, session: &str, places: &[String], show: bool) -> Vec<String> {
     let mut rules: Vec<String> = Vec::new();
     for place in places {
         let Some((host, port)) = place.rsplit_once(':') else { continue };
@@ -184,29 +178,29 @@ fn arguments(profile: &Path, places: &[String], show: bool) -> Vec<String> {
     // A second wall below the check of each request, and the only one for live connections (web
     // sockets), which cannot be held back one by one: any other name or port leads nowhere.
     all.push(format!("--host-resolver-rules={}", rules.join(", ")));
-    all.push(format!("--user-data-dir={}", profile.display()));
+    // The browser can prove both its profile and its individual launch during crash recovery.
+    all.push("--enable-automation".into());
+    all.push(format!("--consilium-web-agent={session}"));
+    all.push(format!("--user-data-dir={}", crate::worktree::plain(profile).display()));
     all.push("about:blank".into());
     all
 }
 
 impl Browser {
     pub async fn start(installed: &Installed, data: &Path, places: &[String], show: bool, stop: CancellationToken) -> Result<Arc<Browser>, String> {
-        let profile = data.join(PROFILES).join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&profile).map_err(|e| format!("The browser's folder could not be made: {e}"))?;
+        let owned = Profile::create(data).map_err(|e| format!("The browser's folder could not be made: {e}"))?;
+        let profile = owned.path.clone();
         LIVE.fetch_add(1, Ordering::SeqCst);
-        let alive = Alive(profile.clone());
+        let alive = Alive;
         let mut command = tokio::process::Command::new(&installed.path);
-        command.args(arguments(&profile, places, show));
+        command.args(arguments(&profile, &owned.session, places, show));
         let (ended, mut end) = oneshot::channel();
         let ending = stop.clone();
         tokio::spawn(async move {
             let limits = one_shot::Limits { time: LIFE, keep: one_shot::Keep::Ends(8 * 1024), stop: Some(&ending) };
             let result = one_shot::run(command, None, limits).await;
             // Its files can still be held for a moment by the parts of it that end last.
-            for _ in 0..20 {
-                if std::fs::remove_dir_all(&alive.0).is_ok() || !alive.0.exists() { break; }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            owned.remove().await;
             ending.cancel();
             drop(alive);
             let _ = ended.send(match result {
@@ -216,10 +210,7 @@ impl Browser {
         });
         let started = Instant::now();
         let (port, path) = loop {
-            if let Some(found) = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok().and_then(|text| {
-                let mut lines = text.lines();
-                Some((lines.next()?.trim().parse::<u16>().ok()?, lines.next()?.trim().to_owned()))
-            }) { break found; }
+            if let Some(found) = super::profiles::endpoint(&profile) { break found; }
             tokio::select! {
                 why = &mut end => return Err(format!("{} could not be started: {}", installed.name, crate::redact::scrub(&why.unwrap_or_default()))),
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -461,7 +452,9 @@ mod tests {
 
     #[test]
     fn the_browser_is_started_shut_off_and_without_a_window() {
-        let args = arguments(Path::new("/data/p"), &["localhost:5173".into(), "example.com:443".into()], false);
+        let args = arguments(Path::new("/data/p"), "session-id", &["localhost:5173".into(), "example.com:443".into()], false);
+        assert!(args.iter().any(|arg| arg == "--enable-automation"));
+        assert!(args.iter().any(|arg| arg == "--consilium-web-agent=session-id"));
         assert!(args.contains(&"--host-resolver-rules=MAP localhost:5173 localhost:5173, MAP example.com:80 example.com:80, MAP example.com:443 example.com:443, MAP * ~NOTFOUND".to_string()));
         assert!(args.iter().any(|arg| arg == "--headless=new") && args.contains(&"--user-data-dir=/data/p".to_string()));
         // Its own walls stay up: Consilium never starts a browser without its sandbox.

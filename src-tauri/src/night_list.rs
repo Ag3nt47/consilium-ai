@@ -156,9 +156,34 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_queue_does_not_reopen_completed_work_or_take_device_trials() {
+        let at = folder();
+        let list = at.0.join("docs/UPGRADE_STATUS.md");
+        let done = "| Completed fix | ✅ | Tested |\n| Awaiting review | 🟡 | Implemented |\n";
+        std::fs::write(&list, done).unwrap();
+        assert!(open_items(&at.0).is_empty());
+        std::fs::write(list, format!("{done}| Compare results | 🕓 | macOS acceptance |\n")).unwrap();
+        let found = open_items(&at.0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Compare results");
+        assert_eq!(found[0].not_alone, Some("it needs your devices"));
+    }
+
+    #[test]
     fn this_projects_own_list_is_understood() {
-        let found = open_items(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap());
-        assert!(found.iter().any(|item| item.file == "docs/UPGRADE_STATUS.md" && item.not_alone.is_none()));
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let file = "docs/UPGRADE_STATUS.md";
+        let mut ledger = read(project, file).unwrap();
+        // The real backlog can run out of unattended work. Exercise its formatting
+        // and fence state with known entries in a temporary copy.
+        let at = folder();
+        let ready = "Measure the time it takes to open a test conversation";
+        let gated = "Cloud AI apps fixture";
+        ledger.push_str(&format!("\n| {ready} | ⏭ | Test locally |\n| {gated} | ⏭ | Needs the owner's yes |\n"));
+        std::fs::write(at.0.join(file), ledger).unwrap();
+        let found = open_items(&at.0);
+        assert!(found.iter().any(|item| item.file == file && item.title == ready && item.not_alone.is_none()));
+        assert!(found.iter().any(|item| item.title == gated && item.not_alone == Some("it needs your decision")));
         assert!(found.iter().filter(|item| item.title.contains("Cloud AI apps")).all(|item| item.not_alone.is_some()));
     }
 }

@@ -40,6 +40,17 @@ The result goes into the conversation: each step, the page's outline, its failed
 errors, and the pictures. Text from a page is marked as coming from the page. **What a page shows is
 sent to the AIs in the chat**, so approve a plan for a private page only if they may read it.
 
+## After an unexpected shutdown
+
+Each browser gets its own temporary profile and a unique launch ID. While the session is live,
+Consilium holds a lock on its profile. On restart, Consilium skips locked profiles and asks each
+remaining browser to confirm its launch ID and exact profile path over its local control connection.
+Only a match on that connection lets Consilium ask the browser to close.
+
+Cleanup checks that the original directory and ownership record are still in place. It checks
+nested folders for mount points and leaves a closed record for a retry if a file is still busy.
+Older unmarked profiles and sessions that cannot confirm their identity are left alone.
+
 ## Web tests
 
 The panel **Browser and web tests** (`?webtests=1` in the browser demo) keeps plans as tests. You press Run

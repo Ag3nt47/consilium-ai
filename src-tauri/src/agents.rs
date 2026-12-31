@@ -1584,7 +1584,7 @@ async fn run_at_with_usage(
     crate::provider_session::apply(kind, &mut plan);
     // Antigravity in a real project folder: the next process starts as soon as this one is done
     // (see `take_spare`). A per-chat grant applies only to an admitted turn.
-    let warm_args = (kind == Kind::Antigravity && access != Access::Chat
+    let warm_args = (kind == Kind::Antigravity && access != Access::Chat && crate::workers::program::current().is_none()
         && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access)).then(|| plan.args.clone());
     let result = async {
         if kind == Kind::ClaudeCode {
@@ -1699,7 +1699,9 @@ async fn execute(
     if kind == Kind::ClaudeCode && plan.input.is_empty() {
         return Err(format!("{} received an empty prompt", tool_name(kind)));
     }
-    let spare = if kind == Kind::Antigravity && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access) {
+    // Workers have a per-launch identity. They cannot adopt a prewarmed process.
+    let worker = crate::workers::program::current();
+    let spare = if worker.is_none() && kind == Kind::Antigravity && !crate::isolation::turns_on() && !crate::auto_run::uses_turn_grant(access) {
         take_spare(path, dir, &plan.args)
     } else { None };
     let mut guard = crate::command_guard::Armed::new(kind, access, path, dir, reply_file);
@@ -1711,11 +1713,16 @@ async fn execute(
             if let Some(guard) = &guard { guard.arm(&mut cmd); }
             let mut cmd = crate::isolation::around_turn(cmd, access, dir).await?;
             crate::auto_run::check_cli_launch(access)?;
-            cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", path.display()))?
+            if let Some(lease) = &worker {
+                lease.spawn(cmd, cancel).await?
+            } else {
+                cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", path.display()))?
+            }
         }
     };
     let pid = child.id();
-    let _registered = crate::reaper::Registered::new(pid);
+    // A worker has its own exact-instance receipt. Never feed its PID to the name-based reaper.
+    let _registered = worker.is_none().then(|| crate::reaper::Registered::new(pid));
     let live = crate::live_runs::current();
     if let Some(live) = &live { live.started(pid); }
     let mut watchdog = RunDeadline::new(std::time::Instant::now(), timeout);

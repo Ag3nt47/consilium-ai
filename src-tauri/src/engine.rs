@@ -130,6 +130,31 @@ pub type MakeHost = dyn Fn(&Engine, &Pending) -> Arc<dyn council::Host> + Send +
 /// What `watch` needs of a running turn: conversation, turn id, start time, council and cursor.
 type Watched = (String, String, u64, Arc<Council>, Arc<Mutex<u64>>);
 
+/// Moved between successive blocking scans without cloning the logs' marks or holding a lock.
+#[derive(Default)]
+struct WatchState {
+    // For the window: each log's size and newest event, and turns running in the other process.
+    seen: HashMap<String, (u64, u64)>,
+    elsewhere: HashSet<String>,
+    // Where the last completed read ended for each running turn and each mirrored chat.
+    marks: HashMap<String, store::LogMark>,
+    shown: HashMap<String, store::LogMark>,
+}
+
+impl WatchState {
+    fn seed_mirror(&mut self, store: &Store, last_seq: impl Fn(&Store, &str) -> u64) {
+        for m in store.list() {
+            let len = store.log_len(&m.id);
+            let last = last_seq(store, &m.id);
+            // An append during the read could pair an old cursor with the new length.
+            // Leave that log for the first poll to replay. The window drops duplicates.
+            if store.log_len(&m.id) == len {
+                self.seen.insert(m.id, (len, last));
+            }
+        }
+    }
+}
+
 /// A turn this process is running.
 #[derive(Clone)]
 struct Running {
@@ -1629,26 +1654,39 @@ impl Engine {
             };
             sleep_or_wake(delay).await;
             loop {
-                // This or another process can release the turn lock before the delayed task that
-                // normally follows a turn fires. Keep this process's one check alive until the
-                // active turn is gone, including a local turn that was busy when the GUI saw the
-                // request. Otherwise that request can remain pending indefinitely.
-                if engine.can_recheck_auto_run(&conv)
-                    && (engine.running_here(&conv) || engine.store.turn_locked(&conv))
-                {
-                    if let Err(error) = engine.process_auto_run_requests(&conv, true) {
-                        eprintln!("auto-run deferred approval: {error}");
+                // The busy-turn check also reads files and can wait for a journal lock.
+                let (check, id) = (engine.clone(), conv.clone());
+                match tokio::task::spawn_blocking(move || check.check_after_wake(&id)).await {
+                    Ok(true) => sleep_or_wake(retry).await,
+                    Ok(false) => return,
+                    Err(error) => {
+                        // Do not leave a failed check registered or discard a newer wake.
+                        let mut pending = engine.rechecking.lock().unwrap_or_else(|e| e.into_inner());
+                        if pending.get(&conv).is_some_and(|(_, current)| Arc::ptr_eq(current, signal)) {
+                            pending.remove(&conv);
+                        }
+                        eprintln!("auto-continue: {error}");
+                        return;
                     }
-                    sleep_or_wake(retry).await;
-                    continue;
                 }
-                let auto_run_only = engine.rechecking.lock().unwrap().remove(&conv).is_none_or(|(only, _)| only);
-                if engine.store.meta(&conv).is_ok() && (!auto_run_only || engine.can_recheck_auto_run(&conv)) {
-                    engine.auto_continue(&conv);
-                }
-                return;
             }
         }));
+    }
+
+    /// True keeps the same check alive while this or another process has the turn. Otherwise
+    /// a request seen by the GUI during a busy turn can remain pending indefinitely.
+    fn check_after_wake(self: &Arc<Self>, conv: &str) -> bool {
+        if self.can_recheck_auto_run(conv) && (self.running_here(conv) || self.store.turn_locked(conv)) {
+            if let Err(error) = self.process_auto_run_requests(conv, true) {
+                eprintln!("auto-run deferred approval: {error}");
+            }
+            return true;
+        }
+        let auto_run_only = self.rechecking.lock().unwrap().remove(conv).is_none_or(|(only, _)| only);
+        if self.store.meta(conv).is_ok() && (!auto_run_only || self.can_recheck_auto_run(conv)) {
+            self.auto_continue(conv);
+        }
+        false
     }
 
     /// If every possible owner is exhausted, resume at the first known reset without requiring a
@@ -1659,7 +1697,9 @@ impl Engine {
         let wait = reset_at.saturating_sub(crate::store::now_ms()).max(1);
         (self.spawn)(Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(wait)).await;
-            engine.auto_continue(&conv);
+            if let Err(error) = tokio::task::spawn_blocking(move || engine.auto_continue(&conv)).await {
+                eprintln!("auto-continue after quota reset: {error}");
+            }
         }));
     }
 
@@ -1708,16 +1748,20 @@ impl Engine {
     /// While a turn runs, its end runs the check instead. Repeats are harmless: `due` skips a
     /// board fingerprint that already has a check note.
     pub fn board_changed(self: &Arc<Self>, conv: Option<&str>) {
-        let conv = match conv {
-            Some(conv) => conv.to_string(),
-            None => match self.store.list().into_iter().map(|m| m.id).find(|id| !crate::peer_sync::is_mirror(id)) {
-                Some(conv) => conv,
-                None => return,
-            },
-        };
         let engine = self.clone();
+        let conv = conv.map(str::to_owned);
         (self.spawn)(Box::pin(async move {
-            engine.audit_outside_turn(&conv);
+            // Listing conversations can itself wait for a metadata lock. Keep it on the
+            // same blocking thread as the completion check and its task-board read.
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                let conv = conv.or_else(|| engine.store.list().into_iter().map(|m| m.id)
+                    .find(|id| !crate::peer_sync::is_mirror(id)));
+                if let Some(conv) = conv {
+                    engine.audit_outside_turn(&conv);
+                }
+            }).await {
+                eprintln!("task-board completion check: {error}");
+            }
         }));
     }
 
@@ -3480,147 +3524,159 @@ don't repeat changes that are already made.",
     /// from there into the turns running here, acts on stop requests, and, with `mirror`, shows in
     /// the UI what the other process adds to any conversation and when its AIs are working.
     pub async fn watch(self: Arc<Self>, mirror: bool) {
-        // For `mirror`: each conversation's log size and newest event when last looked at, and the
-        // conversations whose AIs the other process is running.
-        let mut seen: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut elsewhere: HashSet<String> = HashSet::new();
-        // For each turn running here: how far into its conversation's log the last finished look
-        // for messages got, so the next one reads only what was added (`sent_elsewhere_since`).
-        let mut marks: HashMap<String, store::LogMark> = HashMap::new();
-        // For `mirror`: the same for each conversation whose additions were shown in the window.
-        let mut shown: HashMap<String, store::LogMark> = HashMap::new();
-        if mirror {
-            for m in self.store.list() {
-                let last = self.store.last_seq(&m.id);
-                seen.insert(m.id.clone(), (self.store.log_len(&m.id), last));
-            }
-        }
+        let mut state = WatchState::default();
+        // The window first records what was already there. The CLI needs no initial scan.
+        let mut baseline = mirror;
         loop {
-            tokio::time::sleep(WATCH_EVERY).await;
-            // Without the turn locks: holding one here could keep the conversation locked a moment
-            // after its turn ends.
-            let here: Vec<Watched> = self
-                .running
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(k, r)| (k.clone(), r.turn.clone(), r.started, r.council.clone(), r.cursor.clone()))
-                .collect();
-            marks.retain(|marked, _| here.iter().any(|(conv, ..)| conv == marked));
-            for (conv, turn, started, council, cursor) in &here {
-                for agent in crate::switched::off(self.store.dir(), conv) {
-                    council.stop_agent(&agent);
+            if !baseline {
+                tokio::time::sleep(WATCH_EVERY).await;
+            }
+            // Wait for this whole pass before scheduling another. A slow disk should delay
+            // the next check, never queue overlapping reads of the same cursors.
+            let engine = self.clone();
+            state = match tokio::task::spawn_blocking(move || {
+                if baseline {
+                    state.seed_mirror(&engine.store, Store::last_seq);
+                } else {
+                    engine.watch_once(mirror, &mut state);
                 }
-                if self.store.take_stop_request(conv, *started) {
-                    // A retained Stop lease may wait for storage. Keep watching other turns.
-                    let (engine, conv, turn) = (self.clone(), conv.clone(), turn.clone());
-                    (self.spawn)(Box::pin(async move {
-                        engine.stop_and_wait_for(&conv, STOP_GRACE, Some(&turn)).await;
-                    }));
-                    continue;
+                state
+            }).await {
+                Ok(next) => next,
+                Err(error) => {
+                    eprintln!("conversation watcher: {error}");
+                    return;
                 }
-                let mut c = cursor.lock().unwrap();
-                let ((messages, last), mark) = self.sent_elsewhere_since(conv, *c, marks.get(conv));
-                let mut all = true;
-                let mut stopped_receipts = None;
-                for m in messages {
-                    if is_linked_report(&m) {
-                        let Ok(events) = self.store.load(conv) else {
-                            // Keep the cursor here until the origin can be proven.
-                            all = false;
-                            break;
-                        };
-                        if is_passive_report(&m, &events) {
-                            *c = m.seq;
-                            continue;
-                        }
-                    }
-                    if Dispatch::from(&m).is_peer_receipt() {
-                        let receipts = stopped_receipts.get_or_insert_with(|| self.store.stopped_peer_receipts(conv));
-                        match receipts {
-                            Ok(receipts) if receipts.contains(&m.id) => {
-                                *c = m.seq;
-                                continue;
-                            }
-                            Err(_) => {
-                                // Keep this receipt in the scan until its stop state is readable.
-                                all = false;
-                                break;
-                            }
-                            Ok(_) => {}
-                        }
-                    }
-                    // Output can quote another AI's handle. The receipt already
-                    // names the AI that proposed the command.
-                    let targets = if is_command_report(&m) {
-                        m.to.iter().filter(|id| self.config.is_member(id)).cloned().collect()
-                    } else {
-                        self.addressed(m.to.clone(), &m.text)
+            };
+            baseline = false;
+        }
+    }
+
+    fn watch_once(self: &Arc<Self>, mirror: bool, state: &mut WatchState) {
+        let WatchState { seen, elsewhere, marks, shown } = state;
+        // Without the turn locks: holding one here could keep the conversation locked a moment
+        // after its turn ends.
+        let here: Vec<Watched> = self
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, r)| (k.clone(), r.turn.clone(), r.started, r.council.clone(), r.cursor.clone()))
+            .collect();
+        marks.retain(|marked, _| here.iter().any(|(conv, ..)| conv == marked));
+        for (conv, turn, started, council, cursor) in &here {
+            for agent in crate::switched::off(self.store.dir(), conv) {
+                council.stop_agent(&agent);
+            }
+            if self.store.take_stop_request(conv, *started) {
+                // A retained Stop lease may wait for storage. Keep watching other turns.
+                let (engine, conv, turn) = (self.clone(), conv.clone(), turn.clone());
+                (self.spawn)(Box::pin(async move {
+                    engine.stop_and_wait_for(&conv, STOP_GRACE, Some(&turn)).await;
+                }));
+                continue;
+            }
+            let mut c = cursor.lock().unwrap();
+            let ((messages, last), mark) = self.sent_elsewhere_since(conv, *c, marks.get(conv));
+            let mut all = true;
+            let mut stopped_receipts = None;
+            for m in messages {
+                if is_linked_report(&m) {
+                    let Ok(events) = self.store.load(conv) else {
+                        // Keep the cursor here until the origin can be proven.
+                        all = false;
+                        break;
                     };
-                    let targets: Vec<String> = targets.into_iter().filter(|t| !crate::switched::is_off(self.store.dir(), conv, t)).collect();
-                    if targets.is_empty() {
+                    if is_passive_report(&m, &events) {
                         *c = m.seq;
                         continue;
                     }
-                    if !matches!(self.join_turn(council, conv, turn, &m, &targets), JoinResult::Joined) {
-                        // A closed turn leaves the message for catch-up. An uncommitted receipt
-                        // stays at this cursor until admission is durable.
-                        all = false;
-                        break;
+                }
+                if Dispatch::from(&m).is_peer_receipt() {
+                    let receipts = stopped_receipts.get_or_insert_with(|| self.store.stopped_peer_receipts(conv));
+                    match receipts {
+                        Ok(receipts) if receipts.contains(&m.id) => {
+                            *c = m.seq;
+                            continue;
+                        }
+                        Err(_) => {
+                            // Keep this receipt in the scan until its stop state is readable.
+                            all = false;
+                            break;
+                        }
+                        Ok(_) => {}
                     }
+                }
+                // Output can quote another AI's handle. The receipt already
+                // names the AI that proposed the command.
+                let targets = if is_command_report(&m) {
+                    m.to.iter().filter(|id| self.config.is_member(id)).cloned().collect()
+                } else {
+                    self.addressed(m.to.clone(), &m.text)
+                };
+                let targets: Vec<String> = targets.into_iter().filter(|t| !crate::switched::is_off(self.store.dir(), conv, t)).collect();
+                if targets.is_empty() {
                     *c = m.seq;
-                }
-                if all {
-                    *c = last;
-                    // Only now, with nothing left for a later look: a message that could not be
-                    // joined stays after the old mark, and is read again with everything since.
-                    if let Some(mark) = mark {
-                        marks.insert(conv.clone(), mark);
-                    }
-                }
-            }
-            self.retry_deferred_peer_receipts();
-            if !mirror {
-                continue;
-            }
-            let listed = self.store.list();
-            // A deleted conversation's mark is of no further use.
-            if shown.len() > listed.len() {
-                shown.retain(|marked, _| listed.iter().any(|m| m.id == *marked));
-            }
-            for m in listed {
-                let len = self.store.log_len(&m.id);
-                let (old_len, old_last) = seen.get(&m.id).copied().unwrap_or((0, 0));
-                let changed = len != old_len;
-                if changed {
-                    let (added, last, mark) = self.added_for_window(&m.id, old_last, shown.get(&m.id));
-                    // The window drops duplicates, so events this process already showed do no harm.
-                    for e in &added {
-                        self.ui.event(e);
-                    }
-                    seen.insert(m.id.clone(), (len, last));
-                    if let Some(mark) = mark {
-                        shown.insert(m.id.clone(), mark);
-                    }
-                }
-                if self.running_here(&m.id) {
-                    elsewhere.remove(&m.id);
                     continue;
                 }
-                if changed || elsewhere.contains(&m.id) {
-                    let busy = self.store.turn_locked(&m.id);
-                    if busy && elsewhere.insert(m.id.clone()) {
-                        self.ui.turn(TurnState {
-                            conversation: m.id.clone(),
-                            state: "running".into(),
-                            agent: None,
-                            agents: vec![],
-                            round: 0,
-                            rounds: 0,
-                        });
-                    } else if !busy && elsewhere.remove(&m.id) {
-                        self.ui.turn(TurnState::idle(&m.id));
-                    }
+                if !matches!(self.join_turn(council, conv, turn, &m, &targets), JoinResult::Joined) {
+                    // A closed turn leaves the message for catch-up. An uncommitted receipt
+                    // stays at this cursor until admission is durable.
+                    all = false;
+                    break;
+                }
+                *c = m.seq;
+            }
+            if all {
+                *c = last;
+                // Only now, with nothing left for a later look: a message that could not be
+                // joined stays after the old mark, and is read again with everything since.
+                if let Some(mark) = mark {
+                    marks.insert(conv.clone(), mark);
+                }
+            }
+        }
+        self.retry_deferred_peer_receipts();
+        if !mirror {
+            return;
+        }
+        let listed = self.store.list();
+        // A deleted conversation's mark is of no further use.
+        if shown.len() > listed.len() {
+            shown.retain(|marked, _| listed.iter().any(|m| m.id == *marked));
+        }
+        for m in listed {
+            let len = self.store.log_len(&m.id);
+            let (old_len, old_last) = seen.get(&m.id).copied().unwrap_or((0, 0));
+            let changed = len != old_len;
+            if changed {
+                let (added, last, mark) = self.added_for_window(&m.id, old_last, shown.get(&m.id));
+                // The window drops duplicates, so events this process already showed do no harm.
+                for e in &added {
+                    self.ui.event(e);
+                }
+                seen.insert(m.id.clone(), (len, last));
+                if let Some(mark) = mark {
+                    shown.insert(m.id.clone(), mark);
+                }
+            }
+            if self.running_here(&m.id) {
+                elsewhere.remove(&m.id);
+                continue;
+            }
+            if changed || elsewhere.contains(&m.id) {
+                let busy = self.store.turn_locked(&m.id);
+                if busy && elsewhere.insert(m.id.clone()) {
+                    self.ui.turn(TurnState {
+                        conversation: m.id.clone(),
+                        state: "running".into(),
+                        agent: None,
+                        agents: vec![],
+                        round: 0,
+                        rounds: 0,
+                    });
+                } else if !busy && elsewhere.remove(&m.id) {
+                    self.ui.turn(TurnState::idle(&m.id));
                 }
             }
         }
@@ -5403,6 +5459,103 @@ mod tests {
         let (work, ()) = tokio::join!(host.wait_for_work(agents::by_id("gpt").unwrap(), &events, &cancel), letting_go);
         assert!(work.unwrap().0.is_some());
         assert!(holder.join().unwrap(), "the lock was let go by the other answer, not by the time limit");
+    }
+
+    // Bound a regression even if the only runtime thread is stuck in an OS lock.
+    fn hold_until_signalled(lock: std::fs::File) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+        let (release, released) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let signalled = released.recv_timeout(Duration::from_secs(20)).is_ok();
+            drop(lock);
+            signalled
+        });
+        (release, holder)
+    }
+
+    #[test]
+    fn first_watch_poll_replays_only_the_log_that_changed_while_reading_its_cursor() {
+        #[derive(Default)]
+        struct Window(Mutex<Vec<String>>);
+        impl Ui for Window {
+            fn event(&self, event: &Event) { self.0.lock().unwrap().push(event.text.clone()); }
+            fn turn(&self, _: TurnState) {}
+            fn activity(&self, _: &AgentActivity) {}
+        }
+        let folder = crate::test_support::temp("watch-start");
+        let window = Arc::new(Window::default());
+        let engine = Arc::new(Engine::open(&folder.0, window.clone(), Box::new(|_| {})).unwrap());
+        let store = &engine.store;
+        let stable = store.create("Stable").unwrap().id;
+        store.append(&stable, "human", "message", vec![], "already shown").unwrap();
+        let chat = store.create("Changing").unwrap().id;
+        store.append(&chat, "human", "message", vec![], "before").unwrap();
+        let mut state = WatchState::default();
+        state.seed_mirror(store, |store, id| {
+            let last = store.last_seq(id);
+            if id == chat {
+                store.append(id, "human", "message", vec![], "peer append").unwrap();
+            }
+            last
+        });
+        engine.watch_once(true, &mut state);
+        assert_eq!(*window.0.lock().unwrap(), ["before", "peer append"]);
+        window.0.lock().unwrap().clear();
+        engine.watch_once(true, &mut state);
+        assert!(window.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn watching_a_chat_with_a_missing_title_leaves_the_runtime_free_to_unlock_it() {
+        let bench = crate::test_support::temp_engine("");
+        let engine = &bench.engine;
+        let conv = engine.store.create("A").unwrap().id;
+        let title = engine.store.dir().join(format!("{conv}.json"));
+        let (release, holder) = hold_until_signalled(engine.store.try_append_lock(&conv).unwrap());
+        std::fs::remove_file(&title).unwrap();
+
+        // Poll the watcher first so its initial list must recover the missing title under
+        // the external append lock. Only a second future on this same thread can release it.
+        tokio::select! {
+            biased;
+            () = engine.clone().watch(true) => panic!("the watcher stopped"),
+            () = async {
+                release.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while !title.is_file() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                }).await.expect("the watcher must repair the title after the lock is released");
+            } => {}
+        }
+        assert!(holder.join().unwrap(), "the runtime, not the watchdog, must release the title");
+    }
+
+    #[tokio::test]
+    async fn both_auto_continue_timers_leave_the_runtime_free_while_the_board_is_locked() {
+        for quota_reset in [false, true] {
+            let bench = crate::test_support::temp_engine(r#"{"members":["gpt"],"auto_continue":true}"#);
+            let engine = &bench.engine;
+            let conv = engine.store.create("Board contention").unwrap().id;
+            // A real board read, with no local task that could start a provider.
+            save_board(engine, &conv, "gpt-another-computer", crate::tasks::Status::Doing);
+            let board = std::fs::OpenOptions::new().read(true).write(true)
+                .open(engine.store.dir().join("network.tasks.lock")).unwrap();
+            board.lock().unwrap();
+            let (release, holder) = hold_until_signalled(board);
+            if quota_reset {
+                engine.resume_after_exhaustion(&conv, store::now_ms());
+            } else {
+                engine.schedule_auto_continue_after(&conv, 0, 1, false);
+            }
+            // On this single-thread runtime, this task can only release the board once the
+            // timer has entered auto_continue and given control back to the executor.
+            let checking = || engine.continuing.0.lock().unwrap().contains(&conv);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !checking() { tokio::time::sleep(Duration::from_millis(1)).await; }
+                release.send(()).unwrap();
+                while checking() { tokio::time::sleep(Duration::from_millis(1)).await; }
+            }).await.expect("auto-continue must enter and finish while the runtime makes progress");
+            assert!(holder.join().unwrap(), "the runtime, not the watchdog, must release the board");
+            assert!(!engine.busy(&conv));
+        }
     }
 
     #[tokio::test]

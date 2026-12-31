@@ -139,7 +139,12 @@ fn capture_windows_with_image(
 /// Exact OS process generation for a local status publication. A reused PID is not proof
 /// that the publishing app still exists.
 pub(crate) fn process_generation(pid: u32) -> Option<String> {
-    capture(pid).ok().flatten().map(|identity| identity.generation)
+    checked_process_generation(pid).ok().flatten()
+}
+
+/// Recovery must distinguish a confirmed exit from a denied or unavailable inspection.
+pub(crate) fn checked_process_generation(pid: u32) -> Result<Option<String>, String> {
+    capture(pid).map(|process| process.map(|identity| identity.generation))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

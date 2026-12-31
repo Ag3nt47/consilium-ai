@@ -12,8 +12,11 @@
 mod browser;
 mod picture;
 mod plan;
+mod profiles;
 mod run;
 mod socket;
+
+pub(crate) use profiles::recover_profiles;
 
 use crate::engine::Engine;
 use crate::feature_approval::Approved;
@@ -104,7 +107,6 @@ pub fn after_answer(answer: &crate::turn_hooks::Answered) -> crate::turn_hooks::
 /// Puts the waiting plans before the person. On the first look after a start, plans of an earlier
 /// run of the app are dropped: their AI and their page have moved on.
 pub fn step(engine: &Arc<Engine>, first: bool) {
-    if first { browser::sweep(&engine.data); }
     let mut waiting = Vec::new();
     if let Err(why) = queue(&engine.data, |all| waiting = std::mem::take(all)) { eprintln!("web agent: {why}"); return }
     for offer in waiting {

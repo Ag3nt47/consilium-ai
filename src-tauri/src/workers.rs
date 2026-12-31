@@ -30,6 +30,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+#[path = "worker_program.rs"]
+pub(crate) mod program;
+
 pub const SWITCH: &str = "workers";
 const FOLDER: &str = "workers";
 /// Tries of one step, those that a crash cut off included.
@@ -156,6 +159,30 @@ fn path_of(data: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(data.join(FOLDER).join(format!("{id}.json")))
 }
 
+/// A job waiting for safe recovery still occupies its folder, even if it was paused
+/// or stopped while the program was exiting. Only a confirmed absence releases it.
+fn has_program(data: &Path, id: &str) -> bool {
+    let Ok(path) = path_of(data, id) else { return true };
+    !matches!(std::fs::symlink_metadata(path.with_extension("program")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+// The note can also appear in a conversation. Use only the validated job ID,
+// never the profile's absolute path, raw OS error or contents of the launch record.
+fn program_review(id: &str) -> String {
+    format!("Could not verify that the previous worker stopped. Inspect {FOLDER}/{id}.program in Consilium's data folder. \
+        Confirm the worker and its child processes have exited before retrying. If the record is incomplete or has no PID, see docs/WORKERS.md.")
+}
+
+fn remove_idle(data: &Path, id: &str) -> Result<(), String> {
+    let path = path_of(data, id)?;
+    let lease = program::Lease::take(&path)?.ok_or("Stop the job first.")?;
+    lease.recover().map_err(|_| program_review(id))?;
+    std::fs::remove_file(&path).map_err(|_| "There is no such job.")?;
+    let _ = std::fs::remove_file(path.with_extension("worker-lock"));
+    Ok(())
+}
+
 fn save(data: &Path, job: &Job) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(job).map_err(|e| e.to_string())?;
     crate::store::write_atomic(&path_of(data, &job.id)?, &bytes).map_err(|e| format!("The job could not be saved: {e}"))
@@ -245,7 +272,9 @@ fn start(engine: &Arc<Engine>, wanted: Wanted) -> Result<Job, String> {
     std::fs::create_dir_all(engine.data.join(FOLDER)).map_err(|e| format!("The job could not be saved: {e}"))?;
     save(&engine.data, &job)?;
     for old in all(&engine.data).0.into_iter().filter(Job::finished).skip(KEPT) {
-        let _ = std::fs::remove_file(path_of(&engine.data, &old.id)?);
+        if !has_program(&engine.data, &old.id) {
+            let _ = remove_idle(&engine.data, &old.id);
+        }
     }
     engine.ui.signal("workers/changed", &json!({ "id": job.id }));
     Ok(job)
@@ -437,9 +466,13 @@ fn end_step(engine: &Arc<Engine>, id: &str, at: usize, reply: Result<String, Str
 }
 
 /// Does a job's steps until it is done, waits, or needs the person.
-async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Duration, run: Runner) {
+async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Duration, run: Runner, lease: Arc<program::Lease>) {
     loop {
-        if state.leaving.load(Ordering::SeqCst) { state.gone.store(true, Ordering::SeqCst); return; }
+        if state.leaving.load(Ordering::SeqCst) {
+            drop(lease);
+            state.gone.store(true, Ordering::SeqCst);
+            return;
+        }
         let (host, job_id) = (engine.clone(), id.clone());
         let next = tokio::task::spawn_blocking(move || begin_step(&host, &job_id)).await;
         let (at, job) = match next {
@@ -473,7 +506,7 @@ async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Durat
         });
         // Known as a run of this computer, the program gets the sandbox the person chose for the AIs,
         // and the freeze controls end it with everything else.
-        let mut asking = Box::pin(crate::live_runs::beside(&engine.data, &job.conversation, agent.id, &this, work));
+        let mut asking = Box::pin(crate::live_runs::beside(&engine.data, &job.conversation, agent.id, &this, lease.during(work)));
         let limit = job.stall_minutes * 60_000;
         let mut stalled = false;
         let (reply, session) = loop {
@@ -499,7 +532,13 @@ async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Durat
         let now = crate::store::now_ms();
         let first_ms = Some(first.load(Ordering::SeqCst)).filter(|at| *at > 0).map(|at| at.saturating_sub(started));
         let (host, job_id) = (engine.clone(), id.clone());
+        let receipt = lease.clone();
         let ended = tokio::task::spawn_blocking(move || {
+            // Retire a confirmed exit. An unverified process must not overlap the next step.
+            if receipt.recover().is_err() {
+                hold_for_program(&host, &job_id)?;
+                return Ok(false);
+            }
             // Stopped or switched off in the middle: say so instead of calling it a failure.
             if let Some(why) = held_back(&host, &job) {
                 let _ = change(&host, &job_id, |job| {
@@ -516,6 +555,7 @@ async fn drive(engine: Arc<Engine>, id: String, state: Arc<Running>, look: Durat
             Err(_) => break,
         }
     }
+    drop(lease);
     let _ = tokio::task::spawn_blocking(move || {
         tell(&engine, &id);
         if let Ok(path) = path_of(&engine.data, &id) { running().remove(&path); }
@@ -559,14 +599,55 @@ pub fn step(engine: &Arc<Engine>, first: bool) {
     step_with(engine, first, Duration::from_secs(2), ask_ai);
 }
 
+/// Also runs at startup with Workers switched off. A paused or deleted job may have
+/// been interrupted while its provider was still shutting down.
+pub(crate) fn recover_programs(data: &Path) {
+    for entry in std::fs::read_dir(data.join(FOLDER)).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("program") { continue; }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else { continue };
+        if uuid::Uuid::parse_str(id).is_err() { continue; }
+        if let Ok(Some(lease)) = program::Lease::take(&path) {
+            if lease.recover().is_err() {
+                eprintln!("[consilium] {}", program_review(id));
+            }
+        }
+    }
+}
+
+fn hold_for_program(engine: &Engine, id: &str) -> Result<(), String> {
+    change(engine, id, |job| {
+        if matches!(job.status, Status::Running | Status::Queued) {
+            if let Some(last) = job.next().and_then(|at| job.steps[at].tries.last_mut()).filter(|last| last.end == End::Working) {
+                last.end = End::CutOff;
+            }
+            job.status = Status::NeedsYou;
+            job.note = program_review(id);
+        }
+        Ok(())
+    })
+}
+
 fn step_with(engine: &Arc<Engine>, _first: bool, look: Duration, run: Runner) {
     let now = crate::store::now_ms();
     for job in all(&engine.data).0.into_iter().rev() {
         let Ok(path) = path_of(&engine.data, &job.id) else { continue };
         if running().contains_key(&path) { continue; }
+        if !matches!(job.status, Status::Running | Status::Queued) { continue; }
+        if job.status == Status::Queued && job.not_before > now { continue; }
+        let lease = match program::Lease::take(&path) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => continue, // another live session owns the job
+            Err(why) => { eprintln!("[consilium] a worker could not start: {why}"); continue; }
+        };
+        if lease.recover().is_err() {
+            let _ = hold_for_program(engine, &job.id);
+            continue;
+        }
         if job.status == Status::Running {
             // It says that it runs, and nothing here runs it.
             let paused = change(engine, &job.id, |job| {
+                if job.status != Status::Running { return Err("changed meanwhile".into()); }
                 if let Some(last) = job.next().and_then(|at| job.steps[at].tries.last_mut()).filter(|last| last.end == End::Working) { last.end = End::CutOff; }
                 job.note = "Consilium was closed while it worked.".into();
                 job.status = if job.after_restart { Status::Queued } else { Status::Paused };
@@ -577,19 +658,19 @@ fn step_with(engine: &Arc<Engine>, _first: bool, look: Duration, run: Runner) {
             }
             continue;
         }
-        if job.status != Status::Queued || job.not_before > now { continue; }
         let mut now_running = running();
         // Two jobs that write in one folder would undo each other's work.
-        let same_folder = || all(&engine.data).0.iter().any(|other| other.id != job.id && other.status == Status::Running
+        let same_folder = || all(&engine.data).0.iter().any(|other| other.id != job.id
             && (other.folder.starts_with(&job.folder) || job.folder.starts_with(&other.folder))
-            && (other.access == Access::Edit || job.access == Access::Edit));
+            && (other.access == Access::Edit || job.access == Access::Edit)
+            && (other.status == Status::Running || has_program(&engine.data, &other.id)));
         if now_running.keys().filter(|path| path.starts_with(&engine.data)).count() >= AT_ONCE || same_folder() { continue; }
         let state = Arc::new(Running { beat: AtomicU64::new(now), ..Running::default() });
         now_running.insert(path.clone(), state.clone());
         drop(now_running);
         let begun = change(engine, &job.id, |job| if job.status == Status::Queued { job.status = Status::Running; Ok(()) } else { Err("changed meanwhile".into()) });
         if begun.is_err() { running().remove(&path); continue; }
-        engine.background(drive(engine.clone(), job.id, state, look, run));
+        engine.background(drive(engine.clone(), job.id, state, look, run, lease));
     }
 }
 
@@ -608,7 +689,7 @@ fn act(engine: &Arc<Engine>, id: &str, what: Act, answer: &str) -> Result<(), St
     if what == Act::Delete {
         if running().contains_key(&path) { return Err("Stop the job first.".into()); }
         let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        std::fs::remove_file(&path).map_err(|_| "There is no such job.")?;
+        remove_idle(&engine.data, id)?;
         engine.ui.signal("workers/changed", &json!({ "id": id }));
         return Ok(());
     }

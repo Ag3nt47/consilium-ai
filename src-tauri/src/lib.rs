@@ -3979,8 +3979,11 @@ pub fn run() {
             {
                 let (engine, data) = (engine.clone(), data.clone());
                 std::thread::spawn(move || {
+                    workers::recover_programs(&data);
                     reaper::reap_orphans(&data);
                     engine.resume_interrupted(None);
+                    // Browser recovery can wait for a reply. It must not delay chat resumption.
+                    web_agent::recover_profiles(&data);
                 });
             }
             // Keeps the window in step with the terminal command.

@@ -33,6 +33,41 @@ Each job is one file in `workers/`. A step is written down before it runs and af
 
 A sign of life is what the AI's program itself reports: a tool, a phase, a passage of text.
 
+### Checking a worker after a crash
+
+Each job holds an operating system lock while it runs. Consilium saves a separate launch record
+for a worker's program. At startup and before another attempt, it checks the original app instance,
+the creation time of the program and a unique launch marker. It can stop the verified program only
+after the previous owner is gone. A reused process number alone cannot authorize a stop.
+
+Windows starts the launcher suspended and places it in a private job before it can run. Closing
+the job ends its children too. On Unix, a process still in the worker's group after a short wait
+blocks a retry. macOS can deny permission to stop an abandoned program. If the app cannot confirm
+the prior run has ended, the job stays on hold for review. Finished steps stay saved.
+
+### When the launch record is incomplete
+
+A crash can interrupt the write of `workers/<job-id>.program` before the worker's process ID
+(PID) is saved. The **Needs you** message identifies that file. **Go on** repeats the safety
+check. **Stop for good** ends the job but cannot clear an uncertain record. Until it is resolved,
+other jobs that could make conflicting edits to the same folder also wait.
+
+1. On the computer running the job, open **Local AIs → Show the work log → Open the log's folder**.
+   Go up one level from `logs` to Consilium's data folder. In `workers`, match the exact ID in
+   the message to the job's `.json` and `.program` files. Keep these records private.
+2. Pause other jobs using the folder. Quit Consilium and any terminal sessions using that profile.
+   Verify that the worker, its launcher and any programs it started have exited. A PID alone
+   can belong to a different program. Never stop a process based only on that number.
+3. If the record is unreadable or has no PID, save your work and restart the computer with
+   Consilium closed. Keep the app and its workers from starting again while you verify that
+   no session is using the project or the profile. If you cannot confirm this, leave the files
+   untouched and get help from the computer's administrator.
+4. Only after confirming the previous run has ended, move the single incomplete `.program` file
+   into a private backup folder outside `workers`. Leave the job's `.json`, its `.worker-lock`
+   and every other record in place. If the file changed during your checks, stop and verify it again.
+5. Reopen Consilium and review the interrupted step and project changes before selecting **Go on**
+   in **Control Room → Workers**. A job stopped for good can instead be removed from the list.
+
 ## Cold and warm
 
 Claude Code (`--resume`) and Codex (`exec resume`) can go on with the session of the step before.

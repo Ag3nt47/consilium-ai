@@ -1,3 +1,23 @@
+const taskStates = new Map([
+  ["✅", "Verified"], ["🔨", "In progress"], ["🟡", "Partly verified"],
+  ["⏭", "Next"], ["🕓", "Later"], ["⛔", "Excluded"],
+]);
+
+// Follow-ups sit outside the numbered blueprints. Show them without changing any
+// document's denominator or interpreting the notes column as markup.
+export function parseUpgradeFollowUps(ledger) {
+  const tasks = [];
+  let collecting = false;
+  for (const line of ledger.split(/\r?\n/)) {
+    if (line.startsWith("## ")) collecting = /^## Next steps found while building(?: |$)/.test(line);
+    if (!collecting || !line.startsWith("|")) continue;
+    const [, title, symbol] = line.split("|", 3).map((cell) => cell.trim());
+    const status = taskStates.get(symbol);
+    if (title && status) tasks.push({ title, status });
+  }
+  return tasks;
+}
+
 export function parseUpgradeProgress(ledger) {
   const documents = new Map();
   let document;
@@ -18,7 +38,7 @@ export function parseUpgradeProgress(ledger) {
       document.excluded++;
       continue;
     }
-    if (!["✅", "🔨", "🟡", "⏭", "🕓"].includes(status)) {
+    if (!taskStates.has(status)) {
       throw new Error(`Unknown status for "${item}" in "${document.title}"`);
     }
     document.total++;
