@@ -2235,8 +2235,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_chat_prompt_matches_attachment_access() {
-        let members = vec!["claude".to_string()];
+    fn chat_prompt_matches_claude_and_gemini_attachment_access() {
+        let members = vec!["claude".to_string(), "gemini".to_string()];
         let mut ctx = Context {
             members: &members,
             workspace: None,
@@ -2245,17 +2245,19 @@ mod tests {
             project_notes: None,
             read_attachments: false,
         };
-        let without_read = system("claude", &ctx);
-        assert!(without_read.contains("You have no tools of your own here"));
-        assert!(!without_read.contains("Use your file-reading tool only"));
+        for agent in &members {
+            let without_read = system(agent, &ctx);
+            assert!(without_read.contains("You have no tools of your own here"));
+            assert!(!without_read.contains("Use your file-reading tool only"));
+        }
 
         ctx.read_attachments = true;
-        let with_read = system("claude", &ctx);
-        assert!(with_read.contains("Use your file-reading tool only for exact paths named in attachment markers"));
-        assert!(with_read.contains("ask the human to attach any additional files you need"));
-        assert!(!with_read.contains("You have no tools of your own here"));
-        let gemini = system("gemini", &ctx);
-        assert!(gemini.contains("Use your file-reading tool only for exact paths") && !gemini.contains("You have no tools of your own here"));
+        for agent in &members {
+            let with_read = system(agent, &ctx);
+            assert!(with_read.contains("Use your file-reading tool only for exact paths named in attachment markers"));
+            assert!(with_read.contains("ask the human to attach any additional files you need"));
+            assert!(!with_read.contains("You have no tools of your own here"));
+        }
     }
 
     #[test]

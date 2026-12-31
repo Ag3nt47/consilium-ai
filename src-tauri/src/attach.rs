@@ -430,8 +430,8 @@ fn size(bytes: u64) -> String {
 }
 
 /// How a message's attachments read in every AI's transcript. Codex also gets pictures on its command
-/// line; Claude Code and Antigravity open pictures and PDFs with their file-reading tool, in the
-/// attachments folder each turn lets them read.
+/// line. Claude Code, Antigravity and Gemini CLI use their file-reading tools to open pictures and
+/// PDFs from the conversation's attachments folder.
 pub fn for_transcript(attachments: &[Attachment]) -> String {
     let mut out = String::new();
     for a in attachments {
@@ -536,7 +536,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_chat_attachment_directory_requires_a_file_read() {
+    fn chat_attachment_directory_requires_a_file_read() {
         let dir = temp();
         let text = save(&dir, "notes.md", b"# Notes").unwrap();
         let pdf = save(&dir, "paper.pdf", b"%PDF-1.7").unwrap();

@@ -4099,7 +4099,8 @@ impl council::Host for RealHost {
         let mut files = crate::attach::files_for(&events, &conversation_files);
         files.automatic_workspace = temporary;
         let read_attachments = if access == Access::Chat
-            && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode | agents::Kind::Antigravity)
+            && matches!(agents::effective_kind(agent),
+                agents::Kind::ClaudeCode | agents::Kind::Antigravity | agents::Kind::GeminiCli)
         {
             files.omit_dir_for_inline_text(events.iter().flat_map(|event| &event.attachments));
             files.dir.is_some()

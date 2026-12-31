@@ -148,6 +148,7 @@ try {
   assert.deepEqual(await assignments(), expected);
   await page.locator(".red-team-toggle").click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await button("Tools and terminal", page.getByRole("navigation", { name: "Settings sections" })).click();
   const apps = page.locator(".app-harness");
   await apps.locator(":scope > summary").click();
   const godot = pilot("Godot", apps);
