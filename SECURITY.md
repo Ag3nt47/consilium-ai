@@ -18,7 +18,7 @@ Only the latest release receives security fixes.
 - **Bounded automation.** AI-to-AI discussion is capped at 8 rounds and stops when every AI passes or one asks the human something. A turn cut short by a quit or crash is resumed at most twice.
 - **Strict content policy** in the app window: scripts only from the app itself; network access only to the GitHub releases API.
 - **Setup commands are fixed strings** in the Rust code, shown in a terminal and run only after the person presses Enter.
-- **Updates are never installed automatically.** The app only reports that a release exists.
+- **Desktop updates.** GitHub release checks begin after you select a verified repository in Settings → Updates. Consilium checks the downloaded installer against the SHA-256 digest published by GitHub. Automatic installation and restart are on by default and wait for running commands to finish. You can turn this off and use **Update Now** instead. A linked computer can still request installation of a staged update.
 
 ## Repository protections
 
