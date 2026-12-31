@@ -301,7 +301,7 @@ fn native_status_model(provider: &Provider, key: &str) -> Option<&'static str> {
     if !provider.local || !provider.family.is_empty() || !key.is_empty() {
         return None;
     }
-    crate::localpower::local_ollama_model(provider.base_url, *provider.prefer.first()?)
+    crate::localpower::local_ollama_model(provider.base_url, provider.prefer.first()?)
 }
 
 /// The Council refresh and Run harness both check here. Give a named Ollama
