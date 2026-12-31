@@ -187,6 +187,7 @@
       "src-tauri/src/full_screen.rs": 9,
       "src-tauri/src/windows_powershell.rs": 7,
       "src-tauri/src/windows_update.rs": 15,
+      "src-tauri/src/worker_program.rs": 5,
       "src-tauri/src/worktree.rs": 5
     },
     "osFiles": {
@@ -273,6 +274,7 @@
       "src-tauri/src/full_screen.rs": "Windows full screen with edge reveal; macOS has the same behaviour built in and Linux desktops provide their own (#5039).",
       "src-tauri/src/windows_powershell.rs": "Resolves protected Windows system executables and launches native administrator consent for fixed scripts.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
+      "src-tauri/src/worker_program.rs": "Windows holds a private job object for worker subprocesses. Unix checks whether the worker process group has exited before allowing a retry.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
     }
   }

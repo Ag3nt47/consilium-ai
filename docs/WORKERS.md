@@ -33,6 +33,17 @@ Each job is one file in `workers/`. A step is written down before it runs and af
 
 A sign of life is what the AI's program itself reports: a tool, a phase, a passage of text.
 
+### Checking a worker after a crash
+
+Each job holds an operating system lock while it runs. Consilium saves a separate launch record
+for a worker's program. At startup and before another attempt, it checks the original app instance,
+the creation time of the program and a unique launch marker. It can stop the verified program only
+after the previous owner is gone. A reused process number alone cannot authorize a stop.
+
+Windows also places the worker in a private job that closes with Consilium. On Unix, a process
+still in the worker's group blocks a retry. If the app cannot confirm the prior run has ended,
+the job stays on hold for review. Finished steps stay saved.
+
 ## Cold and warm
 
 Claude Code (`--resume`) and Codex (`exec resume`) can go on with the session of the step before.

@@ -188,6 +188,40 @@ async fn a_restart_keeps_what_is_done_and_asks_before_it_goes_on() {
 }
 
 #[tokio::test]
+async fn recovery_waits_for_a_live_session_and_blocks_an_unverified_retry() {
+    let set = set_up(COUNCIL);
+    let engine = &set.bench.engine;
+    let mut wanted = set.job(&["look"]);
+    wanted.after_restart = true;
+    let id = start(engine, wanted).unwrap().id;
+    change(engine, &id, |job| { job.status = Status::Running; Ok(()) }).unwrap();
+    assert!(matches!(begin_step(engine, &id).unwrap(), Next::Run { .. }));
+    let path = path_of(&engine.data, &id).unwrap();
+    let lease = program::Lease::take(&path).unwrap().unwrap();
+    let receipt = path.with_extension("program");
+    std::fs::write(&receipt, b"{").unwrap();
+    step_with(engine, true, LOOK, made_up);
+    assert_eq!(load(&engine.data, &id).unwrap().status, Status::Running);
+    drop(lease);
+    step_with(engine, true, LOOK, made_up);
+    let job = load(&engine.data, &id).unwrap();
+    assert_eq!(job.status, Status::NeedsYou);
+    assert_eq!(job.steps[0].tries[0].end, End::CutOff);
+    assert!(job.note.contains("previous worker"));
+    assert!(act(engine, &id, Act::Delete, "").is_err());
+    let second = start(engine, set.job(&["edit the same folder"])).unwrap().id;
+    act(engine, &id, Act::GoOn, "").unwrap();
+    set.go();
+    assert_eq!(set.rest(&id).await.status, Status::NeedsYou);
+    assert_eq!(set.rest(&second).await.status, Status::Queued);
+    assert!(set.asked().is_empty());
+    assert_eq!(std::fs::read(&receipt).unwrap(), b"{");
+    std::fs::remove_file(receipt).unwrap();
+    set.go();
+    assert_eq!(set.rest(&second).await.status, Status::Done);
+}
+
+#[tokio::test]
 async fn an_app_that_crashes_every_time_does_not_try_for_ever() {
     let set = set_up(COUNCIL);
     let mut wanted = set.job(&["look at it"]);

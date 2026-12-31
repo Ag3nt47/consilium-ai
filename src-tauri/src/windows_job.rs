@@ -13,6 +13,17 @@ use windows_sys::Win32::System::JobObjects::{
 pub(crate) struct Job(usize);
 impl Job {
     pub(crate) fn assign(child: &Child) -> io::Result<Self> {
+        Self::assign_handle(child.as_raw_handle())
+    }
+
+    pub(crate) fn assign_worker(child: &tokio::process::Child) -> io::Result<Self> {
+        let handle = child
+            .raw_handle()
+            .ok_or_else(|| io::Error::other("worker already exited"))?;
+        Self::assign_handle(handle)
+    }
+
+    fn assign_handle(child: HANDLE) -> io::Result<Self> {
         // SAFETY: the unnamed job is private and uses the SDK type layouts.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
@@ -34,7 +45,7 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: both handles remain owned for this call.
-        if unsafe { AssignProcessToJobObject(raw, child.as_raw_handle() as HANDLE) } == 0 {
+        if unsafe { AssignProcessToJobObject(raw, child) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(job)
