@@ -3,6 +3,7 @@
 //! to over a loopback connection with the browser's own control protocol, and everything it asks
 //! the network for is checked here first: a place the person did not approve is never reached.
 
+use super::page::Page;
 use super::plan::{place_of, reachable};
 use super::socket::{self, Message};
 use crate::one_shot;
@@ -293,40 +294,24 @@ impl Browser {
         Ok(Arc::new(Browser { line, page, target, places: places.to_vec(), heard, stop, version }))
     }
 
-    pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.within(Some(&self.page), method, params).await
-    }
-
     async fn within(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
         tokio::select! {
             _ = self.stop.cancelled() => Err("The browser was closed.".into()),
             result = self.line.call(session, method, params) => result,
         }
     }
+}
 
-    pub fn is_open(&self) -> bool { !self.stop.is_cancelled() }
-
-    /// The page's address and title, as the browser itself has them.
-    pub async fn whereabouts(&self) -> Result<(String, String), String> {
+impl Page for Browser {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.within(Some(&self.page), method, params).await
+    }
+    fn is_open(&self) -> bool { !self.stop.is_cancelled() }
+    fn quiet(&self) -> bool { self.heard.lock().unwrap_or_else(|e| e.into_inner()).quiet_for(Duration::from_millis(350)) }
+    async fn whereabouts(&self) -> Result<(String, String), String> {
         let info = self.within(None, "Target.getTargetInfo", json!({ "targetId": self.target })).await?;
         let text = |name: &str| info["targetInfo"][name].as_str().unwrap_or_default().to_owned();
         Ok((text("url"), text("title")))
-    }
-
-    /// Runs one of this module's own functions beside the page, in a world its scripts cannot
-    /// reach, and gives back what it returns.
-    pub async fn ask(&self, function: &str, args: Value) -> Result<Value, String> {
-        let tree = self.call("Page.getFrameTree", json!({})).await?;
-        let frame = tree["frameTree"]["frame"]["id"].as_str().ok_or("The page has gone.")?;
-        let world = self.call("Page.createIsolatedWorld", json!({ "frameId": frame, "worldName": "consilium" })).await?;
-        let result = self.call("Runtime.callFunctionOn", json!({
-            "functionDeclaration": include_str!("page.js"), "executionContextId": world["executionContextId"],
-            "arguments": [{ "value": function }, { "value": args }], "returnByValue": true, "awaitPromise": true,
-        })).await?;
-        if let Some(why) = result["exceptionDetails"]["exception"]["description"].as_str().or(result["exceptionDetails"]["text"].as_str()) {
-            return Err(format!("The page could not be read: {}", why.lines().next().unwrap_or_default()));
-        }
-        Ok(result["result"]["value"].clone())
     }
 }
 

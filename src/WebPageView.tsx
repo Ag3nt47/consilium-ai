@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, IN_APP, onWebPane } from "./api";
+import { stopBrowser } from "./features/web-agent/api";
 import { webPaneNotice, webPanePlace } from "./web-pane-place.mjs";
 
 /** How often a pane checks that its page is still in the right place and nothing is in front of it. */
@@ -32,6 +33,8 @@ export default function WebPageView({ url, fallback, onAddress, onFramed }: {
   const [state, setState] = useState<"native" | "iframe">(IN_APP ? "native" : "iframe");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  /** What an AI is doing in this page, after the person approved it (web_agent/pane.rs). */
+  const [agent, setAgent] = useState("");
 
   useEffect(() => onFramed(state === "iframe"), [state, onFramed]);
 
@@ -76,7 +79,8 @@ export default function WebPageView({ url, fallback, onAddress, onFramed }: {
     let stop: (() => void) | undefined;
     void onWebPane((event) => {
       if (!live || event.pane !== url) return;
-      if (event.kind === "loading" || event.kind === "loaded") {
+      if (event.kind === "agent") setAgent(event.url);
+      else if (event.kind === "loading" || event.kind === "loaded") {
         if (event.url.startsWith("https://")) onAddress(event.url);
         if (event.kind === "loading") setNotice(null);
       } else {
@@ -92,6 +96,12 @@ export default function WebPageView({ url, fallback, onAddress, onFramed }: {
       <div ref={host} className="project-workspace-web-view" role={error ? "alert" : undefined}>
         {error ?? "The page is hidden while something is in front of it or this pane is partly out of view."}
       </div>
+      {agent && (
+        <small className="project-workspace-address-note" role="status">
+          An AI is using this page. {agent}{" "}
+          <button type="button" className="link" onClick={() => void stopBrowser({ key: `pane:${url}` }).catch(() => undefined)}>Stop</button>
+        </small>
+      )}
       {notice && <small className="project-workspace-address-note" role="status">{notice}</small>}
     </>
   );

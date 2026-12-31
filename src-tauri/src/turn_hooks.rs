@@ -73,6 +73,7 @@ pub const HOOKS: &[Hook] = &[
     Hook { switch: Some(crate::vault::release::SWITCH), run: crate::vault::release::after_answer },
     // lane: ui-browser-spatial
     Hook { switch: Some(crate::web_agent::SWITCH), run: crate::web_agent::after_answer },
+    Hook { switch: Some(crate::web_agent::pane::SWITCH), run: crate::web_agent::pane::after_answer },
     // lane: security-compliance
     Hook { switch: Some(crate::repair_loop::SWITCH), run: crate::repair_loop::after_answer },
     // lane: self-improvement

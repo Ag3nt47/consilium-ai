@@ -109,7 +109,7 @@ fn private_ip(ip: IpAddr) -> bool {
 }
 
 /// A public `https` address: the only kind a pane may show.
-fn public_page(url: &Url) -> bool {
+pub(crate) fn public_page(url: &Url) -> bool {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
@@ -201,6 +201,73 @@ fn view(app: &AppHandle, pane: &str) -> Option<Webview> {
 pub(crate) fn tell(app: &AppHandle, pane: &str, kind: &'static str, url: &str) {
     let url = url.chars().take(2000).collect();
     let _ = app.emit_to(MAIN, NOTICE, Notice { pane: pane.into(), kind, url });
+}
+
+/// Whether the AIs can be let into a pane here (`web_agent::pane`). It needs the control protocol
+/// that WebView2 offers for its own pages.
+pub(crate) const DRIVEN: bool = cfg!(windows);
+
+/// The panes that are open: the address each was opened with, and its page.
+pub(crate) fn open_pages() -> Vec<(String, Webview)> {
+    let Some(app) = crate::process_actions::app() else { return Vec::new() };
+    let labels: Vec<(String, String)> = PANES.lock().unwrap().iter().flatten().map(|(pane, label)| (pane.clone(), label.clone())).collect();
+    labels.into_iter().filter_map(|(pane, label)| Some((pane, app.get_webview(&label)?))).collect()
+}
+
+/// Says beside a pane what an AI is doing in it. Nothing ends it.
+pub(crate) fn tell_agent(pane: &str, words: &str) {
+    if let Some(app) = crate::process_actions::app() { tell(app, pane, "agent", words); }
+}
+
+/// One command of the browser's control protocol for this page alone. It is refused while the page
+/// is out of view, so that nothing is done where the person cannot see it.
+#[cfg(windows)]
+pub(crate) async fn dev_tools(view: &Webview, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_core::{BOOL, HSTRING};
+
+    let (send, answer) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let send = std::sync::Arc::new(Mutex::new(Some(send)));
+    let (name, body) = (HSTRING::from(method), HSTRING::from(params.to_string()));
+    view.with_webview(move |platform| {
+        let reply = |send: &Mutex<Option<tokio::sync::oneshot::Sender<_>>>, result| {
+            if let Some(send) = send.lock().unwrap().take() { let _ = send.send(result); }
+        };
+        let done = send.clone();
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+            reply(&done, result.map(|()| json.clone()).map_err(|error| {
+                let said = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|json| Some(json["message"].as_str()?.to_owned()));
+                said.unwrap_or_else(|| error.message())
+            }));
+            Ok(())
+        }));
+        let controller = platform.controller();
+        let mut visible = BOOL(0);
+        // SAFETY: with_webview runs on the live controller's owning thread.
+        let asked = unsafe {
+            controller.IsVisible(&mut visible).and_then(|()| controller.CoreWebView2()).and_then(|page| {
+                if visible.as_bool() { page.CallDevToolsProtocolMethod(&name, &body, &handler).map(|()| true) } else { Ok(false) }
+            })
+        };
+        match asked {
+            Ok(true) => {}
+            Ok(false) => reply(&send, Err("The page is out of view, or something is in front of it.".into())),
+            Err(error) => reply(&send, Err(error.message())),
+        }
+    }).map_err(|_| "The page has been closed.".to_string())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(20), answer).await {
+        Ok(Ok(result)) => {
+            let text = result.map_err(|why| format!("The page could not do that ({method}): {why}"))?;
+            serde_json::from_str(&text).map_err(|_| format!("The page's answer could not be read ({method})."))
+        }
+        Ok(Err(_)) => Err("The page has been closed.".into()),
+        Err(_) => Err(format!("The page did not answer in 20 seconds ({method}). It may be waiting for you to answer a question.")),
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) async fn dev_tools(_: &Webview, _: &str, _: serde_json::Value) -> Result<serde_json::Value, String> {
+    Err("AIs can act in an open web page only on Windows so far.".into())
 }
 
 /// Every one of these comes from the app's own page.

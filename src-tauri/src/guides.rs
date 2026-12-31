@@ -210,6 +210,16 @@ pub const EXTRA: &[ExtraGuide] = &[
         offered: |_| true,
         text: crate::web_agent::guide,
     },
+    ExtraGuide {
+        switch: Some(crate::web_agent::pane::SWITCH),
+        name: "webpane",
+        offers: "read and use a web page the human has open in the workspace, with their sign-ins",
+        words: &["webpage", "website", "inbox", "logged"],
+        phrases: &["web page", "web pane", "web site", "signed in", "this page", "open page"],
+        marks: &["```browse-pane", "Run in your open web page", "WORKSPACE: open https://"],
+        offered: |_| crate::web_panes::DRIVEN,
+        text: crate::web_agent::pane::guide,
+    },
     // lane: security-compliance
     // lane: self-improvement
     #[cfg(test)]

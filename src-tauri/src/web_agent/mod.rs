@@ -10,6 +10,8 @@
 //! its steps, in a new browser each time, and its pictures are compared with the ones kept.
 
 mod browser;
+mod page;
+pub mod pane;
 mod picture;
 mod plan;
 mod run;
@@ -18,6 +20,7 @@ mod socket;
 use crate::engine::Engine;
 use crate::feature_approval::Approved;
 use browser::Browser;
+use page::Page;
 use plan::Plan;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -176,7 +179,7 @@ async fn carry_out(engine: &Arc<Engine>, key: &str, plan: &Plan, stay: bool) -> 
             starting(|all| if all.iter().any(|(name, _)| name == key) { Err("A browser is already being started here. Wait for it, or stop it.") } else { all.push((key.to_owned(), stop.clone())); Ok(()) })?;
             let started = tokio::select! {
                 started = Browser::start(&installed, &engine.data, &plan.places, load(&engine.data).show, stop.clone()) => started,
-                _ = switched_off(engine) => { stop.cancel(); Err("The browser was switched off.".into()) }
+                _ = switched_off(engine, SWITCH) => { stop.cancel(); Err("The browser was switched off.".into()) }
             };
             starting(|all| all.retain(|(name, _)| name != key));
             // Somebody who pressed Stop while it was being started is not told that it broke.
@@ -210,9 +213,9 @@ async fn carry_out(engine: &Arc<Engine>, key: &str, plan: &Plan, stay: bool) -> 
     result
 }
 
-async fn switched_off(engine: &Engine) {
+async fn switched_off(engine: &Engine, switch: &str) {
     let mut switches = crate::features::changes();
-    while crate::features::is_on(&engine.data, SWITCH) { if switches.changed().await.is_err() { return std::future::pending().await } }
+    while crate::features::is_on(&engine.data, switch) { if switches.changed().await.is_err() { return std::future::pending().await } }
 }
 
 /// Closes a browser that nobody goes on with, or whose feature was switched off.

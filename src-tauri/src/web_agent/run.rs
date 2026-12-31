@@ -1,6 +1,7 @@
 //! Carries out a plan in the open page, one step after another, and says what came of each.
 
 use super::browser::{bare, Browser, Request};
+use super::page::Page;
 use super::plan::{self, Plan, Step};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -45,6 +46,9 @@ pub struct Report {
     pub blocked: Vec<(String, u32)>,
     pub aside: Vec<String>,
     pub browser: String,
+    /// It was the person's own page and not the separate browser.
+    #[serde(skip)]
+    pub signed_in: bool,
     #[serde(skip)]
     pub shots: Vec<Shot>,
 }
@@ -53,32 +57,31 @@ fn text(value: &Value, name: &str) -> Option<String> { value[name].as_str().map(
 
 /// Waits until the page has loaded and has asked for nothing for a moment. A page that never
 /// falls silent is used as it is.
-async fn settle(browser: &Browser) {
+async fn settle(page: &impl Page) {
     let start = Instant::now();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    while start.elapsed() < Duration::from_secs(10) && browser.is_open() {
-        let quiet = browser.heard.lock().unwrap_or_else(|e| e.into_inner()).quiet_for(Duration::from_millis(350));
-        if quiet && browser.ask("ready", Value::Null).await.is_ok_and(|ready| ready == true) { return }
+    while start.elapsed() < Duration::from_secs(10) && page.is_open() {
+        if page.quiet() && page.ask("ready", Value::Null).await.is_ok_and(|ready| ready == true) { return }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 }
 
-async fn until(browser: &Browser, wanted: &str, there: bool, patience: Duration) -> Result<bool, String> {
+async fn until(page: &impl Page, wanted: &str, there: bool, patience: Duration) -> Result<bool, String> {
     let start = Instant::now();
     loop {
         // While a page is being replaced there is nothing to ask for a moment.
-        let has = browser.ask("has", json!({ "text": wanted })).await;
+        let has = page.ask("has", json!({ "text": wanted })).await;
         if has.as_ref().is_ok_and(|has| *has == there) { return Ok(true) }
         if start.elapsed() > patience { return has.map(|_| false) }
-        if !browser.is_open() { return Err("The browser was closed.".into()) }
+        if !page.is_open() { return Err("The browser was closed.".into()) }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 }
 
-async fn locate(browser: &Browser, args: Value) -> Result<Value, String> {
+async fn locate(page: &impl Page, args: Value) -> Result<Value, String> {
     let (start, target) = (Instant::now(), args["target"].as_str().unwrap_or_default().to_owned());
     loop {
-        let found = browser.ask("locate", args.clone()).await;
+        let found = page.ask("locate", args.clone()).await;
         let problem = match &found {
             Ok(found) => match (text(found, "error"), text(found, "waiting"), found["missing"] == true) {
                 (Some(error), _, _) => return Err(error),
@@ -88,16 +91,16 @@ async fn locate(browser: &Browser, args: Value) -> Result<Value, String> {
             },
             Err(why) => why.clone(),
         };
-        if start.elapsed() > PATIENCE || !browser.is_open() { return Err(problem) }
+        if start.elapsed() > PATIENCE || !page.is_open() { return Err(problem) }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 }
 
-async fn press_at(browser: &Browser, at: &Value) -> Result<(), String> {
+async fn press_at(page: &impl Page, at: &Value) -> Result<(), String> {
     let point = |kind: &str, count: u32| json!({ "type": kind, "x": at["x"], "y": at["y"], "button": if count > 0 { "left" } else { "none" }, "clickCount": count });
-    browser.call("Input.dispatchMouseEvent", point("mouseMoved", 0)).await?;
-    browser.call("Input.dispatchMouseEvent", point("mousePressed", 1)).await?;
-    browser.call("Input.dispatchMouseEvent", point("mouseReleased", 1)).await.map(|_| ())
+    page.call("Input.dispatchMouseEvent", point("mouseMoved", 0)).await?;
+    page.call("Input.dispatchMouseEvent", point("mousePressed", 1)).await?;
+    page.call("Input.dispatchMouseEvent", point("mouseReleased", 1)).await.map(|_| ())
 }
 
 /// The numbers a browser gives a key, and the text it types.
@@ -109,17 +112,17 @@ fn key(name: &str) -> (&'static str, u32, &'static str) {
     }
 }
 
-async fn press_key(browser: &Browser, name: &str) -> Result<(), String> {
+async fn press_key(page: &impl Page, name: &str) -> Result<(), String> {
     let (code, number, typed) = key(name);
     let named = if code == "Space" { " " } else { code };
     let event = |kind: &str, typed: &str| json!({ "type": kind, "key": named, "code": code, "windowsVirtualKeyCode": number, "nativeVirtualKeyCode": number, "text": typed });
-    browser.call("Input.dispatchKeyEvent", event(if typed.is_empty() { "rawKeyDown" } else { "keyDown" }, typed)).await?;
-    browser.call("Input.dispatchKeyEvent", event("keyUp", "")).await.map(|_| ())
+    page.call("Input.dispatchKeyEvent", event(if typed.is_empty() { "rawKeyDown" } else { "keyDown" }, typed)).await?;
+    page.call("Input.dispatchKeyEvent", event("keyUp", "")).await.map(|_| ())
 }
 
-async fn picture(browser: &Browser) -> Result<Vec<u8>, String> {
+async fn picture(page: &impl Page) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
-    let shot = browser.call("Page.captureScreenshot", json!({ "format": "png" })).await?;
+    let shot = page.call("Page.captureScreenshot", json!({ "format": "png" })).await?;
     base64::engine::general_purpose::STANDARD.decode(shot["data"].as_str().unwrap_or_default()).map_err(|_| "The picture could not be read.".to_string())
 }
 
@@ -127,62 +130,78 @@ fn on_this_computer(places: &[String]) -> bool {
     places.iter().all(|place| place.rsplit_once(':').is_some_and(|(host, _)| matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost")))
 }
 
-async fn step(browser: &Browser, step: &Step, shots: &mut Vec<Shot>) -> Result<String, String> {
+/// Goes to an address, and says why when that did not work.
+pub async fn go(page: &impl Page, url: &str) -> Result<(), String> {
+    let went = page.call("Page.navigate", json!({ "url": url })).await?;
+    if let Some(why) = text(&went, "errorText").filter(|why| !why.is_empty()) {
+        return Err(match why.as_str() {
+            "net::ERR_CONNECTION_REFUSED" => "Nothing answers at this address. Is the server running?".into(),
+            "net::ERR_NAME_NOT_RESOLVED" => "This name was not found. The browser reaches only the places the plan names.".into(),
+            "net::ERR_BLOCKED_BY_CLIENT" => "The page sends its visitors to a place the plan does not name.".into(),
+            why => format!("The page could not be opened: {why}"),
+        });
+    }
+    settle(page).await;
+    Ok(())
+}
+
+/// A step that is the same in every page. `own` is a page served by this computer: only that may
+/// be given a password, because a plan holds none but made-up ones.
+pub async fn act(page: &impl Page, step: &Step, own: bool, shots: &mut Vec<Shot>) -> Result<String, String> {
     let nothing = Ok(String::new());
     match step {
-        Step::Open(url) => {
-            let went = browser.call("Page.navigate", json!({ "url": url })).await?;
-            if let Some(why) = text(&went, "errorText").filter(|why| !why.is_empty()) {
-                return Err(match why.as_str() {
-                    "net::ERR_CONNECTION_REFUSED" => "Nothing answers at this address. Is the server running?".into(),
-                    "net::ERR_NAME_NOT_RESOLVED" => "This name was not found. The browser reaches only the places the plan names.".into(),
-                    "net::ERR_BLOCKED_BY_CLIENT" => "The page sends its visitors to a place the plan does not name.".into(),
-                    why => format!("The page could not be opened: {why}"),
-                });
-            }
-            settle(browser).await;
-            let heard = browser.heard.lock().unwrap_or_else(|e| e.into_inner());
-            let status = heard.requests.iter().rev().find(|request| request.kind == "document").and_then(|request| request.status);
-            match status { Some(status) if status >= 400 => Err(format!("The page answered {status}.")), Some(status) => Ok(format!("answered {status}")), None => nothing }
-        }
         Step::Click { target, nth } => {
             // Without “nth”, two of a name are a question and not a guess.
-            let at = locate(browser, json!({ "target": target, "nth": nth.unwrap_or(0) })).await?;
+            let at = locate(page, json!({ "target": target, "nth": nth.unwrap_or(0) })).await?;
             if at["file"] == true { return Err("Files are not handed to a page.".into()) }
-            press_at(browser, &at).await?;
-            settle(browser).await;
+            press_at(page, &at).await?;
+            settle(page).await;
             nothing
         }
         Step::Fill { target, text: typed } => {
-            let at = locate(browser, json!({ "target": target, "nth": 0, "fields": true })).await?;
+            let at = locate(page, json!({ "target": target, "nth": 0, "fields": true })).await?;
             if at["file"] == true { return Err("Files are not handed to a page.".into()) }
-            if at["password"] == true && !on_this_computer(&browser.places) {
+            if at["password"] == true && !own {
                 return Err("Passwords are typed by the person, not here. Only a page on this computer may be given a made-up one.".into());
             }
-            press_at(browser, &at).await?;
-            let field = browser.ask("select-all", Value::Null).await?;
+            press_at(page, &at).await?;
+            let field = page.ask("select-all", Value::Null).await?;
             if let Some(why) = text(&field, "error") { return Err(why) }
-            browser.call("Input.insertText", json!({ "text": typed })).await?;
-            settle(browser).await;
+            page.call("Input.insertText", json!({ "text": typed })).await?;
+            settle(page).await;
             nothing
         }
         Step::Choose { target, option } => {
-            locate(browser, json!({ "target": target, "nth": 0, "fields": true, "option": option })).await?;
-            settle(browser).await;
+            locate(page, json!({ "target": target, "nth": 0, "fields": true, "option": option })).await?;
+            settle(page).await;
             nothing
         }
-        Step::Press(name) => { press_key(browser, name).await?; settle(browser).await; nothing }
-        Step::Wait(wanted) => if until(browser, wanted, true, LONG_WAIT).await? { nothing } else { Err(format!("“{wanted}” did not show in {} seconds.", LONG_WAIT.as_secs())) },
-        Step::Expect(wanted) => if until(browser, wanted, true, PATIENCE).await? { nothing } else { Err(format!("“{wanted}” is not on the page.")) },
-        Step::ExpectGone(wanted) => if until(browser, wanted, false, PATIENCE).await? { nothing } else { Err(format!("“{wanted}” is still on the page.")) },
+        Step::Press(name) => { press_key(page, name).await?; settle(page).await; nothing }
+        Step::Wait(wanted) => if until(page, wanted, true, LONG_WAIT).await? { nothing } else { Err(format!("“{wanted}” did not show in {} seconds.", LONG_WAIT.as_secs())) },
+        Step::Expect(wanted) => if until(page, wanted, true, PATIENCE).await? { nothing } else { Err(format!("“{wanted}” is not on the page.")) },
+        Step::ExpectGone(wanted) => if until(page, wanted, false, PATIENCE).await? { nothing } else { Err(format!("“{wanted}” is still on the page.")) },
         Step::ExpectAddress(part) => {
             let start = Instant::now();
             loop {
-                let (address, _) = browser.whereabouts().await?;
+                let (address, _) = page.whereabouts().await?;
                 if address.contains(part) { return nothing }
                 if start.elapsed() > PATIENCE { return Err(format!("The address is {}.", bare(&address))) }
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
+        }
+        Step::Picture(name) => { shots.push(Shot { name: name.clone(), png: picture(page).await? }); nothing }
+        Step::Open(_) | Step::ExpectResponse { .. } | Step::Size { .. } => Err("This step is not one for this page.".into()),
+    }
+}
+
+async fn step(browser: &Browser, step: &Step, shots: &mut Vec<Shot>) -> Result<String, String> {
+    let nothing = Ok(String::new());
+    match step {
+        Step::Open(url) => {
+            go(browser, url).await?;
+            let heard = browser.heard.lock().unwrap_or_else(|e| e.into_inner());
+            let status = heard.requests.iter().rev().find(|request| request.kind == "document").and_then(|request| request.status);
+            match status { Some(status) if status >= 400 => Err(format!("The page answered {status}.")), Some(status) => Ok(format!("answered {status}")), None => nothing }
         }
         Step::ExpectResponse { address, status } => {
             let start = Instant::now();
@@ -204,7 +223,23 @@ async fn step(browser: &Browser, step: &Step, shots: &mut Vec<Shot>) -> Result<S
             settle(browser).await;
             nothing
         }
-        Step::Picture(name) => { shots.push(Shot { name: name.clone(), png: picture(browser).await? }); nothing }
+        step => act(browser, step, on_this_computer(&browser.places), shots).await,
+    }
+}
+
+/// What the page looked like when it went wrong is the first thing anyone asks for.
+pub async fn picture_of_failure(page: &impl Page, report: &mut Report) {
+    if report.shots.len() < 7 { if let Ok(png) = picture(page).await { report.shots.push(Shot { name: "when it failed".into(), png }); } }
+}
+
+/// Where the page ended, and what is on it.
+pub async fn look(page: &impl Page, report: &mut Report) {
+    if let Ok((address, title)) = page.whereabouts().await { (report.address, report.title) = (bare(&address), title.chars().take(120).collect()); }
+    if let Ok(found) = page.ask("outline", Value::Null).await {
+        report.outline = Outline {
+            lines: found["lines"].as_array().into_iter().flatten().filter_map(|line| line.as_str().map(str::to_owned)).collect(),
+            text: text(&found, "text").unwrap_or_default(), unnamed: found["unnamed"].as_u64().unwrap_or(0), pictures: found["pictures"].as_u64().unwrap_or(0), wide: found["wide"].as_u64().unwrap_or(0),
+        };
     }
 }
 
@@ -222,18 +257,11 @@ pub async fn carry_out(browser: &Browser, plan: &Plan, tell: impl Fn(usize, &str
         if !ok {
             report.ok = false;
             report.left = plan.steps.len() - at - 1;
-            // What the page looked like when it went wrong is the first thing anyone asks for.
-            if report.shots.len() < 7 { if let Ok(png) = picture(browser).await { report.shots.push(Shot { name: "when it failed".into(), png }); } }
+            picture_of_failure(browser, &mut report).await;
             break;
         }
     }
-    if let Ok((address, title)) = browser.whereabouts().await { (report.address, report.title) = (bare(&address), title.chars().take(120).collect()); }
-    if let Ok(page) = browser.ask("outline", Value::Null).await {
-        report.outline = Outline {
-            lines: page["lines"].as_array().into_iter().flatten().filter_map(|line| line.as_str().map(str::to_owned)).collect(),
-            text: text(&page, "text").unwrap_or_default(), unnamed: page["unnamed"].as_u64().unwrap_or(0), pictures: page["pictures"].as_u64().unwrap_or(0), wide: page["wide"].as_u64().unwrap_or(0),
-        };
-    }
+    look(browser, &mut report).await;
     let heard = browser.heard.lock().unwrap_or_else(|e| e.into_inner());
     // What a program would call: the pictures and styles of a page say nothing unless they failed.
     report.requests = heard.requests.iter().filter(|request| matches!(request.kind.as_str(), "document" | "xhr" | "fetch" | "eventsource") || request.failed.is_some() || request.status.is_some_and(|status| status >= 400)).take(60).cloned().collect();
@@ -264,8 +292,9 @@ fn quoted(out: &mut String, title: &str, lines: impl Iterator<Item = String>, mo
 /// page's, because a page can be written to give an AI orders.
 pub fn told(report: &Report, by: &str) -> String {
     let steps = report.steps.len();
-    let head = if report.ok { format!("Browser run for {by}: all {steps} steps done in {:.1} s.", report.ms as f64 / 1000.0) }
-        else { format!("Browser run for {by}: stopped at step {steps} of {}.", steps + report.left) };
+    let what = if report.signed_in { "Run in your open web page" } else { "Browser run" };
+    let head = if report.ok { format!("{what} for {by}: all {steps} steps done in {:.1} s.", report.ms as f64 / 1000.0) }
+        else { format!("{what} for {by}: stopped at step {steps} of {}.", steps + report.left) };
     let mut out = head;
     for (at, step) in report.steps.iter().enumerate() {
         out.push_str(&format!("\n{}. {} {}", at + 1, if step.ok { "Done:" } else { "FAILED:" }, step.words));

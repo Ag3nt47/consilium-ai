@@ -394,6 +394,14 @@ pub const FLAGS: &[Flag] = &[
         widens_ai: true,
     },
     Flag {
+        id: "web_pane_agent",
+        title: "AIs in your open web page, one approved plan at a time",
+        note: "An AI can write a plan for a web page you have open in the workspace: read it, click, type, take a picture. It acts with your sign-ins there. You approve each plan on a card and again in a system dialog, and the steps stop when the page leaves the places you approved or goes out of view. Passwords and files stay yours to give. What the page shows goes to the AIs of the conversation.",
+        pane: "tools",
+        needs: "Windows, and a web page open in the workspace",
+        widens_ai: true,
+    },
+    Flag {
         id: "command_changes",
         title: "Keep what each command changed",
         note: "Looks at the project before and after each command box and keeps the difference with the conversation, so you can read it side by side later. In a large project each command starts a little later.",

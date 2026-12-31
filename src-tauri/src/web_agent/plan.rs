@@ -42,7 +42,7 @@ pub struct Plan {
 /// One step as it is written. Exactly one of the first group says what is done.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
-struct Written {
+pub(super) struct Written {
     open: Option<String>, click: Option<String>, fill: Option<String>, choose: Option<String>, press: Option<String>,
     wait: Option<String>, expect: Option<String>, expect_gone: Option<String>, expect_address: Option<String>,
     expect_response: Option<String>, size: Option<[u32; 2]>, shot: Option<String>,
@@ -87,7 +87,7 @@ pub fn place_of(url: &tauri::Url) -> Option<String> {
 }
 
 /// `host` or `host:port`, as an AI names another place the page needs.
-fn extra_place(text: &str) -> Result<String, String> {
+pub(super) fn extra_place(text: &str) -> Result<String, String> {
     let text = text.trim().trim_end_matches('/');
     let (_, place) = address(&if text.contains("://") { text.to_owned() } else { format!("https://{text}") })?;
     Ok(place)
@@ -144,14 +144,22 @@ fn read_step(step: Written) -> Result<Step, String> {
     })
 }
 
+pub(super) fn read_steps(written: Vec<Written>) -> Result<Vec<Step>, String> {
+    if written.is_empty() || written.len() > MOST_STEPS { return Err(format!("A plan has 1 to {MOST_STEPS} steps.")) }
+    let steps = written.into_iter().enumerate()
+        .map(|(at, step)| read_step(step).map_err(|why| format!("Step {}: {why}", at + 1))).collect::<Result<Vec<_>, _>>()?;
+    let mut names = BTreeSet::new();
+    for step in &steps { if let Step::Picture(name) = step { if !names.insert(super::picture_file(name, "")) { return Err("Two pictures have the same name.".into()) } } }
+    if names.len() > 6 { return Err("At most six pictures in one plan.".into()) }
+    Ok(steps)
+}
+
 /// Reads a plan. `open_page` is the page an earlier plan left open and the places it may reach;
 /// a plan that does not begin by opening an address goes on from there.
 pub fn read(json: &str, open_page: Option<(&str, &[String])>) -> Result<Plan, String> {
     if json.len() > 20_000 { return Err("The plan is too long.".into()) }
     let written: WrittenPlan = serde_json::from_str(json).map_err(|e| format!("The plan could not be read: {e}."))?;
-    if written.steps.is_empty() || written.steps.len() > MOST_STEPS { return Err(format!("A plan has 1 to {MOST_STEPS} steps.")) }
-    let steps = written.steps.into_iter().enumerate()
-        .map(|(at, step)| read_step(step).map_err(|why| format!("Step {}: {why}", at + 1))).collect::<Result<Vec<_>, _>>()?;
+    let steps = read_steps(written.steps)?;
     let mut places = BTreeSet::new();
     for step in &steps { if let Step::Open(url) = step { places.insert(address(url)?.1); } }
     if written.also.len() > 10 { return Err("At most ten more places can be named in “also”.".into()) }
@@ -166,9 +174,6 @@ pub fn read(json: &str, open_page: Option<(&str, &[String])>) -> Result<Plan, St
         }
         places = known.iter().cloned().collect();
     }
-    let mut names = BTreeSet::new();
-    for step in &steps { if let Step::Picture(name) = step { if !names.insert(super::picture_file(name, "")) { return Err("Two pictures have the same name.".into()) } } }
-    if names.len() > 6 { return Err("At most six pictures in one plan.".into()) }
     Ok(Plan { steps, places: places.into_iter().collect(), from })
 }
 
