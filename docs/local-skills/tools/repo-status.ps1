@@ -36,19 +36,29 @@ if ($Fetch -and $remote) {
     if ($LASTEXITCODE -ne 0) { "Could not refresh the requested branches. Comparisons may be stale." }
   }
 }
-$upstream = (git rev-parse --abbrev-ref --symbolic-full-name "@{u}" 2>$null | Out-String).Trim()
-if ($upstream) {
-  $n = ((git rev-list --left-right --count "$upstream...HEAD" 2>$null | Out-String).Trim() -split '\s+')
-  "Compared with ${upstream}: $($n[1]) commit(s) not pushed, $($n[0]) to pull."
+function Write-BranchComparison([string]$Reference, [switch]$DefaultBranch) {
+  $counts = (git rev-list --left-right --count "$Reference...HEAD" 2>$null | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0 -or $counts -notmatch '^([0-9]+)[ \t]+([0-9]+)$') {
+    "Commit counts for $Reference are unknown."
+  } elseif ($DefaultBranch) {
+    "Compared with ${Reference}: $($Matches[2]) commit(s) of this branch are not in it, $($Matches[1]) new there."
+  } else {
+    "Compared with ${Reference}: $($Matches[2]) commit(s) not pushed, $($Matches[1]) to pull."
+  }
+}
+$upstream = (git rev-parse --verify --quiet --abbrev-ref --symbolic-full-name "@{u}" 2>$null | Out-String).Trim()
+if ($LASTEXITCODE -eq 0 -and $upstream) {
+  Write-BranchComparison $upstream
 } elseif ($remote -and $branch) {
-  "No upstream to compare. Check for an existing branch before publishing."
+  "Upstream comparison unknown. Check for an existing branch before publishing."
 }
 if ($main -and $branch -cne $main) {
-  $n = ((git rev-list --left-right --count "origin/$main...HEAD" 2>$null | Out-String).Trim() -split '\s+')
-  "Compared with origin/${main}: $($n[1]) commit(s) of this branch are not in it, $($n[0]) new there."
+  Write-BranchComparison "origin/$main" -DefaultBranch
 }
-$changed = @(git status --short 2>$null)
-if ($changed.Count -eq 0) {
+$changed = @(git status --short --untracked-files=normal 2>$null)
+if ($LASTEXITCODE -ne 0) {
+  "Changed files unknown. Git status failed."
+} elseif ($changed.Count -eq 0) {
   "Changed files: none. Everything is committed."
 } else {
   "Changed files ($($changed.Count)), not committed:"

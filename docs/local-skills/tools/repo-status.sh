@@ -39,19 +39,28 @@ if [ "$1" = "--fetch" ] && [ -n "$remote" ]; then
     echo "Could not refresh the requested branches. Comparisons may be stale."
   fi
 fi
-upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)
-if [ -n "$upstream" ]; then
-  set -- $(git rev-list --left-right --count "$upstream...HEAD" 2>/dev/null)
-  echo "Compared with $upstream: ${2:-0} commit(s) not pushed, ${1:-0} to pull."
+report_branch_comparison() {
+  local counts
+  if ! counts=$(git rev-list --left-right --count "$1...HEAD" 2>/dev/null) ||
+     [[ ! $counts =~ ^([0-9]+)[[:blank:]]+([0-9]+)$ ]]; then
+    echo "Commit counts for $1 are unknown."
+  elif [ "$2" = default ]; then
+    echo "Compared with $1: ${BASH_REMATCH[2]} commit(s) of this branch are not in it, ${BASH_REMATCH[1]} new there."
+  else
+    echo "Compared with $1: ${BASH_REMATCH[2]} commit(s) not pushed, ${BASH_REMATCH[1]} to pull."
+  fi
+}
+if upstream=$(git rev-parse --verify --quiet --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) && [ -n "$upstream" ]; then
+  report_branch_comparison "$upstream" upstream
 elif [ -n "$remote" ] && [ -n "$branch" ]; then
-  echo "No upstream to compare. Check for an existing branch before publishing."
+  echo "Upstream comparison unknown. Check for an existing branch before publishing."
 fi
 if [ -n "$main" ] && [ "$branch" != "$main" ]; then
-  set -- $(git rev-list --left-right --count "origin/$main...HEAD" 2>/dev/null)
-  echo "Compared with origin/$main: ${2:-0} commit(s) of this branch are not in it, ${1:-0} new there."
+  report_branch_comparison "origin/$main" default
 fi
-changed=$(git status --short 2>/dev/null)
-if [ -z "$changed" ]; then
+if ! changed=$(git status --short --untracked-files=normal 2>/dev/null); then
+  echo "Changed files unknown. Git status failed."
+elif [ -z "$changed" ]; then
   echo "Changed files: none. Everything is committed."
 else
   count=$(printf '%s\n' "$changed" | wc -l | tr -d ' ')

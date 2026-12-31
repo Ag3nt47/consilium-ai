@@ -17,7 +17,7 @@ if (!windows || existsSync(bash)) shells.push([bash, [join(tools, "repo-status.s
 if (windows) shells.push(["powershell.exe", ["-NoProfile", "-NonInteractive", "-File", join(tools, "repo-status.ps1")], "-Fetch"]);
 
 for (const [shell, args, flag] of shells) {
-  test(`repo-status ${flag} refreshes only the two comparisons (${shell})`, t => {
+  function fixture(t) {
     const dir = mkdtempSync(join(tmpdir(), "consilium-git-status-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const origin = join(dir, "source");
@@ -44,6 +44,11 @@ for (const [shell, args, flag] of shells) {
     source("branch", "unrelated");
     run(dir, "git", "clone", "-q", origin, local);
     git("switch", "-qc", "review", "--track", "origin/topic/pr");
+    return { dir, local, git, source, report, env };
+  }
+
+  test(`repo-status ${flag} refreshes only the two comparisons (${shell})`, t => {
+    const { dir, local, git, source, report } = fixture(t);
     const start = git("rev-parse", "HEAD");
     writeFileSync(join(local, ".git", "FETCH_HEAD"), "previous handoff\n");
     for (const branch of ["trunk", "topic/pr", "unrelated"]) {
@@ -80,5 +85,38 @@ for (const [shell, args, flag] of shells) {
     git("remote", "set-url", "origin", join(dir, "offline"));
     assert.match(report(flag), /Comparisons may be stale/);
     assert.equal(readFileSync(join(local, ".git", "FETCH_HEAD"), "utf8"), "previous handoff\n");
+  });
+
+  test(`repo-status handles a pruned upstream without inventing counts (${shell})`, t => {
+    const { git, report } = fixture(t);
+    git("update-ref", "-d", "refs/remotes/origin/topic/pr");
+    const text = report();
+    assert.match(text, /Upstream comparison unknown/);
+    assert.doesNotMatch(text, /@\{u\}|to pull|First push/);
+    assert.match(text, /Compared with origin\/trunk: .*0 new there/);
+  });
+
+  test(`repo-status reports unknown counts on an unborn branch (${shell})`, t => {
+    const { git, report } = fixture(t);
+    git("symbolic-ref", "HEAD", "refs/heads/unborn");
+    git("config", "branch.unborn.remote", "origin");
+    git("config", "branch.unborn.merge", "refs/heads/topic/pr");
+    const text = report();
+    assert.match(text, /Commit counts for origin\/topic\/pr are unknown/);
+    assert.match(text, /Commit counts for origin\/trunk are unknown/);
+    assert.doesNotMatch(text, /Compared with |to pull|new there/);
+  });
+
+  test(`repo-status distinguishes a clean checkout, untracked files and a failed status (${shell})`, t => {
+    const { dir, local, git, report, env } = fixture(t);
+    assert.match(report(), /Everything is committed/);
+    git("config", "status.showUntrackedFiles", "no");
+    writeFileSync(join(local, "pending.txt"), "pending\n");
+    assert.match(report(), /pending\.txt/);
+    env.GIT_INDEX_FILE = join(dir, "invalid-index");
+    writeFileSync(env.GIT_INDEX_FILE, "invalid index\n");
+    const text = report();
+    assert.match(text, /Changed files unknown/);
+    assert.doesNotMatch(text, /Everything is committed|Changed files: none/);
   });
 }
