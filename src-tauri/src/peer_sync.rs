@@ -5291,7 +5291,7 @@ mod tests {
             let written = owner_store.clone();
             let _ = owner.relay.set(Box::new(move |id, text, to, computer, source, files, _trigger| {
                 assert_eq!(files.len(), 1);
-                assert!(crate::attach::for_transcript(&files, "gpt").contains("Native file contents for the owner's AI prompt"));
+                assert!(crate::attach::for_transcript(&files).contains("Native file contents for the owner's AI prompt"));
                 let event = written.append_with_attachments_via_source(id, to, text, files, Some(computer), Some(source))?;
                 assert_eq!(written.load(id)?.last().unwrap().attachments, event.attachments, "the file is durable before the council is woken");
                 called.fetch_add(1, Ordering::SeqCst);
