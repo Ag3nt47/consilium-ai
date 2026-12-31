@@ -6,6 +6,7 @@ export function parseUpgradeProgress(ledger: string): Array<{
   total: number;
   active: number;
   excluded: number;
+  remaining: Array<{ title: string; status: string }>;
   percentage: number;
   activePercentage: number;
 }>;

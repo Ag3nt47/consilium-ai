@@ -3,6 +3,7 @@ import selfMaintenancePlan from "../docs/SELF_MAINTENANCE_PLAN.md?raw";
 import { parseUpgradeFollowUps, parseUpgradeProgress } from "./upgrade-progress.mjs";
 
 const documents = parseUpgradeProgress(ledger);
+const remaining = documents.reduce((count, doc) => count + doc.remaining.length, 0);
 const followUps = parseUpgradeFollowUps(ledger);
 
 export default function UpgradeProgress() {
@@ -28,6 +29,20 @@ export default function UpgradeProgress() {
           ))}
         </tbody>
       </table>
+      <details className="small upgrade-plan">
+        <summary>Remaining upgrade tasks ({remaining})</summary>
+        <p className="muted">Open a document or use Settings search to find a task. Some tasks only need verification on a device.</p>
+        {documents.filter((doc) => doc.remaining.length).map((doc) => (
+          <details className="upgrade-plan" key={doc.number}>
+            <summary>{doc.title} ({doc.remaining.length})</summary>
+            <ul className="upgrade-plan-document">
+              {doc.remaining.map(({ title, status }, index) => (
+                <li key={index}><h4>{title} · {status}</h4></li>
+              ))}
+            </ul>
+          </details>
+        ))}
+      </details>
       {followUps.length > 0 && (
         <details className="small upgrade-plan">
           <summary>Follow-up tasks ({followUps.length})</summary>
