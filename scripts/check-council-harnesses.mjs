@@ -148,6 +148,7 @@ try {
   assert.deepEqual(await assignments(), expected);
   await page.locator(".red-team-toggle").click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await button("Tools and terminal", page.getByRole("navigation", { name: "Settings sections" })).click();
   const apps = page.locator(".app-harness");
   await apps.locator(":scope > summary").click();
   const godot = pilot("Godot", apps);
@@ -202,6 +203,26 @@ try {
   await checkPilot(pilot("Game Development"), "qwen", true);
   await dialog.getByLabel("Task", { exact: true }).fill("Check the landing.");
   assert.ok(await button("Run harness", dialog).isDisabled());
+
+  // Step one has Qwen writing. A failed background refresh must not hide the
+  // powered pilot or prevent a fresh check when the human runs SwitchBlade.
+  await page.evaluate((key) => localStorage.setItem(key, JSON.stringify([
+    { id: "super", kind: "builtin", name: "SwitchBlade", agent: "qwen" },
+  ])), HARNESS_KEY);
+  await page.goto(server.resolvedUrls.local[0] + "?step=1&theme=netrunner&scene=local&stalePilot");
+  await page.locator(".harness-list-toggle").click();
+  await pilot("SwitchBlade", switchBlade).press("Enter");
+  await manage.click();
+  await checkPilot(pilot("SwitchBlade"), "qwen");
+  await dialog.getByText(/check Qwen Coder again before sending/).waitFor();
+  await dialog.getByText(/The Council keeps working/).waitFor();
+  assert.ok(await button("Run harness", dialog).isDisabled());
+  await dialog.getByLabel("Task", { exact: true }).fill("17.5% of 360");
+  await button("Run harness", dialog).click();
+  const submitted = page.getByText("@qwen /switchblade 17.5% of 360", { exact: true }).and(page.locator(".main .line"));
+  await submitted.waitFor();
+  assert.equal(await submitted.count(), 1);
+  assert.deepEqual(await assignments(), { SwitchBlade: "qwen" });
   assert.deepEqual(errors, []);
   console.log("Council harness browser checks passed.");
 } finally {

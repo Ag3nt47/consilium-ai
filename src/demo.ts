@@ -220,7 +220,8 @@ const u = (pct: number, week: number) => ({ remaining_percent: Math.min(pct, wee
 const buildAgents: AgentInfo[] = isLocalScene ? [
   { ...agents[0], usage: u(81, 90) },
   { ...agents[1], available: true, signed_in: true, hint: "", usage: u(76, 64) },
-  { id: "qwen", name: "Qwen Coder", company: "Alibaba · Ollama", member: true, access: "edit", transport: "openai-compatible", custom: true, local_model: true, local_power: "on", tool: "Ollama", available: true, signed_in: true, version: "qwen2.5-coder:7b", path: "http://localhost:11434/v1", usage: null, hint: "" },
+  { id: "qwen", name: "Qwen Coder", company: "Alibaba · Ollama", member: true, access: "edit", transport: "openai-compatible", custom: true, local_model: true, local_power: "on", tool: "Ollama",
+    available: !params.has("stalePilot"), signed_in: !params.has("stalePilot"), version: "qwen2.5-coder:7b", path: "http://localhost:11434/v1", usage: null, hint: "" },
 ] : [
   { ...agents[0], usage: u(81, 90) },
   { ...agents[1], available: true, signed_in: true, hint: "", usage: u(76, 64) },

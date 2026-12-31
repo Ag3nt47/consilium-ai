@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   SUPER_HARNESS, pilotsFor, withBuiltIns,
   PRESETS, appHarness, assignPilot, harnessBlocker, harnessPrompt, nameTaken, presetHarness, readHarnesses, references,
+  switchBladePilotStatus,
 } from "../src/council-harnesses.ts";
 
 const [game, code] = PRESETS.map(presetHarness);
@@ -101,7 +102,7 @@ test("Add and the Council hover tree open the harness runner without using the c
   assert.match(ui, /setAddPanel\("harness"\)[\s\S]{0,100}Add New Harnesses/);
   assert.match(ui, /<CouncilControlTree name=\{harness\.name\} card=\{card\}/);
   assert.match(ui, /harnessAgents = councilList\.ordered\.filter\(harnessPilotReady\)/);
-  assert.match(ui, /<HarnessRow [^>]*agents=\{harnessAgents\}/);
+  assert.match(ui, /<HarnessRow [^>]*agents=\{h\.kind === "builtin" \? switchBladePilots : harnessAgents\}/);
   assert.match(ui, /menuLabel=\{pilotLabel\(harness\.name\)\}/);
   assert.match(ui, /<PilotOptions agents=\{agents\} name=\{harness\.name\} value=\{harness\.agent\} choose=\{open\}/);
   assert.match(ui, /agent !== undefined && h\.agent !== agent/);
@@ -150,4 +151,22 @@ test("SwitchBlade accepts only a ready local pilot, including restored choices",
   assert.match(harnessBlocker({ ...SUPER_HARNESS, agent: "gpt" }, cloud, null), /local AI/);
   assert.match(harnessBlocker(SUPER_HARNESS, undefined, null), /local AI/);
   assert.equal(harnessBlocker({ ...SUPER_HARNESS, agent: "qwen" }, local, null), "");
+});
+
+test("SwitchBlade distinguishes a missing, disconnected, powered-off, paused or ready pilot", () => {
+  const local = { id: "qwen", local_model: true, member: true, available: true, local_power: "on" };
+  assert.equal(switchBladePilotStatus(undefined, false, false), "choose");
+  assert.equal(switchBladePilotStatus({ ...local, local_model: false }, false, false), "choose");
+  assert.equal(switchBladePilotStatus({ ...local, member: false, local_power: "off" }, false, false), "connect");
+  assert.equal(switchBladePilotStatus({ ...local, local_power: "off" }, true, false), "power");
+  assert.equal(switchBladePilotStatus({ ...local, local_power: "starting" }, true, false), "starting");
+  const stale = { ...local, available: false };
+  assert.equal(switchBladePilotStatus(stale, false, false), "recheck");
+  assert.equal(switchBladePilotStatus(stale, true, false), "resume");
+  assert.equal(switchBladePilotStatus(stale, false, true), "unavailable");
+  assert.equal(switchBladePilotStatus({ ...stale, benched_until: Date.now() + 60_000 }, false, false), "unavailable");
+  assert.equal(switchBladePilotStatus({ ...stale, local_power: null }, false, false), "unavailable");
+  assert.equal(switchBladePilotStatus(local, true, true), "unavailable");
+  assert.equal(switchBladePilotStatus(local, true, false), "resume");
+  assert.equal(switchBladePilotStatus(local, false, false), "ready");
 });

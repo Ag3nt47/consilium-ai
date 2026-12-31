@@ -16,7 +16,7 @@
   "pendingPorts": {
     "frontend": {
       "src/link.tsx": {
-        "maxMatches": 2,
+        "maxMatches": 3,
         "task": "#5083",
         "reason": "Windows needs an explicit saved WLAN profile picker. Other platforms use their native auto-join policy."
       },
@@ -28,7 +28,7 @@
     },
     "backend": {
       "src-tauri/src/lib.rs": {
-        "maxChecks": 45,
+        "maxChecks": 46,
         "task": "#5083",
         "reason": "Windows exposes saved WLAN profile selection and uses a native job to stop Ethernet recovery workers."
       },
@@ -82,8 +82,8 @@
       "reason": "Azure Speech TTS helper is enabled on Windows."
     },
     "src/link.tsx": {
-      "maxMatches": 1,
-      "reason": "RFCOMM pairing initiator control is shown on Windows."
+      "maxMatches": 2,
+      "reason": "Windows exposes its native RFCOMM pairing and private network firewall permission controls."
     },
     "src/platform.ts": {
       "maxMatches": 8,
@@ -127,10 +127,11 @@
       "src-tauri/src/github_updates/catalogue/tests.rs": 3,
       "src-tauri/src/github_updates/content/runbooks.rs": 2,
       "src-tauri/src/hivemind_status.rs": 2,
-      "src-tauri/src/lib.rs": 43,
+      "src-tauri/src/lib.rs": 44,
       "src-tauri/src/linux_update.rs": 14,
       "src-tauri/src/link.rs": 3,
       "src-tauri/src/local_edit.rs": 1,
+      "src-tauri/src/link_firewall.rs": 3,
       "src-tauri/src/liveui.rs": 1,
       "src-tauri/src/materials.rs": 3,
       "src-tauri/src/mac_update.rs": 14,
@@ -185,6 +186,7 @@
       "src-tauri/src/web_downloads.rs": 10,
       "src-tauri/src/web_panes.rs": 8,
       "src-tauri/src/full_screen.rs": 9,
+      "src-tauri/src/windows_powershell.rs": 7,
       "src-tauri/src/windows_update.rs": 15,
       "src-tauri/src/worktree.rs": 5
     },
@@ -212,9 +214,10 @@
       "src-tauri/src/github_updates/catalogue/tests.rs": "Exercise package layouts using Windows command shims or Unix symbolic links.",
       "src-tauri/src/github_updates/content/runbooks.rs": "Reject Windows reparse points and test Unix symbolic links before replacing a runbook.",
       "src-tauri/src/hivemind_status.rs": "Windows uses GetProcessTimes for precise process creation time. macOS and Linux use sysinfo process start time.",
-      "src-tauri/src/lib.rs": "OS startup modules, per-profile single-instance activation, startup receipts, Windows taskbar identity, global shortcut modifier, and window close/reopen.",
+      "src-tauri/src/lib.rs": "OS startup modules, Windows administrator consent, per-profile single-instance activation, startup receipts, Windows taskbar identity, global shortcut modifier, and window close/reopen.",
       "src-tauri/src/linux_update.rs": "Linux portable, AppImage, deb, and rpm update transactions with confirmed-start rollback.",
       "src-tauri/src/link.rs": "Platform socket/TLS transport helpers. Unix sets SO_REUSEADDR on the IPv6 listener to match std's IPv4 listener; Windows allows that rebind by default.",
+      "src-tauri/src/link_firewall.rs": "Windows-only firewall rules for the installed PeerLink executable, with a shared IPC response for the desktop.",
       "src-tauri/src/liveui.rs": "Unix fixture covers the platform-specific live UI filesystem behavior.",
       "src-tauri/src/materials.rs": "Windows and Unix test adapters create real file symbolic links before exercising the same native export check.",
       "src-tauri/src/mac_update.rs": "macOS bundle replacement transaction with confirmed-start rollback.",
@@ -270,6 +273,7 @@
       "src-tauri/src/web_downloads.rs": "Replace checks use Windows file IDs or Unix inodes. New destinations use exclusive Windows and macOS moves or a Linux hard link. Internet files keep macOS quarantine and Windows Zone.Identifier marks.",
       "src-tauri/src/web_panes.rs": "Windows and macOS use child views. WebView2 needs its own data folder and native external-drop and app-link guards before navigation. WebKitGTK cannot position child views, so Linux keeps the sandboxed iframe.",
       "src-tauri/src/full_screen.rs": "Windows full screen with edge reveal; macOS has the same behaviour built in and Linux desktops provide their own (#5039).",
+      "src-tauri/src/windows_powershell.rs": "Resolves protected Windows system executables and launches native administrator consent for fixed scripts.",
       "src-tauri/src/windows_update.rs": "Windows installer reservation and exact native startup confirmation.",
       "src-tauri/src/worktree.rs": "OS path normalization for git worktrees, and the link to the project's installed packages: a junction on Windows, a symbolic link on macOS and Linux."
     }

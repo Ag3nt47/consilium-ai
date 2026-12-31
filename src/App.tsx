@@ -78,7 +78,7 @@ import {
   type OfflineUpdateStatus,
 } from "./api";
 import { LocalPowerButton, LocalPowerDivider, isLocalOffline } from "./localpower";
-import { councilGroups } from "./council-groups.mjs";
+import { councilGroups, switchBladeLocalModels } from "./council-groups.mjs";
 import { ArchivedLocals, useModelStorage } from "./ModelStorage";
 import { RedTeamSection } from "./RedTeamSection";
 import { CouncilSection } from "./CouncilSection";
@@ -4421,6 +4421,9 @@ export default function App() {
     return () => { active = false; };
   }, []);
   const councilList = useMemo(() => councilGroups(configuredMembers, storage.archives), [configuredMembers, storage.archives]);
+  const assignedSwitchBladePilot = harnesses.find((harness) => harness.kind === "builtin")?.agent;
+  const switchBladePilots = useMemo(() => switchBladeLocalModels(agents, storage.archives, assignedSwitchBladePilot),
+    [agents, storage.archives, assignedSwitchBladePilot]);
   const members = councilList.ordered;
   const regularArchives = councilList.archived.filter((item) => !item.blue_team && !item.red_team);
   const archivedLocalCount = regularArchives.length;
@@ -5261,7 +5264,8 @@ export default function App() {
   } | null>(null);
   useCommandProgress(current, events);
   useMessageProgress(current, events, (sender) => senderName(sender, agents));
-  const autoRunOn = !!council?.auto_run_commands || chatAutoRun;
+  const ownsChat = !!meta && meta.mirrored_at == null;
+  const autoRunOn = chatAutoRun || (ownsChat && !!council?.auto_run_commands);
   const monitorCommands = autoRunOn || runningCommands.size > 0;
   const backendRunning = useMemo(
     () => monitorCommands && backendSnapshot?.conversation === current && backendSnapshot
@@ -5375,7 +5379,7 @@ export default function App() {
     outcomes: commandOutcomes,
     collapse: commandCollapse,
     canAlwaysRun: (sender: string) =>
-      !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
+      ownsChat && !council?.auto_run_commands && agents.some((a) => a.id === sender && a.access === "unrestricted"),
     alwaysRun: (eventId: string, index: number) => {
       api.setAutoRunCommands(true)
         .then(() => setCouncil((c) => (c ? { ...c, auto_run_commands: true } : c)))
@@ -5414,7 +5418,7 @@ export default function App() {
       const to = members.some((m) => m.id === sender) ? [sender] : [];
       api.send(current, deniedText(senderName(sender, agents), eventId, index), to, 1).catch((e) => setError(String(e)));
     },
-  }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, current, members, agents, council?.auto_run_commands, chatAutoRun]);
+  }), [ranCommands, busyCommands, commandOutcomes, commandCollapse, current, members, agents, ownsChat, council?.auto_run_commands, chatAutoRun]);
   const [runningControls, setRunningControls] = useState<Set<string>>(() => new Set());
   const handledControls = useSameContent(useMemo(() => handledComputerControls(events), [events]));
   const controlActions = useMemo<ControlActions>(() => ({
@@ -5461,11 +5465,16 @@ export default function App() {
     [events, handledControls, requestFloor],
   );
 
-  // Every request and shell command still waiting for the human, in chat order.
-  const autoApproves = chatAutoRun && (council?.auto_continue ?? true);
+  // The owner handles ordinary cloud requests independently of automatic task rounds.
+  // Local-model reviews still require Auto-continue. A mirror cannot act as the owner.
+  const autoReviews = chatAutoRun && (council?.auto_continue ?? true);
+  const autoApproves = autoReviews || (chatAutoRun && ownsChat);
   const autoApprovalWakeKey = useMemo(
-    () => localAutoApprovalSignature(events, unanswered, autoApproves, offHere, members.map((member) => member.id)),
-    [autoApproves, events, unanswered, offHere, members],
+    () => {
+      const eligible = autoReviews ? members : members.filter((member) => !member.local_model);
+      return localAutoApprovalSignature(events, unanswered, autoApproves, offHere, eligible.map((member) => member.id));
+    },
+    [autoApproves, autoReviews, events, unanswered, offHere, members],
   );
   const autoApprovalKeys = useMemo(
     () => new Set(autoApprovalWakeKey ? autoApprovalWakeKey.split("\n") : []),
@@ -5844,10 +5853,14 @@ export default function App() {
 
   const notReady = members.filter((a) => !a.available);
 
-  // Adding an AI shares the conversations you address to it with that company, so it is the
-  // person's decision, confirmed here; the AIs can only suggest it.
+  function confirmCouncilMember(a: AgentInfo) {
+    const destination = a.local_model ? "its configured model runner"
+      : `${a.company} through the ${a.tool} and your own ${a.company} account`;
+    return confirm(`Add ${a.name} to the council?\n\nMessages you send to ${a.name}, with the conversation so far, will go to ${destination}.`);
+  }
+
   async function addMember(a: AgentInfo) {
-    if (!confirm(`Add ${a.name} to the council?\n\nMessages you send to ${a.name}, with the conversation so far, will go to ${a.company} through the ${a.tool} and your own ${a.company} account.`)) return;
+    if (!confirmCouncilMember(a)) return;
     try {
       await api.setMember(a.id, true);
       setTargets((t) => (t.includes(a.id) ? t : [...t, a.id]));
@@ -5857,6 +5870,20 @@ export default function App() {
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  async function prepareSwitchBladePilot(a: AgentInfo, action: "connect" | "resume") {
+    if (!current || current !== currentRef.current || !meta || meta.mirrored_at != null) {
+      throw new Error("Open the conversation on the computer that owns it.");
+    }
+    if (action === "connect") {
+      if (!confirmCouncilMember(a)) return;
+      await api.setMember(a.id, true);
+      await refreshAgentsAfterPower();
+      return;
+    }
+    const switched = await api.setAiOn(current, a.id, true);
+    if (currentRef.current === current) setOffHere(switched);
   }
 
   // Bring an AI into the council: install or sign in first if needed, then ask the person to add it.
@@ -6225,7 +6252,8 @@ export default function App() {
       Update SwitchBlade automatically
     </label>
   </div>;
-  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h} agents={harnessAgents} versionMark={switchBladeMark} open={(agent) => {
+  const harnessRow = (h: Harness) => <HarnessRow key={h.id} harness={h}
+    agents={h.kind === "builtin" ? switchBladePilots : harnessAgents} versionMark={switchBladeMark} open={(agent) => {
     if (agent !== undefined && h.agent !== agent) pilots.assign(h, agent);
     setHarnessPanel(h.id);
   }} />;
@@ -6919,8 +6947,11 @@ export default function App() {
                 For active local AIs, risky commands, Git pushes and branch switches also wait for review.
               </p>
               <p>
-                With auto-continue enabled, the computer that owns the chat can approve ordinary REQUEST prompts after the AI turn.
-                In linked chats, eligible new command boxes can run on the computer that wrote them when Full capacity is enabled there. Commands that require review wait there.
+                Turn on Auto-run on the computer that owns the chat to approve ordinary cloud AI requests here and on connected computers.
+                Auto-continue can stay off. Reviews of local AI proposals still need Auto-continue. Human-only, installation and administrator requests need your approval.
+              </p>
+              <p>
+                In linked chats, Full capacity lets eligible command boxes run on the computer that wrote them. After restart, recent boxes posted under that computer’s current folder grant can resume there.
               </p>
               {autoRunProject ? (
                 <label className="toggle">
@@ -7057,7 +7088,7 @@ export default function App() {
               armed={armedDelete === e.id} seen={seenByMessage.get(e.id) ?? NO_RECEIPTS}
               ownership={busy ? ownershipByMessage.get(e.id) : undefined} transfers={transfersByEvent.get(e.id)}
               original={receiptSources.get(e.id)} answered={answered} decidingRequests={decidingRequests}
-              autoApprovalKeys={autoApprovalKeys} autoApproves={autoApproves}
+              autoApprovalKeys={autoApprovalKeys} autoApproves={autoReviews}
               commandActions={commandActions} controlActions={controlActions}
               decide={rowDecide} respondToRequest={rowRespond} replyTo={replyTo} deleteMessage={rowDelete}
               bringIn={rowBringIn} setError={setError} />
@@ -7105,9 +7136,9 @@ export default function App() {
               controls={controlActions}
               onFocus={focusTray}
               onShow={showInChat}
-              autoRun={!!council?.auto_run_commands || chatAutoRun}
+              autoRun={autoRunOn}
               autoApprovalKeys={autoApprovalKeys}
-              autoApproves={autoApproves}
+              autoApproves={autoReviews}
               arrivals={cardArrivals}
               reveal={cardReveal}
               writing={cardWriting}
@@ -7231,11 +7262,11 @@ export default function App() {
                 className="btn small autorun-toggle"
                 aria-pressed={true}
                 onClick={stopAutoRun}
-                title={autoApproves
-                  ? "Auto-run and auto-approve are on for this chat. Click to turn them off."
-                  : "Auto-run is on. Auto-approve is paused because auto-continue is off. Click to turn auto-run off."}
+                title={ownsChat
+                  ? "Auto-run and auto-approve are on for ordinary cloud AI requests. Click to turn them off."
+                  : "The computer that owns this chat handles request approvals. Click to turn off Auto-run here."}
               >
-                {autoApproves ? "Auto-run / auto-approve on · stop" : "Auto-run on · auto-approve paused · stop"}
+                {ownsChat ? "Auto-run / auto-approve on · stop" : "Auto-run on here · stop"}
               </button>
             )}
             {current && !chatAutoRun && chatAutoRunFor === current && (
@@ -7407,6 +7438,9 @@ export default function App() {
         <Suspense fallback={null}>
           <CouncilHarnesses pilots={pilots} save={saveHarnesses}
             versionMark={switchBladeMark} switchBladeUpdates={switchBladeUpdates}
+            switchBladePilots={switchBladePilots} pausedPilots={offHere} exhausted={isExhausted}
+            prepareSwitchBladePilot={prepareSwitchBladePilot} refreshPilots={refreshAgentsAfterPower}
+            mirrored={meta?.mirrored_at != null}
             initial={harnessPanel ?? ""} conversation={current} workspace={projectWorkspaceRoot} busy={busy}
             launch={launchHarness}
             back={addPanel === "harness" ? () => setAddPanel("choose") : undefined}
@@ -7754,7 +7788,8 @@ export default function App() {
               Always run command boxes from Full-capacity AIs on this computer
             </label>
             <p className="muted small">
-              {terminalName} commands an AI posts run by themselves and the output goes back to it, with no Run click.
+              Eligible {terminalName} commands run automatically in chats owned by this computer.
+              For a chat owned by a linked computer, use that chat’s Auto-run and Full capacity settings here.
               Risky, administrator and install commands still wait for review. Local AI Git pushes wait too.
             </p>
             <label className="toggle">

@@ -429,23 +429,11 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// Whether AI `me` can look at pictures and PDFs here: Codex gets pictures on its command line and
-/// Claude Code reads both with its Read tool; Antigravity has no supported way to take a picture in.
-fn can_view(me: &str) -> bool {
-    me != "gemini"
-}
-
-/// How a message's attachments read in AI `me`'s transcript.
-pub fn for_transcript(attachments: &[Attachment], me: &str) -> String {
+/// How a message's attachments read in every AI's transcript. Codex also gets pictures on its command
+/// line. Claude Code, Antigravity and Gemini CLI use their file-reading tools to open pictures and
+/// PDFs from the conversation's attachments folder.
+pub fn for_transcript(attachments: &[Attachment]) -> String {
     let mut out = String::new();
-    let cant = |what: &str, a: &Attachment| {
-        format!(
-            "\n\n[Attached {what}: {} ({}). You can't open {what}s in Consilium, so don't try (no shell commands for it); \
-if it matters, say so and let another AI describe it.]",
-            a.name,
-            size(a.size)
-        )
-    };
     for a in attachments {
         match a.kind.as_str() {
             "text" => {
@@ -470,8 +458,6 @@ if it matters, say so and let another AI describe it.]",
                     None => out.push_str(&format!("\n\n[Attached file: {} ({}) — no longer available]", a.name, size(a.size))),
                 }
             }
-            "image" if !can_view(me) => out.push_str(&cant("picture", a)),
-            "pdf" if !can_view(me) => out.push_str(&cant("PDF", a)),
             "image" => out.push_str(&format!(
                 "\n\n[Attached picture: {} ({}), at {}. View it with your file-reading tool (not a shell command); if you can't view pictures, say so.]",
                 a.name,
@@ -550,7 +536,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_chat_attachment_directory_requires_a_file_read() {
+    fn chat_attachment_directory_requires_a_file_read() {
         let dir = temp();
         let text = save(&dir, "notes.md", b"# Notes").unwrap();
         let pdf = save(&dir, "paper.pdf", b"%PDF-1.7").unwrap();
@@ -726,7 +712,7 @@ mod tests {
         assert_eq!(a.kind, "text");
         let text = std::fs::read_to_string(a.text_path.as_ref().unwrap()).unwrap();
         assert_eq!(text, "Q3 plan\nShip & measure\t€5");
-        let t = for_transcript(&[a], "gpt");
+        let t = for_transcript(&[a]);
         assert!(t.contains("[Attached file: Plan.docx") && t.contains("Ship & measure"), "{t}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -770,12 +756,12 @@ mod tests {
     fn long_text_is_cut_and_pictures_are_pointed_to() {
         let dir = temp();
         let long = save(&dir, "big.log", "x".repeat(MAX_INLINE_CHARS + 10).as_bytes()).unwrap();
-        assert!(for_transcript(&[long], "gpt").contains("cut here"));
+        assert!(for_transcript(&[long]).contains("cut here"));
         let pic = save(&dir, "shot.png", &[0x89, b'P', b'N', b'G']).unwrap();
-        let t = for_transcript(std::slice::from_ref(&pic), "claude");
-        assert!(t.contains("[Attached picture: shot.png") && t.contains(&pic.path));
-        let g = for_transcript(std::slice::from_ref(&pic), "gemini");
-        assert!(g.contains("You can't open pictures") && !g.contains(&pic.path), "{g}");
+        let paper = save(&dir, "paper.pdf", b"%PDF-1.7").unwrap();
+        let t = for_transcript(&[pic.clone(), paper.clone()]);
+        assert!(t.contains("[Attached picture: shot.png") && t.contains(&pic.path), "{t}");
+        assert!(t.contains("[Attached PDF: paper.pdf") && t.contains(&paper.path), "{t}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

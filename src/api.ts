@@ -399,6 +399,8 @@ export interface Conversation {
   id: string;
   title: string;
   created: number;
+  /** Set when this chat was mirrored from its owning computer. */
+  mirrored_at?: number;
   updated: number;
   /** Project folder the AIs may work in, subject to each AI's access level. */
   workspace: string | null;
@@ -1137,6 +1139,7 @@ const appApi = {
   /** Runs command box `index` of AI message `eventId` once; its output goes to that AI as your message. */
   linkDiscoverLan: (includeLegacy = true) => invoke<string[]>("link_discover_lan", { includeLegacy }),
   linkStatus: () => invoke<LinkStatus>("link_status"),
+  linkFirewallRules: (allow?: boolean) => invoke<"absent" | "incomplete" | "saved">("link_firewall_rules", { allow }),
   linkBackupWifi: () => invoke<BackupWifiProfile | null>("link_backup_wifi"),
   linkBackupWifiProfiles: () => invoke<BackupWifiOption[]>("link_backup_wifi_profiles"),
   linkSetBackupWifi: (profile: BackupWifiProfile | null) => invoke<void>("link_set_backup_wifi", { profile }),

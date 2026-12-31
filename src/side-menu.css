@@ -35,8 +35,8 @@
 .linked-council-row > div:first-child { flex: 1 1 90px; min-width: 0; }
 .linked-council-row .linked-council-actions { flex: 0 1 auto; }
 .linked-council-row .btn { padding: 2px 7px; }
-.sidebar .sidebar-actions { display: flex; gap: 5px; }
-.sidebar .sidebar-actions .btn { flex: 1 1 auto; padding-inline: 6px; font-size: 12px; }
+.sidebar .sidebar-actions { display: flex; gap: 3px; }
+.sidebar .sidebar-actions .btn { flex: 1 1 auto; padding-inline: 2px; font-size: 12px; letter-spacing: 0; }
 
 /* Beside the workspace the chat is narrow: its buttons take fewer rows. */
 .with-project-workspace .composer :is(.small-btn, .btn.small) { padding: 2px 7px; font-size: 11.5px; letter-spacing: 0; }
