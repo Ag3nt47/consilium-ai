@@ -187,7 +187,7 @@
       "src-tauri/src/full_screen.rs": 9,
       "src-tauri/src/windows_powershell.rs": 7,
       "src-tauri/src/windows_update.rs": 15,
-      "src-tauri/src/worker_program.rs": 8,
+      "src-tauri/src/worker_program.rs": 9,
       "src-tauri/src/worktree.rs": 5
     },
     "osFiles": {
