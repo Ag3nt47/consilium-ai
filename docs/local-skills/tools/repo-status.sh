@@ -1,18 +1,14 @@
 #!/bin/bash
-# repo-status: where this Git project stands, on one screen. Changes nothing.
-# Usage: bash repo-status.sh [--fetch]     (--fetch asks the remote first; needs the network)
+# repo-status: where this Git project stands, on one screen. Leaves working files alone.
+# Usage: bash repo-status.sh [--fetch]     (refresh only the reported origin branches)
 export GIT_TERMINAL_PROMPT=0
 if ! command -v git >/dev/null 2>&1; then echo "git is not installed."; exit 1; fi
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "This folder is not a Git project. Start one with: git init"
   exit 1
 fi
-if [ "$1" = "--fetch" ]; then
-  git fetch --quiet origin 2>/dev/null || echo "Could not reach the remote; what follows is as of the last fetch."
-fi
 branch=$(git branch --show-current 2>/dev/null)
-[ -z "$branch" ] && branch="(no branch: detached at $(git rev-parse --short HEAD 2>/dev/null))"
-echo "Branch: $branch"
+echo "Branch: ${branch:-(no branch: detached at $(git rev-parse --short HEAD 2>/dev/null))}"
 remote=$(git remote get-url origin 2>/dev/null | sed -E 's#//[^/@]*@#//#')
 if [ -z "$remote" ]; then
   echo "Remote: none. Nothing can be pushed or pulled until one is added."
@@ -25,12 +21,30 @@ if [ -z "$main" ]; then
     if git show-ref --verify --quiet "refs/remotes/origin/$name"; then main=$name; break; fi
   done
 fi
+if [ "$1" = "--fetch" ] && [ -n "$remote" ]; then
+  # An empty ref list would fetch every configured branch. Keep FETCH_HEAD for handoffs.
+  refs=()
+  [ -n "$main" ] && refs+=("refs/heads/$main")
+  if [ -n "$branch" ]; then
+    track=$(git for-each-ref --format='%(upstream:remotename):%(upstream:remoteref)' "refs/heads/$branch")
+    case "$track" in
+      origin:refs/heads/*) [ "${track#origin:}" = "refs/heads/$main" ] || refs+=("${track#origin:}") ;;
+      :|"") ;;
+      *) echo "Only origin is refreshed. Using the last known upstream." ;;
+    esac
+  fi
+  if [ "${#refs[@]}" -eq 0 ]; then
+    echo "No known origin branches to compare. Fetch the named branch first."
+  elif ! git fetch --quiet --no-tags --no-prune --no-recurse-submodules --no-write-fetch-head origin "${refs[@]}" 2>/dev/null; then
+    echo "Could not refresh the requested branches. Comparisons may be stale."
+  fi
+fi
 upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)
 if [ -n "$upstream" ]; then
   set -- $(git rev-list --left-right --count "$upstream...HEAD" 2>/dev/null)
   echo "Compared with $upstream: ${2:-0} commit(s) not pushed, ${1:-0} to pull."
-elif [ -n "$remote" ]; then
-  echo "This branch is not on the remote yet. First push: git push -u origin $branch"
+elif [ -n "$remote" ] && [ -n "$branch" ]; then
+  echo "No upstream to compare. Check for an existing branch before publishing."
 fi
 if [ -n "$main" ] && [ "$branch" != "$main" ]; then
   set -- $(git rev-list --left-right --count "origin/$main...HEAD" 2>/dev/null)

@@ -1,17 +1,13 @@
-# repo-status: where this Git project stands, on one screen. Changes nothing.
-# Usage: & "...\repo-status.ps1" [-Fetch]     (-Fetch asks the remote first; needs the network)
+# repo-status: where this Git project stands, on one screen. Leaves working files alone.
+# Usage: & "...\repo-status.ps1" [-Fetch]     (refresh only the reported origin branches)
 param([switch]$Fetch)
 $env:GIT_TERMINAL_PROMPT = "0"
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { "git is not installed."; exit 1 }
 git rev-parse --is-inside-work-tree 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) { "This folder is not a Git project. Start one with: git init"; exit 1 }
-if ($Fetch) {
-  git fetch --quiet origin 2>$null
-  if ($LASTEXITCODE -ne 0) { "Could not reach the remote; what follows is as of the last fetch." }
-}
 $branch = (git branch --show-current 2>$null | Out-String).Trim()
-if (-not $branch) { $branch = "(no branch: detached at " + (git rev-parse --short HEAD 2>$null | Out-String).Trim() + ")" }
-"Branch: $branch"
+if ($branch) { "Branch: $branch" }
+else { "Branch: (no branch: detached at " + (git rev-parse --short HEAD 2>$null | Out-String).Trim() + ")" }
 $remote = (git remote get-url origin 2>$null | Out-String).Trim() -replace '//[^/@]*@', '//'
 if (-not $remote) { "Remote: none. Nothing can be pushed or pulled until one is added." } else { "Remote: $remote" }
 $main = (git symbolic-ref --short refs/remotes/origin/HEAD 2>$null | Out-String).Trim() -replace '^origin/', ''
@@ -21,14 +17,33 @@ if (-not $main) {
     if ($LASTEXITCODE -eq 0) { $main = $name; break }
   }
 }
+if ($Fetch -and $remote) {
+  # An empty ref list would fetch every configured branch. Keep FETCH_HEAD for handoffs.
+  $refs = @()
+  if ($main) { $refs += "refs/heads/$main" }
+  if ($branch) {
+    $track = (git for-each-ref '--format=%(upstream:remotename):%(upstream:remoteref)' "refs/heads/$branch" | Out-String).Trim()
+    if ($track -cmatch '^origin:(refs/heads/.+)$') {
+      if ($refs -cnotcontains $Matches[1]) { $refs += $Matches[1] }
+    } elseif ($track -and $track -ne ':') {
+      "Only origin is refreshed. Using the last known upstream."
+    }
+  }
+  if ($refs.Count -eq 0) {
+    "No known origin branches to compare. Fetch the named branch first."
+  } else {
+    git fetch --quiet --no-tags --no-prune --no-recurse-submodules --no-write-fetch-head origin @refs 2>$null
+    if ($LASTEXITCODE -ne 0) { "Could not refresh the requested branches. Comparisons may be stale." }
+  }
+}
 $upstream = (git rev-parse --abbrev-ref --symbolic-full-name "@{u}" 2>$null | Out-String).Trim()
 if ($upstream) {
   $n = ((git rev-list --left-right --count "$upstream...HEAD" 2>$null | Out-String).Trim() -split '\s+')
   "Compared with ${upstream}: $($n[1]) commit(s) not pushed, $($n[0]) to pull."
-} elseif ($remote) {
-  "This branch is not on the remote yet. First push: git push -u origin $branch"
+} elseif ($remote -and $branch) {
+  "No upstream to compare. Check for an existing branch before publishing."
 }
-if ($main -and $branch -ne $main) {
+if ($main -and $branch -cne $main) {
   $n = ((git rev-list --left-right --count "origin/$main...HEAD" 2>$null | Out-String).Trim() -split '\s+')
   "Compared with origin/${main}: $($n[1]) commit(s) of this branch are not in it, $($n[0]) new there."
 }
