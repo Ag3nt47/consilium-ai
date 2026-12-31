@@ -103,13 +103,187 @@ task needs native analysis",
         source: "https://github.com/anthropics/sandbox-runtime",
         about: "optional Apache-2.0 command sandbox from Anthropic (`srt`) that runs one command with file and network limits enforced by the operating system: sandbox-exec on macOS, bubblewrap on Linux, a dedicated local account and firewall rules on Windows. npm `@anthropic-ai/sandbox-runtime`; needs Node 22.12 or newer. On Windows the package alone does nothing until its one-time `windows-install` step, which asks for admin rights, adds a local account and firewall rules, and needs its own elevated-command request",
     },
+    CatalogTool {
+        name: "OSV-Scanner",
+        detect: "osv-scanner",
+        source: "https://github.com/google/osv-scanner",
+        about: "optional Apache-2.0 vulnerability scanner from Google (`osv-scanner`) that checks lockfiles, SBOMs and project directories against the Open Source Vulnerabilities database. Queries api.osv.dev unless `--offline` is passed; pass `--offline` when offline or handling sensitive dependency manifests",
+    },
+    CatalogTool {
+        name: "ast-grep",
+        detect: "ast-grep",
+        source: "https://github.com/ast-grep/ast-grep",
+        about: "optional MIT structural code search, lint and rewrite CLI (`ast-grep`) built on tree-sitter AST matching across languages",
+    },
+    CatalogTool {
+        name: "llmfit",
+        detect: "llmfit",
+        source: "https://github.com/AlexsJones/llmfit",
+        about: "optional MIT CLI (`llmfit`) that inspects local RAM, CPU and GPU VRAM and scores which local LLMs and quantizations fit this computer",
+    },
 ];
+
+enum BinaryArchive {
+    Raw,
+    Zip { entry: &'static str },
+    TarGz { entry: &'static str },
+}
+
+fn checksummed_binary_install(
+    os: &str,
+    bin_name: &str,
+    url: &str,
+    sha256: &str,
+    archive: BinaryArchive,
+) -> Option<String> {
+    if os == "windows" {
+        let extract = match archive {
+            BinaryArchive::Raw => {
+                format!(
+                    "$f=Join-Path ([IO.Path]::GetTempPath()) ('{bin_name}-'+[guid]::NewGuid().ToString('N')+'.exe'); \
+Invoke-WebRequest -UseBasicParsing -Uri '{url}' -OutFile $f; \
+if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant() -ne '{sha256}') {{ Remove-Item -LiteralPath $f -Force; throw 'Checksum mismatch' }};"
+                )
+            }
+            BinaryArchive::Zip { entry } => {
+                format!(
+                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+$p=Join-Path ([IO.Path]::GetTempPath()) ('{bin_name}-'+[guid]::NewGuid().ToString('N')); $a=$p+'.zip'; $f=$p+'.exe'; \
+Invoke-WebRequest -UseBasicParsing -Uri '{url}' -OutFile $a; \
+if ((Get-FileHash -LiteralPath $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne '{sha256}') {{ Remove-Item -LiteralPath $a -Force; throw 'Checksum mismatch' }}; \
+$arc=[IO.Compression.ZipFile]::OpenRead($a); try {{ $item=$arc.Entries | Where-Object {{ $_.FullName.Replace('\\','/') -eq '{entry}' }} | Select-Object -First 1; if (-not $item) {{ throw 'Missing archive entry' }}; [IO.Compression.ZipFileExtensions]::ExtractToFile($item,$f,$true) }} finally {{ $arc.Dispose() }}; \
+Remove-Item -LiteralPath $a -Force;"
+                )
+            }
+            BinaryArchive::TarGz { .. } => return None,
+        };
+        return Some(format!(
+            "powershell -NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; \
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
+$d=Join-Path $env:USERPROFILE '.local\\bin'; New-Item -ItemType Directory -Force -Path $d | Out-Null; \
+{extract} \
+Move-Item -LiteralPath $f -Destination (Join-Path $d '{bin_name}.exe') -Force; \
+& (Join-Path $d '{bin_name}.exe') --version\""
+        ));
+    }
+    let sum_cmd = match os {
+        "macos" => "shasum -a 256",
+        "linux" => "sha256sum",
+        _ => return None,
+    };
+    let body = match archive {
+        BinaryArchive::Raw => format!(
+            "f=\"$t/{bin_name}\"; curl --proto =https --tlsv1.2 -fsSL --retry 3 -o \"$f\" \"{url}\"; \
+printf \"%s  %s\\n\" \"{sha256}\" \"$f\" | {sum_cmd} -c -;"
+        ),
+        BinaryArchive::Zip { entry } => format!(
+            "a=\"$t/archive.zip\"; f=\"$t/{bin_name}\"; curl --proto =https --tlsv1.2 -fsSL --retry 3 -o \"$a\" \"{url}\"; \
+printf \"%s  %s\\n\" \"{sha256}\" \"$a\" | {sum_cmd} -c -; unzip -p \"$a\" \"{entry}\" > \"$f\"; rm -f \"$a\";"
+        ),
+        BinaryArchive::TarGz { entry } => format!(
+            "a=\"$t/archive.tar.gz\"; f=\"$t/{bin_name}\"; curl --proto =https --tlsv1.2 -fsSL --retry 3 -o \"$a\" \"{url}\"; \
+printf \"%s  %s\\n\" \"{sha256}\" \"$a\" | {sum_cmd} -c -; tar -xOzf \"$a\" \"{entry}\" > \"$f\"; rm -f \"$a\";"
+        ),
+    };
+    Some(format!(
+        "/bin/sh -c 'set -eu; d=\"$HOME/.local/bin\"; mkdir -p \"$d\"; t=\"$(mktemp -d)\"; \
+{body} chmod 755 \"$f\"; mv -f \"$f\" \"$d/{bin_name}\"; rmdir \"$t\"; \"$d/{bin_name}\" --version'"
+    ))
+}
+
+fn osv_scanner_install(os: &str, arch: &str) -> Option<String> {
+    let (asset, sha256) = match (os, arch) {
+        ("macos", "x86_64") => ("osv-scanner_darwin_amd64", "a4c9f489224ef5e0696fb7bb4d85bacdf24b668107af0c072f91298d68662c45"),
+        ("macos", "aarch64") => ("osv-scanner_darwin_arm64", "93c32a5854767fe0d99a5065ee082d9d9f62a20499b3dae2d0d7d21e62d84fe5"),
+        ("linux", "x86_64") => ("osv-scanner_linux_amd64", "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"),
+        ("linux", "aarch64") => ("osv-scanner_linux_arm64", "883a9bd165b837e92a745ec87d7a307d663420009f553d1a78415a399a7d63fc"),
+        ("windows", "x86_64") => ("osv-scanner_windows_amd64.exe", "aa70d283726977941ff7a0f227601f763b359b68d81f24e8514e7fe7b90809af"),
+        ("windows", "aarch64") => ("osv-scanner_windows_arm64.exe", "b69ad6146847a06e01047dd1f67512745fd725289b67394235608943f6a087d9"),
+        _ => return None,
+    };
+    checksummed_binary_install(
+        os,
+        "osv-scanner",
+        &format!("https://github.com/google/osv-scanner/releases/download/v2.8.1/{asset}"),
+        sha256,
+        BinaryArchive::Raw,
+    )
+}
+
+fn ast_grep_install(os: &str, arch: &str) -> Option<String> {
+    let (target, sha256) = match (os, arch) {
+        ("macos", "x86_64") => ("x86_64-apple-darwin", "ac58607739258f84bcfa3ca1dac5cfff91f264135a9ade70893f4d2bae826ff3"),
+        ("macos", "aarch64") => ("aarch64-apple-darwin", "84f40ecf1732d4c3adf62a1a5e4b4d02f825f05cf82acdfcd71a85e7100fea2c"),
+        ("linux", "x86_64") => ("x86_64-unknown-linux-gnu", "d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1"),
+        ("linux", "aarch64") => ("aarch64-unknown-linux-gnu", "f69f77886e2facaf1ef953566f2dc50cbdc8a6ee0f491d77bbb213443fc7113b"),
+        ("windows", "x86_64") => ("x86_64-pc-windows-msvc", "815abb95d923b4468dc5cae419b8e5af337de2622711cff51545539294114295"),
+        ("windows", "aarch64") => ("aarch64-pc-windows-msvc", "6b7802e86c7a954222471320ddcceea1937d8f1932667bec2e0a0dbd815d9de5"),
+        _ => return None,
+    };
+    let entry = if os == "windows" { "ast-grep.exe" } else { "ast-grep" };
+    checksummed_binary_install(
+        os,
+        "ast-grep",
+        &format!("https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-{target}.zip"),
+        sha256,
+        BinaryArchive::Zip { entry },
+    )
+}
+
+fn llmfit_install(os: &str, arch: &str) -> Option<String> {
+    let (target, sha256) = match (os, arch) {
+        ("macos", "x86_64") => ("x86_64-apple-darwin", "f100998de0a0063ccd6c57fc9bd561f76dd49ea6a0d4d498342db3e07cd48b7f"),
+        ("macos", "aarch64") => ("aarch64-apple-darwin", "bf0c0f5de6235aeb8744edfab16f654974259f829ae5f9246bf2ce97d7fbbd43"),
+        ("linux", "x86_64") => ("x86_64-unknown-linux-gnu", "83f12d0269c62d4b138d8479d10881c7294e78fbe11095037ba14e522eeed933"),
+        ("linux", "aarch64") => ("aarch64-unknown-linux-gnu", "87d7297495f99fc6ba6b81498e18f2d701ed6acc82e83c182596617644516da6"),
+        ("windows", "x86_64") => ("x86_64-pc-windows-msvc", "8508e657af49f7eb5ea22aeee1df5ea83fffabb3a9dfe9b9410ef7c72e837768"),
+        ("windows", "aarch64") => ("aarch64-pc-windows-msvc", "335a803ea83ed2abe1ee74e584c7c87e74b69ecc219bfce28c5af74db7ba7888"),
+        _ => return None,
+    };
+    if os == "windows" {
+        let entry = match arch {
+            "x86_64" => "llmfit-v1.1.28-x86_64-pc-windows-msvc/llmfit.exe",
+            "aarch64" => "llmfit-v1.1.28-aarch64-pc-windows-msvc/llmfit.exe",
+            _ => return None,
+        };
+        return checksummed_binary_install(
+            os,
+            "llmfit",
+            &format!("https://github.com/AlexsJones/llmfit/releases/download/v1.1.28/llmfit-v1.1.28-{target}.zip"),
+            sha256,
+            BinaryArchive::Zip { entry },
+        );
+    }
+    let entry = match (os, arch) {
+        ("macos", "x86_64") => "llmfit-v1.1.28-x86_64-apple-darwin/llmfit",
+        ("macos", "aarch64") => "llmfit-v1.1.28-aarch64-apple-darwin/llmfit",
+        ("linux", "x86_64") => "llmfit-v1.1.28-x86_64-unknown-linux-gnu/llmfit",
+        ("linux", "aarch64") => "llmfit-v1.1.28-aarch64-unknown-linux-gnu/llmfit",
+        _ => return None,
+    };
+    checksummed_binary_install(
+        os,
+        "llmfit",
+        &format!("https://github.com/AlexsJones/llmfit/releases/download/v1.1.28/llmfit-v1.1.28-{target}.tar.gz"),
+        sha256,
+        BinaryArchive::TarGz { entry },
+    )
+}
 
 /// The exact, pinned install command for a catalog tool on `os`, when one is known. Tools without
 /// one are installed by asking an AI to find the right command and REQUEST it. `python` finds an
 /// interpreter for the packages that need a newer Python than plain `pip3` may belong to; without
 /// one there is no command, so the page offers that same "ask an AI" route.
 fn install_for(name: &str, os: &str, python: &dyn Fn(PythonRange) -> Option<PathBuf>) -> Option<String> {
+    install_for_target(name, os, std::env::consts::ARCH, python)
+}
+
+fn install_for_target(
+    name: &str,
+    os: &str,
+    arch: &str,
+    python: &dyn Fn(PythonRange) -> Option<PathBuf>,
+) -> Option<String> {
     let windows = os == "windows";
     let pip = if windows { "pip" } else { "pip3" };
     match name {
@@ -122,6 +296,9 @@ fn install_for(name: &str, os: &str, python: &dyn Fn(PythonRange) -> Option<Path
         "Sandbox Runtime" => {
             Some("npm install --global --ignore-scripts @anthropic-ai/sandbox-runtime@0.0.84".into())
         }
+        "OSV-Scanner" => osv_scanner_install(os, arch),
+        "ast-grep" => ast_grep_install(os, arch),
+        "llmfit" => llmfit_install(os, arch),
         "Sunshine" if windows => {
             Some("winget install --id LizardByte.Sunshine --exact --version 2026.914.233613 --source winget".into())
         }
@@ -312,7 +489,15 @@ fn install_here(name: &str, dirs_: &[PathBuf], version: &dyn Fn(&Path) -> Option
 /// Optional downloads the human approves one at a time: the page's "Install all" leaves them out,
 /// so each is installed only from its own Install button or its own request.
 fn approved_singly(name: &str) -> bool {
-    matches!(name, "Cisco Skill Scanner" | "Cisco MCP Scanner" | "Sandbox Runtime")
+    matches!(
+        name,
+        "Cisco Skill Scanner"
+            | "Cisco MCP Scanner"
+            | "Sandbox Runtime"
+            | "OSV-Scanner"
+            | "ast-grep"
+            | "llmfit"
+    )
 }
 
 /// A catalog tool as the Settings → Tools page shows it.
@@ -977,7 +1162,12 @@ fn install_command_with_workspace(command: &str, workspace: Option<&Path>) -> bo
             piped_interpreter(part)
                 || w.iter().take(3).any(|p| p == "sudo") && w.iter().any(|p| matches!(p.as_str(), "sh" | "bash"))
         });
-    piped_installer || install_command_inner_in(command, workspace)
+    let local_tool_install = has_downloader
+        && (lower.contains(".local/bin")
+            || lower.contains(".local\\bin")
+            || lower.contains(".local/opt")
+            || lower.contains(".local\\opt"));
+    piped_installer || local_tool_install || install_command_inner_in(command, workspace)
 }
 
 #[cfg(test)]
@@ -1262,7 +1452,7 @@ mod tests {
             assert_eq!(install_for("Sandbox Runtime", os, &|_| None).as_deref(), Some(sandbox));
         }
         // Tools that were already in the catalog still go with "Install all".
-        assert_eq!(entries.iter().filter(|entry| entry.approved_singly).count(), 3);
+        assert_eq!(entries.iter().filter(|entry| entry.approved_singly).count(), 6);
         let root = std::env::temp_dir().join(format!("consilium-catalog-scanners-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
@@ -1275,6 +1465,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(note.contains("Sandbox Runtime (https://github.com/anthropics/sandbox-runtime, not installed)"));
         assert!(note.contains("needs its own elevated-command request"));
+    }
+
+    #[test]
+    fn checksummed_optional_binaries_are_pinned_across_platforms() {
+        let entries = catalog();
+        for (name, version_segment, binary) in [
+            ("OSV-Scanner", "/v2.8.1/", "osv-scanner"),
+            ("ast-grep", "/0.51.4/", "ast-grep"),
+            ("llmfit", "/v1.1.28/", "llmfit"),
+        ] {
+            let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+            assert!(entry.approved_singly && entry.detectable, "{name}");
+            let current = entry.install_command.as_ref().expect("pinned install on host");
+            assert!(current.contains(version_segment), "{current}");
+            assert!(install_command(current), "install guard must see: {current}");
+            assert!(crate::agents::destructive_part(current).is_none(), "must not trip safety check: {current}");
+            let msg = |c: &str| {
+                format!(
+                    "{CATALOG_INSTALL_PREFIX} {name}. {INSTALL_COMMAND_MARKER} {}",
+                    serde_json::to_string(c).unwrap()
+                )
+            };
+            assert_eq!(catalog_install_grant(&msg(current)), Some(current.clone()));
+            assert!(catalog_install_grant(&msg(&format!("{current} "))).is_none());
+
+            for os in ["windows", "macos", "linux"] {
+                for arch in ["x86_64", "aarch64"] {
+                    let cmd = install_for_target(name, os, arch, &|_| None)
+                        .unwrap_or_else(|| panic!("missing install for {name} on {os}/{arch}"));
+                    assert!(cmd.contains(version_segment), "{name} {os}/{arch}: {cmd}");
+                    assert!(install_command(&cmd), "install guard must see {name} {os}/{arch}: {cmd}");
+                    assert!(
+                        crate::agents::destructive_part(&cmd).is_none(),
+                        "destructive guard tripped on {name} {os}/{arch}: {cmd}"
+                    );
+                    if os == "windows" {
+                        assert!(cmd.contains("Get-FileHash") && cmd.contains(&format!("{binary}.exe")));
+                    } else {
+                        let sum = if os == "macos" { "shasum -a 256 -c -" } else { "sha256sum -c -" };
+                        assert!(cmd.contains(sum) && cmd.contains(binary), "{cmd}");
+                    }
+                }
+            }
+        }
+        // A generic `sg` binary must not satisfy ast-grep detection (Linux /usr/bin/sg is shadow).
+        let root = std::env::temp_dir().join(format!("consilium-catalog-bins-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(root.join(exe("sg")), "").unwrap();
+        let find = |name: &str| detect(CATALOG.iter().find(|t| t.name == name).unwrap(), std::slice::from_ref(&root));
+        assert_eq!(find("ast-grep"), None);
+        for (name, bin) in [
+            ("OSV-Scanner", "osv-scanner"),
+            ("ast-grep", "ast-grep"),
+            ("llmfit", "llmfit"),
+        ] {
+            std::fs::write(root.join(exe(bin)), "").unwrap();
+            assert_eq!(find(name), Some(root.join(exe(bin))));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

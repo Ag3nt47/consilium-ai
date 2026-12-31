@@ -78,6 +78,15 @@
         },
         {
           "url": "https://github.com/anthropics/sandbox-runtime"
+        },
+        {
+          "url": "https://github.com/google/osv-scanner"
+        },
+        {
+          "url": "https://github.com/ast-grep/ast-grep"
+        },
+        {
+          "url": "https://github.com/AlexsJones/llmfit"
         }
       ]
     },
