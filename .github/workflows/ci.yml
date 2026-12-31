@@ -98,6 +98,10 @@ jobs:
       - name: Mesh VPN diagnostics and undo
         if: runner.os == 'Windows' || runner.os == 'macOS'
         run: node --test tests/mesh-vpn-repair.test.mjs
+      - name: PeerLink private firewall rules
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/windows-link-firewall.test.ps1
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked

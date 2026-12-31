@@ -10,7 +10,8 @@ const engine = readFileSync(new URL("../src-tauri/src/engine.rs", import.meta.ur
 test("the request tray starts minimized and follows auto-run", () => {
   assert.match(app, /const \[collapsed, setCollapsed\] = useState\(autoRun\);/);
   assert.match(app, /useEffect\(\(\) => setCollapsed\(autoRun\), \[autoRun\]\);/);
-  assert.match(app, /autoRun=\{!!council\?\.auto_run_commands \|\| chatAutoRun\}/);
+  assert.match(app, /const autoRunOn = chatAutoRun \|\| \(ownsChat && !!council\?\.auto_run_commands\);/);
+  assert.match(app, /autoRun=\{autoRunOn\}/);
 });
 
 test("resting the mouse on the folded tray opens it, and its buttons wait until it has settled", () => {
@@ -75,7 +76,7 @@ test("auto-continue notes never mark human-only, install, or elevation requests 
 
 test("an auto-run chat rechecks a newly visible local ordinary request", () => {
   assert.match(app, /const autoApprovalWakeKey = useMemo\(/);
-  assert.match(app, /localAutoApprovalSignature\(events, unanswered, autoApproves, offHere, members\.map/);
+  assert.match(app, /localAutoApprovalSignature\(events, unanswered, autoApproves, offHere, eligible\.map/);
   assert.match(app, /if \(event\.sender === "human" \|\| event\.via \|\| off\.includes\(event\.sender\)\) continue;/);
   assert.match(app, /autoApprovalWoken\.current\.get\(current\)\?\.signature === autoApprovalWakeKey\) return;/,
     "revisiting a chat must not ask again for the same requests");

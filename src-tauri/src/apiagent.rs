@@ -287,13 +287,42 @@ pub fn choose_model(provider: &Provider, ids: &[String]) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Local model readiness needs the actual server's list, even when a person configured a
-/// model name. Ollama accepts an unversioned tag as :latest; other servers use their exact IDs.
+/// Ollama accepts an unversioned tag as :latest; other servers use their exact IDs.
 fn listed_local_model(provider: &Provider, ids: &[String]) -> Option<String> {
     let Some(wanted) = provider.prefer.first() else { return ids.first().cloned() };
     let ollama = reqwest::Url::parse(provider.base_url).ok().and_then(|url| url.port_or_known_default()) == Some(11434);
     ids.iter().find(|id| id.as_str() == *wanted || (ollama
         && crate::local_scout::canonical(id) == crate::local_scout::canonical(wanted))).cloned()
+}
+
+/// Only a named, keyless Ollama on this computer can use the native status check.
+/// Other providers must still accept the configured credentials at their own endpoint.
+fn native_status_model(provider: &Provider, key: &str) -> Option<&'static str> {
+    if !provider.local || !provider.family.is_empty() || !key.is_empty() {
+        return None;
+    }
+    crate::localpower::local_ollama_model(provider.base_url, provider.prefer.first()?)
+}
+
+/// The Council refresh and Run harness both check here. Give a named Ollama
+/// model a head start so a fast confirmation avoids listing every model on disk.
+/// If the native endpoint stalls, the normal list can still answer first.
+async fn check_local_model(name: &str, provider: &Provider, key: &str, native: Option<&str>) -> Result<String, String> {
+    let ids = if let Some(model) = native {
+        tokio::select! {
+            Some(()) = crate::localpower::ollama_model_ready(provider.base_url, model) => return Ok(model.to_owned()),
+            result = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                models(name, provider, key).await
+            } => result?,
+        }
+    } else {
+        models(name, provider, key).await?
+    };
+    listed_local_model(provider, &ids).ok_or_else(|| {
+        provider.prefer.first().map_or_else(|| format!("{name}: the server did not list a model"),
+            |wanted| format!("{name}: configured model {wanted} is not listed by the running server"))
+    })
 }
 
 /// Sign-in check: the key is present and the provider accepts it. Returns the model in use.
@@ -302,15 +331,12 @@ pub async fn check(agent: &str, name: &str, provider: &Provider) -> Result<Strin
         Some(entry) if entry.vaulted => format!("The {name} API key could not be read from the secrets vault. Open Secrets vault in the Control Room: unlock it, or give the key again if it is not there any more."),
         _ => format!("No {name} API key yet."),
     })?;
-    let ids = models(name, provider, &key).await?;
     if provider.local && provider.family.is_empty() {
-        let model = listed_local_model(provider, &ids).ok_or_else(|| {
-            provider.prefer.first().map_or_else(|| format!("{name}: the server did not list a model"),
-                |wanted| format!("{name}: configured model {wanted} is not listed by the running server"))
-        })?;
+        let model = check_local_model(name, provider, &key, native_status_model(provider, &key)).await?;
         if provider.prefer.is_empty() { remember_model(agent, &model); }
         return Ok(model);
     }
+    let ids = models(name, provider, &key).await?;
     if provider.family.is_empty() {
         if let Some(m) = provider.prefer.first() {
             return Ok(m.to_string()); // reachable, and the person named the model
@@ -1148,6 +1174,54 @@ mod tests {
         let cloud = request_body("DeepSeek", "deepseek-chat", "rules", "request", None);
         assert!(cloud.get("stop").is_none());
         assert_eq!(cloud, completion_body("deepseek-chat", "rules", "request", None));
+    }
+
+    #[test]
+    fn native_status_only_checks_a_named_local_ollama_without_credentials() {
+        let local = Provider { base_url: "http://127.0.0.1:11434/v1", env_var: "", key_page: "", prefer: &["qwen2.5-coder:7b"], family: "", local: true };
+        assert_eq!(native_status_model(&local, ""), Some("qwen2.5-coder:7b"));
+        assert_eq!(native_status_model(&local, "configured"), None);
+        for other in [
+            Provider { local: false, ..local },
+            Provider { family: "qwen", ..local },
+            Provider { prefer: &[], ..local },
+            Provider { prefer: &["remote:cloud"], ..local },
+            Provider { base_url: "http://192.168.1.3:11434/v1", ..local },
+            Provider { base_url: "http://localhost:8080/v1", ..local },
+        ] {
+            assert_eq!(native_status_model(&other, ""), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_status_confirms_only_the_requested_pilot_when_the_inventory_is_slow() {
+        use crate::test_support::scripted_http::{ok, serve};
+        use serde_json::json;
+        let server = serve(|path, body| match path {
+            "/api/version" => ok(json!({ "version": "0.40.13" })),
+            "/api/ps" => ok(json!({ "models": [] })),
+            "/api/show" if body["model"] == "coder:7b" => ok(json!({
+                "details": { "format": "gguf" },
+                "model_info": { "general.architecture": "qwen2" },
+                "capabilities": ["completion"]
+            })),
+            "/v1/models" => ok(json!({ "data": [{ "id": "other" }] })),
+            _ => (404, String::new(), "{}".into()),
+        }).await;
+        let provider = Provider {
+            base_url: Box::leak(format!("{}/v1", server.url).into_boxed_str()),
+            env_var: "", key_page: "", prefer: &["coder:7b"], family: "", local: true,
+        };
+        // Supply the native choice explicitly: the fixture binds a random loopback port.
+        async fn status(p: &Provider) -> Result<String, String> {
+            check_local_model("Coder", p, "", p.prefer.first().copied()).await
+        }
+        assert_eq!(status(&provider).await.unwrap(), "coder:7b");
+        assert!(!server.seen.lock().unwrap().iter().any(|(path, _)| path == "/v1/models"));
+        let missing = Provider { prefer: &["coder:3b"], ..provider };
+        assert!(status(&missing).await.unwrap_err().contains("not listed"));
+        let other = Provider { prefer: &["other"], ..provider };
+        assert_eq!(status(&other).await.unwrap(), "other");
     }
 
     #[test]

@@ -4099,7 +4099,8 @@ impl council::Host for RealHost {
         let mut files = crate::attach::files_for(&events, &conversation_files);
         files.automatic_workspace = temporary;
         let read_attachments = if access == Access::Chat
-            && matches!(agents::effective_kind(agent), agents::Kind::ClaudeCode)
+            && matches!(agents::effective_kind(agent),
+                agents::Kind::ClaudeCode | agents::Kind::Antigravity | agents::Kind::GeminiCli)
         {
             files.omit_dir_for_inline_text(events.iter().flat_map(|event| &event.attachments));
             files.dir.is_some()
@@ -6944,9 +6945,10 @@ mod tests {
 
         crate::auto_run::set(engine.store.dir(), &chat, true).unwrap();
         assert!(active_grant(&project).is_none());
+        assert!(crate::chat_command_mode(&engine, &chat, true).is_none());
 
         crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
-        let queued = LinkedChat(active_grant(&project).unwrap());
+        let queued = crate::chat_command_mode(&engine, &chat, true).unwrap();
         assert!(check(&event, &block, &queued).is_ok());
         assert!(check(&event, &block, &Chat).is_err());
         assert!(check(&event, &block, &Global).is_err());
@@ -6971,7 +6973,12 @@ mod tests {
         engine.store.set_workspace(&chat, project.to_str()).unwrap();
         crate::auto_run::set_with_project(engine.store.dir(), &chat, true, Some(project.canonicalize().unwrap())).unwrap();
         assert!(check(&event, &block, &queued).is_err(), "a new grant for the original folder cannot restart the box");
-        assert!(check(&event, &block, &LinkedChat(active_grant(&project).unwrap())).is_ok());
+        let renewed = LinkedChat(active_grant(&project).unwrap());
+        assert!(check(&event, &block, &renewed).is_ok());
+        engine.store.record_approval_stop(&chat).unwrap();
+        assert!(check(&event, &block, &renewed).is_err(), "releasing Hold cannot revive a stopped command");
+        let fresh = engine.store.append(&chat, "gpt", "message", vec![], &event.text).unwrap();
+        assert!(check(&fresh, &block, &renewed).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 

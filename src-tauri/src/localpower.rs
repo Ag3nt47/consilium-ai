@@ -513,7 +513,7 @@ pub(crate) fn top_apps(limit: usize) -> Vec<String> {
 }
 
 /// A model-specific native probe is only appropriate for the usual local Ollama endpoint.
-fn local_ollama_model<'a>(base_url: &str, model: &'a str) -> Option<&'a str> {
+pub(crate) fn local_ollama_model<'a>(base_url: &str, model: &'a str) -> Option<&'a str> {
     let name = model.trim().to_ascii_lowercase();
     (crate::ollama_down::is_ollama_here(base_url)
         && reqwest::Url::parse(base_url).is_ok_and(|url| url.path().trim_end_matches('/') == "/v1")
@@ -537,7 +537,7 @@ async fn answers(base_url: &str, ollama_model: Option<&str>) -> bool {
 
 /// A full inventory can take minutes on a busy disk. Ask for one model without loading it,
 /// pulling it or sending a chat. An empty running list alone proves nothing about that model.
-async fn ollama_model_ready(base_url: &str, model: &str) -> Option<()> {
+pub(crate) async fn ollama_model_ready(base_url: &str, model: &str) -> Option<()> {
     #[derive(serde::Deserialize)]
     struct Running { models: Vec<crate::ollama::OllamaTagModel> }
 

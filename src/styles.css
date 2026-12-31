@@ -6370,6 +6370,16 @@ button.attachment {
 .sidebar[data-fit="4"] .agent-list { flex: 0 1 auto; min-height: 90px; overflow-y: auto; scrollbar-gutter: stable; }
 .sidebar[data-fit="4"] .system-status { margin-block: 0; }
 
+/* Leave room for the footer on short windows. Keep the council list scrollable. */
+@media (max-height: 600px) {
+  .sidebar[data-fit="4"] { gap: 4px; padding-block: 5px; }
+  .sidebar[data-fit="4"] .delete-all-conversations { margin: 0; }
+  .sidebar[data-fit="4"] .system-status { padding-block: 3px; }
+  .sidebar[data-fit="4"] .system-status-title { margin-bottom: 0; }
+  .sidebar[data-fit="4"] .system-status > :is(.pc-pressure, .wifi-strength) { padding-block: 1px; }
+  .sidebar[data-fit="4"] .agents { min-height: 48px; }
+}
+
 /* An AI that is out of usage: its Ask chip is switched off and dimmed until its limit resets. */
 .chip.chip-exhausted { opacity: 0.5; text-decoration: line-through; }
 

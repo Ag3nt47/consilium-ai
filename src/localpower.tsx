@@ -154,7 +154,7 @@ export function LocalPowerButton({
           </div>
         </div>
       </div>,
-      document.body,
+      powerButton.current?.closest("dialog") ?? document.body,
     )}
   </>;
 }
